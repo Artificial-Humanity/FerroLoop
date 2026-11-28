@@ -6620,21 +6620,19 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
         workspace_packages.insert(ident, pkg_name.to_string());
 
         let mut recorded_any = false;
-        for section in ["dependencies", "build-dependencies"] {
-            if let Some(deps_table) = parsed.get(section).and_then(toml::Value::as_table) {
-                for (dep_key, dep_val) in deps_table {
-                    let target_pkg = dep_val
-                        .as_table()
-                        .and_then(|t| t.get("package"))
-                        .and_then(toml::Value::as_str)
-                        .unwrap_or(dep_key.as_str());
-                    package_deps.push(PackageDep {
-                        from_package: pkg_name.to_string(),
-                        to_package: target_pkg.to_string(),
-                        manifest_path: rel_manifest.clone(),
-                    });
-                    recorded_any = true;
-                }
+        for deps_table in manifest_dependency_tables(&parsed) {
+            for (dep_key, dep_val) in deps_table {
+                let target_pkg = dep_val
+                    .as_table()
+                    .and_then(|t| t.get("package"))
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(dep_key.as_str());
+                package_deps.push(PackageDep {
+                    from_package: pkg_name.to_string(),
+                    to_package: target_pkg.to_string(),
+                    manifest_path: rel_manifest.clone(),
+                });
+                recorded_any = true;
             }
         }
         if !recorded_any {
@@ -6664,7 +6662,13 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
             continue;
         }
 
-        if !has_crates_or_ui || rel.starts_with("crates/") || rel.starts_with("ui/") {
+        // `ferrohost/` is FerroLoop's in-repo FerroHost tree (docs/architecture/ferrohost.md);
+        // it leaves this repository at the phase-6 split.
+        if !has_crates_or_ui
+            || rel.starts_with("crates/")
+            || rel.starts_with("ferrohost/")
+            || rel.starts_with("ui/")
+        {
             repo_files.push(rel.clone());
         }
 
@@ -6686,6 +6690,26 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
         source_refs,
         repo_files,
     })
+}
+
+/// The `[dependencies]` and `[build-dependencies]` tables of a parsed manifest, then the same
+/// two tables under every `[target.<cfg>]` table. Dev-dependencies are not read.
+fn manifest_dependency_tables(parsed: &toml::Value) -> Vec<&toml::value::Table> {
+    const SECTIONS: [&str; 2] = ["dependencies", "build-dependencies"];
+    let mut tables: Vec<&toml::value::Table> = SECTIONS
+        .iter()
+        .filter_map(|section| parsed.get(section).and_then(toml::Value::as_table))
+        .collect();
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values() {
+            tables.extend(
+                SECTIONS
+                    .iter()
+                    .filter_map(|section| target.get(section).and_then(toml::Value::as_table)),
+            );
+        }
+    }
+    tables
 }
 
 fn extract_rust_crate_imports(
@@ -7100,6 +7124,46 @@ mod tests {
             "{:?}",
             scan.source_refs
         );
+    }
+
+    #[test]
+    fn arch_scan_lists_repo_files_under_crates_and_ferrohost() {
+        let tmp = arch_scan_fixture("");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("crates/a/src")).unwrap();
+        fs::write(root.join("crates/a/src/lib.rs"), "").unwrap();
+        fs::create_dir_all(root.join("ferrohost/x/src")).unwrap();
+        fs::write(root.join("ferrohost/x/src/lib.rs"), "").unwrap();
+        let scan = scan_workspace_for_arch(root).unwrap();
+        for file in ["crates/a/src/lib.rs", "ferrohost/x/src/lib.rs"] {
+            assert!(
+                scan.repo_files.iter().any(|f| f == file),
+                "{file} missing from {:?}",
+                scan.repo_files
+            );
+        }
+    }
+
+    #[test]
+    fn arch_scan_reads_target_specific_dependency_tables() {
+        let tmp = arch_scan_fixture("");
+        fs::write(
+            tmp.path().join("crates/a/Cargo.toml"),
+            "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\n\n\
+             [target.'cfg(unix)'.dependencies]\nfl-core = { path = \"../core\" }\n\n\
+             [target.'cfg(windows)'.build-dependencies]\n\
+             renamed = { package = \"ferrohost-x\", path = \"../x\" }\n\n\
+             [target.'cfg(unix)'.dev-dependencies]\nfl-test = { path = \"../t\" }\n",
+        )
+        .unwrap();
+        let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+        let deps: BTreeSet<&str> = scan
+            .package_deps
+            .iter()
+            .filter(|d| d.from_package == "pkg-a")
+            .map(|d| d.to_package.as_str())
+            .collect();
+        assert_eq!(deps, BTreeSet::from(["ferrohost-x", "fl-core"]));
     }
 
     #[test]

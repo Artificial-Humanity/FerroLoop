@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-SOURCE_ROOTS = ('crates/', 'scripts/', 'tests/', 'src/', 'benches/', 'examples/', 'ui/', 'contrib/', 'docs/')
+SOURCE_ROOTS = ('crates/', 'ferrohost/', 'scripts/', 'tests/', 'src/', 'benches/', 'examples/', 'ui/', 'contrib/', 'docs/')
 BUILD_INPUTS = {'Cargo.toml', 'Cargo.lock', 'build.rs', '.cargo/config', '.cargo/config.toml'}
 RUNTIME_DIRS = {'target', 'node_modules', 'dist', '.vite', '.git', '.fl', '.cache', '.codex', '.venv'}
 
@@ -19,7 +19,7 @@ def missing_inputs(root):
     # Ignored files in source/test trees may also be intentional inputs. Skip
     # known runtime/build directories without descending into their contents.
     ignored = git_files(root, '--others', '--ignored', '--exclude-standard', '--',
-        'crates', 'scripts', 'tests', 'src', 'benches', 'examples', 'ui', 'contrib', 'docs', '.cargo',
+        'crates', 'ferrohost', 'scripts', 'tests', 'src', 'benches', 'examples', 'ui', 'contrib', 'docs', '.cargo',
         'Cargo.toml', 'Cargo.lock', 'build.rs',
         ':(exclude,glob)**/target/**', ':(exclude,glob)**/node_modules/**',
         ':(exclude,glob)**/dist/**', ':(exclude,glob)**/.vite/**',
