@@ -133,6 +133,10 @@ pub fn check_package_dependency_isolation(package_deps: &[PackageDep]) -> Vec<St
 /// Verify that [`CONTRACTS_PACKAGE`] has no Cargo dependency on a FerroLoop package (`fl-*`) or
 /// on another FerroHost package (`ferrohost-*`). The contracts sit below both, so adapters and
 /// FerroLoop can depend on them without either reaching the other.
+///
+/// The architecture scan records `[dependencies]` and `[build-dependencies]`, including the
+/// `[target.<cfg>]` forms of both. It never reads dev-dependencies, so this check does not see
+/// them: tests of the contracts may use FerroLoop crates.
 pub fn check_contracts_isolation(package_deps: &[PackageDep]) -> Vec<String> {
     let mut problems: Vec<String> = package_deps
         .iter()
