@@ -9,4 +9,12 @@
 //! (`ferrohost-*`). `fl_core::install::check_contracts_isolation` and the architecture model
 //! (`ferrohost_contracts` has no outgoing edges) enforce that.
 //!
-//! It is empty for now: the contracts move here in FerroHost migration phase 1 (#635).
+//! The contracts move here one at a time in FerroHost migration phase 1 (#635). `fl-core`
+//! re-exports each one under its old name, so FerroLoop call sites do not change.
+
+mod doctor;
+
+pub use doctor::{
+    Doctor, VendorCliVersionProbe, VendorDoctorContext, VendorDoctorFacts, VendorInstalledVersion,
+    VendorRuntimeFacts, VendorUpdateStatus, VendorVersionRegistry, valid_release_version,
+};

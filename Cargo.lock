@@ -393,6 +393,9 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 [[package]]
 name = "ferrohost-contracts"
 version = "0.1.0"
+dependencies = [
+ "semver",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -456,6 +459,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "ferrohost-contracts",
  "globset",
  "semver",
  "serde",

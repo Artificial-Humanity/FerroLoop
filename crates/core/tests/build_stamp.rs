@@ -344,10 +344,16 @@ mod closure {
 
     #[test]
     fn the_closure_reader_sees_the_real_dependencies() {
-        // fl-store builds from fl-core only; fl-cli from the whole workspace.
+        // fl-store builds from fl-core and the FerroHost contracts fl-core depends on (a
+        // `../../ferrohost/contracts` path, read as `../ferrohost/contracts` from `crates/`);
+        // fl-cli from the whole workspace.
         assert_eq!(
             closure("store"),
-            BTreeSet::from(["store".into(), "core".into()])
+            BTreeSet::from([
+                "store".into(),
+                "core".into(),
+                "../ferrohost/contracts".into()
+            ])
         );
         assert_eq!(
             closure("host"),

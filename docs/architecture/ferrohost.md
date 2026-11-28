@@ -139,7 +139,7 @@ Each adapter would be its own executable, and FerroLoop would talk to it over JS
 
 * **Vendor-literal check.** A CI check refuses vendor names, vendor home paths (`~/.claude` and the others) and vendor environment variable names in FerroLoop code outside the composition root and test fixtures. It starts with an allowlist of today's files and fails when the allowlist grows. The allowlist must reach zero before the repository split.
 * **Dependency check.** It extends `arch_check.rs`:
-  * contracts depend on no FerroLoop crate;
+  * contracts depend on no FerroLoop crate. This covers normal, build and target-specific dependencies. The check does not read dev-dependencies, so the tests of the contracts can use FerroLoop crates;
   * an adapter depends on the contracts only;
   * only `fl-cli` links the registry.
 * **Each adapter tests alone.** `cargo test -p ferrohost-claude` runs without FerroLoop. Fixtures are real captures, kept in one folder for each CLI version. A vendor update adds a fixture folder, and a failing test names the classifier or parser that broke.
