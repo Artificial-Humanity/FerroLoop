@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 description = "Vendor adapter contracts for FerroHost; depends on no FerroLoop crate"
 
-# No dependencies yet. Keep external dependencies to serde, thiserror and semver; the arch check
-# forbids fl-* and ferrohost-* dependencies (fl-core `check_contracts_isolation`).
+# Keep external dependencies to serde, thiserror and semver; the arch check forbids fl-* and
+# ferrohost-* dependencies (fl-core `check_contracts_isolation`).
 [dependencies]
+semver.workspace = true
