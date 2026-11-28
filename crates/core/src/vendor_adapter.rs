@@ -1,21 +1,19 @@
 //! Pure dependency-inversion (DI/IoC) contract for vendor host adapters and runtime ports.
 //!
 //! `fl-core` defines the traits ([`VendorHostAdapter`], [`VendorHostAdapterRegistry`],
-//! [`RuntimePort`]) and domain types for the five vendor capability groups:
+//! [`RuntimePort`]) and domain types for the vendor capability groups:
 //!
 //! 1. **Identity & Lifecycle** — [`AdapterIdentityBinding`], [`AdapterReadiness`],
-//!    [`VendorLaunchRequest`], [`VendorLaunchPlan`], [`AttachOrResumeRequest`],
-//!    [`AttachOrResumeOutcome`].
-//! 2. **Delivery** — [`TurnDeliveryRequest`] and [`TurnDeliveryOutcome`] (`Accepted`,
-//!    `Rejected`, `OutcomeUnknown`), distinguishing pre-write rejection from post-write
-//!    transport ambiguity so callers never blindly retry and cause duplicate turns.
-//! 3. **Configuration** — [`ConfigEffectiveScope`], [`VendorConfigSpec`], and model/effort
-//!    enumeration and validation.
-//! 4. **Events & Transcripts** — [`NormalizedSessionTurn`] and [`TranscriptNormalizeReport`]
-//!    for versioned vendor transcript normalization with source cursors.
-//! 5. **Teardown** — [`TeardownTarget`] and [`TeardownOutcome`] for distinct, idempotent
-//!    `stop`, `detach`, `archive`, and `delete` operations scoped strictly to owned session
-//!    identities (never cwd-wide).
+//!    [`VendorLaunchRequest`], [`VendorLaunchPlan`], [`AttachOrResumeRequest`].
+//! 2. **Configuration** — [`ConfigEffectiveScope`], [`VendorConfigSpec`], and model/effort
+//!    validation.
+//! 3. **Transcripts** — session transcript lookup, tail repair, and [`PostCompactionContext`].
+//! 4. **Teardown** — [`TeardownTarget`] and [`TeardownOutcome`] for an idempotent `archive`
+//!    operation scoped strictly to owned session identities (never cwd-wide).
+//!
+//! [`TurnDeliveryOutcome`] (`Accepted`, `Rejected`, `OutcomeUnknown`) distinguishes pre-write
+//! rejection from post-write transport ambiguity so callers never blindly retry and cause
+//! duplicate turns.
 //!
 //! Concrete vendor implementations live in `fl-vendor-adapters` (`crates/vendor-adapters`)
 //! and are composed at `fl-cli` (`crates/cli`). `fl-hub`, `fl-wire`, and `fl-host` depend only
@@ -87,34 +85,6 @@ pub enum AdapterReadiness {
     Exited,
 }
 
-/// Startup prompt rule describing how a vendor CLI behaves when given a startup prompt or
-/// interactive first-launch modal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VendorStartupPromptRule {
-    pub pattern: String,
-    #[serde(default)]
-    pub response_keys: String,
-    #[serde(default)]
-    pub warn_on_miss: bool,
-    pub description: String,
-}
-
-impl VendorStartupPromptRule {
-    pub fn new(
-        pattern: impl Into<String>,
-        response_keys: impl Into<String>,
-        warn_on_miss: bool,
-        description: impl Into<String>,
-    ) -> Self {
-        Self {
-            pattern: pattern.into(),
-            response_keys: response_keys.into(),
-            warn_on_miss,
-            description: description.into(),
-        }
-    }
-}
-
 fn default_remote_control() -> bool {
     true
 }
@@ -145,7 +115,6 @@ pub struct VendorLaunchPlan {
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
     pub remote_control: bool,
-    pub startup_rules: Vec<VendorStartupPromptRule>,
 }
 
 /// Request to attach to or resume an existing vendor session.
@@ -186,36 +155,6 @@ impl AttachOrResumeRequest {
             auto_approval: None,
         }
     }
-}
-
-/// Outcome of attaching to or resuming an existing vendor session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum AttachOrResumeOutcome {
-    Attached {
-        vendor_session_id: String,
-        readiness: AdapterReadiness,
-    },
-    Resumed {
-        vendor_session_id: String,
-        readiness: AdapterReadiness,
-    },
-    Rejected {
-        reason: String,
-    },
-}
-
-/// Request to deliver, steer, or cancel a turn on a vendor session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnDeliveryRequest {
-    pub binding: AdapterIdentityBinding,
-    pub message_id: String,
-    pub vendor_session_id: String,
-    pub vendor_turn_id: Option<String>,
-    pub expected_generation: u64,
-    pub text: String,
-    pub control_endpoint: Option<String>,
-    pub home_dir: Option<PathBuf>,
 }
 
 /// Three-valued delivery outcome distinguishing definite acceptance, definite pre-write
@@ -265,23 +204,6 @@ pub struct VendorConfigSpec {
     pub thinking_effort_scope: ConfigEffectiveScope,
 }
 
-/// One normalized session turn extracted from a vendor transcript or event stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NormalizedSessionTurn {
-    pub turn_id: String,
-    pub role: String,
-    pub content: String,
-    pub source_cursor: String,
-}
-
-/// Result of normalizing a batch of raw vendor transcript records or events.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct TranscriptNormalizeReport {
-    pub schema_version: u32,
-    pub turns: Vec<NormalizedSessionTurn>,
-    pub next_cursor: Option<String>,
-}
-
 /// Post-compaction transcript inspection summary for `--resume` eligibility and diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PostCompactionContext {
@@ -299,9 +221,9 @@ impl PostCompactionContext {
     }
 }
 
-/// Target descriptor for teardown operations (`stop`, `detach`, `archive`, `delete`).
+/// Target descriptor for the `archive` teardown operation.
 ///
-/// Every teardown operation is scoped strictly to the owned `binding` and `vendor_session_id`
+/// Teardown is scoped strictly to the owned `binding` and `vendor_session_id`
 /// (never cwd-wide).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeardownTarget {
@@ -311,7 +233,7 @@ pub struct TeardownTarget {
     pub home_dir: Option<PathBuf>,
 }
 
-/// Idempotent outcome of a teardown operation (`stop`, `detach`, `archive`, `delete`).
+/// Idempotent outcome of a teardown operation (`archive`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TeardownOutcome {
@@ -479,45 +401,7 @@ pub trait VendorHostAdapter: fmt::Debug + Send + Sync {
         })
     }
 
-    /// Attach to or resume an existing vendor session scoped strictly to `request.binding` and
-    /// `request.vendor_session_id`.
-    fn attach_or_resume(
-        &self,
-        request: &AttachOrResumeRequest,
-    ) -> Result<AttachOrResumeOutcome, VendorAdapterError>;
-
-    /// Probe readiness and turn state (`Unknown`, `Starting`, `ReadyIdle`, `Busy`, `Exiting`, `Exited`)
-    /// for a bound session.
-    fn probe_readiness(
-        &self,
-        binding: &AdapterIdentityBinding,
-        vendor_session_id: Option<&str>,
-        control_endpoint: Option<&str>,
-    ) -> Result<AdapterReadiness, VendorAdapterError>;
-
-    // --- 2. Delivery -------------------------------------------------------
-
-    /// Submit a new turn (or vendor-native slash command such as `/compact`) to an idle session.
-    fn submit_turn(&self, request: &TurnDeliveryRequest) -> TurnDeliveryOutcome;
-
-    /// Steer an in-progress turn on the vendor session using the vendor's concurrency precondition
-    /// (for example `expectedTurnId` on Codex).
-    fn steer_turn(&self, request: &TurnDeliveryRequest) -> TurnDeliveryOutcome;
-
-    /// Cancel/interrupt an in-progress turn on the vendor session.
-    fn cancel_turn(&self, request: &TurnDeliveryRequest) -> TurnDeliveryOutcome;
-
-    /// Alias for [`Self::cancel_turn`] matching vendor interrupt terminology.
-    fn interrupt_turn(&self, request: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-        self.cancel_turn(request)
-    }
-
-    // --- 3. Configuration --------------------------------------------------
-
-    /// Supported thinking/reasoning effort tokens for this vendor (empty if unsupported).
-    fn supported_thinking_efforts(&self) -> &[&str] {
-        &[]
-    }
+    // --- 2. Configuration --------------------------------------------------
 
     /// Validate and normalize requested model and thinking-effort settings, returning their
     /// effective scopes (`Immediate`, `NextTurn`, `RestartRequired`, `Unsupported`).
@@ -527,15 +411,7 @@ pub trait VendorHostAdapter: fmt::Debug + Send + Sync {
         thinking_effort: Option<&str>,
     ) -> Result<VendorConfigSpec, VendorAdapterError>;
 
-    // --- 4. Events & Transcripts -------------------------------------------
-
-    /// Normalize raw vendor transcript JSONL lines or event payloads into versioned
-    /// [`NormalizedSessionTurn`] records with source cursors.
-    fn normalize_transcript(
-        &self,
-        raw_payload: &str,
-        after_cursor: Option<&str>,
-    ) -> Result<TranscriptNormalizeReport, VendorAdapterError>;
+    // --- 3. Transcripts ----------------------------------------------------
 
     /// Locate the active session transcript file for `vendor_session_id` under `home_dir`
     /// (excluding archived transcripts; never scanning by newest `mtime`).
@@ -586,21 +462,11 @@ pub trait VendorHostAdapter: fmt::Debug + Send + Sync {
         })
     }
 
-    // --- 5. Teardown -------------------------------------------------------
-
-    /// Stop the active runtime process for `target` without deleting vendor state.
-    fn stop(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError>;
-
-    /// Detach FerroLoop from `target` while leaving the underlying session intact.
-    fn detach(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError>;
+    // --- 4. Teardown -------------------------------------------------------
 
     /// Archive the vendor session identified by `target.vendor_session_id` using the vendor's
     /// native control protocol (for example `thread/archive` on Codex).
     fn archive(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError>;
-
-    /// Permanently delete the vendor session trajectory identified by `target.vendor_session_id`
-    /// (for example `DeleteCascadeTrajectory` on Antigravity).
-    fn delete(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError>;
 }
 
 /// Thread-safe dependency-injection registry mapping canonical vendor IDs to
@@ -632,24 +498,6 @@ impl VendorHostAdapterRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned()
-    }
-
-    pub fn list(&self) -> Vec<Arc<dyn VendorHostAdapter>> {
-        self.adapters
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect()
-    }
-
-    pub fn vendor_ids(&self) -> Vec<String> {
-        self.adapters
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect()
     }
 }
 
@@ -1690,48 +1538,7 @@ mod tests {
                 env: Vec::new(),
                 cwd: request.cwd.clone(),
                 remote_control: request.remote_control,
-                startup_rules: Vec::new(),
             })
-        }
-
-        fn attach_or_resume(
-            &self,
-            request: &AttachOrResumeRequest,
-        ) -> Result<AttachOrResumeOutcome, VendorAdapterError> {
-            Ok(AttachOrResumeOutcome::Attached {
-                vendor_session_id: request.vendor_session_id.clone(),
-                readiness: AdapterReadiness::ReadyIdle,
-            })
-        }
-
-        fn probe_readiness(
-            &self,
-            _binding: &AdapterIdentityBinding,
-            _vendor_session_id: Option<&str>,
-            _control_endpoint: Option<&str>,
-        ) -> Result<AdapterReadiness, VendorAdapterError> {
-            Ok(AdapterReadiness::ReadyIdle)
-        }
-
-        fn submit_turn(&self, request: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-            if request.binding.generation != request.expected_generation {
-                return TurnDeliveryOutcome::Rejected {
-                    reason: "stale generation".into(),
-                };
-            }
-            TurnDeliveryOutcome::Accepted {
-                turn_id: Some("turn-1".into()),
-            }
-        }
-
-        fn steer_turn(&self, _request: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-            TurnDeliveryOutcome::Rejected {
-                reason: "steering unsupported".into(),
-            }
-        }
-
-        fn cancel_turn(&self, _request: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-            TurnDeliveryOutcome::Accepted { turn_id: None }
         }
 
         fn validate_config(
@@ -1747,34 +1554,10 @@ mod tests {
             })
         }
 
-        fn normalize_transcript(
-            &self,
-            _raw_payload: &str,
-            _after_cursor: Option<&str>,
-        ) -> Result<TranscriptNormalizeReport, VendorAdapterError> {
-            Ok(TranscriptNormalizeReport {
-                schema_version: 1,
-                turns: Vec::new(),
-                next_cursor: None,
-            })
-        }
-
-        fn stop(&self, _target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-            Ok(TeardownOutcome::Completed)
-        }
-
-        fn detach(&self, _target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-            Ok(TeardownOutcome::Completed)
-        }
-
         fn archive(&self, _target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
             Ok(TeardownOutcome::Unsupported {
                 reason: "archive not supported".into(),
             })
-        }
-
-        fn delete(&self, _target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-            Ok(TeardownOutcome::AlreadyAbsent)
         }
     }
 
@@ -1782,7 +1565,6 @@ mod tests {
     fn registry_registers_and_resolves_adapter_case_insensitively() {
         let registry = VendorHostAdapterRegistry::new();
         registry.register(Arc::new(DummyAdapter));
-        assert_eq!(registry.vendor_ids(), vec!["dummy".to_string()]);
         let adapter = registry.lookup("DUMMY").expect("lookup dummy adapter");
         assert_eq!(adapter.vendor_id(), "dummy");
         assert_eq!(adapter.default_binary(), "dummy-cli");

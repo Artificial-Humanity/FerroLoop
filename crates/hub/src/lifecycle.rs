@@ -17558,11 +17558,9 @@ mod tests {
     #[test]
     fn claude_spin_up_restart_and_teardown_route_through_vendor_host_adapter_with_session_uuid() {
         use fl_core::vendor_adapter::{
-            AdapterReadiness, AttachOrResumeOutcome, AttachOrResumeRequest, ConfigEffectiveScope,
-            TeardownOutcome, TeardownTarget, TranscriptNormalizeReport, TurnDeliveryOutcome,
-            TurnDeliveryRequest, VendorAdapterError, VendorConfigSpec, VendorHostAdapter,
-            VendorHostAdapterRegistry, VendorLaunchPlan, VendorLaunchRequest,
-            VendorStartupPromptRule,
+            AttachOrResumeRequest, ConfigEffectiveScope, TeardownOutcome, TeardownTarget,
+            VendorAdapterError, VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry,
+            VendorLaunchPlan, VendorLaunchRequest,
         };
         use std::sync::{Arc, Mutex};
 
@@ -17580,14 +17578,6 @@ mod tests {
             }
             fn binary_env_var(&self) -> Option<&str> {
                 Some("FL_WIRE_CLAUDE_BIN")
-            }
-            fn probe_readiness(
-                &self,
-                _binding: &fl_core::AdapterIdentityBinding,
-                _vendor_session_id: Option<&str>,
-                _control_endpoint: Option<&str>,
-            ) -> Result<AdapterReadiness, VendorAdapterError> {
-                Ok(AdapterReadiness::ReadyIdle)
             }
             fn prepare_launch(
                 &self,
@@ -17619,7 +17609,6 @@ mod tests {
                     env: vec![("AGENT_PERSONA".into(), req.persona.clone())],
                     cwd: req.cwd.clone(),
                     remote_control: req.remote_control,
-                    startup_rules: Vec::<VendorStartupPromptRule>::new(),
                 })
             }
             fn prepare_resume(
@@ -17644,7 +17633,6 @@ mod tests {
                     env: vec![("AGENT_PERSONA".into(), persona)],
                     cwd: req.cwd.clone(),
                     remote_control: req.remote_control,
-                    startup_rules: Vec::<VendorStartupPromptRule>::new(),
                 })
             }
             fn validate_config(
@@ -17659,40 +17647,6 @@ mod tests {
                     thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
                 })
             }
-            fn attach_or_resume(
-                &self,
-                _req: &AttachOrResumeRequest,
-            ) -> Result<AttachOrResumeOutcome, VendorAdapterError> {
-                unreachable!()
-            }
-            fn submit_turn(&self, _req: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-                unreachable!()
-            }
-            fn steer_turn(&self, _req: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-                unreachable!()
-            }
-            fn cancel_turn(&self, _req: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-                unreachable!()
-            }
-            fn normalize_transcript(
-                &self,
-                _raw_jsonl: &str,
-                _after_cursor: Option<&str>,
-            ) -> Result<TranscriptNormalizeReport, VendorAdapterError> {
-                unreachable!()
-            }
-            fn stop(
-                &self,
-                _target: &TeardownTarget,
-            ) -> Result<TeardownOutcome, VendorAdapterError> {
-                Ok(TeardownOutcome::Completed)
-            }
-            fn detach(
-                &self,
-                _target: &TeardownTarget,
-            ) -> Result<TeardownOutcome, VendorAdapterError> {
-                Ok(TeardownOutcome::Completed)
-            }
             fn archive(
                 &self,
                 target: &TeardownTarget,
@@ -17702,12 +17656,6 @@ mod tests {
                     .unwrap()
                     .push((target.vendor_session_id.clone(), target.home_dir.clone()));
                 Ok(TeardownOutcome::Completed)
-            }
-            fn delete(
-                &self,
-                _target: &TeardownTarget,
-            ) -> Result<TeardownOutcome, VendorAdapterError> {
-                unreachable!()
             }
         }
 
@@ -18031,10 +17979,9 @@ mod tests {
      {
         use fl_core::permissions::Posture;
         use fl_core::{
-            AdapterIdentityBinding, AdapterReadiness, AttachOrResumeOutcome, AttachOrResumeRequest,
-            ConfigEffectiveScope, TeardownOutcome, TeardownTarget, TranscriptNormalizeReport,
-            TurnDeliveryOutcome, TurnDeliveryRequest, VendorAdapterError, VendorConfigSpec,
-            VendorHostAdapter, VendorHostAdapterRegistry, VendorLaunchPlan, VendorLaunchRequest,
+            ConfigEffectiveScope, TeardownOutcome, TeardownTarget, VendorAdapterError,
+            VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry, VendorLaunchPlan,
+            VendorLaunchRequest,
         };
         use std::sync::Arc;
 
@@ -18064,7 +18011,6 @@ mod tests {
                         env: vec![("CODEX_HOME".into(), "/wrong-adapter-default".into())],
                         cwd: _req.cwd.clone(),
                         remote_control: false,
-                        startup_rules: Vec::new(),
                     }),
                 }
             }
@@ -18080,55 +18026,7 @@ mod tests {
                     thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
                 })
             }
-            fn attach_or_resume(
-                &self,
-                _req: &AttachOrResumeRequest,
-            ) -> Result<AttachOrResumeOutcome, VendorAdapterError> {
-                unreachable!()
-            }
-            fn probe_readiness(
-                &self,
-                _binding: &AdapterIdentityBinding,
-                _vendor_session_id: Option<&str>,
-                _control_endpoint: Option<&str>,
-            ) -> Result<AdapterReadiness, VendorAdapterError> {
-                Ok(AdapterReadiness::Unknown)
-            }
-            fn submit_turn(&self, _req: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-                unreachable!()
-            }
-            fn steer_turn(&self, _req: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-                unreachable!()
-            }
-            fn cancel_turn(&self, _req: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-                unreachable!()
-            }
-            fn normalize_transcript(
-                &self,
-                _raw_jsonl: &str,
-                _after_cursor: Option<&str>,
-            ) -> Result<TranscriptNormalizeReport, VendorAdapterError> {
-                unreachable!()
-            }
-            fn stop(
-                &self,
-                _target: &TeardownTarget,
-            ) -> Result<TeardownOutcome, VendorAdapterError> {
-                Ok(TeardownOutcome::Completed)
-            }
-            fn detach(
-                &self,
-                _target: &TeardownTarget,
-            ) -> Result<TeardownOutcome, VendorAdapterError> {
-                Ok(TeardownOutcome::Completed)
-            }
             fn archive(
-                &self,
-                _target: &TeardownTarget,
-            ) -> Result<TeardownOutcome, VendorAdapterError> {
-                Ok(TeardownOutcome::Completed)
-            }
-            fn delete(
                 &self,
                 _target: &TeardownTarget,
             ) -> Result<TeardownOutcome, VendorAdapterError> {

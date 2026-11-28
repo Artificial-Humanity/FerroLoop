@@ -228,29 +228,6 @@ pub trait VendorCliAdapter: Send + Sync + std::fmt::Debug {
         Vec::new()
     }
 
-    /// Build the full `LaunchSpec` (`env` + `argv`) for spawning a hosted session with default
-    /// [`VendorLaunchOptions`] (`remote_control: true`).
-    /// `thinking_level` is the vendor-native effort the operator chose; a vendor with no such
-    /// launch option ignores it, and a value that is not a plain token never reaches argv.
-    fn build_launch_spec(
-        &self,
-        persona: &str,
-        model: Option<&str>,
-        thinking_level: Option<&str>,
-        prompt: &str,
-        home: Option<&Path>,
-    ) -> LaunchSpec {
-        self.build_launch_spec_with_options(
-            persona,
-            model,
-            thinking_level,
-            prompt,
-            home,
-            VendorLaunchOptions::default(),
-        )
-        .expect("default Auto posture is supported by all built-in adapters")
-    }
-
     /// Build the full `LaunchSpec` (`env` + `argv`) with explicit [`VendorLaunchOptions`].
     fn build_launch_spec_with_options(
         &self,
@@ -277,26 +254,6 @@ pub trait VendorCliAdapter: Send + Sync + std::fmt::Debug {
     ) -> Result<LaunchSpec, String> {
         let _ = vendor_session_id;
         self.build_launch_spec_with_options(persona, model, thinking_level, prompt, home, options)
-    }
-
-    /// Build the `LaunchSpec` (`env` + `argv`) for resuming an existing vendor session
-    /// identified by `vendor_session_id` with default [`VendorLaunchOptions`].
-    fn build_resume_spec(
-        &self,
-        persona: &str,
-        vendor_session_id: &str,
-        model: Option<&str>,
-        thinking_level: Option<&str>,
-        home: Option<&Path>,
-    ) -> Result<LaunchSpec, String> {
-        self.build_resume_spec_with_options(
-            persona,
-            vendor_session_id,
-            model,
-            thinking_level,
-            home,
-            VendorLaunchOptions::default(),
-        )
     }
 
     /// Build the `LaunchSpec` (`env` + `argv`) for resuming an existing vendor session
@@ -383,12 +340,6 @@ pub trait VendorCliAdapter: Send + Sync + std::fmt::Debug {
         ))
     }
 
-    /// Whether a launch on this vendor can express `posture`, returning the compiled CLI flags
-    /// and receipts when supported.
-    fn check_posture(&self, posture: Posture) -> Result<LaunchPermissions, String> {
-        launch_permissions(self.vendor_id(), posture)
-    }
-
     /// Whether a launch on this vendor can express `posture` with `auto_approval`, returning the
     /// compiled CLI flags and receipts when supported.
     fn check_posture_with_auto_approval(
@@ -402,21 +353,6 @@ pub trait VendorCliAdapter: Send + Sync + std::fmt::Debug {
     /// Interactive startup prompts to poll and answer right after spawning.
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         &[]
-    }
-
-    /// Key sequence used to interrupt an in-flight turn.
-    fn interrupt_key(&self) -> &str {
-        "C-c"
-    }
-
-    /// In-session slash command used to clear/reset context on reforge.
-    fn reset_command(&self) -> &str {
-        "/clear"
-    }
-
-    /// Whether the vendor's TUI accepts bracketed paste (`\x1b[200~...\x1b[201~`).
-    fn supports_bracketed_paste(&self) -> bool {
-        true
     }
 }
 
@@ -955,10 +891,6 @@ impl VendorCliAdapter for ClaudeCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         &CLAUDE_STARTUP_RULES
     }
-
-    fn interrupt_key(&self) -> &str {
-        "Escape"
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1029,10 +961,6 @@ impl VendorCliAdapter for CodexCliAdapter {
             env: launch_env_for_vendor(self.vendor_id(), persona, home),
             argv,
         })
-    }
-
-    fn interrupt_key(&self) -> &str {
-        "Escape"
     }
 }
 
@@ -1237,10 +1165,6 @@ impl VendorCliAdapter for MuseCliAdapter {
             env: launch_env_for_vendor(self.vendor_id(), persona, home),
             argv,
         })
-    }
-
-    fn reset_command(&self) -> &str {
-        "/new"
     }
 }
 
@@ -1451,10 +1375,6 @@ pub fn tool_processes_descend_from_cli(vendor: &str) -> bool {
         .is_none_or(|adapter| adapter.tool_processes_descend_from_cli())
 }
 
-pub fn register_vendor_cli_adapter(adapter: Arc<dyn VendorCliAdapter>) {
-    HostVendorAdapterRegistry::global().register(adapter);
-}
-
 pub fn list_vendor_cli_adapters() -> Vec<Arc<dyn VendorCliAdapter>> {
     HostVendorAdapterRegistry::global().list()
 }
@@ -1661,6 +1581,27 @@ mod tests {
         ChildRecord, HostInstance, InputState, SessionEpoch, SessionMode, SpawnKind, StreamId,
     };
 
+    /// Launch spec with default [`VendorLaunchOptions`], which every built-in adapter supports.
+    fn default_launch_spec(
+        adapter: &dyn VendorCliAdapter,
+        persona: &str,
+        model: Option<&str>,
+        thinking_level: Option<&str>,
+        prompt: &str,
+        home: Option<&Path>,
+    ) -> LaunchSpec {
+        adapter
+            .build_launch_spec_with_options(
+                persona,
+                model,
+                thinking_level,
+                prompt,
+                home,
+                VendorLaunchOptions::default(),
+            )
+            .expect("default Auto posture is supported by all built-in adapters")
+    }
+
     fn summary(id: &str, running: bool) -> SessionSummary {
         let session = SessionId::new(id).unwrap();
         let record = ChildRecord {
@@ -1744,7 +1685,7 @@ mod tests {
     #[test]
     fn thinking_level_reaches_claude_codex_and_agy_launch_argv() {
         let claude = lookup_vendor_cli_adapter("claude").unwrap();
-        let spec = claude.build_launch_spec("ada", Some("opus"), Some("high"), "Hi", None);
+        let spec = default_launch_spec(&*claude, "ada", Some("opus"), Some("high"), "Hi", None);
         assert_eq!(
             &spec.argv[1..],
             &[
@@ -1758,7 +1699,7 @@ mod tests {
                 "Hi"
             ]
         );
-        let spec = claude.build_launch_spec("ada", None, Some(" max "), "Hi", None);
+        let spec = default_launch_spec(&*claude, "ada", None, Some(" max "), "Hi", None);
         assert_eq!(
             &spec.argv[1..],
             &[
@@ -1773,14 +1714,14 @@ mod tests {
         // When both model and thinking_level are None, `--permission-mode` must still sit
         // between `--remote-control` and the positional prompt so Commander.js (`--remote-control [name]`)
         // never swallows the prompt as the session name.
-        let spec = claude.build_launch_spec("ada", None, None, "Hi", None);
+        let spec = default_launch_spec(&*claude, "ada", None, None, "Hi", None);
         assert_eq!(
             &spec.argv[1..],
             &["--remote-control", "--permission-mode", "auto", "Hi"]
         );
 
         let codex = lookup_vendor_cli_adapter("codex").unwrap();
-        let spec = codex.build_launch_spec("ada", Some("gpt-5"), Some("xhigh"), "Hi", None);
+        let spec = default_launch_spec(&*codex, "ada", Some("gpt-5"), Some("xhigh"), "Hi", None);
         assert_eq!(
             &spec.argv[1..],
             &[
@@ -1796,7 +1737,8 @@ mod tests {
         );
 
         let agy = lookup_vendor_cli_adapter("antigravity").unwrap();
-        let spec = agy.build_launch_spec(
+        let spec = default_launch_spec(
+            &*agy,
             "ada",
             Some("claude-opus-4-6-thinking"),
             Some("high"),
@@ -1821,7 +1763,7 @@ mod tests {
             );
         }
         assert!(muse.check_thinking_level(None, "extreme").is_err());
-        let spec = muse.build_launch_spec("ada", None, Some(" HIGH "), "Hi", None);
+        let spec = default_launch_spec(&*muse, "ada", None, Some(" HIGH "), "Hi", None);
         assert_eq!(
             &spec.argv[1..],
             &[
@@ -1848,8 +1790,8 @@ mod tests {
         // Vendors with no launch option for it ignore the level.
         for vendor in ["grok", "lemonade", "ollama"] {
             let a = lookup_vendor_cli_adapter(vendor).unwrap();
-            let with = a.build_launch_spec("ada", None, Some("high"), "Hi", None);
-            let without = a.build_launch_spec("ada", None, None, "Hi", None);
+            let with = default_launch_spec(&*a, "ada", None, Some("high"), "Hi", None);
+            let without = default_launch_spec(&*a, "ada", None, None, "Hi", None);
             assert_eq!(with.argv, without.argv, "{vendor}");
         }
     }
@@ -1914,8 +1856,8 @@ mod tests {
         ] {
             for vendor in ["claude", "codex", "antigravity", "muse"] {
                 let a = lookup_vendor_cli_adapter(vendor).unwrap();
-                let with = a.build_launch_spec("ada", Some("opus"), Some(bad), "Hi", None);
-                let without = a.build_launch_spec("ada", Some("opus"), None, "Hi", None);
+                let with = default_launch_spec(&*a, "ada", Some("opus"), Some(bad), "Hi", None);
+                let without = default_launch_spec(&*a, "ada", Some("opus"), None, "Hi", None);
                 assert_eq!(with.argv, without.argv, "{vendor} {bad:?}");
             }
         }
@@ -1926,7 +1868,7 @@ mod tests {
     #[test]
     fn seven_vendor_launch_specs_and_controls_match_contracts() {
         let claude = lookup_vendor_cli_adapter("claude").unwrap();
-        let spec = claude.build_launch_spec("ada", Some("opus[1m]"), None, "Hello", None);
+        let spec = default_launch_spec(&*claude, "ada", Some("opus[1m]"), None, "Hello", None);
         assert_eq!(
             &spec.argv[1..],
             &[
@@ -1938,12 +1880,10 @@ mod tests {
                 "Hello"
             ]
         );
-        assert_eq!(claude.interrupt_key(), "Escape");
-        assert_eq!(claude.reset_command(), "/clear");
         assert_eq!(claude.startup_prompt_rules().len(), 1);
 
         let codex = lookup_vendor_cli_adapter("codex").unwrap();
-        let spec = codex.build_launch_spec("ada", Some("gpt-5"), None, "Hello", None);
+        let spec = default_launch_spec(&*codex, "ada", Some("gpt-5"), None, "Hello", None);
         assert_eq!(
             &spec.argv[1..],
             &[
@@ -1984,10 +1924,10 @@ mod tests {
             ]
         );
         assert!(spec.env.iter().all(|(k, _)| k != "AGENT_PERSONA"));
-        assert_eq!(codex.interrupt_key(), "Escape");
 
         let agy = lookup_vendor_cli_adapter("antigravity").unwrap();
-        let spec = agy.build_launch_spec("ada", Some("claude-sonnet-5-5"), None, "Hello", None);
+        let spec =
+            default_launch_spec(&*agy, "ada", Some("claude-sonnet-5-5"), None, "Hello", None);
         assert_eq!(
             &spec.argv[1..],
             &[
@@ -2000,7 +1940,6 @@ mod tests {
                 "Hello"
             ]
         );
-        assert_eq!(agy.interrupt_key(), "C-c");
         assert_eq!(agy.startup_prompt_rules().len(), 1);
         assert_eq!(
             agy.startup_prompt_rules()[0].match_text,
@@ -2021,7 +1960,7 @@ mod tests {
         }
 
         let grok = lookup_vendor_cli_adapter("grok").unwrap();
-        let spec = grok.build_launch_spec("ada", Some("grok-4"), None, "-start", None);
+        let spec = default_launch_spec(&*grok, "ada", Some("grok-4"), None, "-start", None);
         assert_eq!(
             &spec.argv[1..],
             &[
@@ -2036,7 +1975,7 @@ mod tests {
         assert!(grok.startup_prompt_rules()[0].warn_on_miss);
 
         let muse = lookup_vendor_cli_adapter("muse").unwrap();
-        let spec = muse.build_launch_spec("ada", None, None, "Hello", None);
+        let spec = default_launch_spec(&*muse, "ada", None, None, "Hello", None);
         assert_eq!(
             &spec.argv[1..],
             &[
@@ -2111,10 +2050,9 @@ mod tests {
             },
         );
         assert!(spec_muse_plan.is_err());
-        assert_eq!(muse.reset_command(), "/new");
 
         let lemonade = lookup_vendor_cli_adapter("lemonade").unwrap();
-        let spec = lemonade.build_launch_spec("ada", None, None, "System prompt", None);
+        let spec = default_launch_spec(&*lemonade, "ada", None, None, "System prompt", None);
         assert_eq!(
             &spec.argv[1..],
             &[
@@ -2131,7 +2069,7 @@ mod tests {
         );
 
         let ollama = lookup_vendor_cli_adapter("ollama").unwrap();
-        let spec = ollama.build_launch_spec("ada", None, None, "Hello ollama", None);
+        let spec = default_launch_spec(&*ollama, "ada", None, None, "Hello ollama", None);
         assert_eq!(
             &spec.argv[1..],
             &["run", OLLAMA_DEFAULT_CLI_MODEL, "Hello ollama"]
@@ -2307,7 +2245,7 @@ mod tests {
         ] {
             let adapter = lookup_vendor_cli_adapter(vendor).unwrap();
             for posture in all_postures {
-                let res = adapter.check_posture(posture);
+                let res = adapter.check_posture_with_auto_approval(posture, None);
                 let unsupported = matches!(
                     (vendor, posture),
                     ("codex", Posture::Ask)
