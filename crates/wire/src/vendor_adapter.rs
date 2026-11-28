@@ -1347,14 +1347,6 @@ impl HostVendorAdapterRegistry {
             .cloned()
     }
 
-    pub fn register(&self, adapter: Arc<dyn VendorCliAdapter>) {
-        let key = adapter.vendor_id().trim().to_ascii_lowercase();
-        self.adapters
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, adapter);
-    }
-
     pub fn list(&self) -> Vec<Arc<dyn VendorCliAdapter>> {
         self.adapters
             .read()
