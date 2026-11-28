@@ -12,6 +12,7 @@ FROM rust:1.98-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY ferrohost ./ferrohost
 
 RUN cargo build --release --package fl-cli --bin fl
 

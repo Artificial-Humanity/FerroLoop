@@ -621,6 +621,20 @@ fn install_manifest_matches_the_code() {
         "forbidden package dependency on fl-vendor-adapters:\n{}",
         pkg_problems.join("\n")
     );
+    let contracts_problems = fl_core::install::check_contracts_isolation(&scan.package_deps);
+    assert!(
+        contracts_problems.is_empty(),
+        "ferrohost-contracts depends on a FerroLoop or FerroHost package:\n{}",
+        contracts_problems.join("\n")
+    );
+    // the scan really sees the contracts crate, so the check above is not vacuous
+    assert!(
+        scan.package_deps
+            .iter()
+            .any(|d| d.from_package == fl_core::install::CONTRACTS_PACKAGE),
+        "the workspace scan did not find {}",
+        fl_core::install::CONTRACTS_PACKAGE
+    );
     let mod_problems = fl_core::install::check_legacy_vendor_module_allowlist(&scan.repo_files);
     assert!(
         mod_problems.is_empty(),

@@ -3,7 +3,7 @@
 //! implement them ([`Product::arch_components`]); this module compares those
 //! names and the declared dependencies with the model, and enforces the
 //! dependency-inversion boundary between `fl_hub`, `fl_wire`, `fl_host` and
-//! `fl_vendor_adapters`.
+//! `fl_vendor_adapters`, and keeps `ferrohost_contracts` free of FerroLoop dependencies.
 
 use super::{Product, ReleaseManifest};
 use crate::arch::{ArchitectureModel, PackageDep};
@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Components that belong to no product: the ones that serve every product (the binary's entry
 /// point, the MCP catalog writer and the installer's I/O), FerroBrowse, which ships inside
-/// the `fl` binary and has no product of its own, the standalone host crates, and the concrete
-/// vendor host adapters (`fl_vendor_adapters`) composed at `fl_cli`.
+/// the `fl` binary and has no product of its own, the standalone host crates, the concrete
+/// vendor host adapters (`fl_vendor_adapters`) composed at `fl_cli`, and the vendor adapter
+/// contracts (`ferrohost_contracts`).
 pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_cli",
     "fl_mcp",
@@ -21,6 +22,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_host",
     "fl_host_proto",
     "fl_vendor_adapters",
+    "ferrohost_contracts",
 ];
 
 /// Architecture component id of the concrete vendor host adapters crate.
@@ -29,9 +31,16 @@ pub const VENDOR_ADAPTER_COMPONENT: &str = "fl_vendor_adapters";
 /// Workspace Cargo package name of the concrete vendor host adapters crate.
 pub const VENDOR_ADAPTER_PACKAGE: &str = "fl-vendor-adapters";
 
+/// Architecture component id of the FerroHost vendor adapter contracts crate.
+pub const CONTRACTS_COMPONENT: &str = "ferrohost_contracts";
+
+/// Workspace Cargo package name of the FerroHost vendor adapter contracts crate.
+pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
+
 /// Components (`(component_id, package_name)`) that must never depend directly or transitively
 /// on [`VENDOR_ADAPTER_COMPONENT`] / [`VENDOR_ADAPTER_PACKAGE`]. They depend only on the pure
-/// `VendorHostAdapter` and `RuntimePort` traits in `fl-core`.
+/// `VendorHostAdapter` and `RuntimePort` traits, which live in `fl-core` today and move to
+/// `ferrohost-contracts` in FerroHost migration phase 1 (#635).
 pub const FORBIDDEN_VENDOR_ADAPTER_CONSUMERS: &[(&str, &str)] = &[
     ("fl_hub", "fl-hub"),
     ("fl_wire", "fl-wire"),
@@ -116,6 +125,34 @@ pub fn check_package_dependency_isolation(package_deps: &[PackageDep]) -> Vec<St
             ));
         }
     }
+    problems.sort();
+    problems.dedup();
+    problems
+}
+
+/// Verify that [`CONTRACTS_PACKAGE`] has no Cargo dependency on a FerroLoop package (`fl-*`) or
+/// on another FerroHost package (`ferrohost-*`). The contracts sit below both, so adapters and
+/// FerroLoop can depend on them without either reaching the other.
+///
+/// The architecture scan records `[dependencies]` and `[build-dependencies]`, including the
+/// `[target.<cfg>]` forms of both. It never reads dev-dependencies, so this check does not see
+/// them: tests of the contracts may use FerroLoop crates.
+pub fn check_contracts_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    let mut problems: Vec<String> = package_deps
+        .iter()
+        .filter(|dep| dep.from_package.trim() == CONTRACTS_PACKAGE)
+        .filter_map(|dep| {
+            let to = dep.to_package.trim();
+            let forbidden =
+                to != CONTRACTS_PACKAGE && (to.starts_with("fl-") || to.starts_with("ferrohost-"));
+            forbidden.then(|| {
+                format!(
+                    "package `{CONTRACTS_PACKAGE}` must not depend on `{to}` (in `{}`)",
+                    dep.manifest_path
+                )
+            })
+        })
+        .collect();
     problems.sort();
     problems.dedup();
     problems
@@ -256,6 +293,19 @@ impl<'a> ArchitectureCheck<'a> {
             }
         }
 
+        // The contracts depend on nothing else in the model.
+        for edge in self
+            .model
+            .edges
+            .iter()
+            .filter(|e| e.from == CONTRACTS_COMPONENT)
+        {
+            out.push(format!(
+                "component `{CONTRACTS_COMPONENT}` must not depend on `{}`; it depends on no FerroLoop component",
+                edge.to
+            ));
+        }
+
         out.sort();
         out.dedup();
         out
@@ -373,6 +423,65 @@ mod tests {
                 "component `fl_host` must not depend on `fl_vendor_adapters` (found path `fl_host -> fl_vendor_adapters`)"
             )),
             "{host_problems:?}"
+        );
+    }
+
+    #[test]
+    fn an_outgoing_edge_from_the_contracts_component_is_rejected() {
+        let m = default_manifest();
+        let mut model = good_model();
+        model
+            .edges
+            .push(edge("fl_vendor_adapters", CONTRACTS_COMPONENT));
+        model.edges.push(edge("fl_cli", CONTRACTS_COMPONENT));
+        assert_eq!(
+            ArchitectureCheck::new(&m, &model).problems(),
+            Vec::<String>::new(),
+            "edges into the contracts are allowed"
+        );
+
+        model.edges.push(edge(CONTRACTS_COMPONENT, "fl_core"));
+        let problems = ArchitectureCheck::new(&m, &model).problems();
+        assert_eq!(
+            problems,
+            vec![
+                "component `ferrohost_contracts` must not depend on `fl_core`; it depends on no FerroLoop component"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn contracts_isolation_rejects_fl_and_ferrohost_dependencies() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "ferrohost/contracts/Cargo.toml".into(),
+        };
+        let clean = vec![
+            // a package with no dependencies is recorded as depending on itself
+            dep(CONTRACTS_PACKAGE, CONTRACTS_PACKAGE),
+            dep(CONTRACTS_PACKAGE, "serde"),
+            dep(CONTRACTS_PACKAGE, "thiserror"),
+            dep(CONTRACTS_PACKAGE, "semver"),
+            // consumers may depend on the contracts
+            dep("fl-vendor-adapters", CONTRACTS_PACKAGE),
+            dep("ferrohost-claude", CONTRACTS_PACKAGE),
+            // only the contracts package is constrained
+            dep("fl-cli", "fl-core"),
+        ];
+        assert_eq!(check_contracts_isolation(&clean), Vec::<String>::new());
+
+        let mut bad = clean.clone();
+        bad.push(dep(CONTRACTS_PACKAGE, "fl-core"));
+        bad.push(dep(CONTRACTS_PACKAGE, "ferrohost-adapters"));
+        bad.push(dep(CONTRACTS_PACKAGE, "fl-core"));
+        assert_eq!(
+            check_contracts_isolation(&bad),
+            vec![
+                "package `ferrohost-contracts` must not depend on `ferrohost-adapters` (in `ferrohost/contracts/Cargo.toml`)".to_string(),
+                "package `ferrohost-contracts` must not depend on `fl-core` (in `ferrohost/contracts/Cargo.toml`)".to_string(),
+            ]
         );
     }
 
