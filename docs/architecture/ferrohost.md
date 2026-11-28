@@ -1,6 +1,6 @@
 # FerroHost: vendor adapters in their own repository
 
-Status: design proposal for #635. Not yet accepted.
+Status: accepted for #635. The owner accepted all decisions as recommended on 2026-11-28 (section 9).
 
 ## 1. Goals
 
@@ -162,9 +162,11 @@ The separation happens inside the FerroLoop repository first. The repository spl
 
 Phases 1 to 3 change shared files (dispatcher, identity, lifecycle). Each one needs a short pause on other PRs in those files. Phase 4 PRs are small and can run in parallel, one vendor each. Phase 6 needs a freeze of one day on host and adapter PRs.
 
-## 9. Decisions for the owner
+## 9. Decisions
 
-| # | Decision | Recommendation |
+The owner accepted every recommendation on 2026-11-28 ("All").
+
+| # | Decision | Accepted |
 |---|---|---|
 | D1 | Repository name | `FerroHost` |
 | D2 | Do the host daemon and protocol (`host/`, `proto/`) go into FerroHost, or stay in FerroLoop? They are vendor-neutral. | Into FerroHost, as separate crates from the adapters. The host and the adapters are tested together on real PTY captures, and #635 already places the host there. |
@@ -173,6 +175,8 @@ Phases 1 to 3 change shared files (dispatcher, identity, lifecycle). Each one ne
 | D5 | Locally hosted models: one `local` adapter with a module for each engine, or one adapter for each engine | One `local` adapter. Ollama, Lemonade and OpenAI-compatible servers share most of their API. |
 | D6 | Crate names | `ferrohost-contracts`, `ferrohost-<vendor>`, `ferrohost-adapters`; `fl-host` and `fl-host-proto` keep their names |
 | D7 | FerroHost visibility | Public, like FerroLoop. A private FerroHost needs credentials in every build and blocks outside adopters (section 6). |
+
+The owner created `Artificial-Humanity/FerroHost` (public, empty) on 2026-11-28. It stays empty until phase 6. Phases 1 to 5 happen in this repository (D4).
 
 ## 10. Related
 
