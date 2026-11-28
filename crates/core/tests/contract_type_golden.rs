@@ -1,0 +1,367 @@
+//! Golden tests for the data types that the Launch, Session and Screen contracts use (#635).
+//!
+//! These types move to `ferrohost-contracts` in FerroHost migration phase 1. The tests pin
+//! their exact serialized JSON (both directions), their `Display` and `FromStr` text and their
+//! defaults, so the move can be shown to change nothing. Only the `use` lines change when this
+//! file moves with the types.
+
+use fl_core::permissions::{AutoApproval, Posture};
+use fl_core::vendor_adapter::{
+    AdapterIdentityBinding, AttachOrResumeRequest, LaunchPrerequisiteRefusal, LaunchSignInIssue,
+    PostCompactionContext, TeardownOutcome, TeardownTarget, VendorAdapterError,
+    VendorDaemonLaunchEvidence, VendorLaunchPlan, VendorLaunchRequest,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::fmt::Debug;
+use std::path::PathBuf;
+
+/// Assert that `value` serializes to exactly `json` and that `json` deserializes to `value`.
+fn golden<T>(value: &T, json: &str)
+where
+    T: Serialize + DeserializeOwned + PartialEq + Debug,
+{
+    assert_eq!(serde_json::to_string(value).unwrap(), json, "serialize");
+    assert_eq!(
+        &serde_json::from_str::<T>(json).unwrap(),
+        value,
+        "deserialize"
+    );
+}
+
+fn binding() -> AdapterIdentityBinding {
+    AdapterIdentityBinding::new("agent-1", 7, "fl-agent-1", Some((4242, 99)))
+}
+
+const BINDING_JSON: &str =
+    r#"{"agent_id":"agent-1","generation":7,"host_session":"fl-agent-1","pid_birth":[4242,99]}"#;
+
+#[test]
+fn posture_serde_display_and_parse() {
+    let cases = [
+        (Posture::Ask, "ask"),
+        (Posture::AcceptEdits, "accept-edits"),
+        (Posture::Auto, "auto"),
+        (Posture::Plan, "plan"),
+        (Posture::Bypass, "bypass"),
+    ];
+    for (posture, text) in cases {
+        golden(&posture, &format!("\"{text}\""));
+        assert_eq!(posture.as_str(), text);
+        assert_eq!(posture.to_string(), text);
+        assert_eq!(text.parse::<Posture>(), Ok(posture));
+    }
+    assert_eq!(Posture::default(), Posture::Auto);
+    assert_eq!(
+        " Accept-Edits ".parse::<Posture>(),
+        Ok(Posture::AcceptEdits)
+    );
+    assert_eq!(
+        "accept_edits".parse::<Posture>(),
+        Err("posture must be ask, accept-edits, auto, plan or bypass".to_string())
+    );
+    assert!(serde_json::from_str::<Posture>("\"Auto\"").is_err());
+    assert!(Posture::Ask < Posture::AcceptEdits && Posture::Plan < Posture::Bypass);
+}
+
+#[test]
+fn auto_approval_serde_display_and_parse() {
+    let cases = [
+        (AutoApproval::VendorReviewer, "vendor-reviewer"),
+        (AutoApproval::AskHuman, "ask-human"),
+        (AutoApproval::Native, "native"),
+    ];
+    for (choice, text) in cases {
+        golden(&choice, &format!("\"{text}\""));
+        assert_eq!(choice.as_str(), text);
+        assert_eq!(choice.to_string(), text);
+        assert_eq!(text.parse::<AutoApproval>(), Ok(choice));
+    }
+    assert_eq!(AutoApproval::ALL, cases.map(|(choice, _)| choice));
+    assert_eq!(" NATIVE ".parse::<AutoApproval>(), Ok(AutoApproval::Native));
+    assert_eq!(
+        "reviewer".parse::<AutoApproval>(),
+        Err("auto_approval must be vendor-reviewer, ask-human or native".to_string())
+    );
+}
+
+#[test]
+fn adapter_identity_binding_serde() {
+    golden(&binding(), BINDING_JSON);
+    golden(
+        &AdapterIdentityBinding::new("a", 0, "h", None).with_vendor_session_id("sid-1"),
+        r#"{"agent_id":"a","generation":0,"host_session":"h","pid_birth":null,"vendor_session_id":"sid-1"}"#,
+    );
+    assert_eq!(binding().host_session_name(), "fl-agent-1");
+    assert_eq!(binding().vendor_session_id, None);
+}
+
+#[test]
+fn vendor_launch_request_serde() {
+    let mut request = VendorLaunchRequest {
+        binding: binding(),
+        persona: "ferris".into(),
+        model: Some("gpt-5".into()),
+        thinking_effort: None,
+        initial_prompt: "hello".into(),
+        cwd: Some(PathBuf::from("/work")),
+        home_dir: None,
+        remote_control: false,
+        posture: Posture::Ask,
+        auto_approval: None,
+    };
+    golden(
+        &request,
+        &format!(
+            r#"{{"binding":{BINDING_JSON},"persona":"ferris","model":"gpt-5","thinking_effort":null,"initial_prompt":"hello","cwd":"/work","home_dir":null,"remote_control":false,"posture":"ask"}}"#
+        ),
+    );
+    request.posture = Posture::Auto;
+    request.auto_approval = Some(AutoApproval::AskHuman);
+    golden(
+        &request,
+        &format!(
+            r#"{{"binding":{BINDING_JSON},"persona":"ferris","model":"gpt-5","thinking_effort":null,"initial_prompt":"hello","cwd":"/work","home_dir":null,"remote_control":false,"posture":"auto","auto_approval":"ask-human"}}"#
+        ),
+    );
+    // `posture` defaults to auto when absent.
+    request.auto_approval = None;
+    let without_posture = format!(
+        r#"{{"binding":{BINDING_JSON},"persona":"ferris","model":"gpt-5","thinking_effort":null,"initial_prompt":"hello","cwd":"/work","home_dir":null,"remote_control":false}}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<VendorLaunchRequest>(&without_posture).unwrap(),
+        request
+    );
+}
+
+#[test]
+fn vendor_launch_plan_serde() {
+    golden(
+        &VendorLaunchPlan {
+            vendor_id: "codex".into(),
+            binary: "codex".into(),
+            argv: vec!["codex".into(), "--yolo".into()],
+            env: vec![("A".into(), "1".into())],
+            cwd: None,
+            remote_control: true,
+        },
+        r#"{"vendor_id":"codex","binary":"codex","argv":["codex","--yolo"],"env":[["A","1"]],"cwd":null,"remote_control":true}"#,
+    );
+}
+
+#[test]
+fn attach_or_resume_request_serde_and_defaults() {
+    let request = AttachOrResumeRequest::new(binding(), "sid-9");
+    assert!(request.remote_control);
+    assert_eq!(request.posture, Posture::Auto);
+    golden(
+        &request,
+        &format!(
+            r#"{{"binding":{BINDING_JSON},"vendor_session_id":"sid-9","control_endpoint":null,"cwd":null,"home_dir":null,"remote_control":true,"posture":"auto"}}"#
+        ),
+    );
+    let full = AttachOrResumeRequest {
+        control_endpoint: Some("unix:/run/c.sock".into()),
+        cwd: Some(PathBuf::from("/w")),
+        home_dir: Some(PathBuf::from("/h")),
+        persona: Some("ferris".into()),
+        model: Some("m".into()),
+        thinking_effort: Some("high".into()),
+        remote_control: false,
+        posture: Posture::Bypass,
+        auto_approval: Some(AutoApproval::Native),
+        ..request.clone()
+    };
+    golden(
+        &full,
+        &format!(
+            r#"{{"binding":{BINDING_JSON},"vendor_session_id":"sid-9","control_endpoint":"unix:/run/c.sock","cwd":"/w","home_dir":"/h","persona":"ferris","model":"m","thinking_effort":"high","remote_control":false,"posture":"bypass","auto_approval":"native"}}"#
+        ),
+    );
+    // `remote_control` defaults to true and `posture` to auto when absent.
+    let minimal = format!(
+        r#"{{"binding":{BINDING_JSON},"vendor_session_id":"sid-9","control_endpoint":null,"cwd":null,"home_dir":null}}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<AttachOrResumeRequest>(&minimal).unwrap(),
+        request
+    );
+}
+
+#[test]
+fn post_compaction_context_serde() {
+    let context = PostCompactionContext::default();
+    assert!(!context.has_persisted_bridge_session());
+    golden(
+        &context,
+        r#"{"turn_count":0,"latest_model":null,"active_context_tokens":null,"post_compact_conversational_bytes":0,"bridge_session_id":null}"#,
+    );
+    let context = PostCompactionContext {
+        turn_count: 3,
+        latest_model: Some("claude-x".into()),
+        active_context_tokens: Some(12_345),
+        post_compact_conversational_bytes: 678,
+        bridge_session_id: Some("bridge-1".into()),
+    };
+    assert!(context.has_persisted_bridge_session());
+    golden(
+        &context,
+        r#"{"turn_count":3,"latest_model":"claude-x","active_context_tokens":12345,"post_compact_conversational_bytes":678,"bridge_session_id":"bridge-1"}"#,
+    );
+}
+
+#[test]
+fn teardown_target_and_outcome_serde() {
+    golden(
+        &TeardownTarget {
+            binding: binding(),
+            vendor_session_id: Some("sid".into()),
+            control_endpoint: None,
+            home_dir: Some(PathBuf::from("/h")),
+        },
+        &format!(
+            r#"{{"binding":{BINDING_JSON},"vendor_session_id":"sid","control_endpoint":null,"home_dir":"/h"}}"#
+        ),
+    );
+    golden(&TeardownOutcome::Completed, r#"{"status":"completed"}"#);
+    golden(
+        &TeardownOutcome::AlreadyAbsent,
+        r#"{"status":"already_absent"}"#,
+    );
+    golden(
+        &TeardownOutcome::Unsupported {
+            reason: "no archive".into(),
+        },
+        r#"{"status":"unsupported","reason":"no archive"}"#,
+    );
+}
+
+#[test]
+fn vendor_adapter_error_serde_and_display() {
+    let v = || "codex".to_string();
+    let r = || "why".to_string();
+    let cases = [
+        (
+            VendorAdapterError::PermissionRefused {
+                vendor: v(),
+                reason: r(),
+            },
+            r#"{"kind":"permission_refused","vendor":"codex","reason":"why"}"#,
+            "permission policy refused for vendor `codex`: why",
+        ),
+        (
+            VendorAdapterError::InvalidConfig {
+                vendor: v(),
+                reason: r(),
+            },
+            r#"{"kind":"invalid_config","vendor":"codex","reason":"why"}"#,
+            "invalid configuration for vendor `codex`: why",
+        ),
+        (
+            VendorAdapterError::GenerationMismatch {
+                expected: 2,
+                actual: 3,
+            },
+            r#"{"kind":"generation_mismatch","expected":2,"actual":3}"#,
+            "generation mismatch: expected 2, actual 3",
+        ),
+        (
+            VendorAdapterError::MissingSessionIdentity {
+                vendor: v(),
+                reason: r(),
+            },
+            r#"{"kind":"missing_session_identity","vendor":"codex","reason":"why"}"#,
+            "missing session identity for vendor `codex`: why",
+        ),
+        (
+            VendorAdapterError::Transport {
+                vendor: v(),
+                reason: r(),
+            },
+            r#"{"kind":"transport","vendor":"codex","reason":"why"}"#,
+            "transport error on vendor `codex`: why",
+        ),
+        (
+            VendorAdapterError::Protocol {
+                vendor: v(),
+                reason: r(),
+            },
+            r#"{"kind":"protocol","vendor":"codex","reason":"why"}"#,
+            "protocol error on vendor `codex`: why",
+        ),
+        (
+            VendorAdapterError::Unsupported {
+                vendor: v(),
+                operation: "archive".into(),
+                reason: r(),
+            },
+            r#"{"kind":"unsupported","vendor":"codex","operation":"archive","reason":"why"}"#,
+            "operation `archive` is unsupported by vendor `codex`: why",
+        ),
+    ];
+    for (error, json, display) in cases {
+        golden(&error, json);
+        assert_eq!(error.to_string(), display);
+        let _: &dyn std::error::Error = &error;
+    }
+}
+
+#[test]
+fn vendor_daemon_launch_evidence_serde() {
+    golden(
+        &VendorDaemonLaunchEvidence {
+            config_home: PathBuf::from("/home/a/.codex"),
+            socket: PathBuf::from("/run/codex.sock"),
+            socket_identity: Some((1, 2, -3, 4)),
+            peer_pid: Some(77),
+        },
+        r#"{"config_home":"/home/a/.codex","socket":"/run/codex.sock","socket_identity":[1,2,-3,4],"peer_pid":77}"#,
+    );
+    golden(
+        &VendorDaemonLaunchEvidence {
+            config_home: PathBuf::from("/c"),
+            socket: PathBuf::from("/s"),
+            socket_identity: None,
+            peer_pid: None,
+        },
+        r#"{"config_home":"/c","socket":"/s","socket_identity":null,"peer_pid":null}"#,
+    );
+    // A path that is not a socket has no socket identity.
+    assert_eq!(
+        VendorDaemonLaunchEvidence::socket_identity(std::path::Path::new("/")),
+        None
+    );
+}
+
+#[test]
+fn launch_prerequisite_refusal_fields() {
+    let refusal = LaunchPrerequisiteRefusal {
+        code: "daemon_down".into(),
+        detail: "start it".into(),
+    };
+    assert_eq!(refusal.clone(), refusal);
+    assert_eq!(
+        format!("{refusal:?}"),
+        r#"LaunchPrerequisiteRefusal { code: "daemon_down", detail: "start it" }"#
+    );
+}
+
+#[test]
+fn launch_sign_in_issue_messages() {
+    assert_eq!(
+        LaunchSignInIssue::Rejected.message(),
+        "The managed Codex daemon rejected its sign-in. A hosted seat will wait at the sign-in screen until the daemon has a usable sign-in. Run `codex login`, then run `systemctl --user restart codex-app-server-daemon.service` to clear the rejected token from memory."
+    );
+    assert_eq!(
+        LaunchSignInIssue::NotSignedIn.message(),
+        "The managed Codex daemon has no usable sign-in. A hosted seat will wait at the sign-in screen until the daemon has a usable sign-in. Run `codex login`, then run `systemctl --user restart codex-app-server-daemon.service` so the daemon loads the sign-in."
+    );
+    assert_eq!(
+        LaunchSignInIssue::Inconclusive.message(),
+        "Codex sign-in not verified."
+    );
+    assert!(LaunchSignInIssue::Rejected.blocks_remodel());
+    assert!(LaunchSignInIssue::NotSignedIn.blocks_remodel());
+    assert!(!LaunchSignInIssue::Inconclusive.blocks_remodel());
+}

@@ -1594,6 +1594,37 @@ mod tests {
             .expect("default Auto posture is supported by all built-in adapters")
     }
 
+    /// Characterisation of the launch and screen data types that move to `ferrohost-contracts`
+    /// (#635): the defaults and fields must not change.
+    #[test]
+    fn launch_and_screen_data_types_keep_their_defaults() {
+        assert_eq!(
+            VendorLaunchOptions::default(),
+            VendorLaunchOptions {
+                remote_control: true,
+                posture: Posture::Auto,
+                auto_approval: None,
+            }
+        );
+        let spec = LaunchSpec {
+            env: vec![("A".into(), "1".into())],
+            argv: vec!["claude".into(), "--help".into()],
+        };
+        assert_eq!(
+            format!("{spec:?}"),
+            r#"LaunchSpec { env: [("A", "1")], argv: ["claude", "--help"] }"#
+        );
+        let rule = StartupPromptRule {
+            match_text: "Trust this folder?",
+            response_keys: "Enter",
+            warn_on_miss: true,
+        };
+        assert_eq!(
+            format!("{rule:?}"),
+            r#"StartupPromptRule { match_text: "Trust this folder?", response_keys: "Enter", warn_on_miss: true }"#
+        );
+    }
+
     fn summary(id: &str, running: bool) -> SessionSummary {
         let session = SessionId::new(id).unwrap();
         let record = ChildRecord {
