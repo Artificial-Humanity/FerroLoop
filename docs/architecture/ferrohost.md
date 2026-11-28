@@ -26,7 +26,7 @@ Survey of `main` at `a24ad898` (2026-11-28).
   | `VendorCliAdapter` | `crates/wire/src/vendor_adapter.rs` | Launch specs for seven vendors. Its interrupt, reset and paste methods disagree with what the dispatcher does. |
   | `VendorDescriptor` | `crates/core/src/vendor.rs` | Display names, MCP paths, environment prefixes. FerroDeck never receives it. |
 
-* **A closed enum carries vendor identity.** `VendorRoute` (`crates/wire/src/identity.rs`) has one variant for each vendor. It is saved in `routes.json` and matched in about 280 places in Wire, the Hub and the CLI.
+* **A closed enum carries vendor identity.** `VendorRoute` (`crates/wire/src/identity.rs`) has one variant for each vendor. It is saved in `routes.json`. `git grep VendorRoute -- crates` finds it on 1,043 lines, tests included. 835 of those lines name a variant (`VendorRoute::Claude` and the others). Outside separate test files, Wire has 507 such lines, the Hub 184 and the CLI 86. Those figures still include test modules inside source files.
 * **Vendor logic outside any adapter** (approximate lines of production code):
 
   | Area | Vendor-specific content | Lines |
@@ -122,7 +122,8 @@ All contracts are in `ferrohost-contracts`. That crate depends on no FerroLoop c
 * `fl` stays one binary. The host still runs as `fl host serve`, and supervisors still start the same binary again.
 * **A vendor fix** is one FerroHost PR, then one small FerroLoop PR that moves the pinned commit. If the host crate did not change, the deployment restarts the Hub and Wire only, as deployment 5 did. Seats keep running.
 * **Build identity** records both commits. The build stamp adds `FERROHOST_COMMIT`. `HostBuildInfo`, the install receipt and Doctor's `G7.release-identity` check include it. A FerroHost commit that is not the pinned one is `warn`.
-* **Installer.** `fl install --from-git` builds offline. The installer adds FerroHost's pinned source to its build tree (from a local mirror or `cargo vendor`), and the offline build continues to work.
+* **Installer.** `fl install --from-git` extracts the reviewed commit from local git objects and builds it offline with `--locked`. It creates each submodule path as an empty directory (`crates/install/src/git.rs`), so a submodule would not work. For the pinned dependency, the installer also needs FerroHost's source at the pinned commit. It gets it from a local FerroHost clone that the installer fetches before the offline step, and it checks that the commit matches the one in `Cargo.lock`. `cargo vendor` into the build tree is the fallback.
+* **Access to the FerroHost repository.** FerroLoop is public. If FerroHost is public too (D7), builds, CI and the installer fetch it without credentials. If it is private, every fetch needs a credential: the machine account's token through a git credential helper (with `CARGO_NET_GIT_FETCH_WITH_CLI=true`) on the build host, and a deploy key or token secret in FerroLoop CI. Outside adopters could then not build FerroLoop.
 * **Versions.** `ferrohost-contracts` uses semantic versions. A change that breaks a contract is a major version. The host protocol keeps its own major and minor handshake and feature bits.
 * **CI in both directions.**
   * FerroHost CI runs each adapter's tests alone, the conformance suite, and the macOS and Windows host jobs that live in FerroLoop today.
@@ -171,6 +172,7 @@ Phases 1 to 3 change shared files (dispatcher, identity, lifecycle). Each one ne
 | D4 | Separate in the repository first and split last, or split first | Separate first, split last (section 8) |
 | D5 | Locally hosted models: one `local` adapter with a module for each engine, or one adapter for each engine | One `local` adapter. Ollama, Lemonade and OpenAI-compatible servers share most of their API. |
 | D6 | Crate names | `ferrohost-contracts`, `ferrohost-<vendor>`, `ferrohost-adapters`; `fl-host` and `fl-host-proto` keep their names |
+| D7 | FerroHost visibility | Public, like FerroLoop. A private FerroHost needs credentials in every build and blocks outside adopters (section 6). |
 
 ## 10. Related
 
