@@ -3,8 +3,8 @@
 //! Consolidates Codex host launch preparation (`--yolo --remote unix://`, plain model IDs,
 //! `model_reasoning_effort` config overrides, omitting `AGENT_PERSONA` for the shared
 //! `codex app-server`), single `codex app-server` Unix WebSocket (RFC 6455) JSON-RPC control
-//! socket writer (`submit_turn`, `steer_turn`, `cancel_turn`), and native `thread/archive`
-//! teardown scoped strictly to the owned `thread_id`.
+//! socket writer ([`submit_codex_turn`], [`steer_codex_turn`], [`interrupt_codex_turn`]), and
+//! native `thread/archive` teardown scoped strictly to the owned `thread_id`.
 //!
 //! Zero `codex exec resume` fallback, zero raw `state_5.sqlite` `UPDATE` statements, and zero
 //! lock-file deletions occur in this adapter.
@@ -26,12 +26,10 @@ use base64::Engine;
 #[cfg(unix)]
 use base64::engine::general_purpose::STANDARD as BASE64;
 use fl_core::vendor_adapter::{
-    AdapterIdentityBinding, AdapterReadiness, AttachOrResumeOutcome, AttachOrResumeRequest,
-    ConfigEffectiveScope, LaunchPrerequisiteRefusal, LaunchSignInIssue, NormalizedSessionTurn,
-    TeardownOutcome, TeardownTarget, TranscriptNormalizeReport, TurnDeliveryOutcome,
-    TurnDeliveryRequest, VendorAdapterError, VendorConfigSpec, VendorDaemonLaunchEvidence,
-    VendorDoctorContext, VendorHostAdapter, VendorInstalledVersion, VendorLaunchPlan,
-    VendorLaunchRequest, VendorRuntimeFacts, VendorStartupPromptRule, VendorUpdateStatus,
+    AdapterReadiness, ConfigEffectiveScope, LaunchPrerequisiteRefusal, LaunchSignInIssue,
+    TeardownOutcome, TeardownTarget, TurnDeliveryOutcome, VendorAdapterError, VendorConfigSpec,
+    VendorDaemonLaunchEvidence, VendorDoctorContext, VendorHostAdapter, VendorInstalledVersion,
+    VendorLaunchPlan, VendorLaunchRequest, VendorRuntimeFacts, VendorUpdateStatus,
 };
 #[cfg(unix)]
 use ring::rand::{SecureRandom, SystemRandom};
@@ -95,9 +93,6 @@ const OP_CLOSE: u8 = 0x8;
 const OP_PING: u8 = 0x9;
 #[cfg(unix)]
 const OP_PONG: u8 = 0xA;
-
-/// Supported reasoning effort tokens for Codex (`-c model_reasoning_effort="<level>"`).
-pub const CODEX_SUPPORTED_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
 
 /// Concrete [`VendorHostAdapter`] for OpenAI Codex (`codex`).
 #[derive(Debug, Clone)]
@@ -703,155 +698,7 @@ impl VendorHostAdapter for CodexHostAdapter {
             env: build_codex_launch_env(request.home_dir.as_deref()),
             cwd: request.cwd.clone(),
             remote_control: request.remote_control,
-            startup_rules: vec![VendorStartupPromptRule::new(
-                "positional_prompt",
-                "",
-                false,
-                "Codex accepts the initial prompt as its trailing positional argument",
-            )],
         })
-    }
-
-    fn attach_or_resume(
-        &self,
-        request: &AttachOrResumeRequest,
-    ) -> Result<AttachOrResumeOutcome, VendorAdapterError> {
-        let thread_id = request.vendor_session_id.trim();
-        if thread_id.is_empty() {
-            return Err(VendorAdapterError::MissingSessionIdentity {
-                vendor: "codex".into(),
-                reason: "thread_id must not be empty".into(),
-            });
-        }
-        let sock = self
-            .resolve_control_socket_path(
-                request.control_endpoint.as_deref(),
-                request.home_dir.as_deref(),
-            )
-            .map_err(|reason| VendorAdapterError::Transport {
-                vendor: "codex".into(),
-                reason,
-            })?;
-        match probe_codex_thread_readiness(&sock, thread_id, self.rpc_timeout) {
-            Ok(readiness) => Ok(AttachOrResumeOutcome::Attached {
-                vendor_session_id: thread_id.to_string(),
-                readiness,
-            }),
-            Err(reason) => Ok(AttachOrResumeOutcome::Rejected { reason }),
-        }
-    }
-
-    fn probe_readiness(
-        &self,
-        _binding: &AdapterIdentityBinding,
-        vendor_session_id: Option<&str>,
-        control_endpoint: Option<&str>,
-    ) -> Result<AdapterReadiness, VendorAdapterError> {
-        let Some(thread_id) = vendor_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(AdapterReadiness::Unknown);
-        };
-        let sock = self
-            .resolve_control_socket_path(control_endpoint, None)
-            .map_err(|reason| VendorAdapterError::Transport {
-                vendor: "codex".into(),
-                reason,
-            })?;
-        probe_codex_thread_readiness(&sock, thread_id, self.rpc_timeout).map_err(|reason| {
-            VendorAdapterError::Transport {
-                vendor: "codex".into(),
-                reason,
-            }
-        })
-    }
-
-    fn submit_turn(&self, request: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-        if request.binding.generation != request.expected_generation {
-            return TurnDeliveryOutcome::Rejected {
-                reason: format!(
-                    "generation mismatch: binding={} expected={}",
-                    request.binding.generation, request.expected_generation
-                ),
-            };
-        }
-        let thread_id = request.vendor_session_id.trim();
-        if thread_id.is_empty() {
-            return TurnDeliveryOutcome::Rejected {
-                reason: "Codex submit_turn requires a non-empty thread_id".into(),
-            };
-        }
-        let sock = match self.resolve_control_socket_path(
-            request.control_endpoint.as_deref(),
-            request.home_dir.as_deref(),
-        ) {
-            Ok(sock) => sock,
-            Err(reason) => return TurnDeliveryOutcome::Rejected { reason },
-        };
-        submit_codex_turn(&sock, thread_id, &request.text, self.rpc_timeout)
-    }
-
-    fn steer_turn(&self, request: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-        if request.binding.generation != request.expected_generation {
-            return TurnDeliveryOutcome::Rejected {
-                reason: format!(
-                    "generation mismatch: binding={} expected={}",
-                    request.binding.generation, request.expected_generation
-                ),
-            };
-        }
-        let thread_id = request.vendor_session_id.trim();
-        if thread_id.is_empty() {
-            return TurnDeliveryOutcome::Rejected {
-                reason: "Codex steer_turn requires a non-empty thread_id".into(),
-            };
-        }
-        let sock = match self.resolve_control_socket_path(
-            request.control_endpoint.as_deref(),
-            request.home_dir.as_deref(),
-        ) {
-            Ok(sock) => sock,
-            Err(reason) => return TurnDeliveryOutcome::Rejected { reason },
-        };
-        steer_codex_turn(
-            &sock,
-            thread_id,
-            request.vendor_turn_id.as_deref(),
-            &request.text,
-            self.rpc_timeout,
-        )
-    }
-
-    fn cancel_turn(&self, request: &TurnDeliveryRequest) -> TurnDeliveryOutcome {
-        if request.binding.generation != request.expected_generation {
-            return TurnDeliveryOutcome::Rejected {
-                reason: format!(
-                    "generation mismatch: binding={} expected={}",
-                    request.binding.generation, request.expected_generation
-                ),
-            };
-        }
-        let thread_id = request.vendor_session_id.trim();
-        if thread_id.is_empty() {
-            return TurnDeliveryOutcome::Rejected {
-                reason: "Codex cancel_turn requires a non-empty thread_id".into(),
-            };
-        }
-        let sock = match self.resolve_control_socket_path(
-            request.control_endpoint.as_deref(),
-            request.home_dir.as_deref(),
-        ) {
-            Ok(sock) => sock,
-            Err(reason) => return TurnDeliveryOutcome::Rejected { reason },
-        };
-        interrupt_codex_turn(
-            &sock,
-            thread_id,
-            request.vendor_turn_id.as_deref(),
-            self.rpc_timeout,
-        )
-    }
-
-    fn supported_thinking_efforts(&self) -> &[&str] {
-        CODEX_SUPPORTED_EFFORTS
     }
 
     fn validate_config(
@@ -890,76 +737,6 @@ impl VendorHostAdapter for CodexHostAdapter {
         })
     }
 
-    fn normalize_transcript(
-        &self,
-        raw_payload: &str,
-        after_cursor: Option<&str>,
-    ) -> Result<TranscriptNormalizeReport, VendorAdapterError> {
-        let mut turns = Vec::new();
-        let mut past_cursor = after_cursor.is_none();
-        let mut last_cursor = None;
-
-        for (idx, line) in raw_payload.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let cursor = format!("line:{}", idx + 1);
-            if !past_cursor {
-                if Some(cursor.as_str()) == after_cursor {
-                    past_cursor = true;
-                }
-                continue;
-            }
-            let val: Value =
-                serde_json::from_str(trimmed).map_err(|e| VendorAdapterError::Protocol {
-                    vendor: "codex".into(),
-                    reason: format!("malformed Codex transcript JSONL at {cursor}: {e}"),
-                })?;
-            let role = val
-                .get("role")
-                .and_then(Value::as_str)
-                .or_else(|| val.pointer("/payload/role").and_then(Value::as_str))
-                .or_else(|| val.pointer("/message/role").and_then(Value::as_str))
-                .unwrap_or("assistant")
-                .to_string();
-            let content = val
-                .get("content")
-                .and_then(Value::as_str)
-                .or_else(|| val.pointer("/payload/text").and_then(Value::as_str))
-                .or_else(|| val.pointer("/message/content").and_then(Value::as_str))
-                .unwrap_or_default()
-                .to_string();
-            let turn_id = val
-                .get("id")
-                .and_then(Value::as_str)
-                .or_else(|| val.get("turnId").and_then(Value::as_str))
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("codex-turn-{}", idx + 1));
-            last_cursor = Some(cursor.clone());
-            turns.push(NormalizedSessionTurn {
-                turn_id,
-                role,
-                content,
-                source_cursor: cursor,
-            });
-        }
-
-        Ok(TranscriptNormalizeReport {
-            schema_version: 1,
-            turns,
-            next_cursor: last_cursor,
-        })
-    }
-
-    fn stop(&self, _target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-        Ok(TeardownOutcome::Completed)
-    }
-
-    fn detach(&self, _target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-        Ok(TeardownOutcome::Completed)
-    }
-
     fn archive(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
         let thread_id = target
             .vendor_session_id
@@ -980,13 +757,6 @@ impl VendorHostAdapter for CodexHostAdapter {
                 reason,
             })?;
         archive_codex_thread(&sock, thread_id, self.rpc_timeout)
-    }
-
-    fn delete(&self, _target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-        Ok(TeardownOutcome::Unsupported {
-            reason: "Codex sessions use native `thread/archive` teardown rather than hard deletion"
-                .into(),
-        })
     }
 }
 
@@ -2472,6 +2242,7 @@ fn decode_server_frame(buf: &[u8]) -> Result<Option<(Frame, usize)>, String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use fl_core::vendor_adapter::AdapterIdentityBinding;
     use std::os::unix::net::UnixListener;
     use std::thread::JoinHandle;
     use tempfile::TempDir;
@@ -2814,7 +2585,7 @@ mod tests {
     }
 
     #[test]
-    fn submit_turn_preflights_idle_thread_and_starts_turn() {
+    fn submit_codex_turn_preflights_idle_thread_and_starts_turn() {
         let tmp = TempDir::new().unwrap();
         let (sock, server) = spawn_fake_server(tmp.path(), |c| {
             c.handshake();
@@ -2842,17 +2613,7 @@ mod tests {
             c.drain_until_eof();
         });
 
-        let adapter = CodexHostAdapter::new();
-        let outcome = adapter.submit_turn(&TurnDeliveryRequest {
-            binding: sample_binding(),
-            message_id: "msg-1".into(),
-            vendor_session_id: "thread-42".into(),
-            vendor_turn_id: None,
-            expected_generation: 3,
-            text: "run tests".into(),
-            control_endpoint: Some(sock.to_string_lossy().into_owned()),
-            home_dir: None,
-        });
+        let outcome = submit_codex_turn(&sock, "thread-42", "run tests", CODEX_RPC_TIMEOUT);
         assert_eq!(
             outcome,
             TurnDeliveryOutcome::Accepted {
@@ -2864,7 +2625,7 @@ mod tests {
     }
 
     #[test]
-    fn submit_turn_returns_outcome_unknown_when_socket_closes_after_write() {
+    fn submit_codex_turn_returns_outcome_unknown_when_socket_closes_after_write() {
         let tmp = TempDir::new().unwrap();
         let (sock, server) = spawn_fake_server(tmp.path(), |c| {
             c.handshake();
@@ -2880,17 +2641,7 @@ mod tests {
             assert_eq!(start_req["method"], "turn/start");
         });
 
-        let adapter = CodexHostAdapter::new();
-        let outcome = adapter.submit_turn(&TurnDeliveryRequest {
-            binding: sample_binding(),
-            message_id: "msg-2".into(),
-            vendor_session_id: "thread-42".into(),
-            vendor_turn_id: None,
-            expected_generation: 3,
-            text: "ambiguous turn".into(),
-            control_endpoint: Some(sock.to_string_lossy().into_owned()),
-            home_dir: None,
-        });
+        let outcome = submit_codex_turn(&sock, "thread-42", "ambiguous turn", CODEX_RPC_TIMEOUT);
         assert!(
             matches!(
                 outcome,
@@ -2902,7 +2653,7 @@ mod tests {
     }
 
     #[test]
-    fn steer_turn_enforces_expected_turn_id_and_handles_protocol_rejection() {
+    fn steer_codex_turn_enforces_expected_turn_id_and_handles_protocol_rejection() {
         let tmp = TempDir::new().unwrap();
         let (sock, server) = spawn_fake_server(tmp.path(), |c| {
             c.handshake();
@@ -2922,17 +2673,13 @@ mod tests {
             c.drain_until_eof();
         });
 
-        let adapter = CodexHostAdapter::new();
-        let outcome = adapter.steer_turn(&TurnDeliveryRequest {
-            binding: sample_binding(),
-            message_id: "msg-3".into(),
-            vendor_session_id: "thread-9".into(),
-            vendor_turn_id: Some("turn-7".into()),
-            expected_generation: 3,
-            text: "steer input".into(),
-            control_endpoint: Some(sock.to_string_lossy().into_owned()),
-            home_dir: None,
-        });
+        let outcome = steer_codex_turn(
+            &sock,
+            "thread-9",
+            Some("turn-7"),
+            "steer input",
+            CODEX_RPC_TIMEOUT,
+        );
         assert_eq!(
             outcome,
             TurnDeliveryOutcome::Accepted {
@@ -2955,16 +2702,13 @@ mod tests {
             c.send_text(r#"{"id":3,"result":{"data":[{"id":"turn-8","status":"inProgress"}]}}"#);
             c.drain_until_eof();
         });
-        let mismatch = adapter.steer_turn(&TurnDeliveryRequest {
-            binding: sample_binding(),
-            message_id: "msg-4".into(),
-            vendor_session_id: "thread-9".into(),
-            vendor_turn_id: Some("turn-7".into()),
-            expected_generation: 3,
-            text: "steer input".into(),
-            control_endpoint: Some(sock_mismatch.to_string_lossy().into_owned()),
-            home_dir: None,
-        });
+        let mismatch = steer_codex_turn(
+            &sock_mismatch,
+            "thread-9",
+            Some("turn-7"),
+            "steer input",
+            CODEX_RPC_TIMEOUT,
+        );
         assert!(
             mismatch.is_rejected(),
             "expected Rejected, got {mismatch:?}"

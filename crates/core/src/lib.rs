@@ -222,13 +222,12 @@ pub use vendor::{
     ensure_vendor_registered, lookup_vendor, register_vendor, validate_api_base_url,
 };
 pub use vendor_adapter::{
-    AdapterIdentityBinding, AdapterReadiness, AttachOrResumeOutcome, AttachOrResumeRequest,
-    ConfigEffectiveScope, LaunchPrerequisiteRefusal, LaunchSignInIssue, NormalizedSessionTurn,
-    PostCompactionContext, RuntimePort, TeardownOutcome, TeardownTarget, TranscriptNormalizeReport,
-    TurnDeliveryOutcome, TurnDeliveryRequest, VendorAdapterError, VendorConfigSpec,
+    AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, ConfigEffectiveScope,
+    LaunchPrerequisiteRefusal, LaunchSignInIssue, PostCompactionContext, RuntimePort,
+    TeardownOutcome, TeardownTarget, TurnDeliveryOutcome, VendorAdapterError, VendorConfigSpec,
     VendorDoctorContext, VendorDoctorFacts, VendorHostAdapter, VendorHostAdapterRegistry,
     VendorInstalledVersion, VendorLaunchPlan, VendorLaunchRequest, VendorRuntimeFacts,
-    VendorStartupPromptRule, VendorUpdateStatus, VendorVersionAdapter, VendorVersionRegistry,
+    VendorUpdateStatus, VendorVersionAdapter, VendorVersionRegistry,
 };
 pub use verdict::{FailReason, Population, Verdict};
 pub use workflow::{

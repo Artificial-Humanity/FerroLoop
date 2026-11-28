@@ -27,11 +27,6 @@ pub fn default_vendor_host_adapter_registry() -> VendorHostAdapterRegistry {
     registry
 }
 
-/// Alias for [`default_vendor_host_adapter_registry`].
-pub fn default_vendor_adapter_registry() -> VendorHostAdapterRegistry {
-    default_vendor_host_adapter_registry()
-}
-
 /// Compose the version adapters separately from the hosted session operation adapters.
 pub fn default_vendor_version_registry() -> VendorVersionRegistry {
     let mut registry = VendorVersionRegistry::default();

@@ -1965,16 +1965,49 @@ mod tests {
     #[test]
     fn composed_vendor_host_adapters_contains_codex_and_claude() {
         let reg = composed_vendor_host_adapters();
-        assert_eq!(
-            reg.vendor_ids(),
-            vec!["claude".to_string(), "codex".to_string()]
-        );
         let codex = reg.lookup("codex").expect("codex host adapter composed");
         assert_eq!(codex.vendor_id(), "codex");
         assert_eq!(codex.default_binary(), "codex");
         let claude = reg.lookup("claude").expect("claude host adapter composed");
         assert_eq!(claude.vendor_id(), "claude");
         assert_eq!(claude.default_binary(), "claude");
+
+        // The composed registry holds only claude and codex: every other vendor id known to
+        // the workspace (built-in vendor descriptors, wire identity ids and aliases) is absent.
+        let mut others: Vec<String> = [
+            "antigravity",
+            "agy",
+            "grok",
+            "muse",
+            "lemonade",
+            "ollama",
+            "host_cli",
+            "webhook",
+            "anthropic-api",
+            "openai-api",
+            "gemini-api",
+            "xai-api",
+            "openrouter-api",
+            "kimi-api",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        others.extend(
+            fl_core::vendor::VendorRegistry::with_builtins()
+                .list()
+                .into_iter()
+                .map(|v| v.id),
+        );
+        for id in others {
+            if id == "claude" || id == "codex" {
+                continue;
+            }
+            assert!(
+                reg.lookup(&id).is_none(),
+                "composed registry must not hold a host adapter for `{id}`"
+            );
+        }
     }
 
     #[cfg(unix)]
