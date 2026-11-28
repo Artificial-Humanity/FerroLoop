@@ -6664,7 +6664,11 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
             continue;
         }
 
-        if !has_crates_or_ui || rel.starts_with("crates/") || rel.starts_with("ui/") {
+        if !has_crates_or_ui
+            || rel.starts_with("crates/")
+            || rel.starts_with("ferrohost/")
+            || rel.starts_with("ui/")
+        {
             repo_files.push(rel.clone());
         }
 

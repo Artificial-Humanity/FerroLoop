@@ -115,6 +115,14 @@ package = "fl-vendor-adapters"
 paths = ["crates/vendor-adapters/**"]
 
 [[components]]
+id = "ferrohost_contracts"
+title = "FerroHost Contracts"
+kind = "crate"
+description = "Vendor adapter contracts and their data types; depends on no FerroLoop crate"
+package = "ferrohost-contracts"
+paths = ["ferrohost/contracts/**"]
+
+[[components]]
 id = "fl_cli"
 title = "FerroLoop CLI"
 kind = "crate"

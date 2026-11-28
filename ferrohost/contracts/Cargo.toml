@@ -1,0 +1,12 @@
+[package]
+name = "ferrohost-contracts"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Vendor adapter contracts for FerroHost; depends on no FerroLoop crate"
+
+# No dependencies yet. Only serde, thiserror and semver are allowed here: this crate must never
+# depend on an `fl-*` or another `ferrohost-*` package (fl-core `check_contracts_isolation`).
+[dependencies]
