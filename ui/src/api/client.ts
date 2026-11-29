@@ -74,6 +74,8 @@ import {
   type StateEntryResponse,
   type StateSearchResponse,
   type UpsertStateEntryInput,
+  type VendorCatalogResponse,
+  type VendorSummary,
   type WireAckRequest,
   type WireAckResponse,
   type WireInboxItem,
@@ -116,6 +118,7 @@ import {
   type WatchThresholdOverrides,
 } from "../types/api";
 import { canAttachTokenTo, isSafeLinkUrl } from "../lib/safeUrl";
+import { canonicalVendorId, parseVendorCatalogResponse, parseVendorsResponse } from "./vendors";
 import { getActiveTimeZone, normalizeTimeZone } from "../lib/datetime";
 
 function isAutoApproval(val: unknown): val is AutoApproval {
@@ -849,6 +852,27 @@ export class ProjectDeleteConflictError extends HubApiError {
   }
 }
 
+/** Listeners told when any `HubApiClient` changes its session token (login, pairing, logout). */
+const tokenListeners = new Set<() => void>();
+
+/**
+ * Call `listener` after any `HubApiClient` changes its session token to a different value.
+ * Returns the function that removes it. Per-principal caches (the vendor hooks) use this to
+ * fetch again as the new principal.
+ */
+export function subscribeToTokenChanges(listener: () => void): () => void {
+  tokenListeners.add(listener);
+  return () => {
+    tokenListeners.delete(listener);
+  };
+}
+
+/**
+ * The next `HubApiClient` instance id. Principal keys are built from a client id and that client's
+ * token generation, so nothing at module level ever holds a token, its hash or a reference to it.
+ */
+let nextClientId = 1;
+
 export interface HubApiClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
@@ -860,11 +884,21 @@ export class HubApiClient {
   private readonly fetchImpl: typeof fetch;
   private readonly storageKey: string;
   private memoryToken: string | null = null;
+  /** This instance's id, unique in the page; part of its principal key. */
+  private readonly clientId: number;
+  /**
+   * The token this client last saw, through `getPrincipalKey()` or its own `setToken()`. Only
+   * this instance holds it, as it holds `memoryToken`; nothing at module level keeps a token.
+   */
+  private lastSeenToken: string | null = null;
+  /** Goes up by one each time this client sees a different token; part of its principal key. */
+  private tokenGeneration = 0;
 
   constructor(options: HubApiClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? ((...args) => globalThis.fetch(...args));
     this.storageKey = options.storageKey ?? DEFAULT_TOKEN_STORAGE_KEY;
+    this.clientId = nextClientId++;
     this.memoryToken = this.readStoredToken();
   }
 
@@ -889,8 +923,35 @@ export class HubApiClient {
     return this.memoryToken ?? this.readStoredToken();
   }
 
+  /** Record `token` as the one this client sends now; a different token starts a new generation. */
+  private observeToken(token: string | null): void {
+    if (token !== this.lastSeenToken) {
+      this.lastSeenToken = token;
+      this.tokenGeneration += 1;
+    }
+  }
+
+  /**
+   * An opaque key for the credential this client sends now: `anonymous` without a token, else
+   * `client-<id>:gen-<n>`. It reads the token as `getToken()` does, so a token that another client
+   * stored or removed shows here too. It changes when the token changes, stays the same when the
+   * same token is set again, and is never the token or derived from it. Cache answers that depend
+   * on the principal under it.
+   *
+   * Two client instances never share a key, even when they hold the same token (for example, both
+   * read the same stored token): they do not share cached answers. That costs a fetch, never
+   * correctness.
+   */
+  public getPrincipalKey(): string {
+    const token = this.getToken();
+    this.observeToken(token);
+    if (token === null) return "anonymous";
+    return `client-${this.clientId}:gen-${this.tokenGeneration}`;
+  }
+
   public setToken(token: string | null): void {
     const clean = token && token.trim().length > 0 ? token.trim() : null;
+    const before = this.getToken();
     this.memoryToken = clean;
     try {
       if (typeof window !== "undefined" && window.localStorage) {
@@ -902,6 +963,23 @@ export class HubApiClient {
       }
     } catch {
       // Ignore storage errors.
+    }
+    // The key follows the token this client sends now. If removing the stored token failed, that
+    // is still the stored token, so the key and the listeners see no change.
+    const after = this.getToken();
+    if (after !== before) {
+      // Seen here too, so a logout and a login of the same token between two key reads still
+      // gives a new key.
+      this.observeToken(after);
+      // The token is already stored: a listener that throws must not fail the login or logout
+      // that called this, nor stop the listeners after it.
+      for (const listener of [...tokenListeners]) {
+        try {
+          listener();
+        } catch (error) {
+          console.error("A session token change listener failed", error);
+        }
+      }
     }
   }
 
@@ -1034,6 +1112,38 @@ export class HubApiClient {
 
   public async deleteRole(slug: string): Promise<{ deleted: boolean; slug: string }> {
     return this.request(`/api/v1/roles/${encodeURIComponent(slug)}`, { method: "DELETE" });
+  }
+
+  /**
+   * The vendors whose catalogs the Hub serves, in the Hub's order (by id). Throws
+   * `MalformedVendorResponseError` when the body does not match the contract.
+   */
+  public async getVendors(): Promise<VendorSummary[]> {
+    return parseVendorsResponse(await this.request<unknown>("/api/v1/vendors")).vendors;
+  }
+
+  /**
+   * One vendor's catalog. A 200 answer can still be `stale` or carry an adapter `error`; a
+   * non-2xx answer throws `HubApiError` with the Hub's string `error`. `refresh` makes the Hub
+   * call the adapter now and is Owner-only on the Hub: a Peer gets `HubApiError` 403.
+   *
+   * The request uses the canonical id (`canonicalVendorId`). An id that is empty after the trim,
+   * or is `.` or `..`, throws before any request. An answer for another vendor id is malformed.
+   */
+  public async getVendorCatalog(
+    vendorId: string,
+    options: { refresh?: boolean } = {},
+  ): Promise<VendorCatalogResponse> {
+    const id = canonicalVendorId(vendorId);
+    if (!id) throw new Error("A vendor id is required");
+    // `encodeURIComponent` leaves dots alone, so `..` would become a dot segment that the URL
+    // parser removes, and this request, with its token, would go to another path.
+    if (id === "." || id === "..") throw new Error(`\`${id}\` is not a vendor id`);
+    const query = options.refresh ? "?refresh=1" : "";
+    return parseVendorCatalogResponse(
+      await this.request<unknown>(`/api/v1/vendors/${encodeURIComponent(id)}/catalog${query}`),
+      id,
+    );
   }
 
   public async recastAgent(
