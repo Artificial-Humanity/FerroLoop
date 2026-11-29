@@ -13,7 +13,7 @@
 //! | `context_limit`, the first positive one for the id | `context_window` |
 //!
 //! **Merging.** Files are read in name order and rows in file order; when several rows name the
-//! same model the first wins and supplies the label, efforts and default flag. The context
+//! same model (same trimmed id, compared case-sensitively) the first wins and supplies the label, efforts and default flag. The context
 //! window is the first positive `context_limit` among the visible rows for that id, so a later
 //! row (in the same file or a later one) fills it when the winning row has none. This matches
 //! the Hub's lookup (`muse_catalog_context_limit` in `crates/hub/src/discovery.rs`), except that
@@ -26,6 +26,21 @@
 //! `"visible"` (as Codex rows need `"list"`), and the owner hides every `assetgen-*` and
 //! `*-contributor` id even when visible. `roles` is not read: the Hub does not use it and every
 //! observed row has an empty list.
+//!
+//! **Id matching.** Ids are trimmed before any check. The owner hide rule ignores ASCII case
+//! (`ASSETGEN-x` and `x-Contributor` are hidden too) and needs the dash (`assetgen1`,
+//! `assetgen` and `muse-contributor-x` stay visible). Duplicate detection is case-sensitive:
+//! `Muse-A` and `muse-a` are two models.
+//!
+//! **Context limits.** A `context_limit` above 2^53 − 1
+//! ([`MAX_JSON_SAFE_INTEGER`](fl_core::vendor_adapter::MAX_JSON_SAFE_INTEGER)) is left out
+//! and counted in [`ParseReport::invalid_context_windows`], although the Hub accepts any positive
+//! `u64`; the catalog contract allows only JSON-safe integers.
+//!
+//! **Input size.** The parser holds every file and its parsed JSON in memory, and
+//! [`ParseReport::skipped_rows`] grows with the input, so callers MUST cap each file before
+//! parsing (the Hub caps model files at 1 MiB, `MODEL_FILE_MAX_BYTES` in
+//! `crates/hub/src/discovery.rs`). A synthetic 165 MB file of 1M rows peaked at 2.8 GB RSS.
 //!
 //! **Efforts.** Muse lists variants alphabetically, so known tiers are put in the CLI's order
 //! (`MUSE_REASONING_EFFORTS` in `crates/wire/src/vendor_adapter.rs`: none, minimal, low, medium,
@@ -149,9 +164,20 @@ fn file_rows(bytes: &[u8]) -> Result<Vec<Value>, ParseError> {
     }
 }
 
-/// Ids the owner hides: image and asset generators, and contributor variants.
+/// Ids the owner hides: image and asset generators (`assetgen-` prefix) and contributor variants
+/// (`-contributor` suffix). `id` is already trimmed; the match ignores ASCII case.
 fn is_hidden_id(id: &str) -> bool {
-    id.starts_with("assetgen-") || id.ends_with("-contributor")
+    const PREFIX: &str = "assetgen-";
+    const SUFFIX: &str = "-contributor";
+    let bytes = id.as_bytes();
+    let starts = bytes
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX.as_bytes()));
+    let ends = bytes
+        .len()
+        .checked_sub(SUFFIX.len())
+        .is_some_and(|at| bytes[at..].eq_ignore_ascii_case(SUFFIX.as_bytes()));
+    starts || ends
 }
 
 /// The effort candidates of `reasoning_effort_variants` (`[{"tier": …}]` or bare strings) in
@@ -294,6 +320,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn owner_hide_rule_needs_the_dash_and_ignores_ascii_case() {
+        let ids = [
+            // Hidden: the exact prefix or suffix, in any ASCII case, after trimming.
+            "assetgen-foo",
+            "Assetgen-x",
+            "ASSETGEN-y",
+            " assetgen-padded ",
+            "foo-contributor",
+            "X-Contributor",
+            "bar-CONTRIBUTOR ",
+            // Visible near misses: no dash, the word elsewhere, or the bare word.
+            "assetgenx-1",
+            "assetgen1",
+            "assetgen",
+            "muse-contributor-alpha",
+            "contributor",
+            "contributor-x",
+            "fooassetgen-1",
+            "foocontributor",
+        ];
+        let rows: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"model_id": id, "visibility": "visible"}))
+            .collect();
+        let bytes = json!({ "rows": rows }).to_string();
+        let parsed = parse_muse_catalog_files(&[("a.json", bytes.as_bytes())]).unwrap();
+        let visible: Vec<&str> = parsed.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            visible,
+            [
+                "assetgenx-1",
+                "assetgen1",
+                "assetgen",
+                "muse-contributor-alpha",
+                "contributor",
+                "contributor-x",
+                "fooassetgen-1",
+                "foocontributor",
+            ]
+        );
+        assert_eq!(parsed.report.hidden_rows, 7);
+        assert!(parsed.report.skipped_rows.is_empty());
+    }
+
+    #[test]
+    fn duplicate_ids_match_after_trimming_and_by_case() {
+        let bytes = json!({"rows": [
+            {"model_id": "Muse-A", "visibility": "visible"},
+            {"model_id": " Muse-A ", "visibility": "visible"},
+            {"model_id": "muse-a", "visibility": "visible"},
+        ]})
+        .to_string();
+        let parsed = parse_muse_catalog_files(&[("a.json", bytes.as_bytes())]).unwrap();
+        let ids: Vec<&str> = parsed.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["Muse-A", "muse-a"]);
+        assert_eq!(
+            parsed.report.skipped_rows,
+            vec![SkippedRow {
+                file: Some("a.json".into()),
+                index: 1,
+                reason: SkipReason::DuplicateId("Muse-A".into()),
+            }]
+        );
     }
 
     #[test]

@@ -20,6 +20,14 @@
 //! rows whose `visibility` is exactly `"list"` are offered; `"hide"`, any other value, or no
 //! value hides the row. Like the Hub, the slug is trimmed and a blank slug drops the row.
 //!
+//! **Id matching.** Slugs are trimmed before the duplicate check; the check is case-sensitive
+//! (`GPT-x` and `gpt-x` are two models), and the first listed row wins.
+//!
+//! **Input size.** The parser holds the whole file and its parsed JSON in memory, and
+//! [`ParseReport::skipped_rows`] grows with the input, so callers MUST cap the file size before
+//! parsing (the Hub caps model files at 1 MiB, `MODEL_FILE_MAX_BYTES` in
+//! `crates/hub/src/discovery.rs`). A synthetic 165 MB file of 1M rows peaked at 2.8 GB RSS.
+//!
 //! **No default model.** The cache has no default marker (its `priority` field only restates
 //! the order), and Codex takes its default from `config.toml` or its own build, so no row is
 //! `is_default`; the catalog contract then lets the vendor pick.

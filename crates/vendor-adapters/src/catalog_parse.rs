@@ -6,6 +6,14 @@
 //! [`ParseReport`], so one odd row does not hide the rest of the cache. Only a file that is not
 //! JSON, or whose top level has the wrong shape, is a [`ParseError`].
 //!
+//! **Input size.** The parsers keep no size limit of their own: they hold the whole input and
+//! its parsed JSON in memory, and [`ParseReport::skipped_rows`] grows with the input. Callers
+//! MUST cap the input size before parsing (the Hub caps model files at 1 MiB,
+//! `MODEL_FILE_MAX_BYTES` in `crates/hub/src/discovery.rs`). A synthetic 165 MB file of 1M rows
+//! peaked at 2.8 GB RSS.
+//!
+//! **Ids.** [`row_id`] trims ids, and [`ModelList`] compares the trimmed ids case-sensitively.
+//!
 //! Every list a parser returns passes [`fl_core::vendor_adapter::VendorCatalog::validate`]:
 //! ids are trimmed, nonempty, unique and at most [`MAX_ID_BYTES`] long, labels are cut to
 //! [`MAX_LABEL_BYTES`], efforts are capped at [`MAX_EFFORTS_PER_MODEL`] and models at
