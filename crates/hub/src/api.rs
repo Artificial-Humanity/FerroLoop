@@ -8598,8 +8598,9 @@ pub(crate) fn handle_post_session_model_with(
         (None, None, Some(record)) => record.vendor.clone(),
         (None, None, None) => "unknown".to_string(),
     };
-    // The vendor's cached catalog decides for a model it lists, else the vendor's CLI adapter.
-    // Never waits for a catalog adapter call. Checked before anything is saved or sent.
+    // Accepted when the vendor's cached catalog lists it for the model, the vendor's CLI adapter
+    // accepts it, or it is `low`, `medium` or `high` (see [`crate::effort_check`]). Never waits
+    // for a catalog adapter call. Checked before anything is saved or sent.
     let thinking_level = match thinking_level {
         None => None,
         Some(level) => match crate::effort_check::check_effort_for(
@@ -8607,11 +8608,11 @@ pub(crate) fn handle_post_session_model_with(
             &vendor,
             Some(&model),
             &level,
-            crate::effort_check::WithoutCliAdapter::Keep,
+            crate::effort_check::EffortPath::LiveSwitch,
         ) {
             Ok(level) => Some(level),
             Err(e) => {
-                return HttpResponse::json(400, json!({ "error": format!("thinking_level: {e}") }));
+                return HttpResponse::json(400, json!({ "error": format!("thinking_level {e}") }));
             }
         },
     };

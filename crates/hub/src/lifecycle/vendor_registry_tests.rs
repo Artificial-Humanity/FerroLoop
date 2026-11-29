@@ -1066,48 +1066,95 @@ const CATALOG_MODELS: &[(&str, &[&str])] = &[
     ("flat", &[]),
 ];
 
-#[test]
-fn a_cached_catalog_decides_the_spin_up_effort_for_the_models_it_lists() {
-    // This vendor's CLI adapter accepts any plain token.
-    let cache = crate::effort_check::test_cache("claude", CATALOG_MODELS);
-    let check = |model: Option<&str>, level: &str| {
-        SpinUpRequest {
-            model: model.map(Into::into),
-            thinking_level: Some(level.into()),
-            ..req("ada", "claude")
-        }
-        .validate_with(Some(&cache))
-        .map(|v| v.thinking_level)
-    };
-    assert_eq!(
-        check(Some("wide"), " XHIGH ").unwrap().as_deref(),
-        Some("xhigh")
-    );
-    let refused = check(Some("narrow"), "xhigh").unwrap_err();
-    assert!(matches!(refused, LifecycleError::Invalid(_)), "{refused:?}");
-    assert_eq!(
-        refused.to_string(),
-        "thinking_level: `xhigh` is not an effort of model `narrow`; allowed: low, medium, high"
-    );
-    let none = check(Some("flat"), "low").unwrap_err().to_string();
-    assert!(none.ends_with("allowed: none"), "{none}");
-    // A pair the catalog does not know keeps the adapter's answer.
-    assert_eq!(
-        check(Some("opus"), "ultra").unwrap().as_deref(),
-        Some("ultra")
-    );
-    assert_eq!(check(None, "xhigh").unwrap().as_deref(), Some("xhigh"));
-    // Without the cache (a direct CLI spin-up), the adapter decides as before.
-    let direct = SpinUpRequest {
-        model: Some("narrow".into()),
-        thinking_level: Some("xhigh".into()),
-        ..req("ada", "claude")
-    };
-    assert!(direct.validate_with(None).is_ok());
+/// Spin-up validation of `vendor`, `model` and `level` with `cache` as the Hub's catalog cache.
+fn check_with(
+    cache: Option<&crate::vendors_api::CatalogCache>,
+    vendor: &str,
+    model: Option<&str>,
+    level: &str,
+) -> Result<Option<String>, String> {
+    SpinUpRequest {
+        model: model.map(Into::into),
+        thinking_level: Some(level.into()),
+        ..req("ada", vendor)
+    }
+    .validate_with(cache)
+    .map(|v| v.thinking_level)
+    .map_err(|e| e.to_string())
 }
 
 #[test]
-fn spin_up_with_the_hub_cache_refuses_an_effort_the_catalog_does_not_list() {
+fn a_cached_catalog_refuses_no_spin_up_effort_that_the_adapter_accepts() {
+    // Muse's catalog does not list `none` and `ultra`; its CLI adapter accepts them.
+    let muse = crate::effort_check::test_cache(
+        "muse",
+        &[(
+            "muse-spark-1.3",
+            &["minimal", "low", "medium", "high", "xhigh", "max"],
+        )],
+    );
+    // Claude's catalog lists no `xhigh` or `max` for this model; its CLI adapter accepts any
+    // plain token.
+    let claude = crate::effort_check::test_cache(
+        "claude",
+        &[("claude-haiku-4-5", &["low", "medium", "high"])],
+    );
+    for (cache, vendor, model, level) in [
+        (&muse, "muse", "muse-spark-1.3", "none"),
+        (&muse, "muse", "muse-spark-1.3", "ULTRA"),
+        (&claude, "claude", "claude-haiku-4-5", "xhigh"),
+        (&claude, "claude", "claude-haiku-4-5", "max"),
+    ] {
+        let before = check_with(None, vendor, Some(model), level).unwrap();
+        let lower = Some(level.to_ascii_lowercase());
+        assert_eq!(before, lower, "{vendor} {level}");
+        assert_eq!(
+            check_with(Some(cache), vendor, Some(model), level).unwrap(),
+            lower,
+            "{vendor} {level}"
+        );
+    }
+}
+
+#[test]
+fn a_cached_catalog_adds_the_spin_up_efforts_it_lists() {
+    // This CLI adapter takes no effort; the catalog lists five for `wide`.
+    let cache = crate::effort_check::test_cache("grok", CATALOG_MODELS);
+    let adapter_says = "thinking_level: vendor `grok` does not support thinking_level; omit it";
+    assert_eq!(
+        check_with(None, "grok", Some("wide"), "xhigh").unwrap_err(),
+        adapter_says
+    );
+    assert_eq!(
+        check_with(Some(&cache), "grok", Some("wide"), " XHIGH ")
+            .unwrap()
+            .as_deref(),
+        Some("xhigh")
+    );
+    // An effort the catalog does not list for the model, or a model it does not list: the
+    // adapter's refusal, word for word as before.
+    for (model, level) in [
+        (Some("narrow"), "xhigh"),
+        (Some("flat"), "low"),
+        (Some("custom"), "high"),
+        (None, "high"),
+    ] {
+        assert_eq!(
+            check_with(Some(&cache), "grok", model, level).unwrap_err(),
+            adapter_says,
+            "{model:?} {level}"
+        );
+    }
+    // The same for an adapter that refuses one model's other levels.
+    let agy = crate::effort_check::test_cache("antigravity", &[("gpt-oss-120b", &["medium"])]);
+    assert_eq!(
+        check_with(Some(&agy), "antigravity", Some("gpt-oss-120b"), "low").unwrap_err(),
+        "thinking_level: model gpt-oss-120b only runs at thinking_level medium, not `low`"
+    );
+}
+
+#[test]
+fn spin_up_with_the_hub_cache_launches_an_effort_the_catalog_does_not_list() {
     let store = MemStore::default();
     let home = TempDir::new().unwrap();
     let fake = FakeRuntime::default();
@@ -1118,24 +1165,10 @@ fn spin_up_with_the_hub_cache_refuses_an_effort_the_catalog_does_not_list() {
     };
     let narrow = SpinUpRequest {
         model: Some("narrow".into()),
-        thinking_level: Some("max".into()),
-        ..req("ada", "claude")
-    };
-    let err = spin_up(&store, &env, &narrow, "owner", Caller::Owner).unwrap_err();
-    assert_eq!(err.status(), 400, "{err}");
-    assert!(
-        err.to_string().contains("allowed: low, medium, high"),
-        "{err}"
-    );
-    assert!(fake.launches.borrow().is_empty());
-    assert!(list_hosted_sessions(&store).unwrap().is_empty());
-
-    let wide = SpinUpRequest {
-        model: Some("wide".into()),
         thinking_level: Some("MAX".into()),
         ..req("ada", "claude")
     };
-    let out = spin_up(&store, &env, &wide, "owner", Caller::Owner).unwrap();
+    let out = spin_up(&store, &env, &narrow, "owner", Caller::Owner).unwrap();
     assert_eq!(out.thinking_level.as_deref(), Some("max"));
     let launches = fake.launches.borrow();
     let argv = &launches[0].1.as_ref().unwrap().argv;

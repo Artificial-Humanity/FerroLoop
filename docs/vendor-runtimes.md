@@ -112,15 +112,19 @@ The Hub keeps the last good answer for each vendor and returns it at once:
 The adapter reads the Hub's home: `home_override`, or else `$HOME`. A Hub with a home
 override gives the adapter no environment variables.
 
-The Hub uses the catalog to check an effort (`thinking_level`). The live model switch,
-spin-up and remodel use the same rule. First, the Hub trims the effort and makes it
-lowercase. Then, when the Hub has a good answer in its cache for the vendor, and that answer
-lists the model, the effort must be in the list of that model. A model with an empty list
-takes no effort. The error message gives the allowed efforts, or `none`. In all other cases
-the vendor's CLI adapter checks the effort, as before. At spin-up and remodel, a vendor with
-no CLI adapter takes no effort. The live switch keeps the effort for a route with no CLI
-adapter (for example a webhook), because it only records the effort. The check only reads the
-cache. It does not call an adapter and does not wait. The cache fills when a client reads
+The Hub uses the catalog to check an effort (`thinking_level`). In this phase the catalog
+only widens what the Hub accepts: an effort that the Hub accepted before still passes, and the
+refusals still come from the vendor's CLI adapter. First, the Hub trims the effort and makes it
+lowercase; a value that is not a plain token is refused. At spin-up and remodel, the Hub
+accepts the effort when its cache has a good answer for the vendor that lists the model with
+that effort, or when the vendor's CLI adapter accepts the effort. When both refuse it, the
+error is the adapter's message, as before. A vendor with no CLI adapter takes no effort at
+spin-up and remodel. Spin-up and remodel store the effort in lowercase. The live model switch
+also accepts `low`, `medium` and `high` for every vendor and model, as before, until the
+FerroDeck menus come from the catalog. Its error lists the efforts of the model when the
+catalog lists the model. The live switch keeps the effort for a route with no CLI adapter (for
+example a webhook), because it only records the effort. The check only reads the cache. It
+does not call an adapter and does not wait. The cache fills when a client reads
 `GET /api/v1/vendors/{id}/catalog`. The restore after a failed remodel does not use the
 catalog.
 

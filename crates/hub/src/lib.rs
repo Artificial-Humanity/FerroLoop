@@ -8587,7 +8587,7 @@ mod tests {
     }
 
     #[test]
-    fn live_effort_switch_uses_the_cached_catalog_else_the_cli_adapter() {
+    fn live_effort_switch_adds_the_cached_catalog_and_the_cli_adapter() {
         use fl_wire::identity::VendorRoute;
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -8601,7 +8601,8 @@ mod tests {
                 key_path: Some(tmp.path().join("missing")),
             },
         );
-        // No cached catalog: the CLI adapter decides. Before, `xhigh` and `max` were a 400.
+        // No cached catalog: this CLI adapter accepts any plain token. Before, `xhigh` and `max`
+        // were a 400.
         for effort in ["xhigh", "MAX"] {
             let (status, commands, error) = switch_effort(&state, "ada", "narrow", effort);
             assert_eq!(status, 200, "{effort}: {error}");
@@ -8613,39 +8614,24 @@ mod tests {
             let chosen = state.session_model_override("cs-ada").unwrap();
             assert_eq!(chosen.thinking_level.as_deref(), Some(lower.as_str()));
         }
-
-        // A cached catalog decides for the models it lists, before anything is typed.
+        // A cached catalog that lists fewer efforts for the model refuses nothing the adapter
+        // accepts.
         state.vendor_catalogs.seed(
             "claude",
             crate::effort_check::test_catalog(&[
                 ("wide", &["low", "medium", "high", "xhigh", "max"]),
                 ("narrow", &["low", "medium", "high"]),
-                ("flat", &[]),
             ]),
             crate::vendors_api::At::now(),
         );
-        let (status, commands, _) = switch_effort(&state, "ada", "wide", "xhigh");
-        assert_eq!(status, 200);
-        assert_eq!(commands, ["/model wide", "/effort xhigh"]);
-        let (status, commands, error) = switch_effort(&state, "ada", "narrow", "xhigh");
-        assert_eq!(status, 400);
-        assert!(commands.is_empty());
-        assert_eq!(
-            error,
-            "thinking_level: `xhigh` is not an effort of model `narrow`; allowed: low, medium, high"
-        );
-        let (status, _, error) = switch_effort(&state, "ada", "flat", "low");
-        assert_eq!(status, 400);
-        assert!(error.ends_with("allowed: none"), "{error}");
-        // The refusals stored nothing: the last choice is still `wide` at `xhigh`.
-        let chosen = state.session_model_override("cs-ada").unwrap();
-        assert_eq!(
-            (chosen.model.as_str(), chosen.thinking_level.as_deref()),
-            ("wide", Some("xhigh"))
-        );
-        // A model the catalog does not list falls back to the CLI adapter.
-        let (status, _, error) = switch_effort(&state, "ada", "custom-model", "xhigh");
-        assert_eq!(status, 200, "{error}");
+        for model in ["wide", "narrow", "custom-model"] {
+            let (status, commands, error) = switch_effort(&state, "ada", model, "xhigh");
+            assert_eq!(status, 200, "{model}: {error}");
+            assert_eq!(
+                commands,
+                [format!("/model {model}"), "/effort xhigh".to_string()]
+            );
+        }
 
         // A route with no CLI adapter keeps any plain token as an override, as it kept
         // `low`, `medium` and `high` before; a token that is not plain is still a 400.
@@ -8662,6 +8648,79 @@ mod tests {
             error,
             "thinking_level must be letters, digits, '.', '_' or '-' (at most 64 characters)"
         );
+    }
+
+    /// The live switch still accepts every effort it accepted before the catalog check, also
+    /// where the vendor's CLI adapter and a cached catalog both refuse it; the catalog adds the
+    /// efforts it lists; an effort that the catalog, the adapter and the old list all refuse is
+    /// a 400 before anything is saved.
+    #[test]
+    fn live_effort_switch_keeps_the_old_list_and_adds_the_catalog() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let switch = |vendor: &str, persona: &str, model: &str, effort: &str| {
+            let resp = call(
+                &state,
+                "POST",
+                &format!("/api/v1/sessions/{vendor}:{persona}/model"),
+                OWNER,
+                &json!({"model": model, "thinking_level": effort}),
+            );
+            (resp.status, error_text(&resp))
+        };
+        // These CLI adapters take no effort. Each catalog lists `flat` with none, `wide` with
+        // five.
+        for (vendor, persona) in [
+            ("grok", "test-635-grok"),
+            ("lemonade", "test-635-lemonade"),
+            ("ollama", "test-635-ollama"),
+        ] {
+            let mut body = spin_up_body(persona);
+            body["vendor"] = json!(vendor);
+            let resp = spin_up(&state, &body);
+            assert_eq!(resp.status, 200, "{vendor}: {}", error_text(&resp));
+            state.vendor_catalogs.seed(
+                vendor,
+                crate::effort_check::test_catalog(&[
+                    ("flat", &[]),
+                    ("wide", &["low", "medium", "high", "xhigh", "max"]),
+                ]),
+                crate::vendors_api::At::now(),
+            );
+            for model in ["flat", "custom-model"] {
+                let (status, error) = switch(vendor, persona, model, "high");
+                assert_eq!(status, 200, "{vendor} {model}: {error}");
+            }
+            for effort in ["xhigh", "max"] {
+                let (status, error) = switch(vendor, persona, "wide", effort);
+                assert_eq!(status, 200, "{vendor} {effort}: {error}");
+            }
+            let key = format!("{vendor}:{persona}");
+            let before = state.session_model_override(&key);
+            let (status, error) = switch(vendor, persona, "flat", "xhigh");
+            assert_eq!(status, 400, "{vendor}");
+            assert_eq!(
+                error,
+                "thinking_level `xhigh` is not an effort of model `flat`; allowed: low, medium, high"
+            );
+            let (status, error) = switch(vendor, persona, "custom-model", "xhigh");
+            assert_eq!(status, 400, "{vendor}");
+            assert_eq!(error, "thinking_level must be one of low, medium, high");
+            assert_eq!(state.session_model_override(&key), before, "{vendor}");
+        }
+
+        // A model that its CLI adapter runs at `medium` only, in a catalog that lists `medium`
+        // only: `low` still passes, as before.
+        let mut body = spin_up_body("test-635-agy");
+        body["vendor"] = json!("antigravity");
+        assert_eq!(spin_up(&state, &body).status, 200);
+        state.vendor_catalogs.seed(
+            "antigravity",
+            crate::effort_check::test_catalog(&[("gpt-oss-120b", &["medium"])]),
+            crate::vendors_api::At::now(),
+        );
+        let (status, error) = switch("antigravity", "test-635-agy", "gpt-oss-120b", "low");
+        assert_eq!(status, 200, "{error}");
     }
 
     #[test]
@@ -8872,33 +8931,12 @@ mod tests {
             let mut body = spin_up_body(persona);
             body["vendor"] = json!(vendor);
             assert_eq!(spin_up(&state, &body).status, 200, "{vendor}");
-            let url = format!("/api/v1/sessions/{vendor}:{persona}/model");
-            // Grok's CLI adapter takes no effort, so the switch refuses one (see
-            // `crate::effort_check`); the model-only switch still saves.
-            let effort = if vendor == "grok" {
-                let refused = call(
-                    &state,
-                    "POST",
-                    &url,
-                    OWNER,
-                    &json!({"model":"gemini-4-argon", "thinking_level":"high"}),
-                );
-                assert_eq!(refused.status, 400, "{vendor}");
-                assert!(
-                    error_text(&refused).contains("does not support thinking_level"),
-                    "{}",
-                    error_text(&refused)
-                );
-                Value::Null
-            } else {
-                json!("high")
-            };
             let resp = call(
                 &state,
                 "POST",
-                &url,
+                &format!("/api/v1/sessions/{vendor}:{persona}/model"),
                 OWNER,
-                &json!({"model":"gemini-4-argon", "thinking_level": effort}),
+                &json!({"model":"gemini-4-argon", "thinking_level":"high"}),
             );
             assert_eq!(resp.status, 200, "{vendor}: {}", error_text(&resp));
             let result = resp.json_value().unwrap();

@@ -3609,16 +3609,16 @@ impl SpinUpRequest {
                 check_text("thinking_level", &level)?;
                 crate::effort_check::normalize_effort(&level)
                     .map_err(|why| invalid_field("thinking_level", &why))?;
-                // A cached catalog that lists the model decides; else the CLI adapter owns what
-                // its CLI can apply, and no adapter (a prompt-delivery vendor) means nothing
-                // applies the level.
+                // The CLI adapter owns what its CLI can apply, and no adapter (a prompt-delivery
+                // vendor) means nothing applies the level. A cached catalog that lists the
+                // effort for the model also accepts it. Kept trimmed and ASCII lowercase.
                 Some(
                     crate::effort_check::check_effort_for(
                         efforts,
                         &vendor,
                         model.as_deref(),
                         &level,
-                        crate::effort_check::WithoutCliAdapter::Refuse,
+                        crate::effort_check::EffortPath::Launch,
                     )
                     .map_err(|msg| LifecycleError::Invalid(format!("thinking_level: {msg}")))?,
                 )
@@ -11494,8 +11494,7 @@ fn remodel_fenced<S: AgentRegistry + StateStore + Catalog + MessageStore>(
     // with Owner authority: a half-registered new session must not lock its own restore out.
     // The key check is skipped (see [`RestoreKeys`]): the restore must not fail on a key that
     // vanished since the session first ran, which would leave the persona down for nothing.
-    // The catalog is not used either: the restore puts back a session that ran, and a catalog
-    // that lists fewer efforts than the adapter accepts must not keep the persona down.
+    // The catalog is not used either: the CLI adapter alone checks the restored effort.
     let restore_env = LifecycleEnv {
         key_probe: &RestoreKeys,
         effort_catalog: None,

@@ -2744,19 +2744,20 @@ fn remodel_prepare_adopts_a_live_route_over_a_decommissioned_record() {
 
 // ------------------------------------------------------------------- effort from the catalog
 
-/// `wide` takes five efforts, `narrow` three.
+/// `wide` takes five efforts, `narrow` three, `flat` none.
 const CATALOG_MODELS: &[(&str, &[&str])] = &[
     ("wide", &["low", "medium", "high", "xhigh", "max"]),
     ("narrow", &["low", "medium", "high"]),
+    ("flat", &[]),
 ];
 
 #[test]
-fn a_remodel_to_an_effort_the_catalog_does_not_list_is_refused_before_the_teardown() {
+fn a_remodel_takes_an_effort_the_catalog_lists_or_the_adapter_accepts() {
     let store = MemStore::default();
     let home = TempDir::new().unwrap();
-    let cache = crate::effort_check::test_cache("claude", CATALOG_MODELS);
+    let claude = crate::effort_check::test_cache("claude", CATALOG_MODELS);
     let env = LifecycleEnv {
-        effort_catalog: Some(&cache),
+        effort_catalog: Some(&claude),
         ..env(&home)
     };
     spin_with(
@@ -2768,23 +2769,9 @@ fn a_remodel_to_an_effort_the_catalog_does_not_list_is_refused_before_the_teardo
         Some("wide"),
         None,
     );
-    let before = record(&store, "claude:felicity");
-    let req = RemodelRequest {
-        model: Some("narrow".into()),
-        thinking_level: Some("xhigh".into()),
-        ..remodel_req("claude")
-    };
-    let err = remodel(&store, &env, "felicity", &req, Caller::Owner).unwrap_err();
-    assert!(matches!(err, LifecycleError::Invalid(_)), "{err:?}");
-    assert_eq!(
-        err.to_string(),
-        "thinking_level: `xhigh` is not an effort of model `narrow`; allowed: low, medium, high"
-    );
-    assert_eq!(record(&store, "claude:felicity"), before);
-    assert!(handoff(&store, "felicity").is_none());
-
-    // The same request on a model that lists the effort, or one the catalog does not know.
-    for model in ["wide", "custom-model"] {
+    // This CLI adapter accepts any plain token: a catalog that lists fewer efforts for the model,
+    // or does not list the model, refuses nothing. The effort is kept lowercase.
+    for model in ["narrow", "flat", "custom-model"] {
         let req = RemodelRequest {
             model: Some(model.into()),
             thinking_level: Some("XHIGH".into()),
@@ -2798,12 +2785,49 @@ fn a_remodel_to_an_effort_the_catalog_does_not_list_is_refused_before_the_teardo
 }
 
 #[test]
-fn the_restore_of_a_failed_remodel_does_not_use_the_catalog() {
+fn a_remodel_to_an_effort_that_the_catalog_and_the_adapter_refuse_is_refused_before_the_teardown() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    // This CLI adapter takes no effort.
+    let grok = crate::effort_check::test_cache("grok", CATALOG_MODELS);
+    let env = LifecycleEnv {
+        effort_catalog: Some(&grok),
+        ..env(&home)
+    };
+    spin_with(
+        &store,
+        &env,
+        "felicity",
+        "assistant",
+        "claude",
+        Some("wide"),
+        None,
+    );
+    let before = record(&store, "claude:felicity");
+    for model in ["narrow", "flat", "custom-model"] {
+        let req = RemodelRequest {
+            model: Some(model.into()),
+            thinking_level: Some("xhigh".into()),
+            ..remodel_req("grok")
+        };
+        let err = remodel(&store, &env, "felicity", &req, Caller::Owner).unwrap_err();
+        assert!(matches!(err, LifecycleError::Invalid(_)), "{err:?}");
+        // The adapter's refusal, as before the catalog check.
+        assert_eq!(
+            err.to_string(),
+            "thinking_level: vendor `grok` does not support thinking_level; omit it",
+            "{model}"
+        );
+        assert_eq!(record(&store, "claude:felicity"), before);
+        assert!(handoff(&store, "felicity").is_none());
+    }
+}
+
+#[test]
+fn the_restore_of_a_failed_remodel_puts_back_the_old_effort_with_a_catalog_cached() {
     let store = MemStore::default();
     let home = TempDir::new().unwrap();
     register(&store, "felicity", AgentRole::Assistant);
-    // The session started with an effort that its CLI adapter accepts and that the catalog,
-    // cached later, does not list for its model.
     let request = SpinUpRequest {
         persona: "felicity".into(),
         project: "FerroLoop".into(),
