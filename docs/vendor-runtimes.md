@@ -215,13 +215,23 @@ Notes about the adapters:
   * Each request has 500 ms at most, and the two requests run at the same time. A request
     uses only `http` or `https`. It does not follow a redirect and does not use a proxy.
     An answer of more than 1 MiB is an error.
-  * An engine that does not answer is not running, and the adapter leaves it out. When no
-    engine answers, the catalog is an empty `live` list. FerroDeck then shows that no local
-    model is running.
+  * Not running is different from not answering. An engine is not running only when the
+    network says "no": the connection is refused, the host or network is unreachable, or the
+    host name does not resolve. The adapter leaves that engine out. An engine that accepts the
+    connection and then does not answer in 500 ms, or that breaks the connection, has failed.
+    A connect or name lookup that does not finish in time also counts as a failure, because
+    ureq does not tell which step timed out. When at least one engine answers (also with no
+    models), the catalog is a `live` list of its models, and the Hub log counts the engines
+    that failed. When every engine is not running, the catalog is an empty `live` list.
+    FerroDeck then shows that no local model is running. When no engine answers and one has
+    failed, the call is an error, so the Hub serves the last good answer (or the built-in
+    list) as stale, with the error.
   * When no engine gives a good answer, an engine setting that is not a usable address is an
-    `invalid_config` error, and an answer that is not usable (a redirect, an error status, too
-    large, or JSON of the wrong shape) is a `protocol` error. The messages name the engine or
-    the setting. They never contain the value of the setting or text from the answer.
+    `invalid_config` error. Else an answer that is not usable (a redirect, an error status, too
+    large, or JSON of the wrong shape) is a `protocol` error. Else an engine that did not
+    answer in time or broke the connection is a `transport` error. The messages name the
+    engine or the setting. They never contain the value of the setting or text from the
+    answer.
   * The adapter removes these models: a model with an id that is not correct (as for the
     cache files), a model that the launch adapter would replace with its default model, and
     a Lemonade model that is not downloaded or that has only labels for models that do not

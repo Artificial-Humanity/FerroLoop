@@ -114,6 +114,7 @@ pub(crate) fn report_summary(report: &ParseReport) -> Option<String> {
             usize::from(report.invalid_fetched_at),
             "invalid fetch times",
         ),
+        (report.failed_engines, "engines without a usable answer"),
     ];
     let parts: Vec<String> = counts
         .iter()

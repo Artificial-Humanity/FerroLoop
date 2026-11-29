@@ -1,9 +1,12 @@
 //! The HTTP plumbing that the local engine modules share: an engine address read from a setting,
 //! and one bounded `GET` of a model list.
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
+
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 /// The largest model-list answer read from an engine: 1 MiB, the limit for vendor cache files
 /// ([`crate::catalog_common::MAX_CACHE_FILE_BYTES`]). A larger answer is an error, so a broken
@@ -83,11 +86,23 @@ pub(super) fn parse_port(text: &str) -> Option<u16> {
 }
 
 /// Why a model-list request gave no usable bytes. Carries no response content.
+///
+/// Only a clear "no" from the network makes an engine [`NotRunning`](Self::NotRunning): a
+/// refused connection, an unreachable host or network, or a host name that does not resolve.
+/// Silence (no answer within the time) and a connection that breaks are failures of a running
+/// engine. See [`classify`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FetchError {
-    /// No answer: the connection was refused, the host is unknown, or no answer came in time.
-    /// The engine is not running (or not reachable), which is a normal state.
-    Unreachable,
+    /// The engine is not there: the connection was refused, the host or network is unreachable,
+    /// or the host name does not resolve. The engine is not running (or not reachable), which
+    /// is a normal state.
+    NotRunning,
+    /// No full answer came in time: a name lookup, connect, request or body that did not finish
+    /// within the timeout. For example, an engine that accepts the connection and then stalls.
+    TimedOut,
+    /// The connection failed after it was made, for example a reset in the middle of the
+    /// answer, or a socket error other than the "not running" ones.
+    ConnectionBroken,
     /// A `3xx` answer. Redirects are never followed, so a request never leaves the configured
     /// host.
     Redirect,
@@ -112,7 +127,11 @@ pub(super) fn get(url: &str, timeout: Duration) -> Result<Vec<u8>, FetchError> {
         .http_status_as_error(false)
         .proxy(None)
         .build();
-    let agent = ureq::Agent::new_with_config(config);
+    let agent = ureq::Agent::with_parts(
+        config,
+        DefaultConnector::new(),
+        LookupResolver(DefaultResolver::default()),
+    );
     // `identity`: ureq asks for gzip by default and decodes it after its size limit, which
     // counts the bytes on the wire. The body is also capped after decoding (below), for an
     // engine that compresses anyway.
@@ -149,13 +168,59 @@ pub(super) fn get(url: &str, timeout: Duration) -> Result<Vec<u8>, FetchError> {
     Ok(bytes)
 }
 
+/// ureq's default name resolver, except that a failed lookup is always
+/// [`ureq::Error::HostNotFound`]. The default resolver gives the system lookup error as
+/// `Error::Io`, which cannot be told apart from a socket error; this resolver is the only place
+/// that knows the error came from the lookup. A lookup that does not finish in time stays a
+/// timeout.
+#[derive(Debug)]
+struct LookupResolver<R = DefaultResolver>(R);
+
+impl<R: Resolver> Resolver for LookupResolver<R> {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        self.0
+            .resolve(uri, config, timeout)
+            .map_err(|error| match error {
+                ureq::Error::Io(_) => ureq::Error::HostNotFound,
+                other => other,
+            })
+    }
+}
+
+/// The socket errors that mean "nothing is there": the connection was refused, or the host or
+/// network has no route (including an address family that this machine cannot use). These
+/// come only from a connect, never from a connection that was made.
+fn means_not_running(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::ConnectionRefused
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::AddrNotAvailable
+    )
+}
+
+/// The [`FetchError`] for a ureq error.
+///
+/// * Not running: `ConnectionFailed` (no connection was made), `HostNotFound` (the name does
+///   not resolve; see [`LookupResolver`]), and `Io` with a kind that [`means_not_running`].
+/// * Timed out: `Timeout(_)` in any phase, and `Io` with `TimedOut`. With one overall timeout,
+///   ureq does not tell a connect that timed out from an answer that stalled; both are silence,
+///   not a clear "no", so both are failures.
+/// * Connection broken: any other `Io` error (a reset, an early close).
 fn classify(error: ureq::Error) -> FetchError {
     match error {
         ureq::Error::BodyExceedsLimit(_) => FetchError::TooLarge,
-        ureq::Error::Timeout(_)
-        | ureq::Error::ConnectionFailed
-        | ureq::Error::HostNotFound
-        | ureq::Error::Io(_) => FetchError::Unreachable,
+        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => FetchError::NotRunning,
+        ureq::Error::Io(error) if means_not_running(error.kind()) => FetchError::NotRunning,
+        ureq::Error::Timeout(_) => FetchError::TimedOut,
+        ureq::Error::Io(error) if error.kind() == ErrorKind::TimedOut => FetchError::TimedOut,
+        ureq::Error::Io(_) => FetchError::ConnectionBroken,
         _ => FetchError::Failed,
     }
 }
@@ -202,6 +267,100 @@ mod tests {
         for bad in ["", "0", "65536", "+80", "-1", "8o", "000080"] {
             assert_eq!(parse_port(bad), None, "{bad:?}");
         }
+    }
+
+    /// Only a clear "no" from the network means "not running"; silence and a broken
+    /// connection are failures of a running engine.
+    #[test]
+    fn refused_unreachable_and_unknown_hosts_are_not_running_but_timeouts_fail() {
+        use std::io;
+        use ureq::Timeout;
+
+        let io = |kind: ErrorKind| ureq::Error::Io(io::Error::from(kind));
+        for error in [
+            io(ErrorKind::ConnectionRefused),
+            io(ErrorKind::HostUnreachable),
+            io(ErrorKind::NetworkUnreachable),
+            io(ErrorKind::AddrNotAvailable),
+            ureq::Error::Io(io::Error::from_raw_os_error(111)), // ECONNREFUSED
+            ureq::Error::HostNotFound,
+            ureq::Error::ConnectionFailed,
+        ] {
+            let text = format!("{error:?}");
+            assert_eq!(classify(error), FetchError::NotRunning, "{text}");
+        }
+        for reason in [
+            Timeout::Global,
+            Timeout::Resolve,
+            Timeout::Connect,
+            Timeout::RecvResponse,
+            Timeout::RecvBody,
+        ] {
+            assert_eq!(
+                classify(ureq::Error::Timeout(reason)),
+                FetchError::TimedOut,
+                "{reason:?}"
+            );
+        }
+        assert_eq!(classify(io(ErrorKind::TimedOut)), FetchError::TimedOut);
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+        ] {
+            assert_eq!(classify(io(kind)), FetchError::ConnectionBroken, "{kind:?}");
+        }
+        assert_eq!(
+            classify(ureq::Error::BodyExceedsLimit(1)),
+            FetchError::TooLarge
+        );
+        assert_eq!(classify(ureq::Error::Tls("x")), FetchError::Failed);
+    }
+
+    /// A resolver that fails with a fixed error, in place of the system lookup.
+    #[derive(Debug)]
+    struct FailingResolver(fn() -> ureq::Error);
+
+    impl Resolver for FailingResolver {
+        fn resolve(
+            &self,
+            _uri: &ureq::http::Uri,
+            _config: &ureq::config::Config,
+            _timeout: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            Err((self.0)())
+        }
+    }
+
+    /// A lookup error of the inner resolver (an `Io` error, which a socket error could also be)
+    /// becomes `HostNotFound`, so an unknown name is "not running". A lookup that does not
+    /// finish in time stays a timeout.
+    #[test]
+    fn a_failed_name_lookup_is_host_not_found() {
+        let resolve = |make: fn() -> ureq::Error| {
+            let uri: ureq::http::Uri = "http://gpu-box.lan:11434/api/tags".parse().unwrap();
+            let timeout = NextTimeout {
+                after: Duration::from_millis(500).into(),
+                reason: ureq::Timeout::Global,
+            };
+            LookupResolver(FailingResolver(make))
+                .resolve(&uri, &ureq::config::Config::default(), timeout)
+                .unwrap_err()
+        };
+        let lookup = resolve(|| {
+            ureq::Error::Io(std::io::Error::other(
+                "failed to lookup address information: Name or service not known",
+            ))
+        });
+        assert!(matches!(lookup, ureq::Error::HostNotFound), "{lookup:?}");
+        assert_eq!(classify(lookup), FetchError::NotRunning);
+
+        let slow = resolve(|| ureq::Error::Timeout(ureq::Timeout::Global));
+        assert!(matches!(slow, ureq::Error::Timeout(_)), "{slow:?}");
+        assert_eq!(classify(slow), FetchError::TimedOut);
     }
 
     #[test]
