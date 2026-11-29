@@ -22,11 +22,16 @@
 //!
 //! * A request gets the last good answer at once. When that answer is past its maximum age, a
 //!   background refresh starts and the answer is `stale`.
-//! * An answer whose `models_source` is [`CatalogSource::Cache`] was read from a file that the
-//!   vendor's own tools write, and they can write it again at any time. So the Hub reads it again
-//!   in the background each [`MIN_REFRESH_INTERVAL`], also when it has not expired, and does not
-//!   mark it `stale` for this. See [`rereads`]. `BuiltIn` answers never re-read for this rule,
-//!   and `Live` answers re-read only when they expire.
+//! * Some answers come from files that the vendor's own tools write, and they can write them
+//!   again at any time: an answer with a [`CatalogSource::Cache`] source, or any answer of an
+//!   adapter whose [`Catalog::reads_vendor_files`] is `true` (also a built-in answer, given while
+//!   the file does not exist yet). The first request after [`MIN_REFRESH_INTERVAL`] starts a
+//!   background re-read, also when the answer has not expired, and gets the old answer, not
+//!   `stale`. See [`rereads`]. Other answers re-read only when they expire.
+//! * The first failure of such a background re-read (for example, a read during a vendor's
+//!   non-atomic write) is not shown while the last good answer has not expired: `stale` stays
+//!   `false` and `error` stays `null`. The back-off applies. A second failure in sequence shows
+//!   the error and `stale: true`. A good call clears the count.
 //! * With no answer yet, a request waits at most [`REQUEST_WAIT`] for the adapter. After that it
 //!   gets the adapter's built-in catalog with `stale: true`, and the refresh continues.
 //! * One adapter call at a time for each vendor (single flight). Adapter calls run on their own
@@ -366,14 +371,18 @@ pub(crate) struct Served {
 struct Flight {
     /// When the call started, on the monotonic clock of the [`At`] that started it.
     started: Instant,
+    /// A failure of this call is recorded as [`RecordedFailure::quiet`]: the call is a
+    /// background re-read of a good answer, with no failure before it.
+    quiet_failure: bool,
     done: Mutex<bool>,
     cv: Condvar,
 }
 
 impl Flight {
-    fn new(started: Instant) -> Self {
+    fn new(started: Instant, quiet_failure: bool) -> Self {
         Self {
             started,
+            quiet_failure,
             done: Mutex::new(false),
             cv: Condvar::new(),
         }
@@ -404,13 +413,33 @@ impl Drop for CompleteOnDrop {
     }
 }
 
+/// The last call failed.
+#[derive(Debug)]
+struct RecordedFailure {
+    /// When the call started (or, for a `timeout`, when it was abandoned).
+    at: Instant,
+    failure: AdapterFailure,
+    /// The first failure of a background re-read: a request does not show it while the last
+    /// good answer has not expired. The back-off still applies.
+    quiet: bool,
+}
+
+impl RecordedFailure {
+    fn shown(at: Instant, failure: AdapterFailure) -> Self {
+        Self {
+            at,
+            failure,
+            quiet: false,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Entry {
     /// The last answer that passed validation, and when the call that made it started.
     good: Option<(VendorCatalog, At)>,
-    /// The last call failed: when it started (or, for a `timeout`, when it was abandoned), and
-    /// why. A good call clears it.
-    failure: Option<(Instant, AdapterFailure)>,
+    /// The last call failed. A good call clears it.
+    failure: Option<RecordedFailure>,
     flight: Option<Arc<Flight>>,
     /// Calls that ran too long and were forgotten but have not returned yet. While one is
     /// left, no new call starts.
@@ -436,16 +465,33 @@ impl Entry {
         eprintln!("fl-hub: catalog of vendor `{key}`: {}", failure.message);
         self.flight = None;
         self.abandoned += 1;
-        self.failure = Some((at.mono, failure));
+        // Never quiet: no new call starts until the hung call returns, so a quiet timeout could
+        // hide the error for a long time.
+        self.failure = Some(RecordedFailure::shown(at.mono, failure));
     }
 
     fn in_backoff(&self, at: At) -> bool {
         self.failure
             .as_ref()
-            .is_some_and(|(failed, _)| at.mono.saturating_duration_since(*failed) < ERROR_BACKOFF)
+            .is_some_and(|failed| at.mono.saturating_duration_since(failed.at) < ERROR_BACKOFF)
     }
 
-    fn wants_refresh(&self, at: At) -> bool {
+    /// A failure of a call that starts now is quiet: it is a background re-read of a good answer
+    /// that [`rereads`] and has no [`CatalogSource::Live`] list, and no failure is recorded yet.
+    fn quiet_failure(&self, reads_files: bool, force: bool) -> bool {
+        let live = |catalog: &VendorCatalog| {
+            catalog.models_source.source == CatalogSource::Live
+                || catalog.permission_source.source == CatalogSource::Live
+        };
+        !force
+            && self.failure.is_none()
+            && self
+                .good
+                .as_ref()
+                .is_some_and(|(catalog, _)| rereads(reads_files, catalog) && !live(catalog))
+    }
+
+    fn wants_refresh(&self, reads_files: bool, at: At) -> bool {
         if self.in_backoff(at) {
             return false;
         }
@@ -454,23 +500,24 @@ impl Entry {
             None => true,
             Some(_) if self.failure.is_some() => true,
             Some((catalog, fetched)) => {
-                (expired(catalog, *fetched, at) || rereads(catalog))
+                (expired(catalog, *fetched, at) || rereads(reads_files, catalog))
                     && at.mono.saturating_duration_since(fetched.mono) >= MIN_REFRESH_INTERVAL
             }
         }
     }
 }
 
-/// The Hub reads this answer again each [`MIN_REFRESH_INTERVAL`], also before it expires: its
-/// model list came from a vendor's cache file ([`CatalogSource::Cache`]). The vendor's tools can
-/// rewrite that file at any time, and the file's age does not tell whether it is current, so an
-/// adapter cannot give it a useful `max_age`. The re-read does not make the answer `stale`.
-///
-/// Only `models_source` counts: the model list is what a vendor's cache file holds, and it is
-/// what changes when the vendor rewrites the file. A `permission_source` of `Cache` alone does
-/// not cause re-reads.
-fn rereads(catalog: &VendorCatalog) -> bool {
-    catalog.models_source.source == CatalogSource::Cache
+/// The Hub reads this answer again each [`MIN_REFRESH_INTERVAL`], also before it expires: the
+/// adapter reads files that the vendor's tools write (`reads_files`, from
+/// [`Catalog::reads_vendor_files`]), or a list came from such a file ([`CatalogSource::Cache`]).
+/// The vendor's tools can write or rewrite that file at any time, and the file's age does not
+/// tell whether it is current, so an adapter cannot give it a useful `max_age`. With
+/// `reads_files`, also a built-in answer re-reads: the file may not exist yet. The re-read does
+/// not make the answer `stale`.
+fn rereads(reads_files: bool, catalog: &VendorCatalog) -> bool {
+    reads_files
+        || catalog.models_source.source == CatalogSource::Cache
+        || catalog.permission_source.source == CatalogSource::Cache
 }
 
 /// A list is past its maximum age. A list with no observation time ages from the call that
@@ -545,20 +592,24 @@ impl CatalogCache {
         force: bool,
     ) -> Result<Served, BuiltInError> {
         let key = canonical_id(adapter.vendor_id());
+        let reads_files = reads_vendor_files(adapter.as_ref(), &key);
         let wait_for = {
             let mut entries = self.lock();
             let entry = entries.entry(key.clone()).or_default();
             entry.abandon_hung_flight(&key, at);
-            if entry.flight.is_none() && entry.abandoned == 0 && (force || entry.wants_refresh(at))
+            if entry.flight.is_none()
+                && entry.abandoned == 0
+                && (force || entry.wants_refresh(reads_files, at))
             {
-                entry.flight = self.start(&key, Arc::clone(&adapter), inputs, at);
+                let quiet = entry.quiet_failure(reads_files, force);
+                entry.flight = self.start(&key, Arc::clone(&adapter), inputs, at, quiet);
                 if entry.flight.is_none() {
                     let failure = AdapterFailure {
                         kind: "spawn",
                         message: "the Hub could not start a thread for the catalog call".into(),
                     };
                     eprintln!("fl-hub: catalog of vendor `{key}`: {}", failure.message);
-                    entry.failure = Some((at.mono, failure));
+                    entry.failure = Some(RecordedFailure::shown(at.mono, failure));
                 }
             }
             if force || entry.good.is_none() {
@@ -572,16 +623,22 @@ impl CatalogCache {
         }
         let entries = self.lock();
         let entry = entries.get(&key);
-        let failure = entry
-            .and_then(|e| e.failure.as_ref())
-            .map(|(_, failure)| failure.clone());
+        let recorded = entry.and_then(|e| e.failure.as_ref());
         match entry.and_then(|e| e.good.as_ref()) {
-            Some((catalog, fetched)) => Ok(Served {
-                stale: failure.is_some() || expired(catalog, *fetched, at),
-                catalog: catalog.clone(),
-                failure,
-            }),
+            Some((catalog, fetched)) => {
+                let expired = expired(catalog, *fetched, at);
+                // A quiet failure shows only when the good answer has expired.
+                let failure = recorded
+                    .filter(|failed| !failed.quiet || expired)
+                    .map(|failed| failed.failure.clone());
+                Ok(Served {
+                    stale: failure.is_some() || expired,
+                    catalog: catalog.clone(),
+                    failure,
+                })
+            }
             None => {
+                let failure = recorded.map(|failed| failed.failure.clone());
                 drop(entries);
                 let Ok(catalog) = catch_unwind(AssertUnwindSafe(|| adapter.built_in())) else {
                     eprintln!(
@@ -610,8 +667,9 @@ impl CatalogCache {
         adapter: Arc<dyn Catalog>,
         inputs: CatalogInputs,
         at: At,
+        quiet_failure: bool,
     ) -> Option<Arc<Flight>> {
-        let flight = Arc::new(Flight::new(at.mono));
+        let flight = Arc::new(Flight::new(at.mono, quiet_failure));
         let cache = Arc::clone(self);
         let mine = Arc::clone(&flight);
         let key = key.to_string();
@@ -656,7 +714,11 @@ impl CatalogCache {
                     }
                     Err(failure) => {
                         let log = format!("{}: {}", failure.kind, failure.message);
-                        entry.failure = Some((at.mono, failure));
+                        entry.failure = Some(RecordedFailure {
+                            at: at.mono,
+                            failure,
+                            quiet: flight.quiet_failure,
+                        });
                         Some(log)
                     }
                 }
@@ -677,6 +739,15 @@ impl CatalogCache {
         let flight = self.lock().get(vendor).and_then(|e| e.flight.clone());
         flight.is_none_or(|flight| flight.wait(timeout))
     }
+}
+
+/// [`Catalog::reads_vendor_files`] of `adapter`; `false` when it panics, so a broken adapter
+/// does not fail the request.
+fn reads_vendor_files(adapter: &dyn Catalog, key: &str) -> bool {
+    catch_unwind(AssertUnwindSafe(|| adapter.reads_vendor_files())).unwrap_or_else(|_| {
+        eprintln!("fl-hub: catalog of vendor `{key}`: the adapter's reads_vendor_files() panicked");
+        false
+    })
 }
 
 /// One adapter call, with its answer validated. A panic anywhere in the call or the

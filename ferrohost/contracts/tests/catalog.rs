@@ -237,6 +237,14 @@ fn default_catalog_is_the_built_in_catalog() {
 }
 
 #[test]
+fn reads_vendor_files_is_false_by_default() {
+    assert!(!Quill.reads_vendor_files());
+    assert!(!Ember.reads_vendor_files());
+    let shared: Arc<dyn Catalog> = Arc::new(Quill);
+    assert!(!shared.reads_vendor_files());
+}
+
+#[test]
 fn catalog_reads_settings_through_the_context() {
     let env = |key: &str| (key == "EMBER_MODEL").then(|| OsString::from("ember-1"));
     let catalog = Ember.catalog(&context(&env)).unwrap();

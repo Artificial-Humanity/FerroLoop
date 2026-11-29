@@ -68,11 +68,24 @@ The Hub keeps the last good answer for each vendor and returns it at once:
   A provenance with no `max_age_ms` does not expire. An `observed_at_ms` that is later than
   the Hub clock counts as expired.
 * Some answers come from a cache file that the vendor's own tools write. These answers have
-  `models_source.source` set to `cache`. The vendor can write the file again at any time. Thus
-  the Hub reads these answers again in the background about every 30 seconds. The Hub does not
-  mark them `stale` because of their age. The request does not wait for this read.
-* The Hub does not read a `built_in` answer again on this rule. A `live` answer is read again
-  only when it is past its maximum age.
+  `models_source.source` or `permission_source.source` set to `cache`. The vendor can write the
+  file again at any time. Thus the Hub reads these answers again. The Hub does not use a timer.
+  The first request 30 seconds or more after the last good call starts the read in the
+  background. That request does not wait. It gets the old list. When the vendor wrote the file
+  again, the next request gets the new list. The Hub does not mark these answers `stale`
+  because of their age.
+* An adapter can set `reads_vendor_files()` to `true`. This tells the Hub that the adapter
+  reads files that the vendor CLI writes. The Hub then reads all answers of that adapter again
+  on the same rule. This includes a `built_in` answer. For example, the vendor CLI did not
+  write its file yet when the Hub started.
+* Other `built_in` answers are not read again on this rule. A `live` answer is read again only
+  when it is past its maximum age.
+* When one of these background reads fails for the first time, the Hub keeps the last good
+  answer. If that answer is not past its maximum age, the response shows `stale: false` and
+  `error: null`. For example, the read can occur while the vendor writes the file. The Hub does
+  not call the adapter again for 30 seconds. When the next read also fails, the response shows
+  `stale: true` and the error. A good read resets this count. This rule does not apply to a
+  `live` answer, to a forced refresh, or to a request with no good answer yet.
 * With no answer yet, a request waits 1 second at most. Then it gets the built-in catalog
   with `stale: true`, and the call continues.
 * The Hub runs one adapter call at a time for each vendor, on its own thread.

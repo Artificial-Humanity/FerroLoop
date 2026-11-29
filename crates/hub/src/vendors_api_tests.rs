@@ -39,6 +39,8 @@ struct FakeVendor {
     descriptor_panics: bool,
     /// `built_in()` panics.
     built_in_panics: bool,
+    /// `reads_vendor_files()` answer.
+    reads_files: bool,
     calls: AtomicUsize,
     seen: Mutex<Option<(Option<PathBuf>, Option<OsString>)>>,
 }
@@ -77,6 +79,10 @@ impl Catalog for FakeVendor {
         ));
         (self.behaviour)(n, cx)
     }
+
+    fn reads_vendor_files(&self) -> bool {
+        self.reads_files
+    }
 }
 
 fn fake(
@@ -91,9 +97,20 @@ fn fake(
         behaviour: Box::new(behaviour),
         descriptor_panics: false,
         built_in_panics: false,
+        reads_files: false,
         calls: AtomicUsize::new(0),
         seen: Mutex::new(None),
     })
+}
+
+/// A made-up vendor whose adapter reads files that the vendor CLI writes.
+fn fake_reading_files(
+    id: &'static str,
+    behaviour: impl Fn(usize, &CatalogContext<'_>) -> CatalogResult + Send + Sync + 'static,
+) -> Arc<FakeVendor> {
+    let mut vendor = Arc::into_inner(fake(id, behaviour)).unwrap();
+    vendor.reads_files = true;
+    Arc::new(vendor)
 }
 
 fn calls(vendor: &FakeVendor) -> usize {
@@ -535,7 +552,7 @@ fn an_old_answer_is_not_fetched_again_within_the_minimum_interval() {
     // The vendor's own file is already past its age when the adapter reads it.
     let old = clock.wall - Duration::from_secs(3600);
     let vendor = fake("aurelith", move |_, _| {
-        Ok(catalog("model", cached(old, Duration::from_secs(60))))
+        Ok(catalog("model", live(old, Duration::from_secs(60))))
     });
     let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
     for secs in [0, 1, 29] {
@@ -712,7 +729,7 @@ fn a_hung_call_is_abandoned_after_thirty_seconds_and_its_late_answer_is_discarde
 fn the_flight_completes_when_the_worker_unwinds_after_the_call() {
     // `finish` and anything else after the adapter call run under `CompleteOnDrop`: a panic
     // there still wakes every waiter.
-    let flight = Arc::new(Flight::new(Instant::now()));
+    let flight = Arc::new(Flight::new(Instant::now(), false));
     let guarded = Arc::clone(&flight);
     let unwound = std::panic::catch_unwind(move || {
         let _complete = CompleteOnDrop(guarded);
@@ -817,10 +834,7 @@ fn an_observation_time_in_the_future_counts_as_expired() {
     let clock = Clock::new();
     let future = clock.wall + Duration::from_secs(3600);
     let vendor = fake("aurelith", move |_, _| {
-        Ok(catalog(
-            "model",
-            cached(future, Duration::from_secs(86_400)),
-        ))
+        Ok(catalog("model", live(future, Duration::from_secs(86_400))))
     });
     let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
     for secs in [0, 29] {
@@ -1107,39 +1121,234 @@ fn a_live_answer_is_read_again_only_when_it_expires() {
     }
 }
 
-#[test]
-fn a_failed_cache_file_re_read_keeps_the_last_good_answer_with_the_back_off() {
-    let clock = Clock::new();
-    let written = clock.wall - Duration::from_secs(86_400);
+/// A vendor whose first call reads a good cache file and whose later calls follow `later`.
+fn good_then(
+    later: impl Fn(usize) -> CatalogResult + Send + Sync + 'static,
+) -> (Arc<FakeVendor>, Arc<CatalogCache>) {
+    let written = Clock::new().wall - Duration::from_secs(86_400);
     let vendor = fake("quillfast", move |n, _| {
         if n == 1 {
             Ok(catalog("good", cache_file(written)))
+        } else {
+            later(n)
+        }
+    });
+    (
+        vendor,
+        Arc::new(CatalogCache::with_wait(Duration::from_secs(5))),
+    )
+}
+
+fn serve_idle(cache: &Arc<CatalogCache>, vendor: &Arc<FakeVendor>, at: At) -> Served {
+    let served = cache.serve(vendor.clone(), inputs(), at, false).unwrap();
+    assert!(cache.wait_idle(&canonical_id(vendor.id), Duration::from_secs(5)));
+    served
+}
+
+#[test]
+fn one_failed_cache_file_re_read_is_not_shown_and_keeps_the_back_off() {
+    let clock = Clock::new();
+    let (vendor, cache) = good_then(|_| Err(transport_error()));
+    assert!(!serve_idle(&cache, &vendor, clock.at(0)).stale);
+    // The re-read at 30 s fails, for example during a non-atomic write of the file.
+    serve_idle(&cache, &vendor, clock.at(30));
+    assert_eq!(calls(&vendor), 2);
+    for secs in [30, 31, 45, 59] {
+        let served = serve_idle(&cache, &vendor, clock.at(secs));
+        assert_eq!(model_of(&served), "good", "at {secs} s");
+        assert!(!served.stale, "at {secs} s");
+        assert_eq!(served.failure, None, "at {secs} s");
+        // The back-off: no new call within 30 s of the failed one.
+        assert_eq!(calls(&vendor), 2, "at {secs} s");
+    }
+    // After the back-off, the next request tries again.
+    serve_idle(&cache, &vendor, clock.at(60));
+    assert_eq!(calls(&vendor), 3);
+}
+
+#[test]
+fn two_failed_cache_file_re_reads_in_sequence_show_the_error() {
+    let clock = Clock::new();
+    let (vendor, cache) = good_then(|_| Err(transport_error()));
+    serve_idle(&cache, &vendor, clock.at(0));
+    serve_idle(&cache, &vendor, clock.at(30));
+    assert_eq!(serve_idle(&cache, &vendor, clock.at(31)).failure, None);
+    // The second failure in sequence.
+    serve_idle(&cache, &vendor, clock.at(60));
+    assert_eq!(calls(&vendor), 3);
+    for secs in [60, 61, 89] {
+        let served = serve_idle(&cache, &vendor, clock.at(secs));
+        assert_eq!(model_of(&served), "good", "at {secs} s");
+        assert!(served.stale, "at {secs} s");
+        assert_eq!(served.failure.unwrap().kind, "transport", "at {secs} s");
+        assert_eq!(calls(&vendor), 3, "at {secs} s");
+    }
+}
+
+#[test]
+fn a_good_call_after_a_failed_re_read_clears_the_count() {
+    let clock = Clock::new();
+    let wall = clock.wall;
+    // Calls 2 and 4 fail; calls 3 and 5 read the file again.
+    let (vendor, cache) = good_then(move |n| {
+        if n % 2 == 0 {
+            Err(transport_error())
+        } else {
+            Ok(catalog(&format!("good-{n}"), cache_file(wall)))
+        }
+    });
+    serve_idle(&cache, &vendor, clock.at(0));
+    serve_idle(&cache, &vendor, clock.at(30));
+    serve_idle(&cache, &vendor, clock.at(60));
+    let served = serve_idle(&cache, &vendor, clock.at(61));
+    assert_eq!(model_of(&served), "good-3");
+    assert!(!served.stale);
+    assert_eq!(served.failure, None);
+    // The next failure is again the first in sequence: not shown.
+    serve_idle(&cache, &vendor, clock.at(91));
+    assert_eq!(calls(&vendor), 4);
+    let served = serve_idle(&cache, &vendor, clock.at(92));
+    assert_eq!(model_of(&served), "good-3");
+    assert!(!served.stale);
+    assert_eq!(served.failure, None);
+    serve_idle(&cache, &vendor, clock.at(121));
+    let served = serve_idle(&cache, &vendor, clock.at(122));
+    assert_eq!(model_of(&served), "good-5");
+    assert!(!served.stale);
+    assert_eq!(served.failure, None);
+}
+
+#[test]
+fn a_quiet_failure_shows_once_the_good_answer_expires() {
+    let clock = Clock::new();
+    let observed = clock.wall;
+    let vendor = fake("quillfast", move |n, _| {
+        if n == 1 {
+            Ok(catalog("good", cached(observed, Duration::from_secs(45))))
         } else {
             Err(transport_error())
         }
     });
     let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
-    let serve = |secs| {
-        let served = cache
-            .serve(vendor.clone(), inputs(), clock.at(secs), false)
-            .unwrap();
-        assert!(cache.wait_idle("quillfast", Duration::from_secs(5)));
-        served
-    };
-    assert!(!serve(0).stale);
-    // The re-read at 30 s fails.
-    serve(30);
+    serve_idle(&cache, &vendor, clock.at(0));
+    serve_idle(&cache, &vendor, clock.at(30));
+    assert_eq!(serve_idle(&cache, &vendor, clock.at(44)).failure, None);
+    // Past the maximum age, within the back-off: stale, with the error.
+    let served = serve_idle(&cache, &vendor, clock.at(45));
+    assert!(served.stale);
+    assert_eq!(served.failure.unwrap().kind, "transport");
     assert_eq!(calls(&vendor), 2);
-    // The last good answer comes back with the error and, as for any failed call, `stale`.
-    for secs in [31, 45, 59] {
-        let served = serve(secs);
-        assert_eq!(model_of(&served), "good", "at {secs} s");
-        assert!(served.stale, "at {secs} s");
-        assert_eq!(served.failure.unwrap().kind, "transport", "at {secs} s");
-        // The back-off: no new call within 30 s of the failed one.
-        assert_eq!(calls(&vendor), 2, "at {secs} s");
-    }
-    // After the back-off, the next request tries again.
-    serve(60);
-    assert_eq!(calls(&vendor), 3);
+}
+
+#[test]
+fn a_failed_re_read_of_a_live_answer_shows_at_once() {
+    let clock = Clock::new();
+    let observed = clock.wall;
+    let vendor = fake("quillfast", move |n, _| {
+        if n == 1 {
+            Ok(catalog("good", live(observed, Duration::from_secs(30))))
+        } else {
+            Err(transport_error())
+        }
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    serve_idle(&cache, &vendor, clock.at(0));
+    serve_idle(&cache, &vendor, clock.at(30));
+    assert_eq!(calls(&vendor), 2);
+    let served = serve_idle(&cache, &vendor, clock.at(31));
+    assert!(served.stale);
+    assert_eq!(served.failure.unwrap().kind, "transport");
+}
+
+#[test]
+fn a_failed_re_read_of_a_live_answer_shows_at_once_also_when_the_adapter_reads_files() {
+    let clock = Clock::new();
+    let observed = clock.wall;
+    let vendor = fake_reading_files("quillfast", move |n, _| {
+        if n == 1 {
+            Ok(catalog("good", live(observed, Duration::from_secs(3600))))
+        } else {
+            Err(transport_error())
+        }
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    serve_idle(&cache, &vendor, clock.at(0));
+    serve_idle(&cache, &vendor, clock.at(30));
+    assert_eq!(calls(&vendor), 2);
+    let served = serve_idle(&cache, &vendor, clock.at(31));
+    assert!(served.stale);
+    assert_eq!(served.failure.unwrap().kind, "transport");
+}
+
+#[test]
+fn an_adapter_that_reads_vendor_files_re_reads_a_built_in_answer() {
+    let clock = Clock::new();
+    let written = clock.wall;
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    // The vendor CLI has not written its file yet: the adapter returns its built-in catalog.
+    // Then the file appears.
+    let vendor = fake_reading_files("aurelith", move |n, _| {
+        if n == 1 {
+            return Ok(catalog("built-in-model", Provenance::built_in()));
+        }
+        gate.lock().unwrap().recv().unwrap();
+        Ok(catalog("from-file", cache_file(written)))
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    let serve = |secs| {
+        cache
+            .serve(vendor.clone(), inputs(), clock.at(secs), false)
+            .unwrap()
+    };
+    let in_flight = || cache.lock()["aurelith"].flight.is_some();
+    let first = serve(0);
+    assert_eq!(model_of(&first), "built-in-model");
+    assert_eq!(first.catalog.models_source.source, CatalogSource::BuiltIn);
+    assert!(!first.stale);
+    assert!(!serve(29).stale);
+    assert!(!in_flight());
+    assert_eq!(calls(&vendor), 1);
+    // At 30 s a background call starts; the request gets the built-in answer at once.
+    let served = serve(30);
+    assert_eq!(model_of(&served), "built-in-model");
+    assert!(!served.stale);
+    assert_eq!(served.failure, None);
+    assert!(in_flight());
+    release.send(()).unwrap();
+    assert!(cache.wait_idle("aurelith", Duration::from_secs(5)));
+    assert_eq!(calls(&vendor), 2);
+    // The next request shows the file.
+    let served = serve(31);
+    assert_eq!(model_of(&served), "from-file");
+    assert_eq!(served.catalog.models_source.source, CatalogSource::Cache);
+    assert!(!served.stale);
+    assert_eq!(served.failure, None);
+}
+
+#[test]
+fn a_cache_permission_source_alone_re_reads() {
+    let clock = Clock::new();
+    let written = clock.wall;
+    let vendor = fake("aurelith", move |n, _| {
+        let mut answer = catalog(&format!("model-{n}"), Provenance::built_in());
+        answer.permission_source = cache_file(written);
+        Ok(answer)
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    assert_eq!(
+        model_of(&serve_idle(&cache, &vendor, clock.at(0))),
+        "model-1"
+    );
+    assert_eq!(
+        model_of(&serve_idle(&cache, &vendor, clock.at(29))),
+        "model-1"
+    );
+    assert_eq!(calls(&vendor), 1);
+    let served = serve_idle(&cache, &vendor, clock.at(30));
+    assert!(!served.stale);
+    assert_eq!(calls(&vendor), 2);
+    let served = serve_idle(&cache, &vendor, clock.at(31));
+    assert_eq!(model_of(&served), "model-2");
+    assert!(!served.stale);
 }
