@@ -8,8 +8,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ferrohost_contracts::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, CatalogError, CatalogRegistry,
-    CatalogSource, ColourToken, EffortOption, MAX_JSON_MILLIS, ModelOption, PermissionModeOption,
-    Posture, Provenance, VendorAdapterError, VendorCatalog,
+    CatalogSource, ColourToken, EffortOption, MAX_EFFORTS_PER_MODEL, MAX_ID_BYTES,
+    MAX_JSON_SAFE_INTEGER, MAX_LABEL_BYTES, MAX_MODELS, MAX_SELECTABLE_WINDOWS, ModelOption,
+    PermissionModeOption, Posture, Provenance, VendorAdapterError, VendorCatalog,
 };
 
 /// A made-up vendor that only has a built-in catalog.
@@ -160,7 +161,9 @@ fn no_env(_: &str) -> Option<OsString> {
     None
 }
 
-fn context<'a>(env: &'a dyn Fn(&str) -> Option<OsString>) -> CatalogContext<'a> {
+type Env = dyn Fn(&str) -> Option<OsString> + Send + Sync;
+
+fn context(env: &Env) -> CatalogContext<'_> {
     CatalogContext::new(
         Some(Path::new("/nonexistent/home")),
         env,
@@ -194,6 +197,38 @@ fn registry_lookup_trims_and_ignores_ascii_case() {
     assert_eq!(registry.len(), 2);
 }
 
+/// A made-up vendor whose id is not in canonical form.
+#[derive(Debug)]
+struct Inkwell;
+
+impl Adapter for Inkwell {
+    fn vendor_id(&self) -> &'static str {
+        " InkWell "
+    }
+}
+
+impl Catalog for Inkwell {
+    fn descriptor(&self) -> AdapterDescriptor {
+        AdapterDescriptor {
+            label: "Inkwell".into(),
+            colour: ColourToken::Indigo,
+        }
+    }
+
+    fn built_in(&self) -> VendorCatalog {
+        Ember.built_in()
+    }
+}
+
+#[test]
+fn registry_canonicalizes_the_registered_id() {
+    let mut registry = CatalogRegistry::default();
+    registry.register(Arc::new(Inkwell));
+    for id in ["inkwell", "INKWELL", " InkWell "] {
+        assert!(registry.lookup(id).is_some(), "{id:?}");
+    }
+}
+
 #[test]
 fn default_catalog_is_the_built_in_catalog() {
     let quill = Quill;
@@ -225,6 +260,8 @@ fn catalog_is_dyn_safe() {
     fn send_sync<T: Send + Sync + ?Sized>() {}
     send_sync::<dyn Catalog>();
     send_sync::<CatalogRegistry>();
+    // The Hub moves a context into a blocking task.
+    send_sync::<CatalogContext<'_>>();
 }
 
 #[test]
@@ -235,6 +272,47 @@ fn vendor_catalog_json_is_stable() {
         serde_json::from_str::<VendorCatalog>(CATALOG_JSON).unwrap(),
         value
     );
+}
+
+#[test]
+fn minimal_json_reads_defaults() {
+    let model: ModelOption = serde_json::from_str(r#"{"id":"m"}"#).unwrap();
+    assert_eq!(model, model_option("m"));
+
+    let effort: EffortOption = serde_json::from_str(r#"{"id":"low"}"#).unwrap();
+    assert_eq!(effort, self::effort("low"));
+
+    let mode: PermissionModeOption = serde_json::from_str(r#"{"posture":"ask"}"#).unwrap();
+    assert_eq!(
+        mode,
+        PermissionModeOption {
+            posture: Posture::Ask,
+            is_default: false
+        }
+    );
+
+    let minimal = concat!(
+        r#"{"models_source":{"source":"built_in"},"#,
+        r#""permission_source":{"source":"built_in"}}"#,
+    );
+    let catalog: VendorCatalog = serde_json::from_str(minimal).unwrap();
+    assert_eq!(catalog, Ember.built_in());
+}
+
+#[test]
+fn json_requires_ids_postures_and_provenance() {
+    assert!(serde_json::from_str::<ModelOption>(r#"{"label":"M"}"#).is_err());
+    assert!(serde_json::from_str::<EffortOption>(r#"{"label":"Low"}"#).is_err());
+    assert!(serde_json::from_str::<PermissionModeOption>(r#"{"is_default":true}"#).is_err());
+    assert!(serde_json::from_str::<Provenance>("{}").is_err());
+    for missing in ["models_source", "permission_source"] {
+        let mut value = serde_json::to_value(catalog()).unwrap();
+        value.as_object_mut().unwrap().remove(missing);
+        assert!(
+            serde_json::from_value::<VendorCatalog>(value).is_err(),
+            "{missing}"
+        );
+    }
 }
 
 #[test]
@@ -317,6 +395,16 @@ fn validate_rejects_bad_model_ids() {
         invalid(|c| c.models[1].id = "quill-large".into()),
         CatalogError::DuplicateModelId("quill-large".into())
     );
+    for id in [" quill-small", "quill-small\t", "\nquill-small\n"] {
+        assert_eq!(
+            invalid(|c| c.models[1].id = id.into()),
+            CatalogError::UntrimmedModelId(id.into())
+        );
+    }
+    // Ids are compared exactly: case is not folded.
+    let mut value = catalog();
+    value.models[1].id = "Quill-Large".into();
+    assert_eq!(value.validate(), Ok(()));
 }
 
 #[test]
@@ -333,6 +421,17 @@ fn validate_rejects_bad_efforts() {
     assert_eq!(
         invalid(|c| c.models[0].efforts.push(effort(""))),
         CatalogError::EmptyEffortId { model: model() }
+    );
+    assert_eq!(
+        invalid(|c| c.models[0].efforts.push(effort(" \t "))),
+        CatalogError::EmptyEffortId { model: model() }
+    );
+    assert_eq!(
+        invalid(|c| c.models[0].efforts.push(effort("max "))),
+        CatalogError::UntrimmedEffortId {
+            model: model(),
+            effort: "max ".into()
+        }
     );
     assert_eq!(
         invalid(|c| c.models[0].efforts.push(effort("low"))),
@@ -396,8 +495,143 @@ fn validate_rejects_duplicate_selectable_windows() {
 }
 
 #[test]
+fn validate_rejects_context_windows_json_cannot_carry() {
+    let over = MAX_JSON_SAFE_INTEGER + 1;
+    let out_of_range = |window| CatalogError::ContextWindowOutOfRange {
+        model: "quill-large".into(),
+        window,
+    };
+    assert_eq!(
+        invalid(|c| c.models[0].selectable_windows.push(over)),
+        out_of_range(over)
+    );
+    assert_eq!(
+        invalid(|c| {
+            c.models[0].selectable_windows.clear();
+            c.models[0].context_window = Some(u64::MAX);
+        }),
+        out_of_range(u64::MAX)
+    );
+
+    // The limit itself is accepted.
+    let mut value = catalog();
+    value.models[0].context_window = Some(MAX_JSON_SAFE_INTEGER);
+    value.models[0].selectable_windows = vec![MAX_JSON_SAFE_INTEGER];
+    assert_eq!(value.validate(), Ok(()));
+}
+
+#[test]
+fn validate_limits_the_number_of_models() {
+    let with_models = |count: usize| {
+        let mut value = catalog();
+        value.models = (0..count).map(|i| model_option(&format!("m{i}"))).collect();
+        value.validate()
+    };
+    assert_eq!(with_models(MAX_MODELS), Ok(()));
+    assert_eq!(
+        with_models(MAX_MODELS + 1),
+        Err(CatalogError::TooManyModels {
+            count: MAX_MODELS + 1
+        })
+    );
+}
+
+#[test]
+fn validate_limits_the_number_of_efforts() {
+    let with_efforts = |count: usize| {
+        let mut value = catalog();
+        value.models[0].efforts = (0..count).map(|i| effort(&format!("e{i}"))).collect();
+        value.models[0].default_effort = None;
+        value.validate()
+    };
+    assert_eq!(with_efforts(MAX_EFFORTS_PER_MODEL), Ok(()));
+    assert_eq!(
+        with_efforts(MAX_EFFORTS_PER_MODEL + 1),
+        Err(CatalogError::TooManyEfforts {
+            model: "quill-large".into(),
+            count: MAX_EFFORTS_PER_MODEL + 1
+        })
+    );
+}
+
+#[test]
+fn validate_limits_the_number_of_selectable_windows() {
+    let with_windows = |count: u64| {
+        let mut value = catalog();
+        value.models[0].context_window = None;
+        value.models[0].selectable_windows = (1..=count).collect();
+        value.validate()
+    };
+    let limit = MAX_SELECTABLE_WINDOWS as u64;
+    assert_eq!(with_windows(limit), Ok(()));
+    assert_eq!(
+        with_windows(limit + 1),
+        Err(CatalogError::TooManySelectableWindows {
+            model: "quill-large".into(),
+            count: MAX_SELECTABLE_WINDOWS + 1
+        })
+    );
+}
+
+#[test]
+fn validate_limits_the_length_of_ids() {
+    let at = "m".repeat(MAX_ID_BYTES);
+    let over = "m".repeat(MAX_ID_BYTES + 1);
+
+    let mut value = catalog();
+    value.models[1].id = at.clone();
+    assert_eq!(value.validate(), Ok(()));
+    assert_eq!(
+        invalid(|c| c.models[1].id = over.clone()),
+        CatalogError::ModelIdTooLong {
+            len: MAX_ID_BYTES + 1
+        }
+    );
+
+    let mut value = catalog();
+    value.models[0].efforts.push(effort(&at));
+    assert_eq!(value.validate(), Ok(()));
+    assert_eq!(
+        invalid(|c| c.models[0].efforts.push(effort(&over))),
+        CatalogError::EffortIdTooLong {
+            model: "quill-large".into(),
+            len: MAX_ID_BYTES + 1
+        }
+    );
+}
+
+#[test]
+fn validate_limits_the_length_of_labels() {
+    let at = "l".repeat(MAX_LABEL_BYTES);
+    let over = "l".repeat(MAX_LABEL_BYTES + 1);
+
+    let mut value = catalog();
+    value.models[1].label = Some(at.clone());
+    assert_eq!(value.validate(), Ok(()));
+    assert_eq!(
+        invalid(|c| c.models[1].label = Some(over.clone())),
+        CatalogError::ModelLabelTooLong {
+            model: "quill-small".into(),
+            len: MAX_LABEL_BYTES + 1
+        }
+    );
+
+    let mut value = catalog();
+    value.models[0].efforts[1].label = Some(at.clone());
+    assert_eq!(value.validate(), Ok(()));
+    assert_eq!(
+        invalid(|c| c.models[0].efforts[1].label = Some(over.clone())),
+        CatalogError::EffortLabelTooLong {
+            model: "quill-large".into(),
+            effort: "high".into(),
+            len: MAX_LABEL_BYTES + 1
+        }
+    );
+}
+
+#[test]
 fn validate_rejects_provenance_json_cannot_carry() {
-    let limit = Duration::from_millis(MAX_JSON_MILLIS);
+    let limit = Duration::from_millis(MAX_JSON_SAFE_INTEGER);
     let over = limit + Duration::from_millis(1);
     type Field = fn(&mut VendorCatalog) -> &mut Provenance;
     let fields: [(&str, Field); 2] = [
@@ -457,5 +691,9 @@ fn catalog_errors_name_the_value() {
     assert_eq!(
         CatalogError::DuplicatePosture(Posture::AcceptEdits).to_string(),
         "posture `accept-edits` is listed more than once"
+    );
+    assert_eq!(
+        CatalogError::TooManyModels { count: 300 }.to_string(),
+        "the catalog lists 300 models; the limit is 256"
     );
 }

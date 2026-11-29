@@ -17,7 +17,27 @@
 //! `null` when absent. Integers need no date library, sort and compare directly in JavaScript,
 //! and carry their unit in the field name. Sub-millisecond precision is dropped. A missing field
 //! reads as `null`. [`VendorCatalog::validate`] keeps both values at or below
-//! [`MAX_JSON_MILLIS`], so JavaScript reads them exactly.
+//! [`MAX_JSON_SAFE_INTEGER`], so JavaScript reads them exactly. The same limit applies to
+//! context windows.
+//!
+//! # Required and optional JSON fields
+//!
+//! Deserialization requires these fields: `id` in [`ModelOption`] and [`EffortOption`],
+//! `posture` in [`PermissionModeOption`], `source` in [`Provenance`], and `models_source` and
+//! `permission_source` in [`VendorCatalog`]. All other fields are optional. A missing list
+//! reads as empty, a missing flag reads as `false` and a missing `Option` reads as `null`.
+//! Serialization always writes every field.
+//!
+//! # Order
+//!
+//! List order is display order: `models`, `efforts`, `selectable_windows` and
+//! `permission_modes`. FerroDeck shows each list in the order it receives.
+//!
+//! # Size limits
+//!
+//! Catalogs can come from vendor cache files that FerroLoop does not control, so
+//! [`VendorCatalog::validate`] limits their size: [`MAX_MODELS`], [`MAX_EFFORTS_PER_MODEL`],
+//! [`MAX_SELECTABLE_WINDOWS`], [`MAX_ID_BYTES`] and [`MAX_LABEL_BYTES`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -29,9 +49,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Adapter, Posture, VendorAdapterError};
 
-/// The largest millisecond value a [`Provenance`] may carry: `2^53 - 1`, JavaScript's
-/// `Number.MAX_SAFE_INTEGER`. A larger value loses precision when FerroDeck parses it.
-pub const MAX_JSON_MILLIS: u64 = (1 << 53) - 1;
+/// The largest integer a catalog may carry in JSON (a millisecond value in a [`Provenance`] or a
+/// context window): `2^53 - 1`, JavaScript's `Number.MAX_SAFE_INTEGER`. A larger value loses
+/// precision when FerroDeck parses it.
+pub const MAX_JSON_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// The most models a [`VendorCatalog`] may list.
+pub const MAX_MODELS: usize = 256;
+
+/// The most efforts a [`ModelOption`] may list.
+pub const MAX_EFFORTS_PER_MODEL: usize = 32;
+
+/// The most selectable context windows a [`ModelOption`] may list.
+pub const MAX_SELECTABLE_WINDOWS: usize = 32;
+
+/// The longest model or effort id, in UTF-8 bytes.
+pub const MAX_ID_BYTES: usize = 128;
+
+/// The longest model or effort label, in UTF-8 bytes.
+pub const MAX_LABEL_BYTES: usize = 256;
 
 /// Where a catalog answer came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,16 +149,21 @@ pub struct ModelOption {
     /// Display text; `None` shows `id`.
     pub label: Option<String>,
     /// The vendor uses this model when none is chosen.
+    #[serde(default)]
     pub is_default: bool,
     /// Effort choices in display order. Empty means the model has no effort choice.
+    #[serde(default)]
     pub efforts: Vec<EffortOption>,
     /// The effort the vendor uses when none is chosen; one of `efforts`.
     pub default_effort: Option<String>,
     /// A launch must name an effort.
+    #[serde(default)]
     pub effort_required: bool,
     /// The default context window in tokens, when known.
     pub context_window: Option<u64>,
-    /// Context windows the user can choose, in tokens. Empty means no choice.
+    /// Context windows the user can choose, in tokens and in display order. Empty means no
+    /// choice.
+    #[serde(default)]
     pub selectable_windows: Vec<u64>,
 }
 
@@ -131,6 +172,7 @@ pub struct ModelOption {
 pub struct PermissionModeOption {
     pub posture: Posture,
     /// The vendor uses this posture when none is chosen.
+    #[serde(default)]
     pub is_default: bool,
 }
 
@@ -139,8 +181,12 @@ pub struct PermissionModeOption {
 /// its own [`Provenance`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VendorCatalog {
+    /// Models in display order.
+    #[serde(default)]
     pub models: Vec<ModelOption>,
     pub models_source: Provenance,
+    /// Permission postures in display order.
+    #[serde(default)]
     pub permission_modes: Vec<PermissionModeOption>,
     pub permission_source: Provenance,
 }
@@ -149,14 +195,37 @@ pub struct VendorCatalog {
 /// that breaks it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogError {
+    #[error("the catalog lists {count} models; the limit is {MAX_MODELS}")]
+    TooManyModels { count: usize },
     #[error("a model id is empty")]
     EmptyModelId,
+    #[error("a model id is {len} bytes long; the limit is {MAX_ID_BYTES}")]
+    ModelIdTooLong { len: usize },
+    #[error("model id `{0}` has leading or trailing whitespace")]
+    UntrimmedModelId(String),
+    #[error("model `{model}` has a label {len} bytes long; the limit is {MAX_LABEL_BYTES}")]
+    ModelLabelTooLong { model: String, len: usize },
     #[error("model `{0}` is listed more than once")]
     DuplicateModelId(String),
     #[error("more than one model is the default")]
     MultipleDefaultModels,
+    #[error("model `{model}` lists {count} efforts; the limit is {MAX_EFFORTS_PER_MODEL}")]
+    TooManyEfforts { model: String, count: usize },
     #[error("model `{model}` has an empty effort id")]
     EmptyEffortId { model: String },
+    #[error("model `{model}` has an effort id {len} bytes long; the limit is {MAX_ID_BYTES}")]
+    EffortIdTooLong { model: String, len: usize },
+    #[error("model `{model}` has effort id `{effort}` with leading or trailing whitespace")]
+    UntrimmedEffortId { model: String, effort: String },
+    #[error(
+        "model `{model}` has effort `{effort}` with a label {len} bytes long; the limit is \
+         {MAX_LABEL_BYTES}"
+    )]
+    EffortLabelTooLong {
+        model: String,
+        effort: String,
+        len: usize,
+    },
     #[error("model `{model}` lists effort `{effort}` more than once")]
     DuplicateEffortId { model: String, effort: String },
     #[error("model `{model}` defaults to effort `{effort}`, which it does not list")]
@@ -169,6 +238,13 @@ pub enum CatalogError {
     ZeroContextWindow { model: String },
     #[error("model `{model}` lists context window {window} more than once")]
     DuplicateContextWindow { model: String, window: u64 },
+    #[error("model `{model}` has context window {window}, past the JSON integer limit")]
+    ContextWindowOutOfRange { model: String, window: u64 },
+    #[error(
+        "model `{model}` lists {count} selectable context windows; the limit is \
+         {MAX_SELECTABLE_WINDOWS}"
+    )]
+    TooManySelectableWindows { model: String, count: usize },
     #[error("`{provenance}` has an observation time before the Unix epoch")]
     ObservedBeforeEpoch { provenance: &'static str },
     #[error("`{provenance}` has an observation time past the JSON millisecond limit")]
@@ -182,22 +258,41 @@ pub enum CatalogError {
 }
 
 impl VendorCatalog {
-    /// Check the invariants that the Hub and FerroDeck rely on: model ids are nonempty and
-    /// unique, at most one model is the default, each model's effort ids are nonempty and
-    /// unique, `default_effort` is one of `efforts`, `effort_required` implies some efforts,
-    /// context windows are nonzero and `selectable_windows` has no repeats, a model with both a
+    /// Check the invariants that the Hub and FerroDeck rely on: model ids are nonempty, have
+    /// no leading or trailing whitespace and are unique, at most one model is the default, each
+    /// model's effort ids obey the same id rules, `default_effort` is one of `efforts`,
+    /// `effort_required` implies some efforts, context windows are nonzero, at or below
+    /// [`MAX_JSON_SAFE_INTEGER`] and `selectable_windows` has no repeats, a model with both a
     /// `context_window` and `selectable_windows` lists the default among the choices, postures
-    /// are unique with at most one default, and each [`Provenance`] has no `observed_at` before
-    /// the Unix epoch and no millisecond value above [`MAX_JSON_MILLIS`].
+    /// are unique with at most one default, each [`Provenance`] has no `observed_at` before the
+    /// Unix epoch and no millisecond value above [`MAX_JSON_SAFE_INTEGER`], and the catalog is
+    /// within the size limits in the module documentation.
     ///
-    /// A catalog may have no default model: the vendor then picks.
+    /// A catalog may have no default model: the vendor then picks. Ids are compared exactly;
+    /// validation does not change case.
+    ///
+    /// The Hub must call this on every catalog that it receives from an adapter or reads from
+    /// its own cache, before it serves or stores the catalog.
     pub fn validate(&self) -> Result<(), CatalogError> {
         self.models_source.validate("models_source")?;
         self.permission_source.validate("permission_source")?;
+        if self.models.len() > MAX_MODELS {
+            return Err(CatalogError::TooManyModels {
+                count: self.models.len(),
+            });
+        }
         let mut model_ids = BTreeSet::new();
         for model in &self.models {
             if model.id.trim().is_empty() {
                 return Err(CatalogError::EmptyModelId);
+            }
+            if model.id.len() > MAX_ID_BYTES {
+                return Err(CatalogError::ModelIdTooLong {
+                    len: model.id.len(),
+                });
+            }
+            if model.id.trim() != model.id {
+                return Err(CatalogError::UntrimmedModelId(model.id.clone()));
             }
             if !model_ids.insert(model.id.as_str()) {
                 return Err(CatalogError::DuplicateModelId(model.id.clone()));
@@ -229,15 +324,50 @@ impl VendorCatalog {
 impl ModelOption {
     fn validate(&self) -> Result<(), CatalogError> {
         let model = || self.id.clone();
+        if let Some(label) = &self.label
+            && label.len() > MAX_LABEL_BYTES
+        {
+            return Err(CatalogError::ModelLabelTooLong {
+                model: model(),
+                len: label.len(),
+            });
+        }
+        if self.efforts.len() > MAX_EFFORTS_PER_MODEL {
+            return Err(CatalogError::TooManyEfforts {
+                model: model(),
+                count: self.efforts.len(),
+            });
+        }
         let mut effort_ids = BTreeSet::new();
         for effort in &self.efforts {
             if effort.id.trim().is_empty() {
                 return Err(CatalogError::EmptyEffortId { model: model() });
             }
+            if effort.id.len() > MAX_ID_BYTES {
+                return Err(CatalogError::EffortIdTooLong {
+                    model: model(),
+                    len: effort.id.len(),
+                });
+            }
+            if effort.id.trim() != effort.id {
+                return Err(CatalogError::UntrimmedEffortId {
+                    model: model(),
+                    effort: effort.id.clone(),
+                });
+            }
             if !effort_ids.insert(effort.id.as_str()) {
                 return Err(CatalogError::DuplicateEffortId {
                     model: model(),
                     effort: effort.id.clone(),
+                });
+            }
+            if let Some(label) = &effort.label
+                && label.len() > MAX_LABEL_BYTES
+            {
+                return Err(CatalogError::EffortLabelTooLong {
+                    model: model(),
+                    effort: effort.id.clone(),
+                    len: label.len(),
                 });
             }
         }
@@ -252,8 +382,25 @@ impl ModelOption {
         if self.effort_required && self.efforts.is_empty() {
             return Err(CatalogError::EffortRequiredWithoutEfforts { model: model() });
         }
+        if self.selectable_windows.len() > MAX_SELECTABLE_WINDOWS {
+            return Err(CatalogError::TooManySelectableWindows {
+                model: model(),
+                count: self.selectable_windows.len(),
+            });
+        }
         if self.context_window == Some(0) || self.selectable_windows.contains(&0) {
             return Err(CatalogError::ZeroContextWindow { model: model() });
+        }
+        if let Some(&window) = self
+            .context_window
+            .iter()
+            .chain(&self.selectable_windows)
+            .find(|&&window| window > MAX_JSON_SAFE_INTEGER)
+        {
+            return Err(CatalogError::ContextWindowOutOfRange {
+                model: model(),
+                window,
+            });
         }
         let mut windows = BTreeSet::new();
         for &window in &self.selectable_windows {
@@ -280,7 +427,7 @@ impl ModelOption {
 impl Provenance {
     /// `name` is the field that holds this provenance, for the error.
     fn validate(&self, name: &'static str) -> Result<(), CatalogError> {
-        let within = |duration: Duration| duration.as_millis() <= u128::from(MAX_JSON_MILLIS);
+        let within = |duration: Duration| duration.as_millis() <= u128::from(MAX_JSON_SAFE_INTEGER);
         if let Some(time) = self.observed_at {
             let since = time
                 .duration_since(std::time::UNIX_EPOCH)
@@ -303,8 +450,9 @@ impl Provenance {
 pub struct CatalogContext<'a> {
     /// The home directory whose vendor caches the catalog may read. `None` reads none.
     pub home: Option<&'a Path>,
-    /// Read only named vendor settings, such as a config-directory override.
-    pub env: &'a dyn Fn(&str) -> Option<OsString>,
+    /// Read only named vendor settings, such as a config-directory override. `Send + Sync`, so
+    /// the Hub can move the context into a blocking task.
+    pub env: &'a (dyn Fn(&str) -> Option<OsString> + Send + Sync),
     /// Return by this time; past it, return what is known or an error.
     pub deadline: Instant,
 }
@@ -312,7 +460,7 @@ pub struct CatalogContext<'a> {
 impl<'a> CatalogContext<'a> {
     pub fn new(
         home: Option<&'a Path>,
-        env: &'a dyn Fn(&str) -> Option<OsString>,
+        env: &'a (dyn Fn(&str) -> Option<OsString> + Send + Sync),
         deadline: Instant,
     ) -> Self {
         Self {
@@ -363,7 +511,8 @@ pub struct CatalogRegistry {
 }
 
 impl CatalogRegistry {
-    /// Add an adapter, replacing any adapter registered under the same id.
+    /// Add an adapter, replacing any adapter registered under the same id. The key is trimmed
+    /// and lowercased like a [`Self::lookup`] id, so an adapter is found under any case.
     pub fn register(&mut self, adapter: Arc<dyn Catalog>) {
         self.adapters
             .insert(canonical_id(adapter.vendor_id()), adapter);
