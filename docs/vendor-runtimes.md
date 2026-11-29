@@ -141,9 +141,9 @@ Notes about the adapters:
   window that is too large) is removed or shortened, and the other models stay. The Codex and
   Muse cache parsers use the same rules. The Grok answer has no maximum age. When the cache
   file is missing, the adapter gives its built-in list, and that answer has no maximum age
-  too. Thus a cache file that the Grok CLI writes later is not seen until the Hub restarts or
-  the Owner uses `?refresh=1`. The Hub will read the cache again on its own only when the Grok
-  adapter reports `reads_vendor_files() == true`. That method comes with #662.
+  too. The Grok adapter reports `reads_vendor_files() == true`, so the Hub reads the cache
+  file again each 30 seconds, also after a built-in answer. Thus a cache file that the Grok
+  CLI writes later is seen without a Hub restart or `?refresh=1`.
 
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain

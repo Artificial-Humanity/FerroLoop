@@ -115,12 +115,11 @@ const GROK_MODELS_CACHE: &str = ".grok/models_cache.json";
 ///
 /// The cache answer has no maximum age (`max_age: None`). The file's age says nothing about
 /// whether its list is current: the CLI rewrites it when it refreshes its own list. So the Hub
-/// keeps the answer until `?refresh=1` or a restart, and does not mark an old file stale.
+/// does not mark an old file stale.
 ///
-/// The built-in answer for a missing cache file also has no maximum age, so a cache file that
-/// the CLI writes later is not seen until `?refresh=1` or a restart.
-// TODO(#662): return `true` from `Catalog::reads_vendor_files()` once #662 adds it to the
-// contract, so the Hub re-reads the cache after serving the built-in fallback.
+/// [`Catalog::reads_vendor_files`] is `true`: the Hub reads the cache again about every 30 s,
+/// also after the built-in answer for a missing cache file, so a cache file that the CLI writes
+/// or rewrites later is seen without `?refresh=1` or a restart.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct GrokCatalogAdapter;
 
@@ -171,6 +170,11 @@ impl Catalog for GrokCatalogAdapter {
             .validate()
             .map_err(|_| protocol("gives an invalid catalog"))?;
         Ok(catalog)
+    }
+
+    /// The CLI writes and rewrites `~/.grok/models_cache.json` at any time.
+    fn reads_vendor_files(&self) -> bool {
+        true
     }
 }
 

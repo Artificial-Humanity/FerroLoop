@@ -76,6 +76,15 @@ fn registry_holds_claude_antigravity_and_grok_with_todays_labels_and_colours() {
 }
 
 #[test]
+fn only_grok_reads_vendor_files() {
+    // The Grok CLI rewrites its model cache at any time, so the Hub reads it again. The
+    // Claude and Antigravity catalogs are built in.
+    assert!(adapter("grok").reads_vendor_files());
+    assert!(!adapter("claude").reads_vendor_files());
+    assert!(!adapter("antigravity").reads_vendor_files());
+}
+
+#[test]
 fn every_built_in_catalog_is_valid_and_built_in() {
     for adapter in default_catalog_registry().iter() {
         let catalog = adapter.built_in();
