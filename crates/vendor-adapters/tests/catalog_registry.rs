@@ -133,14 +133,84 @@ fn every_built_in_catalog_is_valid_and_built_in() {
             &[]
         };
         assert_eq!(defaults, expected, "{}", adapter.vendor_id());
-        assert!(
-            catalog
-                .models
-                .iter()
-                .all(|m| m.efforts.iter().all(|e| e.label.is_none())),
-            "{}",
-            adapter.vendor_id()
-        );
+        // Every built-in effort has a shared label, and no label names the default.
+        for effort in catalog.models.iter().flat_map(|m| &m.efforts) {
+            let label = effort.label.as_deref().unwrap_or_else(|| {
+                panic!("{}: effort {} has no label", adapter.vendor_id(), effort.id)
+            });
+            assert!(!label.to_lowercase().contains("default"), "{label}");
+        }
+    }
+}
+
+/// `(id, is_default, description)` of each permission preset of `vendor`'s built-in catalog.
+fn presets(vendor: &str) -> Vec<(String, bool, String)> {
+    adapter(vendor)
+        .built_in()
+        .permission_presets
+        .into_iter()
+        .map(|p| (p.id, p.is_default, p.description.unwrap_or_default()))
+        .collect()
+}
+
+fn preset(id: &str, is_default: bool, description: &str) -> (String, bool, String) {
+    (id.to_owned(), is_default, description.to_owned())
+}
+
+const READ_ONLY: &str = "Reads and plans. Makes no changes.";
+const ASK: &str = "Asks before each change or command.";
+const WORKSPACE: &str = "Works on its own inside the project folder.";
+const FULL: &str = "No limits. Can change any file and run any command.";
+const FULL_SANDBOX_STAYS: &str = "No limits. Can change any file and run any command. The vendor's own sandbox, if any, \
+     stays on.";
+
+/// Each vendor offers the owner's presets that its permission compiler accepts in full
+/// (posture, sandbox and rules, unenforced defaults refused) and whose posture it lists.
+#[test]
+fn permission_presets_are_the_owner_presets_that_compile() {
+    let claude_shaped = vec![
+        preset("read-only", false, READ_ONLY),
+        preset("ask", false, ASK),
+        preset("workspace", true, WORKSPACE),
+        preset("full-access", false, FULL_SANDBOX_STAYS),
+    ];
+    assert_eq!(presets("claude"), claude_shaped);
+    assert_eq!(presets("grok"), claude_shaped);
+    // No `ask` posture; `workspace` is refused: Codex cannot enforce the protected-path default.
+    assert_eq!(
+        presets("codex"),
+        [
+            preset("read-only", false, READ_ONLY),
+            preset("full-access", false, FULL)
+        ]
+    );
+    // No `plan` posture; `ask` and `workspace` are refused for the protected-path default.
+    assert_eq!(presets("muse"), [preset("full-access", false, FULL)]);
+    // No native deny for workspace writes or the web.
+    assert_eq!(
+        presets("antigravity"),
+        [preset("full-access", false, FULL_SANDBOX_STAYS)]
+    );
+    // No permission compiler: only `auto`, so only `workspace`.
+    assert_eq!(
+        presets("local"),
+        [preset(
+            "workspace",
+            true,
+            "Works on its own inside the project folder. This vendor has no sandbox and no \
+             permission rules."
+        )]
+    );
+    for adapter in default_catalog_registry().iter() {
+        let catalog = adapter.built_in();
+        for preset in &catalog.permission_presets {
+            assert_eq!(
+                preset.requires_confirmation,
+                preset.id == "full-access",
+                "{}",
+                preset.id
+            );
+        }
     }
 }
 

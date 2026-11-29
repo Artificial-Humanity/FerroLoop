@@ -1,5 +1,6 @@
 //! Helpers that the vendor `Catalog` implementations share (#635, FerroHost phase 2): the
-//! permission postures a vendor's compiler accepts, reading vendor cache files under
+//! permission postures and permission presets a vendor's compiler accepts, effort labels, reading
+//! vendor cache files under
 //! [`CatalogContext::home`] (one file, or the JSON files of one directory), and logging what a
 //! cache parser left out.
 
@@ -10,10 +11,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fl_core::permissions::{Posture, Transport, Vendor, VendorFacts, compile_posture};
+use fl_core::permissions::{
+    PermissionPolicy, Posture, Preset, PresetPolicy, ReceiptClass, ReceiptSubject, SandboxChoice,
+    Transport, Vendor, VendorFacts, compile, compile_posture,
+};
 use fl_core::vendor_adapter::{
     CatalogContext, CatalogSource, EffortOption, MAX_JSON_SAFE_INTEGER, PermissionModeOption,
-    Provenance, VendorAdapterError,
+    PermissionPreset, Provenance, VendorAdapterError,
 };
 
 use crate::catalog_parse::ParseReport;
@@ -53,14 +57,194 @@ pub(crate) fn permission_modes_for(vendor: Vendor) -> Vec<PermissionModeOption> 
         .collect()
 }
 
-/// Effort options for `ids`, in order, with no labels: FerroDeck shows the id.
+/// Display labels for the effort ids that vendors share (owner choice A, 2026-11-29). An id not
+/// listed here gets no label, and FerroDeck shows the id. The default effort is marked by
+/// `default_effort`, never in a label. No vendor offers `none` or `ultra`, so they have none.
+const EFFORT_LABELS: [(&str, &str); 6] = [
+    ("minimal", "Minimal"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("xhigh", "Extra high"),
+    ("max", "Maximum"),
+];
+
+/// The display label of effort `id` ([`EFFORT_LABELS`]), or `None` for an id not listed there.
+/// Ids are compared exactly, as the launch passes them.
+pub(crate) fn effort_label(id: &str) -> Option<String> {
+    EFFORT_LABELS
+        .iter()
+        .find(|(known, _)| *known == id)
+        .map(|(_, label)| (*label).to_owned())
+}
+
+/// The effort option for `id`, labelled from [`EFFORT_LABELS`].
+pub(crate) fn effort(id: &str) -> EffortOption {
+    EffortOption {
+        id: id.to_owned(),
+        label: effort_label(id),
+    }
+}
+
+/// Effort options for `ids`, in order, labelled from [`EFFORT_LABELS`].
 pub(crate) fn efforts(ids: &[&str]) -> Vec<EffortOption> {
-    ids.iter()
-        .map(|&id| EffortOption {
-            id: id.to_owned(),
-            label: None,
+    ids.iter().map(|&id| effort(id)).collect()
+}
+
+/// One of the owner's four permission presets (2026-11-29), before the vendor's compiler
+/// filters it.
+struct PresetSpec {
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+    posture: Posture,
+    sandbox: SandboxChoice,
+    rules: Preset,
+    requires_confirmation: bool,
+    is_default: bool,
+}
+
+/// The owner's presets in display order. "Full access" keeps the workspace rules, as FerroDeck's
+/// controls do when the posture becomes bypass; under bypass only their allows remain
+/// ([`PresetPolicy::policy_under`]).
+const PRESETS: [PresetSpec; 4] = [
+    PresetSpec {
+        id: "read-only",
+        label: "Read only",
+        description: "Reads and plans. Makes no changes.",
+        posture: Posture::Plan,
+        sandbox: SandboxChoice::VendorDefault,
+        rules: Preset::ReadOnly,
+        requires_confirmation: false,
+        is_default: false,
+    },
+    PresetSpec {
+        id: "ask",
+        label: "Ask before changes",
+        description: "Asks before each change or command.",
+        posture: Posture::Ask,
+        sandbox: SandboxChoice::VendorDefault,
+        rules: Preset::Workspace,
+        requires_confirmation: false,
+        is_default: false,
+    },
+    PresetSpec {
+        id: "workspace",
+        label: "Work in the project",
+        description: "Works on its own inside the project folder.",
+        posture: Posture::Auto,
+        sandbox: SandboxChoice::VendorDefault,
+        rules: Preset::Workspace,
+        requires_confirmation: false,
+        is_default: true,
+    },
+    PresetSpec {
+        id: "full-access",
+        label: "Full access",
+        description: "No limits. Can change any file and run any command.",
+        posture: Posture::Bypass,
+        sandbox: SandboxChoice::Off,
+        rules: Preset::Workspace,
+        requires_confirmation: true,
+        is_default: false,
+    },
+];
+
+/// What a vendor's permission compiler said about one preset's policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresetCheck {
+    /// Refused: the vendor cannot launch this preset.
+    Refused,
+    /// Compiled. `sandbox_exact` is `false` when the sandbox receipt is not exact: the vendor
+    /// cannot give the requested sandbox choice.
+    Accepted { sandbox_exact: bool },
+    /// The vendor has no permission compiler: nothing of the preset but its posture applies.
+    NoCompiler,
+}
+
+/// The owner's presets that `check` accepts and whose posture is in `modes`, in display order.
+///
+/// The default is "Work in the project". When that preset is left out, the first preset whose
+/// posture is the default of `modes` is the default; else there is none. A description gains a
+/// note when the vendor cannot give the preset's sandbox choice, or has no permission compiler.
+fn presets_from(
+    modes: &[PermissionModeOption],
+    check: impl Fn(&PermissionPolicy) -> PresetCheck,
+) -> Vec<PermissionPreset> {
+    let mut presets: Vec<PermissionPreset> = PRESETS
+        .iter()
+        .filter(|spec| modes.iter().any(|mode| mode.posture == spec.posture))
+        .filter_map(|spec| {
+            let policy = spec.rules.policy_under(spec.posture, spec.sandbox);
+            let note = match check(&policy) {
+                PresetCheck::Refused => return None,
+                PresetCheck::Accepted {
+                    sandbox_exact: true,
+                } => None,
+                PresetCheck::Accepted {
+                    sandbox_exact: false,
+                } => Some(match spec.sandbox {
+                    SandboxChoice::VendorDefault => "This vendor has no OS sandbox.",
+                    SandboxChoice::Off => "The vendor's own sandbox, if any, stays on.",
+                }),
+                PresetCheck::NoCompiler => {
+                    Some("This vendor has no sandbox and no permission rules.")
+                }
+            };
+            Some(PermissionPreset {
+                id: spec.id.to_owned(),
+                label: spec.label.to_owned(),
+                description: Some(match note {
+                    Some(note) => format!("{} {note}", spec.description),
+                    None => spec.description.to_owned(),
+                }),
+                posture: spec.posture,
+                sandbox: spec.sandbox,
+                rules: spec.rules,
+                requires_confirmation: spec.requires_confirmation,
+                is_default: spec.is_default,
+            })
         })
-        .collect()
+        .collect();
+    if !presets.iter().any(|preset| preset.is_default) {
+        let default_posture = modes.iter().find(|mode| mode.is_default).map(|m| m.posture);
+        if let Some(preset) = presets
+            .iter_mut()
+            .find(|preset| Some(preset.posture) == default_posture)
+        {
+            preset.is_default = true;
+        }
+    }
+    presets
+}
+
+/// The owner's permission presets that `vendor` can launch, in display order.
+///
+/// Each preset's full policy ([`PresetPolicy::policy_under`]: posture, sandbox and rules) is
+/// compiled as [`permission_modes_for`] compiles a posture (PTY transport, no proven facts, the
+/// vendor's default automatic approval, unenforced defaults refused). A refused preset is left
+/// out, and so is a preset whose posture [`permission_modes_for`] does not list. A downgrade is
+/// accepted; when the sandbox receipt is not exact, the description says so. Pure: no I/O.
+pub(crate) fn default_presets(vendor: Vendor) -> Vec<PermissionPreset> {
+    let facts = VendorFacts::new(Transport::Pty);
+    presets_from(&permission_modes_for(vendor), |policy| {
+        match compile(vendor, &facts, policy) {
+            Err(_) => PresetCheck::Refused,
+            Ok(plan) => PresetCheck::Accepted {
+                sandbox_exact: plan
+                    .receipts
+                    .iter()
+                    .filter(|line| line.subject == ReceiptSubject::Sandbox)
+                    .all(|line| line.class == ReceiptClass::Exact),
+            },
+        }
+    })
+}
+
+/// The owner's permission presets for a vendor that the permission compiler does not know: those
+/// whose posture `modes` lists, each with a note that no sandbox or rule applies.
+pub(crate) fn presets_without_compiler(modes: &[PermissionModeOption]) -> Vec<PermissionPreset> {
+    presets_from(modes, |_| PresetCheck::NoCompiler)
 }
 
 /// Provenance of a list read from a vendor cache file: observed at the file's modification
@@ -729,6 +913,143 @@ mod tests {
                 ("bypass", false)
             ]
         );
+    }
+
+    #[test]
+    fn efforts_get_the_shared_labels() {
+        let labelled: Vec<_> = efforts(&[
+            "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "none", "High",
+        ])
+        .into_iter()
+        .map(|e| (e.id, e.label))
+        .collect();
+        let want = [
+            ("minimal", Some("Minimal")),
+            ("low", Some("Low")),
+            ("medium", Some("Medium")),
+            ("high", Some("High")),
+            ("xhigh", Some("Extra high")),
+            ("max", Some("Maximum")),
+            ("ultra", None),
+            ("none", None),
+            ("High", None),
+        ]
+        .map(|(id, label)| (id.to_owned(), label.map(str::to_owned)));
+        assert_eq!(labelled, want);
+    }
+
+    fn mode(posture: Posture, is_default: bool) -> PermissionModeOption {
+        PermissionModeOption {
+            posture,
+            is_default,
+        }
+    }
+
+    fn ids_and_defaults(presets: &[PermissionPreset]) -> Vec<(&str, bool)> {
+        presets
+            .iter()
+            .map(|p| (p.id.as_str(), p.is_default))
+            .collect()
+    }
+
+    #[test]
+    fn presets_follow_the_listed_postures_and_move_the_default() {
+        let all = [
+            mode(Posture::Ask, false),
+            mode(Posture::Auto, true),
+            mode(Posture::Plan, false),
+            mode(Posture::Bypass, false),
+        ];
+        let accept = |_: &PermissionPolicy| PresetCheck::Accepted {
+            sandbox_exact: true,
+        };
+        assert_eq!(
+            ids_and_defaults(&presets_from(&all, accept)),
+            [
+                ("read-only", false),
+                ("ask", false),
+                ("workspace", true),
+                ("full-access", false)
+            ]
+        );
+        // `workspace` refused: the first preset with the default posture becomes the default.
+        let no_workspace = |policy: &PermissionPolicy| {
+            if policy.posture == Posture::Auto {
+                PresetCheck::Refused
+            } else {
+                PresetCheck::Accepted {
+                    sandbox_exact: true,
+                }
+            }
+        };
+        let ask_default = [mode(Posture::Ask, true), mode(Posture::Auto, false)];
+        assert_eq!(
+            ids_and_defaults(&presets_from(&ask_default, no_workspace)),
+            [("ask", true)]
+        );
+        // No preset has the default posture: no default.
+        assert_eq!(
+            ids_and_defaults(&presets_from(&all, no_workspace)),
+            [("read-only", false), ("ask", false), ("full-access", false)]
+        );
+        assert!(presets_from(&[], accept).is_empty());
+    }
+
+    #[test]
+    fn preset_descriptions_note_what_the_vendor_cannot_give() {
+        let modes = [mode(Posture::Auto, true), mode(Posture::Bypass, false)];
+        let inexact = |_: &PermissionPolicy| PresetCheck::Accepted {
+            sandbox_exact: false,
+        };
+        let descriptions: Vec<_> = presets_from(&modes, inexact)
+            .into_iter()
+            .map(|p| p.description.unwrap())
+            .collect();
+        assert_eq!(
+            descriptions,
+            [
+                "Works on its own inside the project folder. This vendor has no OS sandbox.",
+                "No limits. Can change any file and run any command. The vendor's own sandbox, \
+                 if any, stays on."
+            ]
+        );
+        let local = presets_without_compiler(&[mode(Posture::Auto, true)]);
+        assert_eq!(ids_and_defaults(&local), [("workspace", true)]);
+        assert_eq!(
+            local[0].description.as_deref(),
+            Some(
+                "Works on its own inside the project folder. This vendor has no sandbox and no \
+                 permission rules."
+            )
+        );
+    }
+
+    /// Every vendor's presets validate in a catalog with its permission modes: each preset's
+    /// posture is listed, ids are unique and at most one is the default.
+    #[test]
+    fn default_presets_validate_for_every_vendor() {
+        use fl_core::vendor_adapter::VendorCatalog;
+        for vendor in Vendor::ALL {
+            let catalog = VendorCatalog {
+                models: Vec::new(),
+                models_source: Provenance::built_in(),
+                permission_modes: permission_modes_for(vendor),
+                permission_presets: default_presets(vendor),
+                permission_source: Provenance::built_in(),
+            };
+            catalog
+                .validate()
+                .unwrap_or_else(|e| panic!("{vendor:?}: {e}"));
+            for preset in &catalog.permission_presets {
+                let spec = PRESETS.iter().find(|s| s.id == preset.id).unwrap();
+                let policy = spec.rules.policy_under(spec.posture, spec.sandbox);
+                assert!(
+                    compile(vendor, &VendorFacts::new(Transport::Pty), &policy).is_ok(),
+                    "{vendor:?} {}",
+                    preset.id
+                );
+            }
+        }
     }
 
     fn no_env(_: &str) -> Option<OsString> {
