@@ -306,8 +306,8 @@ project edits could skip the prompt:
   ask"). No run has shown Grok skipping the prompt.
 
 With the vendor's default rules the preset allows nothing, so edits, commands and the web all
-ask first. Like Full access, it compiles only the posture and
-sandbox axes and always has `"unenforced_defaults": "refuse"`.
+ask first. Like Full access, it compiles only the posture and sandbox axes and always has
+`"unenforced_defaults": "refuse"`.
 
 The adapter keeps a preset only when its posture is in `permission_modes` and the full
 permission compiler accepts the preset's posture, sandbox and rule set together (PTY
@@ -339,10 +339,10 @@ decides." The notes come in this order: acknowledged denies, allows not granted,
 
 When the compiled plan shows that the vendor cannot turn its own sandbox off for Full access,
 the description says so. On a vendor whose automatic approval at `auto` is the vendor's
-automatic reviewer, Work in the project says that a reviewer approves each action. The base
-text of Work in the project claims only what the compiled plan grants exactly (every receipt
-line of the allow is exact). It says "Makes changes in the project" only when the plan grants
-the workspace-write allow; otherwise it says "Works in the project" and adds "The vendor's own
+automatic reviewer, Work in the project says that a reviewer approves each action. The base text
+of Work in the project claims only what the compiled plan grants exactly (every receipt line of
+the allow is exact). It says "Makes changes in the project" only when the plan grants the
+workspace-write allow; otherwise it says "Works in the project" and adds "The vendor's own
 settings decide which changes it can make" (with "without asking" when nobody reviews), and the
 workspace-write note is left out because it would repeat that. It says that it can use the web
 only when the plan grants the web allow; otherwise it makes no web claim and has the web note
@@ -351,11 +351,14 @@ above. When the web allow opens the sandbox network rather than only web tools, 
 2026-11-29). The plan has no typed field for this, since a receipt line does not keep its
 surface, so the adapter reads the native form on the web allow's exact receipt lines:
 `network_access=true` (Codex, workspace-write sandbox) and `--sandbox-network enabled` (Muse)
-open the sandbox network; `WebFetch` and `WebSearch` tool rules (Claude, Grok) do not. Ask before changes says "Asks before each change or command." Its plan grants no allow.
-When the compiled plan does not pin the `ask` posture exactly (a posture receipt line is not
-exact), it adds "The vendor's own settings may let some actions run without asking." When the
-default preset is not kept, the first kept preset with the vendor's default posture becomes the
-default, but never a preset that needs a confirm step.
+open the sandbox network; `WebFetch` and `WebSearch` tool rules (Claude, Grok) do not. The
+sentence is fail-safe: any one exact line that opens the network adds it, even when another line
+of the web allow is downgraded and the description makes no web claim. Ask before changes says
+"Asks before each change or command." Its plan grants no allow. When the compiled plan does not
+pin the `ask` posture exactly (a posture receipt line is not exact), it adds "The vendor's own
+settings may let some actions run without asking." When the default preset is not kept, the
+first kept preset with the vendor's default posture becomes the default, but never a preset that
+needs a confirm step.
 
 Advanced only (owner decision on #668): when every kept preset needs a confirm step, that is,
 when Full access would be the only preset, the adapter offers no presets. The client then shows
@@ -374,16 +377,17 @@ Today the presets are:
 
 On Codex, Muse and Antigravity, the acknowledged presets accept one gap: the `workspace-web`
 rules leave the canonical default deny of `fs_write_protected`, which the vendor cannot enforce
-under a writable sandbox. Because `workspace-web` names no deny, Antigravity can
-offer Work in the project; it is no longer advanced only. It does not grant the web allow,
-though: its Work in the project reads "Makes changes in the project without asking." with the
-protected-path, web and MCP notes. Muse does not grant the workspace-write allow without a
-verified workspace profile. Its Work in the project reads "Works in the project and can use the
-web; an automatic reviewer approves each action. Commands can reach any host on the network. The
-vendor's own settings decide which changes it can make." with the protected-path note. Codex's
-Work in the project reads "Makes changes in the project and can use the web; an automatic reviewer approves each
-action. Commands can reach any host on the network." with the protected-path and MCP notes. Its Ask before changes reads "Asks before each
-change or command. The vendor's own settings may let some actions run without asking."
+under a writable sandbox. Because `workspace-web` names no deny, Antigravity can offer Work in
+the project; it is no longer advanced only. It does not grant the web allow, though: its Work in
+the project reads "Makes changes in the project without asking." with the protected-path, web
+and MCP notes. Muse does not grant the workspace-write allow without a verified workspace
+profile. Its Work in the project reads "Works in the project and can use the web; an automatic
+reviewer approves each action. Commands can reach any host on the network. The vendor's own
+settings decide which changes it can make." with the protected-path note. Codex's Work in the
+project reads "Makes changes in the project and can use the web; an automatic reviewer approves
+each action. Commands can reach any host on the network." with the protected-path and MCP notes.
+Muse's Ask before changes reads "Asks before each change or command. The vendor's own settings
+may let some actions run without asking."
 
 `VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
 with the `bypass` posture or the sandbox off does not need a confirm step or is the default, or

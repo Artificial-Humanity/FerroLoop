@@ -182,7 +182,9 @@ fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
         AutoApproval::VendorReviewer => "; an automatic reviewer approves each action.",
         AutoApproval::AskHuman => "; asks you when the vendor wants approval.",
     };
-    let network = if grants.web && grants.open_network {
+    // Fail-safe: an open sandbox network is disclosed even when the web allow is not granted
+    // exactly (another of its lines is downgraded).
+    let network = if grants.open_network {
         OPEN_NETWORK_SENTENCE
     } else {
         ""
@@ -197,9 +199,9 @@ fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
     format!("{subject}{web}{approval}{network}{settings}")
 }
 
-/// What the `auto` description adds when the plan grants the web by opening the sandbox
-/// network ([`opens_sandbox_network`]) rather than through web tools only ("Open the network",
-/// owner decision 2026-11-29).
+/// What the `auto` description adds when any exact line of the plan's web allow opens the
+/// sandbox network ([`opens_sandbox_network`]) rather than web tools only ("Open the network",
+/// owner decision 2026-11-29), whether or not the whole web allow is granted exactly.
 const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network.";
 
 /// The native forms of a web allow that open the sandbox network to every host for commands,
@@ -209,8 +211,9 @@ const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network
 /// whose native forms are tool rules (`WebFetch`, `WebSearch`) is scoped to those tools.
 const SANDBOX_NETWORK_FORMS: [&str; 2] = ["network_access=true", "--sandbox-network enabled"];
 
-/// Whether `plan` grants the web by opening the sandbox network: an exact rule allow of
-/// `network_web` whose native form is one of [`SANDBOX_NETWORK_FORMS`].
+/// Whether any exact receipt line of a rule allow of `network_web` in `plan` opens the sandbox
+/// network: its native form is one of [`SANDBOX_NETWORK_FORMS`]. Other lines of the same allow
+/// may be downgraded; the network is still open.
 fn opens_sandbox_network(plan: &CompiledPlan) -> bool {
     plan.receipts.iter().any(|line| {
         line.subject == ReceiptSubject::Capability(Capability::NetworkWeb)
@@ -232,7 +235,8 @@ struct Grants {
     writes: bool,
     /// The rule allow of `network_web`.
     web: bool,
-    /// The web allow opens the sandbox network for commands ([`opens_sandbox_network`]).
+    /// An exact line of the web allow opens the sandbox network for commands
+    /// ([`opens_sandbox_network`]), even when the whole allow is not granted exactly.
     open_network: bool,
 }
 
@@ -1719,9 +1723,11 @@ mod tests {
              action. Commands can reach any host on the network. The vendor's own settings \
              decide which changes it can make."
         );
+        // Fail-safe: an open network is disclosed even without the web claim.
         assert_eq!(
             describe_open(AutoApproval::AskHuman, true, false),
-            "Makes changes in the project; asks you when the vendor wants approval."
+            "Makes changes in the project; asks you when the vendor wants approval. Commands can \
+             reach any host on the network."
         );
         // Each vendor's `auto` preset, when offered, starts with its default auto-approval's
         // text for what its plan grants (notes follow it).
@@ -2267,6 +2273,57 @@ mod tests {
                 ReceiptClass::ToolScopedEmulation
             ))
             .is_empty()
+        );
+    }
+
+    /// A web allow that is only partly granted (one receipt line downgraded) but whose exact
+    /// sandbox-network line opens the network: the description makes no web claim, has the
+    /// not-granted note, and still says that commands can reach any host. No vendor emits such
+    /// a plan today, so Codex's plan is edited here.
+    #[test]
+    fn a_partly_granted_web_allow_with_an_open_network_still_discloses_it() {
+        let (mut plan, choice) = compile_preset(
+            Vendor::Codex,
+            Posture::Auto,
+            SandboxChoice::VendorDefault,
+            Some(RulePreset::WorkspaceWeb),
+        )
+        .unwrap();
+        assert!(grants_exactly(&plan, Capability::NetworkWeb));
+        assert!(opens_sandbox_network(&plan));
+        // Downgrade the web allow's search-tool line; its sandbox network line stays exact.
+        let search = plan
+            .receipts
+            .iter_mut()
+            .find(|line| {
+                line.subject == ReceiptSubject::Capability(Capability::NetworkWeb)
+                    && line.effect == Some(Effect::Allow)
+                    && line
+                        .native
+                        .iter()
+                        .all(|form| !SANDBOX_NETWORK_FORMS.contains(&form.as_str()))
+                    && !line.native.is_empty()
+            })
+            .unwrap();
+        search.class = ReceiptClass::StricterDowngrade;
+        assert!(!grants_exactly(&plan, Capability::NetworkWeb));
+        assert!(opens_sandbox_network(&plan));
+        let modes = [mode(Posture::Auto, true)];
+        let fit = |posture, sandbox, _: Option<RulePreset>| {
+            fit_from(Ok((plan.clone(), choice)), posture, sandbox)
+        };
+        let description = presets_from(&modes, AutoApproval::VendorReviewer, fit)[0]
+            .description
+            .clone()
+            .unwrap();
+        assert!(!description.contains("can use the web"), "{description}");
+        assert!(
+            description.contains("Commands can reach any host on the network."),
+            "{description}"
+        );
+        assert!(
+            description.contains(ungranted_allow_note(Capability::NetworkWeb)),
+            "{description}"
         );
     }
 
