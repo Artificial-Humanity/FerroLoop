@@ -116,6 +116,25 @@ fn at_launch_the_catalog_adds_to_what_the_adapter_accepts() {
 }
 
 #[test]
+fn a_catalog_effort_in_another_case_is_kept_lowercase() {
+    // The catalog spells the efforts `High` and `XHigh`; the Hub stores and passes `high` and
+    // `xhigh`, as it does for an effort the adapter or the old list accepts.
+    let cache = test_cache(NO_EFFORT_VENDOR, &[("cased", &["High", "XHigh"])]);
+    for raw in ["high", "High", " HIGH "] {
+        assert_eq!(
+            launch(Some(&cache), NO_EFFORT_VENDOR, Some("cased"), raw).unwrap(),
+            "high"
+        );
+    }
+    for path in [EffortPath::Launch, EffortPath::LiveSwitch] {
+        assert_eq!(
+            check_effort_for(Some(&cache), NO_EFFORT_VENDOR, Some("cased"), "XHIGH", path).unwrap(),
+            "xhigh"
+        );
+    }
+}
+
+#[test]
 fn at_launch_the_catalog_never_refuses_what_the_adapter_accepts() {
     // Every effort the adapter accepts with no cache still passes with a catalog that lists the
     // model with fewer efforts, or with none.

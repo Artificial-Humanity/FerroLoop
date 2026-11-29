@@ -33,8 +33,9 @@
 //! * The live switch accepts an effort that the catalog or the CLI adapter accepts, for example
 //!   `xhigh` or `max`. Before, only `low`, `medium` and `high` passed. A route with no CLI
 //!   adapter keeps any plain token.
-//! * Spin-up and remodel store the effort trimmed and in ASCII lowercase (or as the catalog
-//!   spells it). Before, they stored it trimmed, in the case the request gave.
+//! * Spin-up and remodel store the effort trimmed and in ASCII lowercase, also when the
+//!   catalog spells it in another case. Before, they stored it trimmed, in the case the request
+//!   gave.
 //!
 //! The restore of a failed remodel uses the same check as spin-up ([`EffortPath::Launch`], with
 //! the catalog): the catalog only adds efforts, so a session that started on an effort only the
@@ -76,9 +77,9 @@ pub(crate) fn normalize_effort(raw: &str) -> Result<String, String> {
 
 /// Check `raw` as the effort of `model` on `vendor` for `path` (see the module documentation).
 /// `catalogs` is `None` where the Hub has no catalog cache (a direct CLI operation); then the
-/// rule before the catalog applies. `Ok` is the effort to store and pass to
-/// the vendor: the catalog's id when the catalog accepted it, else the trimmed, ASCII lowercase
-/// effort. `Err` is a message for the operator, without a field name.
+/// rule before the catalog applies. `Ok` is the effort to store and pass to the vendor: always
+/// the trimmed, ASCII lowercase effort, also when the catalog spells it in another case. `Err`
+/// is a message for the operator, without a field name.
 pub(crate) fn check_effort_for(
     catalogs: Option<&CatalogCache>,
     vendor: &str,
@@ -98,9 +99,9 @@ pub(crate) fn check_effort_for(
     let listed =
         model.and_then(|model| catalogs?.peek(vendor, |catalog| model_efforts(catalog, model))?);
     if let Some((_, allowed)) = &listed
-        && let Some(id) = allowed.iter().find(|id| id.eq_ignore_ascii_case(&effort))
+        && allowed.iter().any(|id| id.eq_ignore_ascii_case(&effort))
     {
-        return Ok(id.clone());
+        return Ok(effort);
     }
     let refused = match adapter.check_thinking_level(model, &effort) {
         Ok(()) => return Ok(effort),

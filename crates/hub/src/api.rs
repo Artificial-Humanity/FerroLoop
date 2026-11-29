@@ -8598,6 +8598,7 @@ pub(crate) fn handle_post_session_model_with(
         (None, None, Some(record)) => record.vendor.clone(),
         (None, None, None) => "unknown".to_string(),
     };
+    // Runs after the session lookup (needs its vendor): an unknown session is a 404/500 first.
     // Accepted when the vendor's cached catalog lists it for the model, the vendor's CLI adapter
     // accepts it, or it is `low`, `medium` or `high` (see [`crate::effort_check`]). Never waits
     // for a catalog adapter call. Checked before anything is saved or sent.
