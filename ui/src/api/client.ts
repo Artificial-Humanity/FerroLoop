@@ -867,18 +867,11 @@ export function subscribeToTokenChanges(listener: () => void): () => void {
   };
 }
 
-/** A small number per distinct token seen in this page, so a cache key never holds a token. */
-const principalIds = new Map<string, number>();
-
-function principalIdOf(token: string | null): string {
-  if (token === null) return "anonymous";
-  let id = principalIds.get(token);
-  if (id === undefined) {
-    id = principalIds.size + 1;
-    principalIds.set(token, id);
-  }
-  return `principal-${id}`;
-}
+/**
+ * The next `HubApiClient` instance id. Principal keys are built from a client id and that client's
+ * token generation, so nothing at module level ever holds a token, its hash or a reference to it.
+ */
+let nextClientId = 1;
 
 export interface HubApiClientOptions {
   baseUrl?: string;
@@ -891,11 +884,16 @@ export class HubApiClient {
   private readonly fetchImpl: typeof fetch;
   private readonly storageKey: string;
   private memoryToken: string | null = null;
+  /** This instance's id, unique in the page; part of its principal key. */
+  private readonly clientId: number;
+  /** Goes up by one each time this client's token changes; part of its principal key. */
+  private tokenGeneration = 0;
 
   constructor(options: HubApiClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? ((...args) => globalThis.fetch(...args));
     this.storageKey = options.storageKey ?? DEFAULT_TOKEN_STORAGE_KEY;
+    this.clientId = nextClientId++;
     this.memoryToken = this.readStoredToken();
   }
 
@@ -917,16 +915,30 @@ export class HubApiClient {
   }
 
   public getToken(): string | null {
-    return this.memoryToken ?? this.readStoredToken();
+    if (this.memoryToken !== null) return this.memoryToken;
+    const stored = this.readStoredToken();
+    if (stored !== null) {
+      // Another writer stored a token after this client had none. Take it as this client's
+      // current token, as the constructor does, so the principal key changes with it.
+      this.memoryToken = stored;
+      this.tokenGeneration += 1;
+    }
+    return stored;
   }
 
   /**
-   * An opaque key for the credential this client sends now: equal for the same token, different
-   * for different tokens, and never the token itself. Cache answers that depend on the principal
-   * under it.
+   * An opaque key for the credential this client sends now: `anonymous` without a token, else
+   * `client-<id>:gen-<n>`. It changes when this client's token changes, stays the same when the
+   * same token is set again, and is never the token or derived from it. Cache answers that depend
+   * on the principal under it.
+   *
+   * Two client instances never share a key, even when they hold the same token (for example, both
+   * read the same stored token): they do not share cached answers. That costs a fetch, never
+   * correctness.
    */
   public getPrincipalKey(): string {
-    return principalIdOf(this.getToken());
+    if (this.getToken() === null) return "anonymous";
+    return `client-${this.clientId}:gen-${this.tokenGeneration}`;
   }
 
   public setToken(token: string | null): void {
@@ -945,7 +957,16 @@ export class HubApiClient {
       // Ignore storage errors.
     }
     if (this.getToken() !== before) {
-      for (const listener of [...tokenListeners]) listener();
+      this.tokenGeneration += 1;
+      // The token is already stored: a listener that throws must not fail the login or logout
+      // that called this, nor stop the listeners after it.
+      for (const listener of [...tokenListeners]) {
+        try {
+          listener();
+        } catch (error) {
+          console.error("A session token change listener failed", error);
+        }
+      }
     }
   }
 

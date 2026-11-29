@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { HubApiClient, HubApiError } from "../api/client";
+import { HubApiClient, HubApiError, subscribeToTokenChanges } from "../api/client";
 import {
   MalformedVendorResponseError,
   canonicalVendorId,
@@ -387,5 +387,104 @@ describe("vendor catalog: the contract's size limits", () => {
     expect(() => parseVendorCatalogResponse(modelWith({ selectable_windows: windows(33) }))).toThrow(
       "`models[0].selectable_windows` must be an array of at most 32 items",
     );
+  });
+});
+
+describe("principal key and token change notification", () => {
+  let storageSeq = 0;
+  const KEY_FORMAT = /^client-\d+:gen-\d+$/;
+
+  function freshClient() {
+    return new HubApiClient({
+      baseUrl: "http://hub.test",
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+      storageKey: `principal-key-test-${++storageSeq}`,
+    });
+  }
+
+  it("is anonymous without a token and never contains the token", () => {
+    const client = freshClient();
+    expect(client.getPrincipalKey()).toBe("anonymous");
+    client.setToken("secret-token-abc");
+    const key = client.getPrincipalKey();
+    expect(key).toMatch(KEY_FORMAT);
+    expect(key).not.toContain("secret-token-abc");
+    client.setToken(null);
+  });
+
+  it("gives two clients with different tokens different keys", () => {
+    const a = freshClient();
+    const b = freshClient();
+    a.setToken("peer-token");
+    b.setToken("owner-token");
+    expect(a.getPrincipalKey()).not.toBe(b.getPrincipalKey());
+    a.setToken(null);
+    b.setToken(null);
+  });
+
+  it("gives the same client a new key after a token change", () => {
+    const client = freshClient();
+    client.setToken("peer-token");
+    const before = client.getPrincipalKey();
+    client.setToken("owner-token");
+    expect(client.getPrincipalKey()).not.toBe(before);
+    expect(client.getPrincipalKey()).toMatch(KEY_FORMAT);
+    client.setToken(null);
+  });
+
+  it("keeps the key, and notifies no one, when the same token is set again", () => {
+    const client = freshClient();
+    client.setToken("peer-token");
+    const before = client.getPrincipalKey();
+    const listener = vi.fn();
+    const unsubscribe = subscribeToTokenChanges(listener);
+    client.setToken("peer-token");
+    client.setToken("  peer-token  ");
+    expect(client.getPrincipalKey()).toBe(before);
+    expect(listener).not.toHaveBeenCalled();
+    unsubscribe();
+    client.setToken(null);
+  });
+
+  it("keeps no token after logout: the same token logged in again gets a new key", () => {
+    // A module-level token-to-id map would hand the same token its old key back.
+    const client = freshClient();
+    client.setToken("peer-token");
+    const first = client.getPrincipalKey();
+    client.setToken(null);
+    expect(client.getPrincipalKey()).toBe("anonymous");
+    client.setToken("peer-token");
+    const second = client.getPrincipalKey();
+    expect(second).toMatch(KEY_FORMAT);
+    expect(second).not.toBe(first);
+    client.setToken(null);
+  });
+
+  it("stores the token and runs later listeners when a listener throws", () => {
+    const client = freshClient();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const thrower = vi.fn(() => {
+      throw new Error("listener failed");
+    });
+    const later = vi.fn();
+    const offThrower = subscribeToTokenChanges(thrower);
+    const offLater = subscribeToTokenChanges(later);
+    try {
+      expect(() => client.setToken("peer-token")).not.toThrow();
+      expect(client.getToken()).toBe("peer-token");
+      expect(client.getPrincipalKey()).toMatch(KEY_FORMAT);
+      expect(thrower).toHaveBeenCalledTimes(1);
+      expect(later).toHaveBeenCalledTimes(1);
+      expect(errors).toHaveBeenCalledTimes(1);
+
+      expect(() => client.setToken(null)).not.toThrow();
+      expect(client.getToken()).toBeNull();
+      expect(later).toHaveBeenCalledTimes(2);
+    } finally {
+      offThrower();
+      offLater();
+      errors.mockRestore();
+      client.setToken(null);
+    }
   });
 });
