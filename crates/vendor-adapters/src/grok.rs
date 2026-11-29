@@ -14,7 +14,9 @@ use serde::de::{MapAccess, Visitor};
 use serde_json::Value;
 use serde_json::error::Category;
 
-use crate::catalog_common::{file_provenance, permission_modes_for, read_cache_file};
+use crate::catalog_common::{
+    file_provenance, log_parse_report, permission_modes_for, read_cache_file,
+};
 use crate::catalog_parse::{
     ModelList, ParseReport, ParsedCatalog, SkipReason, SkippedRow, context_window,
     selectable_windows, trimmed_id,
@@ -161,6 +163,7 @@ impl Catalog for GrokCatalogAdapter {
             reason: format!("grok model cache `~/{GROK_MODELS_CACHE}` {problem}"),
         };
         let parsed = parse_grok_models_cache(&bytes).map_err(|error| protocol(error.as_str()))?;
+        log_parse_report(vendor, &parsed.report);
         if parsed.models.is_empty() {
             return Ok(self.built_in());
         }
