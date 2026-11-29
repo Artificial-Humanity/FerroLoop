@@ -421,6 +421,7 @@ pub(crate) mod test_support {
                 max_age: None,
             },
             permission_modes: Vec::new(),
+            permission_presets: Vec::new(),
             permission_source: Provenance::built_in(),
         };
         catalog.validate().expect("parsed catalog validates");

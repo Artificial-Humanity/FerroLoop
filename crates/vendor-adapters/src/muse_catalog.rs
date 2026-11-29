@@ -276,6 +276,7 @@ fn muse_catalog(mut models: Vec<ModelOption>, models_source: Provenance) -> Vend
         models,
         models_source,
         permission_modes: permission_modes_for(Vendor::Muse),
+        permission_presets: Vec::new(),
         permission_source: Provenance::built_in(),
     }
 }

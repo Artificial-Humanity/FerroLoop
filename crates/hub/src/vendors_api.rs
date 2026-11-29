@@ -15,7 +15,7 @@
 //! # `GET /api/v1/vendors/{id}/catalog[?refresh=1]`
 //!
 //! The [`VendorCatalog`] JSON as the contract serializes it (`models`, `models_source`,
-//! `permission_modes`, `permission_source`), plus three fields: `vendor` (the canonical id),
+//! `permission_modes`, `permission_presets`, `permission_source`), plus three fields: `vendor` (the canonical id),
 //! `stale` and `error` (`null`, or `{"kind","message"}` when the last adapter call failed).
 //!
 //! Each vendor has one cache entry in [`CatalogCache`]:
@@ -56,7 +56,8 @@
 //! and is Owner only. An adapter error message can name files, so a Peer gets only the error
 //! kind and a fixed message. All other fields are the same for a Peer and the Owner: a Peer
 //! also gets the model and effort ids and labels that the adapter returns, and an adapter can
-//! read these from the vendor's cache files.
+//! read these from the vendor's cache files. Effort labels and permission presets are the
+//! adapter's: the Hub serves them unchanged.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

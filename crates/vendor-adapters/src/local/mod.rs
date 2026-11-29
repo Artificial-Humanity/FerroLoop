@@ -310,6 +310,7 @@ impl LocalCatalogAdapter {
             models,
             models_source,
             permission_modes: permission_modes(),
+            permission_presets: Vec::new(),
             permission_source: Provenance::built_in(),
         }
     }

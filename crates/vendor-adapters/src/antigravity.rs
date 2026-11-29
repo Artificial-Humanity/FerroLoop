@@ -106,6 +106,7 @@ impl Catalog for AntigravityCatalogAdapter {
                 .collect(),
             models_source: Provenance::built_in(),
             permission_modes: permission_modes_for(Vendor::Antigravity),
+            permission_presets: Vec::new(),
             permission_source: Provenance::built_in(),
         }
     }

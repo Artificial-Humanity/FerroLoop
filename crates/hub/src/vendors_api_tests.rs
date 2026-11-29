@@ -9,11 +9,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use fl_core::VendorAdapterError;
-use fl_core::permissions::Posture;
+use fl_core::permissions::{Posture, Preset, SandboxChoice};
 use fl_core::pr_policy::ReviewerApps;
 use fl_core::vendor_adapter::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, CatalogRegistry, CatalogSource,
-    ColourToken, EffortOption, ModelOption, PermissionModeOption, Provenance, VendorCatalog,
+    ColourToken, EffortOption, ModelOption, PermissionModeOption, PermissionPreset, Provenance,
+    VendorCatalog,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -138,6 +139,7 @@ fn catalog(model: &str, models_source: Provenance) -> VendorCatalog {
             posture: Posture::Auto,
             is_default: true,
         }],
+        permission_presets: Vec::new(),
         permission_source: Provenance::built_in(),
     }
 }
@@ -921,6 +923,28 @@ fn full_catalog() -> VendorCatalog {
                 is_default: true,
             },
         ],
+        permission_presets: vec![
+            PermissionPreset {
+                id: "ask".into(),
+                label: "Ask before changes".into(),
+                description: Some("Asks before each change or command.".into()),
+                posture: Posture::Ask,
+                sandbox: SandboxChoice::VendorDefault,
+                rules: Preset::Workspace,
+                requires_confirmation: false,
+                is_default: false,
+            },
+            PermissionPreset {
+                id: "full-access".into(),
+                label: "Full access".into(),
+                description: None,
+                posture: Posture::Auto,
+                sandbox: SandboxChoice::Off,
+                rules: Preset::Custom,
+                requires_confirmation: true,
+                is_default: true,
+            },
+        ],
         permission_source: Provenance {
             source: CatalogSource::Live,
             observed_at: Some(observed),
@@ -974,6 +998,11 @@ fn golden_json_of_both_endpoints() {
         r#""source":"cache"},"#,
         r#""permission_modes":[{"is_default":false,"posture":"ask"},"#,
         r#"{"is_default":true,"posture":"auto"}],"#,
+        r#""permission_presets":[{"description":"Asks before each change or command.","#,
+        r#""id":"ask","is_default":false,"label":"Ask before changes","posture":"ask","#,
+        r#""requires_confirmation":false,"rules":"workspace","sandbox":"vendor-default"},"#,
+        r#"{"description":null,"id":"full-access","is_default":true,"label":"Full access","#,
+        r#""posture":"auto","requires_confirmation":true,"rules":"custom","sandbox":"off"}],"#,
         r#""permission_source":{"max_age_ms":3153600000000,"#,
         r#""observed_at_ms":1700000000000,"source":"live"},"#,
     );

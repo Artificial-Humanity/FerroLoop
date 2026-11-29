@@ -157,6 +157,7 @@ fn codex_catalog(models: Vec<ModelOption>, models_source: Provenance) -> VendorC
         models,
         models_source,
         permission_modes: permission_modes_for(Vendor::Codex),
+        permission_presets: Vec::new(),
         permission_source: Provenance::built_in(),
     }
 }

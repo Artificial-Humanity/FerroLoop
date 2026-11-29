@@ -268,6 +268,7 @@ fn grok_catalog(models: Vec<ModelOption>, models_source: Provenance) -> VendorCa
         models,
         models_source,
         permission_modes: permission_modes_for(Vendor::Grok),
+        permission_presets: Vec::new(),
         permission_source: Provenance::built_in(),
     }
 }

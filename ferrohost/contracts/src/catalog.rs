@@ -1,5 +1,5 @@
-//! The `Catalog` contract: what a vendor offers (models, efforts, context windows and
-//! permission postures), where each answer came from, and how the vendor is shown.
+//! The `Catalog` contract: what a vendor offers (models, efforts, context windows, permission
+//! postures and permission presets), where each answer came from, and how the vendor is shown.
 //!
 //! The Hub serves these values as JSON (`GET /api/v1/vendors` and
 //! `GET /api/v1/vendors/{id}/catalog`) and FerroDeck builds its menus from them, so the serialized
@@ -23,25 +23,36 @@
 //! # Required and optional JSON fields
 //!
 //! Deserialization requires these fields: `id` in [`ModelOption`] and [`EffortOption`],
-//! `posture` in [`PermissionModeOption`], `source` in [`Provenance`], and `models_source` and
-//! `permission_source` in [`VendorCatalog`]. All other fields are optional. A missing list
+//! `posture` in [`PermissionModeOption`], `id`, `label`, `posture`, `sandbox` and `rules` in
+//! [`PermissionPreset`], `source` in [`Provenance`], and `models_source` and
+//! `permission_source` in [`VendorCatalog`]. All other fields are optional; a catalog written
+//! before `permission_presets` existed reads with no presets. A missing list
 //! reads as empty, a missing flag reads as `false` and a missing `Option` reads as `null`.
 //! Serialization always writes every field.
 //!
 //! # Order
 //!
-//! List order is display order: `models`, `efforts`, `selectable_windows` and
-//! `permission_modes`. FerroDeck shows each list in the order it receives.
+//! List order is display order: `models`, `efforts`, `selectable_windows`, `permission_modes`
+//! and `permission_presets`. FerroDeck shows each list in the order it receives.
+//!
+//! # Presentation
+//!
+//! Labels and permission presets come from the adapter, like every other vendor fact: FerroDeck
+//! and the Hub show what the catalog holds and add no vendor knowledge. An effort or model with
+//! no label shows its id. The default effort is marked by [`ModelOption::default_effort`], never
+//! in a label.
 //!
 //! # Size limits
 //!
 //! Catalogs can come from vendor cache files that FerroLoop does not control, so
 //! [`VendorCatalog::validate`] limits their size: [`MAX_MODELS`], [`MAX_EFFORTS_PER_MODEL`],
-//! [`MAX_SELECTABLE_WINDOWS`], [`MAX_ID_BYTES`] and [`MAX_LABEL_BYTES`].
+//! [`MAX_SELECTABLE_WINDOWS`], [`MAX_PERMISSION_PRESETS`], [`MAX_ID_BYTES`] and
+//! [`MAX_LABEL_BYTES`].
 //!
 //! # Control characters
 //!
-//! Model and effort ids and labels must not contain control characters ([`char::is_control`]:
+//! Model, effort and permission preset ids, labels and descriptions must not contain control
+//! characters ([`char::is_control`]:
 //! C0, DEL and C1). FerroDeck shows these strings and the Hub writes them to its log, and a
 //! control character there can change what an operator sees. The errors for these rules do not
 //! repeat the bad string, and the control-character check runs before the whitespace check, so
@@ -57,7 +68,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Adapter, Posture, VendorAdapterError};
+use crate::{Adapter, Posture, RulePreset, SandboxChoice, VendorAdapterError};
 
 /// The largest integer a catalog may carry in JSON (a millisecond value in a [`Provenance`] or a
 /// context window): `2^53 - 1`, JavaScript's `Number.MAX_SAFE_INTEGER`. A larger value loses
@@ -73,10 +84,13 @@ pub const MAX_EFFORTS_PER_MODEL: usize = 32;
 /// The most selectable context windows a [`ModelOption`] may list.
 pub const MAX_SELECTABLE_WINDOWS: usize = 32;
 
-/// The longest model or effort id, in UTF-8 bytes.
+/// The most permission presets a [`VendorCatalog`] may list.
+pub const MAX_PERMISSION_PRESETS: usize = 8;
+
+/// The longest model, effort or permission preset id, in UTF-8 bytes.
 pub const MAX_ID_BYTES: usize = 128;
 
-/// The longest model or effort label, in UTF-8 bytes.
+/// The longest model, effort or permission preset label, or preset description, in UTF-8 bytes.
 pub const MAX_LABEL_BYTES: usize = 256;
 
 /// Where a catalog answer came from.
@@ -186,6 +200,29 @@ pub struct PermissionModeOption {
     pub is_default: bool,
 }
 
+/// A simple permission choice: one posture, sandbox and rule set under a plain name, offered
+/// before the separate posture, sandbox and rule controls. The adapter builds its presets from
+/// what its permission compiler accepts, so FerroDeck offers only presets the vendor can launch.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PermissionPreset {
+    /// Stable identifier, for example `workspace`. Not shown.
+    pub id: String,
+    /// Display text, for example "Work in the project".
+    pub label: String,
+    /// One or two short sentences that say what the preset allows, and what the vendor cannot
+    /// enforce.
+    pub description: Option<String>,
+    pub posture: Posture,
+    pub sandbox: SandboxChoice,
+    pub rules: RulePreset,
+    /// FerroDeck asks the user to confirm before it applies this preset.
+    #[serde(default)]
+    pub requires_confirmation: bool,
+    /// FerroDeck selects this preset when the user has chosen none.
+    #[serde(default)]
+    pub is_default: bool,
+}
+
 /// A snapshot of what a vendor offers. Models and permission modes can come from different
 /// sources (for example models from a cache file and postures built in), so each list carries
 /// its own [`Provenance`].
@@ -198,6 +235,10 @@ pub struct VendorCatalog {
     /// Permission postures in display order.
     #[serde(default)]
     pub permission_modes: Vec<PermissionModeOption>,
+    /// Permission presets in display order. Each preset's posture is one of
+    /// `permission_modes`. [`Self::permission_source`] covers both lists.
+    #[serde(default)]
+    pub permission_presets: Vec<PermissionPreset>,
     pub permission_source: Provenance,
 }
 
@@ -277,6 +318,40 @@ pub enum CatalogError {
     DuplicatePosture(Posture),
     #[error("more than one posture is the default")]
     MultipleDefaultPostures,
+    #[error("the catalog lists {count} permission presets; the limit is {MAX_PERMISSION_PRESETS}")]
+    TooManyPermissionPresets { count: usize },
+    #[error("a permission preset id is empty")]
+    EmptyPresetId,
+    #[error("a permission preset id is {len} bytes long; the limit is {MAX_ID_BYTES}")]
+    PresetIdTooLong { len: usize },
+    /// The id, printed escaped (`{:?}`), has no control character but has whitespace at an end.
+    #[error("permission preset id {0:?} has leading or trailing whitespace")]
+    UntrimmedPresetId(String),
+    #[error("a permission preset id contains a control character")]
+    ControlCharacterInPresetId,
+    #[error("permission preset `{0}` is listed more than once")]
+    DuplicatePresetId(String),
+    #[error("permission preset `{preset}` has an empty label")]
+    EmptyPresetLabel { preset: String },
+    #[error("permission preset `{preset}` has a label that contains a control character")]
+    ControlCharacterInPresetLabel { preset: String },
+    #[error(
+        "permission preset `{preset}` has a label {len} bytes long; the limit is {MAX_LABEL_BYTES}"
+    )]
+    PresetLabelTooLong { preset: String, len: usize },
+    #[error("permission preset `{preset}` has a description that contains a control character")]
+    ControlCharacterInPresetDescription { preset: String },
+    #[error(
+        "permission preset `{preset}` has a description {len} bytes long; the limit is \
+         {MAX_LABEL_BYTES}"
+    )]
+    PresetDescriptionTooLong { preset: String, len: usize },
+    #[error("more than one permission preset is the default")]
+    MultipleDefaultPresets,
+    #[error(
+        "permission preset `{preset}` uses posture `{posture}`, which the catalog does not list"
+    )]
+    PresetPostureNotListed { preset: String, posture: Posture },
 }
 
 impl VendorCatalog {
@@ -287,9 +362,13 @@ impl VendorCatalog {
     /// `effort_required` implies some efforts, context windows are nonzero, at or below
     /// [`MAX_JSON_SAFE_INTEGER`] and `selectable_windows` has no repeats, a model with both a
     /// `context_window` and `selectable_windows` lists the default among the choices, postures
-    /// are unique with at most one default, each [`Provenance`] has no `observed_at` before the
-    /// Unix epoch and no millisecond value above [`MAX_JSON_SAFE_INTEGER`], and the catalog is
-    /// within the size limits in the module documentation.
+    /// are unique with at most one default, permission preset ids obey the model id rules,
+    /// preset labels are nonblank, preset labels and descriptions have no control characters,
+    /// at most one preset is the default and each preset's posture is one of
+    /// `permission_modes` (so the presets and the posture list agree), each [`Provenance`] has
+    /// no `observed_at` before the Unix epoch and no millisecond value above
+    /// [`MAX_JSON_SAFE_INTEGER`], and the catalog is within the size limits in the module
+    /// documentation.
     ///
     /// A catalog may have no default model: the vendor then picks. Ids are compared exactly;
     /// validation does not change case.
@@ -344,6 +423,77 @@ impl VendorCatalog {
             > 1
         {
             return Err(CatalogError::MultipleDefaultPostures);
+        }
+        self.validate_presets(&postures)
+    }
+
+    fn validate_presets(&self, postures: &BTreeSet<Posture>) -> Result<(), CatalogError> {
+        if self.permission_presets.len() > MAX_PERMISSION_PRESETS {
+            return Err(CatalogError::TooManyPermissionPresets {
+                count: self.permission_presets.len(),
+            });
+        }
+        let mut ids = BTreeSet::new();
+        for preset in &self.permission_presets {
+            if preset.id.trim().is_empty() {
+                return Err(CatalogError::EmptyPresetId);
+            }
+            if preset.id.len() > MAX_ID_BYTES {
+                return Err(CatalogError::PresetIdTooLong {
+                    len: preset.id.len(),
+                });
+            }
+            // Before the whitespace check, as for model ids.
+            if has_control(&preset.id) {
+                return Err(CatalogError::ControlCharacterInPresetId);
+            }
+            if preset.id.trim() != preset.id {
+                return Err(CatalogError::UntrimmedPresetId(preset.id.clone()));
+            }
+            if !ids.insert(preset.id.as_str()) {
+                return Err(CatalogError::DuplicatePresetId(preset.id.clone()));
+            }
+            let name = || preset.id.clone();
+            if has_control(&preset.label) {
+                return Err(CatalogError::ControlCharacterInPresetLabel { preset: name() });
+            }
+            if preset.label.trim().is_empty() {
+                return Err(CatalogError::EmptyPresetLabel { preset: name() });
+            }
+            if preset.label.len() > MAX_LABEL_BYTES {
+                return Err(CatalogError::PresetLabelTooLong {
+                    preset: name(),
+                    len: preset.label.len(),
+                });
+            }
+            if let Some(description) = &preset.description {
+                if has_control(description) {
+                    return Err(CatalogError::ControlCharacterInPresetDescription {
+                        preset: name(),
+                    });
+                }
+                if description.len() > MAX_LABEL_BYTES {
+                    return Err(CatalogError::PresetDescriptionTooLong {
+                        preset: name(),
+                        len: description.len(),
+                    });
+                }
+            }
+            if !postures.contains(&preset.posture) {
+                return Err(CatalogError::PresetPostureNotListed {
+                    preset: name(),
+                    posture: preset.posture,
+                });
+            }
+        }
+        if self
+            .permission_presets
+            .iter()
+            .filter(|p| p.is_default)
+            .count()
+            > 1
+        {
+            return Err(CatalogError::MultipleDefaultPresets);
         }
         Ok(())
     }
