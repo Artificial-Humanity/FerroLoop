@@ -283,18 +283,31 @@ marks the default effort; `default_effort` does that.
 
 A permission preset is a simple permission choice: one posture, sandbox choice and rule set
 under a plain name. The adapter gives the presets, not the Hub or FerroDeck. Each adapter
-starts from the same four presets, in this order (owner decision on #668):
+starts from the same four presets, in this order (owner decisions on #668 and of 2026-11-29):
 
 | Preset | Posture | Sandbox | Rule set |
 | --- | --- | --- | --- |
 | Read only | `plan` | on (vendor default) | `read-only` |
-| Ask before changes | `ask` | on (vendor default) | `workspace` |
-| Work in the project (the default) | `auto` | on (vendor default) | `workspace` |
+| Ask before changes | `ask` | on (vendor default) | none (`null`): the vendor's default rules |
+| Work in the project (the default) | `auto` | on (vendor default) | `workspace-web` |
 | Full access (needs a confirm step) | `bypass` | off | none (`null`): the vendor's default rules |
 
 The rule sets are the spin-up form's rule presets: `read-only` allows workspace reads and
-denies workspace writes and the web; `workspace` allows workspace reads and writes and denies
-the web. The other capabilities keep their canonical defaults.
+denies workspace writes and the web; `workspace-web` allows workspace reads and writes and the
+web. Work in the project allows the web, as the default spin-up does. The other capabilities
+keep their canonical defaults. Ask before changes has no rule set ("Really ask", owner decision
+of 2026-11-29). With the `workspace` rule set it compiled an allow of workspace writes, so
+project edits could skip the prompt:
+
+- Claude: documented. The plan put `Edit(./**)` and `Write(./**)` in `permissions.allow`, and
+  Claude Code documents that an allow rule lets a tool run without manual approval.
+- Grok: inferred, not observed. The plan passed `--allow Edit(./**)` (and `Write(./**)`), and the
+  compiler treats an allow as outranking an ask (`compile/mod.rs`: "an allow would outrank the
+  ask"). No run has shown Grok skipping the prompt.
+
+With the vendor's default rules the preset allows nothing, so edits, commands and the web all
+ask first. Like Full access, it compiles only the posture and sandbox axes and always has
+`"unenforced_defaults": "refuse"`.
 
 The adapter keeps a preset only when its posture is in `permission_modes` and the full
 permission compiler accepts the preset's posture, sandbox and rule set together (PTY
@@ -313,14 +326,39 @@ preset that is refused for any other reason is hidden for that vendor.
 Separately from the acknowledgement, the description gets one fixed sentence for each canonical
 ask that the compiled plan lists as not gated by the vendor, that is, an action the vendor runs
 without asking. For `mcp_tool_call` the sentence is "This vendor does not ask before MCP tool
-calls." Today only Codex has one: it does not gate MCP tool calls, so its Read only and Work in
-the project presets say so.
+calls." Today Codex and Antigravity have one: they do not gate MCP tool calls, so their
+kept rule-set presets (Codex: Read only and Work in the project; Antigravity: Work in the
+project) say so.
+
+The description also gets one fixed sentence for each allow of the rule set that the compiled
+plan does not grant (a receipt line for the allow is a stricter downgrade or unsupported), so
+the vendor's own setting or prompt decides. For `network_web` the sentence is "This vendor
+cannot be told to allow the web; its own setting or prompt decides." For `fs_write_workspace`
+it is "This vendor cannot be told to allow changes in the project; its own setting or prompt
+decides." The notes come in this order: acknowledged denies, allows not granted, ungated asks.
 
 When the compiled plan shows that the vendor cannot turn its own sandbox off for Full access,
 the description says so. On a vendor whose automatic approval at `auto` is the vendor's
-automatic reviewer, Work in the project says that a reviewer approves each action. When the
-default preset is not kept, the first kept preset with the vendor's default posture becomes the
-default, but never a preset that needs a confirm step.
+automatic reviewer, Work in the project says that a reviewer approves each action. The base text
+of Work in the project claims only what the compiled plan grants exactly (every receipt line of
+the allow is exact). It says "Makes changes in the project" only when the plan grants the
+workspace-write allow; otherwise it says "Works in the project" and adds "The vendor's own
+settings decide which changes it can make" (with "without asking" when nobody reviews), and the
+workspace-write note is left out because it would repeat that. It says that it can use the web
+only when the plan grants the web allow; otherwise it makes no web claim and has the web note
+above. When the web allow opens the sandbox network rather than only web tools, it adds
+"Commands can reach any host on the network." ("Open the network", owner decision of
+2026-11-29). The plan has no typed field for this, since a receipt line does not keep its
+surface, so the adapter reads the native form on the web allow's exact receipt lines:
+`network_access=true` (Codex, workspace-write sandbox) and `--sandbox-network enabled` (Muse)
+open the sandbox network; `WebFetch` and `WebSearch` tool rules (Claude, Grok) do not. The
+sentence is fail-safe: any one exact line that opens the network adds it, even when another line
+of the web allow is downgraded and the description makes no web claim. Ask before changes says
+"Asks before each change or command." Its plan grants no allow. When the compiled plan does not
+pin the `ask` posture exactly (a posture receipt line is not exact), it adds "The vendor's own
+settings may let some actions run without asking." When the default preset is not kept, the
+first kept preset with the vendor's default posture becomes the default, but never a preset that
+needs a confirm step.
 
 Advanced only (owner decision on #668): when every kept preset needs a confirm step, that is,
 when Full access would be the only preset, the adapter offers no presets. The client then shows
@@ -332,14 +370,24 @@ Today the presets are:
 | --- | --- | --- |
 | Claude | all four (default: Work in the project) | |
 | Grok | all four (default: Work in the project) | |
-| Codex | Read only (notes ungated MCP tool calls); Work in the project (default, acknowledged, notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
-| Muse | Ask before changes (acknowledged); Work in the project (default, acknowledged); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
-| Antigravity | none (advanced only) | Ask before changes: no `ask` posture. Read only and Work in the project: the rule sets name denies (workspace writes for `read-only`, the web for `workspace`) that Antigravity has no native deny for; the compiler refuses them outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so they never reach the acknowledgement. Only Full access compiles, so no preset is offered |
+| Codex | Read only (notes ungated MCP tool calls); Work in the project (default, acknowledged; says commands can reach any host on the network; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
+| Muse | Ask before changes (notes that the vendor's own settings may let some actions run without asking: the vendor default profile governs, which the plan does not pin); Work in the project (default, acknowledged; says commands can reach any host on the network; workspace writes not granted, so the base text says "Works in the project" and that the vendor's settings decide the changes); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
+| Antigravity | Work in the project (default, acknowledged; no web claim: Antigravity has no web grammar, so the web allow is not granted and the note says so; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture. Read only: the `read-only` rules deny workspace writes, which Antigravity has no native deny for; the compiler refuses it outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so it never reaches the acknowledgement |
 | `local` | none | no permission compiler, so no rule set can apply |
 
-On Codex and Muse, the acknowledged presets accept one gap: the `workspace` rules leave the
-canonical default deny of `fs_write_protected`, which the vendor cannot enforce under a
-writable sandbox.
+On Codex, Muse and Antigravity, the acknowledged presets accept one gap: the `workspace-web`
+rules leave the canonical default deny of `fs_write_protected`, which the vendor cannot enforce
+under a writable sandbox. Because `workspace-web` names no deny, Antigravity can offer Work in
+the project; it is no longer advanced only. It does not grant the web allow, though: its Work in
+the project reads "Makes changes in the project without asking." with the protected-path, web
+and MCP notes. Muse does not grant the workspace-write allow without a verified workspace
+profile. Its Work in the project reads "Works in the project and can use the web; an automatic
+reviewer approves each action. Commands can reach any host on the network. The vendor's own
+settings decide which changes it can make." with the protected-path note. Codex's Work in the
+project reads "Makes changes in the project and can use the web; an automatic reviewer approves
+each action. Commands can reach any host on the network." with the protected-path and MCP notes.
+Muse's Ask before changes reads "Asks before each change or command. The vendor's own settings
+may let some actions run without asking."
 
 `VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
 with the `bypass` posture or the sandbox off does not need a confirm step or is the default, or

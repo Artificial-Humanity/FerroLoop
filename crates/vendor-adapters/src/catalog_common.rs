@@ -12,9 +12,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fl_core::permissions::{
-    AutoApproval, Capability, CompileRefusal, CompiledPlan, Effect, PermissionPolicy, Posture,
-    Preset as RulePreset, PresetPolicy, ReceiptClass, ReceiptSubject, SandboxChoice, Transport,
-    UnenforcedDefaults, Vendor, VendorFacts, compile, compile_axes, compile_posture,
+    AutoApproval, Capability, CompileRefusal, CompiledPlan, Effect, Origin, PermissionPolicy,
+    Posture, Preset as RulePreset, PresetPolicy, ReceiptClass, ReceiptSubject, SandboxChoice,
+    Transport, UnenforcedDefaults, Vendor, VendorFacts, compile, compile_axes, compile_posture,
 };
 use fl_core::vendor_adapter::{
     CatalogContext, CatalogSource, EffortOption, MAX_JSON_SAFE_INTEGER, PermissionModeOption,
@@ -94,14 +94,18 @@ pub(crate) fn efforts(ids: &[&str]) -> Vec<EffortOption> {
 
 /// One of the owner's four permission presets (2026-11-29), before the vendor's posture list and
 /// permission compiler filter it. A preset sets the posture, the sandbox and a rule set (owner
-/// decision on #668): the three everyday presets keep the vendor's sandbox on and carry a
-/// [`RulePreset`]; "Full access" turns the sandbox off and has no rule set, so the vendor's own
-/// default rules apply.
+/// decision on #668): the three everyday presets keep the vendor's sandbox on; "Read only" and
+/// "Work in the project" carry a [`RulePreset`]. "Ask before changes" has no rule set ("Really
+/// ask", owner decision 2026-11-29), so it compiles no workspace allow that could skip the
+/// prompt (documented for Claude's `permissions.allow`; inferred for Grok's `--allow`, see
+/// docs/vendor-runtimes.md), and "Full access" turns the sandbox off and has none either; for
+/// both the vendor's own default rules apply.
 struct PresetSpec {
     id: &'static str,
     label: &'static str,
-    /// The description. The `auto` preset's text comes from [`auto_description`] instead.
-    description: &'static str,
+    /// The fixed description, or `None` when the text comes from the compiled plan
+    /// ([`auto_description`], the `auto` preset).
+    description: Option<&'static str>,
     posture: Posture,
     sandbox: SandboxChoice,
     rules: Option<RulePreset>,
@@ -109,12 +113,14 @@ struct PresetSpec {
     is_default: bool,
 }
 
-/// The owner's presets in display order.
+/// The owner's presets in display order. "Work in the project" allows the web, as the default
+/// spin-up does (owner decision, 2026-11-29); "Ask before changes" grants nothing, so edits,
+/// commands and the web all ask first.
 const PRESETS: [PresetSpec; 4] = [
     PresetSpec {
         id: "read-only",
         label: "Read only",
-        description: "Reads and plans. Makes no changes.",
+        description: Some("Reads and plans. Makes no changes."),
         posture: Posture::Plan,
         sandbox: SandboxChoice::VendorDefault,
         rules: Some(RulePreset::ReadOnly),
@@ -124,27 +130,27 @@ const PRESETS: [PresetSpec; 4] = [
     PresetSpec {
         id: "ask",
         label: "Ask before changes",
-        description: "Asks before each change or command.",
+        description: Some("Asks before each change or command."),
         posture: Posture::Ask,
         sandbox: SandboxChoice::VendorDefault,
-        rules: Some(RulePreset::Workspace),
+        rules: None,
         requires_confirmation: false,
         is_default: false,
     },
     PresetSpec {
         id: "workspace",
         label: "Work in the project",
-        description: "Makes changes in the project without asking.",
+        description: None,
         posture: Posture::Auto,
         sandbox: SandboxChoice::VendorDefault,
-        rules: Some(RulePreset::Workspace),
+        rules: Some(RulePreset::WorkspaceWeb),
         requires_confirmation: false,
         is_default: true,
     },
     PresetSpec {
         id: "full-access",
         label: "Full access",
-        description: "No limits. Can change any file and run any command.",
+        description: Some("No limits. Can change any file and run any command."),
         posture: Posture::Bypass,
         sandbox: SandboxChoice::Off,
         rules: None,
@@ -154,17 +160,84 @@ const PRESETS: [PresetSpec; 4] = [
 ];
 
 /// The description of a preset with the `auto` posture, from who approves each action there:
-/// nobody ([`AutoApproval::Native`]), the vendor's automatic reviewer, or the user.
-fn auto_description(auto_approval: AutoApproval) -> &'static str {
-    match auto_approval {
-        AutoApproval::Native => "Makes changes in the project without asking.",
-        AutoApproval::VendorReviewer => {
-            "Makes changes in the project; an automatic reviewer approves each action."
+/// nobody ([`AutoApproval::Native`]), the vendor's automatic reviewer, or the user, and from
+/// what the compiled plan grants exactly ([`Grants`]). It says that the preset makes changes in
+/// the project only when the plan grants the workspace-write allow (else the vendor's own
+/// settings decide which changes it can make), and that it can use the web only when the plan
+/// grants the web allow.
+fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
+    let subject = if grants.writes {
+        "Makes changes in the project"
+    } else {
+        "Works in the project"
+    };
+    let web = if grants.web {
+        " and can use the web"
+    } else {
+        ""
+    };
+    let approval = match auto_approval {
+        AutoApproval::Native if grants.writes => " without asking.",
+        AutoApproval::Native => ".",
+        AutoApproval::VendorReviewer => "; an automatic reviewer approves each action.",
+        AutoApproval::AskHuman => "; asks you when the vendor wants approval.",
+    };
+    // Fail-safe: an open sandbox network is disclosed even when the web allow is not granted
+    // exactly (another of its lines is downgraded).
+    let network = if grants.open_network {
+        OPEN_NETWORK_SENTENCE
+    } else {
+        ""
+    };
+    let settings = match (grants.writes, auto_approval) {
+        (true, _) => "",
+        (false, AutoApproval::Native) => {
+            " The vendor's own settings decide which changes it can make without asking."
         }
-        AutoApproval::AskHuman => {
-            "Makes changes in the project; asks you when the vendor wants approval."
-        }
-    }
+        (false, _) => " The vendor's own settings decide which changes it can make.",
+    };
+    format!("{subject}{web}{approval}{network}{settings}")
+}
+
+/// What the `auto` description adds when any exact line of the plan's web allow opens the
+/// sandbox network ([`opens_sandbox_network`]) rather than web tools only ("Open the network",
+/// owner decision 2026-11-29), whether or not the whole web allow is granted exactly.
+const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network.";
+
+/// The native forms of a web allow that open the sandbox network to every host for commands,
+/// as the compiler records them on the allow's receipt lines: Codex's workspace-write sandbox
+/// setting and Muse's network mode. The plan has no typed field for this (a receipt line
+/// keeps no surface), so the native form is the narrowest signal the plan carries; a web allow
+/// whose native forms are tool rules (`WebFetch`, `WebSearch`) is scoped to those tools.
+const SANDBOX_NETWORK_FORMS: [&str; 2] = ["network_access=true", "--sandbox-network enabled"];
+
+/// Whether any exact receipt line of a rule allow of `network_web` in `plan` opens the sandbox
+/// network: its native form is one of [`SANDBOX_NETWORK_FORMS`]. Other lines of the same allow
+/// may be downgraded; the network is still open.
+fn opens_sandbox_network(plan: &CompiledPlan) -> bool {
+    plan.receipts.iter().any(|line| {
+        line.subject == ReceiptSubject::Capability(Capability::NetworkWeb)
+            && line.origin == Origin::Rule
+            && line.effect == Some(Effect::Allow)
+            && line.class == ReceiptClass::Exact
+            && line
+                .native
+                .iter()
+                .any(|form| SANDBOX_NETWORK_FORMS.contains(&form.as_str()))
+    })
+}
+
+/// What a compiled plan grants exactly ([`grants_exactly`]) of the allows that the preset
+/// descriptions claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Grants {
+    /// The rule allow of `fs_write_workspace`.
+    writes: bool,
+    /// The rule allow of `network_web`.
+    web: bool,
+    /// An exact line of the web allow opens the sandbox network for commands
+    /// ([`opens_sandbox_network`]), even when the whole allow is not granted exactly.
+    open_network: bool,
 }
 
 /// Whether a vendor can launch a preset's posture, sandbox and rule set, and what the preset's
@@ -180,6 +253,9 @@ enum PresetFit {
         /// [`UnenforcedDefaults::Acknowledge`] when the preset compiles only by acknowledging
         /// canonical defaults that the vendor cannot enforce.
         unenforced_defaults: UnenforcedDefaults,
+        /// Which of the rule set's workspace-write and web allows the compiled plan grants
+        /// exactly; the `auto` description claims only those.
+        grants: Grants,
     },
 }
 
@@ -208,20 +284,30 @@ fn presets_from(
             let PresetFit::Offered {
                 notes,
                 unenforced_defaults,
+                grants,
             } = fit(spec.posture, spec.sandbox, spec.rules)
             else {
                 return None;
             };
-            let description = if spec.posture == Posture::Auto {
-                auto_description(auto_approval)
-            } else {
-                spec.description
+            let (description, notes) = match spec.description {
+                Some(text) => (text.to_owned(), notes),
+                None => {
+                    // When the plan does not grant workspace writes, the base text already says
+                    // the vendor's settings decide the changes: the workspace-write note would
+                    // repeat it.
+                    let repeated = ungranted_allow_note(Capability::FsWriteWorkspace);
+                    let notes = notes
+                        .into_iter()
+                        .filter(|note| grants.writes || *note != repeated)
+                        .collect();
+                    (auto_description(auto_approval, grants), notes)
+                }
             };
             Some(PermissionPreset {
                 id: spec.id.to_owned(),
                 label: spec.label.to_owned(),
                 description: Some(
-                    std::iter::once(description)
+                    std::iter::once(description.as_str())
                         .chain(notes)
                         .collect::<Vec<_>>()
                         .join(" "),
@@ -355,6 +441,91 @@ fn ungated_ask_note(capability: Capability) -> &'static str {
     }
 }
 
+/// The capabilities whose rule allow `plan` does not grant (a receipt line for the allow is a
+/// stricter downgrade or unsupported: the vendor has no native form for it, or withdrew it), in
+/// order, each once.
+fn ungranted_allows(plan: &CompiledPlan) -> Vec<Capability> {
+    let mut capabilities = Vec::new();
+    for line in &plan.receipts {
+        let ReceiptSubject::Capability(capability) = line.subject else {
+            continue;
+        };
+        if line.origin == Origin::Rule
+            && line.effect == Some(Effect::Allow)
+            && matches!(
+                line.class,
+                ReceiptClass::StricterDowngrade | ReceiptClass::Unsupported
+            )
+            && !capabilities.contains(&capability)
+        {
+            capabilities.push(capability);
+        }
+    }
+    capabilities
+}
+
+/// Whether `plan` grants an allow of `capability` exactly: it has a rule allow on `capability`
+/// and every receipt line of that allow is exact.
+fn grants_exactly(plan: &CompiledPlan, capability: Capability) -> bool {
+    let mut lines = plan
+        .receipts
+        .iter()
+        .filter(|line| {
+            line.subject == ReceiptSubject::Capability(capability)
+                && line.origin == Origin::Rule
+                && line.effect == Some(Effect::Allow)
+        })
+        .peekable();
+    lines.peek().is_some() && lines.all(|line| line.class == ReceiptClass::Exact)
+}
+
+/// What `plan` grants exactly of the allows that the preset descriptions claim.
+fn grants_of(plan: &CompiledPlan) -> Grants {
+    Grants {
+        writes: grants_exactly(plan, Capability::FsWriteWorkspace),
+        web: grants_exactly(plan, Capability::NetworkWeb),
+        open_network: opens_sandbox_network(plan),
+    }
+}
+
+/// The fixed sentence a preset's description gains for an allow on `capability` that the
+/// vendor does not grant: its own setting or prompt decides instead.
+fn ungranted_allow_note(capability: Capability) -> &'static str {
+    match capability {
+        Capability::FsReadWorkspace => {
+            "This vendor cannot be told to allow reads in the project; its own setting or prompt \
+             decides."
+        }
+        Capability::FsReadExternal => {
+            "This vendor cannot be told to allow reads outside the project; its own setting or \
+             prompt decides."
+        }
+        Capability::FsWriteWorkspace => {
+            "This vendor cannot be told to allow changes in the project; its own setting or \
+             prompt decides."
+        }
+        Capability::FsWriteExternal => {
+            "This vendor cannot be told to allow changes outside the project; its own setting or \
+             prompt decides."
+        }
+        Capability::FsWriteProtected => {
+            "This vendor cannot be told to allow changes to protected paths, such as .git; its \
+             own setting or prompt decides."
+        }
+        Capability::ShellExec => {
+            "This vendor cannot be told to allow shell commands; its own setting or prompt \
+             decides."
+        }
+        Capability::NetworkWeb => {
+            "This vendor cannot be told to allow the web; its own setting or prompt decides."
+        }
+        Capability::McpToolCall => {
+            "This vendor cannot be told to allow MCP tool calls; its own setting or prompt \
+             decides."
+        }
+    }
+}
+
 /// The fixed sentence an acknowledged preset's description gains for a deny on `capability`
 /// that the vendor cannot enforce.
 fn unenforced_note(capability: Capability) -> &'static str {
@@ -372,6 +543,20 @@ fn unenforced_note(capability: Capability) -> &'static str {
     }
 }
 
+/// The sentence an `ask` preset's description gains when the plan's posture receipts are not
+/// all exact: the vendor does not pin what it asks before, so its own settings may let some
+/// actions through.
+const ASK_NOT_EXACT_NOTE: &str =
+    "The vendor's own settings may let some actions run without asking.";
+
+/// Whether every receipt line of the `subject` axis in `plan` is exact.
+fn axis_exact(plan: &CompiledPlan, subject: ReceiptSubject) -> bool {
+    plan.receipts
+        .iter()
+        .filter(|line| line.subject == subject)
+        .all(|line| line.class == ReceiptClass::Exact)
+}
+
 /// Whether `vendor` can launch a preset's posture, sandbox and rule set ([`compile_preset`]),
 /// and what its description gains ([`fit_from`]).
 fn compiler_fit(
@@ -380,16 +565,26 @@ fn compiler_fit(
     sandbox: SandboxChoice,
     rules: Option<RulePreset>,
 ) -> PresetFit {
-    fit_from(compile_preset(vendor, posture, sandbox, rules), sandbox)
+    fit_from(
+        compile_preset(vendor, posture, sandbox, rules),
+        posture,
+        sandbox,
+    )
 }
 
 /// The [`PresetFit`] of a preset compile: [`PresetFit::Refused`] when it was refused. Otherwise
 /// the description gains, in order, a fixed sentence for each acknowledged deny
-/// ([`unenforced_note`]), one for each ask the vendor does not gate ([`ungated_ask_note`],
-/// whatever the acknowledgement), and, for a sandbox-off preset whose sandbox receipt is not
-/// exact, that the vendor's own sandbox can stay on.
+/// ([`unenforced_note`]), one for each rule allow the plan does not grant
+/// ([`ungranted_allow_note`]), one for each ask the vendor does not gate ([`ungated_ask_note`],
+/// whatever the acknowledgement), for an `ask` preset whose posture receipts are not all exact,
+/// that the vendor's own settings may let some actions run without asking, and, for a
+/// sandbox-off preset whose sandbox receipt is not exact, that the vendor's own sandbox can stay
+/// on. The fit also carries which of the
+/// workspace-write and web allows the plan grants exactly ([`grants_of`]), which sets the
+/// `auto` description.
 fn fit_from(
     compiled: Result<(CompiledPlan, UnenforcedDefaults), CompileRefusal>,
+    posture: Posture,
     sandbox: SandboxChoice,
 ) -> PresetFit {
     let Ok((plan, unenforced_defaults)) = compiled else {
@@ -399,18 +594,22 @@ fn fit_from(
     if unenforced_defaults == UnenforcedDefaults::Acknowledge {
         notes.extend(acknowledged_denies(&plan).map(unenforced_note));
     }
+    notes.extend(
+        ungranted_allows(&plan)
+            .into_iter()
+            .map(ungranted_allow_note),
+    );
     notes.extend(ungated_asks(&plan).map(ungated_ask_note));
-    let exact = plan
-        .receipts
-        .iter()
-        .filter(|line| line.subject == ReceiptSubject::Sandbox)
-        .all(|line| line.class == ReceiptClass::Exact);
-    if !exact && sandbox == SandboxChoice::Off {
+    if posture == Posture::Ask && !axis_exact(&plan, ReceiptSubject::Posture) {
+        notes.push(ASK_NOT_EXACT_NOTE);
+    }
+    if !axis_exact(&plan, ReceiptSubject::Sandbox) && sandbox == SandboxChoice::Off {
         notes.push("The vendor's own sandbox, if any, stays on.");
     }
     PresetFit::Offered {
         notes,
         unenforced_defaults,
+        grants: grants_of(&plan),
     }
 }
 
@@ -1239,11 +1438,19 @@ mod tests {
         }
     }
 
-    /// A kept preset with at most one note and no acknowledgement.
+    /// A plan that grants the workspace writes and the web exactly.
+    const GRANTED: Grants = Grants {
+        writes: true,
+        web: true,
+        open_network: false,
+    };
+
+    /// A kept preset with at most one note, no acknowledgement and every claimed allow granted.
     fn offered(note: Option<&'static str>) -> PresetFit {
         PresetFit::Offered {
             notes: note.into_iter().collect(),
             unenforced_defaults: UnenforcedDefaults::Refuse,
+            grants: GRANTED,
         }
     }
 
@@ -1274,8 +1481,9 @@ mod tests {
             ]
         );
         // The owner's rule sets (#668): the everyday presets keep the vendor's sandbox and carry
-        // a rule set; full access turns the sandbox off, keeps the vendor's default rules and
-        // asks for confirmation.
+        // a rule set, except `ask`, which keeps the vendor's default rules so that everything
+        // asks; full access turns the sandbox off, keeps the vendor's default rules and asks for
+        // confirmation.
         assert_eq!(
             presets
                 .iter()
@@ -1288,16 +1496,11 @@ mod tests {
                     Some(RulePreset::ReadOnly),
                     false
                 ),
-                (
-                    Posture::Ask,
-                    SandboxChoice::VendorDefault,
-                    Some(RulePreset::Workspace),
-                    false
-                ),
+                (Posture::Ask, SandboxChoice::VendorDefault, None, false),
                 (
                     Posture::Auto,
                     SandboxChoice::VendorDefault,
-                    Some(RulePreset::Workspace),
+                    Some(RulePreset::WorkspaceWeb),
                     false
                 ),
                 (Posture::Bypass, SandboxChoice::Off, None, true),
@@ -1347,16 +1550,30 @@ mod tests {
             [("read-only", false), ("ask", false), ("workspace", true)]
         );
         // The vendor refuses a rule set: every preset that carries it is left out.
-        let refuse_workspace = |_: Posture, _: SandboxChoice, rules: Option<RulePreset>| {
-            if rules == Some(RulePreset::Workspace) {
-                PresetFit::Refused
-            } else {
-                offered(None)
+        let refuse_rules = |refused: RulePreset| {
+            move |_: Posture, _: SandboxChoice, rules: Option<RulePreset>| {
+                if rules == Some(refused) {
+                    PresetFit::Refused
+                } else {
+                    offered(None)
+                }
             }
         };
         assert_eq!(
-            ids_and_defaults(&presets_from(&all, AutoApproval::Native, refuse_workspace)),
-            [("read-only", false), ("full-access", false)]
+            ids_and_defaults(&presets_from(
+                &all,
+                AutoApproval::Native,
+                refuse_rules(RulePreset::ReadOnly)
+            )),
+            [("ask", false), ("workspace", true), ("full-access", false)]
+        );
+        assert_eq!(
+            ids_and_defaults(&presets_from(
+                &all,
+                AutoApproval::Native,
+                refuse_rules(RulePreset::WorkspaceWeb)
+            )),
+            [("read-only", false), ("ask", false), ("full-access", false)]
         );
         // A refused default preset moves the default to the first kept preset with the default
         // posture of the modes.
@@ -1397,7 +1614,7 @@ mod tests {
         assert_eq!(
             descriptions,
             [
-                "Makes changes in the project without asking. Note A.",
+                "Makes changes in the project and can use the web without asking. Note A.",
                 "No limits. Can change any file and run any command. Note B."
             ]
         );
@@ -1407,39 +1624,276 @@ mod tests {
     #[test]
     fn the_auto_preset_description_follows_the_auto_approval() {
         let modes = [mode(Posture::Auto, true)];
-        let no_note = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| offered(None);
-        let describe = |auto_approval| {
-            presets_from(&modes, auto_approval, no_note)[0]
+        let describe = |auto_approval, writes, web| {
+            let fit = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered {
+                notes: vec![ungranted_allow_note(Capability::FsWriteWorkspace)],
+                unenforced_defaults: UnenforcedDefaults::Refuse,
+                grants: Grants {
+                    writes,
+                    web,
+                    open_network: false,
+                },
+            };
+            presets_from(&modes, auto_approval, fit)[0]
+                .description
+                .clone()
+                .unwrap()
+        };
+        let write_note = ungranted_allow_note(Capability::FsWriteWorkspace);
+        assert_eq!(
+            describe(AutoApproval::Native, true, true),
+            format!(
+                "Makes changes in the project and can use the web without asking. {write_note}"
+            )
+        );
+        assert_eq!(
+            describe(AutoApproval::VendorReviewer, true, true),
+            format!(
+                "Makes changes in the project and can use the web; an automatic reviewer \
+                 approves each action. {write_note}"
+            )
+        );
+        assert_eq!(
+            describe(AutoApproval::AskHuman, true, true),
+            format!(
+                "Makes changes in the project and can use the web; asks you when the vendor \
+                 wants approval. {write_note}"
+            )
+        );
+        // A plan that does not grant the web: the description does not claim it.
+        assert_eq!(
+            describe(AutoApproval::Native, true, false),
+            format!("Makes changes in the project without asking. {write_note}")
+        );
+        assert_eq!(
+            describe(AutoApproval::VendorReviewer, true, false),
+            format!(
+                "Makes changes in the project; an automatic reviewer approves each action. \
+                 {write_note}"
+            )
+        );
+        assert_eq!(
+            describe(AutoApproval::AskHuman, true, false),
+            format!(
+                "Makes changes in the project; asks you when the vendor wants approval. {write_note}"
+            )
+        );
+        // A plan that does not grant workspace writes: no claim of changes, the vendor's
+        // settings decide, and the workspace-write note, which would repeat that, is left out.
+        assert_eq!(
+            describe(AutoApproval::Native, false, true),
+            "Works in the project and can use the web. The vendor's own settings decide which \
+             changes it can make without asking."
+        );
+        assert_eq!(
+            describe(AutoApproval::VendorReviewer, false, true),
+            "Works in the project and can use the web; an automatic reviewer approves each \
+             action. The vendor's own settings decide which changes it can make."
+        );
+        assert_eq!(
+            describe(AutoApproval::AskHuman, false, false),
+            "Works in the project; asks you when the vendor wants approval. The vendor's own \
+             settings decide which changes it can make."
+        );
+        // A web allow that opens the sandbox network: commands can reach any host. Without the
+        // web grant the sentence is never added.
+        let describe_open = |auto_approval, writes, web| {
+            let fit = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered {
+                notes: Vec::new(),
+                unenforced_defaults: UnenforcedDefaults::Refuse,
+                grants: Grants {
+                    writes,
+                    web,
+                    open_network: true,
+                },
+            };
+            presets_from(&modes, auto_approval, fit)[0]
                 .description
                 .clone()
                 .unwrap()
         };
         assert_eq!(
-            describe(AutoApproval::Native),
-            "Makes changes in the project without asking."
+            describe_open(AutoApproval::Native, true, true),
+            "Makes changes in the project and can use the web without asking. Commands can reach \
+             any host on the network."
         );
         assert_eq!(
-            describe(AutoApproval::VendorReviewer),
-            "Makes changes in the project; an automatic reviewer approves each action."
+            describe_open(AutoApproval::VendorReviewer, false, true),
+            "Works in the project and can use the web; an automatic reviewer approves each \
+             action. Commands can reach any host on the network. The vendor's own settings \
+             decide which changes it can make."
         );
+        // Fail-safe: an open network is disclosed even without the web claim.
         assert_eq!(
-            describe(AutoApproval::AskHuman),
-            "Makes changes in the project; asks you when the vendor wants approval."
+            describe_open(AutoApproval::AskHuman, true, false),
+            "Makes changes in the project; asks you when the vendor wants approval. Commands can \
+             reach any host on the network."
         );
         // Each vendor's `auto` preset, when offered, starts with its default auto-approval's
-        // text (an acknowledged gap adds a note after it).
+        // text for what its plan grants (notes follow it).
         for vendor in Vendor::ALL {
             if let Some(preset) = default_presets(vendor)
                 .into_iter()
                 .find(|p| p.posture == Posture::Auto)
             {
+                let (plan, _) =
+                    compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
                 let description = preset.description.unwrap();
                 assert!(
-                    description.starts_with(auto_description(vendor.default_auto_approval())),
+                    description.starts_with(&auto_description(
+                        vendor.default_auto_approval(),
+                        grants_of(&plan)
+                    )),
                     "{vendor:?}: {description}"
                 );
             }
         }
+    }
+
+    /// "Work in the project" allows workspace writes and the web: every vendor that offers it
+    /// either compiles each allow exactly and claims it, or does not grant it and makes no such
+    /// claim. A web allow not granted has a note; a workspace-write allow not granted is said by
+    /// the base text, with no repeated note. Derived from each vendor's plan, not a vendor list.
+    #[test]
+    fn the_workspace_preset_claims_only_what_the_plan_grants() {
+        let web_claim = "can use the web";
+        let web_note = ungranted_allow_note(Capability::NetworkWeb);
+        let write_claim = "Makes changes in the project";
+        let write_note = ungranted_allow_note(Capability::FsWriteWorkspace);
+        let network_claim = "Commands can reach any host on the network.";
+        let (mut web, mut writes, mut network) = ((0, 0), (0, 0), (0, 0));
+        for vendor in Vendor::ALL {
+            let Some(preset) = default_presets(vendor)
+                .into_iter()
+                .find(|p| p.id == "workspace")
+            else {
+                continue;
+            };
+            assert_eq!(preset.rules, Some(RulePreset::WorkspaceWeb), "{vendor:?}");
+            let (plan, _) =
+                compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
+            let description = preset.description.unwrap();
+            let ungranted = ungranted_allows(&plan);
+            // A web grant that opens the sandbox network says that commands can reach any
+            // host; one scoped to web tools (or no web grant) does not.
+            if grants_exactly(&plan, Capability::NetworkWeb) {
+                if opens_sandbox_network(&plan) {
+                    network.0 += 1;
+                    assert!(
+                        description.contains(network_claim),
+                        "{vendor:?}: {description}"
+                    );
+                } else {
+                    network.1 += 1;
+                    assert!(
+                        !description.contains(network_claim),
+                        "{vendor:?}: {description}"
+                    );
+                }
+            } else {
+                assert!(
+                    !description.contains(network_claim),
+                    "{vendor:?}: {description}"
+                );
+            }
+            if grants_exactly(&plan, Capability::NetworkWeb) {
+                web.0 += 1;
+                assert!(description.contains(web_claim), "{vendor:?}: {description}");
+                assert!(!description.contains(web_note), "{vendor:?}: {description}");
+                assert!(!ungranted.contains(&Capability::NetworkWeb), "{vendor:?}");
+            } else {
+                web.1 += 1;
+                assert!(
+                    !description.contains(web_claim),
+                    "{vendor:?}: {description}"
+                );
+                assert!(description.contains(web_note), "{vendor:?}: {description}");
+            }
+            assert!(
+                !description.contains(write_note),
+                "{vendor:?}: {description}"
+            );
+            if grants_exactly(&plan, Capability::FsWriteWorkspace) {
+                writes.0 += 1;
+                assert!(
+                    description.starts_with(write_claim),
+                    "{vendor:?}: {description}"
+                );
+                assert!(
+                    !ungranted.contains(&Capability::FsWriteWorkspace),
+                    "{vendor:?}"
+                );
+            } else {
+                writes.1 += 1;
+                assert!(
+                    !description.contains(write_claim),
+                    "{vendor:?}: {description}"
+                );
+                assert!(
+                    description.starts_with("Works in the project"),
+                    "{vendor:?}: {description}"
+                );
+                assert!(
+                    description.contains("The vendor's own settings decide which changes"),
+                    "{vendor:?}: {description}"
+                );
+            }
+        }
+        // Both cases occur today. The web: Claude, Grok, Codex and Muse grant it; Antigravity
+        // has no web grammar. Workspace writes: all but Muse, which has no verified workspace
+        // profile, grant them. Of the web grants, Codex and Muse open the sandbox network and
+        // Claude and Grok scope it to their web tools.
+        assert_eq!(web, (4, 1));
+        assert_eq!(writes, (4, 1));
+        assert_eq!(network, (2, 2));
+    }
+
+    /// "Really ask" (owner decision, 2026-11-29): the `ask` preset carries no rule set, and its
+    /// plan on every vendor that offers it grants no workspace-write allow (nor any other
+    /// allow), so edits, commands and the web all ask first. When the plan does not pin the ask
+    /// posture exactly, the description says the vendor's settings may let actions through.
+    #[test]
+    fn the_ask_preset_grants_no_workspace_write_allow() {
+        let mut offered = Vec::new();
+        for vendor in Vendor::ALL {
+            let Some(preset) = default_presets(vendor).into_iter().find(|p| p.id == "ask") else {
+                continue;
+            };
+            offered.push(vendor);
+            assert_eq!(preset.rules, None, "{vendor:?}");
+            assert_eq!(preset.posture, Posture::Ask, "{vendor:?}");
+            assert_eq!(preset.sandbox, SandboxChoice::VendorDefault, "{vendor:?}");
+            assert_eq!(
+                preset.unenforced_defaults,
+                UnenforcedDefaults::Refuse,
+                "{vendor:?}"
+            );
+            let (plan, _) =
+                compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
+            assert!(
+                !plan
+                    .receipts
+                    .iter()
+                    .any(|line| line.effect == Some(Effect::Allow)),
+                "{vendor:?}: {:?}",
+                plan.receipts
+            );
+            assert!(
+                !grants_exactly(&plan, Capability::FsWriteWorkspace),
+                "{vendor:?}"
+            );
+            let description = preset.description.unwrap();
+            assert!(
+                description.starts_with("Asks before each change or command."),
+                "{vendor:?}: {description}"
+            );
+            assert_eq!(
+                description.contains(ASK_NOT_EXACT_NOTE),
+                !axis_exact(&plan, ReceiptSubject::Posture),
+                "{vendor:?}: {description}"
+            );
+        }
+        assert_eq!(offered, [Vendor::Claude, Vendor::Muse, Vendor::Grok]);
     }
 
     /// Every vendor's presets validate in a catalog with its permission modes (each preset's
@@ -1564,23 +2018,21 @@ mod tests {
                 }
             }
         }
-        // The cases the owner named: Claude needs no acknowledgement for `workspace`; Codex and
-        // Muse accept the protected-path gap; Antigravity's missing native denies and Muse's
-        // `plan` posture stay refused even with the acknowledgement.
-        let workspace = |vendor| {
-            compile_preset(
-                vendor,
-                Posture::Auto,
-                SandboxChoice::VendorDefault,
-                Some(RulePreset::Workspace),
-            )
-            .map(|(plan, choice)| (acknowledged_denies(&plan).collect::<Vec<_>>(), choice))
+        // The cases the owner named: Claude needs no acknowledgement for `workspace`; Codex,
+        // Muse and Antigravity accept the protected-path gap (`workspace` allows the web, so
+        // Antigravity's missing web deny does not matter there); Antigravity's missing native
+        // denies (the web deny of the `Workspace` rule set, the write deny of `ReadOnly`) and
+        // Muse's `plan` posture stay refused even with the acknowledgement.
+        let compiled = |vendor, posture, rules| {
+            compile_preset(vendor, posture, SandboxChoice::VendorDefault, Some(rules))
+                .map(|(plan, choice)| (acknowledged_denies(&plan).collect::<Vec<_>>(), choice))
         };
+        let workspace = |vendor| compiled(vendor, Posture::Auto, RulePreset::WorkspaceWeb);
         assert_eq!(
             workspace(Vendor::Claude).unwrap(),
             (vec![], UnenforcedDefaults::Refuse)
         );
-        for vendor in [Vendor::Codex, Vendor::Muse] {
+        for vendor in [Vendor::Codex, Vendor::Muse, Vendor::Antigravity] {
             assert_eq!(
                 workspace(vendor).unwrap(),
                 (
@@ -1590,7 +2042,8 @@ mod tests {
                 "{vendor:?}"
             );
         }
-        assert!(workspace(Vendor::Antigravity).is_err());
+        assert!(compiled(Vendor::Antigravity, Posture::Auto, RulePreset::Workspace).is_err());
+        assert!(compiled(Vendor::Antigravity, Posture::Plan, RulePreset::ReadOnly).is_err());
         assert!(
             compile_preset(
                 Vendor::Muse,
@@ -1711,6 +2164,7 @@ mod tests {
             };
             fit_from(
                 settle_preset_compile(Err(refusal.clone()), &policy, |_| Ok(plan)),
+                posture,
                 sandbox,
             )
         });
@@ -1728,6 +2182,7 @@ mod tests {
         let (canonical, _, _) = plan_with_a_named_unenforced_deny();
         let notes = |choice| match fit_from(
             Ok((canonical.clone(), choice)),
+            Posture::Auto,
             SandboxChoice::VendorDefault,
         ) {
             PresetFit::Offered { notes, .. } => notes,
@@ -1747,10 +2202,162 @@ mod tests {
         assert_eq!(
             fit_from(
                 Err(CompileRefusal::InvalidFacts(String::new())),
+                Posture::Bypass,
                 SandboxChoice::Off
             ),
             PresetFit::Refused
         );
+    }
+
+    /// Every rule allow the plan does not grant adds its note: a stricter downgrade (the vendor
+    /// withdrew or dropped it) and an unsupported line (the vendor has no native form) alike. An
+    /// allow with such a line is not granted exactly. No current vendor emits an unsupported
+    /// rule-allow line for these rule sets, so the plan is edited here.
+    #[test]
+    fn an_unsupported_or_downgraded_allow_adds_the_not_granted_note() {
+        let (plan, _) = compile_preset(
+            Vendor::Claude,
+            Posture::Auto,
+            SandboxChoice::VendorDefault,
+            Some(RulePreset::WorkspaceWeb),
+        )
+        .unwrap();
+        assert!(grants_exactly(&plan, Capability::NetworkWeb));
+        assert!(ungranted_allows(&plan).is_empty());
+        let with = |capability, class| {
+            let mut plan = plan.clone();
+            plan.receipts.push(fl_core::permissions::ReceiptLine {
+                subject: ReceiptSubject::Capability(capability),
+                origin: Origin::Rule,
+                effect: Some(Effect::Allow),
+                requested: String::new(),
+                native: Vec::new(),
+                class,
+                evidence: fl_core::permissions::EvidenceClass::Documented,
+                note: String::new(),
+            });
+            plan
+        };
+        let notes = |plan: CompiledPlan| match fit_from(
+            Ok((plan, UnenforcedDefaults::Refuse)),
+            Posture::Auto,
+            SandboxChoice::VendorDefault,
+        ) {
+            PresetFit::Offered { notes, grants, .. } => (notes, grants),
+            PresetFit::Refused => panic!("refused"),
+        };
+        for class in [ReceiptClass::Unsupported, ReceiptClass::StricterDowngrade] {
+            let edited = with(Capability::NetworkWeb, class);
+            assert_eq!(
+                ungranted_allows(&edited),
+                [Capability::NetworkWeb],
+                "{class:?}"
+            );
+            assert_eq!(
+                notes(edited),
+                (
+                    vec![ungranted_allow_note(Capability::NetworkWeb)],
+                    Grants {
+                        writes: true,
+                        web: false,
+                        open_network: false
+                    }
+                ),
+                "{class:?}"
+            );
+        }
+        // A tool-scoped allow is granted (within its tools), so it adds no note.
+        assert!(
+            ungranted_allows(&with(
+                Capability::NetworkWeb,
+                ReceiptClass::ToolScopedEmulation
+            ))
+            .is_empty()
+        );
+    }
+
+    /// A web allow that is only partly granted (one receipt line downgraded) but whose exact
+    /// sandbox-network line opens the network: the description makes no web claim, has the
+    /// not-granted note, and still says that commands can reach any host. No vendor emits such
+    /// a plan today, so Codex's plan is edited here.
+    #[test]
+    fn a_partly_granted_web_allow_with_an_open_network_still_discloses_it() {
+        let (mut plan, choice) = compile_preset(
+            Vendor::Codex,
+            Posture::Auto,
+            SandboxChoice::VendorDefault,
+            Some(RulePreset::WorkspaceWeb),
+        )
+        .unwrap();
+        assert!(grants_exactly(&plan, Capability::NetworkWeb));
+        assert!(opens_sandbox_network(&plan));
+        // Downgrade the web allow's search-tool line; its sandbox network line stays exact.
+        let search = plan
+            .receipts
+            .iter_mut()
+            .find(|line| {
+                line.subject == ReceiptSubject::Capability(Capability::NetworkWeb)
+                    && line.effect == Some(Effect::Allow)
+                    && line
+                        .native
+                        .iter()
+                        .all(|form| !SANDBOX_NETWORK_FORMS.contains(&form.as_str()))
+                    && !line.native.is_empty()
+            })
+            .unwrap();
+        search.class = ReceiptClass::StricterDowngrade;
+        assert!(!grants_exactly(&plan, Capability::NetworkWeb));
+        assert!(opens_sandbox_network(&plan));
+        let modes = [mode(Posture::Auto, true)];
+        let fit = |posture, sandbox, _: Option<RulePreset>| {
+            fit_from(Ok((plan.clone(), choice)), posture, sandbox)
+        };
+        let description = presets_from(&modes, AutoApproval::VendorReviewer, fit)[0]
+            .description
+            .clone()
+            .unwrap();
+        assert!(!description.contains("can use the web"), "{description}");
+        assert!(
+            description.contains("Commands can reach any host on the network."),
+            "{description}"
+        );
+        assert!(
+            description.contains(ungranted_allow_note(Capability::NetworkWeb)),
+            "{description}"
+        );
+    }
+
+    /// No dead preset text: a preset has a fixed description exactly when its text does not
+    /// come from the compiled plan (the `auto` preset), and every fixed text reaches the preset.
+    #[test]
+    fn a_fixed_description_is_used_and_only_the_auto_preset_has_none() {
+        let all = [
+            mode(Posture::Ask, false),
+            mode(Posture::Auto, true),
+            mode(Posture::Plan, false),
+            mode(Posture::Bypass, false),
+        ];
+        let no_note = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| offered(None);
+        let presets = presets_from(&all, AutoApproval::Native, no_note);
+        for spec in &PRESETS {
+            assert_eq!(
+                spec.description.is_none(),
+                spec.posture == Posture::Auto,
+                "{}",
+                spec.id
+            );
+            let preset = presets.iter().find(|p| p.id == spec.id).unwrap();
+            let want = spec
+                .description
+                .map(str::to_owned)
+                .unwrap_or_else(|| auto_description(AutoApproval::Native, GRANTED));
+            assert_eq!(
+                preset.description.as_deref(),
+                Some(want.as_str()),
+                "{}",
+                spec.id
+            );
+        }
     }
 
     /// Advanced only: when full access would be the only preset, none is offered.
@@ -1781,8 +2388,11 @@ mod tests {
             )),
             [("read-only", false), ("full-access", false)]
         );
-        // Antigravity keeps only full access today, so it offers no preset.
-        assert!(default_presets(Vendor::Antigravity).is_empty());
+        // Antigravity keeps `workspace` (it allows the web) beside full access, so it offers both.
+        assert_eq!(
+            ids_and_defaults(&default_presets(Vendor::Antigravity)),
+            [("workspace", true), ("full-access", false)]
+        );
     }
 
     /// An acknowledged preset carries the choice and its description names the gap after the
@@ -1794,6 +2404,7 @@ mod tests {
             PresetFit::Offered {
                 notes: vec![unenforced_note(Capability::FsWriteProtected)],
                 unenforced_defaults: UnenforcedDefaults::Acknowledge,
+                grants: GRANTED,
             }
         });
         assert_eq!(presets.len(), 1);
@@ -1804,8 +2415,8 @@ mod tests {
         assert_eq!(
             presets[0].description.as_deref(),
             Some(
-                "Makes changes in the project; an automatic reviewer approves each action. This \
-                 vendor cannot block writes to protected paths, such as .git."
+                "Makes changes in the project and can use the web; an automatic reviewer approves \
+                 each action. This vendor cannot block writes to protected paths, such as .git."
             )
         );
     }

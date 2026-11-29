@@ -180,6 +180,9 @@ fn presets(vendor: &str) -> Vec<PresetRow> {
 
 const PROTECTED_GAP: &str = "This vendor cannot block writes to protected paths, such as .git.";
 const MCP_UNGATED: &str = "This vendor does not ask before MCP tool calls.";
+const ASK_NOT_EXACT: &str = "The vendor's own settings may let some actions run without asking.";
+const WEB_NOT_GRANTED: &str =
+    "This vendor cannot be told to allow the web; its own setting or prompt decides.";
 
 fn read_only() -> PresetRow {
     PresetRow {
@@ -202,7 +205,7 @@ fn ask() -> PresetRow {
         description: "Asks before each change or command.".into(),
         posture: Posture::Ask,
         sandbox: SandboxChoice::VendorDefault,
-        rules: Some(RulePreset::Workspace),
+        rules: None,
         requires_confirmation: false,
         unenforced_defaults: UnenforcedDefaults::Refuse,
         is_default: false,
@@ -213,20 +216,22 @@ fn workspace() -> PresetRow {
     PresetRow {
         id: "workspace".into(),
         label: "Work in the project".into(),
-        description: "Makes changes in the project without asking.".into(),
+        description: "Makes changes in the project and can use the web without asking.".into(),
         posture: Posture::Auto,
         sandbox: SandboxChoice::VendorDefault,
-        rules: Some(RulePreset::Workspace),
+        rules: Some(RulePreset::WorkspaceWeb),
         requires_confirmation: false,
         unenforced_defaults: UnenforcedDefaults::Refuse,
         is_default: true,
     }
 }
 
-/// The `workspace` preset of a vendor whose automatic reviewer approves each action at `auto`.
+/// The `workspace` preset of a vendor whose automatic reviewer approves each action at `auto`
+/// and whose web allow opens the sandbox network.
 fn reviewed_workspace() -> PresetRow {
     PresetRow {
-        description: "Makes changes in the project; an automatic reviewer approves each action."
+        description: "Makes changes in the project and can use the web; an automatic reviewer \
+                      approves each action. Commands can reach any host on the network."
             .into(),
         ..workspace()
     }
@@ -238,6 +243,19 @@ fn with_protected_gap(row: PresetRow) -> PresetRow {
         description: format!("{} {PROTECTED_GAP}", row.description),
         unenforced_defaults: UnenforcedDefaults::Acknowledge,
         ..row
+    }
+}
+
+/// The `workspace` preset on a vendor that acknowledges the protected-path default and whose
+/// plan does not grant the web allow: the description makes no web claim, and the notes follow
+/// in order (acknowledged deny, then the allow not granted).
+fn acknowledged_workspace_without_web() -> PresetRow {
+    PresetRow {
+        description: format!(
+            "Makes changes in the project without asking. {PROTECTED_GAP} {WEB_NOT_GRANTED}"
+        ),
+        unenforced_defaults: UnenforcedDefaults::Acknowledge,
+        ..workspace()
     }
 }
 
@@ -273,14 +291,17 @@ fn full_access(sandbox_stays: bool) -> PresetRow {
 /// rule set its permission compiler accepts at launch (owner decisions on #668). A rule set
 /// that fails only on canonical defaults the vendor cannot enforce is offered with the
 /// acknowledgement and says so; any other refusal hides the preset, never offered without its
-/// rule set. When only full access would be left, no preset is offered.
+/// rule set. When only full access would be left, no preset is offered. `workspace` allows the
+/// web, and `ask` has no rule set, so everything asks (owner decisions, 2026-11-29).
 #[test]
 fn permission_presets_are_the_owner_presets_that_compile() {
     let all = vec![read_only(), ask(), workspace(), full_access(true)];
     assert_eq!(presets("claude"), all);
     assert_eq!(presets("grok"), all);
     // No `ask` posture. `workspace` leaves protected paths writable, which Codex cannot block.
-    // Codex does not gate MCP tool calls, so every rule-set preset says so.
+    // Its web allow opens the sandbox network (`network_access=true`), so the text says that
+    // commands can reach any host ("Open the network", owner decision 2026-11-29). Codex does
+    // not gate MCP tool calls, so every rule-set preset says so.
     assert_eq!(
         presets("codex"),
         [
@@ -289,18 +310,39 @@ fn permission_presets_are_the_owner_presets_that_compile() {
             full_access(false)
         ]
     );
-    // No `plan` posture. The `workspace` rule set has the same gap as on Codex.
+    // No `plan` posture. The `workspace` rule set has the same gap as on Codex. Without a
+    // verified workspace profile Muse does not grant the workspace-write allow, so `workspace`
+    // does not claim changes; its base text says the vendor's settings decide. Its web allow
+    // opens the sandbox network (`--sandbox-network enabled`), as on Codex. `ask` has no rule
+    // set; the vendor default profile governs its ask posture (not exact), so it says so.
     assert_eq!(
         presets("muse"),
         [
-            with_protected_gap(ask()),
-            with_protected_gap(reviewed_workspace()),
+            PresetRow {
+                description: format!("{} {ASK_NOT_EXACT}", ask().description),
+                ..ask()
+            },
+            with_protected_gap(PresetRow {
+                description: "Works in the project and can use the web; an automatic reviewer \
+                              approves each action. Commands can reach any host on the network. \
+                              The vendor's own settings decide which changes it can make."
+                    .into(),
+                ..workspace()
+            }),
             full_access(false)
         ]
     );
-    // Antigravity has no native deny for workspace writes or the web, so only full access
-    // compiles: advanced controls only.
-    assert_eq!(presets("antigravity"), []);
+    // No `ask` posture. Antigravity has no native deny for workspace writes, so `read-only` is
+    // hidden. `workspace` allows the web and names no deny, so it compiles once the
+    // protected-path default is acknowledged. Antigravity has no web grammar, so the web allow
+    // is not granted: no web claim, and a note says so. It does not gate MCP tool calls either.
+    assert_eq!(
+        presets("antigravity"),
+        [
+            with_mcp_ungated(acknowledged_workspace_without_web()),
+            full_access(true)
+        ]
+    );
     // No permission compiler, so no rule set can apply: no presets.
     assert_eq!(presets("local"), []);
 }
