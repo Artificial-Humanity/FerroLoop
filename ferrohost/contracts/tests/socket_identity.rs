@@ -10,7 +10,7 @@
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrohost_contracts::VendorDaemonLaunchEvidence;
 
@@ -70,12 +70,19 @@ fn a_ctime_change_on_the_same_socket_changes_the_identity() {
     let _listener = UnixListener::bind(&socket).unwrap();
     let before = VendorDaemonLaunchEvidence::socket_identity(&socket).unwrap();
 
-    // chmod changes only the inode change time. Wait first so the new ctime is later even on a
-    // file system with coarse timestamps.
-    std::thread::sleep(Duration::from_millis(50));
-    let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(mode ^ 0o004)).unwrap();
-    let after = VendorDaemonLaunchEvidence::socket_identity(&socket).unwrap();
+    // chmod changes only the inode change time. On a file system with coarse (for example
+    // whole-second) timestamps a chmod in the same tick leaves ctime unchanged, so chmod and
+    // re-stat until ctime moves, for at most about 3 s.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let after = loop {
+        let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(mode ^ 0o004)).unwrap();
+        let after = VendorDaemonLaunchEvidence::socket_identity(&socket).unwrap();
+        if (after.2, after.3) != (before.2, before.3) || Instant::now() >= deadline {
+            break after;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
 
     assert_eq!(
         (after.0, after.1),

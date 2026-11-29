@@ -146,6 +146,11 @@ use std::fmt;
 /// The Hub calls the contract methods through this trait and falls back to the CLI tier
 /// (`fl_wire::vendor_adapter::VendorCliAdapter`) when no host adapter is registered or the host
 /// adapter refuses (#635).
+///
+/// A host adapter must override [`Launch::prepare_launch`] and [`Session::archive`]. Both have
+/// `Unsupported` defaults in `ferrohost-contracts`, so an adapter that forgets them still
+/// compiles, but the Hub then silently launches through the CLI tier and cannot archive the
+/// session. `fl-vendor-adapters` has a test that checks every adapter in its default registry.
 pub trait VendorHostAdapter: Launch + Session {
     /// Optional environment variable overriding the binary path (for example `"FL_WIRE_CODEX_BIN"`).
     fn binary_env_var(&self) -> Option<&str> {
@@ -181,6 +186,16 @@ impl VendorHostAdapterRegistry {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, adapter);
+    }
+
+    /// Every registered adapter, ordered by canonical vendor ID.
+    pub fn adapters(&self) -> Vec<Arc<dyn VendorHostAdapter>> {
+        self.adapters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn lookup(&self, vendor_id: &str) -> Option<Arc<dyn VendorHostAdapter>> {
