@@ -74,6 +74,8 @@ import {
   type StateEntryResponse,
   type StateSearchResponse,
   type UpsertStateEntryInput,
+  type VendorCatalogResponse,
+  type VendorSummary,
   type WireAckRequest,
   type WireAckResponse,
   type WireInboxItem,
@@ -116,6 +118,7 @@ import {
   type WatchThresholdOverrides,
 } from "../types/api";
 import { canAttachTokenTo, isSafeLinkUrl } from "../lib/safeUrl";
+import { parseVendorCatalogResponse, parseVendorsResponse } from "./vendors";
 import { getActiveTimeZone, normalizeTimeZone } from "../lib/datetime";
 
 function isAutoApproval(val: unknown): val is AutoApproval {
@@ -1034,6 +1037,31 @@ export class HubApiClient {
 
   public async deleteRole(slug: string): Promise<{ deleted: boolean; slug: string }> {
     return this.request(`/api/v1/roles/${encodeURIComponent(slug)}`, { method: "DELETE" });
+  }
+
+  /**
+   * The vendors whose catalogs the Hub serves, in the Hub's order (by id). Throws
+   * `MalformedVendorResponseError` when the body does not match the contract.
+   */
+  public async getVendors(): Promise<VendorSummary[]> {
+    return parseVendorsResponse(await this.request<unknown>("/api/v1/vendors")).vendors;
+  }
+
+  /**
+   * One vendor's catalog. A 200 answer can still be `stale` or carry an adapter `error`; a
+   * non-2xx answer throws `HubApiError` with the Hub's string `error`. `refresh` makes the Hub
+   * call the adapter now and is Owner-only on the Hub: a Peer gets `HubApiError` 403.
+   */
+  public async getVendorCatalog(
+    vendorId: string,
+    options: { refresh?: boolean } = {},
+  ): Promise<VendorCatalogResponse> {
+    const id = vendorId.trim();
+    if (!id) throw new Error("A vendor id is required");
+    const query = options.refresh ? "?refresh=1" : "";
+    return parseVendorCatalogResponse(
+      await this.request<unknown>(`/api/v1/vendors/${encodeURIComponent(id)}/catalog${query}`),
+    );
   }
 
   public async recastAgent(

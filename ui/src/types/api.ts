@@ -2477,3 +2477,110 @@ export interface WatchUsageReport {
     undated_observations: number;
   };
 }
+
+// Vendor catalogs (#635): `GET /api/v1/vendors` and `GET /api/v1/vendors/{id}/catalog`.
+// The field names, `null`s and enum spellings match the Hub's JSON as
+// `crates/hub/src/vendors_api_tests.rs` (`golden_json_of_both_endpoints`) pins it, and the
+// `Catalog` contract in `ferrohost/contracts/src/catalog.rs`. List order is display order.
+// `parseVendorsResponse` and `parseVendorCatalogResponse` (src/api/vendors.ts) build these
+// values from untrusted JSON.
+
+/** The neutral palette colours a vendor can carry. Tokens name colours, never vendors. */
+export const COLOUR_TOKENS = [
+  "slate",
+  "red",
+  "orange",
+  "amber",
+  "green",
+  "teal",
+  "cyan",
+  "blue",
+  "indigo",
+  "violet",
+  "pink",
+] as const;
+export type ColourToken = (typeof COLOUR_TOKENS)[number];
+/** What FerroDeck shows for a colour token that this build does not know. */
+export const FALLBACK_COLOUR_TOKEN: ColourToken = "slate";
+
+/** The registries that hold a vendor id. A newer Hub can send capabilities this build does not
+ * know; they are kept as strings. */
+export type VendorCapability = "catalog" | "doctor" | "launch" | (string & {});
+
+export interface VendorSummary {
+  /** Canonical vendor id: trimmed, ASCII lowercase. */
+  id: string;
+  label: string;
+  colour: ColourToken;
+  capabilities: VendorCapability[];
+}
+
+export interface VendorsResponse {
+  vendors: VendorSummary[];
+}
+
+/** Where a catalog answer came from. A newer Hub can send a source this build does not know;
+ * it is kept as a string. */
+export type CatalogSource = "live" | "cache" | "built_in" | (string & {});
+
+export interface Provenance {
+  source: CatalogSource;
+  /** When the vendor produced the answer, in milliseconds since the Unix epoch. `null` for a
+   * built-in answer. */
+  observed_at_ms: number | null;
+  /** How long after `observed_at_ms` the answer stays valid. `null` means valid until the
+   * adapter or the vendor is upgraded. */
+  max_age_ms: number | null;
+}
+
+export interface EffortOption {
+  /** The value passed to the vendor at launch. */
+  id: string;
+  /** Display text; `null` shows `id`. */
+  label: string | null;
+}
+
+export interface ModelOption {
+  /** The value passed to the vendor at launch. */
+  id: string;
+  /** Display text; `null` shows `id`. */
+  label: string | null;
+  is_default: boolean;
+  /** Effort choices in display order. Empty means the model has no effort choice. */
+  efforts: EffortOption[];
+  /** The effort the vendor uses when none is chosen; one of `efforts`. */
+  default_effort: string | null;
+  /** A launch must name an effort. */
+  effort_required: boolean;
+  /** The default context window in tokens, when known. */
+  context_window: number | null;
+  /** Context windows the user can choose, in tokens and in display order. */
+  selectable_windows: number[];
+}
+
+export interface PermissionModeOption {
+  posture: PermissionPosture;
+  is_default: boolean;
+}
+
+/** Why the last adapter call failed. Only a 200 answer carries this object; a non-2xx Hub
+ * error has the usual string `error`. A Peer gets the `kind` and a fixed message. */
+export interface VendorCatalogError {
+  kind: string;
+  message: string;
+}
+
+export interface VendorCatalog {
+  models: ModelOption[];
+  models_source: Provenance;
+  permission_modes: PermissionModeOption[];
+  permission_source: Provenance;
+}
+
+export interface VendorCatalogResponse extends VendorCatalog {
+  /** The canonical vendor id. */
+  vendor: string;
+  /** `true` when the answer is a fallback or is past its maximum age. */
+  stale: boolean;
+  error: VendorCatalogError | null;
+}
