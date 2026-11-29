@@ -15,7 +15,7 @@ pub use codex::CodexHostAdapter;
 
 use std::sync::Arc;
 
-use fl_core::vendor_adapter::valid_release_version;
+use fl_core::vendor_adapter::{CatalogRegistry, valid_release_version};
 use fl_core::{VendorHostAdapterRegistry, VendorVersionRegistry};
 
 /// Build a [`VendorHostAdapterRegistry`] pre-populated with all concrete vendor host adapters
@@ -36,6 +36,12 @@ pub fn default_vendor_version_registry() -> VendorVersionRegistry {
     registry.register(grok::GrokVersionAdapter);
     registry.register(muse::MuseVersionAdapter);
     registry
+}
+
+/// Compose the catalog adapters that the Hub serves at `GET /api/v1/vendors`. Empty until the
+/// adapters implement the `Catalog` contract (#635 phase 2).
+pub fn default_catalog_registry() -> CatalogRegistry {
+    CatalogRegistry::default()
 }
 
 #[cfg(test)]

@@ -236,6 +236,22 @@ pub fn set_global_vendor_host_adapters(
     HOST_ADAPTER_REGISTRY.get_or_init(|| registry)
 }
 
+/// The installed [`fl_core::VendorHostAdapter`] for `vendor`; a test's
+/// `TEST_HOST_ADAPTER_REGISTRY` comes first.
+pub(crate) fn lookup_host_vendor_adapter(
+    vendor: &str,
+) -> Option<std::sync::Arc<dyn fl_core::VendorHostAdapter>> {
+    #[cfg(test)]
+    if let Some(found) = TEST_HOST_ADAPTER_REGISTRY
+        .with(|slot| slot.borrow().as_ref().and_then(|reg| reg.lookup(vendor)))
+    {
+        return Some(found);
+    }
+    HOST_ADAPTER_REGISTRY
+        .get()
+        .and_then(|reg| reg.lookup(vendor))
+}
+
 impl<'a> LifecycleEnv<'a> {
     /// Real runtime calls are off under `cfg(test)` and when `FL_TEST_SPINUP_NO_SPAWN=1`.
     pub fn new(home_override: Option<&'a Path>) -> Self {
@@ -279,15 +295,7 @@ impl<'a> LifecycleEnv<'a> {
         &self,
         vendor: &str,
     ) -> Option<std::sync::Arc<dyn fl_core::VendorHostAdapter>> {
-        #[cfg(test)]
-        if let Some(found) = TEST_HOST_ADAPTER_REGISTRY
-            .with(|slot| slot.borrow().as_ref().and_then(|reg| reg.lookup(vendor)))
-        {
-            return Some(found);
-        }
-        HOST_ADAPTER_REGISTRY
-            .get()
-            .and_then(|reg| reg.lookup(vendor))
+        lookup_host_vendor_adapter(vendor)
     }
 
     /// Resolve the vendor CLI adapter for `vendor` via the adapter registry, allowing callers

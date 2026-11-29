@@ -36,6 +36,68 @@ Attempt rows from the store have no `quota_usage`. Claude Code, Antigravity, and
 fill `quota_usage` from a direct probe, an override JSON value, or a rate-limit error
 in the transcript.
 
+### Vendor catalogs
+
+These endpoints show what each vendor offers. FerroDeck uses them to build its vendor, model
+and effort menus. The vendors are the adapters that implement the `Catalog` contract in
+`ferrohost-contracts`. The Hub code has no vendor names.
+
+`GET /api/v1/vendors` returns `{"vendors":[{"id","label","colour","capabilities"}]}`, in
+order of `id`. `colour` is a neutral colour token. The Hub sets `capabilities` from the
+registries that hold the `id`, in this order: `catalog` (always), `doctor` (the version
+registry) and `launch` (the host or CLI adapter registry). When the adapter of a vendor
+panics while it gives its label and colour, the list does not show that vendor, and the Hub
+writes the panic to its log.
+
+`GET /api/v1/vendors/{id}/catalog` returns the `VendorCatalog` JSON (`models`,
+`models_source`, `permission_modes` and `permission_source`) and three more fields:
+
+| Field | Meaning |
+| --- | --- |
+| `vendor` | The canonical vendor id. The `{id}` in the path can use any case. |
+| `stale` | `true` when the answer is a fallback or is past its maximum age. |
+| `error` | `null`, or `{"kind","message"}` when the last adapter call failed. |
+
+Only a 200 answer has `error` as `{"kind","message"}` or `null`. A Hub error with a non-2xx
+status (400, 403, 404, 405 or 500) has the usual string `error`. A 404 shows only the first
+128 bytes of an unknown vendor id.
+
+The Hub keeps the last good answer for each vendor and returns it at once:
+
+* When the answer is past its maximum age, the Hub calls the adapter in the background.
+  A provenance with no `max_age_ms` does not expire. An `observed_at_ms` that is later than
+  the Hub clock counts as expired.
+* With no answer yet, a request waits 1 second at most. Then it gets the built-in catalog
+  with `stale: true`, and the call continues.
+* The Hub runs one adapter call at a time for each vendor, on its own thread.
+* After a failed call, the Hub does not call that adapter again for 30 seconds. After a good
+  call, it does not call again for 30 seconds. When the Hub cannot start the thread for a
+  call, it records the error kind `spawn`, and this is a failed call.
+* Thus the shortest refresh interval is 30 seconds. An answer with a `max_age_ms` of less than
+  30 seconds comes back with `stale: true` until the Hub can call the adapter again.
+* When a call does not return in 30 seconds, the Hub stops waiting for it and records the
+  error kind `timeout`. The Hub starts no new call for that vendor until the old call returns,
+  and it discards the answer of the old call. Until then, requests get the last good answer
+  or the built-in catalog, with `stale: true`.
+* Thus an adapter call that never returns keeps one thread for that vendor until the Hub
+  restarts. The vendor gets no new answer until the restart. `?refresh=1` from the Owner does
+  not start a new call.
+* Each answer must pass `VendorCatalog::validate`. An answer that fails is an adapter error.
+  The Hub then returns the last good answer, or the built-in catalog, with `stale: true`.
+  If the built-in catalog fails, or the adapter panics while it gives the built-in catalog,
+  that vendor's endpoint returns 500.
+
+The adapter reads the Hub's home: `home_override`, or else `$HOME`. A Hub with a home
+override gives the adapter no environment variables.
+
+Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
+adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain
+file paths, so a Peer gets the error `kind` and a fixed message. An unknown vendor gets 404.
+
+Only the error message is different for a Peer. A Peer gets all the other fields that the
+Owner gets. These include the model and effort ids and labels from the adapter, and an
+adapter can read them from the cache files of the vendor.
+
 ### Hosted launch versions
 
 `GET /api/v1/hosted-sessions` and `fl host list --json` expose `vendor_versions` when

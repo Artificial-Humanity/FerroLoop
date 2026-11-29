@@ -1,0 +1,967 @@
+//! `GET /api/v1/vendors` and `GET /api/v1/vendors/{id}/catalog` with fake vendors: list order
+//! and capabilities, errors, the per-vendor cache (wait, hit, expiry, single flight, back-off,
+//! validation) and Owner-only refresh.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+
+use fl_core::VendorAdapterError;
+use fl_core::permissions::Posture;
+use fl_core::pr_policy::ReviewerApps;
+use fl_core::vendor_adapter::{
+    Adapter, AdapterDescriptor, Catalog, CatalogContext, CatalogRegistry, CatalogSource,
+    ColourToken, EffortOption, ModelOption, PermissionModeOption, Provenance, VendorCatalog,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::*;
+use crate::{HttpRequest, HubServerConfig, HubState, handle_http_request};
+
+const OWNER: &str = "owner-tok-secret";
+const PEER: &str = "peer-tok-secret";
+const SECRET_PATH: &str = "/home/someone/.quillfast/models.json";
+
+type Behaviour = Box<dyn Fn(usize, &CatalogContext<'_>) -> CatalogResult + Send + Sync>;
+type CatalogResult = Result<VendorCatalog, VendorAdapterError>;
+
+/// A made-up vendor. `behaviour` gets the 1-based call number.
+struct FakeVendor {
+    id: &'static str,
+    label: &'static str,
+    colour: ColourToken,
+    built_in: VendorCatalog,
+    behaviour: Behaviour,
+    /// `descriptor()` panics.
+    descriptor_panics: bool,
+    /// `built_in()` panics.
+    built_in_panics: bool,
+    calls: AtomicUsize,
+    seen: Mutex<Option<(Option<PathBuf>, Option<OsString>)>>,
+}
+
+impl std::fmt::Debug for FakeVendor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeVendor").field("id", &self.id).finish()
+    }
+}
+
+impl Adapter for FakeVendor {
+    fn vendor_id(&self) -> &'static str {
+        self.id
+    }
+}
+
+impl Catalog for FakeVendor {
+    fn descriptor(&self) -> AdapterDescriptor {
+        assert!(!self.descriptor_panics, "fake descriptor panic");
+        AdapterDescriptor {
+            label: self.label.into(),
+            colour: self.colour,
+        }
+    }
+
+    fn built_in(&self) -> VendorCatalog {
+        assert!(!self.built_in_panics, "fake built_in panic");
+        self.built_in.clone()
+    }
+
+    fn catalog(&self, cx: &CatalogContext<'_>) -> CatalogResult {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.seen.lock().unwrap() = Some((
+            cx.home.map(PathBuf::from),
+            cx.var("FL_TEST_CATALOG_SETTING"),
+        ));
+        (self.behaviour)(n, cx)
+    }
+}
+
+fn fake(
+    id: &'static str,
+    behaviour: impl Fn(usize, &CatalogContext<'_>) -> CatalogResult + Send + Sync + 'static,
+) -> Arc<FakeVendor> {
+    Arc::new(FakeVendor {
+        id,
+        label: "Fake Vendor",
+        colour: ColourToken::Teal,
+        built_in: catalog("built-in-model", Provenance::built_in()),
+        behaviour: Box::new(behaviour),
+        descriptor_panics: false,
+        built_in_panics: false,
+        calls: AtomicUsize::new(0),
+        seen: Mutex::new(None),
+    })
+}
+
+fn calls(vendor: &FakeVendor) -> usize {
+    vendor.calls.load(Ordering::SeqCst)
+}
+
+fn catalog(model: &str, models_source: Provenance) -> VendorCatalog {
+    VendorCatalog {
+        models: vec![ModelOption {
+            id: model.into(),
+            label: None,
+            is_default: true,
+            efforts: Vec::new(),
+            default_effort: None,
+            effort_required: false,
+            context_window: None,
+            selectable_windows: Vec::new(),
+        }],
+        models_source,
+        permission_modes: vec![PermissionModeOption {
+            posture: Posture::Auto,
+            is_default: true,
+        }],
+        permission_source: Provenance::built_in(),
+    }
+}
+
+/// A catalog that `validate()` refuses: the same model twice.
+fn invalid_catalog() -> VendorCatalog {
+    let mut invalid = catalog("twice", Provenance::built_in());
+    invalid.models.push(invalid.models[0].clone());
+    invalid
+}
+
+fn cached(observed_at: SystemTime, max_age: Duration) -> Provenance {
+    Provenance {
+        source: CatalogSource::Cache,
+        observed_at: Some(observed_at),
+        max_age: Some(max_age),
+    }
+}
+
+fn transport_error() -> VendorAdapterError {
+    VendorAdapterError::Transport {
+        vendor: "quillfast".into(),
+        reason: format!("cannot read {SECRET_PATH}"),
+    }
+}
+
+fn model_of(served: &Served) -> &str {
+    &served.catalog.models[0].id
+}
+
+/// A fixed starting moment, and later moments from it.
+struct Clock {
+    wall: SystemTime,
+    mono: Instant,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Self {
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+            mono: Instant::now(),
+        }
+    }
+
+    fn at(&self, secs: u64) -> At {
+        At {
+            wall: self.wall + Duration::from_secs(secs),
+            mono: self.mono + Duration::from_secs(secs),
+        }
+    }
+}
+
+fn inputs() -> CatalogInputs {
+    CatalogInputs {
+        home: None,
+        read_env: false,
+    }
+}
+
+/// Puts `vendors` in this thread's catalog registry until dropped.
+struct Installed;
+
+fn install(vendors: &[Arc<FakeVendor>]) -> Installed {
+    let mut registry = CatalogRegistry::default();
+    for vendor in vendors {
+        registry.register(Arc::clone(vendor) as Arc<dyn Catalog>);
+    }
+    TEST_CATALOG_REGISTRY.with(|slot| *slot.borrow_mut() = Some(registry));
+    Installed
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        TEST_CATALOG_REGISTRY.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// A Hub whose requests wait up to 5 s for an adapter call, so a test that expects the
+/// adapter's answer does not depend on how fast the worker thread runs.
+fn hub(tmp: &TempDir) -> HubState {
+    let mut state = HubState::new(HubServerConfig {
+        listen: "127.0.0.1:0".into(),
+        store_path: tmp.path().join("store.redb"),
+        repo_root: tmp.path().to_path_buf(),
+        ui_dir: None,
+        owner_login: "lmcfarlin".into(),
+        reviewer_apps: ReviewerApps::default(),
+        owner_token: Some(OWNER.into()),
+        peer_token: Some(PEER.into()),
+        trust_tailscale_headers: false,
+        enable_terminal: false,
+        session_ttl_secs: 3600,
+        home_override: Some(tmp.path().to_path_buf()),
+        github: crate::github_pr::HubGithub::default(),
+    });
+    state.vendor_catalogs = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    state
+}
+
+fn request(state: &HubState, method: &str, target: &str, token: Option<&str>) -> (u16, Value) {
+    let mut req = HttpRequest::new(method, target);
+    if let Some(t) = token {
+        req = req.with_header("Authorization", format!("Bearer {t}"));
+    }
+    let resp = handle_http_request(state, &req);
+    (resp.status, resp.json_value().unwrap_or(Value::Null))
+}
+
+fn get(state: &HubState, target: &str, token: &str) -> (u16, Value) {
+    request(state, "GET", target, Some(token))
+}
+
+#[test]
+fn list_orders_vendors_by_id_with_descriptor_and_catalog_capability() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let _installed = install(&[
+        fake("zephyrine", |_, _| Err(transport_error())),
+        fake("aurelith", |_, _| Err(transport_error())),
+    ]);
+    let (status, body) = get(&state, "/api/v1/vendors", PEER);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({"vendors": [
+            {"id": "aurelith", "label": "Fake Vendor", "colour": "teal", "capabilities": ["catalog"]},
+            {"id": "zephyrine", "label": "Fake Vendor", "colour": "teal", "capabilities": ["catalog"]},
+        ]})
+    );
+}
+
+#[test]
+fn list_is_empty_without_catalog_adapters() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let _installed = install(&[]);
+    assert_eq!(
+        get(&state, "/api/v1/vendors", OWNER),
+        (200, json!({"vendors": []}))
+    );
+}
+
+#[test]
+fn capabilities_come_from_the_registries_that_hold_the_id() {
+    let mut registry = CatalogRegistry::default();
+    for id in ["aurelith", "quillfast", "zephyrine"] {
+        registry.register(fake(id, |_, _| Err(transport_error())) as Arc<dyn Catalog>);
+    }
+    let body = list_body(
+        &registry,
+        |id| matches!(id, "aurelith" | "zephyrine"),
+        |id| matches!(id, "quillfast" | "zephyrine"),
+    );
+    let capabilities: Vec<&Value> = body["vendors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| &v["capabilities"])
+        .collect();
+    assert_eq!(
+        capabilities,
+        [
+            &json!(["catalog", "launch"]),
+            &json!(["catalog", "doctor"]),
+            &json!(["catalog", "doctor", "launch"]),
+        ]
+    );
+}
+
+#[test]
+fn unknown_vendor_bad_path_wrong_method_and_no_token_are_refused() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let _installed = install(&[fake("aurelith", |_, _| Err(transport_error()))]);
+    let (status, body) = get(&state, "/api/v1/vendors/nonesuch/catalog", PEER);
+    assert_eq!(status, 404);
+    assert_eq!(body, json!({"error": "unknown vendor `nonesuch`"}));
+    assert_eq!(get(&state, "/api/v1/vendors/aurelith", PEER).0, 404);
+    assert_eq!(get(&state, "/api/v1/vendors//catalog", PEER).0, 404);
+    assert_eq!(get(&state, "/api/v1/vendors/a/b/catalog", PEER).0, 404);
+    assert_eq!(
+        request(&state, "POST", "/api/v1/vendors", Some(OWNER)).0,
+        405
+    );
+    assert_eq!(request(&state, "GET", "/api/v1/vendors", None).0, 401);
+    let (status, _) = get(
+        &state,
+        "/api/v1/vendors/aurelith/catalog?refresh=yes",
+        OWNER,
+    );
+    assert_eq!(status, 400);
+}
+
+#[test]
+fn catalog_serves_the_adapter_answer_with_vendor_stale_and_error() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let vendor = fake("aurelith", |_, _| {
+        Ok(catalog("live-model", Provenance::built_in()))
+    });
+    let _installed = install(std::slice::from_ref(&vendor));
+    // Lookup is case-insensitive; the answer names the canonical id.
+    let (status, body) = get(&state, "/api/v1/vendors/Aurelith/catalog", PEER);
+    assert_eq!(status, 200, "{body}");
+    let mut expected = serde_json::to_value(catalog("live-model", Provenance::built_in())).unwrap();
+    let object = expected.as_object_mut().unwrap();
+    object.insert("vendor".into(), json!("aurelith"));
+    object.insert("stale".into(), json!(false));
+    object.insert("error".into(), Value::Null);
+    assert_eq!(body, expected);
+    // The adapter read the Hub's home and, under a home override, no environment.
+    assert_eq!(
+        *vendor.seen.lock().unwrap(),
+        Some((Some(tmp.path().to_path_buf()), None))
+    );
+}
+
+#[test]
+fn list_and_catalog_show_the_canonical_id_of_a_padded_mixed_case_vendor_id() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let _installed = install(&[fake(" QuillFast ", |_, _| {
+        Ok(catalog("live-model", Provenance::built_in()))
+    })]);
+    let (status, body) = get(&state, "/api/v1/vendors", PEER);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["vendors"][0]["id"], "quillfast");
+    let (status, body) = get(&state, "/api/v1/vendors/QUILLFAST/catalog", PEER);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["vendor"], "quillfast");
+    assert_eq!(body["models"][0]["id"], "live-model");
+    // The other registries are asked with the canonical id too.
+    let mut registry = CatalogRegistry::default();
+    registry.register(fake(" QuillFast ", |_, _| Err(transport_error())) as Arc<dyn Catalog>);
+    let body = list_body(&registry, |id| id == "quillfast", |id| id == "quillfast");
+    assert_eq!(
+        body["vendors"][0]["capabilities"],
+        json!(["catalog", "doctor", "launch"])
+    );
+}
+
+#[test]
+fn refresh_is_owner_only() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let vendor = fake("aurelith", |n, _| {
+        Ok(catalog(&format!("model-{n}"), Provenance::built_in()))
+    });
+    let _installed = install(std::slice::from_ref(&vendor));
+    assert_eq!(
+        get(&state, "/api/v1/vendors/aurelith/catalog", PEER).1["models"][0]["id"],
+        "model-1"
+    );
+    let (status, body) = get(&state, "/api/v1/vendors/aurelith/catalog?refresh=1", PEER);
+    assert_eq!(status, 403);
+    assert_eq!(body, json!({"error": "owner authority required"}));
+    assert_eq!(calls(&vendor), 1);
+    let (status, body) = get(&state, "/api/v1/vendors/aurelith/catalog?refresh=1", OWNER);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["models"][0]["id"], "model-2");
+    assert_eq!(calls(&vendor), 2);
+}
+
+#[test]
+fn adapter_error_falls_back_and_hides_the_message_from_peers() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let _installed = install(&[fake("quillfast", |_, _| Err(transport_error()))]);
+    let (status, body) = get(&state, "/api/v1/vendors/quillfast/catalog", PEER);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["models"][0]["id"], "built-in-model");
+    assert_eq!(body["stale"], true);
+    assert_eq!(
+        body["error"],
+        json!({"kind": "transport", "message": PEER_ERROR_MESSAGE})
+    );
+    assert!(!body.to_string().contains(SECRET_PATH));
+    let (_, body) = get(&state, "/api/v1/vendors/quillfast/catalog", OWNER);
+    assert_eq!(body["error"]["kind"], "transport");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(SECRET_PATH)
+    );
+}
+
+#[test]
+fn invalid_built_in_is_a_500_for_that_vendor_only() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let mut broken = Arc::into_inner(fake("brokenvale", |_, _| Err(transport_error()))).unwrap();
+    broken.built_in = invalid_catalog();
+    let _installed = install(&[
+        Arc::new(broken),
+        fake("aurelith", |_, _| Err(transport_error())),
+    ]);
+    let (status, body) = get(&state, "/api/v1/vendors/brokenvale/catalog", PEER);
+    assert_eq!(status, 500);
+    let message = body["error"].as_str().unwrap();
+    assert!(
+        message.starts_with("the built-in catalog of vendor `brokenvale` is invalid: "),
+        "{message}"
+    );
+    assert_eq!(get(&state, "/api/v1/vendors/aurelith/catalog", PEER).0, 200);
+}
+
+#[test]
+fn first_call_returns_built_in_while_a_slow_adapter_continues() {
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let vendor = fake("aurelith", move |_, _| {
+        gate.lock().unwrap().recv().unwrap();
+        Ok(catalog("live-model", Provenance::built_in()))
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_millis(50)));
+    let clock = Clock::new();
+    let serve = || {
+        cache
+            .serve(vendor.clone(), inputs(), clock.at(0), false)
+            .unwrap()
+    };
+    let first = serve();
+    assert_eq!(model_of(&first), "built-in-model");
+    assert!(first.stale);
+    assert_eq!(first.failure, None);
+    // A second request joins the running call and does not start another.
+    let second = serve();
+    assert_eq!(model_of(&second), "built-in-model");
+    release.send(()).unwrap();
+    assert!(cache.wait_idle("aurelith", Duration::from_secs(5)));
+    assert_eq!(calls(&vendor), 1);
+    let third = serve();
+    assert_eq!(model_of(&third), "live-model");
+    assert!(!third.stale);
+    assert_eq!(calls(&vendor), 1);
+}
+
+#[test]
+fn cached_answer_is_served_without_a_new_call() {
+    let clock = Clock::new();
+    let observed = clock.at(0).wall;
+    let vendor = fake("aurelith", move |_, _| {
+        Ok(catalog("model", cached(observed, Duration::from_secs(60))))
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    for secs in [0, 1, 30, 59] {
+        let served = cache
+            .serve(vendor.clone(), inputs(), clock.at(secs), false)
+            .unwrap();
+        assert!(!served.stale, "at {secs} s");
+    }
+    assert_eq!(calls(&vendor), 1);
+}
+
+#[test]
+fn expiry_refreshes_in_the_background_with_one_call_at_a_time() {
+    let clock = Clock::new();
+    let wall = clock.wall;
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let vendor = fake("aurelith", move |n, _| {
+        if n == 1 {
+            return Ok(catalog("first", cached(wall, Duration::from_secs(60))));
+        }
+        gate.lock().unwrap().recv().unwrap();
+        Ok(catalog(
+            "second",
+            cached(wall + Duration::from_secs(61), Duration::from_secs(60)),
+        ))
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    let serve = |secs| {
+        cache
+            .serve(vendor.clone(), inputs(), clock.at(secs), false)
+            .unwrap()
+    };
+    assert_eq!(model_of(&serve(0)), "first");
+    // Past the maximum age: the old answer comes back at once, marked stale, and one call runs.
+    for secs in [61, 62, 63] {
+        let served = serve(secs);
+        assert_eq!(model_of(&served), "first");
+        assert!(served.stale);
+    }
+    release.send(()).unwrap();
+    assert!(cache.wait_idle("aurelith", Duration::from_secs(5)));
+    assert_eq!(calls(&vendor), 2);
+    let served = serve(64);
+    assert_eq!(model_of(&served), "second");
+    assert!(!served.stale);
+    assert_eq!(calls(&vendor), 2);
+}
+
+#[test]
+fn an_old_answer_is_not_fetched_again_within_the_minimum_interval() {
+    let clock = Clock::new();
+    // The vendor's own file is already past its age when the adapter reads it.
+    let old = clock.wall - Duration::from_secs(3600);
+    let vendor = fake("aurelith", move |_, _| {
+        Ok(catalog("model", cached(old, Duration::from_secs(60))))
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    for secs in [0, 1, 29] {
+        assert!(
+            cache
+                .serve(vendor.clone(), inputs(), clock.at(secs), false)
+                .unwrap()
+                .stale
+        );
+        // A background call that a request started has run before the count is read.
+        assert!(cache.wait_idle("aurelith", Duration::from_secs(5)));
+        assert_eq!(calls(&vendor), 1, "at {secs} s");
+    }
+    cache
+        .serve(vendor.clone(), inputs(), clock.at(30), false)
+        .unwrap();
+    assert!(cache.wait_idle("aurelith", Duration::from_secs(5)));
+    assert_eq!(calls(&vendor), 2);
+}
+
+#[test]
+fn a_failed_call_is_not_retried_for_thirty_seconds() {
+    let clock = Clock::new();
+    let vendor = fake("quillfast", |_, _| Err(transport_error()));
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    let serve = |secs, force| {
+        cache
+            .serve(vendor.clone(), inputs(), clock.at(secs), force)
+            .unwrap()
+    };
+    for secs in [0, 10, 29] {
+        let served = serve(secs, false);
+        assert_eq!(model_of(&served), "built-in-model");
+        assert!(served.stale);
+        assert_eq!(served.failure.unwrap().kind, "transport");
+        assert_eq!(calls(&vendor), 1, "at {secs} s");
+    }
+    serve(ERROR_BACKOFF.as_secs(), false);
+    assert_eq!(calls(&vendor), 2);
+    // A forced refresh ignores the back-off.
+    serve(ERROR_BACKOFF.as_secs() + 1, true);
+    assert_eq!(calls(&vendor), 3);
+}
+
+#[test]
+fn an_answer_that_fails_validation_falls_back() {
+    let clock = Clock::new();
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    // To the last good answer.
+    let vendor = fake("aurelith", |n, _| {
+        if n == 1 {
+            Ok(catalog("good", Provenance::built_in()))
+        } else {
+            Ok(invalid_catalog())
+        }
+    });
+    assert_eq!(
+        model_of(
+            &cache
+                .serve(vendor.clone(), inputs(), clock.at(0), false)
+                .unwrap()
+        ),
+        "good"
+    );
+    let served = cache
+        .serve(vendor.clone(), inputs(), clock.at(1), true)
+        .unwrap();
+    assert_eq!(model_of(&served), "good");
+    assert!(served.stale);
+    assert_eq!(served.failure.unwrap().kind, "invalid_catalog");
+    // To the built-in catalog when there is no good answer.
+    let never_valid = fake("zephyrine", |_, _| Ok(invalid_catalog()));
+    let served = cache
+        .serve(never_valid, inputs(), clock.at(0), false)
+        .unwrap();
+    assert_eq!(model_of(&served), "built-in-model");
+    assert!(served.stale);
+    assert_eq!(served.failure.unwrap().kind, "invalid_catalog");
+}
+
+#[test]
+fn a_panicking_adapter_is_a_failure_and_frees_the_flight() {
+    let clock = Clock::new();
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    let vendor = fake("aurelith", |_, _| panic!("fake adapter panic"));
+    let served = cache
+        .serve(vendor.clone(), inputs(), clock.at(0), false)
+        .unwrap();
+    assert_eq!(served.failure.unwrap().kind, "panic");
+    assert!(cache.wait_idle("aurelith", Duration::ZERO));
+    // No flight is left behind, and nothing counts as abandoned.
+    let entries = cache.lock();
+    assert!(entries["aurelith"].flight.is_none());
+    assert_eq!(entries["aurelith"].abandoned, 0);
+}
+
+#[test]
+fn context_deadline_is_the_request_wait() {
+    let clock = Clock::new();
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    let remaining = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&remaining);
+    let vendor = fake("aurelith", move |_, cx| {
+        *seen.lock().unwrap() = Some(cx.remaining());
+        Ok(catalog("model", Provenance::built_in()))
+    });
+    cache.serve(vendor, inputs(), clock.at(0), false).unwrap();
+    let remaining = remaining.lock().unwrap().unwrap();
+    assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(5));
+}
+
+#[test]
+fn a_hung_call_is_abandoned_after_thirty_seconds_and_its_late_answer_is_discarded() {
+    let clock = Clock::new();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let vendor = fake("aurelith", move |n, _| {
+        if n == 1 {
+            // Hangs until the end of the test.
+            gate.lock().unwrap().recv().unwrap();
+            return Ok(catalog("late-model", Provenance::built_in()));
+        }
+        Ok(catalog("live-model", Provenance::built_in()))
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_millis(50)));
+    let serve = |secs, force| {
+        cache
+            .serve(vendor.clone(), inputs(), clock.at(secs), force)
+            .unwrap()
+    };
+    let abandoned = || cache.lock()["aurelith"].abandoned;
+    let first = serve(0, false);
+    assert_eq!(model_of(&first), "built-in-model");
+    assert_eq!(first.failure, None);
+    let stuck = cache.lock()["aurelith"].flight.clone().unwrap();
+    // Not yet abandoned just before the limit.
+    assert_eq!(serve(29, false).failure, None);
+    assert!(Arc::ptr_eq(
+        cache.lock()["aurelith"].flight.as_ref().unwrap(),
+        &stuck
+    ));
+    // At the limit: a timeout, the fallback marked stale, and the call forgotten.
+    let served = serve(ERROR_BACKOFF.as_secs(), false);
+    assert_eq!(model_of(&served), "built-in-model");
+    assert!(served.stale);
+    assert_eq!(served.failure.unwrap().kind, "timeout");
+    assert!(cache.lock()["aurelith"].flight.is_none());
+    assert_eq!(abandoned(), 1);
+    // While the abandoned call has not returned, no new call starts: not after the timeout's
+    // back-off, and not when forced.
+    for (secs, force) in [(61, false), (62, true)] {
+        let served = serve(secs, force);
+        assert_eq!(served.failure.unwrap().kind, "timeout", "at {secs} s");
+        assert!(cache.lock()["aurelith"].flight.is_none(), "at {secs} s");
+    }
+    assert_eq!(calls(&vendor), 1);
+    // The stuck call returns: its answer is discarded and the count goes back to 0.
+    release.send(()).unwrap();
+    assert!(stuck.wait(Duration::from_secs(5)));
+    assert_eq!(abandoned(), 0);
+    assert!(cache.lock()["aurelith"].good.is_none());
+    assert_eq!(calls(&vendor), 1);
+    // The next request starts a new call, as the timeout's back-off is over.
+    serve(63, false);
+    assert!(cache.wait_idle("aurelith", Duration::from_secs(5)));
+    assert_eq!(calls(&vendor), 2);
+    let served = serve(64, false);
+    assert_eq!(model_of(&served), "live-model");
+    assert!(!served.stale);
+    assert_eq!(served.failure, None);
+}
+
+#[test]
+fn the_flight_completes_when_the_worker_unwinds_after_the_call() {
+    // `finish` and anything else after the adapter call run under `CompleteOnDrop`: a panic
+    // there still wakes every waiter.
+    let flight = Arc::new(Flight::new(Instant::now()));
+    let guarded = Arc::clone(&flight);
+    let unwound = std::panic::catch_unwind(move || {
+        let _complete = CompleteOnDrop(guarded);
+        panic!("fake panic in finish");
+    });
+    assert!(unwound.is_err());
+    assert!(flight.wait(Duration::ZERO));
+}
+
+static SPAWN_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+/// A [`SpawnFn`] whose thread never starts. Only one test uses it, as it counts in a static.
+fn failing_spawn(_name: String, _work: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    SPAWN_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+    Err(std::io::Error::other("fake: no thread"))
+}
+
+#[test]
+fn a_thread_that_does_not_start_is_a_failure_with_the_back_off() {
+    let clock = Clock::new();
+    let vendor = fake("aurelith", |_, _| {
+        Ok(catalog("live-model", Provenance::built_in()))
+    });
+    let cache = Arc::new(CatalogCache::with_spawn(
+        Duration::from_secs(5),
+        failing_spawn,
+    ));
+    let serve = |secs| {
+        cache
+            .serve(vendor.clone(), inputs(), clock.at(secs), false)
+            .unwrap()
+    };
+    let attempts = || SPAWN_ATTEMPTS.load(Ordering::SeqCst);
+    // Each request in the back-off gets the fallback and the `spawn` failure, and does not try
+    // to start a thread again.
+    for secs in [0, 10, 29] {
+        let served = serve(secs);
+        assert_eq!(model_of(&served), "built-in-model");
+        assert!(served.stale);
+        assert_eq!(served.failure.unwrap().kind, "spawn");
+        assert_eq!(attempts(), 1, "at {secs} s");
+        assert!(cache.lock()["aurelith"].flight.is_none(), "at {secs} s");
+    }
+    // After the back-off, the next request tries once more.
+    assert_eq!(
+        serve(ERROR_BACKOFF.as_secs()).failure.unwrap().kind,
+        "spawn"
+    );
+    assert_eq!(attempts(), 2);
+    assert_eq!(calls(&vendor), 0);
+}
+
+#[test]
+fn a_panicking_built_in_is_a_500_for_that_vendor_only() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let mut broken = Arc::into_inner(fake("brokenvale", |_, _| Err(transport_error()))).unwrap();
+    broken.built_in_panics = true;
+    let _installed = install(&[
+        Arc::new(broken),
+        fake("aurelith", |_, _| Err(transport_error())),
+    ]);
+    assert_eq!(
+        get(&state, "/api/v1/vendors/brokenvale/catalog", PEER),
+        (
+            500,
+            json!({"error": "the built-in catalog of vendor `brokenvale` panicked"})
+        )
+    );
+    assert_eq!(get(&state, "/api/v1/vendors/aurelith/catalog", PEER).0, 200);
+}
+
+#[test]
+fn a_panicking_descriptor_leaves_only_that_vendor_out_of_the_list() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let mut broken = Arc::into_inner(fake("brokenvale", |_, _| Err(transport_error()))).unwrap();
+    broken.descriptor_panics = true;
+    let _installed = install(&[
+        fake("zephyrine", |_, _| Err(transport_error())),
+        Arc::new(broken),
+        fake("aurelith", |_, _| Err(transport_error())),
+    ]);
+    let (status, body) = get(&state, "/api/v1/vendors", PEER);
+    assert_eq!(status, 200, "{body}");
+    let ids: Vec<&str> = body["vendors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["aurelith", "zephyrine"]);
+    // Its catalog does not need the descriptor.
+    assert_eq!(
+        get(&state, "/api/v1/vendors/brokenvale/catalog", PEER).0,
+        200
+    );
+}
+
+#[test]
+fn an_observation_time_in_the_future_counts_as_expired() {
+    let clock = Clock::new();
+    let future = clock.wall + Duration::from_secs(3600);
+    let vendor = fake("aurelith", move |_, _| {
+        Ok(catalog(
+            "model",
+            cached(future, Duration::from_secs(86_400)),
+        ))
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    for secs in [0, 29] {
+        let served = cache
+            .serve(vendor.clone(), inputs(), clock.at(secs), false)
+            .unwrap();
+        assert!(served.stale, "at {secs} s");
+        assert!(cache.wait_idle("aurelith", Duration::from_secs(5)));
+        // The minimum interval still limits the calls.
+        assert_eq!(calls(&vendor), 1, "at {secs} s");
+    }
+    cache
+        .serve(vendor.clone(), inputs(), clock.at(30), false)
+        .unwrap();
+    assert!(cache.wait_idle("aurelith", Duration::from_secs(5)));
+    assert_eq!(calls(&vendor), 2);
+}
+
+#[test]
+fn a_404_shows_at_most_max_id_bytes_of_the_requested_id() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let _installed = install(&[fake("aurelith", |_, _| Err(transport_error()))]);
+    // 201 bytes; byte 128 is inside a two-byte character.
+    let long = format!("a{}", "\u{e9}".repeat(100));
+    let encoded = format!("a{}", "%C3%A9".repeat(100));
+    let (status, body) = get(&state, &format!("/api/v1/vendors/{encoded}/catalog"), PEER);
+    assert_eq!(status, 404);
+    let shown = &long[..MAX_ID_BYTES - 1];
+    assert_eq!(
+        body,
+        json!({"error": format!("unknown vendor `{shown}...`")})
+    );
+    // An id at the limit is shown whole.
+    let at_limit = "b".repeat(MAX_ID_BYTES);
+    let (_, body) = get(&state, &format!("/api/v1/vendors/{at_limit}/catalog"), PEER);
+    assert_eq!(
+        body,
+        json!({"error": format!("unknown vendor `{at_limit}`")})
+    );
+}
+
+/// A catalog with every field set, for the golden test.
+fn full_catalog() -> VendorCatalog {
+    let observed = SystemTime::UNIX_EPOCH + Duration::from_millis(1_700_000_000_000);
+    // A hundred years: the answer does not expire during the test.
+    let max_age = Duration::from_millis(3_153_600_000_000);
+    VendorCatalog {
+        models: vec![ModelOption {
+            id: "lumen-large".into(),
+            label: Some("Lumen Large".into()),
+            is_default: true,
+            efforts: vec![
+                EffortOption {
+                    id: "low".into(),
+                    label: Some("Low".into()),
+                },
+                EffortOption {
+                    id: "high".into(),
+                    label: Some("High".into()),
+                },
+            ],
+            default_effort: Some("high".into()),
+            effort_required: true,
+            context_window: Some(200_000),
+            selectable_windows: vec![200_000, 1_000_000],
+        }],
+        models_source: Provenance {
+            source: CatalogSource::Cache,
+            observed_at: Some(observed),
+            max_age: Some(max_age),
+        },
+        permission_modes: vec![
+            PermissionModeOption {
+                posture: Posture::Ask,
+                is_default: false,
+            },
+            PermissionModeOption {
+                posture: Posture::Auto,
+                is_default: true,
+            },
+        ],
+        permission_source: Provenance {
+            source: CatalogSource::Live,
+            observed_at: Some(observed),
+            max_age: Some(max_age),
+        },
+    }
+}
+
+fn raw_get(state: &HubState, target: &str, token: &str) -> (u16, String) {
+    let req =
+        HttpRequest::new("GET", target).with_header("Authorization", format!("Bearer {token}"));
+    let resp = handle_http_request(state, &req);
+    (resp.status, String::from_utf8(resp.body).unwrap())
+}
+
+/// The exact JSON of both endpoints, which FerroDeck reads.
+#[test]
+fn golden_json_of_both_endpoints() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let mut vendor = Arc::into_inner(fake("lumenfall", |n, _| {
+        if n == 1 {
+            Ok(full_catalog())
+        } else {
+            Err(transport_error())
+        }
+    }))
+    .unwrap();
+    vendor.label = "Lumenfall";
+    vendor.colour = ColourToken::Violet;
+    let _installed = install(&[Arc::new(vendor)]);
+
+    assert_eq!(
+        raw_get(&state, "/api/v1/vendors", PEER),
+        (
+            200,
+            concat!(
+                r#"{"vendors":[{"capabilities":["catalog"],"colour":"violet","#,
+                r#""id":"lumenfall","label":"Lumenfall"}]}"#,
+            )
+            .to_string()
+        )
+    );
+
+    let models = concat!(
+        r#""models":[{"context_window":200000,"default_effort":"high","#,
+        r#""effort_required":true,"efforts":[{"id":"low","label":"Low"},"#,
+        r#"{"id":"high","label":"High"}],"id":"lumen-large","is_default":true,"#,
+        r#""label":"Lumen Large","selectable_windows":[200000,1000000]}],"#,
+        r#""models_source":{"max_age_ms":3153600000000,"observed_at_ms":1700000000000,"#,
+        r#""source":"cache"},"#,
+        r#""permission_modes":[{"is_default":false,"posture":"ask"},"#,
+        r#"{"is_default":true,"posture":"auto"}],"#,
+        r#""permission_source":{"max_age_ms":3153600000000,"#,
+        r#""observed_at_ms":1700000000000,"source":"live"},"#,
+    );
+    assert_eq!(
+        raw_get(&state, "/api/v1/vendors/lumenfall/catalog", PEER),
+        (
+            200,
+            format!(r#"{{"error":null,{models}"stale":false,"vendor":"lumenfall"}}"#)
+        )
+    );
+
+    // A forced call fails: the last good answer comes back stale, with the error.
+    assert_eq!(
+        get(&state, "/api/v1/vendors/lumenfall/catalog?refresh=1", OWNER).0,
+        200
+    );
+    assert_eq!(
+        raw_get(&state, "/api/v1/vendors/lumenfall/catalog", PEER),
+        (
+            200,
+            format!(
+                "{{\"error\":{{\"kind\":\"transport\",\"message\":\"the vendor catalog could \
+                 not be read; the Owner can see why\"}},{models}\"stale\":true,\
+                 \"vendor\":\"lumenfall\"}}"
+            )
+        )
+    );
+}

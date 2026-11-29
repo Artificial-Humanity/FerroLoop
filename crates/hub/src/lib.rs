@@ -43,6 +43,7 @@ mod usage_api;
 #[cfg(test)]
 mod usage_api_tests;
 mod vault_consumers_api;
+mod vendors_api;
 mod version_api;
 mod warrants;
 mod watch_api;
@@ -100,6 +101,7 @@ pub use nodes::{
 };
 pub use terminal::{TerminalManager, TerminalSession};
 pub use vault_consumers_api::{GithubAppKeys, VaultConsumerConfig};
+pub use vendors_api::set_global_catalog_adapters;
 pub use ws::{ConnectionLimits, HubServer, HubWsClient, compute_accept_key, try_parse_ws_frame};
 
 /// Default listen address for `fl hub serve` (`127.0.0.1:8420`, spec §2.1).
@@ -661,6 +663,8 @@ pub struct HubState {
     /// gate path, built lazily on first use (see [`GateGovernorStoreCache`]).
     pub(crate) gate_governor_store: GateGovernorStoreCache,
     pub(crate) hosted_blocker_evidence: Arc<lifecycle::blockers::PromptExitEvidence>,
+    /// The last vendor catalog answers and the running adapter calls (see [`vendors_api`]).
+    pub(crate) vendor_catalogs: Arc<vendors_api::CatalogCache>,
 }
 
 /// Lazily-built single [`fl_store::PersistentGovernorStore`] shared by all
@@ -816,6 +820,7 @@ impl HubState {
             wire_socket: Arc::new(Mutex::new(None)),
             gate_governor_store: GateGovernorStoreCache::default(),
             hosted_blocker_evidence: Arc::default(),
+            vendor_catalogs: Arc::default(),
         }
     }
 
