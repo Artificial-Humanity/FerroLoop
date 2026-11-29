@@ -247,6 +247,40 @@ fn policy_wire_form_is_stable() {
     );
 }
 
+/// The sandbox axis and the rule presets keep their wire spelling under the old `fl-core`
+/// paths (both moved to `ferrohost-contracts` in #635).
+#[test]
+fn sandbox_choice_and_preset_wire_forms_are_stable() {
+    for (choice, text) in [
+        (SandboxChoice::Off, "off"),
+        (SandboxChoice::VendorDefault, "vendor-default"),
+    ] {
+        let json = format!("\"{text}\"");
+        assert_eq!(serde_json::to_string(&choice).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<SandboxChoice>(&json).unwrap(),
+            choice
+        );
+    }
+    assert!(serde_json::from_str::<SandboxChoice>("\"vendor_default\"").is_err());
+    assert!(SandboxChoice::Off < SandboxChoice::VendorDefault);
+    let names = [
+        (Preset::ReadOnly, "read-only"),
+        (Preset::Workspace, "workspace"),
+        (Preset::WorkspaceWeb, "workspace-web"),
+        (Preset::Custom, "custom"),
+    ];
+    assert_eq!(Preset::ALL, names.map(|(preset, _)| preset));
+    for (preset, text) in names {
+        let json = format!("\"{text}\"");
+        assert_eq!(preset.as_str(), text);
+        assert_eq!(serde_json::to_string(&preset).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Preset>(&json).unwrap(), preset);
+    }
+    assert!(serde_json::from_str::<Preset>("\"read_only\"").is_err());
+    assert!(serde_json::from_str::<Preset>("\"ReadOnly\"").is_err());
+}
+
 #[test]
 fn inputs_refuse_unknown_fields_and_values() {
     let bad = [
@@ -589,6 +623,39 @@ fn presets_are_valid_and_documented() {
             .count()
             == 7
     );
+}
+
+/// `policy_under` keeps the preset's rules that the posture can hold, as FerroDeck's
+/// `buildCanonicalPermissionPolicy` does, so every posture and preset pair normalizes.
+#[test]
+fn policy_under_drops_the_rules_a_posture_cannot_hold() {
+    let ws = Preset::Workspace.policy_under(Posture::Bypass, SandboxChoice::Off);
+    assert_eq!(
+        (ws.posture, ws.sandbox),
+        (Posture::Bypass, SandboxChoice::Off)
+    );
+    assert!(ws.rules.iter().all(|rule| rule.effect == Effect::Allow));
+    assert_eq!(ws.rules.len(), 2, "the network deny is dropped");
+    assert_eq!(
+        Preset::ReadOnly.policy_under(Posture::Plan, SandboxChoice::VendorDefault),
+        Preset::ReadOnly.policy()
+    );
+    let auto = Preset::Workspace.policy_under(Posture::Auto, SandboxChoice::VendorDefault);
+    assert_eq!(auto.rules, Preset::Workspace.policy().rules);
+    for posture in [
+        Posture::Ask,
+        Posture::AcceptEdits,
+        Posture::Auto,
+        Posture::Plan,
+        Posture::Bypass,
+    ] {
+        for preset in Preset::ALL {
+            for sandbox in [SandboxChoice::Off, SandboxChoice::VendorDefault] {
+                let policy = preset.policy_under(posture, sandbox);
+                assert!(policy.normalized().is_ok(), "{preset:?} under {posture:?}");
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- refusals before compile

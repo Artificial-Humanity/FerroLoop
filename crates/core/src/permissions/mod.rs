@@ -30,6 +30,6 @@ pub use plan::{
 pub use policy::{
     AutoApproval, Capability, Effect, MAX_ARGV_TOKENS, MAX_PATH_SEGMENTS, MAX_PATTERN_BYTES,
     MAX_RULES, MAX_SHELL_GLOB_STARS, MAX_TOKEN_BYTES, PathClass, Pattern, PermissionPolicy,
-    PolicyError, Posture, Preset, Rule, SCHEMA_VERSION, SandboxChoice, UnenforcedDefaults,
-    canonical_default,
+    PolicyError, Posture, Preset, PresetPolicy, Rule, SCHEMA_VERSION, SandboxChoice,
+    UnenforcedDefaults, canonical_default,
 };

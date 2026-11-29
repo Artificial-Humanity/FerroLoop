@@ -41,6 +41,6 @@ pub use launch::{
     AttachOrResumeRequest, Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, LaunchSpec,
     VendorDaemonLaunchEvidence, VendorLaunchOptions, VendorLaunchPlan, VendorLaunchRequest,
 };
-pub use permissions::{AutoApproval, Posture};
+pub use permissions::{AutoApproval, Posture, RulePreset, SandboxChoice};
 pub use screen::{Screen, StartupPromptRule};
 pub use session::{PostCompactionContext, Session, TeardownOutcome, TeardownTarget};

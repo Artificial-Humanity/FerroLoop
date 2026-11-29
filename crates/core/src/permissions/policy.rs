@@ -6,9 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
-// The posture axis and the auto-approval choice live in `ferrohost-contracts`, because a launch
-// request carries them. This re-export keeps the old paths.
-pub use ferrohost_contracts::{AutoApproval, Posture};
+// The posture axis, the auto-approval choice, the sandbox axis and the rule presets live in
+// `ferrohost-contracts`, because a launch request or a catalog carries them. This re-export
+// keeps the old paths; the rule presets keep their old name, `Preset`.
+pub use ferrohost_contracts::{AutoApproval, Posture, RulePreset as Preset, SandboxChoice};
 
 /// The only policy schema version this build reads and writes.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -24,16 +25,6 @@ pub const MAX_TOKEN_BYTES: usize = 256;
 pub const MAX_SHELL_GLOB_STARS: usize = 8;
 /// Most path segments in a glob.
 pub const MAX_PATH_SEGMENTS: usize = 64;
-
-/// The sandbox axis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SandboxChoice {
-    /// No OS sandbox under the rules.
-    Off,
-    /// Leave the vendor's sandbox as the vendor ships it.
-    VendorDefault,
-}
 
 /// The eight capabilities a rule can address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -655,40 +646,23 @@ impl PermissionPolicy {
     }
 }
 
-/// The four presets of the spin-up form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Preset {
-    /// Plan posture. Workspace reads allowed; workspace writes and the web denied. Shell,
-    /// MCP and external access keep the canonical ask default.
-    ReadOnly,
-    /// Ask posture. Workspace reads and writes allowed; the web denied.
-    Workspace,
-    /// Ask posture. Workspace reads and writes and the web allowed.
-    WorkspaceWeb,
-    /// Ask posture and no rules: every capability at its canonical default, ready to edit.
-    Custom,
+/// The rules of a [`Preset`] (moved to `ferrohost-contracts` as `RulePreset`; the rules stay
+/// here with the policy).
+pub trait PresetPolicy {
+    /// The preset's policy, sandbox at the vendor default: read-only under the plan posture,
+    /// the others under ask.
+    fn policy(self) -> PermissionPolicy;
+
+    /// The preset's rules under `posture` and `sandbox`, without the rules that `posture`
+    /// cannot hold: any non-allow under bypass, an ask under auto, an ask on a write under
+    /// accept-edits. FerroDeck's posture, sandbox and rule-preset controls build the same policy
+    /// (`buildCanonicalPermissionPolicy`), so a catalog permission preset stands for this
+    /// policy.
+    fn policy_under(self, posture: Posture, sandbox: SandboxChoice) -> PermissionPolicy;
 }
 
-impl Preset {
-    pub const ALL: [Preset; 4] = [
-        Preset::ReadOnly,
-        Preset::Workspace,
-        Preset::WorkspaceWeb,
-        Preset::Custom,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Preset::ReadOnly => "read-only",
-            Preset::Workspace => "workspace",
-            Preset::WorkspaceWeb => "workspace-web",
-            Preset::Custom => "custom",
-        }
-    }
-
-    /// The preset's policy, sandbox at the vendor default.
-    pub fn policy(self) -> PermissionPolicy {
+impl PresetPolicy for Preset {
+    fn policy(self) -> PermissionPolicy {
         use Capability::*;
         use Effect::*;
         let base = |p| PermissionPolicy::new(p, SandboxChoice::VendorDefault);
@@ -707,5 +681,26 @@ impl Preset {
                 .rule(NetworkWeb, Allow, None),
             Preset::Custom => base(Posture::Ask),
         }
+    }
+
+    fn policy_under(self, posture: Posture, sandbox: SandboxChoice) -> PermissionPolicy {
+        let mut policy = self.policy();
+        policy.posture = posture;
+        policy.sandbox = sandbox;
+        policy.rules.retain(|rule| match posture {
+            Posture::Bypass => rule.effect == Effect::Allow,
+            Posture::Auto => rule.effect != Effect::Ask,
+            Posture::AcceptEdits => {
+                !(rule.effect == Effect::Ask
+                    && matches!(
+                        rule.capability,
+                        Capability::FsWriteWorkspace
+                            | Capability::FsWriteExternal
+                            | Capability::FsWriteProtected
+                    ))
+            }
+            Posture::Ask | Posture::Plan => true,
+        });
+        policy
     }
 }
