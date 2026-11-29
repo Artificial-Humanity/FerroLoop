@@ -13,8 +13,23 @@
 //! re-exports each one under its old name, so FerroLoop call sites do not change.
 
 mod doctor;
+mod error;
+mod identity;
+mod launch;
+mod permissions;
+mod screen;
+mod session;
 
 pub use doctor::{
     Doctor, VendorCliVersionProbe, VendorDoctorContext, VendorDoctorFacts, VendorInstalledVersion,
     VendorRuntimeFacts, VendorUpdateStatus, VendorVersionRegistry, valid_release_version,
 };
+pub use error::VendorAdapterError;
+pub use identity::AdapterIdentityBinding;
+pub use launch::{
+    AttachOrResumeRequest, LaunchPrerequisiteRefusal, LaunchSignInIssue, LaunchSpec,
+    VendorDaemonLaunchEvidence, VendorLaunchOptions, VendorLaunchPlan, VendorLaunchRequest,
+};
+pub use permissions::{AutoApproval, Posture};
+pub use screen::StartupPromptRule;
+pub use session::{PostCompactionContext, TeardownOutcome, TeardownTarget};

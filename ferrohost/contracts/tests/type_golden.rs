@@ -1,15 +1,16 @@
 //! Golden tests for the data types that the Launch, Session and Screen contracts use (#635).
 //!
-//! These types move to `ferrohost-contracts` in FerroHost migration phase 1. The tests pin
-//! their exact serialized JSON (both directions), their `Display` and `FromStr` text and their
-//! defaults, so the move can be shown to change nothing. Only the `use` lines change when this
-//! file moves with the types.
+//! These types moved to `ferrohost-contracts` in FerroHost migration phase 1 (from `fl-core`
+//! and `fl-wire`). The tests pin their exact serialized JSON (both directions), their `Display`
+//! and `FromStr` text and their defaults. They ran on the code before the move (in
+//! `crates/core/tests` and the `fl-wire` unit tests); only the `use` lines changed when they
+//! moved with the types.
 
-use fl_core::permissions::{AutoApproval, Posture};
-use fl_core::vendor_adapter::{
-    AdapterIdentityBinding, AttachOrResumeRequest, LaunchPrerequisiteRefusal, LaunchSignInIssue,
-    PostCompactionContext, TeardownOutcome, TeardownTarget, VendorAdapterError,
-    VendorDaemonLaunchEvidence, VendorLaunchPlan, VendorLaunchRequest,
+use ferrohost_contracts::{
+    AdapterIdentityBinding, AttachOrResumeRequest, AutoApproval, LaunchPrerequisiteRefusal,
+    LaunchSignInIssue, LaunchSpec, PostCompactionContext, Posture, StartupPromptRule,
+    TeardownOutcome, TeardownTarget, VendorAdapterError, VendorDaemonLaunchEvidence,
+    VendorLaunchOptions, VendorLaunchPlan, VendorLaunchRequest,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -364,4 +365,35 @@ fn launch_sign_in_issue_messages() {
     assert!(LaunchSignInIssue::Rejected.blocks_remodel());
     assert!(LaunchSignInIssue::NotSignedIn.blocks_remodel());
     assert!(!LaunchSignInIssue::Inconclusive.blocks_remodel());
+}
+
+/// The launch and screen data types that moved from `fl-wire` have no serde; pin their defaults
+/// and fields.
+#[test]
+fn launch_and_screen_data_types_keep_their_defaults() {
+    assert_eq!(
+        VendorLaunchOptions::default(),
+        VendorLaunchOptions {
+            remote_control: true,
+            posture: Posture::Auto,
+            auto_approval: None,
+        }
+    );
+    let spec = LaunchSpec {
+        env: vec![("A".into(), "1".into())],
+        argv: vec!["claude".into(), "--help".into()],
+    };
+    assert_eq!(
+        format!("{spec:?}"),
+        r#"LaunchSpec { env: [("A", "1")], argv: ["claude", "--help"] }"#
+    );
+    let rule = StartupPromptRule {
+        match_text: "Trust this folder?",
+        response_keys: "Enter",
+        warn_on_miss: true,
+    };
+    assert_eq!(
+        format!("{rule:?}"),
+        r#"StartupPromptRule { match_text: "Trust this folder?", response_keys: "Enter", warn_on_miss: true }"#
+    );
 }

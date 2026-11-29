@@ -35,44 +35,13 @@ pub use ferrohost_contracts::{
     valid_release_version,
 };
 
-/// Exact session-identity binding pinning an adapter operation to a specific agent generation,
-/// host session, optional OS `(pid, start_time_ticks)` birth tuple, and optional explicit vendor
-/// session ID.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdapterIdentityBinding {
-    pub agent_id: String,
-    pub generation: u64,
-    pub host_session: String,
-    pub pid_birth: Option<(u32, u64)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vendor_session_id: Option<String>,
-}
-
-impl AdapterIdentityBinding {
-    pub fn new(
-        agent_id: impl Into<String>,
-        generation: u64,
-        host_session: impl Into<String>,
-        pid_birth: Option<(u32, u64)>,
-    ) -> Self {
-        Self {
-            agent_id: agent_id.into(),
-            generation,
-            host_session: host_session.into(),
-            pid_birth,
-            vendor_session_id: None,
-        }
-    }
-
-    pub fn with_vendor_session_id(mut self, vendor_session_id: impl Into<String>) -> Self {
-        self.vendor_session_id = Some(vendor_session_id.into());
-        self
-    }
-
-    pub fn host_session_name(&self) -> &str {
-        &self.host_session
-    }
-}
+// The data types of the Launch and Session contracts live in `ferrohost-contracts` too, under
+// the same names.
+pub use ferrohost_contracts::{
+    AdapterIdentityBinding, AttachOrResumeRequest, LaunchPrerequisiteRefusal, LaunchSignInIssue,
+    PostCompactionContext, TeardownOutcome, TeardownTarget, VendorAdapterError,
+    VendorDaemonLaunchEvidence, VendorLaunchPlan, VendorLaunchRequest,
+};
 
 /// Readiness and turn-state classification of a hosted vendor session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -85,78 +54,6 @@ pub enum AdapterReadiness {
     Busy,
     Exiting,
     Exited,
-}
-
-fn default_remote_control() -> bool {
-    true
-}
-
-/// Input parameters for preparing a vendor CLI launch plan.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VendorLaunchRequest {
-    pub binding: AdapterIdentityBinding,
-    pub persona: String,
-    pub model: Option<String>,
-    pub thinking_effort: Option<String>,
-    pub initial_prompt: String,
-    pub cwd: Option<PathBuf>,
-    pub home_dir: Option<PathBuf>,
-    pub remote_control: bool,
-    #[serde(default)]
-    pub posture: crate::permissions::Posture,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_approval: Option<crate::permissions::AutoApproval>,
-}
-
-/// Prepared command-line and environment plan for launching a vendor CLI in a runtime session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VendorLaunchPlan {
-    pub vendor_id: String,
-    pub binary: String,
-    pub argv: Vec<String>,
-    pub env: Vec<(String, String)>,
-    pub cwd: Option<PathBuf>,
-    pub remote_control: bool,
-}
-
-/// Request to attach to or resume an existing vendor session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttachOrResumeRequest {
-    pub binding: AdapterIdentityBinding,
-    pub vendor_session_id: String,
-    pub control_endpoint: Option<String>,
-    pub cwd: Option<PathBuf>,
-    pub home_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persona: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_effort: Option<String>,
-    #[serde(default = "default_remote_control")]
-    pub remote_control: bool,
-    #[serde(default)]
-    pub posture: crate::permissions::Posture,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_approval: Option<crate::permissions::AutoApproval>,
-}
-
-impl AttachOrResumeRequest {
-    pub fn new(binding: AdapterIdentityBinding, vendor_session_id: impl Into<String>) -> Self {
-        Self {
-            binding,
-            vendor_session_id: vendor_session_id.into(),
-            control_endpoint: None,
-            cwd: None,
-            home_dir: None,
-            persona: None,
-            model: None,
-            thinking_effort: None,
-            remote_control: true,
-            posture: crate::permissions::Posture::default(),
-            auto_approval: None,
-        }
-    }
 }
 
 /// Three-valued delivery outcome distinguishing definite acceptance, definite pre-write
@@ -206,68 +103,6 @@ pub struct VendorConfigSpec {
     pub thinking_effort_scope: ConfigEffectiveScope,
 }
 
-/// Post-compaction transcript inspection summary for `--resume` eligibility and diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct PostCompactionContext {
-    pub turn_count: usize,
-    pub latest_model: Option<String>,
-    pub active_context_tokens: Option<u64>,
-    pub post_compact_conversational_bytes: u64,
-    pub bridge_session_id: Option<String>,
-}
-
-impl PostCompactionContext {
-    /// Returns `true` when the transcript contains a persisted Remote Control `bridgeSessionId`.
-    pub fn has_persisted_bridge_session(&self) -> bool {
-        self.bridge_session_id.is_some()
-    }
-}
-
-/// Target descriptor for the `archive` teardown operation.
-///
-/// Teardown is scoped strictly to the owned `binding` and `vendor_session_id`
-/// (never cwd-wide).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TeardownTarget {
-    pub binding: AdapterIdentityBinding,
-    pub vendor_session_id: Option<String>,
-    pub control_endpoint: Option<String>,
-    pub home_dir: Option<PathBuf>,
-}
-
-/// Idempotent outcome of a teardown operation (`archive`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum TeardownOutcome {
-    Completed,
-    AlreadyAbsent,
-    Unsupported { reason: String },
-}
-
-/// Pure errors returned by [`VendorHostAdapter`] and [`RuntimePort`] operations.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum VendorAdapterError {
-    #[error("permission policy refused for vendor `{vendor}`: {reason}")]
-    PermissionRefused { vendor: String, reason: String },
-    #[error("invalid configuration for vendor `{vendor}`: {reason}")]
-    InvalidConfig { vendor: String, reason: String },
-    #[error("generation mismatch: expected {expected}, actual {actual}")]
-    GenerationMismatch { expected: u64, actual: u64 },
-    #[error("missing session identity for vendor `{vendor}`: {reason}")]
-    MissingSessionIdentity { vendor: String, reason: String },
-    #[error("transport error on vendor `{vendor}`: {reason}")]
-    Transport { vendor: String, reason: String },
-    #[error("protocol error on vendor `{vendor}`: {reason}")]
-    Protocol { vendor: String, reason: String },
-    #[error("operation `{operation}` is unsupported by vendor `{vendor}`: {reason}")]
-    Unsupported {
-        vendor: String,
-        operation: String,
-        reason: String,
-    },
-}
-
 /// Dependency-inverted port over `fl-host` session lifecycle and terminal I/O.
 ///
 /// Allows `fl-hub`, `fl-wire`, and vendor adapters to query session liveness, capture output,
@@ -301,44 +136,6 @@ pub trait RuntimePort: fmt::Debug + Send + Sync {
 }
 
 use std::fmt;
-
-/// A launch prerequisite that is unavailable before a vendor process is started.
-/// Separate from launch-plan validation and runtime failures, so schedulers do not spend
-/// their crash budget waiting for an external prerequisite.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchPrerequisiteRefusal {
-    pub code: String,
-    pub detail: String,
-}
-
-/// A managed vendor sign-in problem observed before a hosted seat is launched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchSignInIssue {
-    /// The sign-in cached by the daemon was rejected.
-    Rejected,
-    /// The daemon reports no usable sign-in.
-    NotSignedIn,
-    /// The probe did not establish the daemon's sign-in status.
-    Inconclusive,
-}
-
-impl LaunchSignInIssue {
-    pub const fn message(self) -> &'static str {
-        match self {
-            Self::Rejected => {
-                "The managed Codex daemon rejected its sign-in. A hosted seat will wait at the sign-in screen until the daemon has a usable sign-in. Run `codex login`, then run `systemctl --user restart codex-app-server-daemon.service` to clear the rejected token from memory."
-            }
-            Self::NotSignedIn => {
-                "The managed Codex daemon has no usable sign-in. A hosted seat will wait at the sign-in screen until the daemon has a usable sign-in. Run `codex login`, then run `systemctl --user restart codex-app-server-daemon.service` so the daemon loads the sign-in."
-            }
-            Self::Inconclusive => "Codex sign-in not verified.",
-        }
-    }
-
-    pub const fn blocks_remodel(self) -> bool {
-        matches!(self, Self::Rejected | Self::NotSignedIn)
-    }
-}
 
 /// Dependency-inverted contract implemented by each concrete vendor host adapter
 /// (`CodexHostAdapter`, `AntigravityHostAdapter`, `ClaudeHostAdapter`, `MuseGrokPtyAdapter`, etc.).
@@ -500,40 +297,6 @@ impl VendorHostAdapterRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned()
-    }
-}
-
-/// A shared daemon endpoint and peer returned by an existing launch prerequisite check.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VendorDaemonLaunchEvidence {
-    pub config_home: PathBuf,
-    pub socket: PathBuf,
-    /// Filesystem socket identity: device, inode, ctime seconds, ctime nanoseconds.
-    pub socket_identity: Option<(u64, u64, i64, i64)>,
-    pub peer_pid: Option<u32>,
-}
-
-impl VendorDaemonLaunchEvidence {
-    pub fn socket_identity(path: &Path) -> Option<(u64, u64, i64, i64)> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-            let metadata = std::fs::metadata(path).ok()?;
-            metadata.file_type().is_socket().then(|| {
-                (
-                    metadata.dev(),
-                    metadata.ino(),
-                    metadata.ctime(),
-                    metadata.ctime_nsec(),
-                )
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            None
-        }
     }
 }
 
