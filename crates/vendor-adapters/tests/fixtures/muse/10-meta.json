@@ -1,0 +1,225 @@
+{
+  "schema_version": 3,
+  "provider_id": "fixture",
+  "profile_id": "test",
+  "source": "provider_catalog",
+  "rows": [
+    {
+      "model_id": "assetgen-lite-9",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "AssetGen Lite",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "visibility": "hidden",
+      "roles": [],
+      "reasoning_effort_variants": null,
+      "context_limit": null,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": true,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "model_id": "assetgen-pro-9",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "AssetGen Pro",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "visibility": "visible",
+      "roles": [],
+      "reasoning_effort_variants": null,
+      "context_limit": null,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": true,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "model_id": "muse-alpha-2",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "Muse Alpha",
+      "description": null,
+      "is_default": true,
+      "is_current": true,
+      "visibility": "visible",
+      "roles": [],
+      "reasoning_effort_variants": [
+        {
+          "tier": "high",
+          "description": null
+        },
+        {
+          "tier": "low",
+          "description": null
+        },
+        {
+          "tier": "max",
+          "description": null
+        },
+        {
+          "tier": "medium",
+          "description": null
+        },
+        {
+          "tier": "minimal",
+          "description": null
+        },
+        {
+          "tier": "none",
+          "description": null
+        },
+        {
+          "tier": "ultra",
+          "description": null
+        },
+        {
+          "tier": "xhigh",
+          "description": null
+        }
+      ],
+      "context_limit": 1000000,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "model_id": "muse-alpha-2-contributor",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "muse-alpha-2-contributor",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "visibility": "visible",
+      "roles": [],
+      "reasoning_effort_variants": [
+        {
+          "tier": "high",
+          "description": null
+        },
+        {
+          "tier": "low",
+          "description": null
+        },
+        {
+          "tier": "medium",
+          "description": null
+        }
+      ],
+      "context_limit": 1000000,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "model_id": "muse-beta-1",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "muse-beta-1",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "visibility": "visible",
+      "roles": [],
+      "reasoning_effort_variants": null,
+      "context_limit": null,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "model_id": "muse-image-9",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "Muse Image",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "visibility": "hidden",
+      "roles": [],
+      "reasoning_effort_variants": null,
+      "context_limit": null,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": true,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "model_id": "muse-gamma-1",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "Muse Gamma",
+      "description": null,
+      "is_default": true,
+      "is_current": true,
+      "visibility": "visible",
+      "roles": [],
+      "reasoning_effort_variants": [
+        {
+          "tier": "low",
+          "description": null
+        },
+        {
+          "tier": "experimental",
+          "description": "Fixture-only tier."
+        },
+        {
+          "tier": "medium",
+          "description": null
+        },
+        {
+          "tier": "low",
+          "description": "Repeated."
+        }
+      ],
+      "context_limit": 0,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false,
+      "future_field": {
+        "nested": [
+          1,
+          2
+        ],
+        "flag": true
+      }
+    }
+  ]
+}
