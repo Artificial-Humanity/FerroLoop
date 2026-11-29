@@ -5,8 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Pure errors returned by vendor adapter operations (`VendorHostAdapter` and `RuntimePort`
-/// in `fl-core` today).
+/// Pure errors returned by vendor adapter operations (the `Launch` and `Session` contracts, and
+/// `RuntimePort` in `fl-core`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VendorAdapterError {

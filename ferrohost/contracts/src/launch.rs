@@ -1,14 +1,16 @@
-//! Launch data: launch and resume requests, the prepared launch plan, launch prerequisite
-//! refusals and sign-in issues, shared-daemon launch evidence, and the CLI launch spec and
-//! options.
+//! The `Launch` contract and its data: launch and resume requests, the prepared launch plan,
+//! launch prerequisite refusals and sign-in issues, shared-daemon launch evidence, and the CLI
+//! launch spec and options.
 //!
-//! Moved from `fl_core::vendor_adapter` and `fl_wire::vendor_adapter` (#635), which re-export
-//! them under their old paths.
+//! The data types moved from `fl_core::vendor_adapter` and `fl_wire::vendor_adapter` (#635),
+//! which re-export them under their old paths.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::adapter::Adapter;
+use crate::error::VendorAdapterError;
 use crate::identity::AdapterIdentityBinding;
 use crate::permissions::{AutoApproval, Posture};
 
@@ -188,5 +190,94 @@ impl Default for VendorLaunchOptions {
             posture: Posture::Auto,
             auto_approval: None,
         }
+    }
+}
+
+/// The `Launch` contract: launch prerequisites, sign-in and the launch and resume plans for one
+/// vendor CLI.
+///
+/// FerroLoop has two launch tiers in phase 1 (#635), and both implement this contract. The Hub
+/// asks the host tier (`fl_core::VendorHostAdapter`) for a [`VendorLaunchPlan`] first and falls
+/// back to the CLI tier (`fl_wire::vendor_adapter::VendorCliAdapter`). The CLI tier's launch spec
+/// builders stay on that FerroLoop trait: they return a `String` error that the Hub reports
+/// differently, and their permission flags come from the FerroLoop permission compiler.
+///
+/// Every method except [`Self::default_binary`] has a default, so an adapter implements only
+/// what its vendor supports.
+pub trait Launch: Adapter {
+    /// Default executable name for this vendor CLI.
+    fn default_binary(&self) -> &str;
+
+    /// Whether tool commands execute under the hosted CLI process tree.
+    fn tool_processes_descend_from_cli(&self) -> bool {
+        true
+    }
+
+    /// Whether a launch with `thinking_level` (already a plain token) can honour it. The default
+    /// refuses: a vendor with no launch option for it must not report a level it never applied.
+    /// An `Err` is an actionable message for the operator.
+    fn check_thinking_level(&self, _model: Option<&str>, _level: &str) -> Result<(), String> {
+        Err(format!(
+            "vendor `{}` does not support thinking_level; omit it",
+            self.vendor_id()
+        ))
+    }
+
+    /// Reuse the launch prerequisite check to capture an optional daemon identity.
+    /// Implementations must not perform an additional probe.
+    fn preflight_launch_with_daemon(
+        &self,
+        config_home: Option<&Path>,
+    ) -> Result<Option<VendorDaemonLaunchEvidence>, LaunchPrerequisiteRefusal> {
+        self.preflight_launch(config_home).map(|()| None)
+    }
+
+    /// Read-only connectivity check immediately before a hosted launch. The configuration
+    /// home is the effective directory pinned into the child.
+    fn preflight_launch(
+        &self,
+        _config_home: Option<&Path>,
+    ) -> Result<(), LaunchPrerequisiteRefusal> {
+        Ok(())
+    }
+
+    /// Check sign-in on the managed daemon for an explicit hosted launch. The configuration
+    /// home and working directory match the launch plan. `None` means verified or inapplicable.
+    fn probe_launch_auth(&self, _config_home: &Path, _cwd: &Path) -> Option<LaunchSignInIssue> {
+        None
+    }
+
+    /// Build a deterministic launch plan (`argv`, `env`, `cwd`, `remote_control`) for starting a
+    /// new hosted session of this vendor. The default is `Unsupported`: the CLI tier builds its
+    /// launch spec with its own FerroLoop method instead.
+    fn prepare_launch(
+        &self,
+        _request: &VendorLaunchRequest,
+    ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+        Err(VendorAdapterError::Unsupported {
+            vendor: self.vendor_id().to_string(),
+            operation: "prepare_launch".to_string(),
+            reason: format!(
+                "vendor `{}` does not support host launch plans",
+                self.vendor_id()
+            ),
+        })
+    }
+
+    /// Build a deterministic resume launch plan (`argv`, `env`, `cwd`, `remote_control`) for
+    /// resuming an existing session identified by `request.vendor_session_id`. The Hub falls
+    /// back to the CLI tier on `Unsupported`.
+    fn prepare_resume(
+        &self,
+        _request: &AttachOrResumeRequest,
+    ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+        Err(VendorAdapterError::Unsupported {
+            vendor: self.vendor_id().to_string(),
+            operation: "prepare_resume".to_string(),
+            reason: format!(
+                "vendor `{}` does not support CLI resume launch plans",
+                self.vendor_id()
+            ),
+        })
     }
 }

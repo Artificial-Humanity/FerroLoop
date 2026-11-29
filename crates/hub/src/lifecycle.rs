@@ -17558,9 +17558,9 @@ mod tests {
     #[test]
     fn claude_spin_up_restart_and_teardown_route_through_vendor_host_adapter_with_session_uuid() {
         use fl_core::vendor_adapter::{
-            AttachOrResumeRequest, ConfigEffectiveScope, TeardownOutcome, TeardownTarget,
-            VendorAdapterError, VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry,
-            VendorLaunchPlan, VendorLaunchRequest,
+            Adapter, AttachOrResumeRequest, ConfigEffectiveScope, Launch, Session, TeardownOutcome,
+            TeardownTarget, VendorAdapterError, VendorConfigSpec, VendorHostAdapter,
+            VendorHostAdapterRegistry, VendorLaunchPlan, VendorLaunchRequest,
         };
         use std::sync::{Arc, Mutex};
 
@@ -17569,15 +17569,15 @@ mod tests {
             archived: Mutex<Vec<(Option<String>, Option<PathBuf>)>>,
         }
 
-        impl VendorHostAdapter for StubClaudeHostAdapter {
-            fn vendor_id(&self) -> &str {
+        impl Adapter for StubClaudeHostAdapter {
+            fn vendor_id(&self) -> &'static str {
                 "claude"
             }
+        }
+
+        impl Launch for StubClaudeHostAdapter {
             fn default_binary(&self) -> &str {
                 "claude"
-            }
-            fn binary_env_var(&self) -> Option<&str> {
-                Some("FL_WIRE_CLAUDE_BIN")
             }
             fn prepare_launch(
                 &self,
@@ -17635,6 +17635,12 @@ mod tests {
                     remote_control: req.remote_control,
                 })
             }
+        }
+
+        impl VendorHostAdapter for StubClaudeHostAdapter {
+            fn binary_env_var(&self) -> Option<&str> {
+                Some("FL_WIRE_CLAUDE_BIN")
+            }
             fn validate_config(
                 &self,
                 model: Option<&str>,
@@ -17647,6 +17653,9 @@ mod tests {
                     thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
                 })
             }
+        }
+
+        impl Session for StubClaudeHostAdapter {
             fn archive(
                 &self,
                 target: &TeardownTarget,
@@ -17979,9 +17988,9 @@ mod tests {
      {
         use fl_core::permissions::Posture;
         use fl_core::{
-            ConfigEffectiveScope, TeardownOutcome, TeardownTarget, VendorAdapterError,
-            VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry, VendorLaunchPlan,
-            VendorLaunchRequest,
+            Adapter, ConfigEffectiveScope, Launch, Session, TeardownOutcome, TeardownTarget,
+            VendorAdapterError, VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry,
+            VendorLaunchPlan, VendorLaunchRequest,
         };
         use std::sync::Arc;
 
@@ -17991,10 +18000,13 @@ mod tests {
             err: Option<VendorAdapterError>,
         }
 
-        impl VendorHostAdapter for StubHostAdapter {
-            fn vendor_id(&self) -> &str {
+        impl Adapter for StubHostAdapter {
+            fn vendor_id(&self) -> &'static str {
                 self.vendor
             }
+        }
+
+        impl Launch for StubHostAdapter {
             fn default_binary(&self) -> &str {
                 self.vendor
             }
@@ -18014,6 +18026,9 @@ mod tests {
                     }),
                 }
             }
+        }
+
+        impl VendorHostAdapter for StubHostAdapter {
             fn validate_config(
                 &self,
                 model: Option<&str>,
@@ -18026,6 +18041,9 @@ mod tests {
                     thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
                 })
             }
+        }
+
+        impl Session for StubHostAdapter {
             fn archive(
                 &self,
                 _target: &TeardownTarget,
@@ -18239,6 +18257,331 @@ mod tests {
         assert!(claude_fake.live.borrow().is_empty());
         assert!(claude_fake.calls.borrow().is_empty());
         assert!(claude_fake.launches.borrow().is_empty());
+    }
+
+    /// Characterisation (#635): the two launch tiers, their order and each tier's exact error
+    /// text. The host adapter tier runs first; the CLI adapter tier runs when no host adapter is
+    /// registered, or when the host adapter refuses with a non-permission error and no vendor
+    /// session is bound. Only the host tier strips a `posture:` prefix.
+    #[test]
+    fn launch_tiers_keep_their_order_and_exact_error_text() {
+        use fl_core::permissions::Posture;
+        use fl_core::{
+            Adapter, ConfigEffectiveScope, Launch, Session, TeardownOutcome, TeardownTarget,
+            VendorAdapterError, VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry,
+            VendorLaunchPlan, VendorLaunchRequest,
+        };
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct RefusingHostAdapter {
+            vendor: &'static str,
+            err: VendorAdapterError,
+        }
+
+        impl Adapter for RefusingHostAdapter {
+            fn vendor_id(&self) -> &'static str {
+                self.vendor
+            }
+        }
+
+        impl Launch for RefusingHostAdapter {
+            fn default_binary(&self) -> &str {
+                "host-binary"
+            }
+            fn prepare_launch(
+                &self,
+                _req: &VendorLaunchRequest,
+            ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+                Err(self.err.clone())
+            }
+        }
+
+        impl VendorHostAdapter for RefusingHostAdapter {
+            fn validate_config(
+                &self,
+                model: Option<&str>,
+                thinking_effort: Option<&str>,
+            ) -> Result<VendorConfigSpec, VendorAdapterError> {
+                Ok(VendorConfigSpec {
+                    normalized_model: model.map(str::to_string),
+                    normalized_thinking_effort: thinking_effort.map(str::to_string),
+                    model_scope: ConfigEffectiveScope::NextLaunch,
+                    thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
+                })
+            }
+        }
+
+        impl Session for RefusingHostAdapter {
+            fn archive(
+                &self,
+                _target: &TeardownTarget,
+            ) -> Result<TeardownOutcome, VendorAdapterError> {
+                Ok(TeardownOutcome::Completed)
+            }
+        }
+
+        struct ResetRegistry;
+        impl Drop for ResetRegistry {
+            fn drop(&mut self) {
+                TEST_HOST_ADAPTER_REGISTRY.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetRegistry;
+        let install = |vendor: &'static str, err: VendorAdapterError| {
+            let reg = VendorHostAdapterRegistry::new();
+            reg.register(Arc::new(RefusingHostAdapter { vendor, err }));
+            TEST_HOST_ADAPTER_REGISTRY.with(|slot| *slot.borrow_mut() = Some(reg));
+        };
+        let transport = |vendor: &str| VendorAdapterError::Transport {
+            vendor: vendor.into(),
+            reason: "control socket unreachable".into(),
+        };
+
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        let launch = |vendor: &str, posture: Posture, sid: Option<&str>| {
+            launch_spec_for_with_session(
+                &env, vendor, "ada", None, None, posture, "Hydrate", None, sid, None,
+            )
+        };
+        let cli_refusal = LifecycleError::Invalid(
+            "posture vendor `ollama` cannot express posture `plan`: no permission flags exist \
+             for it"
+                .into(),
+        );
+
+        // CLI tier alone (no host adapter): its String error becomes `posture <why>`.
+        TEST_HOST_ADAPTER_REGISTRY.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(
+            launch("ollama", Posture::Plan, None),
+            Err(cli_refusal.clone())
+        );
+        let cli_only = launch("ollama", Posture::Auto, None).unwrap().unwrap();
+        // No host adapter and no CLI adapter: no launch spec at all.
+        assert_eq!(launch("host-only-vendor", Posture::Auto, None), Ok(None));
+
+        // A host refusal that is not a permission refusal falls back to the CLI tier, which
+        // answers exactly as it does alone: the same spec, or the same error text.
+        install("ollama", transport("ollama"));
+        assert_eq!(launch("ollama", Posture::Plan, None), Err(cli_refusal));
+        assert_eq!(
+            launch("ollama", Posture::Auto, None).unwrap().unwrap(),
+            cli_only
+        );
+
+        // With a vendor session bound, the host error is final and keeps its own text.
+        assert_eq!(
+            launch("ollama", Posture::Auto, Some("sid-1")),
+            Err(LifecycleError::Invalid(
+                "transport error on vendor `ollama`: control socket unreachable".into()
+            ))
+        );
+
+        // A host error with no CLI adapter to fall back to is final too.
+        install("host-only-vendor", transport("host-only-vendor"));
+        assert_eq!(
+            launch("host-only-vendor", Posture::Auto, None),
+            Err(LifecycleError::Invalid(
+                "transport error on vendor `host-only-vendor`: control socket unreachable".into()
+            ))
+        );
+
+        // A host permission refusal never falls back, even to a CLI adapter that would accept
+        // the posture. The host tier strips one `posture:` prefix and the space after it.
+        for (reason, expected) in [
+            ("posture: host says no", "posture host says no"),
+            ("posture:no space", "posture no space"),
+            ("host says no", "posture host says no"),
+        ] {
+            install(
+                "ollama",
+                VendorAdapterError::PermissionRefused {
+                    vendor: "ollama".into(),
+                    reason: reason.into(),
+                },
+            );
+            assert_eq!(
+                launch("ollama", Posture::Auto, None),
+                Err(LifecycleError::Invalid(expected.into())),
+                "{reason}"
+            );
+        }
+    }
+
+    /// Characterisation (#635): the two resume tiers. A host adapter's `Unsupported` (the
+    /// default `prepare_resume`) falls back to the CLI tier; any other host error is final. The
+    /// CLI tier's "does not support" refusal is reported under the `posture` field.
+    #[test]
+    fn resume_tiers_keep_their_order_and_exact_error_text() {
+        use fl_core::permissions::Posture;
+        use fl_core::{
+            Adapter, AttachOrResumeRequest, ConfigEffectiveScope, Launch, Session, TeardownOutcome,
+            TeardownTarget, VendorAdapterError, VendorConfigSpec, VendorHostAdapter,
+            VendorHostAdapterRegistry, VendorLaunchPlan, VendorLaunchRequest,
+        };
+        use std::sync::Arc;
+
+        /// Keeps the default `prepare_resume`, which answers `Unsupported`.
+        #[derive(Debug)]
+        struct DefaultResumeHostAdapter {
+            vendor: &'static str,
+        }
+
+        /// Answers `prepare_resume` with a fixed error.
+        #[derive(Debug)]
+        struct RefusingResumeHostAdapter {
+            vendor: &'static str,
+            err: VendorAdapterError,
+        }
+
+        impl Adapter for DefaultResumeHostAdapter {
+            fn vendor_id(&self) -> &'static str {
+                self.vendor
+            }
+        }
+        impl Adapter for RefusingResumeHostAdapter {
+            fn vendor_id(&self) -> &'static str {
+                self.vendor
+            }
+        }
+
+        macro_rules! common_host_impls {
+            ($stub:ty) => {
+                impl VendorHostAdapter for $stub {
+                    fn validate_config(
+                        &self,
+                        model: Option<&str>,
+                        thinking_effort: Option<&str>,
+                    ) -> Result<VendorConfigSpec, VendorAdapterError> {
+                        Ok(VendorConfigSpec {
+                            normalized_model: model.map(str::to_string),
+                            normalized_thinking_effort: thinking_effort.map(str::to_string),
+                            model_scope: ConfigEffectiveScope::NextLaunch,
+                            thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
+                        })
+                    }
+                }
+                impl Session for $stub {
+                    fn archive(
+                        &self,
+                        _target: &TeardownTarget,
+                    ) -> Result<TeardownOutcome, VendorAdapterError> {
+                        Ok(TeardownOutcome::Completed)
+                    }
+                }
+            };
+        }
+        common_host_impls!(DefaultResumeHostAdapter);
+        common_host_impls!(RefusingResumeHostAdapter);
+
+        impl Launch for DefaultResumeHostAdapter {
+            fn default_binary(&self) -> &str {
+                "host-binary"
+            }
+            fn prepare_launch(
+                &self,
+                _req: &VendorLaunchRequest,
+            ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+                panic!("resume must not call prepare_launch")
+            }
+        }
+
+        impl Launch for RefusingResumeHostAdapter {
+            fn default_binary(&self) -> &str {
+                "host-binary"
+            }
+            fn prepare_launch(
+                &self,
+                _req: &VendorLaunchRequest,
+            ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+                panic!("resume must not call prepare_launch")
+            }
+            fn prepare_resume(
+                &self,
+                _req: &AttachOrResumeRequest,
+            ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+                Err(self.err.clone())
+            }
+        }
+
+        struct ResetRegistry;
+        impl Drop for ResetRegistry {
+            fn drop(&mut self) {
+                TEST_HOST_ADAPTER_REGISTRY.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetRegistry;
+        let install = |adapter: Arc<dyn VendorHostAdapter>| {
+            let reg = VendorHostAdapterRegistry::new();
+            reg.register(adapter);
+            TEST_HOST_ADAPTER_REGISTRY.with(|slot| *slot.borrow_mut() = Some(reg));
+        };
+
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        let sid = uuid::Uuid::now_v7().to_string();
+        let resume = |vendor: &str| {
+            resume_spec_for_with_session(
+                &env,
+                vendor,
+                "ada",
+                None,
+                None,
+                Posture::Auto,
+                None,
+                &sid,
+                None,
+            )
+        };
+        let codex_unsupported = LifecycleError::Invalid(
+            "posture vendor `codex` does not support CLI resume launch specs".into(),
+        );
+
+        // CLI tier alone: the default CLI refusal is reported under `posture`.
+        TEST_HOST_ADAPTER_REGISTRY.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(resume("codex"), Err(codex_unsupported.clone()));
+        let claude_cli = resume("claude").unwrap().unwrap();
+        assert!(claude_cli.argv.iter().any(|a| a == "--resume"));
+        assert_eq!(resume("host-only-vendor"), Ok(None));
+
+        // The default host `prepare_resume` (Unsupported) falls back to the CLI tier.
+        install(Arc::new(DefaultResumeHostAdapter { vendor: "codex" }));
+        assert_eq!(resume("codex"), Err(codex_unsupported));
+        install(Arc::new(DefaultResumeHostAdapter { vendor: "claude" }));
+        assert_eq!(resume("claude").unwrap().unwrap(), claude_cli);
+        install(Arc::new(DefaultResumeHostAdapter {
+            vendor: "host-only-vendor",
+        }));
+        assert_eq!(resume("host-only-vendor"), Ok(None));
+
+        // Any other host error is final and keeps its own text.
+        install(Arc::new(RefusingResumeHostAdapter {
+            vendor: "claude",
+            err: VendorAdapterError::InvalidConfig {
+                vendor: "claude".into(),
+                reason: "bad model".into(),
+            },
+        }));
+        assert_eq!(
+            resume("claude"),
+            Err(LifecycleError::Invalid(
+                "invalid configuration for vendor `claude`: bad model".into()
+            ))
+        );
+
+        // A host permission refusal is final; the host tier strips the `posture:` prefix.
+        install(Arc::new(RefusingResumeHostAdapter {
+            vendor: "claude",
+            err: VendorAdapterError::PermissionRefused {
+                vendor: "claude".into(),
+                reason: "posture: host says no".into(),
+            },
+        }));
+        assert_eq!(
+            resume("claude"),
+            Err(LifecycleError::Invalid("posture host says no".into()))
+        );
     }
 
     #[test]

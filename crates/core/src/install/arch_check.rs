@@ -39,9 +39,9 @@ pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
 
 /// Components (`(component_id, package_name)`) that must never depend directly or transitively
 /// on [`VENDOR_ADAPTER_COMPONENT`] / [`VENDOR_ADAPTER_PACKAGE`]. They depend only on the pure
-/// adapter traits. The `Doctor` contract (`VendorVersionAdapter`) lives in `ferrohost-contracts`
-/// already. `VendorHostAdapter` and `RuntimePort` live in `fl-core` today and move to
-/// `ferrohost-contracts` later in FerroHost migration phase 1 (#635).
+/// adapter traits. The `Doctor`, `Adapter`, `Launch`, `Session` and `Screen` contracts live in
+/// `ferrohost-contracts` (#635). `VendorHostAdapter` (which extends `Launch` and `Session`) and
+/// `RuntimePort` stay in `fl-core`.
 pub const FORBIDDEN_VENDOR_ADAPTER_CONSUMERS: &[(&str, &str)] = &[
     ("fl_hub", "fl-hub"),
     ("fl_wire", "fl-wire"),

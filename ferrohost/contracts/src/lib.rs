@@ -12,6 +12,7 @@
 //! The contracts move here one at a time in FerroHost migration phase 1 (#635). `fl-core`
 //! re-exports each one under its old name, so FerroLoop call sites do not change.
 
+mod adapter;
 mod doctor;
 mod error;
 mod identity;
@@ -20,6 +21,7 @@ mod permissions;
 mod screen;
 mod session;
 
+pub use adapter::Adapter;
 pub use doctor::{
     Doctor, VendorCliVersionProbe, VendorDoctorContext, VendorDoctorFacts, VendorInstalledVersion,
     VendorRuntimeFacts, VendorUpdateStatus, VendorVersionRegistry, valid_release_version,
@@ -27,9 +29,9 @@ pub use doctor::{
 pub use error::VendorAdapterError;
 pub use identity::AdapterIdentityBinding;
 pub use launch::{
-    AttachOrResumeRequest, LaunchPrerequisiteRefusal, LaunchSignInIssue, LaunchSpec,
+    AttachOrResumeRequest, Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, LaunchSpec,
     VendorDaemonLaunchEvidence, VendorLaunchOptions, VendorLaunchPlan, VendorLaunchRequest,
 };
 pub use permissions::{AutoApproval, Posture};
-pub use screen::StartupPromptRule;
-pub use session::{PostCompactionContext, TeardownOutcome, TeardownTarget};
+pub use screen::{Screen, StartupPromptRule};
+pub use session::{PostCompactionContext, Session, TeardownOutcome, TeardownTarget};

@@ -1,7 +1,9 @@
 //! Pure dependency-inversion (DI/IoC) contract for vendor host adapters and runtime ports.
 //!
 //! `fl-core` defines the traits ([`VendorHostAdapter`], [`VendorHostAdapterRegistry`],
-//! [`RuntimePort`]) and domain types for the vendor capability groups:
+//! [`RuntimePort`]) and domain types for the vendor capability groups. [`VendorHostAdapter`]
+//! extends the [`Launch`] and [`Session`] contracts, which live in `ferrohost-contracts` and are
+//! re-exported here:
 //!
 //! 1. **Identity & Lifecycle** — [`AdapterIdentityBinding`], [`AdapterReadiness`],
 //!    [`VendorLaunchRequest`], [`VendorLaunchPlan`], [`AttachOrResumeRequest`].
@@ -35,12 +37,12 @@ pub use ferrohost_contracts::{
     valid_release_version,
 };
 
-// The data types of the Launch and Session contracts live in `ferrohost-contracts` too, under
-// the same names.
+// The Launch and Session contracts and their data types live in `ferrohost-contracts` too,
+// under the same names.
 pub use ferrohost_contracts::{
-    AdapterIdentityBinding, AttachOrResumeRequest, LaunchPrerequisiteRefusal, LaunchSignInIssue,
-    PostCompactionContext, TeardownOutcome, TeardownTarget, VendorAdapterError,
-    VendorDaemonLaunchEvidence, VendorLaunchPlan, VendorLaunchRequest,
+    Adapter, AdapterIdentityBinding, AttachOrResumeRequest, Launch, LaunchPrerequisiteRefusal,
+    LaunchSignInIssue, PostCompactionContext, Session, TeardownOutcome, TeardownTarget,
+    VendorAdapterError, VendorDaemonLaunchEvidence, VendorLaunchPlan, VendorLaunchRequest,
 };
 
 /// Readiness and turn-state classification of a hosted vendor session.
@@ -137,70 +139,23 @@ pub trait RuntimePort: fmt::Debug + Send + Sync {
 
 use std::fmt;
 
-/// Dependency-inverted contract implemented by each concrete vendor host adapter
-/// (`CodexHostAdapter`, `AntigravityHostAdapter`, `ClaudeHostAdapter`, `MuseGrokPtyAdapter`, etc.).
-pub trait VendorHostAdapter: fmt::Debug + Send + Sync {
-    /// Canonical lowercase vendor identifier (for example `"codex"`, `"antigravity"`, `"claude"`).
-    fn vendor_id(&self) -> &str;
-
-    /// Default executable name for this vendor CLI.
-    fn default_binary(&self) -> &str;
-
+/// The host launch tier: a vendor adapter that implements the [`Launch`] and [`Session`]
+/// contracts from `ferrohost-contracts`, plus the methods whose types stay in FerroLoop
+/// (`CodexHostAdapter`, `ClaudeHostAdapter`).
+///
+/// The Hub calls the contract methods through this trait and falls back to the CLI tier
+/// (`fl_wire::vendor_adapter::VendorCliAdapter`) when no host adapter is registered or the host
+/// adapter refuses (#635).
+///
+/// A host adapter must override [`Launch::prepare_launch`] and [`Session::archive`]. Both have
+/// `Unsupported` defaults in `ferrohost-contracts`, so an adapter that forgets them still
+/// compiles, but the Hub then silently launches through the CLI tier and cannot archive the
+/// session. `fl-vendor-adapters` has a test that checks every adapter in its default registry.
+pub trait VendorHostAdapter: Launch + Session {
     /// Optional environment variable overriding the binary path (for example `"FL_WIRE_CODEX_BIN"`).
     fn binary_env_var(&self) -> Option<&str> {
         None
     }
-
-    // --- 1. Identity & Lifecycle -------------------------------------------
-
-    /// Reuse the launch prerequisite check to capture an optional daemon identity.
-    /// Implementations must not perform an additional probe.
-    fn preflight_launch_with_daemon(
-        &self,
-        config_home: Option<&Path>,
-    ) -> Result<Option<VendorDaemonLaunchEvidence>, LaunchPrerequisiteRefusal> {
-        self.preflight_launch(config_home).map(|()| None)
-    }
-
-    /// Read-only connectivity check immediately before a hosted launch. The configuration
-    /// home is the effective directory pinned into the child.
-    fn preflight_launch(
-        &self,
-        _config_home: Option<&Path>,
-    ) -> Result<(), LaunchPrerequisiteRefusal> {
-        Ok(())
-    }
-
-    /// Check sign-in on the managed daemon for an explicit hosted launch. The configuration
-    /// home and working directory match the launch plan. `None` means verified or inapplicable.
-    fn probe_launch_auth(&self, _config_home: &Path, _cwd: &Path) -> Option<LaunchSignInIssue> {
-        None
-    }
-
-    /// Build a deterministic launch plan (`argv`, `env`, `cwd`, `remote_control`) for starting a
-    /// new hosted session of this vendor.
-    fn prepare_launch(
-        &self,
-        request: &VendorLaunchRequest,
-    ) -> Result<VendorLaunchPlan, VendorAdapterError>;
-
-    /// Build a deterministic resume launch plan (`argv`, `env`, `cwd`, `remote_control`) for
-    /// resuming an existing session identified by `request.vendor_session_id`.
-    fn prepare_resume(
-        &self,
-        _request: &AttachOrResumeRequest,
-    ) -> Result<VendorLaunchPlan, VendorAdapterError> {
-        Err(VendorAdapterError::Unsupported {
-            vendor: self.vendor_id().to_string(),
-            operation: "prepare_resume".to_string(),
-            reason: format!(
-                "vendor `{}` does not support CLI resume launch plans",
-                self.vendor_id()
-            ),
-        })
-    }
-
-    // --- 2. Configuration --------------------------------------------------
 
     /// Validate and normalize requested model and thinking-effort settings, returning their
     /// effective scopes (`Immediate`, `NextTurn`, `RestartRequired`, `Unsupported`).
@@ -209,63 +164,6 @@ pub trait VendorHostAdapter: fmt::Debug + Send + Sync {
         model: Option<&str>,
         thinking_effort: Option<&str>,
     ) -> Result<VendorConfigSpec, VendorAdapterError>;
-
-    // --- 3. Transcripts ----------------------------------------------------
-
-    /// Locate the active session transcript file for `vendor_session_id` under `home_dir`
-    /// (excluding archived transcripts; never scanning by newest `mtime`).
-    fn find_active_session_transcript_path(
-        &self,
-        _home_dir: &Path,
-        _vendor_session_id: &str,
-    ) -> Result<Option<PathBuf>, VendorAdapterError> {
-        Err(VendorAdapterError::Unsupported {
-            vendor: self.vendor_id().to_string(),
-            operation: "find_active_session_transcript_path".to_string(),
-            reason: format!(
-                "vendor `{}` does not support active session transcript lookup",
-                self.vendor_id()
-            ),
-        })
-    }
-
-    /// Inspect the final non-empty line of a session transcript file and truncate any torn
-    /// trailing write back to the last complete valid record (`0` when already valid or empty).
-    fn repair_session_transcript_tail(
-        &self,
-        _transcript_path: &Path,
-    ) -> Result<usize, VendorAdapterError> {
-        Err(VendorAdapterError::Unsupported {
-            vendor: self.vendor_id().to_string(),
-            operation: "repair_session_transcript_tail".to_string(),
-            reason: format!(
-                "vendor `{}` does not support session transcript tail repair",
-                self.vendor_id()
-            ),
-        })
-    }
-
-    /// Estimate post-compaction active context tokens, conversational byte volume, latest
-    /// model ID, normalized turn count, and persisted bridge session identity from a transcript.
-    fn estimate_post_compaction_context(
-        &self,
-        _transcript_path: &Path,
-    ) -> Result<PostCompactionContext, VendorAdapterError> {
-        Err(VendorAdapterError::Unsupported {
-            vendor: self.vendor_id().to_string(),
-            operation: "estimate_post_compaction_context".to_string(),
-            reason: format!(
-                "vendor `{}` does not support post-compaction context estimation",
-                self.vendor_id()
-            ),
-        })
-    }
-
-    // --- 4. Teardown -------------------------------------------------------
-
-    /// Archive the vendor session identified by `target.vendor_session_id` using the vendor's
-    /// native control protocol (for example `thread/archive` on Codex).
-    fn archive(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError>;
 }
 
 /// Thread-safe dependency-injection registry mapping canonical vendor IDs to
@@ -288,6 +186,16 @@ impl VendorHostAdapterRegistry {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, adapter);
+    }
+
+    /// Every registered adapter, ordered by canonical vendor ID.
+    pub fn adapters(&self) -> Vec<Arc<dyn VendorHostAdapter>> {
+        self.adapters
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn lookup(&self, vendor_id: &str) -> Option<Arc<dyn VendorHostAdapter>> {
@@ -1151,11 +1059,13 @@ mod tests {
     #[derive(Debug)]
     struct DummyAdapter;
 
-    impl VendorHostAdapter for DummyAdapter {
-        fn vendor_id(&self) -> &str {
+    impl Adapter for DummyAdapter {
+        fn vendor_id(&self) -> &'static str {
             "dummy"
         }
+    }
 
+    impl Launch for DummyAdapter {
         fn default_binary(&self) -> &str {
             "dummy-cli"
         }
@@ -1173,7 +1083,17 @@ mod tests {
                 remote_control: request.remote_control,
             })
         }
+    }
 
+    impl Session for DummyAdapter {
+        fn archive(&self, _target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
+            Ok(TeardownOutcome::Unsupported {
+                reason: "archive not supported".into(),
+            })
+        }
+    }
+
+    impl VendorHostAdapter for DummyAdapter {
         fn validate_config(
             &self,
             model: Option<&str>,
@@ -1184,12 +1104,6 @@ mod tests {
                 normalized_thinking_effort: thinking_effort.map(str::to_string),
                 model_scope: ConfigEffectiveScope::RestartRequired,
                 thinking_effort_scope: ConfigEffectiveScope::Unsupported,
-            })
-        }
-
-        fn archive(&self, _target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-            Ok(TeardownOutcome::Unsupported {
-                reason: "archive not supported".into(),
             })
         }
     }

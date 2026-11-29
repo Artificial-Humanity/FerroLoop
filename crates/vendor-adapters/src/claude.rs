@@ -15,11 +15,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fl_core::vendor_adapter::{
-    AttachOrResumeRequest, ConfigEffectiveScope, TeardownOutcome, TeardownTarget,
-    VendorAdapterError, VendorConfigSpec, VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
-    estimate_claude_post_compaction_context, find_claude_active_session_transcript_path,
-    find_claude_session_transcript_path, repair_claude_session_transcript_tail,
-    validate_claude_session_id,
+    Adapter, AttachOrResumeRequest, ConfigEffectiveScope, Launch, Session, TeardownOutcome,
+    TeardownTarget, VendorAdapterError, VendorConfigSpec, VendorHostAdapter, VendorLaunchPlan,
+    VendorLaunchRequest, estimate_claude_post_compaction_context,
+    find_claude_active_session_transcript_path, find_claude_session_transcript_path,
+    repair_claude_session_transcript_tail, validate_claude_session_id,
 };
 use serde_json::Value;
 
@@ -470,17 +470,15 @@ impl ClaudeSettingsEnv {
     }
 }
 
-impl VendorHostAdapter for ClaudeHostAdapter {
-    fn vendor_id(&self) -> &str {
+impl Adapter for ClaudeHostAdapter {
+    fn vendor_id(&self) -> &'static str {
         "claude"
     }
+}
 
+impl Launch for ClaudeHostAdapter {
     fn default_binary(&self) -> &str {
         "claude"
-    }
-
-    fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_CLAUDE_BIN")
     }
 
     fn prepare_launch(
@@ -597,6 +595,12 @@ impl VendorHostAdapter for ClaudeHostAdapter {
             remote_control: request.remote_control,
         })
     }
+}
+
+impl VendorHostAdapter for ClaudeHostAdapter {
+    fn binary_env_var(&self) -> Option<&str> {
+        Some("FL_WIRE_CLAUDE_BIN")
+    }
 
     fn validate_config(
         &self,
@@ -634,7 +638,9 @@ impl VendorHostAdapter for ClaudeHostAdapter {
             thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
         })
     }
+}
 
+impl Session for ClaudeHostAdapter {
     fn find_active_session_transcript_path(
         &self,
         home_dir: &Path,

@@ -26,6 +26,8 @@ Survey of `main` at `a24ad898` (2026-11-28).
   | `VendorCliAdapter` | `crates/wire/src/vendor_adapter.rs` | Launch specs for seven vendors. Its interrupt, reset and paste methods disagree with what the dispatcher does. |
   | `VendorDescriptor` | `crates/core/src/vendor.rs` | Display names, MCP paths, environment prefixes. FerroDeck never receives it. |
 
+  The table shows `main` at the time of the survey. Later, the launch, session and screen data types moved to `ferrohost/contracts/src/` in #652. `VendorHostAdapter` and `VendorCliAdapter` stay in their crates. They now extend the `Launch` and `Session` contracts, and `VendorCliAdapter` also extends `Screen` (#635).
+
 * **A closed enum carries vendor identity.** `VendorRoute` (`crates/wire/src/identity.rs`) has one variant for each vendor. It is saved in `routes.json`. `git grep VendorRoute -- crates` finds it on 1,043 lines, tests included. 835 of those lines name a variant (`VendorRoute::Claude` and the others). Outside separate test files, Wire has 507 such lines, the Hub 184 and the CLI 86. Those figures still include test modules inside source files.
 * **Vendor logic outside any adapter** (approximate lines of production code):
 

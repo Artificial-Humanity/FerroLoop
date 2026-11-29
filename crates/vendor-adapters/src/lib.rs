@@ -39,6 +39,70 @@ pub fn default_vendor_version_registry() -> VendorVersionRegistry {
 }
 
 #[cfg(test)]
+mod host_registry_tests {
+    use super::default_vendor_host_adapter_registry;
+    use fl_core::vendor_adapter::{
+        AdapterIdentityBinding, TeardownTarget, VendorAdapterError, VendorLaunchRequest,
+    };
+
+    fn binding() -> AdapterIdentityBinding {
+        AdapterIdentityBinding::new("test:ferris", 1, "Ferris.test", None)
+    }
+
+    fn assert_overridden<T: std::fmt::Debug>(
+        vendor: &str,
+        operation: &str,
+        result: &Result<T, VendorAdapterError>,
+    ) {
+        if let Err(VendorAdapterError::Unsupported { operation: op, .. }) = result {
+            assert_ne!(
+                op, operation,
+                "host adapter `{vendor}` must override `{operation}`: {result:?}"
+            );
+        }
+    }
+
+    /// `prepare_launch` and `archive` default to `Unsupported` in `ferrohost-contracts`. A host
+    /// adapter that forgets them still compiles, and the Hub then silently falls back to the CLI
+    /// tier. Any error other than that default is fine here; only the override is checked.
+    #[test]
+    fn every_registered_host_adapter_overrides_prepare_launch_and_archive() {
+        let registry = default_vendor_host_adapter_registry();
+        let adapters = registry.adapters();
+        assert!(!adapters.is_empty(), "default host registry is empty");
+
+        for adapter in adapters {
+            let vendor = adapter.vendor_id().to_string();
+            let tmp = tempfile::TempDir::new().unwrap();
+
+            let launch = adapter.prepare_launch(&VendorLaunchRequest {
+                binding: binding(),
+                persona: "ferris".into(),
+                model: None,
+                thinking_effort: None,
+                initial_prompt: "hello".into(),
+                cwd: Some(tmp.path().to_path_buf()),
+                home_dir: Some(tmp.path().to_path_buf()),
+                remote_control: false,
+                posture: Default::default(),
+                auto_approval: None,
+            });
+            assert_overridden(&vendor, "prepare_launch", &launch);
+
+            // No session ID: every real `archive` refuses before touching the file system or a
+            // control socket, so this call has no side effects.
+            let archive = adapter.archive(&TeardownTarget {
+                binding: binding(),
+                vendor_session_id: None,
+                control_endpoint: None,
+                home_dir: Some(tmp.path().to_path_buf()),
+            });
+            assert_overridden(&vendor, "archive", &archive);
+        }
+    }
+}
+
+#[cfg(test)]
 mod version_evidence_tests {
     use super::default_vendor_version_registry;
     use std::fs;

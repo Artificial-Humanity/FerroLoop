@@ -26,10 +26,11 @@ use base64::Engine;
 #[cfg(unix)]
 use base64::engine::general_purpose::STANDARD as BASE64;
 use fl_core::vendor_adapter::{
-    AdapterReadiness, ConfigEffectiveScope, LaunchPrerequisiteRefusal, LaunchSignInIssue,
-    TeardownOutcome, TeardownTarget, TurnDeliveryOutcome, VendorAdapterError, VendorConfigSpec,
-    VendorDaemonLaunchEvidence, VendorDoctorContext, VendorHostAdapter, VendorInstalledVersion,
-    VendorLaunchPlan, VendorLaunchRequest, VendorRuntimeFacts, VendorUpdateStatus,
+    Adapter, AdapterReadiness, ConfigEffectiveScope, Launch, LaunchPrerequisiteRefusal,
+    LaunchSignInIssue, Session, TeardownOutcome, TeardownTarget, TurnDeliveryOutcome,
+    VendorAdapterError, VendorConfigSpec, VendorDaemonLaunchEvidence, VendorDoctorContext,
+    VendorHostAdapter, VendorInstalledVersion, VendorLaunchPlan, VendorLaunchRequest,
+    VendorRuntimeFacts, VendorUpdateStatus,
 };
 #[cfg(unix)]
 use ring::rand::{SecureRandom, SystemRandom};
@@ -578,7 +579,17 @@ fn initialize_server_version(result: &Value) -> Option<&str> {
     crate::valid_release_version(version)
 }
 
-impl VendorHostAdapter for CodexHostAdapter {
+impl Adapter for CodexHostAdapter {
+    fn vendor_id(&self) -> &'static str {
+        "codex"
+    }
+}
+
+impl Launch for CodexHostAdapter {
+    fn default_binary(&self) -> &str {
+        "codex"
+    }
+
     fn preflight_launch(
         &self,
         config_home: Option<&Path>,
@@ -636,18 +647,6 @@ impl VendorHostAdapter for CodexHostAdapter {
         Some(LaunchSignInIssue::Inconclusive)
     }
 
-    fn vendor_id(&self) -> &str {
-        "codex"
-    }
-
-    fn default_binary(&self) -> &str {
-        "codex"
-    }
-
-    fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_CODEX_BIN")
-    }
-
     fn prepare_launch(
         &self,
         request: &VendorLaunchRequest,
@@ -700,6 +699,12 @@ impl VendorHostAdapter for CodexHostAdapter {
             remote_control: request.remote_control,
         })
     }
+}
+
+impl VendorHostAdapter for CodexHostAdapter {
+    fn binary_env_var(&self) -> Option<&str> {
+        Some("FL_WIRE_CODEX_BIN")
+    }
 
     fn validate_config(
         &self,
@@ -736,7 +741,9 @@ impl VendorHostAdapter for CodexHostAdapter {
             thinking_effort_scope: ConfigEffectiveScope::NextTurn,
         })
     }
+}
 
+impl Session for CodexHostAdapter {
     fn archive(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
         let thread_id = target
             .vendor_session_id
