@@ -88,15 +88,19 @@ pub(super) fn parse_port(text: &str) -> Option<u16> {
 /// Why a model-list request gave no usable bytes. Carries no response content.
 ///
 /// Only a clear "no" from the network makes an engine [`NotRunning`](Self::NotRunning): a
-/// refused connection, an unreachable host or network, or a host name that does not resolve.
-/// Silence (no answer within the time) and a connection that breaks are failures of a running
-/// engine. See [`classify`].
+/// refused connection, or an unreachable host or network. A host name that does not resolve,
+/// silence (no answer within the time) and a connection that breaks are failures. See
+/// [`classify`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FetchError {
-    /// The engine is not there: the connection was refused, the host or network is unreachable,
-    /// or the host name does not resolve. The engine is not running (or not reachable), which
-    /// is a normal state.
+    /// The engine is not there: the connection was refused, or the host or network is
+    /// unreachable. The engine is not running (or not reachable), which is a normal state.
     NotRunning,
+    /// The host name does not resolve. The default engine addresses are loopback names that
+    /// always resolve, so this is a wrong host name in a setting or a DNS fault, not an engine
+    /// that is off. A temporary lookup error (`EAI_AGAIN`) cannot be told apart reliably from
+    /// an unknown name (the system text is localized), so both are this failure.
+    HostNotFound,
     /// No full answer came in time: a name lookup, connect, request or body that did not finish
     /// within the timeout. For example, an engine that accepts the connection and then stalls.
     TimedOut,
@@ -171,10 +175,9 @@ pub(super) fn get(url: &str, timeout: Duration) -> Result<Vec<u8>, FetchError> {
 /// ureq's default name resolver, except that a failed lookup is always
 /// [`ureq::Error::HostNotFound`]. The default resolver gives the system lookup error as
 /// `Error::Io`, which cannot be told apart from a socket error; this resolver is the only place
-/// that knows the error came from the lookup. So any lookup error counts as "not running",
-/// also a temporary one that comes back fast (for example `EAI_AGAIN`, "try again", when no
-/// DNS server answers). A lookup that does not finish in time stays a timeout, and a timeout
-/// counts as a failure.
+/// that knows the error came from the lookup. So a failed lookup gets its own error text ("the
+/// host name does not resolve") and not the text of a broken connection. A lookup that does not
+/// finish in time stays a timeout.
 #[derive(Debug)]
 struct LookupResolver<R = DefaultResolver>(R);
 
@@ -209,16 +212,21 @@ fn means_not_running(kind: ErrorKind) -> bool {
 
 /// The [`FetchError`] for a ureq error.
 ///
-/// * Not running: `ConnectionFailed` (no connection was made), `HostNotFound` (the name does
-///   not resolve; see [`LookupResolver`]), and `Io` with a kind that [`means_not_running`].
+/// * Not running: `ConnectionFailed` (no connection was made) and `Io` with a kind that
+///   [`means_not_running`].
+/// * Host not found: `HostNotFound` (the name does not resolve; see [`LookupResolver`]). This
+///   is a failure, not "not running": see [`FetchError::HostNotFound`].
 /// * Timed out: `Timeout(_)` in any phase, and `Io` with `TimedOut`. With one overall timeout,
 ///   ureq does not tell a connect that timed out from an answer that stalled; both are silence,
 ///   not a clear "no", so both are failures.
 /// * Connection broken: any other `Io` error (a reset, an early close).
+///
+/// A host with several addresses is classified by the error of the last address tried.
 fn classify(error: ureq::Error) -> FetchError {
     match error {
         ureq::Error::BodyExceedsLimit(_) => FetchError::TooLarge,
-        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => FetchError::NotRunning,
+        ureq::Error::ConnectionFailed => FetchError::NotRunning,
+        ureq::Error::HostNotFound => FetchError::HostNotFound,
         ureq::Error::Io(error) if means_not_running(error.kind()) => FetchError::NotRunning,
         ureq::Error::Timeout(_) => FetchError::TimedOut,
         ureq::Error::Io(error) if error.kind() == ErrorKind::TimedOut => FetchError::TimedOut,
@@ -271,10 +279,10 @@ mod tests {
         }
     }
 
-    /// Only a clear "no" from the network means "not running"; silence and a broken
-    /// connection are failures of a running engine.
+    /// Only a clear "no" from the network means "not running"; an unknown host name, silence
+    /// and a broken connection are failures.
     #[test]
-    fn refused_unreachable_and_unknown_hosts_are_not_running_but_timeouts_fail() {
+    fn refused_and_unreachable_are_not_running_but_unknown_hosts_and_timeouts_fail() {
         use std::io;
         use ureq::Timeout;
 
@@ -285,12 +293,15 @@ mod tests {
             io(ErrorKind::NetworkUnreachable),
             io(ErrorKind::AddrNotAvailable),
             ureq::Error::Io(io::Error::from_raw_os_error(111)), // ECONNREFUSED
-            ureq::Error::HostNotFound,
             ureq::Error::ConnectionFailed,
         ] {
             let text = format!("{error:?}");
             assert_eq!(classify(error), FetchError::NotRunning, "{text}");
         }
+        assert_eq!(
+            classify(ureq::Error::HostNotFound),
+            FetchError::HostNotFound
+        );
         for reason in [
             Timeout::Global,
             Timeout::Resolve,
@@ -338,8 +349,9 @@ mod tests {
     }
 
     /// A lookup error of the inner resolver (an `Io` error, which a socket error could also be)
-    /// becomes `HostNotFound`, so an unknown name is "not running". A lookup that does not
-    /// finish in time stays a timeout.
+    /// becomes `HostNotFound`, so an unknown name (NXDOMAIN) is a failure with its own text, not
+    /// "not running" and not a broken connection. A lookup that does not finish in time stays a
+    /// timeout.
     #[test]
     fn a_failed_name_lookup_is_host_not_found() {
         let resolve = |make: fn() -> ureq::Error| {
@@ -358,7 +370,7 @@ mod tests {
             ))
         });
         assert!(matches!(lookup, ureq::Error::HostNotFound), "{lookup:?}");
-        assert_eq!(classify(lookup), FetchError::NotRunning);
+        assert_eq!(classify(lookup), FetchError::HostNotFound);
 
         let slow = resolve(|| ureq::Error::Timeout(ureq::Timeout::Global));
         assert!(matches!(slow, ureq::Error::Timeout(_)), "{slow:?}");

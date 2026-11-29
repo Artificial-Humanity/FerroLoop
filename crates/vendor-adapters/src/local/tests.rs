@@ -370,6 +370,107 @@ fn an_empty_answer_with_a_stalled_engine_is_an_empty_counted_list() {
     assert_eq!(report.failed_engines, 1);
 }
 
+/// The live-probe log summary of `report`, as the local catalog logs it.
+fn live_summary(report: &ParseReport) -> Option<String> {
+    crate::catalog_common::report_summary_from(report, ReportSource::LiveProbe)
+}
+
+/// An engine that answers with an error status, next to one that answers, is counted as one
+/// engine without a usable answer.
+#[test]
+fn an_error_status_next_to_an_answer_is_counted() {
+    let failing = TestEngine::start(|_| {
+        vec![(
+            Duration::ZERO,
+            response("500 Internal Server Error", "", b"TOPSECRET"),
+        )]
+    });
+    let lemonade = TestEngine::json(LEMONADE_MODELS);
+    let env = engines_at(failing.port, lemonade.port);
+    let (catalog, report) = assembled(&env).unwrap();
+    assert_eq!(ids(&catalog), ["lemonade:Qwen3-8B-GGUF"]);
+    assert_eq!(report.failed_engines, 1);
+    assert_eq!(
+        live_summary(&report).as_deref(),
+        Some("1 engine without a usable answer")
+    );
+}
+
+/// An unusable address setting, next to an engine that answers, is counted as one engine
+/// without a usable answer.
+#[test]
+fn an_unusable_setting_next_to_an_answer_is_counted() {
+    let ollama = TestEngine::json(OLLAMA_TAGS);
+    let env = settings(vec![
+        ("OLLAMA_HOST", format!("127.0.0.1:{}", ollama.port)),
+        ("FL_LEMONADE_HOST", "127.0.0.1".to_owned()),
+        ("FL_LEMONADE_PORT", "0".to_owned()),
+    ]);
+    let (catalog, report) = assembled(&env).unwrap();
+    assert_eq!(ids(&catalog), ["ollama:llama3.2:latest", "ollama:qwen3:8b"]);
+    assert_eq!(report.failed_engines, 1);
+    assert_eq!(
+        live_summary(&report).as_deref(),
+        Some("1 engine without a usable answer")
+    );
+}
+
+/// `catalog()` logs its report once per call, for the `local` vendor and as the live probe.
+#[test]
+fn the_catalog_logs_its_report_as_the_live_probe() {
+    use crate::catalog_common::take_reports_logged;
+
+    let ollama = TestEngine::json(OLLAMA_TAGS);
+    let failing = TestEngine::start(|_| {
+        vec![(
+            Duration::ZERO,
+            response("500 Internal Server Error", "", b""),
+        )]
+    });
+    take_reports_logged();
+    catalog_with(&engines_at(ollama.port, failing.port), far()).unwrap();
+    catalog_with(&engines_at(ollama.port, closed_port()), far()).unwrap();
+    assert_eq!(
+        take_reports_logged(),
+        [
+            (
+                "local".to_owned(),
+                ReportSource::LiveProbe,
+                Some("1 engine without a usable answer".to_owned())
+            ),
+            ("local".to_owned(), ReportSource::LiveProbe, None),
+        ]
+    );
+}
+
+/// A host name that does not resolve is a failure, not "not running": with the other engine
+/// not running, the call is a `Transport` error (so the Hub keeps its last good list), not an
+/// empty list. `.invalid` never resolves (RFC 6761); a lookup that does not finish in 500 ms is
+/// a failure too.
+#[test]
+fn a_host_name_that_does_not_resolve_is_a_transport_error() {
+    let env = settings(vec![
+        ("OLLAMA_HOST", "no-such-engine.invalid:11434".to_owned()),
+        ("FL_LEMONADE_HOST", "127.0.0.1".to_owned()),
+        ("FL_LEMONADE_PORT", closed_port().to_string()),
+    ]);
+    let error = catalog_with(&env, far()).unwrap_err();
+    assert!(
+        matches!(error, VendorAdapterError::Transport { .. }),
+        "{error:?}"
+    );
+    let reason = reason(&error);
+    assert!(
+        [
+            "the Ollama engine host name does not resolve",
+            "the Ollama engine did not answer in time"
+        ]
+        .contains(&reason),
+        "{reason}"
+    );
+    assert!(!reason.contains("no-such-engine"), "{reason}");
+}
+
 #[test]
 fn a_deadline_that_has_passed_is_a_transport_error() {
     let env = engines_at(closed_port(), closed_port());

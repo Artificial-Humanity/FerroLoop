@@ -214,9 +214,28 @@ pub(crate) fn log_parse_report(vendor: &str, report: &ParseReport, source: Repor
     /// clean last parse has no entry.
     static LAST_LOGGED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
     let summary = report_summary_from(report, source);
+    #[cfg(test)]
+    REPORTS_LOGGED.with_borrow_mut(|calls| {
+        calls.push((vendor.to_owned(), source, summary.clone()));
+    });
     if let Some(line) = parse_report_log_line_from(&LAST_LOGGED, vendor, source, summary) {
         eprintln!("{line}");
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Each [`log_parse_report`] call on this thread: the vendor, the source and the summary.
+    /// Tests read it with [`take_reports_logged`] to see that an adapter logs its report, without
+    /// reading standard error. Each test runs on its own thread, so tests do not share it.
+    static REPORTS_LOGGED: std::cell::RefCell<Vec<(String, ReportSource, Option<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The [`log_parse_report`] calls on this thread since the last call of this function.
+#[cfg(test)]
+pub(crate) fn take_reports_logged() -> Vec<(String, ReportSource, Option<String>)> {
+    REPORTS_LOGGED.take()
 }
 
 /// [`parse_report_log_line_from`] for a cache parser ([`ReportSource::CacheFile`]).

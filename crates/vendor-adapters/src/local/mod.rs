@@ -25,14 +25,16 @@
 //! No engine needs authentication. Error messages are fixed text: they name the engine or the
 //! setting, never the setting's value or the answer's content.
 //!
-//! * **Not running** is only a clear "no" from the network: the connection is refused, the
-//!   host or network is unreachable, or the host name does not resolve (a name that does not
-//!   resolve names no engine that can answer, as a host that is off). Such an engine is left
-//!   out.
+//! * **Not running** is only a clear "no" from the network: the connection is refused, or the
+//!   host or network is unreachable. Such an engine is left out.
 //! * **Not answering** is a failure of that engine: it accepts the connection and stalls, a
 //!   connect or name lookup does not finish in time, the connection breaks, or the answer is
 //!   not usable. ureq gives one timeout for the whole call and does not say which step timed
 //!   out, so every timeout counts as not answering (see `http::classify`).
+//! * **A host name that does not resolve** is a failure too, not "not running": the default
+//!   addresses are loopback names that always resolve, so a failed lookup means a wrong host
+//!   name in a setting or a DNS fault. As a failure, it keeps the Hub's last good list (with
+//!   the error) and does not replace it with an empty one.
 //! * When at least one engine answers (also with no models), its models are served as a `live`
 //!   list. Each other engine that failed (not answering, or a setting that is not a usable
 //!   address) is counted in the [`ParseReport`] and its log line (a count only).
@@ -42,7 +44,8 @@
 //!   last good answer (or the built-in list), marked stale, with the error. A setting that is
 //!   not a usable address is an `InvalidConfig` error; else an unusable answer (a redirect, an
 //!   error status, more than 1 MiB, or JSON of the wrong shape) is a `Protocol` error; else an
-//!   engine that did not answer in time or broke the connection is a `Transport` error.
+//!   engine whose host name does not resolve, that did not answer in time or that broke the
+//!   connection is a `Transport` error.
 //! * Rows without a usable id (blank, too long, with a control character, or repeated) are
 //!   skipped by the `catalog_parse` rules. Ids that the engine's launch adapter would replace
 //!   with its default model are skipped too, so a chosen model is the model that runs.
@@ -155,8 +158,8 @@ enum EngineOutcome {
     /// Not running: the connection was refused, there is no route, or the name does not
     /// resolve.
     Down,
-    /// No full answer: the request timed out or the connection broke. Fixed text that
-    /// completes "the <engine> engine ...".
+    /// No full answer: the host name did not resolve, the request timed out or the connection
+    /// broke. Fixed text that completes "the <engine> engine ...".
     Silent(&'static str),
     /// The answer is not usable. Fixed text that completes "the <engine> engine ...".
     Failed(&'static str),
@@ -243,6 +246,9 @@ fn ask(engine: Engine, target: Result<BaseUrl, &'static str>, timeout: Duration)
     let bytes = match http::get(&base.join(engine.models_path()), timeout) {
         Ok(bytes) => bytes,
         Err(FetchError::NotRunning) => return EngineOutcome::Down,
+        Err(FetchError::HostNotFound) => {
+            return EngineOutcome::Silent("host name does not resolve");
+        }
         Err(FetchError::TimedOut) => return EngineOutcome::Silent("did not answer in time"),
         Err(FetchError::ConnectionBroken) => {
             return EngineOutcome::Silent("broke the connection before a full answer");
