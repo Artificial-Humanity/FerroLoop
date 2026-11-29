@@ -1,0 +1,539 @@
+//! Muse model catalog from the CLI's own `$XDG_DATA_HOME/muse/model-catalog/*.json` files
+//! (bytes in, values out).
+//!
+//! Each file is one JSON object: `schema_version`, `provider_id`, `profile_id`, `source` and
+//! `rows`, an array of models. The parser reads only these row fields:
+//!
+//! | Row field | [`ModelOption`] field |
+//! |---|---|
+//! | `model_id` (trimmed) | `id` |
+//! | `display_label` (trimmed; blank or missing is `None`) | `label` |
+//! | `is_default` | `is_default` (the first default wins) |
+//! | `reasoning_effort_variants[].tier` (lowercased), minus `none` and `ultra` | `efforts` (labels `None`) |
+//! | `context_limit`, the first positive one for the id | `context_window` |
+//!
+//! **Merging.** Files are read in name order and rows in file order; when several rows name the
+//! same model (same trimmed id, compared case-sensitively) the first wins and supplies the label, efforts and default flag. The context
+//! window is the first positive `context_limit` among the visible rows for that id, so a later
+//! row (in the same file or a later one) fills it when the winning row has none. This matches
+//! the Hub's lookup (`muse_catalog_context_limit` in `crates/hub/src/discovery.rs`), except that
+//! the Hub also reads hidden rows. A file that is not JSON or
+//! has no `rows` array is left out and reported; the parse fails only when every given file is
+//! unusable. The file-level `source` (observed: `provider_catalog`) is not checked.
+//!
+//! **Hidden rows.** The Hub reads Muse rows only for context limits and filters none, so these
+//! rules are the catalog's own: a row is offered only when its `visibility` is exactly
+//! `"visible"` (as Codex rows need `"list"`), and the owner hides every `assetgen-*` and
+//! `*-contributor` id even when visible. `roles` is not read: the Hub does not use it and every
+//! observed row has an empty list.
+//!
+//! **Id matching.** Ids are trimmed before any check. The owner hide rule ignores ASCII case
+//! (`ASSETGEN-x` and `x-Contributor` are hidden too) and needs the dash (`assetgen1`,
+//! `assetgen` and `muse-contributor-x` stay visible). Duplicate detection is case-sensitive:
+//! `Muse-A` and `muse-a` are two models.
+//!
+//! **Context limits.** A `context_limit` above 2^53 − 1
+//! ([`MAX_JSON_SAFE_INTEGER`](fl_core::vendor_adapter::MAX_JSON_SAFE_INTEGER)) is left out
+//! and counted in [`ParseReport::invalid_context_windows`], although the Hub accepts any positive
+//! `u64`; the catalog contract allows only JSON-safe integers.
+//!
+//! **Input size.** The parser holds every file and its parsed JSON in memory, and
+//! [`ParseReport::skipped_rows`] grows with the input, so callers MUST cap each file before
+//! parsing (the Hub caps model files at 1 MiB, `MODEL_FILE_MAX_BYTES` in
+//! `crates/hub/src/discovery.rs`). A synthetic 165 MB file of 1M rows peaked at 2.8 GB RSS.
+//!
+//! **Efforts.** Muse lists variants alphabetically, so known tiers are put in the CLI's order
+//! (`MUSE_REASONING_EFFORTS` in `crates/wire/src/vendor_adapter.rs`: none, minimal, low, medium,
+//! high, xhigh, max, ultra) and unknown tiers follow in file order. `none` and `ultra` are not
+//! offered (owner decision D-c), though a launch still accepts them. The files name no default
+//! effort, so `default_effort` is `None`; `effort_required` is `false`.
+//!
+//! The files carry no fetch time, so [`ParsedCatalog::fetched_at`] is `None`; the caller uses the
+//! file modification time.
+// Wired into the Catalog impls in the next commit; until then only the tests call this module.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use fl_core::vendor_adapter::ModelOption;
+use serde_json::Value;
+
+use crate::catalog_parse::{
+    ModelList, ParseError, ParseReport, ParsedCatalog, SkipReason, SkippedFile, SkippedRow,
+    context_window, efforts, label, parse_json, row_id,
+};
+
+/// Muse effort tiers in the order the CLI accepts them.
+const TIER_ORDER: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+/// Tiers a launch accepts but the catalog does not offer (owner decision D-c).
+const WITHHELD_TIERS: [&str; 2] = ["none", "ultra"];
+
+/// Parse the Muse model-catalog files given as `(file name, bytes)`. See the module
+/// documentation for the merge and filter rules.
+pub(crate) fn parse_muse_catalog_files(
+    files: &[(&str, &[u8])],
+) -> Result<ParsedCatalog, ParseError> {
+    let mut files: Vec<&(&str, &[u8])> = files.iter().collect();
+    files.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut report = ParseReport::default();
+    let mut list = ModelList::default();
+    let mut first_error = None;
+    let mut any_usable = false;
+    for &&(name, bytes) in &files {
+        let rows = match file_rows(bytes) {
+            Ok(rows) => rows,
+            Err(error) => {
+                first_error.get_or_insert_with(|| error.clone());
+                report.skipped_files.push(SkippedFile {
+                    name: name.to_owned(),
+                    error,
+                });
+                continue;
+            }
+        };
+        any_usable = true;
+        for (index, row) in rows.iter().enumerate() {
+            let skip = |reason| SkippedRow {
+                file: Some(name.to_owned()),
+                index,
+                reason,
+            };
+            let Some(row) = row.as_object() else {
+                report.skipped_rows.push(skip(SkipReason::NotAnObject));
+                continue;
+            };
+            if row.get("visibility").and_then(Value::as_str) != Some("visible") {
+                report.hidden_rows += 1;
+                continue;
+            }
+            let id = match row_id(row.get("model_id")) {
+                Ok(id) => id,
+                Err(reason) => {
+                    report.skipped_rows.push(skip(reason));
+                    continue;
+                }
+            };
+            if is_hidden_id(&id) {
+                report.hidden_rows += 1;
+                continue;
+            }
+            if let Some(first) = list.get_mut(&id) {
+                // The Hub takes the first positive limit for an id, not the winning row's.
+                if first.context_window.is_none() {
+                    first.context_window = context_window(row.get("context_limit"), &mut report);
+                }
+                report.skipped_rows.push(skip(SkipReason::DuplicateId(id)));
+                continue;
+            }
+            let model = ModelOption {
+                id,
+                label: label(row.get("display_label"), &mut report),
+                is_default: row.get("is_default").and_then(Value::as_bool) == Some(true),
+                efforts: efforts(
+                    offered_tiers(row.get("reasoning_effort_variants")),
+                    &mut report,
+                ),
+                default_effort: None,
+                effort_required: false,
+                context_window: context_window(row.get("context_limit"), &mut report),
+                selectable_windows: Vec::new(),
+            };
+            list.push(model, &mut report);
+        }
+    }
+    if let Some(error) = first_error.filter(|_| !any_usable) {
+        return Err(error);
+    }
+    Ok(ParsedCatalog {
+        models: list.finish(&mut report),
+        fetched_at: None,
+        report,
+    })
+}
+
+/// The `rows` array of one catalog file.
+fn file_rows(bytes: &[u8]) -> Result<Vec<Value>, ParseError> {
+    match parse_json(bytes)? {
+        Value::Object(mut root) => match root.remove("rows") {
+            Some(Value::Array(rows)) => Ok(rows),
+            _ => Err(ParseError::WrongShape("`rows` is missing or not an array")),
+        },
+        _ => Err(ParseError::WrongShape("the top level is not a JSON object")),
+    }
+}
+
+/// Ids the owner hides: image and asset generators (`assetgen-` prefix) and contributor variants
+/// (`-contributor` suffix). `id` is already trimmed; the match ignores ASCII case.
+fn is_hidden_id(id: &str) -> bool {
+    const PREFIX: &str = "assetgen-";
+    const SUFFIX: &str = "-contributor";
+    let bytes = id.as_bytes();
+    let starts = bytes
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX.as_bytes()));
+    let ends = bytes
+        .len()
+        .checked_sub(SUFFIX.len())
+        .is_some_and(|at| bytes[at..].eq_ignore_ascii_case(SUFFIX.as_bytes()));
+    starts || ends
+}
+
+/// The effort candidates of `reasoning_effort_variants` (`[{"tier": …}]` or bare strings) in
+/// display order, without the withheld tiers. Tiers are lowercased (ASCII), as a launch
+/// lowercases them (`normalize_muse_reasoning_effort` in `crates/wire/src/vendor_adapter.rs`).
+/// A `null` or missing list is no efforts.
+fn offered_tiers(variants: Option<&Value>) -> Vec<Option<String>> {
+    let mut tiers: Vec<Option<String>> = variants
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .or_else(|| v.get("tier").and_then(Value::as_str))
+                .map(|t| t.trim().to_ascii_lowercase())
+        })
+        .filter(|t| !t.as_deref().is_some_and(|t| WITHHELD_TIERS.contains(&t)))
+        .collect();
+    // Stable: unknown tiers (and unusable entries) keep their file order after the known ones.
+    tiers.sort_by_key(|t| {
+        t.as_deref()
+            .and_then(|t| TIER_ORDER.iter().position(|&known| known == t))
+            .unwrap_or(TIER_ORDER.len())
+    });
+    tiers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog_parse::test_support::{assert_valid, efforts};
+    use fl_core::vendor_adapter::MAX_MODELS;
+    use serde_json::json;
+
+    const META: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/muse/10-meta.json"
+    ));
+    const EXTRA: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/muse/20-extra.json"
+    ));
+
+    fn model(id: &str, label: Option<&str>) -> ModelOption {
+        ModelOption {
+            id: id.to_owned(),
+            label: label.map(ToOwned::to_owned),
+            is_default: false,
+            efforts: Vec::new(),
+            default_effort: None,
+            effort_required: false,
+            context_window: None,
+            selectable_windows: Vec::new(),
+        }
+    }
+
+    fn expected_models() -> Vec<ModelOption> {
+        let ordered = ["minimal", "low", "medium", "high", "xhigh", "max"];
+        vec![
+            ModelOption {
+                is_default: true,
+                efforts: efforts(&ordered),
+                context_window: Some(1_000_000),
+                ..model("muse-alpha-2", Some("Muse Alpha"))
+            },
+            // `reasoning_effort_variants` and `context_limit` are null; the window comes from
+            // the visible duplicate row in the second file (the label and efforts do not).
+            ModelOption {
+                context_window: Some(128_000),
+                ..model("muse-beta-1", Some("muse-beta-1"))
+            },
+            ModelOption {
+                // A second default loses its flag; the unknown tier follows the known ones and
+                // the repeated `low` is dropped; the 0 limit is dropped, and the second file's
+                // limit for this id is on a hidden row, so it is not used.
+                efforts: efforts(&["low", "medium", "experimental"]),
+                ..model("muse-gamma-1", Some("Muse Gamma"))
+            },
+            // From the second file: no display_label, and only withheld tiers.
+            ModelOption {
+                context_window: Some(500_000),
+                ..model("muse-delta-1", None)
+            },
+        ]
+    }
+
+    #[test]
+    fn fixtures_merge_in_file_name_order_and_hide_owner_rows() {
+        // Given out of order: the parser sorts by name.
+        let parsed =
+            parse_muse_catalog_files(&[("20-extra.json", EXTRA), ("10-meta.json", META)]).unwrap();
+        assert_eq!(parsed.models, expected_models());
+        assert_eq!(parsed.fetched_at, None);
+
+        let report = &parsed.report;
+        // 10-meta: assetgen (hidden), assetgen (visible), contributor (visible), image (hidden).
+        // 20-extra: a row with no visibility, and the hidden muse-gamma-1 row.
+        assert_eq!(report.hidden_rows, 6);
+        assert_eq!(
+            report.skipped_rows,
+            vec![
+                SkippedRow {
+                    file: Some("20-extra.json".into()),
+                    index: 0,
+                    reason: SkipReason::DuplicateId("muse-alpha-2".into()),
+                },
+                SkippedRow {
+                    file: Some("20-extra.json".into()),
+                    index: 2,
+                    reason: SkipReason::MissingId,
+                },
+                SkippedRow {
+                    file: Some("20-extra.json".into()),
+                    index: 4,
+                    reason: SkipReason::DuplicateId("muse-beta-1".into()),
+                },
+            ]
+        );
+        assert_eq!(report.extra_default_models, 1);
+        assert_eq!(report.skipped_efforts, 1, "the repeated `low`");
+        assert_eq!(report.invalid_context_windows, 1);
+        assert!(report.skipped_files.is_empty());
+        assert_valid(parsed.models, None);
+    }
+
+    #[test]
+    fn withheld_and_hidden_entries_never_appear() {
+        let parsed =
+            parse_muse_catalog_files(&[("10-meta.json", META), ("20-extra.json", EXTRA)]).unwrap();
+        for model in &parsed.models {
+            assert!(!model.id.starts_with("assetgen-"), "{}", model.id);
+            assert!(!model.id.ends_with("-contributor"), "{}", model.id);
+            assert_ne!(model.id, "muse-image-9");
+            for effort in &model.efforts {
+                assert!(
+                    !["none", "ultra"].contains(&effort.id.as_str()),
+                    "{}",
+                    model.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn owner_hide_rule_needs_the_dash_and_ignores_ascii_case() {
+        let ids = [
+            // Hidden: the exact prefix or suffix, in any ASCII case, after trimming.
+            "assetgen-foo",
+            "Assetgen-x",
+            "ASSETGEN-y",
+            " assetgen-padded ",
+            "foo-contributor",
+            "X-Contributor",
+            "bar-CONTRIBUTOR ",
+            // Visible near misses: no dash, the word elsewhere, or the bare word.
+            "assetgenx-1",
+            "assetgen1",
+            "assetgen",
+            "muse-contributor-alpha",
+            "contributor",
+            "contributor-x",
+            "fooassetgen-1",
+            "foocontributor",
+        ];
+        let rows: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"model_id": id, "visibility": "visible"}))
+            .collect();
+        let bytes = json!({ "rows": rows }).to_string();
+        let parsed = parse_muse_catalog_files(&[("a.json", bytes.as_bytes())]).unwrap();
+        let visible: Vec<&str> = parsed.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            visible,
+            [
+                "assetgenx-1",
+                "assetgen1",
+                "assetgen",
+                "muse-contributor-alpha",
+                "contributor",
+                "contributor-x",
+                "fooassetgen-1",
+                "foocontributor",
+            ]
+        );
+        assert_eq!(parsed.report.hidden_rows, 7);
+        assert!(parsed.report.skipped_rows.is_empty());
+    }
+
+    #[test]
+    fn duplicate_ids_match_after_trimming_and_by_case() {
+        let bytes = json!({"rows": [
+            {"model_id": "Muse-A", "visibility": "visible"},
+            {"model_id": " Muse-A ", "visibility": "visible"},
+            {"model_id": "muse-a", "visibility": "visible"},
+        ]})
+        .to_string();
+        let parsed = parse_muse_catalog_files(&[("a.json", bytes.as_bytes())]).unwrap();
+        let ids: Vec<&str> = parsed.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["Muse-A", "muse-a"]);
+        assert_eq!(
+            parsed.report.skipped_rows,
+            vec![SkippedRow {
+                file: Some("a.json".into()),
+                index: 1,
+                reason: SkipReason::DuplicateId("Muse-A".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn context_window_is_the_first_positive_limit_for_the_id() {
+        let row = |label: &str, visibility: &str, limit: Value| {
+            json!({
+                "model_id": "m",
+                "display_label": label,
+                "visibility": visibility,
+                "context_limit": limit,
+            })
+        };
+        let first = json!({"rows": [row("First", "visible", json!(null))]}).to_string();
+        let second = json!({"rows": [
+            row("Zero", "visible", json!(0)),
+            row("Hidden", "hidden", json!(32_000)),
+            row("Second", "visible", json!(64_000)),
+            row("Third", "visible", json!(96_000)),
+        ]})
+        .to_string();
+        let parsed = parse_muse_catalog_files(&[
+            ("b.json", second.as_bytes()),
+            ("a.json", first.as_bytes()),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.models,
+            vec![ModelOption {
+                context_window: Some(64_000),
+                ..model("m", Some("First"))
+            }]
+        );
+        assert_eq!(parsed.report.invalid_context_windows, 1, "the 0 limit");
+    }
+
+    #[test]
+    fn tiers_are_lowercased_before_filtering_ordering_and_dedup() {
+        let bytes = json!({"rows": [{
+            "model_id": "m",
+            "visibility": "visible",
+            "reasoning_effort_variants": [
+                {"tier": "Ultra"},
+                {"tier": "NONE"},
+                {"tier": "High"},
+                {"tier": "low"},
+                {"tier": "high"},
+                {"tier": " Medium "},
+            ],
+        }]})
+        .to_string();
+        let parsed = parse_muse_catalog_files(&[("a.json", bytes.as_bytes())]).unwrap();
+        assert_eq!(
+            parsed.models[0].efforts,
+            efforts(&["low", "medium", "high"])
+        );
+        assert_eq!(parsed.report.skipped_efforts, 1, "the repeated `high`");
+    }
+
+    #[test]
+    fn a_bad_file_is_skipped_while_another_is_usable() {
+        let parsed = parse_muse_catalog_files(&[
+            ("00-broken.json", b"{ nope"),
+            ("05-array.json", b"[]"),
+            ("10-meta.json", META),
+        ])
+        .unwrap();
+        assert_eq!(parsed.models.len(), 3);
+        let skipped: Vec<_> = parsed
+            .report
+            .skipped_files
+            .iter()
+            .map(|f| {
+                (
+                    f.name.as_str(),
+                    matches!(f.error, ParseError::InvalidJson(_)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            skipped,
+            vec![("00-broken.json", true), ("05-array.json", false)]
+        );
+    }
+
+    #[test]
+    fn malformed_json_is_an_error() {
+        assert!(matches!(
+            parse_muse_catalog_files(&[("a.json", b"{\"rows\": [")]),
+            Err(ParseError::InvalidJson(_))
+        ));
+    }
+
+    #[test]
+    fn wrong_shape_is_an_error() {
+        for bytes in [
+            &b"[]"[..],
+            b"{}",
+            b"{\"rows\": {}}",
+            b"{\"rows\": null}",
+            b"7",
+        ] {
+            assert!(
+                matches!(
+                    parse_muse_catalog_files(&[("a.json", bytes)]),
+                    Err(ParseError::WrongShape(_))
+                ),
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        // Every file bad: the first by name decides the error.
+        assert!(matches!(
+            parse_muse_catalog_files(&[("b.json", b"{ nope"), ("a.json", b"[]")]),
+            Err(ParseError::WrongShape(_))
+        ));
+    }
+
+    #[test]
+    fn no_files_is_an_empty_catalog() {
+        assert_eq!(
+            parse_muse_catalog_files(&[]).unwrap(),
+            ParsedCatalog::default()
+        );
+    }
+
+    #[test]
+    fn over_limit_input_is_truncated_and_still_validates() {
+        let mut rows = vec![json!({"model_id": "x".repeat(129), "visibility": "visible"})];
+        rows.extend((0..300).map(|i| {
+            json!({
+                "model_id": format!("m{i:03}"),
+                "visibility": "visible",
+                // Only the last model past the limit is a default; it is cut.
+                "is_default": i == 299,
+                "reasoning_effort_variants": (0..40).map(|t| json!({"tier": format!("t{t}")})).collect::<Vec<_>>(),
+            })
+        }));
+        let bytes = json!({"rows": rows}).to_string();
+        let parsed = parse_muse_catalog_files(&[("a.json", bytes.as_bytes())]).unwrap();
+        assert_eq!(parsed.models.len(), MAX_MODELS);
+        assert_eq!(parsed.models[255].id, "m255");
+        assert!(parsed.models.iter().all(|m| !m.is_default));
+        assert!(parsed.models.iter().all(|m| m.efforts.len() == 32));
+        assert_eq!(parsed.report.truncated_models, 300 - MAX_MODELS);
+        assert_eq!(
+            parsed.report.skipped_rows[0].reason,
+            SkipReason::IdTooLong { len: 129 }
+        );
+        assert_valid(parsed.models, None);
+    }
+}

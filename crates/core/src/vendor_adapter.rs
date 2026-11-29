@@ -50,8 +50,9 @@ pub use ferrohost_contracts::{
 // `fl_core::Catalog` is the store trait and `fl_core::Provenance` is the escalation type.
 pub use ferrohost_contracts::{
     AdapterDescriptor, Catalog, CatalogContext, CatalogError, CatalogRegistry, CatalogSource,
-    ColourToken, EffortOption, MAX_ID_BYTES, ModelOption, PermissionModeOption, Provenance,
-    VendorCatalog,
+    ColourToken, EffortOption, MAX_EFFORTS_PER_MODEL, MAX_ID_BYTES, MAX_JSON_SAFE_INTEGER,
+    MAX_LABEL_BYTES, MAX_MODELS, MAX_SELECTABLE_WINDOWS, ModelOption, PermissionModeOption,
+    Provenance, VendorCatalog,
 };
 
 /// Readiness and turn-state classification of a hosted vendor session.
