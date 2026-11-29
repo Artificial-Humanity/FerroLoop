@@ -29,11 +29,13 @@ pub fn now_at() -> At {
     fl_exec::stamp::now()
 }
 
-/// Compose and install the concrete [`fl_core::VendorHostAdapterRegistry`] from `fl-vendor-adapters`.
+/// Compose and install the concrete [`fl_core::VendorHostAdapterRegistry`] from `fl-vendor-adapters`,
+/// with the version and catalog registries.
 pub fn composed_vendor_host_adapters() -> &'static fl_core::VendorHostAdapterRegistry {
     fl_hub::lifecycle::set_global_vendor_version_adapters(
         fl_vendor_adapters::default_vendor_version_registry(),
     );
+    fl_hub::set_global_catalog_adapters(fl_vendor_adapters::default_catalog_registry());
     fl_hub::lifecycle::set_global_vendor_host_adapters(
         fl_vendor_adapters::default_vendor_host_adapter_registry(),
     )
