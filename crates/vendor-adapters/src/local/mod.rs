@@ -155,8 +155,7 @@ enum EngineOutcome {
     /// The engine answered: its usable model names, sorted. Rows without a usable id, hidden
     /// rows and names that the launch adapter would not run as given are left out.
     Up(Vec<String>),
-    /// Not running: the connection was refused, there is no route, or the name does not
-    /// resolve.
+    /// Not running: the connection was refused, or there is no route.
     Down,
     /// No full answer: the host name did not resolve, the request timed out or the connection
     /// broke. Fixed text that completes "the <engine> engine ...".
