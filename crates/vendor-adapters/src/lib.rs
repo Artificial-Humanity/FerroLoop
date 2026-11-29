@@ -4,11 +4,14 @@
 //! `fl-core::vendor_adapter` and never on this crate.
 
 mod antigravity;
+mod catalog_parse;
 pub mod claude;
 pub mod codex;
+mod codex_catalog;
 mod doctor;
 mod grok;
 mod muse;
+mod muse_catalog;
 
 pub use claude::{ClaudeHostAdapter, ClaudePostCompactionContext};
 pub use codex::CodexHostAdapter;
