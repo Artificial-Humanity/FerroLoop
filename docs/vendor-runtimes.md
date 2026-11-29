@@ -319,11 +319,19 @@ calls." Today Codex and Antigravity have one: they do not gate MCP tool calls, s
 kept rule-set presets (Codex: Read only and Work in the project; Antigravity: Work in the
 project) say so.
 
+The description also gets one fixed sentence for each allow of the rule set that the compiled
+plan does not grant (a receipt line for the allow is a stricter downgrade or unsupported), so
+the vendor's own setting or prompt decides. For `network_web` the sentence is "This vendor
+cannot be told to allow the web; its own setting or prompt decides." For `fs_write_workspace`
+it is "This vendor cannot be told to allow changes in the project; its own setting or prompt
+decides." The notes come in this order: acknowledged denies, allows not granted, ungated asks.
+
 When the compiled plan shows that the vendor cannot turn its own sandbox off for Full access,
 the description says so. On a vendor whose automatic approval at `auto` is the vendor's
-automatic reviewer, Work in the project says that a reviewer approves each action. Its
-description also says that it can use the web. When the
-default preset is not kept, the first kept preset with the vendor's default posture becomes the
+automatic reviewer, Work in the project says that a reviewer approves each action. Work in
+the project says that it can use the web only when the compiled plan grants the web allow
+exactly (every receipt line of the allow is exact); otherwise it makes no web claim and has the
+web note above. When the default preset is not kept, the first kept preset with the vendor's default posture becomes the
 default, but never a preset that needs a confirm step.
 
 Advanced only (owner decision on #668): when every kept preset needs a confirm step, that is,
@@ -337,14 +345,17 @@ Today the presets are:
 | Claude | all four (default: Work in the project) | |
 | Grok | all four (default: Work in the project) | |
 | Codex | Read only (notes ungated MCP tool calls); Work in the project (default, acknowledged, notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
-| Muse | Ask before changes (acknowledged); Work in the project (default, acknowledged); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
-| Antigravity | Work in the project (default, acknowledged, notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture. Read only: the `read-only` rules deny workspace writes, which Antigravity has no native deny for; the compiler refuses it outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so it never reaches the acknowledgement |
+| Muse | Ask before changes (acknowledged, notes that workspace writes are not granted); Work in the project (default, acknowledged, notes that workspace writes are not granted); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
+| Antigravity | Work in the project (default, acknowledged; no web claim: Antigravity has no web grammar, so the web allow is not granted and the note says so; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture. Read only: the `read-only` rules deny workspace writes, which Antigravity has no native deny for; the compiler refuses it outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so it never reaches the acknowledgement |
 | `local` | none | no permission compiler, so no rule set can apply |
 
 On Codex, Muse and Antigravity, the acknowledged presets accept one gap: the `workspace` and
 `workspace-web` rules leave the canonical default deny of `fs_write_protected`, which the vendor
 cannot enforce under a writable sandbox. Because `workspace-web` names no deny, Antigravity can
-offer Work in the project; it is no longer advanced only.
+offer Work in the project; it is no longer advanced only. It does not grant the web allow,
+though: its Work in the project reads "Makes changes in the project without asking." with the
+protected-path, web and MCP notes. Muse does not grant the workspace-write allow without a
+verified workspace profile, so its two rule-set presets carry the workspace-write note.
 
 `VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
 with the `bypass` posture or the sandbox off does not need a confirm step or is the default, or

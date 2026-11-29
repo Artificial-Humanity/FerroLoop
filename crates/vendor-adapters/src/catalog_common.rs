@@ -12,9 +12,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fl_core::permissions::{
-    AutoApproval, Capability, CompileRefusal, CompiledPlan, Effect, PermissionPolicy, Posture,
-    Preset as RulePreset, PresetPolicy, ReceiptClass, ReceiptSubject, SandboxChoice, Transport,
-    UnenforcedDefaults, Vendor, VendorFacts, compile, compile_axes, compile_posture,
+    AutoApproval, Capability, CompileRefusal, CompiledPlan, Effect, Origin, PermissionPolicy,
+    Posture, Preset as RulePreset, PresetPolicy, ReceiptClass, ReceiptSubject, SandboxChoice,
+    Transport, UnenforcedDefaults, Vendor, VendorFacts, compile, compile_axes, compile_posture,
 };
 use fl_core::vendor_adapter::{
     CatalogContext, CatalogSource, EffortOption, MAX_JSON_SAFE_INTEGER, PermissionModeOption,
@@ -155,17 +155,28 @@ const PRESETS: [PresetSpec; 4] = [
 ];
 
 /// The description of a preset with the `auto` posture, from who approves each action there:
-/// nobody ([`AutoApproval::Native`]), the vendor's automatic reviewer, or the user.
-fn auto_description(auto_approval: AutoApproval) -> &'static str {
-    match auto_approval {
-        AutoApproval::Native => "Makes changes in the project and can use the web without asking.",
-        AutoApproval::VendorReviewer => {
+/// nobody ([`AutoApproval::Native`]), the vendor's automatic reviewer, or the user. It says
+/// that the preset can use the web only when `grants_web`: the compiled plan grants the rule
+/// set's web allow exactly ([`grants_web`]).
+fn auto_description(auto_approval: AutoApproval, grants_web: bool) -> &'static str {
+    match (auto_approval, grants_web) {
+        (AutoApproval::Native, true) => {
+            "Makes changes in the project and can use the web without asking."
+        }
+        (AutoApproval::Native, false) => "Makes changes in the project without asking.",
+        (AutoApproval::VendorReviewer, true) => {
             "Makes changes in the project and can use the web; an automatic reviewer approves \
              each action."
         }
-        AutoApproval::AskHuman => {
+        (AutoApproval::VendorReviewer, false) => {
+            "Makes changes in the project; an automatic reviewer approves each action."
+        }
+        (AutoApproval::AskHuman, true) => {
             "Makes changes in the project and can use the web; asks you when the vendor wants \
              approval."
+        }
+        (AutoApproval::AskHuman, false) => {
+            "Makes changes in the project; asks you when the vendor wants approval."
         }
     }
 }
@@ -183,6 +194,9 @@ enum PresetFit {
         /// [`UnenforcedDefaults::Acknowledge`] when the preset compiles only by acknowledging
         /// canonical defaults that the vendor cannot enforce.
         unenforced_defaults: UnenforcedDefaults,
+        /// Whether the compiled plan grants the rule set's web allow exactly ([`grants_web`]);
+        /// only then does the `auto` description say that the preset can use the web.
+        grants_web: bool,
     },
 }
 
@@ -211,12 +225,13 @@ fn presets_from(
             let PresetFit::Offered {
                 notes,
                 unenforced_defaults,
+                grants_web,
             } = fit(spec.posture, spec.sandbox, spec.rules)
             else {
                 return None;
             };
             let description = if spec.posture == Posture::Auto {
-                auto_description(auto_approval)
+                auto_description(auto_approval, grants_web)
             } else {
                 spec.description
             };
@@ -358,6 +373,82 @@ fn ungated_ask_note(capability: Capability) -> &'static str {
     }
 }
 
+/// The capabilities whose rule allow `plan` does not grant (a receipt line for the allow is a
+/// stricter downgrade or unsupported: the vendor has no native form for it, or withdrew it), in
+/// order, each once.
+fn ungranted_allows(plan: &CompiledPlan) -> Vec<Capability> {
+    let mut capabilities = Vec::new();
+    for line in &plan.receipts {
+        let ReceiptSubject::Capability(capability) = line.subject else {
+            continue;
+        };
+        if line.origin == Origin::Rule
+            && line.effect == Some(Effect::Allow)
+            && matches!(
+                line.class,
+                ReceiptClass::StricterDowngrade | ReceiptClass::Unsupported
+            )
+            && !capabilities.contains(&capability)
+        {
+            capabilities.push(capability);
+        }
+    }
+    capabilities
+}
+
+/// Whether `plan` grants a web allow exactly: it has a rule allow on `network_web` and every
+/// receipt line of that allow is exact.
+fn grants_web(plan: &CompiledPlan) -> bool {
+    let mut lines = plan
+        .receipts
+        .iter()
+        .filter(|line| {
+            line.subject == ReceiptSubject::Capability(Capability::NetworkWeb)
+                && line.origin == Origin::Rule
+                && line.effect == Some(Effect::Allow)
+        })
+        .peekable();
+    lines.peek().is_some() && lines.all(|line| line.class == ReceiptClass::Exact)
+}
+
+/// The fixed sentence a preset's description gains for an allow on `capability` that the
+/// vendor does not grant: its own setting or prompt decides instead.
+fn ungranted_allow_note(capability: Capability) -> &'static str {
+    match capability {
+        Capability::FsReadWorkspace => {
+            "This vendor cannot be told to allow reads in the project; its own setting or prompt \
+             decides."
+        }
+        Capability::FsReadExternal => {
+            "This vendor cannot be told to allow reads outside the project; its own setting or \
+             prompt decides."
+        }
+        Capability::FsWriteWorkspace => {
+            "This vendor cannot be told to allow changes in the project; its own setting or \
+             prompt decides."
+        }
+        Capability::FsWriteExternal => {
+            "This vendor cannot be told to allow changes outside the project; its own setting or \
+             prompt decides."
+        }
+        Capability::FsWriteProtected => {
+            "This vendor cannot be told to allow changes to protected paths, such as .git; its \
+             own setting or prompt decides."
+        }
+        Capability::ShellExec => {
+            "This vendor cannot be told to allow shell commands; its own setting or prompt \
+             decides."
+        }
+        Capability::NetworkWeb => {
+            "This vendor cannot be told to allow the web; its own setting or prompt decides."
+        }
+        Capability::McpToolCall => {
+            "This vendor cannot be told to allow MCP tool calls; its own setting or prompt \
+             decides."
+        }
+    }
+}
+
 /// The fixed sentence an acknowledged preset's description gains for a deny on `capability`
 /// that the vendor cannot enforce.
 fn unenforced_note(capability: Capability) -> &'static str {
@@ -388,9 +479,11 @@ fn compiler_fit(
 
 /// The [`PresetFit`] of a preset compile: [`PresetFit::Refused`] when it was refused. Otherwise
 /// the description gains, in order, a fixed sentence for each acknowledged deny
-/// ([`unenforced_note`]), one for each ask the vendor does not gate ([`ungated_ask_note`],
+/// ([`unenforced_note`]), one for each rule allow the plan does not grant
+/// ([`ungranted_allow_note`]), one for each ask the vendor does not gate ([`ungated_ask_note`],
 /// whatever the acknowledgement), and, for a sandbox-off preset whose sandbox receipt is not
-/// exact, that the vendor's own sandbox can stay on.
+/// exact, that the vendor's own sandbox can stay on. The fit also carries whether the plan
+/// grants the web exactly ([`grants_web`]), which sets the `auto` description.
 fn fit_from(
     compiled: Result<(CompiledPlan, UnenforcedDefaults), CompileRefusal>,
     sandbox: SandboxChoice,
@@ -402,6 +495,11 @@ fn fit_from(
     if unenforced_defaults == UnenforcedDefaults::Acknowledge {
         notes.extend(acknowledged_denies(&plan).map(unenforced_note));
     }
+    notes.extend(
+        ungranted_allows(&plan)
+            .into_iter()
+            .map(ungranted_allow_note),
+    );
     notes.extend(ungated_asks(&plan).map(ungated_ask_note));
     let exact = plan
         .receipts
@@ -414,6 +512,7 @@ fn fit_from(
     PresetFit::Offered {
         notes,
         unenforced_defaults,
+        grants_web: grants_web(&plan),
     }
 }
 
@@ -1242,11 +1341,12 @@ mod tests {
         }
     }
 
-    /// A kept preset with at most one note and no acknowledgement.
+    /// A kept preset with at most one note, no acknowledgement and the web granted.
     fn offered(note: Option<&'static str>) -> PresetFit {
         PresetFit::Offered {
             notes: note.into_iter().collect(),
             unenforced_defaults: UnenforcedDefaults::Refuse,
+            grants_web: true,
         }
     }
 
@@ -1428,41 +1528,98 @@ mod tests {
     #[test]
     fn the_auto_preset_description_follows_the_auto_approval() {
         let modes = [mode(Posture::Auto, true)];
-        let no_note = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| offered(None);
-        let describe = |auto_approval| {
-            presets_from(&modes, auto_approval, no_note)[0]
+        let describe = |auto_approval, grants_web| {
+            let fit = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered {
+                notes: Vec::new(),
+                unenforced_defaults: UnenforcedDefaults::Refuse,
+                grants_web,
+            };
+            presets_from(&modes, auto_approval, fit)[0]
                 .description
                 .clone()
                 .unwrap()
         };
         assert_eq!(
-            describe(AutoApproval::Native),
+            describe(AutoApproval::Native, true),
             "Makes changes in the project and can use the web without asking."
         );
         assert_eq!(
-            describe(AutoApproval::VendorReviewer),
+            describe(AutoApproval::VendorReviewer, true),
             "Makes changes in the project and can use the web; an automatic reviewer approves \
              each action."
         );
         assert_eq!(
-            describe(AutoApproval::AskHuman),
+            describe(AutoApproval::AskHuman, true),
             "Makes changes in the project and can use the web; asks you when the vendor wants \
              approval."
         );
+        // A plan that does not grant the web: the description does not claim it.
+        assert_eq!(
+            describe(AutoApproval::Native, false),
+            "Makes changes in the project without asking."
+        );
+        assert_eq!(
+            describe(AutoApproval::VendorReviewer, false),
+            "Makes changes in the project; an automatic reviewer approves each action."
+        );
+        assert_eq!(
+            describe(AutoApproval::AskHuman, false),
+            "Makes changes in the project; asks you when the vendor wants approval."
+        );
         // Each vendor's `auto` preset, when offered, starts with its default auto-approval's
-        // text (an acknowledged gap adds a note after it).
+        // text for whether its plan grants the web (notes follow it).
         for vendor in Vendor::ALL {
             if let Some(preset) = default_presets(vendor)
                 .into_iter()
                 .find(|p| p.posture == Posture::Auto)
             {
+                let (plan, _) =
+                    compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
                 let description = preset.description.unwrap();
                 assert!(
-                    description.starts_with(auto_description(vendor.default_auto_approval())),
+                    description.starts_with(auto_description(
+                        vendor.default_auto_approval(),
+                        grants_web(&plan)
+                    )),
                     "{vendor:?}: {description}"
                 );
             }
         }
+    }
+
+    /// "Work in the project" allows the web: every vendor that offers it either compiles the
+    /// web allow exactly and says the preset can use the web, or does not grant it, says so in
+    /// a note and makes no web claim. Derived from each vendor's plan, not a vendor list.
+    #[test]
+    fn the_workspace_preset_claims_the_web_only_when_the_plan_grants_it() {
+        let claim = "can use the web";
+        let note = ungranted_allow_note(Capability::NetworkWeb);
+        let mut seen = (0, 0);
+        for vendor in Vendor::ALL {
+            let Some(preset) = default_presets(vendor)
+                .into_iter()
+                .find(|p| p.id == "workspace")
+            else {
+                continue;
+            };
+            assert_eq!(preset.rules, Some(RulePreset::WorkspaceWeb), "{vendor:?}");
+            let (plan, _) =
+                compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
+            let description = preset.description.unwrap();
+            if grants_web(&plan) {
+                seen.0 += 1;
+                assert!(description.contains(claim), "{vendor:?}: {description}");
+                assert!(!description.contains(note), "{vendor:?}: {description}");
+                assert!(!ungranted_allows(&plan).contains(&Capability::NetworkWeb));
+            } else {
+                seen.1 += 1;
+                assert!(!description.contains(claim), "{vendor:?}: {description}");
+                assert!(description.contains(note), "{vendor:?}: {description}");
+            }
+        }
+        // Both cases occur today: Claude, Grok, Codex and Muse grant the web; Antigravity has
+        // no web grammar and does not.
+        assert_eq!(seen, (4, 1));
     }
 
     /// Every vendor's presets validate in a catalog with its permission modes (each preset's
@@ -1819,6 +1976,7 @@ mod tests {
             PresetFit::Offered {
                 notes: vec![unenforced_note(Capability::FsWriteProtected)],
                 unenforced_defaults: UnenforcedDefaults::Acknowledge,
+                grants_web: true,
             }
         });
         assert_eq!(presets.len(), 1);

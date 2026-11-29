@@ -180,6 +180,9 @@ fn presets(vendor: &str) -> Vec<PresetRow> {
 
 const PROTECTED_GAP: &str = "This vendor cannot block writes to protected paths, such as .git.";
 const MCP_UNGATED: &str = "This vendor does not ask before MCP tool calls.";
+const WRITES_NOT_GRANTED: &str = "This vendor cannot be told to allow changes in the project; its own setting or prompt decides.";
+const WEB_NOT_GRANTED: &str =
+    "This vendor cannot be told to allow the web; its own setting or prompt decides.";
 
 fn read_only() -> PresetRow {
     PresetRow {
@@ -242,6 +245,27 @@ fn with_protected_gap(row: PresetRow) -> PresetRow {
     }
 }
 
+/// `row` on a vendor whose plan does not grant the rule set's allow of workspace writes.
+fn with_writes_not_granted(row: PresetRow) -> PresetRow {
+    PresetRow {
+        description: format!("{} {WRITES_NOT_GRANTED}", row.description),
+        ..row
+    }
+}
+
+/// The `workspace` preset on a vendor that acknowledges the protected-path default and whose
+/// plan does not grant the web allow: the description makes no web claim, and the notes follow
+/// in order (acknowledged deny, then the allow not granted).
+fn acknowledged_workspace_without_web() -> PresetRow {
+    PresetRow {
+        description: format!(
+            "Makes changes in the project without asking. {PROTECTED_GAP} {WEB_NOT_GRANTED}"
+        ),
+        unenforced_defaults: UnenforcedDefaults::Acknowledge,
+        ..workspace()
+    }
+}
+
 /// `row` on a vendor that runs MCP tool calls without asking.
 fn with_mcp_ungated(row: PresetRow) -> PresetRow {
     PresetRow {
@@ -291,22 +315,25 @@ fn permission_presets_are_the_owner_presets_that_compile() {
             full_access(false)
         ]
     );
-    // No `plan` posture. The `workspace` rule set has the same gap as on Codex.
+    // No `plan` posture. The `workspace` rule set has the same gap as on Codex. Without a
+    // verified workspace profile Muse does not grant the workspace-write allow, so both presets
+    // say so.
     assert_eq!(
         presets("muse"),
         [
-            with_protected_gap(ask()),
-            with_protected_gap(reviewed_workspace()),
+            with_writes_not_granted(with_protected_gap(ask())),
+            with_writes_not_granted(with_protected_gap(reviewed_workspace())),
             full_access(false)
         ]
     );
     // No `ask` posture. Antigravity has no native deny for workspace writes, so `read-only` is
     // hidden. `workspace` allows the web and names no deny, so it compiles once the
-    // protected-path default is acknowledged; Antigravity does not gate MCP tool calls either.
+    // protected-path default is acknowledged. Antigravity has no web grammar, so the web allow
+    // is not granted: no web claim, and a note says so. It does not gate MCP tool calls either.
     assert_eq!(
         presets("antigravity"),
         [
-            with_mcp_ungated(with_protected_gap(workspace())),
+            with_mcp_ungated(acknowledged_workspace_without_web()),
             full_access(true)
         ]
     );
