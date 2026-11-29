@@ -1,0 +1,160 @@
+{
+  "schema_version": 3,
+  "provider_id": "fixture-extra",
+  "profile_id": "test",
+  "source": "provider_catalog",
+  "rows": [
+    {
+      "model_id": "muse-alpha-2",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "Muse Alpha (second file)",
+      "description": null,
+      "is_default": true,
+      "is_current": true,
+      "visibility": "visible",
+      "roles": [],
+      "reasoning_effort_variants": [
+        {
+          "tier": "low",
+          "description": null
+        }
+      ],
+      "context_limit": 64000,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "model_id": "muse-delta-1",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "visibility": "visible",
+      "roles": [],
+      "reasoning_effort_variants": [
+        {
+          "tier": "none",
+          "description": null
+        },
+        {
+          "tier": "ultra",
+          "description": null
+        }
+      ],
+      "context_limit": 500000,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "No model id",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "visibility": "visible",
+      "roles": [],
+      "reasoning_effort_variants": null,
+      "context_limit": 64000,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "model_id": "muse-epsilon-1",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "No visibility",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "roles": [],
+      "reasoning_effort_variants": [
+        {
+          "tier": "low",
+          "description": null
+        }
+      ],
+      "context_limit": 64000,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "model_id": "muse-beta-1",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "Muse Beta (second file)",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "visibility": "visible",
+      "roles": [],
+      "reasoning_effort_variants": [
+        {
+          "tier": "high",
+          "description": null
+        }
+      ],
+      "context_limit": 128000,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "model_id": "muse-gamma-1",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "Muse Gamma (hidden, second file)",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "visibility": "hidden",
+      "roles": [],
+      "reasoning_effort_variants": [
+        {
+          "tier": "high",
+          "description": null
+        }
+      ],
+      "context_limit": 256000,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false
+    }
+  ]
+}

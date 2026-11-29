@@ -1,0 +1,32 @@
+{
+  "models": {
+    "grok-4.7": {
+      "info": {
+        "context_window": 256000,
+        "context_windows": [256000, 500000]
+      }
+    },
+    "grok-4.7-build-fast": {
+      "info": {
+        "context_window": 256000,
+        "context_windows": [500000, 256000, 256000]
+      }
+    },
+    "grok-4.7-internal": {
+      "info": {
+        "hidden": true,
+        "context_window": 256000,
+        "context_windows": [256000, 500000]
+      }
+    },
+    "grok-4.6": {
+      "info": {
+        "hidden": false,
+        "context_window": 256000
+      }
+    },
+    "grok-4.5": {
+      "info": {}
+    }
+  }
+}

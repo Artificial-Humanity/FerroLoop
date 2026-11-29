@@ -112,6 +112,39 @@ The Hub keeps the last good answer for each vendor and returns it at once:
 The adapter reads the Hub's home: `home_override`, or else `$HOME`. A Hub with a home
 override gives the adapter no environment variables.
 
+An adapter that reads a vendor cache file (for example Grok's `~/.grok/models_cache.json`)
+uses one reader with these rules:
+
+* The reader never follows a symbolic link as the final part of the path. It refuses the link
+  with the error kind `invalid_config` and a fixed message, so the Hub serves the built-in
+  catalog. This is the Doctor's rule for files that the user owns.
+* A directory on the path can be a link. The directory that holds the file must resolve to a
+  location in the home directory. Thus a `~/.grok` link to another directory in the home is
+  read, and a `~/.grok` link to a location outside the home is refused (`invalid_config`).
+* The reader does not wait on a FIFO and does not read a device or a directory. The path must
+  be a regular file.
+* The limit is 1 MiB, the same limit as the Hub's model discovery (`MODEL_FILE_MAX_BYTES`).
+  A larger file is an `invalid_config` error.
+* `VendorCatalog::validate` refuses a control character in a model or effort id or label.
+* The error messages of the reader and of the Grok parser are fixed text with a cause, for
+  example "is not valid JSON" or "has the wrong shape". They never contain text from the file.
+
+Notes about the adapters:
+
+* Claude: the catalog is built in. No model has a `default_effort`, and this is intentional.
+  A launch sends no effort unless the user chooses one, so the CLI uses its own default.
+  The catalog does not copy the old "High — Default" label from FerroDeck. `claude-haiku-4-5`
+  offers only `low`, `medium` and `high`, because there is no evidence that it accepts `xhigh`
+  or `max`.
+* Grok: the models come from `~/.grok/models_cache.json`. A model entry that is not correct
+  (an empty or too long id, an id with a control character, too many models or windows, or a
+  window that is too large) is removed or shortened, and the other models stay. The Codex and
+  Muse cache parsers use the same rules. The Grok answer has no maximum age. When the cache
+  file is missing, the adapter gives its built-in list, and that answer has no maximum age
+  too. Thus a cache file that the Grok CLI writes later is not seen until the Hub restarts or
+  the Owner uses `?refresh=1`. The Hub will read the cache again on its own only when the Grok
+  adapter reports `reads_vendor_files() == true`. That method comes with #662.
+
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain
 file paths, so a Peer gets the error `kind` and a fixed message. An unknown vendor gets 404.
