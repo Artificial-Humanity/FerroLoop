@@ -277,18 +277,36 @@ fn compile_preset(
     policy.posture = posture;
     policy.sandbox = sandbox;
     policy.unenforced_defaults = UnenforcedDefaults::Refuse;
-    let refusal = match compile(vendor, &facts, &policy) {
+    let refused = compile(vendor, &facts, &policy);
+    settle_preset_compile(refused, &policy, |policy| {
+        let mut policy = policy.clone();
+        policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        compile(vendor, &facts, &policy)
+    })
+}
+
+/// The decision of [`compile_preset`] for a rule set, from the compile with
+/// [`UnenforcedDefaults::Refuse`] (`refused`) and, only when that is refused, the compile with
+/// [`UnenforcedDefaults::Acknowledge`] (`acknowledge`, given `policy`). A plan under `refuse` is
+/// kept as is. An acknowledged plan is kept only when every deny it leaves unenforced is a
+/// canonical default of `policy` ([`acknowledges_only_canonical_defaults`]); otherwise, or when
+/// the second compile is refused too, the first refusal stands and the preset is hidden. The
+/// compiler's acknowledge mode also accepts named denies, so this check is the only thing that
+/// keeps a named deny from being acknowledged.
+fn settle_preset_compile(
+    refused: Result<CompiledPlan, CompileRefusal>,
+    policy: &PermissionPolicy,
+    acknowledge: impl FnOnce(&PermissionPolicy) -> Result<CompiledPlan, CompileRefusal>,
+) -> Result<(CompiledPlan, UnenforcedDefaults), CompileRefusal> {
+    let refusal = match refused {
         Ok(plan) => return Ok((plan, UnenforcedDefaults::Refuse)),
         Err(refusal) => refusal,
     };
-    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
-    let Ok(plan) = compile(vendor, &facts, &policy) else {
-        return Err(refusal);
-    };
-    if acknowledges_only_canonical_defaults(&plan, &policy) {
-        Ok((plan, UnenforcedDefaults::Acknowledge))
-    } else {
-        Err(refusal)
+    match acknowledge(policy) {
+        Ok(plan) if acknowledges_only_canonical_defaults(&plan, policy) => {
+            Ok((plan, UnenforcedDefaults::Acknowledge))
+        }
+        _ => Err(refusal),
     }
 }
 
@@ -305,6 +323,36 @@ fn acknowledged_denies(plan: &CompiledPlan) -> impl Iterator<Item = Capability> 
         .iter()
         .filter(|item| item.kind == Effect::Deny)
         .map(|item| item.capability)
+}
+
+/// The capabilities whose canonical ask `plan` leaves ungated: the vendor runs them without
+/// asking. The compiler lists them whatever the unenforced-defaults choice.
+fn ungated_asks(plan: &CompiledPlan) -> impl Iterator<Item = Capability> + '_ {
+    plan.unenforced
+        .iter()
+        .filter(|item| item.kind == Effect::Ask)
+        .map(|item| item.capability)
+}
+
+/// The fixed sentence a preset's description gains for an ask on `capability` that the vendor
+/// does not gate.
+fn ungated_ask_note(capability: Capability) -> &'static str {
+    match capability {
+        Capability::FsReadWorkspace => "This vendor does not ask before reading project files.",
+        Capability::FsReadExternal => {
+            "This vendor does not ask before reading files outside the project."
+        }
+        Capability::FsWriteWorkspace => "This vendor does not ask before changing project files.",
+        Capability::FsWriteExternal => {
+            "This vendor does not ask before changing files outside the project."
+        }
+        Capability::FsWriteProtected => {
+            "This vendor does not ask before changing protected paths, such as .git."
+        }
+        Capability::ShellExec => "This vendor does not ask before shell commands.",
+        Capability::NetworkWeb => "This vendor does not ask before web access.",
+        Capability::McpToolCall => "This vendor does not ask before MCP tool calls.",
+    }
 }
 
 /// The fixed sentence an acknowledged preset's description gains for a deny on `capability`
@@ -324,23 +372,34 @@ fn unenforced_note(capability: Capability) -> &'static str {
     }
 }
 
-/// Whether `vendor` can launch a preset's posture, sandbox and rule set ([`compile_preset`]):
-/// [`PresetFit::Refused`] when it does not compile. An acknowledged preset's description names
-/// each unenforced deny ([`unenforced_note`]). A sandbox-off preset whose sandbox receipt is not
-/// exact notes that the vendor's own sandbox can stay on.
+/// Whether `vendor` can launch a preset's posture, sandbox and rule set ([`compile_preset`]),
+/// and what its description gains ([`fit_from`]).
 fn compiler_fit(
     vendor: Vendor,
     posture: Posture,
     sandbox: SandboxChoice,
     rules: Option<RulePreset>,
 ) -> PresetFit {
-    let Ok((plan, unenforced_defaults)) = compile_preset(vendor, posture, sandbox, rules) else {
+    fit_from(compile_preset(vendor, posture, sandbox, rules), sandbox)
+}
+
+/// The [`PresetFit`] of a preset compile: [`PresetFit::Refused`] when it was refused. Otherwise
+/// the description gains, in order, a fixed sentence for each acknowledged deny
+/// ([`unenforced_note`]), one for each ask the vendor does not gate ([`ungated_ask_note`],
+/// whatever the acknowledgement), and, for a sandbox-off preset whose sandbox receipt is not
+/// exact, that the vendor's own sandbox can stay on.
+fn fit_from(
+    compiled: Result<(CompiledPlan, UnenforcedDefaults), CompileRefusal>,
+    sandbox: SandboxChoice,
+) -> PresetFit {
+    let Ok((plan, unenforced_defaults)) = compiled else {
         return PresetFit::Refused;
     };
     let mut notes = Vec::new();
     if unenforced_defaults == UnenforcedDefaults::Acknowledge {
         notes.extend(acknowledged_denies(&plan).map(unenforced_note));
     }
+    notes.extend(ungated_asks(&plan).map(ungated_ask_note));
     let exact = plan
         .receipts
         .iter()
@@ -1479,6 +1538,105 @@ mod tests {
         let mut clean = plan.clone();
         clean.unenforced.clear();
         assert!(acknowledges_only_canonical_defaults(&clean, &policy));
+    }
+
+    /// A Codex plan acknowledged for the `workspace` rule set, with an extra unenforced deny on
+    /// `network_web`, which the `workspace` rules name. No real vendor emits such a plan today.
+    fn plan_with_a_named_unenforced_deny() -> (CompiledPlan, PermissionPolicy, CompiledPlan) {
+        let (plan, choice) = compile_preset(
+            Vendor::Codex,
+            Posture::Auto,
+            SandboxChoice::VendorDefault,
+            Some(RulePreset::Workspace),
+        )
+        .unwrap();
+        assert_eq!(choice, UnenforcedDefaults::Acknowledge);
+        let mut named = plan.clone();
+        named.unenforced.push(fl_core::permissions::UnenforcedItem {
+            capability: Capability::NetworkWeb,
+            vendor: Vendor::Codex,
+            kind: Effect::Deny,
+        });
+        (plan, RulePreset::Workspace.policy(), named)
+    }
+
+    /// The whole decision of `compile_preset`: a plan under `refuse` is kept with no
+    /// acknowledgement and the acknowledge compile does not run; an acknowledged plan with only
+    /// canonical-default denies is kept; one with a named deny, or a refused acknowledge compile,
+    /// leaves the first refusal standing.
+    #[test]
+    fn settle_preset_compile_keeps_the_refusal_for_a_named_deny() {
+        let (canonical, policy, named) = plan_with_a_named_unenforced_deny();
+        let refusal = CompileRefusal::InvalidFacts("first refusal".into());
+        assert_eq!(
+            settle_preset_compile(Ok(canonical.clone()), &policy, |_| panic!("not called")),
+            Ok((canonical.clone(), UnenforcedDefaults::Refuse))
+        );
+        assert_eq!(
+            settle_preset_compile(Err(refusal.clone()), &policy, |_| Ok(canonical.clone())),
+            Ok((canonical.clone(), UnenforcedDefaults::Acknowledge))
+        );
+        assert_eq!(
+            settle_preset_compile(Err(refusal.clone()), &policy, |_| Ok(named.clone())),
+            Err(refusal.clone())
+        );
+        assert_eq!(
+            settle_preset_compile(Err(refusal.clone()), &policy, |_| Err(
+                CompileRefusal::InvalidFacts("second refusal".into())
+            )),
+            Err(refusal.clone())
+        );
+        // Through the preset builder: the preset whose acknowledged plan has a named deny is
+        // hidden; the one with only canonical-default denies is offered with the acknowledgement.
+        let modes = [mode(Posture::Auto, true), mode(Posture::Ask, false)];
+        let presets = presets_from(&modes, AutoApproval::Native, |posture, sandbox, _| {
+            let plan = if posture == Posture::Auto {
+                named.clone()
+            } else {
+                canonical.clone()
+            };
+            fit_from(
+                settle_preset_compile(Err(refusal.clone()), &policy, |_| Ok(plan)),
+                sandbox,
+            )
+        });
+        assert_eq!(ids_and_defaults(&presets), [("ask", false)]);
+        assert_eq!(
+            presets[0].unenforced_defaults,
+            UnenforcedDefaults::Acknowledge
+        );
+    }
+
+    /// Every ask the vendor does not gate adds a fixed note, with or without the
+    /// acknowledgement, after the acknowledged-deny notes.
+    #[test]
+    fn ungated_asks_add_a_note_whatever_the_acknowledgement() {
+        let (canonical, _, _) = plan_with_a_named_unenforced_deny();
+        let notes = |choice| match fit_from(
+            Ok((canonical.clone(), choice)),
+            SandboxChoice::VendorDefault,
+        ) {
+            PresetFit::Offered { notes, .. } => notes,
+            PresetFit::Refused => panic!("refused"),
+        };
+        assert_eq!(
+            notes(UnenforcedDefaults::Acknowledge),
+            [
+                "This vendor cannot block writes to protected paths, such as .git.",
+                "This vendor does not ask before MCP tool calls."
+            ]
+        );
+        assert_eq!(
+            notes(UnenforcedDefaults::Refuse),
+            ["This vendor does not ask before MCP tool calls."]
+        );
+        assert_eq!(
+            fit_from(
+                Err(CompileRefusal::InvalidFacts(String::new())),
+                SandboxChoice::Off
+            ),
+            PresetFit::Refused
+        );
     }
 
     /// Advanced only: when full access would be the only preset, none is offered.

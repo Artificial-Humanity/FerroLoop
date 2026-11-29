@@ -179,6 +179,7 @@ fn presets(vendor: &str) -> Vec<PresetRow> {
 }
 
 const PROTECTED_GAP: &str = "This vendor cannot block writes to protected paths, such as .git.";
+const MCP_UNGATED: &str = "This vendor does not ask before MCP tool calls.";
 
 fn read_only() -> PresetRow {
     PresetRow {
@@ -240,6 +241,14 @@ fn with_protected_gap(row: PresetRow) -> PresetRow {
     }
 }
 
+/// `row` on a vendor that runs MCP tool calls without asking.
+fn with_mcp_ungated(row: PresetRow) -> PresetRow {
+    PresetRow {
+        description: format!("{} {MCP_UNGATED}", row.description),
+        ..row
+    }
+}
+
 fn full_access(sandbox_stays: bool) -> PresetRow {
     let description = if sandbox_stays {
         "No limits. Can change any file and run any command. The vendor's own sandbox, if any, \
@@ -271,11 +280,12 @@ fn permission_presets_are_the_owner_presets_that_compile() {
     assert_eq!(presets("claude"), all);
     assert_eq!(presets("grok"), all);
     // No `ask` posture. `workspace` leaves protected paths writable, which Codex cannot block.
+    // Codex does not gate MCP tool calls, so every rule-set preset says so.
     assert_eq!(
         presets("codex"),
         [
-            read_only(),
-            with_protected_gap(reviewed_workspace()),
+            with_mcp_ungated(read_only()),
+            with_mcp_ungated(with_protected_gap(reviewed_workspace())),
             full_access(false)
         ]
     );

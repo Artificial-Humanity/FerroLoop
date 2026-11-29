@@ -294,6 +294,12 @@ such capability. For `fs_write_protected` the sentence is "This vendor cannot bl
 protected paths, such as .git." A preset that compiles with `refuse` always has `refuse`. A
 preset that is refused for any other reason is hidden for that vendor.
 
+Separately from the acknowledgement, the description gets one fixed sentence for each canonical
+ask that the compiled plan lists as not gated by the vendor, that is, an action the vendor runs
+without asking. For `mcp_tool_call` the sentence is "This vendor does not ask before MCP tool
+calls." Today only Codex has one: it does not gate MCP tool calls, so its Read only and Work in
+the project presets say so.
+
 When the compiled plan shows that the vendor cannot turn its own sandbox off for Full access,
 the description says so. On a vendor whose automatic approval at `auto` is the vendor's
 automatic reviewer, Work in the project says that a reviewer approves each action. When the
@@ -310,7 +316,7 @@ Today the presets are:
 | --- | --- | --- |
 | Claude | all four (default: Work in the project) | |
 | Grok | all four (default: Work in the project) | |
-| Codex | Read only; Work in the project (default, acknowledged); Full access | Ask before changes: no `ask` posture |
+| Codex | Read only (notes ungated MCP tool calls); Work in the project (default, acknowledged, notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
 | Muse | Ask before changes (acknowledged); Work in the project (default, acknowledged); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
 | Antigravity | none (advanced only) | Ask before changes: no `ask` posture. Read only and Work in the project: the rule sets name denies (workspace writes for `read-only`, the web for `workspace`) that Antigravity has no native deny for; the compiler refuses them outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so they never reach the acknowledgement. Only Full access compiles, so no preset is offered |
 | `local` | none | no permission compiler, so no rule set can apply |
@@ -320,7 +326,8 @@ canonical default deny of `fs_write_protected`, which the vendor cannot enforce 
 writable sandbox.
 
 `VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
-with the `bypass` posture or the sandbox off does not need a confirm step or is the default.
+with the `bypass` posture or the sandbox off does not need a confirm step or is the default, or
+where a preset acknowledges unenforced defaults without a rule set or under `bypass`.
 
 A launch that uses a preset must send the preset's posture, sandbox, rule set and
 `unenforced_defaults`. The launch today sends the posture only, with the vendor's default

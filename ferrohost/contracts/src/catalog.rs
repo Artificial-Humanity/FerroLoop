@@ -385,6 +385,11 @@ pub enum CatalogError {
          cannot be the default"
     )]
     UnrestrictedDefaultPreset { preset: String },
+    #[error(
+        "permission preset `{preset}` acknowledges unenforced defaults without a rule set or \
+         under the bypass posture"
+    )]
+    MisplacedAcknowledgement { preset: String },
 }
 
 impl VendorCatalog {
@@ -399,7 +404,8 @@ impl VendorCatalog {
     /// preset labels are nonblank, preset labels and descriptions have no control characters,
     /// at most one preset is the default, each preset's posture is one of
     /// `permission_modes` (so the presets and the posture list agree), a preset with the bypass
-    /// posture or the sandbox off asks for confirmation and is not the default, each
+    /// posture or the sandbox off asks for confirmation and is not the default, a preset that
+    /// acknowledges unenforced defaults has a rule set and is not under the bypass posture, each
     /// [`Provenance`] has no `observed_at` before the Unix epoch and no millisecond value above
     /// [`MAX_JSON_SAFE_INTEGER`], and the catalog is within the size limits in the module
     /// documentation.
@@ -526,6 +532,13 @@ impl VendorCatalog {
                 if preset.is_default {
                     return Err(CatalogError::UnrestrictedDefaultPreset { preset: name() });
                 }
+            }
+            // Canonical defaults come from a rule set, and bypass applies none: there is nothing
+            // to acknowledge.
+            if preset.unenforced_defaults == UnenforcedDefaults::Acknowledge
+                && (preset.rules.is_none() || preset.posture == Posture::Bypass)
+            {
+                return Err(CatalogError::MisplacedAcknowledgement { preset: name() });
             }
         }
         if self

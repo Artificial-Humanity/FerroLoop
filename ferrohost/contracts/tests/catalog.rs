@@ -1103,6 +1103,53 @@ fn validate_guards_unrestricted_presets() {
     );
 }
 
+/// Acknowledging unenforced defaults needs a rule set and a posture that applies defaults.
+#[test]
+fn validate_refuses_a_misplaced_acknowledgement() {
+    // Pass: `careful` acknowledges with a rule set under `ask`.
+    assert_eq!(
+        catalog().permission_presets[0].unenforced_defaults,
+        UnenforcedDefaults::Acknowledge
+    );
+    assert_eq!(catalog().validate(), Ok(()));
+    // No rule set.
+    assert_eq!(
+        invalid(|c| c.permission_presets[0].rules = None),
+        CatalogError::MisplacedAcknowledgement {
+            preset: "careful".into()
+        }
+    );
+    // The bypass posture, with a rule set (confirmed and not the default, so only this fails).
+    let mut value = catalog();
+    value.permission_modes.push(PermissionModeOption {
+        posture: Posture::Bypass,
+        is_default: false,
+    });
+    let mut full = preset("full", Posture::Bypass);
+    full.rules = Some(RulePreset::Workspace);
+    full.requires_confirmation = true;
+    full.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    value.permission_presets.push(full.clone());
+    assert_eq!(
+        value.validate(),
+        Err(CatalogError::MisplacedAcknowledgement {
+            preset: "full".into()
+        })
+    );
+    // The same preset without the acknowledgement passes.
+    value
+        .permission_presets
+        .last_mut()
+        .unwrap()
+        .unenforced_defaults = UnenforcedDefaults::Refuse;
+    assert_eq!(value.validate(), Ok(()));
+    assert_eq!(
+        CatalogError::MisplacedAcknowledgement { preset: "p".into() }.to_string(),
+        "permission preset `p` acknowledges unenforced defaults without a rule set or under the \
+         bypass posture"
+    );
+}
+
 #[test]
 fn validate_requires_preset_postures_to_be_listed() {
     assert_eq!(
