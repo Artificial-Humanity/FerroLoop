@@ -2081,6 +2081,81 @@ mod tests {
         }
     }
 
+    /// `fl-vendor-adapters` keeps its own copies of the local engine launch rules (it does not
+    /// depend on `fl-wire`). The `local` catalog offers a model id only when a launch passes it
+    /// on unchanged, so `launchable` must hold exactly when the launch adapter's
+    /// `normalize_model` keeps the id; and the catalog must read the Lemonade address from the
+    /// settings and defaults the launch uses.
+    #[test]
+    fn composed_vendor_local_catalog_copies_match_the_wire_launch_rules() {
+        use fl_vendor_adapters::local_wire_copies::{lemonade, ollama};
+        use fl_wire::vendor_adapter::{
+            LEMONADE_DEFAULT_CLI_MODEL, LEMONADE_DEFAULT_HOST, LEMONADE_DEFAULT_PORT,
+            LEMONADE_HOST_VARS, LEMONADE_PORT_VARS, LemonadeCliAdapter, OLLAMA_DEFAULT_CLI_MODEL,
+            OllamaCliAdapter, VendorCliAdapter,
+        };
+
+        let long = "m".repeat(64);
+        let too_long = "m".repeat(65);
+        let samples = [
+            "",
+            " ",
+            "llama3.2",
+            "llama3.2:latest",
+            "hf.co/org/model:Q4_K_M",
+            "Qwen3-8B-GGUF",
+            "qwen3.5_9b",
+            "7b",
+            "0x",
+            "user.model:Q4",
+            "org/model",
+            "opus[1m]",
+            "Qwen3-8B-GGUF[1m]",
+            "model[200k]",
+            "[1m]",
+            "-rm",
+            ".hidden",
+            "_x",
+            ":x",
+            "/x",
+            " llama3.2",
+            "llama3.2 ",
+            "a b",
+            "a+b",
+            "a@b",
+            "a\\b",
+            "a\nb",
+            "höst",
+            long.as_str(),
+            too_long.as_str(),
+            LEMONADE_DEFAULT_CLI_MODEL,
+            OLLAMA_DEFAULT_CLI_MODEL,
+        ];
+        for name in samples {
+            let kept = |adapter: &dyn VendorCliAdapter| {
+                adapter.normalize_model(Some(name)).as_deref() == Some(name)
+            };
+            assert_eq!(
+                ollama::launchable(name),
+                kept(&OllamaCliAdapter),
+                "{name:?}"
+            );
+            assert_eq!(
+                lemonade::launchable(name),
+                kept(&LemonadeCliAdapter),
+                "{name:?}"
+            );
+        }
+
+        assert_eq!(lemonade::HOST_VARS, LEMONADE_HOST_VARS);
+        assert_eq!(lemonade::PORT_VARS, LEMONADE_PORT_VARS);
+        assert_eq!(lemonade::DEFAULT_HOST, LEMONADE_DEFAULT_HOST);
+        assert_eq!(lemonade::DEFAULT_PORT, LEMONADE_DEFAULT_PORT);
+        // `fl-wire` does not read these: the `ollama` CLI does. Pinned to Ollama's own values.
+        assert_eq!(ollama::HOST_VAR, "OLLAMA_HOST");
+        assert_eq!(ollama::DEFAULT_PORT, 11434);
+    }
+
     #[cfg(unix)]
     #[test]
     fn runtime_version_probes_use_composed_startup_update_controls() {

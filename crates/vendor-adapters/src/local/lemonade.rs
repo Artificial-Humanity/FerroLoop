@@ -9,6 +9,7 @@
 //! catalog does not either.
 
 use std::collections::BTreeSet;
+use std::net::Ipv6Addr;
 
 use fl_core::vendor_adapter::CatalogContext;
 use serde_json::Value;
@@ -27,13 +28,16 @@ pub(super) const LABEL: &str = "Lemonade";
 pub(super) const MODELS_PATH: &str = "/v1/models";
 
 /// The host settings, in the order the launch reads them.
-pub(super) const HOST_VARS: [&str; 2] = ["FL_LEMONADE_HOST", "LEMONADE_HOST"];
+pub const HOST_VARS: [&str; 2] = ["FL_LEMONADE_HOST", "LEMONADE_HOST"];
 
 /// The port settings, in the order the launch reads them.
-pub(super) const PORT_VARS: [&str; 2] = ["FL_LEMONADE_PORT", "LEMONADE_PORT"];
+pub const PORT_VARS: [&str; 2] = ["FL_LEMONADE_PORT", "LEMONADE_PORT"];
 
-const DEFAULT_HOST: &str = "127.0.0.1";
-const DEFAULT_PORT: u16 = 13305;
+/// The host when no host setting is set, as the launch.
+pub const DEFAULT_HOST: &str = "127.0.0.1";
+
+/// The port when no port setting is set, as the launch.
+pub const DEFAULT_PORT: u16 = 13305;
 
 /// Lemonade labels of models that do not chat (image, speech, 3D, embedding and reranking
 /// models). A model with one of these labels and no `chat` label is left out: a coding session
@@ -56,13 +60,22 @@ const NON_CHAT_LABELS: [&str; 10] = [
 pub(super) fn endpoint(cx: &CatalogContext<'_>) -> Result<BaseUrl, &'static str> {
     let host = match setting(cx, &HOST_VARS) {
         None => DEFAULT_HOST.to_owned(),
-        Some((var, text)) => parse_host(&text).ok_or(var)?,
+        Some((var, text)) => parse_lemonade_host(&text).ok_or(var)?,
     };
     let port = match setting(cx, &PORT_VARS) {
         None => DEFAULT_PORT,
         Some((var, text)) => parse_port(&text).ok_or(var)?,
     };
     Ok(BaseUrl::http(host, port))
+}
+
+/// A host setting: what [`parse_host`] accepts, or a bare IPv6 address (`::1`), which the
+/// launch passes to `lemonade --host` as it is and the URL needs in brackets.
+fn parse_lemonade_host(text: &str) -> Option<String> {
+    match text.parse::<Ipv6Addr>() {
+        Ok(_) => parse_host(&format!("[{text}]")),
+        Err(_) => parse_host(text),
+    }
 }
 
 /// The first of `vars` that is set, valid UTF-8 and not blank, trimmed.
@@ -105,7 +118,7 @@ fn hidden(row: &Value) -> bool {
 /// Whether `LemonadeCliAdapter::normalize_model` (`fl-wire`) passes `id` to `lemonade chat`
 /// unchanged: a plain model id, `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`. Any other id launches
 /// Lemonade's default model instead, so the catalog does not offer it.
-pub(super) fn launchable(id: &str) -> bool {
+pub fn launchable(id: &str) -> bool {
     id.len() <= 64
         && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && id
@@ -155,10 +168,26 @@ mod tests {
             .unwrap(),
             "http://127.0.0.1:8097/v1/models"
         );
-        assert_eq!(
-            endpoint_with(&[("FL_LEMONADE_HOST", "http://gpu-box")]),
-            Err("FL_LEMONADE_HOST")
-        );
+        // A bare IPv6 address, as `lemonade --host` takes it, is put in brackets.
+        for (host, url) in [
+            ("::1", "http://[::1]:13305/v1/models"),
+            ("[::1]", "http://[::1]:13305/v1/models"),
+            ("::", "http://[::1]:13305/v1/models"),
+            ("fe80::1", "http://[fe80::1]:13305/v1/models"),
+        ] {
+            assert_eq!(
+                endpoint_with(&[("LEMONADE_HOST", host)]).as_deref(),
+                Ok(url),
+                "{host}"
+            );
+        }
+        for bad in ["http://gpu-box", "::1:13305", "[[::1]]", "::g"] {
+            assert_eq!(
+                endpoint_with(&[("FL_LEMONADE_HOST", bad)]),
+                Err("FL_LEMONADE_HOST"),
+                "{bad}"
+            );
+        }
         assert_eq!(
             endpoint_with(&[("LEMONADE_PORT", "eighty")]),
             Err("LEMONADE_PORT")

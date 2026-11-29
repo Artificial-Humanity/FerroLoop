@@ -54,8 +54,8 @@
 //! the catalog offers only `auto`.
 
 mod http;
-mod lemonade;
-mod ollama;
+pub(crate) mod lemonade;
+pub(crate) mod ollama;
 
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};

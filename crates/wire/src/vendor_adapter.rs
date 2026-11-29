@@ -282,6 +282,20 @@ const MUSE_MODEL_ALIASES: [(&str, &str); 3] = [
 /// Default model used when launching `lemonade chat` without an explicit model.
 pub const LEMONADE_DEFAULT_CLI_MODEL: &str = "Gemma-4-26B-A4B-it-GGUF";
 
+/// The settings `LemonadeCliAdapter` reads for `lemonade --host`, in order; a blank one is
+/// skipped. The `local` catalog in `fl-vendor-adapters` keeps a copy (checked in `fl-cli`).
+pub const LEMONADE_HOST_VARS: [&str; 2] = ["FL_LEMONADE_HOST", "LEMONADE_HOST"];
+
+/// The settings `LemonadeCliAdapter` reads for `lemonade --port`, in order; a blank one is
+/// skipped.
+pub const LEMONADE_PORT_VARS: [&str; 2] = ["FL_LEMONADE_PORT", "LEMONADE_PORT"];
+
+/// The `lemonade --host` value when no host setting is set.
+pub const LEMONADE_DEFAULT_HOST: &str = "127.0.0.1";
+
+/// The `lemonade --port` value when no port setting is set.
+pub const LEMONADE_DEFAULT_PORT: u16 = 13305;
+
 /// Default model used when launching `ollama run` without an explicit model.
 pub const OLLAMA_DEFAULT_CLI_MODEL: &str = "llama3.2";
 
@@ -1143,24 +1157,14 @@ impl VendorCliAdapter for LemonadeCliAdapter {
     ) -> Result<LaunchSpec, String> {
         let perms =
             self.check_posture_with_auto_approval(options.posture, options.auto_approval)?;
-        let host = std::env::var("FL_LEMONADE_HOST")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("LEMONADE_HOST")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .unwrap_or_else(|| "127.0.0.1".to_string());
-        let port = std::env::var("FL_LEMONADE_PORT")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("LEMONADE_PORT")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .unwrap_or_else(|| "13305".to_string());
+        let first_set = |vars: [&str; 2]| {
+            vars.into_iter()
+                .find_map(|var| std::env::var(var).ok().filter(|s| !s.trim().is_empty()))
+        };
+        let host =
+            first_set(LEMONADE_HOST_VARS).unwrap_or_else(|| LEMONADE_DEFAULT_HOST.to_string());
+        let port =
+            first_set(LEMONADE_PORT_VARS).unwrap_or_else(|| LEMONADE_DEFAULT_PORT.to_string());
         let mut argv = vec![
             self.resolve_binary(home),
             "--no-discovery".to_string(),

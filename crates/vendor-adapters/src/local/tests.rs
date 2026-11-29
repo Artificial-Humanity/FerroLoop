@@ -14,10 +14,11 @@ use super::*;
 type Reply = Vec<(Duration, Vec<u8>)>;
 
 /// A test engine. It answers every request with `reply(request line)`, one at a time, and keeps
-/// the request lines.
+/// the request lines and the header lines (lowercase).
 struct TestEngine {
     port: u16,
     requests: Arc<Mutex<Vec<String>>>,
+    headers: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 impl TestEngine {
@@ -26,6 +27,8 @@ impl TestEngine {
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
+        let headers = Arc::new(Mutex::new(Vec::new()));
+        let seen_headers = Arc::clone(&headers);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
@@ -38,12 +41,15 @@ impl TestEngine {
                     continue;
                 }
                 // Read the rest of the request head.
+                let mut head = Vec::new();
                 let mut line = String::new();
                 while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    head.push(line.trim_end().to_ascii_lowercase());
                     line.clear();
                 }
                 let request_line = request_line.trim_end().to_owned();
                 seen.lock().unwrap().push(request_line.clone());
+                seen_headers.lock().unwrap().push(head);
                 for (delay, bytes) in reply(&request_line) {
                     thread::sleep(delay);
                     if stream.write_all(&bytes).is_err() {
@@ -52,7 +58,11 @@ impl TestEngine {
                 }
             }
         });
-        Self { port, requests }
+        Self {
+            port,
+            requests,
+            headers,
+        }
     }
 
     /// An engine that answers 200 with `body`.
@@ -63,6 +73,11 @@ impl TestEngine {
 
     fn requests(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// The header lines of each request, lowercase.
+    fn headers(&self) -> Vec<Vec<String>> {
+        self.headers.lock().unwrap().clone()
     }
 }
 
@@ -313,6 +328,81 @@ fn an_answer_larger_than_1_mib_is_refused() {
         ids(&catalog_with(&env, far()).unwrap()),
         ["ollama:llama3.2:latest", "ollama:qwen3:8b"]
     );
+}
+
+/// A compressed answer is capped after decoding: a small gzip body that expands far past 1 MiB
+/// is refused quickly, and decoding stops at the cap. The body ends with bytes that are not
+/// gzip, which fail the read if the decoder reaches them: so `TooLarge` (not "unreachable")
+/// shows that the rest of the body was never decoded or held.
+#[test]
+fn a_compressed_answer_is_capped_after_decoding() {
+    use flate2::{Compression, write::GzEncoder};
+
+    // A valid answer and 256 MiB of spaces, in gzip members of 1 MiB (a gzip body may hold
+    // several members, one after another): about 256 KiB on the wire. Then a broken member.
+    let gzip_member = |bytes: &[u8]| {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    };
+    let spaces = gzip_member(&vec![b' '; 1024 * 1024]);
+    let mut gzip = gzip_member(OLLAMA_TAGS.as_bytes());
+    for _ in 0..256 {
+        gzip.extend_from_slice(&spaces);
+    }
+    gzip.extend_from_slice(b"not gzip");
+    assert!(gzip.len() < 1024 * 1024, "{}", gzip.len());
+    let bomb = TestEngine::start(move |_| {
+        vec![(
+            Duration::ZERO,
+            response("200 OK", "Content-Encoding: gzip\r\n", &gzip),
+        )]
+    });
+    let env = engines_at(bomb.port, closed_port());
+    let started = Instant::now();
+    let error = catalog_with(&env, far()).unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        reason(&error),
+        "the Ollama engine answered with more than 1 MiB"
+    );
+
+    // A small compressed answer is still read.
+    let small = gzip_member(OLLAMA_TAGS.as_bytes());
+    let compressing = TestEngine::start(move |_| {
+        vec![(
+            Duration::ZERO,
+            response("200 OK", "Content-Encoding: gzip\r\n", &small),
+        )]
+    });
+    let env = engines_at(compressing.port, closed_port());
+    assert_eq!(
+        ids(&catalog_with(&env, far()).unwrap()),
+        ["ollama:llama3.2:latest", "ollama:qwen3:8b"]
+    );
+}
+
+/// Each request asks for an uncompressed answer (`accept-encoding: identity`), from both
+/// engines.
+#[test]
+fn requests_ask_for_an_uncompressed_answer() {
+    let ollama = TestEngine::json(OLLAMA_TAGS);
+    let lemonade = TestEngine::json(LEMONADE_MODELS);
+    let env = engines_at(ollama.port, lemonade.port);
+    catalog_with(&env, far()).unwrap();
+    for engine in [&ollama, &lemonade] {
+        let headers = engine.headers();
+        assert_eq!(headers.len(), 1);
+        let encodings: Vec<&String> = headers[0]
+            .iter()
+            .filter(|line| line.starts_with("accept-encoding:"))
+            .collect();
+        assert_eq!(encodings, ["accept-encoding: identity"]);
+    }
 }
 
 /// A redirect is never followed, also to another loopback port: the request never leaves the
