@@ -886,7 +886,12 @@ export class HubApiClient {
   private memoryToken: string | null = null;
   /** This instance's id, unique in the page; part of its principal key. */
   private readonly clientId: number;
-  /** Goes up by one each time this client's token changes; part of its principal key. */
+  /**
+   * The token this client last saw, through `getPrincipalKey()` or its own `setToken()`. Only
+   * this instance holds it, as it holds `memoryToken`; nothing at module level keeps a token.
+   */
+  private lastSeenToken: string | null = null;
+  /** Goes up by one each time this client sees a different token; part of its principal key. */
   private tokenGeneration = 0;
 
   constructor(options: HubApiClientOptions = {}) {
@@ -915,20 +920,21 @@ export class HubApiClient {
   }
 
   public getToken(): string | null {
-    if (this.memoryToken !== null) return this.memoryToken;
-    const stored = this.readStoredToken();
-    if (stored !== null) {
-      // Another writer stored a token after this client had none. Take it as this client's
-      // current token, as the constructor does, so the principal key changes with it.
-      this.memoryToken = stored;
+    return this.memoryToken ?? this.readStoredToken();
+  }
+
+  /** Record `token` as the one this client sends now; a different token starts a new generation. */
+  private observeToken(token: string | null): void {
+    if (token !== this.lastSeenToken) {
+      this.lastSeenToken = token;
       this.tokenGeneration += 1;
     }
-    return stored;
   }
 
   /**
    * An opaque key for the credential this client sends now: `anonymous` without a token, else
-   * `client-<id>:gen-<n>`. It changes when this client's token changes, stays the same when the
+   * `client-<id>:gen-<n>`. It reads the token as `getToken()` does, so a token that another client
+   * stored or removed shows here too. It changes when the token changes, stays the same when the
    * same token is set again, and is never the token or derived from it. Cache answers that depend
    * on the principal under it.
    *
@@ -937,7 +943,9 @@ export class HubApiClient {
    * correctness.
    */
   public getPrincipalKey(): string {
-    if (this.getToken() === null) return "anonymous";
+    const token = this.getToken();
+    this.observeToken(token);
+    if (token === null) return "anonymous";
     return `client-${this.clientId}:gen-${this.tokenGeneration}`;
   }
 
@@ -956,8 +964,13 @@ export class HubApiClient {
     } catch {
       // Ignore storage errors.
     }
-    if (this.getToken() !== before) {
-      this.tokenGeneration += 1;
+    // The key follows the token this client sends now. If removing the stored token failed, that
+    // is still the stored token, so the key and the listeners see no change.
+    const after = this.getToken();
+    if (after !== before) {
+      // Seen here too, so a logout and a login of the same token between two key reads still
+      // gives a new key.
+      this.observeToken(after);
       // The token is already stored: a listener that throws must not fail the login or logout
       // that called this, nor stop the listeners after it.
       for (const listener of [...tokenListeners]) {

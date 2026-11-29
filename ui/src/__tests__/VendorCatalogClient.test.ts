@@ -460,6 +460,79 @@ describe("principal key and token change notification", () => {
     client.setToken(null);
   });
 
+  it("follows a token another client stores or removes, from a client made while logged out", () => {
+    const storageKey = `principal-key-test-${++storageSeq}`;
+    const make = () =>
+      new HubApiClient({
+        baseUrl: "http://hub.test",
+        fetchImpl: vi.fn() as unknown as typeof fetch,
+        storageKey,
+      });
+    const a = make();
+    const b = make();
+    expect(b.getToken()).toBeNull();
+    expect(b.getPrincipalKey()).toBe("anonymous");
+
+    a.setToken("peer-token");
+    expect(b.getToken()).toBe("peer-token");
+    const loggedIn = b.getPrincipalKey();
+    expect(loggedIn).toMatch(KEY_FORMAT);
+
+    // Logout through the other client: B must not keep sending the revoked token.
+    a.setToken(null);
+    expect(b.getToken()).toBeNull();
+    expect(b.getPrincipalKey()).toBe("anonymous");
+
+    a.setToken("owner-token");
+    expect(b.getToken()).toBe("owner-token");
+    const relogged = b.getPrincipalKey();
+    expect(relogged).toMatch(KEY_FORMAT);
+    expect(relogged).not.toBe(loggedIn);
+    a.setToken(null);
+  });
+
+  it("reads the token without side effects: each call shows what storage holds now", () => {
+    const client = freshClient();
+    const storageKey = `principal-key-test-${storageSeq}`;
+    expect(client.getToken()).toBeNull();
+    window.localStorage.setItem(storageKey, "peer-token");
+    expect(client.getToken()).toBe("peer-token");
+    expect(client.getToken()).toBe("peer-token");
+    window.localStorage.setItem(storageKey, "  owner-token  ");
+    expect(client.getToken()).toBe("owner-token");
+    window.localStorage.removeItem(storageKey);
+    expect(client.getToken()).toBeNull();
+    window.localStorage.setItem(storageKey, "   ");
+    expect(client.getToken()).toBeNull();
+    window.localStorage.removeItem(storageKey);
+  });
+
+  it("keeps the key when a failed removeItem leaves the stored token in place", () => {
+    const client = freshClient();
+    const storageKey = `principal-key-test-${storageSeq}`;
+    client.setToken("peer-token");
+    const before = client.getPrincipalKey();
+    const listener = vi.fn();
+    const unsubscribe = subscribeToTokenChanges(listener);
+    const remove = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    try {
+      expect(() => client.setToken(null)).not.toThrow();
+      // As on main: the stored token is still what this client sends, so the key and the
+      // listeners see no change. The key changes only when the token it sends changes.
+      expect(client.getToken()).toBe("peer-token");
+      expect(client.getPrincipalKey()).toBe(before);
+      expect(listener).not.toHaveBeenCalled();
+    } finally {
+      remove.mockRestore();
+      unsubscribe();
+    }
+    client.setToken(null);
+    expect(window.localStorage.getItem(storageKey)).toBeNull();
+    expect(client.getPrincipalKey()).toBe("anonymous");
+  });
+
   it("stores the token and runs later listeners when a listener throws", () => {
     const client = freshClient();
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});

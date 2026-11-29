@@ -253,6 +253,42 @@ describe("cache identity", () => {
     expect(vendorCacheSize().catalogs).toBe(0);
   });
 
+  it("refetches with its own default client after another client logs in, out and in again", async () => {
+    const label = (auth: string | null) =>
+      auth === "Bearer owner-token"
+        ? "Owner view"
+        : auth === "Bearer peer-token"
+          ? "Peer view"
+          : "Anonymous view";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const auth = new Headers(init?.headers).get("Authorization");
+      const vendors = [{ id: "quillmoor", label: label(auth), colour: "teal", capabilities: [] }];
+      return new Response(JSON.stringify({ vendors }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const auths = () =>
+      fetchSpy.mock.calls.map(([, init]) => new Headers(init?.headers).get("Authorization"));
+    // The hook makes its own client while logged out; the login page uses another one. Both use
+    // the default storage key.
+    const { result } = renderHook(() => useVendors());
+    await waitFor(() => expect(result.current.vendors[0]?.label).toBe("Anonymous view"));
+    const other = new HubApiClient({ fetchImpl: vi.fn() as unknown as typeof fetch });
+
+    act(() => other.setToken("owner-token"));
+    await waitFor(() => expect(result.current.vendors[0]?.label).toBe("Owner view"));
+
+    act(() => other.setToken(null));
+    await waitFor(() => expect(result.current.vendors[0]?.label).toBe("Anonymous view"));
+
+    act(() => other.setToken("peer-token"));
+    await waitFor(() => expect(result.current.vendors[0]?.label).toBe("Peer view"));
+    expect(auths()).toEqual([null, "Bearer owner-token", null, "Bearer peer-token"]);
+    act(() => other.setToken(null));
+    await waitFor(() => expect(result.current.vendors[0]?.label).toBe("Anonymous view"));
+  });
+
   it("does not share answers between two clients with different tokens", async () => {
     const peer = hub((_, auth) => ({ status: 200, body: catalogFor(auth) }), { token: "peer-token" });
     const owner = hub((_, auth) => ({ status: 200, body: catalogFor(auth) }), {
