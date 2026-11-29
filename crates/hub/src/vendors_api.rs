@@ -1,0 +1,543 @@
+//! `GET /api/v1/vendors` and `GET /api/v1/vendors/{id}/catalog`: what each vendor offers, from
+//! the [`Catalog`] contract (#635, FerroHost phase 2).
+//!
+//! The vendors are the adapters in the [`CatalogRegistry`] that the composition root (`fl-cli`)
+//! installs with [`set_global_catalog_adapters`]. This module knows no vendor by name: a vendor
+//! is an opaque id plus the answers of its adapter.
+//!
+//! # `GET /api/v1/vendors`
+//!
+//! `{"vendors":[{"id","label","colour","capabilities":[...]}]}`, ordered by id. The Hub
+//! computes `capabilities` from the registries that hold the id, in this order: `catalog`
+//! (always), `doctor` (the version registry) and `launch` (the host or CLI adapter registry).
+//!
+//! # `GET /api/v1/vendors/{id}/catalog[?refresh=1]`
+//!
+//! The [`VendorCatalog`] JSON as the contract serializes it (`models`, `models_source`,
+//! `permission_modes`, `permission_source`), plus three fields: `vendor` (the canonical id),
+//! `stale` and `error` (`null`, or `{"kind","message"}` when the last adapter call failed).
+//!
+//! Each vendor has one cache entry in [`CatalogCache`]:
+//!
+//! * A request gets the last good answer at once. When that answer is past its maximum age, a
+//!   background refresh starts and the answer is `stale`.
+//! * With no answer yet, a request waits at most [`REQUEST_WAIT`] for the adapter. After that it
+//!   gets the adapter's built-in catalog with `stale: true`, and the refresh continues.
+//! * One adapter call at a time for each vendor (single flight). Adapter calls run on their own
+//!   thread, never on the request thread.
+//! * After a failed call, no call for that vendor for [`ERROR_BACKOFF`]; then the next request
+//!   starts one, also when a last good answer is still valid. After a good call, no
+//!   call for [`MIN_REFRESH_INTERVAL`], so an answer that is already old does not cause a call
+//!   on each request.
+//! * Every adapter answer must pass [`VendorCatalog::validate`]. An answer that fails is an
+//!   adapter error. A built-in catalog that fails is a programming error: that vendor's
+//!   endpoint returns 500.
+//!
+//! Any authenticated caller may read. `?refresh=1` forces an adapter call (still single flight)
+//! and is Owner only. An adapter error message can name files, so a Peer gets only the error
+//! kind and a fixed message.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use fl_core::VendorAdapterError;
+use fl_core::vendor_adapter::{
+    Catalog, CatalogContext, CatalogError, CatalogRegistry, Provenance, VendorCatalog,
+};
+use serde_json::{Value, json};
+
+use crate::auth::HubAuthority;
+use crate::{HttpRequest, HttpResponse, HubState};
+
+const ROUTE: &str = "/api/v1/vendors";
+
+/// The longest a request waits for an adapter call, and the deadline each call gets.
+pub(crate) const REQUEST_WAIT: Duration = Duration::from_secs(1);
+
+/// After a failed adapter call, the Hub does not call that vendor's adapter again for this long.
+pub(crate) const ERROR_BACKOFF: Duration = Duration::from_secs(30);
+
+/// After a good adapter call, the Hub does not call that vendor's adapter again for this long,
+/// even when the answer is past its maximum age. `?refresh=1` ignores this limit.
+pub(crate) const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// What a Peer reads in place of an adapter error message, which can name files.
+const PEER_ERROR_MESSAGE: &str = "the vendor catalog could not be read; the Owner can see why";
+
+/// Process-wide [`CatalogRegistry`] slot injected at startup by `fl-cli`.
+static CATALOG_REGISTRY: OnceLock<CatalogRegistry> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    /// A test's catalog adapters. When set, it replaces the global registry on this thread.
+    pub(crate) static TEST_CATALOG_REGISTRY: std::cell::RefCell<Option<CatalogRegistry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install the [`CatalogRegistry`] composed at `fl-cli` into `fl-hub`. The first call wins.
+pub fn set_global_catalog_adapters(registry: CatalogRegistry) -> &'static CatalogRegistry {
+    CATALOG_REGISTRY.get_or_init(|| registry)
+}
+
+fn with_catalog_registry<T>(f: impl FnOnce(&CatalogRegistry) -> T) -> T {
+    #[cfg(test)]
+    if let Some(found) = TEST_CATALOG_REGISTRY.with(|slot| slot.borrow().clone()) {
+        return f(&found);
+    }
+    match CATALOG_REGISTRY.get() {
+        Some(registry) => f(registry),
+        None => f(&CatalogRegistry::default()),
+    }
+}
+
+pub(crate) fn route(
+    state: &HubState,
+    authority: &HubAuthority,
+    req: &HttpRequest,
+) -> Option<HttpResponse> {
+    let rest = match req.path.strip_prefix(ROUTE)? {
+        "" => None,
+        rest => Some(rest.strip_prefix('/')?),
+    };
+    if req.method != "GET" {
+        return Some(
+            HttpResponse::json(405, json!({"error": "vendors takes only GET"}))
+                .with_header("Allow", "GET"),
+        );
+    }
+    let Some(rest) = rest else {
+        return Some(HttpResponse::json(
+            200,
+            with_catalog_registry(|registry| {
+                list_body(registry, launch_registered, doctor_registered)
+            }),
+        ));
+    };
+    match rest.strip_suffix("/catalog") {
+        Some(raw_id) if !raw_id.is_empty() && !raw_id.contains('/') => Some(handle_catalog(
+            state,
+            authority,
+            req,
+            &crate::api::percent_decode(raw_id),
+        )),
+        _ => Some(HttpResponse::json(404, json!({"error": "not found"}))),
+    }
+}
+
+/// The list body. `has_launch` and `has_doctor` tell whether another registry holds an id.
+fn list_body(
+    registry: &CatalogRegistry,
+    has_launch: impl Fn(&str) -> bool,
+    has_doctor: impl Fn(&str) -> bool,
+) -> Value {
+    let vendors: Vec<Value> = registry
+        .iter()
+        .map(|adapter| {
+            let id = adapter.vendor_id();
+            let descriptor = adapter.descriptor();
+            let mut capabilities = vec!["catalog"];
+            if has_doctor(id) {
+                capabilities.push("doctor");
+            }
+            if has_launch(id) {
+                capabilities.push("launch");
+            }
+            json!({
+                "id": id,
+                "label": descriptor.label,
+                "colour": descriptor.colour,
+                "capabilities": capabilities,
+            })
+        })
+        .collect();
+    json!({ "vendors": vendors })
+}
+
+fn launch_registered(vendor: &str) -> bool {
+    crate::lifecycle::lookup_host_vendor_adapter(vendor).is_some()
+        || fl_wire::vendor_adapter::lookup_vendor_cli_adapter(vendor).is_some()
+}
+
+fn doctor_registered(vendor: &str) -> bool {
+    crate::lifecycle::launch_versions::vendor_version_adapters()
+        .is_some_and(|registry| registry.lookup(vendor).is_some())
+}
+
+fn handle_catalog(
+    state: &HubState,
+    authority: &HubAuthority,
+    req: &HttpRequest,
+    vendor: &str,
+) -> HttpResponse {
+    let force = match req.query.get("refresh").map(String::as_str) {
+        None | Some("0" | "false") => false,
+        Some("1" | "true") => true,
+        Some(_) => {
+            return HttpResponse::json(400, json!({"error": "`refresh` must be 1 or 0"}));
+        }
+    };
+    if force && !authority.is_owner() {
+        return HttpResponse::json(403, json!({"error": "owner authority required"}));
+    }
+    let Some(adapter) = with_catalog_registry(|registry| registry.lookup(vendor)) else {
+        return HttpResponse::json(404, json!({"error": format!("unknown vendor `{vendor}`")}));
+    };
+    let id = adapter.vendor_id();
+    let inputs = CatalogInputs::for_hub(state);
+    let served = match state
+        .vendor_catalogs
+        .serve(adapter.clone(), inputs, At::now(), force)
+    {
+        Ok(served) => served,
+        Err(err) => {
+            return HttpResponse::json(
+                500,
+                json!({"error": format!("the built-in catalog of vendor `{id}` is invalid: {err}")}),
+            );
+        }
+    };
+    let mut body = match serde_json::to_value(&served.catalog) {
+        Ok(Value::Object(body)) => body,
+        Ok(_) | Err(_) => {
+            return HttpResponse::json(
+                500,
+                json!({"error": format!("the catalog of vendor `{id}` did not serialize")}),
+            );
+        }
+    };
+    let error = served.failure.map(|failure| {
+        let message = if authority.is_owner() {
+            failure.message
+        } else {
+            PEER_ERROR_MESSAGE.to_string()
+        };
+        json!({"kind": failure.kind, "message": message})
+    });
+    body.insert("vendor".into(), json!(id));
+    body.insert("stale".into(), json!(served.stale));
+    body.insert("error".into(), error.unwrap_or(Value::Null));
+    HttpResponse::json(200, Value::Object(body))
+}
+
+/// The home and environment a catalog call may read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CatalogInputs {
+    /// The Hub's home: its `home_override`, else `$HOME` (as session discovery uses).
+    pub(crate) home: Option<PathBuf>,
+    /// `false` for a Hub with a home override: like the Doctor, it then reads only that home
+    /// and no ambient vendor settings.
+    pub(crate) read_env: bool,
+}
+
+impl CatalogInputs {
+    fn for_hub(state: &HubState) -> Self {
+        let home_override = state.config.home_override.as_deref();
+        Self {
+            home: crate::commands::resolve_home(home_override),
+            read_env: home_override.is_none(),
+        }
+    }
+}
+
+/// A moment on both clocks: wall time for [`Provenance`] ages, monotonic time for the Hub's own
+/// intervals. Tests pass their own moments.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct At {
+    pub(crate) wall: SystemTime,
+    pub(crate) mono: Instant,
+}
+
+impl At {
+    pub(crate) fn now() -> Self {
+        Self {
+            wall: SystemTime::now(),
+            mono: Instant::now(),
+        }
+    }
+}
+
+/// Why the last adapter call for a vendor failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdapterFailure {
+    /// A [`VendorAdapterError`] kind, `invalid_catalog`, `panic` or `spawn`.
+    pub(crate) kind: &'static str,
+    /// The full message. Only the Owner sees it.
+    pub(crate) message: String,
+}
+
+impl AdapterFailure {
+    fn from_adapter(err: &VendorAdapterError) -> Self {
+        let kind = match err {
+            VendorAdapterError::PermissionRefused { .. } => "permission_refused",
+            VendorAdapterError::InvalidConfig { .. } => "invalid_config",
+            VendorAdapterError::GenerationMismatch { .. } => "generation_mismatch",
+            VendorAdapterError::MissingSessionIdentity { .. } => "missing_session_identity",
+            VendorAdapterError::Transport { .. } => "transport",
+            VendorAdapterError::Protocol { .. } => "protocol",
+            VendorAdapterError::Unsupported { .. } => "unsupported",
+        };
+        Self {
+            kind,
+            message: err.to_string(),
+        }
+    }
+
+    fn invalid(err: &CatalogError) -> Self {
+        Self {
+            kind: "invalid_catalog",
+            message: format!("the adapter returned an invalid catalog: {err}"),
+        }
+    }
+}
+
+/// What one request gets.
+#[derive(Debug, Clone)]
+pub(crate) struct Served {
+    pub(crate) catalog: VendorCatalog,
+    /// The catalog is a fallback (built in, or the last good answer after a failure) or past
+    /// its maximum age.
+    pub(crate) stale: bool,
+    pub(crate) failure: Option<AdapterFailure>,
+}
+
+/// One running adapter call. Requests that must wait for it block on `cv`.
+#[derive(Debug, Default)]
+struct Flight {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Flight {
+    fn complete(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cv.notify_all();
+    }
+
+    /// `true` when the call finished within `timeout`.
+    fn wait(&self, timeout: Duration) -> bool {
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, _) = self
+            .cv
+            .wait_timeout_while(done, timeout, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *done
+    }
+}
+
+#[derive(Debug, Default)]
+struct Entry {
+    /// The last answer that passed validation, and when the call that made it started.
+    good: Option<(VendorCatalog, At)>,
+    /// The last call failed: when it started, and why. A good call clears it.
+    failure: Option<(Instant, AdapterFailure)>,
+    flight: Option<Arc<Flight>>,
+}
+
+impl Entry {
+    fn in_backoff(&self, at: At) -> bool {
+        self.failure
+            .as_ref()
+            .is_some_and(|(failed, _)| at.mono.saturating_duration_since(*failed) < ERROR_BACKOFF)
+    }
+
+    fn wants_refresh(&self, at: At) -> bool {
+        if self.in_backoff(at) {
+            return false;
+        }
+        match &self.good {
+            // No answer yet, or the last call failed and its back-off is over.
+            None => true,
+            Some(_) if self.failure.is_some() => true,
+            Some((catalog, fetched)) => {
+                expired(catalog, *fetched, at)
+                    && at.mono.saturating_duration_since(fetched.mono) >= MIN_REFRESH_INTERVAL
+            }
+        }
+    }
+}
+
+/// A list is past its maximum age. A list with no observation time ages from the call that
+/// returned it. A list with no maximum age never expires.
+fn expired(catalog: &VendorCatalog, fetched: At, at: At) -> bool {
+    let list_expired = |source: &Provenance| {
+        let Some(max_age) = source.max_age else {
+            return false;
+        };
+        let observed = source.observed_at.unwrap_or(fetched.wall);
+        at.wall
+            .duration_since(observed)
+            .is_ok_and(|age| age >= max_age)
+    };
+    list_expired(&catalog.models_source) || list_expired(&catalog.permission_source)
+}
+
+/// The per-vendor catalog cache. Held in [`HubState`]; see the module documentation.
+#[derive(Debug)]
+pub(crate) struct CatalogCache {
+    entries: Mutex<BTreeMap<String, Entry>>,
+    /// How long a request waits for an adapter call; [`REQUEST_WAIT`] outside tests.
+    wait: Duration,
+}
+
+impl Default for CatalogCache {
+    fn default() -> Self {
+        Self::with_wait(REQUEST_WAIT)
+    }
+}
+
+impl CatalogCache {
+    pub(crate) fn with_wait(wait: Duration) -> Self {
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+            wait,
+        }
+    }
+
+    /// The answer for `adapter`'s vendor at `at`. Starts an adapter call when one is due (or
+    /// `force`), and waits for it when there is no answer yet or when `force` is set. `Err`
+    /// means the built-in catalog was needed and failed validation.
+    pub(crate) fn serve(
+        self: &Arc<Self>,
+        adapter: Arc<dyn Catalog>,
+        inputs: CatalogInputs,
+        at: At,
+        force: bool,
+    ) -> Result<Served, CatalogError> {
+        let key = adapter.vendor_id().trim().to_ascii_lowercase();
+        let wait_for = {
+            let mut entries = self.lock();
+            let entry = entries.entry(key.clone()).or_default();
+            if entry.flight.is_none() && (force || entry.wants_refresh(at)) {
+                entry.flight = self.start(&key, Arc::clone(&adapter), inputs, at);
+                if entry.flight.is_none() {
+                    let failure = AdapterFailure {
+                        kind: "spawn",
+                        message: "the Hub could not start a thread for the catalog call".into(),
+                    };
+                    eprintln!("fl-hub: catalog of vendor `{key}`: {}", failure.message);
+                    entry.failure = Some((at.mono, failure));
+                }
+            }
+            if force || entry.good.is_none() {
+                entry.flight.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(flight) = wait_for {
+            flight.wait(self.wait);
+        }
+        let entries = self.lock();
+        let entry = entries.get(&key);
+        let failure = entry
+            .and_then(|e| e.failure.as_ref())
+            .map(|(_, failure)| failure.clone());
+        match entry.and_then(|e| e.good.as_ref()) {
+            Some((catalog, fetched)) => Ok(Served {
+                stale: failure.is_some() || expired(catalog, *fetched, at),
+                catalog: catalog.clone(),
+                failure,
+            }),
+            None => {
+                drop(entries);
+                let catalog = adapter.built_in();
+                catalog.validate()?;
+                Ok(Served {
+                    catalog,
+                    stale: true,
+                    failure,
+                })
+            }
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run one adapter call on its own thread. `None` when the thread did not start.
+    fn start(
+        self: &Arc<Self>,
+        key: &str,
+        adapter: Arc<dyn Catalog>,
+        inputs: CatalogInputs,
+        at: At,
+    ) -> Option<Arc<Flight>> {
+        let flight = Arc::new(Flight::default());
+        let cache = Arc::clone(self);
+        let done = Arc::clone(&flight);
+        let key = key.to_string();
+        let deadline = self.wait;
+        std::thread::Builder::new()
+            .name(format!("catalog-{key}"))
+            .spawn(move || {
+                let outcome = call_adapter(adapter.as_ref(), &inputs, deadline);
+                cache.finish(&key, at, outcome);
+                done.complete();
+            })
+            .ok()?;
+        Some(flight)
+    }
+
+    fn finish(&self, key: &str, at: At, outcome: Result<VendorCatalog, AdapterFailure>) {
+        let mut entries = self.lock();
+        let entry = entries.entry(key.to_string()).or_default();
+        entry.flight = None;
+        match outcome {
+            Ok(catalog) => {
+                entry.good = Some((catalog, at));
+                entry.failure = None;
+            }
+            Err(failure) => {
+                eprintln!(
+                    "fl-hub: catalog of vendor `{key}`: {}: {}",
+                    failure.kind, failure.message
+                );
+                entry.failure = Some((at.mono, failure));
+            }
+        }
+    }
+
+    /// Wait until no adapter call runs for `vendor`. `true` when none runs.
+    #[cfg(test)]
+    pub(crate) fn wait_idle(&self, vendor: &str, timeout: Duration) -> bool {
+        let flight = self.lock().get(vendor).and_then(|e| e.flight.clone());
+        flight.is_none_or(|flight| flight.wait(timeout))
+    }
+}
+
+/// One adapter call, with its answer validated. A panic is a failure, so the cache entry never
+/// keeps a call that will not finish.
+fn call_adapter(
+    adapter: &dyn Catalog,
+    inputs: &CatalogInputs,
+    deadline: Duration,
+) -> Result<VendorCatalog, AdapterFailure> {
+    let read_env = inputs.read_env;
+    let env = move |key: &str| -> Option<OsString> {
+        if read_env {
+            std::env::var_os(key)
+        } else {
+            None
+        }
+    };
+    let cx = CatalogContext::new(inputs.home.as_deref(), &env, Instant::now() + deadline);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| adapter.catalog(&cx))) {
+        Ok(Ok(catalog)) => match catalog.validate() {
+            Ok(()) => Ok(catalog),
+            Err(err) => Err(AdapterFailure::invalid(&err)),
+        },
+        Ok(Err(err)) => Err(AdapterFailure::from_adapter(&err)),
+        Err(_) => Err(AdapterFailure {
+            kind: "panic",
+            message: "the catalog adapter panicked".into(),
+        }),
+    }
+}
+
+#[cfg(test)]
+#[path = "vendors_api_tests.rs"]
+mod tests;
