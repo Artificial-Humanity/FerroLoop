@@ -260,9 +260,10 @@ the rules stay the vendor's defaults, as in a default spin-up, which sends only 
 The fine-grained rules are in the Advanced controls of the spin-up form.
 
 The adapter keeps a preset when its posture is in `permission_modes`, that is, when the
-vendor's permission compiler accepts the posture at launch. The adapter does not compile a
-rule set for a preset. When the compiled posture and sandbox axes show that the vendor cannot
-give the sandbox choice, the description says so. When the default preset is not kept, the
+vendor's permission compiler accepts the posture at launch, and when the compiler also accepts
+the preset's posture and sandbox pair. The adapter does not compile a rule set for a preset.
+When the compiled axes show that the vendor cannot turn its own sandbox off for Full access,
+the description says so. When the default preset is not kept, the
 first preset with the vendor's default posture becomes the default. Today Claude and Grok
 offer all four presets. Codex and Antigravity offer Read only, Work in the project and Full
 access. Muse offers Ask before changes, Work in the project and Full access. The `local`

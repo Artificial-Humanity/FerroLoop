@@ -15,8 +15,9 @@
 //! # `GET /api/v1/vendors/{id}/catalog[?refresh=1]`
 //!
 //! The [`VendorCatalog`] JSON as the contract serializes it (`models`, `models_source`,
-//! `permission_modes`, `permission_presets`, `permission_source`), plus three fields: `vendor` (the canonical id),
-//! `stale` and `error` (`null`, or `{"kind","message"}` when the last adapter call failed).
+//! `permission_modes`, `permission_presets`, `permission_source`), plus three fields: `vendor`
+//! (the canonical id), `stale` and `error` (`null`, or `{"kind","message"}` when the last
+//! adapter call failed).
 //!
 //! Each vendor has one cache entry in [`CatalogCache`]:
 //!

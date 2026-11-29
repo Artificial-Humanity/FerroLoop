@@ -159,7 +159,7 @@ fn preset(id: &str, is_default: bool, description: &str) -> (String, bool, Strin
 
 const READ_ONLY: &str = "Reads and plans. Makes no changes.";
 const ASK: &str = "Asks before each change or command.";
-const WORKSPACE: &str = "Works on its own inside the project folder.";
+const WORKSPACE: &str = "Makes changes in the project without asking.";
 const FULL: &str = "No limits. Can change any file and run any command.";
 const FULL_SANDBOX_STAYS: &str = "No limits. Can change any file and run any command. The vendor's own sandbox, if any, \
      stays on.";
@@ -210,7 +210,7 @@ fn permission_presets_are_the_owner_presets_whose_posture_compiles() {
         [preset(
             "workspace",
             true,
-            "Works on its own inside the project folder. This vendor has no sandbox and no \
+            "Makes changes in the project without asking. This vendor has no sandbox and no \
              permission rules."
         )]
     );
