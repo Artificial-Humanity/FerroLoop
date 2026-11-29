@@ -627,9 +627,10 @@ impl CatalogCache {
         match entry.and_then(|e| e.good.as_ref()) {
             Some((catalog, fetched)) => {
                 let expired = expired(catalog, *fetched, at);
-                // A quiet failure shows only when the good answer has expired.
+                // A quiet failure shows only when the good answer has expired, or to a forced
+                // refresh, which may have joined the quiet call in flight.
                 let failure = recorded
-                    .filter(|failed| !failed.quiet || expired)
+                    .filter(|failed| !failed.quiet || expired || force)
                     .map(|failed| failed.failure.clone());
                 Ok(Served {
                     stale: failure.is_some() || expired,

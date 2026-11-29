@@ -1352,3 +1352,62 @@ fn a_cache_permission_source_alone_re_reads() {
     assert_eq!(model_of(&served), "model-2");
     assert!(!served.stale);
 }
+
+#[test]
+fn a_forced_refresh_that_joins_a_quiet_re_read_shows_its_failure() {
+    let clock = Clock::new();
+    let written = clock.wall - Duration::from_secs(86_400);
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let (held_tx, held_rx) = mpsc::channel::<()>();
+    let held_tx = Mutex::new(held_tx);
+    let vendor = fake("quillfast", move |n, _| {
+        if n == 1 {
+            return Ok(catalog("good", cache_file(written)));
+        }
+        held_tx.lock().unwrap().send(()).unwrap();
+        gate.lock().unwrap().recv().unwrap();
+        Err(transport_error())
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    let serve = |force| {
+        cache
+            .serve(vendor.clone(), inputs(), clock.at(30), force)
+            .unwrap()
+    };
+    let flight = || cache.lock()["quillfast"].flight.clone();
+    assert!(!serve_idle(&cache, &vendor, clock.at(0)).stale);
+    // At 30 s a quiet background re-read starts and is held.
+    let served = serve(false);
+    assert!(!served.stale);
+    // The worker holds its references to the flight before it calls the adapter.
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let held = flight().expect("a background re-read in flight");
+    let holders = Arc::strong_count(&held);
+    std::thread::scope(|scope| {
+        let forced = scope.spawn(|| serve(true));
+        // The forced request joins the call in flight: it holds one more reference to it.
+        while Arc::strong_count(&held) == holders {
+            std::thread::yield_now();
+        }
+        // A request at the same moment that is not forced is not held, and stays quiet.
+        let served = serve(false);
+        assert_eq!(model_of(&served), "good");
+        assert!(!served.stale);
+        assert_eq!(served.failure, None);
+        release.send(()).unwrap();
+        let forced = forced.join().unwrap();
+        assert_eq!(model_of(&forced), "good");
+        assert!(forced.stale);
+        assert_eq!(forced.failure.unwrap().kind, "transport");
+    });
+    drop(held);
+    assert!(cache.wait_idle("quillfast", Duration::from_secs(5)));
+    // The forced request joined the flight and did not start a call of its own.
+    assert_eq!(calls(&vendor), 2);
+    // A request that is not forced still does not show the first failure.
+    let served = serve(false);
+    assert_eq!(model_of(&served), "good");
+    assert!(!served.stale);
+    assert_eq!(served.failure, None);
+}
