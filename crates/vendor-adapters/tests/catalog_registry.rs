@@ -180,7 +180,7 @@ fn presets(vendor: &str) -> Vec<PresetRow> {
 
 const PROTECTED_GAP: &str = "This vendor cannot block writes to protected paths, such as .git.";
 const MCP_UNGATED: &str = "This vendor does not ask before MCP tool calls.";
-const WRITES_NOT_GRANTED: &str = "This vendor cannot be told to allow changes in the project; its own setting or prompt decides.";
+const ASK_NOT_EXACT: &str = "The vendor's own settings may let some actions run without asking.";
 const WEB_NOT_GRANTED: &str =
     "This vendor cannot be told to allow the web; its own setting or prompt decides.";
 
@@ -205,7 +205,7 @@ fn ask() -> PresetRow {
         description: "Asks before each change or command.".into(),
         posture: Posture::Ask,
         sandbox: SandboxChoice::VendorDefault,
-        rules: Some(RulePreset::Workspace),
+        rules: None,
         requires_confirmation: false,
         unenforced_defaults: UnenforcedDefaults::Refuse,
         is_default: false,
@@ -241,14 +241,6 @@ fn with_protected_gap(row: PresetRow) -> PresetRow {
     PresetRow {
         description: format!("{} {PROTECTED_GAP}", row.description),
         unenforced_defaults: UnenforcedDefaults::Acknowledge,
-        ..row
-    }
-}
-
-/// `row` on a vendor whose plan does not grant the rule set's allow of workspace writes.
-fn with_writes_not_granted(row: PresetRow) -> PresetRow {
-    PresetRow {
-        description: format!("{} {WRITES_NOT_GRANTED}", row.description),
         ..row
     }
 }
@@ -299,7 +291,7 @@ fn full_access(sandbox_stays: bool) -> PresetRow {
 /// that fails only on canonical defaults the vendor cannot enforce is offered with the
 /// acknowledgement and says so; any other refusal hides the preset, never offered without its
 /// rule set. When only full access would be left, no preset is offered. `workspace` allows the
-/// web (owner decision, 2026-11-29); `ask` keeps it blocked.
+/// web, and `ask` has no rule set, so everything asks (owner decisions, 2026-11-29).
 #[test]
 fn permission_presets_are_the_owner_presets_that_compile() {
     let all = vec![read_only(), ask(), workspace(), full_access(true)];
@@ -316,12 +308,16 @@ fn permission_presets_are_the_owner_presets_that_compile() {
         ]
     );
     // No `plan` posture. The `workspace` rule set has the same gap as on Codex. Without a
-    // verified workspace profile Muse does not grant the workspace-write allow: `ask` notes it,
-    // and `workspace` does not claim changes; its base text says the vendor's settings decide.
+    // verified workspace profile Muse does not grant the workspace-write allow, so `workspace`
+    // does not claim changes; its base text says the vendor's settings decide. `ask` has no rule
+    // set; the vendor default profile governs its ask posture (not exact), so it says so.
     assert_eq!(
         presets("muse"),
         [
-            with_writes_not_granted(with_protected_gap(ask())),
+            PresetRow {
+                description: format!("{} {ASK_NOT_EXACT}", ask().description),
+                ..ask()
+            },
             with_protected_gap(PresetRow {
                 description: "Works in the project and can use the web; an automatic reviewer \
                               approves each action. The vendor's own settings decide which \

@@ -94,9 +94,10 @@ pub(crate) fn efforts(ids: &[&str]) -> Vec<EffortOption> {
 
 /// One of the owner's four permission presets (2026-11-29), before the vendor's posture list and
 /// permission compiler filter it. A preset sets the posture, the sandbox and a rule set (owner
-/// decision on #668): the three everyday presets keep the vendor's sandbox on and carry a
-/// [`RulePreset`]; "Full access" turns the sandbox off and has no rule set, so the vendor's own
-/// default rules apply.
+/// decision on #668): the three everyday presets keep the vendor's sandbox on; "Read only" and
+/// "Work in the project" carry a [`RulePreset`]. "Ask before changes" has no rule set ("Really
+/// ask", owner decision 2026-11-29), so no workspace allow skips the prompt, and "Full access"
+/// turns the sandbox off and has none either; for both the vendor's own default rules apply.
 struct PresetSpec {
     id: &'static str,
     label: &'static str,
@@ -110,7 +111,8 @@ struct PresetSpec {
 }
 
 /// The owner's presets in display order. "Work in the project" allows the web, as the default
-/// spin-up does (owner decision, 2026-11-29); "Ask before changes" keeps it blocked.
+/// spin-up does (owner decision, 2026-11-29); "Ask before changes" grants nothing, so edits,
+/// commands and the web all ask first.
 const PRESETS: [PresetSpec; 4] = [
     PresetSpec {
         id: "read-only",
@@ -128,7 +130,7 @@ const PRESETS: [PresetSpec; 4] = [
         description: "Asks before each change or command.",
         posture: Posture::Ask,
         sandbox: SandboxChoice::VendorDefault,
-        rules: Some(RulePreset::Workspace),
+        rules: None,
         requires_confirmation: false,
         is_default: false,
     },
@@ -497,6 +499,20 @@ fn unenforced_note(capability: Capability) -> &'static str {
     }
 }
 
+/// The sentence an `ask` preset's description gains when the plan's posture receipts are not
+/// all exact: the vendor does not pin what it asks before, so its own settings may let some
+/// actions through.
+const ASK_NOT_EXACT_NOTE: &str =
+    "The vendor's own settings may let some actions run without asking.";
+
+/// Whether every receipt line of the `subject` axis in `plan` is exact.
+fn axis_exact(plan: &CompiledPlan, subject: ReceiptSubject) -> bool {
+    plan.receipts
+        .iter()
+        .filter(|line| line.subject == subject)
+        .all(|line| line.class == ReceiptClass::Exact)
+}
+
 /// Whether `vendor` can launch a preset's posture, sandbox and rule set ([`compile_preset`]),
 /// and what its description gains ([`fit_from`]).
 fn compiler_fit(
@@ -505,19 +521,26 @@ fn compiler_fit(
     sandbox: SandboxChoice,
     rules: Option<RulePreset>,
 ) -> PresetFit {
-    fit_from(compile_preset(vendor, posture, sandbox, rules), sandbox)
+    fit_from(
+        compile_preset(vendor, posture, sandbox, rules),
+        posture,
+        sandbox,
+    )
 }
 
 /// The [`PresetFit`] of a preset compile: [`PresetFit::Refused`] when it was refused. Otherwise
 /// the description gains, in order, a fixed sentence for each acknowledged deny
 /// ([`unenforced_note`]), one for each rule allow the plan does not grant
 /// ([`ungranted_allow_note`]), one for each ask the vendor does not gate ([`ungated_ask_note`],
-/// whatever the acknowledgement), and, for a sandbox-off preset whose sandbox receipt is not
-/// exact, that the vendor's own sandbox can stay on. The fit also carries which of the
+/// whatever the acknowledgement), for an `ask` preset whose posture receipts are not all exact,
+/// that the vendor's own settings may let some actions run without asking, and, for a
+/// sandbox-off preset whose sandbox receipt is not exact, that the vendor's own sandbox can stay
+/// on. The fit also carries which of the
 /// workspace-write and web allows the plan grants exactly ([`grants_of`]), which sets the
 /// `auto` description.
 fn fit_from(
     compiled: Result<(CompiledPlan, UnenforcedDefaults), CompileRefusal>,
+    posture: Posture,
     sandbox: SandboxChoice,
 ) -> PresetFit {
     let Ok((plan, unenforced_defaults)) = compiled else {
@@ -533,12 +556,10 @@ fn fit_from(
             .map(ungranted_allow_note),
     );
     notes.extend(ungated_asks(&plan).map(ungated_ask_note));
-    let exact = plan
-        .receipts
-        .iter()
-        .filter(|line| line.subject == ReceiptSubject::Sandbox)
-        .all(|line| line.class == ReceiptClass::Exact);
-    if !exact && sandbox == SandboxChoice::Off {
+    if posture == Posture::Ask && !axis_exact(&plan, ReceiptSubject::Posture) {
+        notes.push(ASK_NOT_EXACT_NOTE);
+    }
+    if !axis_exact(&plan, ReceiptSubject::Sandbox) && sandbox == SandboxChoice::Off {
         notes.push("The vendor's own sandbox, if any, stays on.");
     }
     PresetFit::Offered {
@@ -1415,8 +1436,9 @@ mod tests {
             ]
         );
         // The owner's rule sets (#668): the everyday presets keep the vendor's sandbox and carry
-        // a rule set (`workspace` allows the web, `ask` blocks it); full access turns the sandbox
-        // off, keeps the vendor's default rules and asks for confirmation.
+        // a rule set, except `ask`, which keeps the vendor's default rules so that everything
+        // asks; full access turns the sandbox off, keeps the vendor's default rules and asks for
+        // confirmation.
         assert_eq!(
             presets
                 .iter()
@@ -1429,12 +1451,7 @@ mod tests {
                     Some(RulePreset::ReadOnly),
                     false
                 ),
-                (
-                    Posture::Ask,
-                    SandboxChoice::VendorDefault,
-                    Some(RulePreset::Workspace),
-                    false
-                ),
+                (Posture::Ask, SandboxChoice::VendorDefault, None, false),
                 (
                     Posture::Auto,
                     SandboxChoice::VendorDefault,
@@ -1501,13 +1518,9 @@ mod tests {
             ids_and_defaults(&presets_from(
                 &all,
                 AutoApproval::Native,
-                refuse_rules(RulePreset::Workspace)
+                refuse_rules(RulePreset::ReadOnly)
             )),
-            [
-                ("read-only", false),
-                ("workspace", true),
-                ("full-access", false)
-            ]
+            [("ask", false), ("workspace", true), ("full-access", false)]
         );
         assert_eq!(
             ids_and_defaults(&presets_from(
@@ -1725,6 +1738,54 @@ mod tests {
         // profile, grant them.
         assert_eq!(web, (4, 1));
         assert_eq!(writes, (4, 1));
+    }
+
+    /// "Really ask" (owner decision, 2026-11-29): the `ask` preset carries no rule set, and its
+    /// plan on every vendor that offers it grants no workspace-write allow (nor any other
+    /// allow), so edits, commands and the web all ask first. When the plan does not pin the ask
+    /// posture exactly, the description says the vendor's settings may let actions through.
+    #[test]
+    fn the_ask_preset_grants_no_workspace_write_allow() {
+        let mut offered = Vec::new();
+        for vendor in Vendor::ALL {
+            let Some(preset) = default_presets(vendor).into_iter().find(|p| p.id == "ask") else {
+                continue;
+            };
+            offered.push(vendor);
+            assert_eq!(preset.rules, None, "{vendor:?}");
+            assert_eq!(preset.posture, Posture::Ask, "{vendor:?}");
+            assert_eq!(preset.sandbox, SandboxChoice::VendorDefault, "{vendor:?}");
+            assert_eq!(
+                preset.unenforced_defaults,
+                UnenforcedDefaults::Refuse,
+                "{vendor:?}"
+            );
+            let (plan, _) =
+                compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
+            assert!(
+                !plan
+                    .receipts
+                    .iter()
+                    .any(|line| line.effect == Some(Effect::Allow)),
+                "{vendor:?}: {:?}",
+                plan.receipts
+            );
+            assert!(
+                !grants_exactly(&plan, Capability::FsWriteWorkspace),
+                "{vendor:?}"
+            );
+            let description = preset.description.unwrap();
+            assert!(
+                description.starts_with("Asks before each change or command."),
+                "{vendor:?}: {description}"
+            );
+            assert_eq!(
+                description.contains(ASK_NOT_EXACT_NOTE),
+                !axis_exact(&plan, ReceiptSubject::Posture),
+                "{vendor:?}: {description}"
+            );
+        }
+        assert_eq!(offered, [Vendor::Claude, Vendor::Muse, Vendor::Grok]);
     }
 
     /// Every vendor's presets validate in a catalog with its permission modes (each preset's
@@ -1995,6 +2056,7 @@ mod tests {
             };
             fit_from(
                 settle_preset_compile(Err(refusal.clone()), &policy, |_| Ok(plan)),
+                posture,
                 sandbox,
             )
         });
@@ -2012,6 +2074,7 @@ mod tests {
         let (canonical, _, _) = plan_with_a_named_unenforced_deny();
         let notes = |choice| match fit_from(
             Ok((canonical.clone(), choice)),
+            Posture::Auto,
             SandboxChoice::VendorDefault,
         ) {
             PresetFit::Offered { notes, .. } => notes,
@@ -2031,6 +2094,7 @@ mod tests {
         assert_eq!(
             fit_from(
                 Err(CompileRefusal::InvalidFacts(String::new())),
+                Posture::Bypass,
                 SandboxChoice::Off
             ),
             PresetFit::Refused

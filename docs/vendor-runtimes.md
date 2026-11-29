@@ -288,15 +288,18 @@ starts from the same four presets, in this order (owner decisions on #668 and of
 | Preset | Posture | Sandbox | Rule set |
 | --- | --- | --- | --- |
 | Read only | `plan` | on (vendor default) | `read-only` |
-| Ask before changes | `ask` | on (vendor default) | `workspace` |
+| Ask before changes | `ask` | on (vendor default) | none (`null`): the vendor's default rules |
 | Work in the project (the default) | `auto` | on (vendor default) | `workspace-web` |
 | Full access (needs a confirm step) | `bypass` | off | none (`null`): the vendor's default rules |
 
 The rule sets are the spin-up form's rule presets: `read-only` allows workspace reads and
-denies workspace writes and the web; `workspace` allows workspace reads and writes and denies
-the web; `workspace-web` allows workspace reads and writes and the web. Work in the project
-allows the web, as the default spin-up does; Ask before changes keeps it blocked. The other
-capabilities keep their canonical defaults.
+denies workspace writes and the web; `workspace-web` allows workspace reads and writes and the
+web. Work in the project allows the web, as the default spin-up does. The other capabilities
+keep their canonical defaults. Ask before changes has no rule set ("Really ask", owner decision
+of 2026-11-29): with the `workspace` rule set it allowed workspace writes, so on Claude and Grok
+project edits did not ask. With the vendor's default rules nothing is allowed by the preset, so
+edits, commands and the web all ask first. Like Full access, it compiles only the posture and
+sandbox axes and always has `"unenforced_defaults": "refuse"`.
 
 The adapter keeps a preset only when its posture is in `permission_modes` and the full
 permission compiler accepts the preset's posture, sandbox and rule set together (PTY
@@ -335,8 +338,10 @@ the workspace-write allow; otherwise it says "Works in the project" and adds "Th
 settings decide which changes it can make" (with "without asking" when nobody reviews), and the
 workspace-write note is left out because it would repeat that. It says that it can use the web
 only when the plan grants the web allow; otherwise it makes no web claim and has the web note
-above. Ask before changes ("Asks before each change or command.") claims no allow, so it keeps
-its text and gets the notes. When the default preset is not kept, the first kept preset with the vendor's default posture becomes the
+above. Ask before changes says "Asks before each change or command." Its plan grants no allow.
+When the compiled plan does not pin the `ask` posture exactly (a posture receipt line is not
+exact), it adds "The vendor's own settings may let some actions run without asking." When the
+default preset is not kept, the first kept preset with the vendor's default posture becomes the
 default, but never a preset that needs a confirm step.
 
 Advanced only (owner decision on #668): when every kept preset needs a confirm step, that is,
@@ -350,20 +355,20 @@ Today the presets are:
 | Claude | all four (default: Work in the project) | |
 | Grok | all four (default: Work in the project) | |
 | Codex | Read only (notes ungated MCP tool calls); Work in the project (default, acknowledged, notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
-| Muse | Ask before changes (acknowledged, notes that workspace writes are not granted); Work in the project (default, acknowledged; workspace writes not granted, so the base text says "Works in the project" and that the vendor's settings decide the changes); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
+| Muse | Ask before changes (notes that the vendor's own settings may let some actions run without asking: the vendor default profile governs, which the plan does not pin); Work in the project (default, acknowledged; workspace writes not granted, so the base text says "Works in the project" and that the vendor's settings decide the changes); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
 | Antigravity | Work in the project (default, acknowledged; no web claim: Antigravity has no web grammar, so the web allow is not granted and the note says so; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture. Read only: the `read-only` rules deny workspace writes, which Antigravity has no native deny for; the compiler refuses it outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so it never reaches the acknowledgement |
 | `local` | none | no permission compiler, so no rule set can apply |
 
-On Codex, Muse and Antigravity, the acknowledged presets accept one gap: the `workspace` and
-`workspace-web` rules leave the canonical default deny of `fs_write_protected`, which the vendor
-cannot enforce under a writable sandbox. Because `workspace-web` names no deny, Antigravity can
+On Codex, Muse and Antigravity, the acknowledged presets accept one gap: the `workspace-web`
+rules leave the canonical default deny of `fs_write_protected`, which the vendor cannot enforce
+under a writable sandbox. Because `workspace-web` names no deny, Antigravity can
 offer Work in the project; it is no longer advanced only. It does not grant the web allow,
 though: its Work in the project reads "Makes changes in the project without asking." with the
 protected-path, web and MCP notes. Muse does not grant the workspace-write allow without a
 verified workspace profile. Its Work in the project reads "Works in the project and can use the
 web; an automatic reviewer approves each action. The vendor's own settings decide which changes
-it can make." with the protected-path note, and its Ask before changes carries the
-workspace-write note.
+it can make." with the protected-path note. Its Ask before changes reads "Asks before each
+change or command. The vendor's own settings may let some actions run without asking."
 
 `VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
 with the `bypass` posture or the sandbox off does not need a confirm step or is the default, or
