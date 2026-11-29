@@ -1,0 +1,1 @@
+`models_cache.json` is synthetic: no real `~/.grok/models_cache.json` capture was available. It uses only the fields that FerroLoop reads (`models.<id>.info.hidden`, `context_window` and `context_windows`, as in `crates/hub/src/discovery.rs`), with the window sizes that `docs/superpowers/specs/2026-11-05-context-window-display-design.md` records.

@@ -211,6 +211,7 @@ mod tests {
     use super::*;
     use crate::catalog_parse::test_support::{assert_valid, efforts};
     use fl_core::vendor_adapter::MAX_MODELS;
+    use serde_json::error::Category;
     use serde_json::json;
 
     const META: &[u8] = include_bytes!(concat!(
@@ -460,7 +461,7 @@ mod tests {
             .map(|f| {
                 (
                     f.name.as_str(),
-                    matches!(f.error, ParseError::InvalidJson(_)),
+                    f.error == ParseError::InvalidJson(Category::Syntax),
                 )
             })
             .collect();
@@ -472,10 +473,14 @@ mod tests {
 
     #[test]
     fn malformed_json_is_an_error() {
-        assert!(matches!(
-            parse_muse_catalog_files(&[("a.json", b"{\"rows\": [")]),
-            Err(ParseError::InvalidJson(_))
-        ));
+        assert_eq!(
+            parse_muse_catalog_files(&[("a.json", b"{\"rows\": [")]).err(),
+            Some(ParseError::InvalidJson(Category::Eof))
+        );
+        let error =
+            parse_muse_catalog_files(&[("a.json", b"{\"rows\": [\"TOPSECRET\" x]}")]).unwrap_err();
+        assert_eq!(error, ParseError::InvalidJson(Category::Syntax));
+        assert!(!error.to_string().contains("TOPSECRET"), "{error}");
     }
 
     #[test]
@@ -534,6 +539,37 @@ mod tests {
             parsed.report.skipped_rows[0].reason,
             SkipReason::IdTooLong { len: 129 }
         );
+        assert_valid(parsed.models, None);
+    }
+
+    /// `validate()` refuses control characters, so a row whose id has one is skipped, a tier
+    /// with one is left out and a label with one is dropped; the rest still validates.
+    #[test]
+    fn control_characters_are_left_out() {
+        let bytes = json!({"rows": [
+            {"model_id": "muse-\u{9b}x", "visibility": "visible"},
+            {"model_id": "muse-a", "visibility": "visible", "display_label": "Muse\u{1b}A",
+             "reasoning_effort_variants": [{"tier": "low"}, {"tier": "hi\u{7f}gh"}]},
+        ]})
+        .to_string();
+        let parsed = parse_muse_catalog_files(&[("a.json", bytes.as_bytes())]).unwrap();
+        assert_eq!(
+            parsed.models,
+            vec![ModelOption {
+                efforts: efforts(&["low"]),
+                ..model("muse-a", None)
+            }]
+        );
+        assert_eq!(
+            parsed.report.skipped_rows,
+            vec![SkippedRow {
+                file: Some("a.json".into()),
+                index: 0,
+                reason: SkipReason::ControlCharacter,
+            }]
+        );
+        assert_eq!(parsed.report.control_character_labels, 1);
+        assert_eq!(parsed.report.skipped_efforts, 1);
         assert_valid(parsed.models, None);
     }
 }

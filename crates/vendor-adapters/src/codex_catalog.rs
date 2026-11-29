@@ -146,6 +146,7 @@ mod tests {
     use super::*;
     use crate::catalog_parse::test_support::{assert_valid, efforts};
     use fl_core::vendor_adapter::{MAX_EFFORTS_PER_MODEL, MAX_LABEL_BYTES, MAX_MODELS};
+    use serde_json::error::Category;
     use serde_json::json;
 
     const FIXTURE: &[u8] = include_bytes!(concat!(
@@ -242,14 +243,21 @@ mod tests {
 
     #[test]
     fn malformed_json_is_an_error() {
-        assert!(matches!(
-            parse_codex_models_cache(b"{ \"models\": [ "),
-            Err(ParseError::InvalidJson(_))
-        ));
-        assert!(matches!(
-            parse_codex_models_cache(b""),
-            Err(ParseError::InvalidJson(_))
-        ));
+        assert_eq!(
+            parse_codex_models_cache(b"{ \"models\": [ ").err(),
+            Some(ParseError::InvalidJson(Category::Eof))
+        );
+        assert_eq!(
+            parse_codex_models_cache(b"").err(),
+            Some(ParseError::InvalidJson(Category::Eof))
+        );
+        // The error keeps serde's category, never the file content that serde's message quotes.
+        let error = parse_codex_models_cache(b"{\"models\": [TOPSECRET-token-abc]}").unwrap_err();
+        assert_eq!(error, ParseError::InvalidJson(Category::Syntax));
+        assert_eq!(
+            error.to_string(),
+            "the file is not valid JSON (Syntax error)"
+        );
     }
 
     #[test]
@@ -347,5 +355,38 @@ mod tests {
         assert_eq!(parsed.models, vec![model("a", Some("Listed A"))]);
         assert_eq!(parsed.report.hidden_rows, 1);
         assert!(parsed.report.skipped_rows.is_empty());
+    }
+
+    /// `validate()` refuses control characters, so a row whose slug has one is skipped, an
+    /// effort with one is left out and a label with one is dropped; the rest still validates.
+    #[test]
+    fn control_characters_are_left_out() {
+        let bytes = json!({"models": [
+            {"slug": "gpt-\u{1b}[2J", "visibility": "list"},
+            {"slug": "gpt-a", "visibility": "list", "display_name": "GPT\u{7}A",
+             "supported_reasoning_levels": [{"effort": "low"}, {"effort": "hi\u{0}gh"}],
+             "default_reasoning_level": "hi\u{0}gh"},
+        ]})
+        .to_string();
+        let parsed = parse_codex_models_cache(bytes.as_bytes()).unwrap();
+        assert_eq!(
+            parsed.models,
+            vec![ModelOption {
+                efforts: efforts(&["low"]),
+                ..model("gpt-a", None)
+            }]
+        );
+        assert_eq!(
+            parsed.report.skipped_rows,
+            vec![SkippedRow {
+                file: None,
+                index: 0,
+                reason: SkipReason::ControlCharacter,
+            }]
+        );
+        assert_eq!(parsed.report.control_character_labels, 1);
+        assert_eq!(parsed.report.skipped_efforts, 1);
+        assert_eq!(parsed.report.unlisted_default_efforts, 1);
+        assert_valid(parsed.models, None);
     }
 }

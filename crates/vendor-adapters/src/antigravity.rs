@@ -1,7 +1,13 @@
 use std::path::Path;
 
 use fl_core::VendorVersionAdapter;
-use fl_core::vendor_adapter::VendorCliVersionProbe;
+use fl_core::permissions::Vendor;
+use fl_core::vendor_adapter::{
+    Adapter, AdapterDescriptor, Catalog, ColourToken, ModelOption, Provenance, VendorCatalog,
+    VendorCliVersionProbe,
+};
+
+use crate::catalog_common::{efforts, permission_modes_for};
 
 const AUTO_UPDATE_DISABLED: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 
@@ -32,6 +38,76 @@ impl VendorVersionAdapter for AntigravityVersionAdapter {
             env: &[AUTO_UPDATE_DISABLED],
             parse: super::valid_release_version,
         })
+    }
+}
+
+/// Antigravity models FerroDeck and the Hub offer today, in that order.
+const AGY_BUILT_IN_MODELS: [&str; 5] = [
+    "gemini-4-argon",
+    "gemini-3.8-flash",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "gpt-oss-120b",
+];
+
+/// The levels `agy` takes as a `-low|-medium|-high` model suffix.
+const AGY_EFFORTS: [&str; 3] = ["low", "medium", "high"];
+
+/// The level a launch appends when none is chosen.
+const AGY_DEFAULT_EFFORT: &str = "medium";
+
+/// The model that runs only at [`AGY_DEFAULT_EFFORT`].
+const AGY_MEDIUM_ONLY_MODEL: &str = "gpt-oss-120b";
+
+/// The Antigravity [`Catalog`]. Built in only in phase 2: the live model list needs a running
+/// language server, so [`Catalog::catalog`] keeps its default and returns [`Catalog::built_in`].
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct AntigravityCatalogAdapter;
+
+impl Adapter for AntigravityCatalogAdapter {
+    fn vendor_id(&self) -> &'static str {
+        "antigravity"
+    }
+}
+
+impl Catalog for AntigravityCatalogAdapter {
+    fn descriptor(&self) -> AdapterDescriptor {
+        AdapterDescriptor {
+            label: "Google Antigravity".to_owned(),
+            colour: ColourToken::Violet,
+        }
+    }
+
+    /// Every model takes `low`, `medium` or `high` and defaults to `medium`, as a launch does.
+    /// The effort is part of the `agy` model id, so FerroDeck requires a choice for each model
+    /// with more than one level; `gpt-oss-120b` runs only at `medium` and needs none. No model
+    /// is the default and no context window is known (the Hub only assumes one).
+    fn built_in(&self) -> VendorCatalog {
+        VendorCatalog {
+            models: AGY_BUILT_IN_MODELS
+                .into_iter()
+                .map(|id| {
+                    let levels: &[&str] = if id == AGY_MEDIUM_ONLY_MODEL {
+                        &[AGY_DEFAULT_EFFORT]
+                    } else {
+                        &AGY_EFFORTS
+                    };
+                    ModelOption {
+                        id: id.to_owned(),
+                        label: None,
+                        is_default: false,
+                        efforts: efforts(levels),
+                        default_effort: Some(AGY_DEFAULT_EFFORT.to_owned()),
+                        effort_required: levels.len() > 1,
+                        context_window: None,
+                        selectable_windows: Vec::new(),
+                    }
+                })
+                .collect(),
+            models_source: Provenance::built_in(),
+            permission_modes: permission_modes_for(Vendor::Antigravity),
+            permission_source: Provenance::built_in(),
+        }
     }
 }
 
