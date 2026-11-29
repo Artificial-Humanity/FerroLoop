@@ -1,17 +1,22 @@
 //! Helpers that the vendor `Catalog` implementations share (#635, FerroHost phase 2): the
-//! permission postures a vendor's compiler accepts, and reading a vendor cache file under
-//! [`CatalogContext::home`].
+//! permission postures a vendor's compiler accepts, reading vendor cache files under
+//! [`CatalogContext::home`] (one file, or the JSON files of one directory), and logging what a
+//! cache parser left out.
 
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fl_core::permissions::{Posture, Transport, Vendor, VendorFacts, compile_posture};
 use fl_core::vendor_adapter::{
     CatalogContext, CatalogSource, EffortOption, MAX_JSON_SAFE_INTEGER, PermissionModeOption,
     Provenance, VendorAdapterError,
 };
+
+use crate::catalog_parse::ParseReport;
 
 /// The largest vendor cache file a catalog reads: 1 MiB, the Hub discovery's
 /// `MODEL_FILE_MAX_BYTES` (`crates/hub/src/discovery.rs`), so a cache that discovery cannot read
@@ -62,7 +67,17 @@ pub(crate) fn efforts(ids: &[&str]) -> Vec<EffortOption> {
 /// time. A modification time that the catalog JSON cannot carry (before the Unix epoch, or past
 /// the JSON millisecond limit) is left out, so the Hub ages the answer from its own call.
 pub(crate) fn file_provenance(meta: &Metadata, max_age: Option<Duration>) -> Provenance {
-    let observed_at = meta.modified().ok().filter(|time| {
+    cache_provenance(meta.modified().ok(), max_age)
+}
+
+/// Provenance of a list read from vendor cache files, observed at `observed_at`. A time that the
+/// catalog JSON cannot carry (before the Unix epoch, or past the JSON millisecond limit) is left
+/// out, as in [`file_provenance`].
+pub(crate) fn cache_provenance(
+    observed_at: Option<SystemTime>,
+    max_age: Option<Duration>,
+) -> Provenance {
+    let observed_at = observed_at.filter(|time| {
         time.duration_since(UNIX_EPOCH)
             .is_ok_and(|since| since.as_millis() <= u128::from(MAX_JSON_SAFE_INTEGER))
     });
@@ -70,6 +85,84 @@ pub(crate) fn file_provenance(meta: &Metadata, max_age: Option<Duration>) -> Pro
         source: CatalogSource::Cache,
         observed_at,
         max_age,
+    }
+}
+
+/// One line for the Hub log that counts what a cache parser left out or changed, or `None` for a
+/// clean parse. Only counts: never a model id, a file name or file content. Rows that the vendor
+/// or an owner rule hides ([`ParseReport::hidden_rows`]) are intended and are not counted.
+pub(crate) fn report_summary(report: &ParseReport) -> Option<String> {
+    let counts = [
+        (
+            report.skipped_files.len() + report.unread_files,
+            "skipped files",
+        ),
+        (report.refused_files, "refused links or special files"),
+        (report.skipped_rows.len(), "skipped rows"),
+        (report.skipped_efforts, "skipped efforts"),
+        (report.unlisted_default_efforts, "unlisted default efforts"),
+        (report.invalid_context_windows, "invalid context windows"),
+        (report.extra_default_models, "extra default models"),
+        (report.truncated_labels, "truncated labels"),
+        (
+            report.control_character_labels,
+            "labels with control characters",
+        ),
+        (report.truncated_windows, "truncated context windows"),
+        (report.truncated_models, "truncated models"),
+        (
+            usize::from(report.invalid_fetched_at),
+            "invalid fetch times",
+        ),
+    ];
+    let parts: Vec<String> = counts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// Write [`report_summary`] to standard error (the Hub log, as the Hub's own catalog messages)
+/// when it differs from the last summary logged for `vendor`. The adapter calls this once for
+/// each `catalog()` call, and the Hub calls `catalog()` again about every 30 s, so a fault that
+/// stays in the cache is logged once, not on each read. When a vendor's parse is clean again
+/// after a logged fault, one line says so. A first clean parse logs nothing.
+pub(crate) fn log_parse_report(vendor: &str, report: &ParseReport) {
+    /// The last summary logged for each vendor whose last parse was not clean. A vendor with a
+    /// clean last parse has no entry.
+    static LAST_LOGGED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    if let Some(line) = parse_report_log_line(&LAST_LOGGED, vendor, report_summary(report)) {
+        eprintln!("{line}");
+    }
+}
+
+/// The log line for `summary` (see [`report_summary`]) of `vendor`, or `None` when it repeats
+/// what `last` says was logged before. Updates `last`. A poisoned lock is used as it is: the map
+/// holds only strings, so a panic while it was held cannot leave it half-written.
+pub(crate) fn parse_report_log_line(
+    last: &Mutex<BTreeMap<String, String>>,
+    vendor: &str,
+    summary: Option<String>,
+) -> Option<String> {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    match summary {
+        Some(summary) => {
+            if last.get(vendor) == Some(&summary) {
+                return None;
+            }
+            let line = format!(
+                "fl-vendor-adapters: catalog of vendor `{vendor}`: the cache parser left out or \
+                 changed entries: {summary}"
+            );
+            last.insert(vendor.to_owned(), summary);
+            Some(line)
+        }
+        None => last.remove(vendor).map(|_| {
+            format!(
+                "fl-vendor-adapters: catalog of vendor `{vendor}`: the cache parse is clean again"
+            )
+        }),
     }
 }
 
@@ -146,16 +239,272 @@ pub(crate) fn read_cache_file(
         Err(CacheFileProblem::OutsideHome) => Err(invalid(format!(
             "the directory of `~/{rel_path}` resolves outside the home directory"
         ))),
-        Err(CacheFileProblem::NotRegular) => {
+        Err(CacheFileProblem::NotRegular | CacheFileProblem::Directory) => {
             Err(invalid(format!("`~/{rel_path}` is not a regular file")))
         }
-        Err(CacheFileProblem::TooLarge) => Err(invalid(format!(
+        // One file has no budget apart from its own cap, so `OverBudget` does not occur here.
+        Err(CacheFileProblem::TooLarge | CacheFileProblem::OverBudget) => Err(invalid(format!(
             "`~/{rel_path}` is larger than {MAX_CACHE_FILE_BYTES} bytes"
         ))),
         Err(CacheFileProblem::Io(kind)) => {
             Err(transport(format!("cannot read `~/{rel_path}`: {kind}")))
         }
     }
+}
+
+/// Where a vendor cache path starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheRoot<'a> {
+    /// [`CatalogContext::home`]. Messages show it as `~`.
+    Home,
+    /// An absolute directory that the user named in a vendor setting, such as
+    /// `$XDG_DATA_HOME`. The cache must resolve under this directory, which can be outside the
+    /// home directory. Messages show it as `name`, never as its value.
+    Setting { name: &'static str, path: &'a Path },
+}
+
+impl CacheRoot<'_> {
+    fn shown(&self) -> &'static str {
+        match self {
+            Self::Home => "~",
+            Self::Setting { name, .. } => name,
+        }
+    }
+
+    fn described(&self) -> String {
+        match self {
+            Self::Home => "the home directory".to_owned(),
+            Self::Setting { name, .. } => format!("`{name}`"),
+        }
+    }
+}
+
+/// One file that [`read_cache_dir`] read.
+#[derive(Debug)]
+pub(crate) struct CacheFile {
+    /// The file name (UTF-8, ends in `.json`).
+    pub(crate) name: String,
+    pub(crate) bytes: Vec<u8>,
+    /// The file's modification time, if the platform gives one.
+    pub(crate) modified: Option<SystemTime>,
+}
+
+/// What [`read_cache_dir`] read from a vendor cache directory. The two counts are counts only:
+/// no name of a left-out entry is kept.
+#[derive(Debug, Default)]
+pub(crate) struct CacheDir {
+    /// The JSON files read, sorted by name.
+    pub(crate) files: Vec<CacheFile>,
+    /// JSON entries left out unread: a directory (such as `old.json/`), a file larger than
+    /// [`MAX_CACHE_FILE_BYTES`], a file larger than the bytes left in the budget, and every
+    /// entry after the first `max_files` by name.
+    pub(crate) unread: usize,
+    /// JSON entries refused because they are not regular files: a symbolic link (to anything),
+    /// a FIFO, a device or a socket. They are never read.
+    pub(crate) refused: usize,
+}
+
+/// Read every `*.json` file in the vendor cache directory `rel_dir` under `root`, sorted by
+/// name.
+///
+/// * `Ok(None)` when the context has no home ([`CatalogContext::home`] is `None` reads no cache,
+///   whatever the root), or the root, the directory or a directory on its path does not exist
+///   or is not a directory.
+/// * `Ok(Some(dir))` otherwise; `dir.files` is empty when the directory holds no readable JSON
+///   file (for example when every JSON entry was skipped).
+/// * `Err(Transport)` when the deadline passes or the directory or a file cannot be read (an
+///   I/O error).
+/// * `Err(InvalidConfig)` when the directory itself resolves outside the root.
+///
+/// A JSON file is an entry whose name has the extension `json` (as the Hub's discovery selects
+/// them: `Path::extension`, case-sensitive). Other entries, and names that are not UTF-8, are
+/// ignored. A file removed between the listing and the read is ignored too.
+///
+/// **Skipped entries.** An unusable JSON entry is skipped and counted; it never makes the whole
+/// directory an error, and the other files are still read:
+///
+/// * [`CacheDir::refused`]: a symbolic link (whatever it points at), a FIFO, a device or a
+///   socket. These are refused at `lstat`, before any open; a path swapped after that check is
+///   refused on the open (`O_NOFOLLOW`) or on the handle (`fstat`). Nothing is read through a
+///   link or from a non-regular file.
+/// * [`CacheDir::unread`]: a directory (by `lstat`, so not a link to one), a file larger than
+///   [`MAX_CACHE_FILE_BYTES`], a file larger than the bytes left in the `max_total_bytes` budget
+///   (a later, smaller file can still fit), and every JSON entry after the first `max_files`
+///   names in byte order. Such files are not read.
+///
+/// **Link policy**: the same as [`read_cache_file`] for each file, except that a refused entry
+/// is skipped instead of failing the read. Directories on the path may be links, but the
+/// directory must resolve (canonically) under the canonical root. The same check-then-open
+/// window as [`read_cache_file`] is accepted.
+///
+/// **Bounds.** At most `max_files` names (the smallest by byte order) are held while listing,
+/// and at most `max_total_bytes` bytes plus one are read: each file is read with a limit of the
+/// smaller of [`MAX_CACHE_FILE_BYTES`] and the bytes left in the budget. The deadline is checked
+/// before each directory entry.
+///
+/// `rel_dir` must be relative with no `..`; the caller passes a constant. Error messages are
+/// fixed text that names the root (`~` or the setting name), `rel_dir` and an I/O error kind.
+/// They never name the home directory, the setting's value, a file name or file contents.
+pub(crate) fn read_cache_dir(
+    cx: &CatalogContext<'_>,
+    vendor: &str,
+    root: CacheRoot<'_>,
+    rel_dir: &str,
+    max_files: usize,
+    max_total_bytes: u64,
+) -> Result<Option<CacheDir>, VendorAdapterError> {
+    let shown = format!("{}/{rel_dir}", root.shown());
+    let invalid = |reason: String| VendorAdapterError::InvalidConfig {
+        vendor: vendor.to_owned(),
+        reason,
+    };
+    let transport = |reason: String| VendorAdapterError::Transport {
+        vendor: vendor.to_owned(),
+        reason,
+    };
+    let rel = Path::new(rel_dir);
+    if rel.as_os_str().is_empty()
+        || !rel
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(invalid(format!(
+            "cache directory `{shown}` is not inside {}",
+            root.described()
+        )));
+    }
+    let Some(home) = cx.home else {
+        return Ok(None);
+    };
+    let base = match root {
+        CacheRoot::Home => home,
+        CacheRoot::Setting { path, .. } if path.is_absolute() => path,
+        CacheRoot::Setting { name, .. } => {
+            return Err(invalid(format!("`{name}` is not an absolute path")));
+        }
+    };
+    let problem = match read_json_files(cx, base, rel, max_files, max_total_bytes) {
+        Ok(found) => return Ok(found),
+        Err(problem) => problem,
+    };
+    Err(match problem {
+        DirProblem::Deadline => transport(format!(
+            "the catalog deadline passed while reading `{shown}`"
+        )),
+        DirProblem::OutsideRoot => {
+            invalid(format!("`{shown}` resolves outside {}", root.described()))
+        }
+        DirProblem::Io(kind) => transport(format!("cannot read `{shown}`: {kind}")),
+    })
+}
+
+/// Why [`read_cache_dir`] read no files. Carries no path, file name or file content. An
+/// unusable entry is not a problem of the directory: it is skipped and counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirProblem {
+    Deadline,
+    OutsideRoot,
+    Io(ErrorKind),
+}
+
+fn read_json_files(
+    cx: &CatalogContext<'_>,
+    base: &Path,
+    rel: &Path,
+    max_files: usize,
+    max_total_bytes: u64,
+) -> Result<Option<CacheDir>, DirProblem> {
+    let io = |error: std::io::Error| DirProblem::Io(error.kind());
+    if cx.remaining().is_zero() {
+        return Err(DirProblem::Deadline);
+    }
+    let base = match base.canonicalize() {
+        Ok(base) => base,
+        Err(error) if is_missing(error.kind()) => return Ok(None),
+        Err(error) => return Err(io(error)),
+    };
+    let dir = match base.join(rel).canonicalize() {
+        Ok(dir) => dir,
+        Err(error) if is_missing(error.kind()) => return Ok(None),
+        Err(error) => return Err(io(error)),
+    };
+    if !dir.starts_with(&base) {
+        return Err(DirProblem::OutsideRoot);
+    }
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if is_missing(error.kind()) => return Ok(None),
+        Err(error) => return Err(io(error)),
+    };
+    // The smallest `max_files` names (byte order) seen so far; a max-heap, so the largest is
+    // dropped (and counted) when one more is pushed. The listing order does not matter.
+    let mut names = BinaryHeap::new();
+    let mut over_cap = 0;
+    for entry in entries {
+        if cx.remaining().is_zero() {
+            return Err(DirProblem::Deadline);
+        }
+        let entry = entry.map_err(io)?;
+        let name = entry.file_name();
+        let path = Path::new(&name);
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        names.push(name.to_owned());
+        if names.len() > max_files {
+            names.pop();
+            over_cap += 1;
+        }
+    }
+    let names = names.into_sorted_vec();
+    let mut left = max_total_bytes;
+    let mut found = CacheDir {
+        files: Vec::with_capacity(names.len()),
+        unread: over_cap,
+        refused: 0,
+    };
+    for name in names {
+        if cx.remaining().is_zero() {
+            return Err(DirProblem::Deadline);
+        }
+        match read_regular_within(
+            &dir.join(&name),
+            MAX_CACHE_FILE_BYTES,
+            left,
+            open_nofollow_nonblocking,
+        ) {
+            Ok(Some((bytes, meta))) => {
+                left -= bytes.len() as u64;
+                found.files.push(CacheFile {
+                    name,
+                    bytes,
+                    modified: meta.modified().ok(),
+                });
+            }
+            // Removed after the listing.
+            Ok(None) => {}
+            // A directory named `*.json`, a file past the per-file cap (the Hub's discovery
+            // leaves both out too), or a file past what is left of the budget: not read.
+            Err(
+                CacheFileProblem::Directory
+                | CacheFileProblem::TooLarge
+                | CacheFileProblem::OverBudget,
+            ) => found.unread += 1,
+            // A link or a FIFO, device or socket: refused before anything is read.
+            // `read_regular_within` does not resolve directories, so `OutsideHome` does not
+            // occur here; it is refused with the rest for a complete match.
+            Err(
+                CacheFileProblem::FinalLink
+                | CacheFileProblem::NotRegular
+                | CacheFileProblem::OutsideHome,
+            ) => found.refused += 1,
+            Err(CacheFileProblem::Io(kind)) => return Err(DirProblem::Io(kind)),
+        }
+    }
+    Ok(Some(found))
 }
 
 /// Why a cache file was not read. Carries no path and no file content.
@@ -165,10 +514,15 @@ enum CacheFileProblem {
     FinalLink,
     /// The directory that holds the file resolves outside the home directory.
     OutsideHome,
-    /// Not a regular file (a directory, FIFO, device or socket).
+    /// Not a regular file (a FIFO, device or socket; or a directory seen only on the open
+    /// handle, which means the path changed after the `lstat` check).
     NotRegular,
-    /// Larger than the limit.
+    /// A directory, by `lstat`.
+    Directory,
+    /// Larger than the per-file cap.
     TooLarge,
+    /// Within the per-file cap, but larger than the bytes left in a shared budget.
+    OverBudget,
     Io(ErrorKind),
 }
 
@@ -212,6 +566,19 @@ fn read_regular_capped(
     max: u64,
     open: impl FnOnce(&Path) -> std::io::Result<File>,
 ) -> Result<Option<(Vec<u8>, Metadata)>, CacheFileProblem> {
+    read_regular_within(path, max, max, open)
+}
+
+/// [`read_regular_capped`] with a per-file `cap` and the bytes `left` in a shared budget. The
+/// cap is checked first, so a file past the cap is [`CacheFileProblem::TooLarge`] whatever the
+/// budget; a file within the cap but past `left` is [`CacheFileProblem::OverBudget`]. At most
+/// the smaller of the two, plus one byte, is read.
+fn read_regular_within(
+    path: &Path,
+    cap: u64,
+    left: u64,
+    open: impl FnOnce(&Path) -> std::io::Result<File>,
+) -> Result<Option<(Vec<u8>, Metadata)>, CacheFileProblem> {
     let listed = match path.symlink_metadata() {
         Ok(meta) => meta,
         Err(error) if is_missing(error.kind()) => return Ok(None),
@@ -220,12 +587,13 @@ fn read_regular_capped(
     if listed.file_type().is_symlink() {
         return Err(CacheFileProblem::FinalLink);
     }
+    if listed.is_dir() {
+        return Err(CacheFileProblem::Directory);
+    }
     if !listed.is_file() {
         return Err(CacheFileProblem::NotRegular);
     }
-    if listed.len() > max {
-        return Err(CacheFileProblem::TooLarge);
-    }
+    size_check(listed.len(), cap, left)?;
     let file = match open(path) {
         Ok(file) => file,
         // Removed between the check and the open.
@@ -233,9 +601,25 @@ fn read_regular_capped(
         Err(error) if is_link_refusal(&error) => return Err(CacheFileProblem::FinalLink),
         Err(error) => return Err(CacheFileProblem::Io(error.kind())),
     };
-    let meta = check_opened(&file, max)?;
-    let bytes = read_capped(file, max)?;
+    let meta = check_opened(&file, cap, left)?;
+    let max = cap.min(left);
+    let bytes = read_capped(file, max).map_err(|problem| match problem {
+        // The file grew after the size checks; past the cap is still the cap's error.
+        CacheFileProblem::TooLarge if max < cap => CacheFileProblem::OverBudget,
+        problem => problem,
+    })?;
     Ok(Some((bytes, meta)))
+}
+
+/// `len` against the per-file `cap` first, then against the bytes `left` in the budget.
+fn size_check(len: u64, cap: u64, left: u64) -> Result<(), CacheFileProblem> {
+    if len > cap {
+        Err(CacheFileProblem::TooLarge)
+    } else if len > left {
+        Err(CacheFileProblem::OverBudget)
+    } else {
+        Ok(())
+    }
 }
 
 /// `open(2)` with `O_NOFOLLOW` reports a final symbolic link as `ELOOP`.
@@ -252,17 +636,16 @@ fn is_link_refusal(error: &std::io::Error) -> bool {
 }
 
 /// The open handle's own metadata (`fstat`), which closes the race with a path swapped after
-/// the `lstat` pre-check: the handle must be a regular file of at most `max` bytes.
-fn check_opened(file: &File, max: u64) -> Result<Metadata, CacheFileProblem> {
+/// the `lstat` pre-check: the handle must be a regular file within the per-file `cap` and the
+/// bytes `left` in the budget ([`size_check`]).
+fn check_opened(file: &File, cap: u64, left: u64) -> Result<Metadata, CacheFileProblem> {
     let meta = file
         .metadata()
         .map_err(|error| CacheFileProblem::Io(error.kind()))?;
     if !meta.is_file() {
         return Err(CacheFileProblem::NotRegular);
     }
-    if meta.len() > max {
-        return Err(CacheFileProblem::TooLarge);
-    }
+    size_check(meta.len(), cap, left)?;
     Ok(meta)
 }
 
@@ -503,7 +886,7 @@ mod tests {
         let result = returns_promptly(&fifo, move || {
             let file =
                 open_nofollow_nonblocking(&opened).map_err(|e| CacheFileProblem::Io(e.kind()))?;
-            check_opened(&file, MAX_CACHE_FILE_BYTES).map(|_| ())
+            check_opened(&file, MAX_CACHE_FILE_BYTES, MAX_CACHE_FILE_BYTES).map(|_| ())
         });
         assert_eq!(result, Err(CacheFileProblem::NotRegular));
 
@@ -536,7 +919,7 @@ mod tests {
         );
         assert_eq!(
             read_regular_capped(root.path(), 16, never).map(|f| f.is_some()),
-            Err(CacheFileProblem::NotRegular)
+            Err(CacheFileProblem::Directory)
         );
         let big = root.path().join("big");
         std::fs::write(&big, [b' '; 17]).unwrap();
@@ -569,10 +952,10 @@ mod tests {
         std::fs::write(&big, [b' '; 17]).unwrap();
         let handle = File::open(&big).unwrap();
         assert_eq!(
-            check_opened(&handle, 16).err(),
+            check_opened(&handle, 16, 16).err(),
             Some(CacheFileProblem::TooLarge)
         );
-        assert!(check_opened(&handle, 17).is_ok());
+        assert!(check_opened(&handle, 17, 17).is_ok());
         assert_eq!(
             read_regular_capped(&small, 16, |_| File::open(&big)).map(|f| f.is_some()),
             Err(CacheFileProblem::TooLarge)
@@ -706,5 +1089,432 @@ mod tests {
         assert_eq!(provenance.source, CatalogSource::Cache);
         assert_eq!(provenance.observed_at, Some(at));
         assert_eq!(provenance.max_age, None);
+    }
+
+    fn names(found: &CacheDir) -> Vec<&str> {
+        found.files.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    fn dir_in(
+        home: &Path,
+        root: CacheRoot<'_>,
+        max_files: usize,
+        max_bytes: u64,
+    ) -> Result<Option<CacheDir>, VendorAdapterError> {
+        let far = Instant::now() + Duration::from_secs(60);
+        let cx = CatalogContext::new(Some(home), &no_env, far);
+        read_cache_dir(&cx, "x", root, ".x/cat", max_files, max_bytes)
+    }
+
+    fn dir_reason(error: VendorAdapterError) -> String {
+        match error {
+            VendorAdapterError::InvalidConfig { reason, .. }
+            | VendorAdapterError::Transport { reason, .. } => reason,
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    /// JSON files are read in name order; other names (and a dot file named `.json`) are
+    /// ignored; a missing directory, home or root is `None`, and an empty directory is no files.
+    #[test]
+    fn read_cache_dir_reads_json_files_in_name_order() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(
+            dir_in(home.path(), CacheRoot::Home, 8, 1024)
+                .unwrap()
+                .is_none()
+        );
+        let dir = home.path().join(".x/cat");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            dir_in(home.path(), CacheRoot::Home, 8, 1024)
+                .unwrap()
+                .unwrap()
+                .files
+                .is_empty()
+        );
+        for (name, body) in [
+            ("20-b.json", "{\"b\":1}"),
+            ("10-a.json", "{\"a\":1}"),
+            ("notes.txt", "not read"),
+            ("upper.JSON", "not read"),
+            (".json", "not read"),
+            ("30-c.json.bak", "not read"),
+        ] {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        // A subdirectory without the extension is ignored, too.
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let files = dir_in(home.path(), CacheRoot::Home, 8, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&files), ["10-a.json", "20-b.json"]);
+        assert_eq!((files.unread, files.refused), (0, 0));
+        assert_eq!(files.files[0].bytes, b"{\"a\":1}");
+        assert!(files.files[0].modified.is_some());
+
+        let far = Instant::now() + Duration::from_secs(60);
+        let no_home = CatalogContext::new(None, &no_env, far);
+        assert!(
+            read_cache_dir(&no_home, "x", CacheRoot::Home, ".x/cat", 8, 1024)
+                .unwrap()
+                .is_none()
+        );
+        let missing = home.path().join("gone");
+        let root = CacheRoot::Setting {
+            name: "$X",
+            path: &missing,
+        };
+        assert!(dir_in(home.path(), root, 8, 1024).unwrap().is_none());
+        // A regular file where the directory should be is a missing cache.
+        std::fs::write(home.path().join(".y"), b"").unwrap();
+        let cx = CatalogContext::new(Some(home.path()), &no_env, far);
+        assert!(
+            read_cache_dir(&cx, "x", CacheRoot::Home, ".y/cat", 8, 1024)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn read_cache_dir_refuses_escaping_paths_and_a_relative_root() {
+        let home = tempfile::tempdir().unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
+        let cx = CatalogContext::new(Some(home.path()), &no_env, far);
+        for escaping in ["", "../cat", "/etc", ".x/../../cat"] {
+            assert!(matches!(
+                read_cache_dir(&cx, "x", CacheRoot::Home, escaping, 8, 1024),
+                Err(VendorAdapterError::InvalidConfig { .. })
+            ));
+        }
+        let relative = Path::new("relative/dir");
+        let error = read_cache_dir(
+            &cx,
+            "x",
+            CacheRoot::Setting {
+                name: "$X",
+                path: relative,
+            },
+            "cat",
+            8,
+            1024,
+        )
+        .unwrap_err();
+        assert_eq!(dir_reason(error), "`$X` is not an absolute path");
+    }
+
+    /// Past the file limit, the first names in byte order are read and the rest are counted as
+    /// unread; other names do not count.
+    #[test]
+    fn read_cache_dir_keeps_the_first_names_past_the_file_count() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".x/cat");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in [2, 10, 0, 1] {
+            std::fs::write(dir.join(format!("{n}.json")), b"{}").unwrap();
+            std::fs::write(dir.join(format!("{n}.txt")), b"{}").unwrap();
+        }
+        let all = dir_in(home.path(), CacheRoot::Home, 4, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&all), ["0.json", "1.json", "10.json", "2.json"]);
+        assert_eq!(all.unread, 0);
+        // Byte order, not numeric order: `2.json` sorts last and is the one left out.
+        let capped = dir_in(home.path(), CacheRoot::Home, 3, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&capped), ["0.json", "1.json", "10.json"]);
+        assert_eq!((capped.unread, capped.refused), (1, 0));
+        let none = dir_in(home.path(), CacheRoot::Home, 0, 1024)
+            .unwrap()
+            .unwrap();
+        assert!(none.files.is_empty());
+        assert_eq!(none.unread, 4);
+    }
+
+    /// The files together may hold at most the byte budget; exactly the budget is read. A file
+    /// past what is left is not read and is counted; a later, smaller file can still fit.
+    #[test]
+    fn read_cache_dir_skips_files_past_the_total_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".x/cat");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), [b' '; 6]).unwrap();
+        std::fs::write(dir.join("b.json"), [b' '; 4]).unwrap();
+        let exact = dir_in(home.path(), CacheRoot::Home, 8, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&exact), ["a.json", "b.json"]);
+        assert_eq!(exact.unread, 0);
+        std::fs::write(dir.join("c.json"), [b' '; 3]).unwrap();
+        let found = dir_in(home.path(), CacheRoot::Home, 8, 9).unwrap().unwrap();
+        assert_eq!(names(&found), ["a.json", "c.json"]);
+        assert_eq!((found.unread, found.refused), (1, 0));
+    }
+
+    /// One file past `MAX_CACHE_FILE_BYTES` is skipped and counted; the other files are read.
+    #[test]
+    fn read_cache_dir_skips_a_file_past_the_per_file_cap() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".x/cat");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), b"{}").unwrap();
+        let big = vec![b' '; usize::try_from(MAX_CACHE_FILE_BYTES).unwrap() + 1];
+        std::fs::write(dir.join("b.json"), big).unwrap();
+        std::fs::write(dir.join("c.json"), b"{}").unwrap();
+        let found = dir_in(home.path(), CacheRoot::Home, 8, 4 * MAX_CACHE_FILE_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&found), ["a.json", "c.json"]);
+        assert_eq!(found.unread, 1);
+    }
+
+    /// With less than `MAX_CACHE_FILE_BYTES` left in the budget, a file past the per-file cap
+    /// and a file within the cap but past what is left are both left out unread.
+    #[test]
+    fn read_cache_dir_skips_past_the_cap_and_past_the_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".x/cat");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cap = usize::try_from(MAX_CACHE_FILE_BYTES).unwrap();
+        // `a.json` uses most of the budget, so less than the cap is left for `b.json`.
+        std::fs::write(dir.join("a.json"), vec![b' '; cap]).unwrap();
+        std::fs::write(dir.join("b.json"), vec![b' '; cap + 1]).unwrap();
+        let budget = MAX_CACHE_FILE_BYTES + MAX_CACHE_FILE_BYTES / 2;
+        let found = dir_in(home.path(), CacheRoot::Home, 8, budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&found), ["a.json"]);
+        assert_eq!(found.unread, 1);
+
+        std::fs::write(dir.join("b.json"), vec![b' '; cap]).unwrap();
+        let found = dir_in(home.path(), CacheRoot::Home, 8, budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&found), ["a.json"]);
+        assert_eq!(found.unread, 1);
+    }
+
+    /// A directory whose name ends in `.json` is skipped and counted as unread (the Hub's
+    /// discovery skips it too); a link to a directory is counted as refused.
+    #[cfg(unix)]
+    #[test]
+    fn read_cache_dir_skips_a_directory_named_json() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".x/cat");
+        std::fs::create_dir_all(dir.join("old.json")).unwrap();
+        std::fs::write(dir.join("a.json"), b"{}").unwrap();
+        let found = dir_in(home.path(), CacheRoot::Home, 8, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&found), ["a.json"]);
+        assert_eq!((found.unread, found.refused), (1, 0));
+
+        std::os::unix::fs::symlink(dir.join("old.json"), dir.join("link.json")).unwrap();
+        let found = dir_in(home.path(), CacheRoot::Home, 8, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&found), ["a.json"]);
+        assert_eq!((found.unread, found.refused), (1, 1));
+    }
+
+    /// The size checks take the per-file cap first, then the budget.
+    #[test]
+    fn size_check_orders_the_cap_before_the_budget() {
+        assert_eq!(size_check(16, 16, 16), Ok(()));
+        assert_eq!(size_check(17, 16, 4), Err(CacheFileProblem::TooLarge));
+        assert_eq!(size_check(5, 16, 4), Err(CacheFileProblem::OverBudget));
+    }
+
+    /// A linked JSON file is refused and counted (whatever it points at) and nothing is read
+    /// through it; a FIFO is refused without waiting; a linked directory on the path is read only
+    /// when it resolves under the root.
+    #[cfg(unix)]
+    #[test]
+    fn read_cache_dir_link_policy() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".x/cat");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(home.path().join("real.json"), b"{\"linked\":1}").unwrap();
+        std::fs::write(dir.join("a.json"), b"{}").unwrap();
+        symlink(home.path().join("real.json"), dir.join("TOPSECRET-b.json")).unwrap();
+        symlink(home.path().join("gone.json"), dir.join("c.json")).unwrap();
+        let found = dir_in(home.path(), CacheRoot::Home, 8, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&found), ["a.json"]);
+        assert_eq!((found.unread, found.refused), (0, 2));
+        assert!(found.files.iter().all(|f| f.bytes == b"{}"));
+        std::fs::remove_file(dir.join("TOPSECRET-b.json")).unwrap();
+        std::fs::remove_file(dir.join("c.json")).unwrap();
+
+        // A FIFO is not waited on.
+        make_fifo(&dir.join("fifo.json"));
+        let root = home.path().to_owned();
+        let fifo = dir.join("fifo.json");
+        let found = returns_promptly(&fifo, move || {
+            dir_in(&root, CacheRoot::Home, 8, 1024).map_err(dir_reason)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(names(&found), ["a.json"]);
+        assert_eq!((found.unread, found.refused), (0, 1));
+        std::fs::remove_file(dir.join("fifo.json")).unwrap();
+
+        // `~/.y` links to `~/.x`: inside the home, read.
+        symlink(home.path().join(".x"), home.path().join(".y")).unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
+        let cx = CatalogContext::new(Some(home.path()), &no_env, far);
+        let files = read_cache_dir(&cx, "x", CacheRoot::Home, ".y/cat", 8, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&files), ["a.json"]);
+
+        // `~/.z` links outside the home: refused.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("cat")).unwrap();
+        symlink(outside.path(), home.path().join(".z")).unwrap();
+        let error = read_cache_dir(&cx, "x", CacheRoot::Home, ".z/cat", 8, 1024).unwrap_err();
+        assert_eq!(
+            dir_reason(error),
+            "`~/.z/cat` resolves outside the home directory"
+        );
+    }
+
+    /// A setting root outside the home directory is read; a directory under it that links out of
+    /// it is refused, and messages name the setting, never its value.
+    #[cfg(unix)]
+    #[test]
+    fn read_cache_dir_under_a_setting_root_outside_home() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(data.path().join("v/cat")).unwrap();
+        std::fs::write(data.path().join("v/cat/a.json"), b"{}").unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
+        let cx = CatalogContext::new(Some(home.path()), &no_env, far);
+        let root = CacheRoot::Setting {
+            name: "$DATA",
+            path: data.path(),
+        };
+        let files = read_cache_dir(&cx, "x", root, "v/cat", 8, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&files), ["a.json"]);
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir(elsewhere.path().join("cat")).unwrap();
+        symlink(elsewhere.path(), data.path().join("w")).unwrap();
+        let error = read_cache_dir(&cx, "x", root, "w/cat", 8, 1024).unwrap_err();
+        let text = dir_reason(error);
+        assert_eq!(text, "`$DATA/w/cat` resolves outside `$DATA`");
+        assert!(!text.contains(&*data.path().to_string_lossy()));
+    }
+
+    #[test]
+    fn read_cache_dir_past_its_deadline_is_a_transport_error() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".x/cat")).unwrap();
+        let cx = CatalogContext::new(Some(home.path()), &no_env, Instant::now());
+        let error = read_cache_dir(&cx, "x", CacheRoot::Home, ".x/cat", 8, 1024).unwrap_err();
+        assert!(
+            matches!(error, VendorAdapterError::Transport { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// The log line counts what the parser left out, and never names an id or a file.
+    #[test]
+    fn report_summary_counts_only() {
+        use crate::catalog_parse::{ParseError, ParseReport, SkipReason, SkippedFile, SkippedRow};
+        assert_eq!(report_summary(&ParseReport::default()), None);
+        let hidden_only = ParseReport {
+            hidden_rows: 7,
+            ..ParseReport::default()
+        };
+        assert_eq!(report_summary(&hidden_only), None);
+        let report = ParseReport {
+            hidden_rows: 3,
+            skipped_rows: vec![SkippedRow {
+                file: Some("TOPSECRET-file.json".into()),
+                index: 4,
+                reason: SkipReason::DuplicateId("TOPSECRET-model".into()),
+            }],
+            skipped_files: vec![SkippedFile {
+                name: "TOPSECRET-other.json".into(),
+                error: ParseError::WrongShape("x"),
+            }],
+            truncated_models: 2,
+            invalid_fetched_at: true,
+            ..ParseReport::default()
+        };
+        let line = report_summary(&report).unwrap();
+        assert_eq!(
+            line,
+            "1 skipped files, 1 skipped rows, 2 truncated models, 1 invalid fetch times"
+        );
+        assert!(!line.contains("TOPSECRET"));
+        // Entries the reader left out count as skipped files.
+        let unread = ParseReport {
+            unread_files: 2,
+            ..report
+        };
+        assert_eq!(
+            report_summary(&unread).unwrap(),
+            "3 skipped files, 1 skipped rows, 2 truncated models, 1 invalid fetch times"
+        );
+        // Entries the reader refused have their own count.
+        let refused = ParseReport {
+            refused_files: 2,
+            ..ParseReport::default()
+        };
+        assert_eq!(
+            report_summary(&refused).unwrap(),
+            "2 refused links or special files"
+        );
+    }
+
+    /// A summary is logged once while it stays the same, again when it changes, and once more
+    /// when the parse is clean again; a first clean parse logs nothing. Vendors are separate.
+    #[test]
+    fn parse_report_log_line_logs_only_changes() {
+        let last = Mutex::new(BTreeMap::new());
+        let two = || Some("2 skipped rows".to_owned());
+        assert_eq!(parse_report_log_line(&last, "v", None), None);
+        let first = parse_report_log_line(&last, "v", two()).unwrap();
+        assert_eq!(
+            first,
+            "fl-vendor-adapters: catalog of vendor `v`: the cache parser left out or changed \
+             entries: 2 skipped rows"
+        );
+        assert_eq!(parse_report_log_line(&last, "v", two()), None);
+        // Another vendor with the same counts has its own line.
+        assert!(parse_report_log_line(&last, "w", two()).is_some());
+        let changed = parse_report_log_line(&last, "v", Some("3 skipped rows".to_owned()));
+        assert!(changed.unwrap().ends_with("entries: 3 skipped rows"));
+        assert_eq!(
+            parse_report_log_line(&last, "v", None).unwrap(),
+            "fl-vendor-adapters: catalog of vendor `v`: the cache parse is clean again"
+        );
+        assert_eq!(parse_report_log_line(&last, "v", None), None);
+        // The same fault after a clean parse is logged again.
+        assert!(parse_report_log_line(&last, "v", two()).is_some());
+    }
+
+    /// A lock poisoned by a panic elsewhere is still used.
+    #[test]
+    fn parse_report_log_line_tolerates_a_poisoned_lock() {
+        let last = Mutex::new(BTreeMap::new());
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = last.lock().unwrap();
+            panic!("poison the lock");
+        });
+        assert!(last.is_poisoned());
+        assert!(parse_report_log_line(&last, "v", Some("1 skipped rows".to_owned())).is_some());
+        assert_eq!(
+            parse_report_log_line(&last, "v", Some("1 skipped rows".to_owned())),
+            None
+        );
     }
 }
