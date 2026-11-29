@@ -2012,6 +2012,25 @@ mod tests {
         }
     }
 
+    /// The Hub serves `GET /api/v1/vendors` from the catalog registry the composition installs.
+    /// A composition that skipped it would leave the Hub with an empty vendor list.
+    #[test]
+    fn composed_vendor_host_adapters_installs_the_catalog_registry() {
+        let _ = composed_vendor_host_adapters();
+        // The first install wins, so a later install returns the registry already in place.
+        let installed = fl_hub::set_global_catalog_adapters(
+            fl_core::vendor_adapter::CatalogRegistry::default(),
+        );
+        assert!(!installed.is_empty(), "composition installed no catalogs");
+        for vendor in ["claude", "antigravity", "grok"] {
+            let adapter = installed
+                .lookup(vendor)
+                .unwrap_or_else(|| panic!("no catalog adapter for `{vendor}`"));
+            assert_eq!(adapter.vendor_id(), vendor);
+            adapter.built_in().validate().unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn runtime_version_probes_use_composed_startup_update_controls() {
