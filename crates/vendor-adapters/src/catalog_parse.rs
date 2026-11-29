@@ -56,9 +56,13 @@ pub(crate) struct ParseReport {
     pub(crate) skipped_rows: Vec<SkippedRow>,
     /// Files left out because they are not JSON or have the wrong shape (Muse only).
     pub(crate) skipped_files: Vec<SkippedFile>,
-    /// JSON entries the cache reader left out before parsing: a directory named `*.json`, or a
-    /// file past the 1 MiB cap (Muse only). The log line counts them as skipped files.
+    /// JSON entries the cache reader left out unread before parsing (Muse only): a directory
+    /// named `*.json`, a file past the 1 MiB cap, a file past the 4 MiB budget, or an entry
+    /// past the 64-file cap. The log line counts them as skipped files.
     pub(crate) unread_files: usize,
+    /// JSON entries the cache reader refused before parsing (Muse only): a symbolic link, a
+    /// FIFO, a device or a socket. Nothing was read from them.
+    pub(crate) refused_files: usize,
     /// Effort entries left out: no usable id, a repeat, or past [`MAX_EFFORTS_PER_MODEL`].
     /// Efforts withheld by an owner rule (Muse `none` and `ultra`) are not counted.
     pub(crate) skipped_efforts: usize,
@@ -67,7 +71,9 @@ pub(crate) struct ParseReport {
     /// Context windows dropped because they are not a positive integer within
     /// [`MAX_JSON_SAFE_INTEGER`]. A missing or `null` window is not counted.
     pub(crate) invalid_context_windows: usize,
-    /// Default-model flags dropped because an earlier model already has one.
+    /// Default-model flags dropped because an earlier model already has one. An adapter that
+    /// replaces every cache default flag with its own default (Muse) sets this to zero: no
+    /// cache flag is used there, so a second one is not a fault.
     pub(crate) extra_default_models: usize,
     /// Labels cut to [`MAX_LABEL_BYTES`].
     pub(crate) truncated_labels: usize,

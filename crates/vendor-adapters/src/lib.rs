@@ -17,6 +17,14 @@ mod muse_catalog;
 pub use claude::{ClaudeHostAdapter, ClaudePostCompactionContext};
 pub use codex::CodexHostAdapter;
 
+/// This crate's copies of Muse lists that `fl-wire` owns. This crate does not depend on
+/// `fl-wire`, so the composition test in `fl-cli` (`cmd::agent::tests`) checks them against the
+/// `fl-wire` lists. Not an API: exposed only for that test.
+#[doc(hidden)]
+pub mod muse_wire_copies {
+    pub use crate::muse_catalog::{MUSE_BUILT_IN_EFFORTS, TIER_ORDER, WITHHELD_TIERS};
+}
+
 use std::sync::Arc;
 
 use fl_core::vendor_adapter::{CatalogRegistry, valid_release_version};

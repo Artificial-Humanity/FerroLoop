@@ -892,63 +892,68 @@ fn muse_catalog_directory_must_stay_under_xdg_data_home() {
     assert!(!reason.contains(&*data.path().to_string_lossy()));
 }
 
+/// A linked JSON file and a FIFO named `*.json` are skipped (never read or waited on); the
+/// other files are served. A single cache file (Codex, Grok) that is a link is still refused.
 #[cfg(unix)]
 #[test]
-fn muse_catalog_file_that_is_a_symbolic_link_is_refused() {
+fn muse_catalog_skips_a_symbolic_link_and_a_fifo() {
+    use std::os::unix::ffi::OsStrExt;
     let home = tempfile::tempdir().unwrap();
     let dir = muse_dir(home.path());
     copy_muse_fixtures(&dir);
+    let expected = catalog_in("muse", home.path()).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(
+        elsewhere.path().join("x.json"),
+        br#"{"rows": [{"model_id": "muse-linked", "visibility": "visible"}]}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("x.json"), dir.join("00-link.json")).unwrap();
     std::os::unix::fs::symlink(dir.join("10-meta.json"), dir.join("30-link.json")).unwrap();
-    let error = catalog_in("muse", home.path()).unwrap_err();
-    let VendorAdapterError::InvalidConfig { reason, .. } = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(
-        reason,
-        "a JSON file in `~/.local/share/muse/model-catalog` is a symbolic link; vendor cache \
-         links are not followed"
-    );
+    let fifo = std::ffi::CString::new(dir.join("05-fifo.json").as_os_str().as_bytes()).unwrap();
+    // SAFETY: `fifo` is a valid NUL-terminated C string for the duration of the call.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let catalog = catalog_in("muse", home.path()).unwrap();
+    assert_eq!(catalog, expected);
+    assert!(!ids(&catalog).contains(&"muse-linked"));
 }
 
+/// Past 64 JSON files, the first 64 names in byte order are read and the rest are skipped; past
+/// the 4 MiB budget, a file that does not fit is skipped. The catalog is still served.
 #[test]
-fn muse_catalog_caps_the_file_count_and_total_bytes() {
+fn muse_catalog_skips_files_past_the_file_count_and_total_bytes() {
     let home = tempfile::tempdir().unwrap();
     let dir = muse_dir(home.path());
     fs::create_dir_all(&dir).unwrap();
-    let row = br#"{"rows": [{"model_id": "muse-a", "visibility": "visible"}]}"#;
-    for n in 0..64 {
-        fs::write(dir.join(format!("{n:02}.json")), row).unwrap();
+    let row =
+        |id: &str| format!(r#"{{"rows": [{{"model_id": "{id}", "visibility": "visible"}}]}}"#);
+    for n in 0..65 {
+        fs::write(
+            dir.join(format!("{n:02}.json")),
+            row(&format!("muse-{n:02}")),
+        )
+        .unwrap();
     }
-    assert_eq!(ids(&catalog_in("muse", home.path()).unwrap()), ["muse-a"]);
-    fs::write(dir.join("64.json"), row).unwrap();
-    let error = catalog_in("muse", home.path()).unwrap_err();
-    let VendorAdapterError::InvalidConfig { reason, .. } = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(
-        reason,
-        "`~/.local/share/muse/model-catalog` holds more than 64 JSON files"
-    );
+    let served = ids(&catalog_in("muse", home.path()).unwrap())
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let first_64: Vec<String> = (0..64).map(|n| format!("muse-{n:02}")).collect();
+    assert_eq!(served, first_64);
 
-    // Five files of 1 MiB - 1 are over the 4 MiB budget together, though each is allowed.
+    // Five files of 1 MiB - 1 are over the 4 MiB budget together, though each is allowed: the
+    // fifth (by name) is skipped.
     for entry in fs::read_dir(&dir).unwrap() {
         fs::remove_file(entry.unwrap().path()).unwrap();
     }
-    let mut big = row.to_vec();
-    big.resize(1024 * 1024 - 1, b' ');
-    for n in 0..4 {
+    for n in 0..5 {
+        let mut big = row(&format!("muse-{n}")).into_bytes();
+        big.resize(1024 * 1024 - 1, b' ');
         fs::write(dir.join(format!("{n}.json")), &big).unwrap();
     }
-    assert_eq!(ids(&catalog_in("muse", home.path()).unwrap()), ["muse-a"]);
-    fs::write(dir.join("4.json"), &big).unwrap();
-    let error = catalog_in("muse", home.path()).unwrap_err();
-    let VendorAdapterError::InvalidConfig { reason, .. } = &error else {
-        panic!("{error:?}");
-    };
     assert_eq!(
-        reason,
-        "the JSON files in `~/.local/share/muse/model-catalog` hold more than 4194304 bytes \
-         together"
+        ids(&catalog_in("muse", home.path()).unwrap()),
+        ["muse-0", "muse-1", "muse-2", "muse-3"]
     );
 }
 

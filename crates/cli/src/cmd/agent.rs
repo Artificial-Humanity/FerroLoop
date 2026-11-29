@@ -2044,6 +2044,43 @@ mod tests {
         assert_eq!(defaults, [fl_wire::vendor_adapter::MUSE_DEFAULT_MODEL]);
     }
 
+    /// `fl-vendor-adapters` keeps its own copies of the Muse effort lists (it does not depend on
+    /// `fl-wire`). The catalog's tier order must be the tiers a launch accepts, in the launch
+    /// order; each withheld tier must be one a launch accepts (else withholding it is moot); and
+    /// each built-in effort must be a tier a launch accepts and not a withheld one.
+    #[test]
+    fn muse_catalog_effort_lists_match_the_launch_tiers() {
+        use fl_vendor_adapters::muse_wire_copies::{
+            MUSE_BUILT_IN_EFFORTS, TIER_ORDER, WITHHELD_TIERS,
+        };
+        use fl_wire::vendor_adapter::{MUSE_REASONING_EFFORTS, normalize_muse_reasoning_effort};
+        assert_eq!(TIER_ORDER, MUSE_REASONING_EFFORTS);
+        for tier in WITHHELD_TIERS {
+            assert_eq!(
+                normalize_muse_reasoning_effort(Some(tier)),
+                Some(tier),
+                "{tier}"
+            );
+        }
+        for effort in MUSE_BUILT_IN_EFFORTS {
+            assert_eq!(
+                normalize_muse_reasoning_effort(Some(effort)),
+                Some(effort),
+                "{effort}"
+            );
+            assert!(!WITHHELD_TIERS.contains(&effort), "{effort} is withheld");
+        }
+        // The built-in catalog offers exactly these efforts on every model.
+        let muse = fl_vendor_adapters::default_catalog_registry()
+            .lookup("muse")
+            .unwrap()
+            .built_in();
+        for model in &muse.models {
+            let offered: Vec<&str> = model.efforts.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(offered, MUSE_BUILT_IN_EFFORTS, "{}", model.id);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn runtime_version_probes_use_composed_startup_update_controls() {

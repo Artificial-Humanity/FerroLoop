@@ -3,7 +3,7 @@
 //! [`CatalogContext::home`] (one file, or the JSON files of one directory), and logging what a
 //! cache parser left out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
@@ -97,6 +97,7 @@ pub(crate) fn report_summary(report: &ParseReport) -> Option<String> {
             report.skipped_files.len() + report.unread_files,
             "skipped files",
         ),
+        (report.refused_files, "refused links or special files"),
         (report.skipped_rows.len(), "skipped rows"),
         (report.skipped_efforts, "skipped efforts"),
         (report.unlisted_default_efforts, "unlisted default efforts"),
@@ -139,7 +140,7 @@ pub(crate) fn log_parse_report(vendor: &str, report: &ParseReport) {
 /// The log line for `summary` (see [`report_summary`]) of `vendor`, or `None` when it repeats
 /// what `last` says was logged before. Updates `last`. A poisoned lock is used as it is: the map
 /// holds only strings, so a panic while it was held cannot leave it half-written.
-fn parse_report_log_line(
+pub(crate) fn parse_report_log_line(
     last: &Mutex<BTreeMap<String, String>>,
     vendor: &str,
     summary: Option<String>,
@@ -288,15 +289,19 @@ pub(crate) struct CacheFile {
     pub(crate) modified: Option<SystemTime>,
 }
 
-/// What [`read_cache_dir`] read from a vendor cache directory.
+/// What [`read_cache_dir`] read from a vendor cache directory. The two counts are counts only:
+/// no name of a left-out entry is kept.
 #[derive(Debug, Default)]
 pub(crate) struct CacheDir {
     /// The JSON files read, sorted by name.
     pub(crate) files: Vec<CacheFile>,
-    /// JSON entries left out: directories (such as `old.json/`) and files larger than
-    /// [`MAX_CACHE_FILE_BYTES`]. The Hub's discovery skips these too. Counts only, so no file
-    /// name is kept.
-    pub(crate) skipped: usize,
+    /// JSON entries left out unread: a directory (such as `old.json/`), a file larger than
+    /// [`MAX_CACHE_FILE_BYTES`], a file larger than the bytes left in the budget, and every
+    /// entry after the first `max_files` by name.
+    pub(crate) unread: usize,
+    /// JSON entries refused because they are not regular files: a symbolic link (to anything),
+    /// a FIFO, a device or a socket. They are never read.
+    pub(crate) refused: usize,
 }
 
 /// Read every `*.json` file in the vendor cache directory `rel_dir` under `root`, sorted by
@@ -306,29 +311,36 @@ pub(crate) struct CacheDir {
 ///   whatever the root), or the root, the directory or a directory on its path does not exist
 ///   or is not a directory.
 /// * `Ok(Some(dir))` otherwise; `dir.files` is empty when the directory holds no readable JSON
-///   file.
-/// * `Err(Transport)` when the deadline passes or the directory or a file cannot be read.
-/// * `Err(InvalidConfig)` when the directory resolves outside the root, a JSON entry is a
-///   symbolic link, a FIFO, a device or a socket, the directory holds more than `max_files` JSON
-///   entries, or the files hold more than `max_total_bytes` bytes together.
+///   file (for example when every JSON entry was skipped).
+/// * `Err(Transport)` when the deadline passes or the directory or a file cannot be read (an
+///   I/O error).
+/// * `Err(InvalidConfig)` when the directory itself resolves outside the root.
 ///
 /// A JSON file is an entry whose name has the extension `json` (as the Hub's discovery selects
 /// them: `Path::extension`, case-sensitive). Other entries, and names that are not UTF-8, are
 /// ignored. A file removed between the listing and the read is ignored too.
 ///
-/// **Skipped entries.** A JSON entry that is a directory (by `lstat`, so not a link to one), or a
-/// file larger than [`MAX_CACHE_FILE_BYTES`], is left out and counted in [`CacheDir::skipped`],
-/// as the Hub's discovery skips a file it cannot read. The other files are still read. A file
-/// that fits the per-file cap but not the bytes left in the budget is the budget error.
+/// **Skipped entries.** An unusable JSON entry is skipped and counted; it never makes the whole
+/// directory an error, and the other files are still read:
 ///
-/// **Link policy**: the same as [`read_cache_file`]. A file is never read through a symbolic
-/// link (`lstat` check, then `O_NOFOLLOW | O_NONBLOCK` and an `fstat` check on the handle).
-/// Directories on the path may be links, but the directory must resolve (canonically) under the
-/// canonical root. The same check-then-open window as [`read_cache_file`] is accepted.
+/// * [`CacheDir::refused`]: a symbolic link (whatever it points at), a FIFO, a device or a
+///   socket. These are refused at `lstat`, before any open; a path swapped after that check is
+///   refused on the open (`O_NOFOLLOW`) or on the handle (`fstat`). Nothing is read through a
+///   link or from a non-regular file.
+/// * [`CacheDir::unread`]: a directory (by `lstat`, so not a link to one), a file larger than
+///   [`MAX_CACHE_FILE_BYTES`], a file larger than the bytes left in the `max_total_bytes` budget
+///   (a later, smaller file can still fit), and every JSON entry after the first `max_files`
+///   names in byte order. Such files are not read.
 ///
-/// **Bounds.** At most `max_files` files and `max_total_bytes` bytes are held, plus one byte:
-/// each file is read with a limit of the smaller of [`MAX_CACHE_FILE_BYTES`] and the bytes left
-/// in the budget. The deadline is checked before each directory entry.
+/// **Link policy**: the same as [`read_cache_file`] for each file, except that a refused entry
+/// is skipped instead of failing the read. Directories on the path may be links, but the
+/// directory must resolve (canonically) under the canonical root. The same check-then-open
+/// window as [`read_cache_file`] is accepted.
+///
+/// **Bounds.** At most `max_files` names (the smallest by byte order) are held while listing,
+/// and at most `max_total_bytes` bytes plus one are read: each file is read with a limit of the
+/// smaller of [`MAX_CACHE_FILE_BYTES`] and the bytes left in the budget. The deadline is checked
+/// before each directory entry.
 ///
 /// `rel_dir` must be relative with no `..`; the caller passes a constant. Error messages are
 /// fixed text that names the root (`~` or the setting name), `rel_dir` and an I/O error kind.
@@ -382,45 +394,17 @@ pub(crate) fn read_cache_dir(
         DirProblem::OutsideRoot => {
             invalid(format!("`{shown}` resolves outside {}", root.described()))
         }
-        DirProblem::TooManyFiles => {
-            invalid(format!("`{shown}` holds more than {max_files} JSON files"))
-        }
-        DirProblem::TooManyBytes | DirProblem::File(CacheFileProblem::OverBudget) => invalid(
-            format!("the JSON files in `{shown}` hold more than {max_total_bytes} bytes together"),
-        ),
-        DirProblem::File(CacheFileProblem::FinalLink) => invalid(format!(
-            "a JSON file in `{shown}` is a symbolic link; vendor cache links are not followed"
-        )),
-        DirProblem::File(CacheFileProblem::NotRegular | CacheFileProblem::Directory) => {
-            invalid(format!("a JSON entry in `{shown}` is not a regular file"))
-        }
-        // `read_json_files` skips these; kept for a complete match.
-        DirProblem::File(CacheFileProblem::TooLarge) => invalid(format!(
-            "a JSON file in `{shown}` is larger than {MAX_CACHE_FILE_BYTES} bytes"
-        )),
-        DirProblem::File(CacheFileProblem::OutsideHome) => {
-            invalid(format!("`{shown}` resolves outside {}", root.described()))
-        }
-        DirProblem::File(CacheFileProblem::Io(kind)) => {
-            transport(format!("cannot read `{shown}`: {kind}"))
-        }
+        DirProblem::Io(kind) => transport(format!("cannot read `{shown}`: {kind}")),
     })
 }
 
-/// Why [`read_cache_dir`] read no files. Carries no path, file name or file content.
+/// Why [`read_cache_dir`] read no files. Carries no path, file name or file content. An
+/// unusable entry is not a problem of the directory: it is skipped and counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirProblem {
     Deadline,
     OutsideRoot,
-    TooManyFiles,
-    TooManyBytes,
-    File(CacheFileProblem),
-}
-
-impl From<CacheFileProblem> for DirProblem {
-    fn from(problem: CacheFileProblem) -> Self {
-        Self::File(problem)
-    }
+    Io(ErrorKind),
 }
 
 fn read_json_files(
@@ -430,7 +414,7 @@ fn read_json_files(
     max_files: usize,
     max_total_bytes: u64,
 ) -> Result<Option<CacheDir>, DirProblem> {
-    let io = |error: std::io::Error| DirProblem::File(CacheFileProblem::Io(error.kind()));
+    let io = |error: std::io::Error| DirProblem::Io(error.kind());
     if cx.remaining().is_zero() {
         return Err(DirProblem::Deadline);
     }
@@ -452,7 +436,10 @@ fn read_json_files(
         Err(error) if is_missing(error.kind()) => return Ok(None),
         Err(error) => return Err(io(error)),
     };
-    let mut names = Vec::new();
+    // The smallest `max_files` names (byte order) seen so far; a max-heap, so the largest is
+    // dropped (and counted) when one more is pushed. The listing order does not matter.
+    let mut names = BinaryHeap::new();
+    let mut over_cap = 0;
     for entry in entries {
         if cx.remaining().is_zero() {
             return Err(DirProblem::Deadline);
@@ -466,16 +453,18 @@ fn read_json_files(
         let Some(name) = name.to_str() else {
             continue;
         };
-        if names.len() == max_files {
-            return Err(DirProblem::TooManyFiles);
-        }
         names.push(name.to_owned());
+        if names.len() > max_files {
+            names.pop();
+            over_cap += 1;
+        }
     }
-    names.sort();
+    let names = names.into_sorted_vec();
     let mut left = max_total_bytes;
     let mut found = CacheDir {
         files: Vec::with_capacity(names.len()),
-        skipped: 0,
+        unread: over_cap,
+        refused: 0,
     };
     for name in names {
         if cx.remaining().is_zero() {
@@ -497,11 +486,22 @@ fn read_json_files(
             }
             // Removed after the listing.
             Ok(None) => {}
-            // A directory named `*.json`, or one file past the per-file cap: left out, as the
-            // Hub's discovery leaves them out.
-            Err(CacheFileProblem::Directory | CacheFileProblem::TooLarge) => found.skipped += 1,
-            Err(CacheFileProblem::OverBudget) => return Err(DirProblem::TooManyBytes),
-            Err(problem) => return Err(problem.into()),
+            // A directory named `*.json`, a file past the per-file cap (the Hub's discovery
+            // leaves both out too), or a file past what is left of the budget: not read.
+            Err(
+                CacheFileProblem::Directory
+                | CacheFileProblem::TooLarge
+                | CacheFileProblem::OverBudget,
+            ) => found.unread += 1,
+            // A link or a FIFO, device or socket: refused before anything is read.
+            // `read_regular_within` does not resolve directories, so `OutsideHome` does not
+            // occur here; it is refused with the rest for a complete match.
+            Err(
+                CacheFileProblem::FinalLink
+                | CacheFileProblem::NotRegular
+                | CacheFileProblem::OutsideHome,
+            ) => found.refused += 1,
+            Err(CacheFileProblem::Io(kind)) => return Err(DirProblem::Io(kind)),
         }
     }
     Ok(Some(found))
@@ -1149,7 +1149,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(names(&files), ["10-a.json", "20-b.json"]);
-        assert_eq!(files.skipped, 0);
+        assert_eq!((files.unread, files.refused), (0, 0));
         assert_eq!(files.files[0].bytes, b"{\"a\":1}");
         assert!(files.files[0].modified.is_some());
 
@@ -1203,53 +1203,53 @@ mod tests {
         assert_eq!(dir_reason(error), "`$X` is not an absolute path");
     }
 
-    /// More JSON files than the limit is an error; other names do not count.
+    /// Past the file limit, the first names in byte order are read and the rest are counted as
+    /// unread; other names do not count.
     #[test]
-    fn read_cache_dir_caps_the_file_count() {
+    fn read_cache_dir_keeps_the_first_names_past_the_file_count() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".x/cat");
         std::fs::create_dir_all(&dir).unwrap();
-        for n in 0..3 {
+        for n in [2, 10, 0, 1] {
             std::fs::write(dir.join(format!("{n}.json")), b"{}").unwrap();
             std::fs::write(dir.join(format!("{n}.txt")), b"{}").unwrap();
         }
-        assert_eq!(
-            dir_in(home.path(), CacheRoot::Home, 3, 1024)
-                .unwrap()
-                .unwrap()
-                .files
-                .len(),
-            3
-        );
-        let error = dir_in(home.path(), CacheRoot::Home, 2, 1024).unwrap_err();
-        assert!(
-            matches!(error, VendorAdapterError::InvalidConfig { .. }),
-            "{error:?}"
-        );
-        assert_eq!(dir_reason(error), "`~/.x/cat` holds more than 2 JSON files");
+        let all = dir_in(home.path(), CacheRoot::Home, 4, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&all), ["0.json", "1.json", "10.json", "2.json"]);
+        assert_eq!(all.unread, 0);
+        // Byte order, not numeric order: `2.json` sorts last and is the one left out.
+        let capped = dir_in(home.path(), CacheRoot::Home, 3, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&capped), ["0.json", "1.json", "10.json"]);
+        assert_eq!((capped.unread, capped.refused), (1, 0));
+        let none = dir_in(home.path(), CacheRoot::Home, 0, 1024)
+            .unwrap()
+            .unwrap();
+        assert!(none.files.is_empty());
+        assert_eq!(none.unread, 4);
     }
 
-    /// The files together may hold at most the byte budget; exactly the budget is read.
+    /// The files together may hold at most the byte budget; exactly the budget is read. A file
+    /// past what is left is not read and is counted; a later, smaller file can still fit.
     #[test]
-    fn read_cache_dir_caps_the_total_bytes() {
+    fn read_cache_dir_skips_files_past_the_total_bytes() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".x/cat");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.json"), [b' '; 6]).unwrap();
         std::fs::write(dir.join("b.json"), [b' '; 4]).unwrap();
-        assert_eq!(
-            dir_in(home.path(), CacheRoot::Home, 8, 10)
-                .unwrap()
-                .unwrap()
-                .files
-                .len(),
-            2
-        );
-        let error = dir_in(home.path(), CacheRoot::Home, 8, 9).unwrap_err();
-        assert_eq!(
-            dir_reason(error),
-            "the JSON files in `~/.x/cat` hold more than 9 bytes together"
-        );
+        let exact = dir_in(home.path(), CacheRoot::Home, 8, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&exact), ["a.json", "b.json"]);
+        assert_eq!(exact.unread, 0);
+        std::fs::write(dir.join("c.json"), [b' '; 3]).unwrap();
+        let found = dir_in(home.path(), CacheRoot::Home, 8, 9).unwrap().unwrap();
+        assert_eq!(names(&found), ["a.json", "c.json"]);
+        assert_eq!((found.unread, found.refused), (1, 0));
     }
 
     /// One file past `MAX_CACHE_FILE_BYTES` is skipped and counted; the other files are read.
@@ -1266,14 +1266,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(names(&found), ["a.json", "c.json"]);
-        assert_eq!(found.skipped, 1);
+        assert_eq!(found.unread, 1);
     }
 
     /// With less than `MAX_CACHE_FILE_BYTES` left in the budget, a file past the per-file cap
-    /// is still the per-file case (skipped), not the budget error; a file within the cap but
-    /// past what is left is the budget error.
+    /// and a file within the cap but past what is left are both left out unread.
     #[test]
-    fn read_cache_dir_checks_the_per_file_cap_before_the_budget() {
+    fn read_cache_dir_skips_past_the_cap_and_past_the_budget() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".x/cat");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1286,18 +1285,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(names(&found), ["a.json"]);
-        assert_eq!(found.skipped, 1);
+        assert_eq!(found.unread, 1);
 
         std::fs::write(dir.join("b.json"), vec![b' '; cap]).unwrap();
-        let error = dir_in(home.path(), CacheRoot::Home, 8, budget).unwrap_err();
-        assert_eq!(
-            dir_reason(error),
-            format!("the JSON files in `~/.x/cat` hold more than {budget} bytes together")
-        );
+        let found = dir_in(home.path(), CacheRoot::Home, 8, budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&found), ["a.json"]);
+        assert_eq!(found.unread, 1);
     }
 
-    /// A directory whose name ends in `.json` is skipped and counted (the Hub's discovery skips
-    /// it too); a link to a directory is still refused as a link.
+    /// A directory whose name ends in `.json` is skipped and counted as unread (the Hub's
+    /// discovery skips it too); a link to a directory is counted as refused.
     #[cfg(unix)]
     #[test]
     fn read_cache_dir_skips_a_directory_named_json() {
@@ -1309,14 +1308,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(names(&found), ["a.json"]);
-        assert_eq!(found.skipped, 1);
+        assert_eq!((found.unread, found.refused), (1, 0));
 
         std::os::unix::fs::symlink(dir.join("old.json"), dir.join("link.json")).unwrap();
-        let error = dir_in(home.path(), CacheRoot::Home, 8, 1024).unwrap_err();
-        assert_eq!(
-            dir_reason(error),
-            "a JSON file in `~/.x/cat` is a symbolic link; vendor cache links are not followed"
-        );
+        let found = dir_in(home.path(), CacheRoot::Home, 8, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&found), ["a.json"]);
+        assert_eq!((found.unread, found.refused), (1, 1));
     }
 
     /// The size checks take the per-file cap first, then the budget.
@@ -1327,8 +1326,9 @@ mod tests {
         assert_eq!(size_check(5, 16, 4), Err(CacheFileProblem::OverBudget));
     }
 
-    /// A linked JSON file is refused (whatever it points at) with fixed text that does not name
-    /// the file; a linked directory on the path is read only when it resolves under the root.
+    /// A linked JSON file is refused and counted (whatever it points at) and nothing is read
+    /// through it; a FIFO is refused without waiting; a linked directory on the path is read only
+    /// when it resolves under the root.
     #[cfg(unix)]
     #[test]
     fn read_cache_dir_link_policy() {
@@ -1336,32 +1336,30 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".x/cat");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(home.path().join("real.json"), b"{}").unwrap();
+        std::fs::write(home.path().join("real.json"), b"{\"linked\":1}").unwrap();
         std::fs::write(dir.join("a.json"), b"{}").unwrap();
         symlink(home.path().join("real.json"), dir.join("TOPSECRET-b.json")).unwrap();
-        let error = dir_in(home.path(), CacheRoot::Home, 8, 1024).unwrap_err();
-        assert!(
-            matches!(error, VendorAdapterError::InvalidConfig { .. }),
-            "{error:?}"
-        );
-        let text = dir_reason(error);
-        assert_eq!(
-            text,
-            "a JSON file in `~/.x/cat` is a symbolic link; vendor cache links are not followed"
-        );
+        symlink(home.path().join("gone.json"), dir.join("c.json")).unwrap();
+        let found = dir_in(home.path(), CacheRoot::Home, 8, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(&found), ["a.json"]);
+        assert_eq!((found.unread, found.refused), (0, 2));
+        assert!(found.files.iter().all(|f| f.bytes == b"{}"));
         std::fs::remove_file(dir.join("TOPSECRET-b.json")).unwrap();
+        std::fs::remove_file(dir.join("c.json")).unwrap();
 
         // A FIFO is not waited on.
         make_fifo(&dir.join("fifo.json"));
         let root = home.path().to_owned();
         let fifo = dir.join("fifo.json");
-        let result = returns_promptly(&fifo, move || {
+        let found = returns_promptly(&fifo, move || {
             dir_in(&root, CacheRoot::Home, 8, 1024).map_err(dir_reason)
-        });
-        assert_eq!(
-            result.unwrap_err(),
-            "a JSON entry in `~/.x/cat` is not a regular file"
-        );
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(names(&found), ["a.json"]);
+        assert_eq!((found.unread, found.refused), (0, 1));
         std::fs::remove_file(dir.join("fifo.json")).unwrap();
 
         // `~/.y` links to `~/.x`: inside the home, read.
@@ -1465,6 +1463,15 @@ mod tests {
         assert_eq!(
             report_summary(&unread).unwrap(),
             "3 skipped files, 1 skipped rows, 2 truncated models, 1 invalid fetch times"
+        );
+        // Entries the reader refused have their own count.
+        let refused = ParseReport {
+            refused_files: 2,
+            ..ParseReport::default()
+        };
+        assert_eq!(
+            report_summary(&refused).unwrap(),
+            "2 refused links or special files"
         );
     }
 
