@@ -652,13 +652,6 @@ pub trait PresetPolicy {
     /// The preset's policy, sandbox at the vendor default: read-only under the plan posture,
     /// the others under ask.
     fn policy(self) -> PermissionPolicy;
-
-    /// The preset's rules under `posture` and `sandbox`, without the rules that `posture`
-    /// cannot hold: any non-allow under bypass, an ask under auto, an ask on a write under
-    /// accept-edits. FerroDeck's posture, sandbox and rule-preset controls build the same policy
-    /// (`buildCanonicalPermissionPolicy`), so a catalog permission preset stands for this
-    /// policy.
-    fn policy_under(self, posture: Posture, sandbox: SandboxChoice) -> PermissionPolicy;
 }
 
 impl PresetPolicy for Preset {
@@ -681,26 +674,5 @@ impl PresetPolicy for Preset {
                 .rule(NetworkWeb, Allow, None),
             Preset::Custom => base(Posture::Ask),
         }
-    }
-
-    fn policy_under(self, posture: Posture, sandbox: SandboxChoice) -> PermissionPolicy {
-        let mut policy = self.policy();
-        policy.posture = posture;
-        policy.sandbox = sandbox;
-        policy.rules.retain(|rule| match posture {
-            Posture::Bypass => rule.effect == Effect::Allow,
-            Posture::Auto => rule.effect != Effect::Ask,
-            Posture::AcceptEdits => {
-                !(rule.effect == Effect::Ask
-                    && matches!(
-                        rule.capability,
-                        Capability::FsWriteWorkspace
-                            | Capability::FsWriteExternal
-                            | Capability::FsWriteProtected
-                    ))
-            }
-            Posture::Ask | Posture::Plan => true,
-        });
-        policy
     }
 }

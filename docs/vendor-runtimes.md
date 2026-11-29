@@ -244,26 +244,30 @@ marks the default effort; `default_effort` does that.
 
 #### Permission presets
 
-A permission preset is a simple permission choice: one posture, sandbox and rule preset under a
+A permission preset is a simple permission choice: one posture and sandbox choice under a
 plain name. The adapter gives the presets, not the Hub or FerroDeck. Each adapter starts from
 the same four presets, in this order:
 
-| Preset | Posture | Sandbox | Rules |
-| --- | --- | --- | --- |
-| Read only | `plan` | vendor default | `read-only` |
-| Ask before changes | `ask` | vendor default | `workspace` |
-| Work in the project (the default) | `auto` | vendor default | `workspace` |
-| Full access (needs a confirm step) | `bypass` | off | `workspace` |
+| Preset | Posture | Sandbox |
+| --- | --- | --- |
+| Read only | `plan` | vendor default |
+| Ask before changes | `ask` | vendor default |
+| Work in the project (the default) | `auto` | vendor default |
+| Full access (needs a confirm step) | `bypass` | off |
 
-The adapter keeps a preset only when the vendor's permission compiler accepts all of it. The
-compiler compiles the posture, the sandbox and the rules together, as a launch compiles them,
-and refuses unenforced defaults. The preset's posture must also be in `permission_modes`. A
-downgrade is accepted. When the vendor cannot give the sandbox choice, the description says so.
-When the default preset is not kept, the first preset with the vendor's default posture becomes
-the default. Today Claude and Grok offer all four presets. Codex offers Read only and Full
-access. Muse and Antigravity offer only Full access. The `local` vendor has no permission
-compiler, so it offers only Work in the project, and the description says that no sandbox or
-rule applies. `VendorCatalog::validate` limits a catalog to 8 presets.
+A preset sets the posture and the sandbox only. It has no rule preset (`rules` is `null`), so
+the rules stay the vendor's defaults, as in a default spin-up, which sends only the posture.
+The fine-grained rules are in the Advanced controls of the spin-up form.
+
+The adapter keeps a preset when its posture is in `permission_modes`, that is, when the
+vendor's permission compiler accepts the posture at launch. The adapter does not compile a
+rule set for a preset. When the compiled posture and sandbox axes show that the vendor cannot
+give the sandbox choice, the description says so. When the default preset is not kept, the
+first preset with the vendor's default posture becomes the default. Today Claude and Grok
+offer all four presets. Codex and Antigravity offer Read only, Work in the project and Full
+access. Muse offers Ask before changes, Work in the project and Full access. The `local`
+vendor has no permission compiler, so it offers only Work in the project, and the description
+says that no sandbox or rule applies. `VendorCatalog::validate` limits a catalog to 8 presets.
 
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain

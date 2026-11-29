@@ -53,8 +53,27 @@ pub fn compile_posture(
     posture: Posture,
     auto_approval: AutoApproval,
 ) -> Result<CompiledPlan, CompileRefusal> {
-    let policy = PermissionPolicy::new(posture, SandboxChoice::VendorDefault)
-        .with_auto_approval(auto_approval);
+    compile_axes(
+        vendor,
+        facts,
+        posture,
+        SandboxChoice::VendorDefault,
+        auto_approval,
+    )
+}
+
+/// Compiles only the posture and sandbox axes for `vendor`, as [`compile_posture`] does, with
+/// an explicit `sandbox` choice. No capability rules are compiled, so the vendor's own default
+/// rules stand. The vendor catalogs use it to say what a permission preset's sandbox choice
+/// gives.
+pub fn compile_axes(
+    vendor: Vendor,
+    facts: &VendorFacts,
+    posture: Posture,
+    sandbox: SandboxChoice,
+    auto_approval: AutoApproval,
+) -> Result<CompiledPlan, CompileRefusal> {
+    let policy = PermissionPolicy::new(posture, sandbox).with_auto_approval(auto_approval);
     compile_inner(vendor, facts, &policy, true)
 }
 

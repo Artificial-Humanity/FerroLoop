@@ -13,7 +13,8 @@
  * - an unknown permission posture is left out of `permission_modes`, because FerroDeck cannot
  *   offer a posture it cannot launch with;
  * - a permission preset with an unknown posture, sandbox or rules value is left out of
- *   `permission_presets`, for the same reason.
+ *   `permission_presets`, for the same reason. A preset's `rules` may be missing or `null`:
+ *   the vendor's default rules apply.
  *
  * The size limits of `VendorCatalog::validate` (ferrohost/contracts/src/catalog.rs) apply here
  * too: a catalog over a limit is malformed.
@@ -263,13 +264,14 @@ function parsePermissionPresets(c: Checker, raw: unknown): PermissionPreset[] {
     const description = optionalLabel(c, p.description, `${at}.description`);
     const posture = c.id(p.posture, `${at}.posture`);
     const sandbox = c.id(p.sandbox, `${at}.sandbox`);
-    const rules = c.id(p.rules, `${at}.rules`);
+    // Missing or `null`: the vendor's default rules.
+    const rules = p.rules === undefined || p.rules === null ? null : c.id(p.rules, `${at}.rules`);
     const requires_confirmation = c.flag(p.requires_confirmation, `${at}.requires_confirmation`);
     const is_default = c.flag(p.is_default, `${at}.is_default`);
     if (
       (KNOWN_POSTURES as readonly string[]).includes(posture) &&
       (KNOWN_SANDBOX_CHOICES as readonly string[]).includes(sandbox) &&
-      (KNOWN_RULE_PRESETS as readonly string[]).includes(rules)
+      (rules === null || (KNOWN_RULE_PRESETS as readonly string[]).includes(rules))
     ) {
       presets.push({
         id,
@@ -277,7 +279,7 @@ function parsePermissionPresets(c: Checker, raw: unknown): PermissionPreset[] {
         description,
         posture: posture as PermissionPosture,
         sandbox: sandbox as SandboxChoice,
-        rules: rules as RulePreset,
+        rules: rules as RulePreset | null,
         requires_confirmation,
         is_default,
       });

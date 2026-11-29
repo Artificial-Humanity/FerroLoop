@@ -23,7 +23,7 @@
 //! # Required and optional JSON fields
 //!
 //! Deserialization requires these fields: `id` in [`ModelOption`] and [`EffortOption`],
-//! `posture` in [`PermissionModeOption`], `id`, `label`, `posture`, `sandbox` and `rules` in
+//! `posture` in [`PermissionModeOption`], `id`, `label`, `posture` and `sandbox` in
 //! [`PermissionPreset`], `source` in [`Provenance`], and `models_source` and
 //! `permission_source` in [`VendorCatalog`]. All other fields are optional; a catalog written
 //! before `permission_presets` existed reads with no presets. A missing list
@@ -200,9 +200,11 @@ pub struct PermissionModeOption {
     pub is_default: bool,
 }
 
-/// A simple permission choice: one posture, sandbox and rule set under a plain name, offered
-/// before the separate posture, sandbox and rule controls. The adapter builds its presets from
-/// what its permission compiler accepts, so FerroDeck offers only presets the vendor can launch.
+/// A simple permission choice: one posture and sandbox choice under a plain name, offered before
+/// the separate posture, sandbox and rule controls. A preset mirrors what a default spin-up
+/// sends (the posture, and the sandbox): with no `rules`, the vendor's own default rules apply.
+/// The adapter offers a preset only when its permission compiler accepts the posture, so
+/// FerroDeck offers only presets the vendor can launch.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PermissionPreset {
     /// Stable identifier, for example `workspace`. Not shown.
@@ -214,7 +216,9 @@ pub struct PermissionPreset {
     pub description: Option<String>,
     pub posture: Posture,
     pub sandbox: SandboxChoice,
-    pub rules: RulePreset,
+    /// A named rule set, or `None` (JSON `null` or absent) for the vendor's default rules.
+    #[serde(default)]
+    pub rules: Option<RulePreset>,
     /// FerroDeck asks the user to confirm before it applies this preset.
     #[serde(default)]
     pub requires_confirmation: bool,

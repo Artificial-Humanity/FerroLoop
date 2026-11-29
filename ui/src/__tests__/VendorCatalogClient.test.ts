@@ -24,7 +24,7 @@ const GOLDEN_MODELS =
   '{"is_default":true,"posture":"auto"}],' +
   '"permission_presets":[{"description":"Asks before each change or command.",' +
   '"id":"ask","is_default":false,"label":"Ask before changes","posture":"ask",' +
-  '"requires_confirmation":false,"rules":"workspace","sandbox":"vendor-default"},' +
+  '"requires_confirmation":false,"rules":null,"sandbox":"vendor-default"},' +
   '{"description":null,"id":"open","is_default":true,"label":"Open",' +
   '"posture":"auto","requires_confirmation":true,"rules":"custom","sandbox":"off"}],' +
   '"permission_source":{"max_age_ms":3153600000000,' +
@@ -247,7 +247,8 @@ describe("vendor endpoints: malformed answers", () => {
     ["a numeric preset description", presetWith({ description: 3 })],
     ["a preset without a posture", presetWith({ posture: undefined })],
     ["a preset without a sandbox", presetWith({ sandbox: undefined })],
-    ["a preset without rules", presetWith({ rules: undefined })],
+    ["a numeric preset rules value", presetWith({ rules: 1 })],
+    ["a blank preset rules value", presetWith({ rules: "" })],
     ["a numeric preset sandbox", presetWith({ sandbox: 1 })],
     ["a string requires_confirmation", presetWith({ requires_confirmation: "no" })],
     ["a string preset is_default", presetWith({ is_default: "yes" })],
@@ -278,13 +279,24 @@ describe("vendor endpoints: malformed answers", () => {
     const withPreset = parseVendorCatalogResponse({
       ...catalogWith({}),
       permission_presets: [
-        { id: "read-only", label: "Read only", posture: "plan", sandbox: "off", rules: "custom" },
+        { id: "read-only", label: "Read only", posture: "plan", sandbox: "off" },
+        { id: "custom", label: "Custom", posture: "plan", sandbox: "off", rules: "custom" },
       ],
     });
     expect(withPreset.permission_presets).toEqual([
       {
         id: "read-only",
         label: "Read only",
+        description: null,
+        posture: "plan",
+        sandbox: "off",
+        rules: null,
+        requires_confirmation: false,
+        is_default: false,
+      },
+      {
+        id: "custom",
+        label: "Custom",
         description: null,
         posture: "plan",
         sandbox: "off",

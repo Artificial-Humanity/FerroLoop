@@ -110,7 +110,7 @@ fn preset(id: &str, posture: Posture) -> PermissionPreset {
         description: None,
         posture,
         sandbox: SandboxChoice::VendorDefault,
-        rules: RulePreset::Workspace,
+        rules: None,
         requires_confirmation: false,
         is_default: false,
     }
@@ -160,7 +160,7 @@ fn catalog() -> VendorCatalog {
                 description: Some("Asks first.".into()),
                 posture: Posture::Ask,
                 sandbox: SandboxChoice::VendorDefault,
-                rules: RulePreset::ReadOnly,
+                rules: Some(RulePreset::ReadOnly),
                 requires_confirmation: false,
                 is_default: true,
             },
@@ -170,7 +170,7 @@ fn catalog() -> VendorCatalog {
                 description: None,
                 posture: Posture::AcceptEdits,
                 sandbox: SandboxChoice::Off,
-                rules: RulePreset::WorkspaceWeb,
+                rules: None,
                 requires_confirmation: true,
                 is_default: false,
             },
@@ -195,7 +195,7 @@ const CATALOG_JSON: &str = concat!(
     r#""posture":"ask","sandbox":"vendor-default","rules":"read-only","#,
     r#""requires_confirmation":false,"is_default":true},"#,
     r#"{"id":"loose","label":"Loose","description":null,"posture":"accept-edits","#,
-    r#""sandbox":"off","rules":"workspace-web","requires_confirmation":true,"#,
+    r#""sandbox":"off","rules":null,"requires_confirmation":true,"#,
     r#""is_default":false}],"#,
     r#""permission_source":{"source":"built_in","observed_at_ms":null,"max_age_ms":null}}"#,
 );
@@ -349,11 +349,19 @@ fn minimal_json_reads_defaults() {
     let catalog: VendorCatalog = serde_json::from_str(minimal).unwrap();
     assert_eq!(catalog, Ember.built_in());
 
+    // Absent and `null` rules both read as the vendor's default rules.
+    for json in [
+        r#"{"id":"p","label":"Preset p","posture":"ask","sandbox":"vendor-default"}"#,
+        r#"{"id":"p","label":"Preset p","posture":"ask","sandbox":"vendor-default","rules":null}"#,
+    ] {
+        let preset: PermissionPreset = serde_json::from_str(json).unwrap();
+        assert_eq!(preset, self::preset("p", Posture::Ask), "{json}");
+    }
     let preset: PermissionPreset = serde_json::from_str(
         r#"{"id":"p","label":"Preset p","posture":"ask","sandbox":"vendor-default","rules":"workspace"}"#,
     )
     .unwrap();
-    assert_eq!(preset, self::preset("p", Posture::Ask));
+    assert_eq!(preset.rules, Some(RulePreset::Workspace));
 
     // A catalog serialized before `permission_presets` existed reads with none.
     let mut value = serde_json::to_value(catalog_without_presets()).unwrap();
@@ -376,7 +384,7 @@ fn json_requires_ids_postures_and_provenance() {
     assert!(serde_json::from_str::<EffortOption>(r#"{"label":"Low"}"#).is_err());
     assert!(serde_json::from_str::<PermissionModeOption>(r#"{"is_default":true}"#).is_err());
     assert!(serde_json::from_str::<Provenance>("{}").is_err());
-    for missing in ["id", "label", "posture", "sandbox", "rules"] {
+    for missing in ["id", "label", "posture", "sandbox"] {
         let mut value = serde_json::to_value(&catalog().permission_presets[0]).unwrap();
         value.as_object_mut().unwrap().remove(missing);
         assert!(

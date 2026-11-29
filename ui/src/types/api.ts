@@ -2577,8 +2577,10 @@ export type SandboxChoice = "off" | "vendor-default";
 export type RulePreset = "read-only" | "workspace" | "workspace-web" | "custom";
 
 /**
- * A simple permission choice that the vendor's adapter offers: one posture, sandbox and rule set
- * under a plain name. The adapter offers only presets its permission compiler accepts. The
+ * A simple permission choice that the vendor's adapter offers: one posture and sandbox choice
+ * under a plain name. A preset mirrors a default spin-up: with `rules` `null`, the vendor's own
+ * default rules apply. The adapter offers only presets whose posture its permission compiler
+ * accepts. The
  * client drops a preset whose posture, sandbox or rules it does not know (see
  * `parseVendorCatalogResponse`), so the Hub's default preset can be missing from the list a
  * consumer receives.
@@ -2591,7 +2593,8 @@ export interface PermissionPreset {
   description: string | null;
   posture: PermissionPosture;
   sandbox: SandboxChoice;
-  rules: RulePreset;
+  /** A named rule set, or `null` for the vendor's default rules. */
+  rules: RulePreset | null;
   /** Ask the user to confirm before applying this preset. */
   requires_confirmation: boolean;
   /** Selected when the user has chosen none. */

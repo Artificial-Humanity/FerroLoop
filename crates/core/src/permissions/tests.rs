@@ -625,39 +625,6 @@ fn presets_are_valid_and_documented() {
     );
 }
 
-/// `policy_under` keeps the preset's rules that the posture can hold, as FerroDeck's
-/// `buildCanonicalPermissionPolicy` does, so every posture and preset pair normalizes.
-#[test]
-fn policy_under_drops_the_rules_a_posture_cannot_hold() {
-    let ws = Preset::Workspace.policy_under(Posture::Bypass, SandboxChoice::Off);
-    assert_eq!(
-        (ws.posture, ws.sandbox),
-        (Posture::Bypass, SandboxChoice::Off)
-    );
-    assert!(ws.rules.iter().all(|rule| rule.effect == Effect::Allow));
-    assert_eq!(ws.rules.len(), 2, "the network deny is dropped");
-    assert_eq!(
-        Preset::ReadOnly.policy_under(Posture::Plan, SandboxChoice::VendorDefault),
-        Preset::ReadOnly.policy()
-    );
-    let auto = Preset::Workspace.policy_under(Posture::Auto, SandboxChoice::VendorDefault);
-    assert_eq!(auto.rules, Preset::Workspace.policy().rules);
-    for posture in [
-        Posture::Ask,
-        Posture::AcceptEdits,
-        Posture::Auto,
-        Posture::Plan,
-        Posture::Bypass,
-    ] {
-        for preset in Preset::ALL {
-            for sandbox in [SandboxChoice::Off, SandboxChoice::VendorDefault] {
-                let policy = preset.policy_under(posture, sandbox);
-                assert!(policy.normalized().is_ok(), "{preset:?} under {posture:?}");
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------- refusals before compile
 
 #[test]
@@ -3819,6 +3786,35 @@ fn antigravity_does_not_claim_an_unemitted_posture_or_sandbox_off() {
         .find(|l| l.subject == ReceiptSubject::Sandbox)
         .unwrap();
     assert_eq!(s.class, ReceiptClass::Exact);
+}
+
+/// `compile_axes` with the vendor-default sandbox is `compile_posture`; with the sandbox off it
+/// compiles the sandbox axis alone, never a capability rule file.
+#[test]
+fn compile_axes_is_compile_posture_with_a_sandbox_choice() {
+    let pty = VendorFacts::new(Transport::Pty);
+    for vendor in Vendor::ALL {
+        for posture in [Posture::Auto, Posture::Bypass] {
+            let auto = vendor.default_auto_approval();
+            assert_eq!(
+                compile_axes(vendor, &pty, posture, SandboxChoice::VendorDefault, auto),
+                compile_posture(vendor, &pty, posture, auto),
+                "{vendor:?} {posture:?}"
+            );
+        }
+        let off = compile_axes(
+            vendor,
+            &pty,
+            Posture::Bypass,
+            SandboxChoice::Off,
+            vendor.default_auto_approval(),
+        )
+        .unwrap_or_else(|e| panic!("{vendor:?}: {e}"));
+        assert!(
+            off.receipts.iter().all(|line| line.origin == Origin::Axis),
+            "{vendor:?}"
+        );
+    }
 }
 
 #[test]
