@@ -1,0 +1,354 @@
+//! The catalog adapters in `default_catalog_registry` (#635, FerroHost phase 2): Claude,
+//! Antigravity and Grok. Model ids are pinned to the lists FerroDeck (`ChatPane.tsx`
+//! `getVendorModelOptions`) and the Hub (`discovery.rs` default model lists) offer today.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use fl_core::vendor_adapter::{
+    Catalog, CatalogContext, CatalogSource, ColourToken, ModelOption, Provenance,
+    VendorAdapterError, VendorCatalog,
+};
+use fl_vendor_adapters::default_catalog_registry;
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/grok/models_cache.json"
+);
+
+fn adapter(vendor: &str) -> Arc<dyn Catalog> {
+    default_catalog_registry()
+        .lookup(vendor)
+        .unwrap_or_else(|| panic!("no catalog adapter for {vendor}"))
+}
+
+fn no_env(_: &str) -> Option<OsString> {
+    None
+}
+
+fn catalog_in(vendor: &str, home: &Path) -> Result<VendorCatalog, VendorAdapterError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    adapter(vendor).catalog(&CatalogContext::new(Some(home), &no_env, deadline))
+}
+
+fn ids(catalog: &VendorCatalog) -> Vec<&str> {
+    catalog.models.iter().map(|m| m.id.as_str()).collect()
+}
+
+fn effort_ids(model: &ModelOption) -> Vec<&str> {
+    model.efforts.iter().map(|e| e.id.as_str()).collect()
+}
+
+fn postures(catalog: &VendorCatalog) -> Vec<(&'static str, bool)> {
+    catalog
+        .permission_modes
+        .iter()
+        .map(|m| (m.posture.as_str(), m.is_default))
+        .collect()
+}
+
+#[test]
+fn registry_holds_claude_antigravity_and_grok_with_todays_labels_and_colours() {
+    let registry = default_catalog_registry();
+    let listed: Vec<_> = registry
+        .iter()
+        .map(|a| {
+            let descriptor = a.descriptor();
+            (a.vendor_id(), descriptor.label, descriptor.colour)
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (
+                "antigravity",
+                "Google Antigravity".into(),
+                ColourToken::Violet
+            ),
+            ("claude", "Claude Code CLI".into(), ColourToken::Orange),
+            ("grok", "xAI Grok".into(), ColourToken::Amber),
+        ]
+    );
+}
+
+#[test]
+fn every_built_in_catalog_is_valid_and_built_in() {
+    for adapter in default_catalog_registry().iter() {
+        let catalog = adapter.built_in();
+        catalog
+            .validate()
+            .unwrap_or_else(|e| panic!("{}: {e}", adapter.vendor_id()));
+        assert_eq!(catalog.models_source, Provenance::built_in());
+        assert_eq!(catalog.permission_source, Provenance::built_in());
+        assert!(!catalog.models.is_empty(), "{}", adapter.vendor_id());
+        assert!(
+            catalog
+                .models
+                .iter()
+                .all(|m| m.label.is_none() && !m.is_default),
+            "{}: today's lists show bare ids and name no default model",
+            adapter.vendor_id()
+        );
+        assert!(
+            catalog
+                .models
+                .iter()
+                .all(|m| m.efforts.iter().all(|e| e.label.is_none())),
+            "{}",
+            adapter.vendor_id()
+        );
+    }
+}
+
+#[test]
+fn claude_built_in_matches_todays_lists() {
+    let claude = adapter("claude");
+    let catalog = claude.built_in();
+    assert_eq!(
+        ids(&catalog),
+        ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]
+    );
+    let windows: Vec<_> = catalog.models.iter().map(|m| m.context_window).collect();
+    assert_eq!(windows, [Some(1_000_000), Some(1_000_000), Some(200_000)]);
+    for model in &catalog.models {
+        assert_eq!(effort_ids(model), ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(model.default_effort, None);
+        assert!(!model.effort_required);
+        assert!(model.selectable_windows.is_empty());
+    }
+    assert_eq!(
+        postures(&catalog),
+        [
+            ("ask", false),
+            ("accept-edits", false),
+            ("auto", true),
+            ("plan", false),
+            ("bypass", false)
+        ]
+    );
+    // Built in only: a home with any files still gives the built-in catalog.
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(catalog_in("claude", home.path()).unwrap(), catalog);
+}
+
+#[test]
+fn antigravity_built_in_requires_an_effort_except_for_the_medium_only_model() {
+    let catalog = adapter("antigravity").built_in();
+    assert_eq!(
+        ids(&catalog),
+        [
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "gpt-oss-120b"
+        ]
+    );
+    for model in &catalog.models {
+        assert_eq!(
+            model.default_effort.as_deref(),
+            Some("medium"),
+            "{}",
+            model.id
+        );
+        assert_eq!(model.context_window, None, "{}", model.id);
+        assert!(model.selectable_windows.is_empty(), "{}", model.id);
+        if model.id == "gpt-oss-120b" {
+            assert_eq!(effort_ids(model), ["medium"]);
+            assert!(!model.effort_required);
+        } else {
+            assert_eq!(effort_ids(model), ["low", "medium", "high"], "{}", model.id);
+            assert!(model.effort_required, "{}", model.id);
+        }
+    }
+    assert_eq!(
+        postures(&catalog),
+        [
+            ("accept-edits", false),
+            ("auto", true),
+            ("plan", false),
+            ("bypass", false)
+        ]
+    );
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(catalog_in("antigravity", home.path()).unwrap(), catalog);
+}
+
+#[test]
+fn grok_built_in_offers_no_efforts() {
+    let catalog = adapter("grok").built_in();
+    assert_eq!(
+        ids(&catalog),
+        ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"]
+    );
+    for model in &catalog.models {
+        assert!(model.efforts.is_empty(), "{}", model.id);
+        assert_eq!(model.default_effort, None);
+        assert!(!model.effort_required);
+        assert_eq!(model.context_window, None);
+        assert!(model.selectable_windows.is_empty());
+    }
+    assert_eq!(
+        postures(&catalog),
+        [
+            ("ask", false),
+            ("accept-edits", false),
+            ("auto", true),
+            ("plan", false),
+            ("bypass", false)
+        ]
+    );
+}
+
+fn write_grok_cache(home: &Path, contents: &[u8]) -> std::path::PathBuf {
+    let path = home.join(".grok/models_cache.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, contents).unwrap();
+    path
+}
+
+#[test]
+fn grok_cache_gives_visible_models_in_file_order_with_windows() {
+    let home = tempfile::tempdir().unwrap();
+    let path = write_grok_cache(home.path(), &fs::read(FIXTURE).unwrap());
+    let mtime = UNIX_EPOCH + Duration::from_millis(1_795_000_000_123);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+
+    let catalog = catalog_in("grok", home.path()).unwrap();
+    catalog.validate().unwrap();
+    assert_eq!(
+        catalog.models_source,
+        Provenance {
+            source: CatalogSource::Cache,
+            observed_at: Some(mtime),
+            max_age: None,
+        }
+    );
+    assert_eq!(catalog.permission_source, Provenance::built_in());
+    // `grok-4.7-internal` is hidden; the rest keep file order, not key order.
+    assert_eq!(
+        ids(&catalog),
+        ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"]
+    );
+    let windows: Vec<_> = catalog
+        .models
+        .iter()
+        .map(|m| (m.context_window, m.selectable_windows.clone()))
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            (Some(256_000), vec![256_000, 500_000]),
+            (Some(256_000), vec![256_000, 500_000]),
+            (Some(256_000), vec![256_000]),
+            (None, vec![]),
+        ]
+    );
+    assert!(catalog.models.iter().all(|m| m.efforts.is_empty()));
+    assert_eq!(
+        catalog.permission_modes,
+        adapter("grok").built_in().permission_modes
+    );
+}
+
+#[test]
+fn grok_without_a_cache_or_visible_models_is_built_in() {
+    let grok = adapter("grok");
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(catalog_in("grok", home.path()).unwrap(), grok.built_in());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let no_home = CatalogContext::new(None, &no_env, deadline);
+    assert_eq!(grok.catalog(&no_home).unwrap(), grok.built_in());
+
+    write_grok_cache(
+        home.path(),
+        br#"{"models": {"grok-x": {"info": {"hidden": true}}}}"#,
+    );
+    assert_eq!(catalog_in("grok", home.path()).unwrap(), grok.built_in());
+}
+
+#[test]
+fn grok_cache_that_is_not_a_model_list_is_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    for contents in [
+        &b"{ nope"[..],
+        br#"{"version": 2}"#,
+        br#"{"models": ["grok-4.7"]}"#,
+        br#"{"models": {" grok-4.7": {}}}"#,
+        br#"{"models": {"grok-4.7": {"info": {"context_window": 9007199254740992}}}}"#,
+    ] {
+        write_grok_cache(home.path(), contents);
+        assert!(
+            matches!(
+                catalog_in("grok", home.path()),
+                Err(VendorAdapterError::Protocol { .. })
+            ),
+            "{}",
+            String::from_utf8_lossy(contents)
+        );
+    }
+}
+
+#[test]
+fn grok_cache_larger_than_the_limit_is_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    let mut contents = br#"{"models": {"grok-4.7": {}}}"#.to_vec();
+    contents.resize(4 * 1024 * 1024 + 1, b' ');
+    write_grok_cache(home.path(), &contents);
+    let error = catalog_in("grok", home.path()).unwrap_err();
+    assert!(
+        matches!(error, VendorAdapterError::InvalidConfig { .. }),
+        "{error:?}"
+    );
+    // Exactly at the limit is read.
+    contents.truncate(4 * 1024 * 1024);
+    write_grok_cache(home.path(), &contents);
+    assert_eq!(ids(&catalog_in("grok", home.path()).unwrap()), ["grok-4.7"]);
+}
+
+#[test]
+fn grok_catalog_reads_only_the_context_home_and_never_the_environment() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    write_grok_cache(elsewhere.path(), &fs::read(FIXTURE).unwrap());
+    let home = tempfile::tempdir().unwrap();
+    static ENV_READS: AtomicUsize = AtomicUsize::new(0);
+    let counting_env = |_: &str| -> Option<OsString> {
+        ENV_READS.fetch_add(1, Ordering::SeqCst);
+        Some(elsewhere.path().as_os_str().to_owned())
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let grok = adapter("grok");
+    let catalog = grok
+        .catalog(&CatalogContext::new(
+            Some(home.path()),
+            &counting_env,
+            deadline,
+        ))
+        .unwrap();
+    assert_eq!(catalog, grok.built_in());
+    assert_eq!(ENV_READS.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn grok_catalog_past_its_deadline_is_a_transport_error() {
+    let home = tempfile::tempdir().unwrap();
+    write_grok_cache(home.path(), &fs::read(FIXTURE).unwrap());
+    let past = Instant::now();
+    let error = adapter("grok")
+        .catalog(&CatalogContext::new(Some(home.path()), &no_env, past))
+        .unwrap_err();
+    assert!(
+        matches!(error, VendorAdapterError::Transport { .. }),
+        "{error:?}"
+    );
+}

@@ -4,6 +4,7 @@
 //! `fl-core::vendor_adapter` and never on this crate.
 
 mod antigravity;
+mod catalog_common;
 pub mod claude;
 pub mod codex;
 mod doctor;
@@ -38,10 +39,13 @@ pub fn default_vendor_version_registry() -> VendorVersionRegistry {
     registry
 }
 
-/// Compose the catalog adapters that the Hub serves at `GET /api/v1/vendors`. Empty until the
-/// adapters implement the `Catalog` contract (#635 phase 2).
+/// Compose the catalog adapters that the Hub serves at `GET /api/v1/vendors` (#635 phase 2).
 pub fn default_catalog_registry() -> CatalogRegistry {
-    CatalogRegistry::default()
+    let mut registry = CatalogRegistry::default();
+    registry.register(Arc::new(antigravity::AntigravityCatalogAdapter));
+    registry.register(Arc::new(claude::ClaudeHostAdapter::new()));
+    registry.register(Arc::new(grok::GrokCatalogAdapter));
+    registry
 }
 
 #[cfg(test)]

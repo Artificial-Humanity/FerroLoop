@@ -15,11 +15,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fl_core::vendor_adapter::{
-    Adapter, AttachOrResumeRequest, ConfigEffectiveScope, Launch, Session, TeardownOutcome,
-    TeardownTarget, VendorAdapterError, VendorConfigSpec, VendorHostAdapter, VendorLaunchPlan,
-    VendorLaunchRequest, estimate_claude_post_compaction_context,
-    find_claude_active_session_transcript_path, find_claude_session_transcript_path,
-    repair_claude_session_transcript_tail, validate_claude_session_id,
+    Adapter, AdapterDescriptor, AttachOrResumeRequest, Catalog, ColourToken, ConfigEffectiveScope,
+    Launch, ModelOption, Provenance, Session, TeardownOutcome, TeardownTarget, VendorAdapterError,
+    VendorCatalog, VendorConfigSpec, VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
+    estimate_claude_post_compaction_context, find_claude_active_session_transcript_path,
+    find_claude_session_transcript_path, repair_claude_session_transcript_tail,
+    validate_claude_session_id,
 };
 use serde_json::Value;
 
@@ -473,6 +474,49 @@ impl ClaudeSettingsEnv {
 impl Adapter for ClaudeHostAdapter {
     fn vendor_id(&self) -> &'static str {
         "claude"
+    }
+}
+
+/// Claude models FerroDeck and the Hub offer today, with their context windows: 1M tokens for
+/// Claude 5.x and 200k for earlier majors, as the Hub's Claude window rule assumes.
+const CLAUDE_BUILT_IN_MODELS: [(&str, u64); 3] = [
+    ("claude-opus-5-5", 1_000_000),
+    ("claude-sonnet-5-5", 1_000_000),
+    ("claude-haiku-4-5", 200_000),
+];
+
+/// Built in only (phase 2): Claude Code writes no model list that FerroLoop can read, so
+/// [`Catalog::catalog`] keeps its default and returns [`Catalog::built_in`]. No model is the
+/// default, because Claude Code chooses it from the account; no effort is the default either.
+impl Catalog for ClaudeHostAdapter {
+    fn descriptor(&self) -> AdapterDescriptor {
+        AdapterDescriptor {
+            label: "Claude Code CLI".to_owned(),
+            colour: ColourToken::Orange,
+        }
+    }
+
+    fn built_in(&self) -> VendorCatalog {
+        VendorCatalog {
+            models: CLAUDE_BUILT_IN_MODELS
+                .into_iter()
+                .map(|(id, window)| ModelOption {
+                    id: id.to_owned(),
+                    label: None,
+                    is_default: false,
+                    efforts: crate::catalog_common::efforts(CLAUDE_SUPPORTED_EFFORTS),
+                    default_effort: None,
+                    effort_required: false,
+                    context_window: Some(window),
+                    selectable_windows: Vec::new(),
+                })
+                .collect(),
+            models_source: Provenance::built_in(),
+            permission_modes: crate::catalog_common::permission_modes_for(
+                fl_core::permissions::Vendor::Claude,
+            ),
+            permission_source: Provenance::built_in(),
+        }
     }
 }
 
