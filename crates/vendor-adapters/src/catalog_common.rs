@@ -12,9 +12,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fl_core::permissions::{
-    AutoApproval, Capability, CompileRefusal, CompiledPlan, Effect, Posture, Preset as RulePreset,
-    PresetPolicy, ReceiptClass, ReceiptSubject, SandboxChoice, Transport, UnenforcedDefaults,
-    Vendor, VendorFacts, compile, compile_axes, compile_posture,
+    AutoApproval, Capability, CompileRefusal, CompiledPlan, Effect, PermissionPolicy, Posture,
+    Preset as RulePreset, PresetPolicy, ReceiptClass, ReceiptSubject, SandboxChoice, Transport,
+    UnenforcedDefaults, Vendor, VendorFacts, compile, compile_axes, compile_posture,
 };
 use fl_core::vendor_adapter::{
     CatalogContext, CatalogSource, EffortOption, MAX_JSON_SAFE_INTEGER, PermissionModeOption,
@@ -285,13 +285,18 @@ fn compile_preset(
     let Ok(plan) = compile(vendor, &facts, &policy) else {
         return Err(refusal);
     };
-    let only_canonical_defaults =
-        acknowledged_denies(&plan).all(|capability| policy.rules_for(capability).next().is_none());
-    if only_canonical_defaults {
+    if acknowledges_only_canonical_defaults(&plan, &policy) {
         Ok((plan, UnenforcedDefaults::Acknowledge))
     } else {
         Err(refusal)
     }
+}
+
+/// Whether every deny that `plan` leaves unenforced is a canonical default of `policy`: a
+/// capability that no rule of `policy` names. A named deny the vendor cannot enforce is never
+/// acknowledged for a preset.
+fn acknowledges_only_canonical_defaults(plan: &CompiledPlan, policy: &PermissionPolicy) -> bool {
+    acknowledged_denies(plan).all(|capability| policy.rules_for(capability).next().is_none())
 }
 
 /// The capabilities whose deny `plan` leaves unenforced, in order.
@@ -1426,6 +1431,54 @@ mod tests {
             unenforced_note(Capability::FsWriteProtected),
             "This vendor cannot block writes to protected paths, such as .git."
         );
+    }
+
+    /// The guard behind "accept the gap": an unenforced deny on a capability the rule set names
+    /// hides the preset; unenforced canonical defaults alone (and ask items) are accepted. No
+    /// real vendor emits a named unenforced deny today, so the plan is edited here.
+    #[test]
+    fn only_canonical_default_denies_are_acknowledged() {
+        let (plan, choice) = compile_preset(
+            Vendor::Codex,
+            Posture::Auto,
+            SandboxChoice::VendorDefault,
+            Some(RulePreset::Workspace),
+        )
+        .unwrap();
+        assert_eq!(choice, UnenforcedDefaults::Acknowledge);
+        let policy = RulePreset::Workspace.policy();
+        // `fs_write_protected` is not named by the `workspace` rules: a canonical default.
+        assert!(
+            policy
+                .rules_for(Capability::FsWriteProtected)
+                .next()
+                .is_none()
+        );
+        assert!(acknowledges_only_canonical_defaults(&plan, &policy));
+        let with = |capability, kind| {
+            let mut plan = plan.clone();
+            plan.unenforced.push(fl_core::permissions::UnenforcedItem {
+                capability,
+                vendor: Vendor::Codex,
+                kind,
+            });
+            plan
+        };
+        // `network_web` is named (denied) by the `workspace` rules: never acknowledged.
+        assert!(policy.rules_for(Capability::NetworkWeb).next().is_some());
+        assert!(!acknowledges_only_canonical_defaults(
+            &with(Capability::NetworkWeb, Effect::Deny),
+            &policy
+        ));
+        // An ungated ask on a named capability is not an acknowledged deny.
+        assert!(acknowledges_only_canonical_defaults(
+            &with(Capability::NetworkWeb, Effect::Ask),
+            &policy
+        ));
+        // No unenforced deny at all: accepted.
+        let mut clean = plan.clone();
+        clean.unenforced.clear();
+        assert!(acknowledges_only_canonical_defaults(&clean, &policy));
     }
 
     /// Advanced only: when full access would be the only preset, none is offered.

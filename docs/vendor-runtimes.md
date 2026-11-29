@@ -312,7 +312,7 @@ Today the presets are:
 | Grok | all four (default: Work in the project) | |
 | Codex | Read only; Work in the project (default, acknowledged); Full access | Ask before changes: no `ask` posture |
 | Muse | Ask before changes (acknowledged); Work in the project (default, acknowledged); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
-| Antigravity | none (advanced only) | Ask before changes: no `ask` posture. Read only and Work in the project: no native deny for workspace writes or the web, which is a requested deny, not a canonical default, so it is not acknowledged. Only Full access compiles, so no preset is offered |
+| Antigravity | none (advanced only) | Ask before changes: no `ask` posture. Read only and Work in the project: the rule sets name denies (workspace writes for `read-only`, the web for `workspace`) that Antigravity has no native deny for; the compiler refuses them outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so they never reach the acknowledgement. Only Full access compiles, so no preset is offered |
 | `local` | none | no permission compiler, so no rule set can apply |
 
 On Codex and Muse, the acknowledged presets accept one gap: the `workspace` rules leave the
