@@ -1,5 +1,5 @@
 //! The catalog adapters in `default_catalog_registry` (#635, FerroHost phase 2): Claude,
-//! Antigravity, Codex, Grok and Muse. Model ids are pinned to the lists FerroDeck (`ChatPane.tsx`
+//! Antigravity, Codex, Grok, Muse and the `local` engines (Ollama and Lemonade). Model ids are pinned to the lists FerroDeck (`ChatPane.tsx`
 //! `getVendorModelOptions`) and the Hub (`discovery.rs` default model lists) offer today.
 
 use std::ffi::OsString;
@@ -80,6 +80,7 @@ fn registry_holds_every_vendor_with_todays_labels_and_colours() {
             ("claude", "Claude Code CLI".into(), ColourToken::Orange),
             ("codex", "OpenAI Codex".into(), ColourToken::Teal),
             ("grok", "xAI Grok".into(), ColourToken::Amber),
+            ("local", "Local models".into(), ColourToken::Slate),
             ("muse", "Muse Code".into(), ColourToken::Cyan),
         ]
     );
@@ -88,11 +89,12 @@ fn registry_holds_every_vendor_with_todays_labels_and_colours() {
 #[test]
 fn only_the_cache_reading_adapters_read_vendor_files() {
     // The Codex, Grok and Muse CLIs rewrite their model caches at any time, so the Hub reads
-    // them again. The Claude and Antigravity catalogs are built in.
+    // them again. The Claude and Antigravity catalogs are built in, and the local engines are
+    // asked over HTTP; no file is read.
     for vendor in ["codex", "grok", "muse"] {
         assert!(adapter(vendor).reads_vendor_files(), "{vendor}");
     }
-    for vendor in ["claude", "antigravity"] {
+    for vendor in ["claude", "antigravity", "local"] {
         assert!(!adapter(vendor).reads_vendor_files(), "{vendor}");
     }
 }
@@ -106,7 +108,13 @@ fn every_built_in_catalog_is_valid_and_built_in() {
             .unwrap_or_else(|e| panic!("{}: {e}", adapter.vendor_id()));
         assert_eq!(catalog.models_source, Provenance::built_in());
         assert_eq!(catalog.permission_source, Provenance::built_in());
-        assert!(!catalog.models.is_empty(), "{}", adapter.vendor_id());
+        // Without asking the engines, the local adapter cannot know any installed model.
+        assert_eq!(
+            catalog.models.is_empty(),
+            adapter.vendor_id() == "local",
+            "{}",
+            adapter.vendor_id()
+        );
         assert!(
             catalog.models.iter().all(|m| m.label.is_none()),
             "{}: today's lists show bare ids",
@@ -470,6 +478,36 @@ fn grok_catalog_past_its_deadline_is_a_transport_error() {
         matches!(error, VendorAdapterError::Transport { .. }),
         "{error:?}"
     );
+}
+
+/// The local catalog asks the engines that the context settings name, never the default ports
+/// here: with both engines pointed at a closed loopback port, the answer is an empty live list
+/// that expires, so the Hub asks again.
+#[test]
+fn local_with_no_engine_running_is_an_empty_live_list() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let env = move |key: &str| -> Option<OsString> {
+        match key {
+            "OLLAMA_HOST" => Some(format!("127.0.0.1:{closed}").into()),
+            "FL_LEMONADE_PORT" => Some(closed.to_string().into()),
+            _ => None,
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let local = adapter("local");
+    let catalog = local
+        .catalog(&CatalogContext::new(None, &env, deadline))
+        .unwrap();
+    catalog.validate().unwrap();
+    assert!(catalog.models.is_empty());
+    assert_eq!(catalog.models_source.source, CatalogSource::Live);
+    assert_eq!(catalog.models_source.max_age, Some(Duration::from_secs(60)));
+    assert_eq!(postures(&catalog), [("auto", true)]);
+    assert_eq!(catalog.permission_modes, local.built_in().permission_modes);
 }
 
 // --- Codex ------------------------------------------------------------------

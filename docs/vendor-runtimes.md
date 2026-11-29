@@ -224,6 +224,38 @@ Notes about the adapters:
   posture.
 * Codex and Muse report `reads_vendor_files() == true`, as Grok does. The Hub reads their
   files again each 30 seconds.
+* Local models (`local`): one vendor for the Ollama and Lemonade engines (owner decision
+  D-d), with one module for each engine. A model id is `<engine>:<model>`, for example
+  `ollama:llama3.2:latest` or `lemonade:Qwen3-8B-GGUF`. The label shows the engine, for
+  example `llama3.2:latest (Ollama)`. The adapter asks each engine for its model list over
+  HTTP: Ollama at `GET /api/tags`, Lemonade at `GET /v1/models`. The engine addresses are the
+  addresses that a launch uses. Ollama uses `OLLAMA_HOST`, else `127.0.0.1:11434`. Lemonade
+  uses `FL_LEMONADE_HOST` or `LEMONADE_HOST`, else `127.0.0.1`, and `FL_LEMONADE_PORT` or
+  `LEMONADE_PORT`, else `13305`. A Hub with a home override reads no settings, so it uses
+  the defaults. The engines need no authentication.
+  * Each request has 500 ms at most, and the two requests run at the same time. A request
+    uses only `http` or `https`. It does not follow a redirect and does not use a proxy.
+    An answer of more than 1 MiB is an error.
+  * An engine that does not answer is not running, and the adapter leaves it out. When no
+    engine answers, the catalog is an empty `live` list. FerroDeck then shows that no local
+    model is running.
+  * When no engine gives a good answer, an engine setting that is not a usable address is an
+    `invalid_config` error, and an answer that is not usable (a redirect, an error status, too
+    large, or JSON of the wrong shape) is a `protocol` error. The messages name the engine or
+    the setting. They never contain the value of the setting or text from the answer.
+  * The adapter removes these models: a model with an id that is not correct (as for the
+    cache files), a model that the launch adapter would replace with its default model, and
+    a Lemonade model that is not downloaded or that has only labels for models that do not
+    chat (for example `image`, `tts` or `embeddings`).
+  * A `live` answer has a maximum age of 60 seconds, because the engines can add and remove
+    models at any time. The Hub then asks the engines again. `reads_vendor_files()` is
+    `false`. The built-in catalog has no models.
+  * There are no efforts: the Hub refuses a `thinking_level` for Ollama and Lemonade. The
+    permission compiler has no rules for these engines, so a launch accepts only `auto`, and
+    the catalog shows only `auto`.
+  * No launch adapter has the id `local` yet, so `GET /api/v1/vendors` shows `local` with
+    only the `catalog` capability. Launches with the vendor ids `ollama` and `lemonade` work
+    as before. A later change adds the launch from `local`.
 
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain
