@@ -31,18 +31,135 @@
 //! **No default model.** The cache has no default marker (its `priority` field only restates
 //! the order), and Codex takes its default from `config.toml` or its own build, so no row is
 //! `is_default`; the catalog contract then lets the vendor pick.
-// Wired into the Catalog impls in the next commit; until then only the tests call this module.
-#![cfg_attr(not(test), allow(dead_code))]
+//!
+//! **The adapter** ([`CodexCatalogAdapter`]) reads `<home>/.codex/models_cache.json`, the file the
+//! Hub's discovery reads for the model list (`codex_model_info`). `CODEX_HOME` is not read, as
+//! discovery does not read it for models. The answer is observed at the cache's `fetched_at`
+//! (when Codex fetched the list from its server), else at the file modification time.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fl_core::vendor_adapter::{MAX_JSON_SAFE_INTEGER, ModelOption};
+use fl_core::permissions::Vendor;
+use fl_core::vendor_adapter::{
+    Adapter, AdapterDescriptor, Catalog, CatalogContext, ColourToken, MAX_JSON_SAFE_INTEGER,
+    ModelOption, Provenance, VendorAdapterError, VendorCatalog,
+};
 use serde_json::Value;
 
+use crate::catalog_common::{
+    cache_provenance, log_parse_report, permission_modes_for, read_cache_file,
+};
 use crate::catalog_parse::{
     ModelList, ParseError, ParseReport, ParsedCatalog, SkipReason, SkippedRow, context_window,
     default_effort, efforts, label, parse_json, row_id,
 };
+
+/// The model cache the Codex CLI writes, relative to the home directory.
+const CODEX_MODELS_CACHE: &str = ".codex/models_cache.json";
+
+/// Codex models FerroDeck (`CODEX_MODEL_OPTIONS` in `ChatPane.tsx`) and the Hub
+/// (`CODEX_DEFAULT_MODELS` in `discovery.rs`) offer when the CLI's model cache is missing, in
+/// that order.
+const CODEX_BUILT_IN_MODELS: [&str; 5] = [
+    "gpt-6.1-terra",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+];
+
+/// The efforts FerroDeck offers every model today (`THINKING_LEVEL_OPTIONS` in
+/// `AgentSettingsModal.tsx`). A launch sends no effort unless the user chooses one.
+const CODEX_BUILT_IN_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+/// The Codex [`Catalog`]: models and efforts from the CLI's model cache, else built in.
+///
+/// Permission postures are always built in ([`permission_modes_for`]: Codex has no `ask`). The
+/// cache answer has no maximum age, as for Grok: the CLI rewrites the file when it refreshes its
+/// list, so the file's age says nothing about whether the list is current.
+/// [`Catalog::reads_vendor_files`] is `true`, so the Hub reads the cache again about every 30 s.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct CodexCatalogAdapter;
+
+impl Adapter for CodexCatalogAdapter {
+    fn vendor_id(&self) -> &'static str {
+        "codex"
+    }
+}
+
+impl Catalog for CodexCatalogAdapter {
+    fn descriptor(&self) -> AdapterDescriptor {
+        AdapterDescriptor {
+            label: "OpenAI Codex".to_owned(),
+            colour: ColourToken::Teal,
+        }
+    }
+
+    fn built_in(&self) -> VendorCatalog {
+        codex_catalog(
+            CODEX_BUILT_IN_MODELS
+                .into_iter()
+                .map(|id| ModelOption {
+                    id: id.to_owned(),
+                    label: None,
+                    is_default: false,
+                    efforts: crate::catalog_common::efforts(&CODEX_BUILT_IN_EFFORTS),
+                    default_effort: None,
+                    effort_required: false,
+                    context_window: None,
+                    selectable_windows: Vec::new(),
+                })
+                .collect(),
+            Provenance::built_in(),
+        )
+    }
+
+    /// `<home>/.codex/models_cache.json`, parsed by [`parse_codex_models_cache`]. A missing file,
+    /// no home, or a file with no listed model gives [`Catalog::built_in`]. A file that is not
+    /// JSON or has no `models` array is a `Protocol` error with fixed text: no file content is
+    /// ever put in an error.
+    fn catalog(&self, cx: &CatalogContext<'_>) -> Result<VendorCatalog, VendorAdapterError> {
+        let vendor = self.vendor_id();
+        let Some((bytes, meta)) = read_cache_file(cx, vendor, CODEX_MODELS_CACHE)? else {
+            return Ok(self.built_in());
+        };
+        let protocol = |problem: &str| VendorAdapterError::Protocol {
+            vendor: vendor.to_owned(),
+            reason: format!("codex model cache `~/{CODEX_MODELS_CACHE}` {problem}"),
+        };
+        let parsed = parse_codex_models_cache(&bytes).map_err(|error| {
+            protocol(match error {
+                ParseError::InvalidJson(_) => "is not valid JSON",
+                ParseError::WrongShape(_) => "has the wrong shape",
+            })
+        })?;
+        log_parse_report(vendor, &parsed.report);
+        if parsed.models.is_empty() {
+            return Ok(self.built_in());
+        }
+        let observed_at = parsed.fetched_at.or_else(|| meta.modified().ok());
+        let catalog = codex_catalog(parsed.models, cache_provenance(observed_at, None));
+        // The parser only gives valid models; this guards that promise without echoing ids.
+        catalog
+            .validate()
+            .map_err(|_| protocol("gives an invalid catalog"))?;
+        Ok(catalog)
+    }
+
+    /// The CLI writes and rewrites `~/.codex/models_cache.json` at any time.
+    fn reads_vendor_files(&self) -> bool {
+        true
+    }
+}
+
+fn codex_catalog(models: Vec<ModelOption>, models_source: Provenance) -> VendorCatalog {
+    VendorCatalog {
+        models,
+        models_source,
+        permission_modes: permission_modes_for(Vendor::Codex),
+        permission_source: Provenance::built_in(),
+    }
+}
 
 /// Parse the bytes of a Codex `models_cache.json`. Fails only when the bytes are not JSON or the
 /// top level is not an object with a `models` array; bad rows are left out and reported.
