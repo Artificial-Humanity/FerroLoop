@@ -477,17 +477,25 @@ impl Adapter for ClaudeHostAdapter {
     }
 }
 
-/// Claude models FerroDeck and the Hub offer today, with their context windows: 1M tokens for
-/// Claude 5.x and 200k for earlier majors, as the Hub's Claude window rule assumes.
-const CLAUDE_BUILT_IN_MODELS: [(&str, u64); 3] = [
-    ("claude-opus-5-5", 1_000_000),
-    ("claude-sonnet-5-5", 1_000_000),
-    ("claude-haiku-4-5", 200_000),
+/// Efforts of `claude-haiku-4-5`. There is no per-model evidence that it accepts `xhigh` or
+/// `max`, so it offers only the three levels every Claude model takes.
+const CLAUDE_HAIKU_EFFORTS: &[&str] = &["low", "medium", "high"];
+
+/// Claude models FerroDeck and the Hub offer today, with their context windows (1M tokens for
+/// Claude 5.x and 200k for earlier majors, as the Hub's Claude window rule assumes) and efforts.
+const CLAUDE_BUILT_IN_MODELS: [(&str, u64, &[&str]); 3] = [
+    ("claude-opus-5-5", 1_000_000, CLAUDE_SUPPORTED_EFFORTS),
+    ("claude-sonnet-5-5", 1_000_000, CLAUDE_SUPPORTED_EFFORTS),
+    ("claude-haiku-4-5", 200_000, CLAUDE_HAIKU_EFFORTS),
 ];
 
 /// Built in only (phase 2): Claude Code writes no model list that FerroLoop can read, so
 /// [`Catalog::catalog`] keeps its default and returns [`Catalog::built_in`]. No model is the
-/// default, because Claude Code chooses it from the account; no effort is the default either.
+/// default, because Claude Code chooses it from the account.
+///
+/// `default_effort` is `None` on purpose: a launch sends no effort unless one is chosen, so the
+/// CLI's own default applies. FerroDeck's old "High — Default" label is not carried over,
+/// because FerroLoop does not know which level the CLI picks.
 impl Catalog for ClaudeHostAdapter {
     fn descriptor(&self) -> AdapterDescriptor {
         AdapterDescriptor {
@@ -500,11 +508,11 @@ impl Catalog for ClaudeHostAdapter {
         VendorCatalog {
             models: CLAUDE_BUILT_IN_MODELS
                 .into_iter()
-                .map(|(id, window)| ModelOption {
+                .map(|(id, window, levels)| ModelOption {
                     id: id.to_owned(),
                     label: None,
                     is_default: false,
-                    efforts: crate::catalog_common::efforts(CLAUDE_SUPPORTED_EFFORTS),
+                    efforts: crate::catalog_common::efforts(levels),
                     default_effort: None,
                     effort_required: false,
                     context_window: Some(window),

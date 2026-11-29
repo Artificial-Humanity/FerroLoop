@@ -114,8 +114,18 @@ fn claude_built_in_matches_todays_lists() {
     );
     let windows: Vec<_> = catalog.models.iter().map(|m| m.context_window).collect();
     assert_eq!(windows, [Some(1_000_000), Some(1_000_000), Some(200_000)]);
+    let efforts: Vec<_> = catalog.models.iter().map(effort_ids).collect();
+    assert_eq!(
+        efforts,
+        [
+            vec!["low", "medium", "high", "xhigh", "max"],
+            vec!["low", "medium", "high", "xhigh", "max"],
+            // No per-model evidence that haiku takes `xhigh` or `max`.
+            vec!["low", "medium", "high"],
+        ]
+    );
     for model in &catalog.models {
-        assert_eq!(effort_ids(model), ["low", "medium", "high", "xhigh", "max"]);
+        // No effort is sent unless chosen, so the CLI's own default applies.
         assert_eq!(model.default_effort, None);
         assert!(!model.effort_required);
         assert!(model.selectable_windows.is_empty());
