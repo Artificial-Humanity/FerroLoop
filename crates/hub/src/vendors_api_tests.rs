@@ -932,8 +932,10 @@ fn full_catalog() -> VendorCatalog {
                 sandbox: SandboxChoice::VendorDefault,
                 rules: None,
                 requires_confirmation: false,
-                is_default: false,
+                is_default: true,
             },
+            // A sandbox-off preset asks for confirmation and is never the default
+            // (`VendorCatalog::validate`).
             PermissionPreset {
                 id: "open".into(),
                 label: "Open".into(),
@@ -942,7 +944,7 @@ fn full_catalog() -> VendorCatalog {
                 sandbox: SandboxChoice::Off,
                 rules: Some(Preset::Custom),
                 requires_confirmation: true,
-                is_default: true,
+                is_default: false,
             },
         ],
         permission_source: Provenance {
@@ -999,9 +1001,9 @@ fn golden_json_of_both_endpoints() {
         r#""permission_modes":[{"is_default":false,"posture":"ask"},"#,
         r#"{"is_default":true,"posture":"auto"}],"#,
         r#""permission_presets":[{"description":"Asks before each change or command.","#,
-        r#""id":"ask","is_default":false,"label":"Ask before changes","posture":"ask","#,
+        r#""id":"ask","is_default":true,"label":"Ask before changes","posture":"ask","#,
         r#""requires_confirmation":false,"rules":null,"sandbox":"vendor-default"},"#,
-        r#"{"description":null,"id":"open","is_default":true,"label":"Open","#,
+        r#"{"description":null,"id":"open","is_default":false,"label":"Open","#,
         r#""posture":"auto","requires_confirmation":true,"rules":"custom","sandbox":"off"}],"#,
         r#""permission_source":{"max_age_ms":3153600000000,"#,
         r#""observed_at_ms":1700000000000,"source":"live"},"#,

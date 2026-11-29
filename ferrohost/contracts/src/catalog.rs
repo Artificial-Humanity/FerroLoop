@@ -200,11 +200,14 @@ pub struct PermissionModeOption {
     pub is_default: bool,
 }
 
-/// A simple permission choice: one posture and sandbox choice under a plain name, offered before
-/// the separate posture, sandbox and rule controls. A preset mirrors what a default spin-up
-/// sends (the posture, and the sandbox): with no `rules`, the vendor's own default rules apply.
-/// The adapter offers a preset only when its permission compiler accepts the posture, so
-/// FerroDeck offers only presets the vendor can launch.
+/// A simple permission choice: one posture, sandbox choice and rule set under a plain name,
+/// offered before the separate posture, sandbox and rule controls. With no `rules`, the vendor's
+/// own default rules apply. The adapter offers a preset only when its permission compiler
+/// accepts the posture, the sandbox choice and the rule set together, so every preset in a
+/// catalog compiles for that vendor.
+///
+/// A preset with posture [`Posture::Bypass`] or sandbox [`SandboxChoice::Off`] must set
+/// `requires_confirmation` and must not be the default ([`VendorCatalog::validate`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PermissionPreset {
     /// Stable identifier, for example `workspace`. Not shown.
@@ -241,6 +244,13 @@ pub struct VendorCatalog {
     pub permission_modes: Vec<PermissionModeOption>,
     /// Permission presets in display order. Each preset's posture is one of
     /// `permission_modes`. [`Self::permission_source`] covers both lists.
+    ///
+    /// A launch that uses a preset must send the preset's posture, sandbox choice and rule set
+    /// together: the preset's promise (and the compile check behind it) covers all three. The
+    /// launch today sends the posture only, with the vendor's default sandbox and rules
+    /// (`launch_permissions_with_auto_approval` in `fl-wire`), so it does not keep that promise.
+    /// A client must not offer presets until the launch accepts a preset's sandbox and rules
+    /// (#667).
     #[serde(default)]
     pub permission_presets: Vec<PermissionPreset>,
     pub permission_source: Provenance,
@@ -356,6 +366,16 @@ pub enum CatalogError {
         "permission preset `{preset}` uses posture `{posture}`, which the catalog does not list"
     )]
     PresetPostureNotListed { preset: String, posture: Posture },
+    #[error(
+        "permission preset `{preset}` uses the bypass posture or turns the sandbox off, but does \
+         not ask for confirmation"
+    )]
+    UnconfirmedUnrestrictedPreset { preset: String },
+    #[error(
+        "permission preset `{preset}` uses the bypass posture or turns the sandbox off, so it \
+         cannot be the default"
+    )]
+    UnrestrictedDefaultPreset { preset: String },
 }
 
 impl VendorCatalog {
@@ -368,9 +388,10 @@ impl VendorCatalog {
     /// `context_window` and `selectable_windows` lists the default among the choices, postures
     /// are unique with at most one default, permission preset ids obey the model id rules,
     /// preset labels are nonblank, preset labels and descriptions have no control characters,
-    /// at most one preset is the default and each preset's posture is one of
-    /// `permission_modes` (so the presets and the posture list agree), each [`Provenance`] has
-    /// no `observed_at` before the Unix epoch and no millisecond value above
+    /// at most one preset is the default, each preset's posture is one of
+    /// `permission_modes` (so the presets and the posture list agree), a preset with the bypass
+    /// posture or the sandbox off asks for confirmation and is not the default, each
+    /// [`Provenance`] has no `observed_at` before the Unix epoch and no millisecond value above
     /// [`MAX_JSON_SAFE_INTEGER`], and the catalog is within the size limits in the module
     /// documentation.
     ///
@@ -488,6 +509,14 @@ impl VendorCatalog {
                     preset: name(),
                     posture: preset.posture,
                 });
+            }
+            if preset.posture == Posture::Bypass || preset.sandbox == SandboxChoice::Off {
+                if !preset.requires_confirmation {
+                    return Err(CatalogError::UnconfirmedUnrestrictedPreset { preset: name() });
+                }
+                if preset.is_default {
+                    return Err(CatalogError::UnrestrictedDefaultPreset { preset: name() });
+                }
             }
         }
         if self

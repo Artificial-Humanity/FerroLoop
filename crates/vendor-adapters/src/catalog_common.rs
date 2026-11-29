@@ -12,7 +12,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fl_core::permissions::{
-    Posture, ReceiptClass, ReceiptSubject, SandboxChoice, Transport, Vendor, VendorFacts,
+    AutoApproval, CompileRefusal, CompiledPlan, Posture, Preset as RulePreset, PresetPolicy,
+    ReceiptClass, ReceiptSubject, SandboxChoice, Transport, Vendor, VendorFacts, compile,
     compile_axes, compile_posture,
 };
 use fl_core::vendor_adapter::{
@@ -91,16 +92,19 @@ pub(crate) fn efforts(ids: &[&str]) -> Vec<EffortOption> {
     ids.iter().map(|&id| effort(id)).collect()
 }
 
-/// One of the owner's four permission presets (2026-11-29), before the vendor's posture list
-/// filters it. A preset sets the posture and the sandbox only, as a default spin-up does: the
-/// vendor's own default rules apply (`rules: None`). Fine-grained rules stay in FerroDeck's
-/// advanced controls.
+/// One of the owner's four permission presets (2026-11-29), before the vendor's posture list and
+/// permission compiler filter it. A preset sets the posture, the sandbox and a rule set (owner
+/// decision on #668): the three everyday presets keep the vendor's sandbox on and carry a
+/// [`RulePreset`]; "Full access" turns the sandbox off and has no rule set, so the vendor's own
+/// default rules apply.
 struct PresetSpec {
     id: &'static str,
     label: &'static str,
+    /// The description. The `auto` preset's text comes from [`auto_description`] instead.
     description: &'static str,
     posture: Posture,
     sandbox: SandboxChoice,
+    rules: Option<RulePreset>,
     requires_confirmation: bool,
     is_default: bool,
 }
@@ -113,6 +117,7 @@ const PRESETS: [PresetSpec; 4] = [
         description: "Reads and plans. Makes no changes.",
         posture: Posture::Plan,
         sandbox: SandboxChoice::VendorDefault,
+        rules: Some(RulePreset::ReadOnly),
         requires_confirmation: false,
         is_default: false,
     },
@@ -122,6 +127,7 @@ const PRESETS: [PresetSpec; 4] = [
         description: "Asks before each change or command.",
         posture: Posture::Ask,
         sandbox: SandboxChoice::VendorDefault,
+        rules: Some(RulePreset::Workspace),
         requires_confirmation: false,
         is_default: false,
     },
@@ -131,6 +137,7 @@ const PRESETS: [PresetSpec; 4] = [
         description: "Makes changes in the project without asking.",
         posture: Posture::Auto,
         sandbox: SandboxChoice::VendorDefault,
+        rules: Some(RulePreset::Workspace),
         requires_confirmation: false,
         is_default: true,
     },
@@ -140,52 +147,72 @@ const PRESETS: [PresetSpec; 4] = [
         description: "No limits. Can change any file and run any command.",
         posture: Posture::Bypass,
         sandbox: SandboxChoice::Off,
+        rules: None,
         requires_confirmation: true,
         is_default: false,
     },
 ];
 
-/// The note for a vendor with no permission compiler: neither a sandbox nor a rule applies.
-const NO_COMPILER_NOTE: &str = "This vendor has no sandbox and no permission rules.";
+/// The description of a preset with the `auto` posture, from who approves each action there:
+/// nobody ([`AutoApproval::Native`]), the vendor's automatic reviewer, or the user.
+fn auto_description(auto_approval: AutoApproval) -> &'static str {
+    match auto_approval {
+        AutoApproval::Native => "Makes changes in the project without asking.",
+        AutoApproval::VendorReviewer => {
+            "Makes changes in the project; an automatic reviewer approves each action."
+        }
+        AutoApproval::AskHuman => {
+            "Makes changes in the project; asks you when the vendor wants approval."
+        }
+    }
+}
 
-/// Whether a vendor can launch a preset's posture and sandbox pair, and what the preset's
+/// Whether a vendor can launch a preset's posture, sandbox and rule set, and what the preset's
 /// description then gains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresetFit {
-    /// The vendor refuses the pair: the preset is left out.
+    /// The vendor refuses the preset: it is left out.
     Refused,
-    /// The vendor accepts the pair. The note is the sentence the description gains, if any.
+    /// The vendor accepts the preset. The note is the sentence the description gains, if any.
     Offered(Option<&'static str>),
 }
 
-/// The owner's presets whose posture is in `modes` and whose posture and sandbox pair `fit`
-/// does not refuse, in display order.
+/// The owner's presets whose posture is in `modes` and that `fit` does not refuse, in display
+/// order. `auto_approval` is who approves actions at the `auto` posture; it sets that preset's
+/// description ([`auto_description`]).
 ///
 /// The default is "Work in the project". When that preset is left out, the first preset whose
-/// posture is the default of `modes` is the default; else there is none. `fit` gives, from a
-/// preset's posture and sandbox choice, whether the preset is kept and the sentence its
-/// description gains, if any.
+/// posture is the default of `modes` is the default; else there is none. A preset that asks for
+/// confirmation (full access) is never made the default. `fit` gives, from a preset's posture,
+/// sandbox choice and rule set, whether the preset is kept and the sentence its description
+/// gains, if any.
 fn presets_from(
     modes: &[PermissionModeOption],
-    fit: impl Fn(Posture, SandboxChoice) -> PresetFit,
+    auto_approval: AutoApproval,
+    fit: impl Fn(Posture, SandboxChoice, Option<RulePreset>) -> PresetFit,
 ) -> Vec<PermissionPreset> {
     let mut presets: Vec<PermissionPreset> = PRESETS
         .iter()
         .filter(|spec| modes.iter().any(|mode| mode.posture == spec.posture))
         .filter_map(|spec| {
-            let PresetFit::Offered(note) = fit(spec.posture, spec.sandbox) else {
+            let PresetFit::Offered(note) = fit(spec.posture, spec.sandbox, spec.rules) else {
                 return None;
+            };
+            let description = if spec.posture == Posture::Auto {
+                auto_description(auto_approval)
+            } else {
+                spec.description
             };
             Some(PermissionPreset {
                 id: spec.id.to_owned(),
                 label: spec.label.to_owned(),
                 description: Some(match note {
-                    Some(note) => format!("{} {note}", spec.description),
-                    None => spec.description.to_owned(),
+                    Some(note) => format!("{description} {note}"),
+                    None => description.to_owned(),
                 }),
                 posture: spec.posture,
                 sandbox: spec.sandbox,
-                rules: None,
+                rules: spec.rules,
                 requires_confirmation: spec.requires_confirmation,
                 is_default: spec.is_default,
             })
@@ -195,7 +222,7 @@ fn presets_from(
         let default_posture = modes.iter().find(|mode| mode.is_default).map(|m| m.posture);
         if let Some(preset) = presets
             .iter_mut()
-            .find(|preset| Some(preset.posture) == default_posture)
+            .find(|preset| Some(preset.posture) == default_posture && !preset.requires_confirmation)
         {
             preset.is_default = true;
         }
@@ -203,19 +230,40 @@ fn presets_from(
     presets
 }
 
-/// Whether `vendor` can launch `posture` with `sandbox`, from the posture and sandbox axes alone
-/// ([`compile_axes`], as [`permission_modes_for`] compiles a posture): [`PresetFit::Refused`]
-/// when the axes do not compile. A sandbox-off preset whose sandbox receipt is not exact notes
-/// that the vendor's own sandbox can stay on. Other presets get no note.
-fn sandbox_fit(vendor: Vendor, posture: Posture, sandbox: SandboxChoice) -> PresetFit {
+/// The plan a launch of `posture`, `sandbox` and `rules` would compile for `vendor`, with a PTY
+/// transport, no proven facts and the vendor's default automatic approval. With a rule set the
+/// full permission compiler ([`compile`]) runs on the rule set's rules under the preset's posture
+/// and sandbox; with none, only the posture and sandbox axes compile ([`compile_axes`]) and the
+/// vendor's default rules stand.
+fn compile_preset(
+    vendor: Vendor,
+    posture: Posture,
+    sandbox: SandboxChoice,
+    rules: Option<RulePreset>,
+) -> Result<CompiledPlan, CompileRefusal> {
     let facts = VendorFacts::new(Transport::Pty);
-    let Ok(plan) = compile_axes(
-        vendor,
-        &facts,
-        posture,
-        sandbox,
-        vendor.default_auto_approval(),
-    ) else {
+    let auto_approval = vendor.default_auto_approval();
+    match rules {
+        Some(rules) => {
+            let mut policy = rules.policy().with_auto_approval(auto_approval);
+            policy.posture = posture;
+            policy.sandbox = sandbox;
+            compile(vendor, &facts, &policy)
+        }
+        None => compile_axes(vendor, &facts, posture, sandbox, auto_approval),
+    }
+}
+
+/// Whether `vendor` can launch a preset's posture, sandbox and rule set ([`compile_preset`]):
+/// [`PresetFit::Refused`] when it does not compile. A sandbox-off preset whose sandbox receipt
+/// is not exact notes that the vendor's own sandbox can stay on. Other presets get no note.
+fn compiler_fit(
+    vendor: Vendor,
+    posture: Posture,
+    sandbox: SandboxChoice,
+    rules: Option<RulePreset>,
+) -> PresetFit {
+    let Ok(plan) = compile_preset(vendor, posture, sandbox, rules) else {
         return PresetFit::Refused;
     };
     let exact = plan
@@ -230,20 +278,15 @@ fn sandbox_fit(vendor: Vendor, posture: Posture, sandbox: SandboxChoice) -> Pres
 }
 
 /// The owner's permission presets that `vendor` can launch, in display order: those whose
-/// posture [`permission_modes_for`] lists and whose posture and sandbox pair compiles. Only the
-/// posture and sandbox axes are compiled, never a rule set, because a preset leaves the vendor's
-/// default rules in place. When a sandbox-off receipt is not exact, the description says so.
-/// Pure: no I/O.
+/// posture [`permission_modes_for`] lists and whose posture, sandbox and rule set compile
+/// ([`compile_preset`]). A preset that does not compile is left out, never offered without its
+/// rule set. When a sandbox-off receipt is not exact, the description says so. Pure: no I/O.
 pub(crate) fn default_presets(vendor: Vendor) -> Vec<PermissionPreset> {
-    presets_from(&permission_modes_for(vendor), |posture, sandbox| {
-        sandbox_fit(vendor, posture, sandbox)
-    })
-}
-
-/// The owner's permission presets for a vendor that the permission compiler does not know: those
-/// whose posture `modes` lists, each with a note that no sandbox or rule applies.
-pub(crate) fn presets_without_compiler(modes: &[PermissionModeOption]) -> Vec<PermissionPreset> {
-    presets_from(modes, |_, _| PresetFit::Offered(Some(NO_COMPILER_NOTE)))
+    presets_from(
+        &permission_modes_for(vendor),
+        vendor.default_auto_approval(),
+        |posture, sandbox, rules| compiler_fit(vendor, posture, sandbox, rules),
+    )
 }
 
 /// Provenance of a list read from a vendor cache file: observed at the file's modification
@@ -959,8 +1002,9 @@ mod tests {
             mode(Posture::Plan, false),
             mode(Posture::Bypass, false),
         ];
-        let no_note = |_: Posture, _: SandboxChoice| PresetFit::Offered(None);
-        let presets = presets_from(&all, no_note);
+        let no_note =
+            |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered(None);
+        let presets = presets_from(&all, AutoApproval::Native, no_note);
         assert_eq!(
             ids_and_defaults(&presets),
             [
@@ -970,37 +1014,64 @@ mod tests {
                 ("full-access", false)
             ]
         );
-        // A preset sets the posture and the sandbox only: the vendor's default rules apply.
-        assert!(presets.iter().all(|p| p.rules.is_none()));
+        // The owner's rule sets (#668): the everyday presets keep the vendor's sandbox and carry
+        // a rule set; full access turns the sandbox off, keeps the vendor's default rules and
+        // asks for confirmation.
         assert_eq!(
             presets
                 .iter()
-                .map(|p| (p.posture, p.sandbox, p.requires_confirmation))
+                .map(|p| (p.posture, p.sandbox, p.rules, p.requires_confirmation))
                 .collect::<Vec<_>>(),
             [
-                (Posture::Plan, SandboxChoice::VendorDefault, false),
-                (Posture::Ask, SandboxChoice::VendorDefault, false),
-                (Posture::Auto, SandboxChoice::VendorDefault, false),
-                (Posture::Bypass, SandboxChoice::Off, true),
+                (
+                    Posture::Plan,
+                    SandboxChoice::VendorDefault,
+                    Some(RulePreset::ReadOnly),
+                    false
+                ),
+                (
+                    Posture::Ask,
+                    SandboxChoice::VendorDefault,
+                    Some(RulePreset::Workspace),
+                    false
+                ),
+                (
+                    Posture::Auto,
+                    SandboxChoice::VendorDefault,
+                    Some(RulePreset::Workspace),
+                    false
+                ),
+                (Posture::Bypass, SandboxChoice::Off, None, true),
             ]
         );
         // No `auto` posture: the first preset with the default posture becomes the default.
         let ask_default = [mode(Posture::Ask, true), mode(Posture::Bypass, false)];
         assert_eq!(
-            ids_and_defaults(&presets_from(&ask_default, no_note)),
+            ids_and_defaults(&presets_from(&ask_default, AutoApproval::Native, no_note)),
             [("ask", true), ("full-access", false)]
         );
         // No preset has the default posture: no default.
         let no_default = [mode(Posture::Plan, false), mode(Posture::AcceptEdits, true)];
         assert_eq!(
-            ids_and_defaults(&presets_from(&no_default, no_note)),
+            ids_and_defaults(&presets_from(&no_default, AutoApproval::Native, no_note)),
             [("read-only", false)]
         );
-        assert!(presets_from(&[], no_note).is_empty());
+        // A preset that asks for confirmation is never made the default, even when its posture
+        // is the default posture.
+        let bypass_default = [mode(Posture::Plan, false), mode(Posture::Bypass, true)];
+        assert_eq!(
+            ids_and_defaults(&presets_from(
+                &bypass_default,
+                AutoApproval::Native,
+                no_note
+            )),
+            [("read-only", false), ("full-access", false)]
+        );
+        assert!(presets_from(&[], AutoApproval::Native, no_note).is_empty());
     }
 
     #[test]
-    fn presets_leave_out_a_refused_posture_and_sandbox_pair() {
+    fn presets_leave_out_a_refused_preset() {
         let all = [
             mode(Posture::Ask, false),
             mode(Posture::Auto, true),
@@ -1008,13 +1079,25 @@ mod tests {
             mode(Posture::Bypass, false),
         ];
         // The posture is listed, but the vendor refuses the sandbox choice of the preset.
-        let refuse_off = |_: Posture, sandbox: SandboxChoice| match sandbox {
+        let refuse_off = |_: Posture, sandbox: SandboxChoice, _: Option<RulePreset>| match sandbox {
             SandboxChoice::Off => PresetFit::Refused,
             SandboxChoice::VendorDefault => PresetFit::Offered(None),
         };
         assert_eq!(
-            ids_and_defaults(&presets_from(&all, refuse_off)),
+            ids_and_defaults(&presets_from(&all, AutoApproval::Native, refuse_off)),
             [("read-only", false), ("ask", false), ("workspace", true)]
+        );
+        // The vendor refuses a rule set: every preset that carries it is left out.
+        let refuse_workspace = |_: Posture, _: SandboxChoice, rules: Option<RulePreset>| {
+            if rules == Some(RulePreset::Workspace) {
+                PresetFit::Refused
+            } else {
+                PresetFit::Offered(None)
+            }
+        };
+        assert_eq!(
+            ids_and_defaults(&presets_from(&all, AutoApproval::Native, refuse_workspace)),
+            [("read-only", false), ("full-access", false)]
         );
         // A refused default preset moves the default to the first kept preset with the default
         // posture of the modes.
@@ -1023,7 +1106,7 @@ mod tests {
             mode(Posture::Auto, false),
             mode(Posture::Bypass, false),
         ];
-        let refuse_auto = |posture: Posture, _: SandboxChoice| {
+        let refuse_auto = |posture: Posture, _: SandboxChoice, _: Option<RulePreset>| {
             if posture == Posture::Auto {
                 PresetFit::Refused
             } else {
@@ -1031,7 +1114,11 @@ mod tests {
             }
         };
         assert_eq!(
-            ids_and_defaults(&presets_from(&ask_default, refuse_auto)),
+            ids_and_defaults(&presets_from(
+                &ask_default,
+                AutoApproval::Native,
+                refuse_auto
+            )),
             [("ask", true), ("full-access", false)]
         );
     }
@@ -1039,7 +1126,7 @@ mod tests {
     #[test]
     fn preset_descriptions_note_what_the_vendor_cannot_give() {
         let modes = [mode(Posture::Auto, true), mode(Posture::Bypass, false)];
-        let descriptions: Vec<_> = presets_from(&modes, |_, sandbox| {
+        let descriptions: Vec<_> = presets_from(&modes, AutoApproval::Native, |_, sandbox, _| {
             PresetFit::Offered(Some(match sandbox {
                 SandboxChoice::VendorDefault => "Note A.",
                 SandboxChoice::Off => "Note B.",
@@ -1055,20 +1142,52 @@ mod tests {
                 "No limits. Can change any file and run any command. Note B."
             ]
         );
-        let local = presets_without_compiler(&[mode(Posture::Auto, true)]);
-        assert_eq!(ids_and_defaults(&local), [("workspace", true)]);
+    }
+
+    /// The `auto` preset says who approves each action, from the auto-approval value.
+    #[test]
+    fn the_auto_preset_description_follows_the_auto_approval() {
+        let modes = [mode(Posture::Auto, true)];
+        let no_note =
+            |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered(None);
+        let describe = |auto_approval| {
+            presets_from(&modes, auto_approval, no_note)[0]
+                .description
+                .clone()
+                .unwrap()
+        };
         assert_eq!(
-            local[0].description.as_deref(),
-            Some(
-                "Makes changes in the project without asking. This vendor has no sandbox and no \
-                 permission rules."
-            )
+            describe(AutoApproval::Native),
+            "Makes changes in the project without asking."
         );
+        assert_eq!(
+            describe(AutoApproval::VendorReviewer),
+            "Makes changes in the project; an automatic reviewer approves each action."
+        );
+        assert_eq!(
+            describe(AutoApproval::AskHuman),
+            "Makes changes in the project; asks you when the vendor wants approval."
+        );
+        // Each vendor's `auto` preset, when offered, uses its default auto-approval's text.
+        for vendor in Vendor::ALL {
+            if let Some(preset) = default_presets(vendor)
+                .into_iter()
+                .find(|p| p.posture == Posture::Auto)
+            {
+                assert_eq!(
+                    preset.description.as_deref(),
+                    Some(auto_description(vendor.default_auto_approval())),
+                    "{vendor:?}"
+                );
+            }
+        }
     }
 
     /// Every vendor's presets validate in a catalog with its permission modes (each preset's
-    /// posture is listed, ids are unique and at most one is the default), and each preset's
-    /// posture and sandbox pair compiles as a default spin-up compiles it.
+    /// posture is listed, ids are unique, at most one is the default, and a bypass or
+    /// sandbox-off preset asks for confirmation and is not the default), and each preset's
+    /// posture, sandbox and rule set compile with the full permission compiler: the rule set's
+    /// rules under the preset's posture and sandbox, with the vendor's default auto-approval.
     #[test]
     fn default_presets_validate_for_every_vendor() {
         use fl_core::vendor_adapter::VendorCatalog;
@@ -1083,19 +1202,48 @@ mod tests {
             catalog
                 .validate()
                 .unwrap_or_else(|e| panic!("{vendor:?}: {e}"));
+            let facts = VendorFacts::new(Transport::Pty);
             for preset in &catalog.permission_presets {
-                assert!(
-                    compile_axes(
+                let compiled = match preset.rules {
+                    Some(rules) => {
+                        let mut policy = rules
+                            .policy()
+                            .with_auto_approval(vendor.default_auto_approval());
+                        policy.posture = preset.posture;
+                        policy.sandbox = preset.sandbox;
+                        compile(vendor, &facts, &policy)
+                    }
+                    None => compile_axes(
                         vendor,
-                        &VendorFacts::new(Transport::Pty),
+                        &facts,
                         preset.posture,
                         preset.sandbox,
-                        vendor.default_auto_approval()
-                    )
-                    .is_ok(),
-                    "{vendor:?} {}",
-                    preset.id
-                );
+                        vendor.default_auto_approval(),
+                    ),
+                };
+                assert!(compiled.is_ok(), "{vendor:?} {}: {compiled:?}", preset.id);
+            }
+        }
+    }
+
+    /// A preset whose rule set the compiler refuses is left out, not offered without its rules:
+    /// every owner preset that `default_presets` drops fails [`compile_preset`], and every
+    /// one it keeps carries the spec's rule set.
+    #[test]
+    fn default_presets_hide_a_preset_that_does_not_compile() {
+        for vendor in Vendor::ALL {
+            let offered = default_presets(vendor);
+            let modes = permission_modes_for(vendor);
+            for spec in &PRESETS {
+                let listed = modes.iter().any(|m| m.posture == spec.posture);
+                let compiles =
+                    compile_preset(vendor, spec.posture, spec.sandbox, spec.rules).is_ok();
+                let kept = offered.iter().find(|p| p.id == spec.id);
+                assert_eq!(kept.is_some(), listed && compiles, "{vendor:?} {}", spec.id);
+                if let Some(kept) = kept {
+                    assert_eq!(kept.rules, spec.rules, "{vendor:?} {}", spec.id);
+                    assert_eq!(kept.sandbox, spec.sandbox, "{vendor:?} {}", spec.id);
+                }
             }
         }
     }

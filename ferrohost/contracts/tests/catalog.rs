@@ -978,7 +978,11 @@ fn validate_rejects_bad_preset_labels_and_descriptions() {
 #[test]
 fn validate_rejects_two_default_presets() {
     assert_eq!(
-        invalid(|c| c.permission_presets[1].is_default = true),
+        invalid(|c| {
+            // A sandbox-off preset cannot be the default at all; keep the sandbox on here.
+            c.permission_presets[1].sandbox = SandboxChoice::VendorDefault;
+            c.permission_presets[1].is_default = true;
+        }),
         CatalogError::MultipleDefaultPresets
     );
     // No default preset is allowed.
@@ -1003,6 +1007,75 @@ fn validate_limits_the_number_of_presets() {
         CatalogError::TooManyPermissionPresets {
             count: MAX_PERMISSION_PRESETS + 1
         }
+    );
+}
+
+/// The limit is pinned as a literal: the other tests use the constant, so changing it would
+/// not fail them.
+#[test]
+fn the_preset_limit_is_eight() {
+    assert_eq!(MAX_PERMISSION_PRESETS, 8);
+}
+
+/// A bypass or sandbox-off preset asks for confirmation and is never the default.
+#[test]
+fn validate_guards_unrestricted_presets() {
+    // Pass: `loose` turns the sandbox off, asks for confirmation and is not the default; a
+    // confirmed bypass preset that is not the default passes too.
+    assert_eq!(catalog().validate(), Ok(()));
+    let mut value = catalog();
+    value.permission_modes.push(PermissionModeOption {
+        posture: Posture::Bypass,
+        is_default: false,
+    });
+    let mut full = preset("full", Posture::Bypass);
+    full.requires_confirmation = true;
+    value.permission_presets.push(full);
+    assert_eq!(value.validate(), Ok(()));
+
+    // Sandbox off without confirmation.
+    assert_eq!(
+        invalid(|c| c.permission_presets[1].requires_confirmation = false),
+        CatalogError::UnconfirmedUnrestrictedPreset {
+            preset: "loose".into()
+        }
+    );
+    // Sandbox off as the default, even when confirmed and the only default.
+    assert_eq!(
+        invalid(|c| {
+            c.permission_presets[0].is_default = false;
+            c.permission_presets[1].is_default = true;
+        }),
+        CatalogError::UnrestrictedDefaultPreset {
+            preset: "loose".into()
+        }
+    );
+    // Bypass with the sandbox on: the same two rules apply.
+    let bypass = |confirm: bool, default: bool| {
+        let mut value = catalog();
+        value.permission_modes.push(PermissionModeOption {
+            posture: Posture::Bypass,
+            is_default: false,
+        });
+        value.permission_presets[0].is_default = false;
+        let mut full = preset("full", Posture::Bypass);
+        full.requires_confirmation = confirm;
+        full.is_default = default;
+        value.permission_presets.push(full);
+        value.validate()
+    };
+    assert_eq!(bypass(true, false), Ok(()));
+    assert_eq!(
+        bypass(false, false),
+        Err(CatalogError::UnconfirmedUnrestrictedPreset {
+            preset: "full".into()
+        })
+    );
+    assert_eq!(
+        bypass(true, true),
+        Err(CatalogError::UnrestrictedDefaultPreset {
+            preset: "full".into()
+        })
     );
 }
 
@@ -1050,6 +1123,16 @@ fn catalog_errors_name_the_value() {
         }
         .to_string(),
         "permission preset `p` uses posture `bypass`, which the catalog does not list"
+    );
+    assert_eq!(
+        CatalogError::UnconfirmedUnrestrictedPreset { preset: "p".into() }.to_string(),
+        "permission preset `p` uses the bypass posture or turns the sandbox off, but does not \
+         ask for confirmation"
+    );
+    assert_eq!(
+        CatalogError::UnrestrictedDefaultPreset { preset: "p".into() }.to_string(),
+        "permission preset `p` uses the bypass posture or turns the sandbox off, so it cannot be \
+         the default"
     );
     assert_eq!(
         CatalogError::UntrimmedPresetId(" p".into()).to_string(),

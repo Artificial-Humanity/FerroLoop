@@ -23,9 +23,9 @@ const GOLDEN_MODELS =
   '"permission_modes":[{"is_default":false,"posture":"ask"},' +
   '{"is_default":true,"posture":"auto"}],' +
   '"permission_presets":[{"description":"Asks before each change or command.",' +
-  '"id":"ask","is_default":false,"label":"Ask before changes","posture":"ask",' +
+  '"id":"ask","is_default":true,"label":"Ask before changes","posture":"ask",' +
   '"requires_confirmation":false,"rules":null,"sandbox":"vendor-default"},' +
-  '{"description":null,"id":"open","is_default":true,"label":"Open",' +
+  '{"description":null,"id":"open","is_default":false,"label":"Open",' +
   '"posture":"auto","requires_confirmation":true,"rules":"custom","sandbox":"off"}],' +
   '"permission_source":{"max_age_ms":3153600000000,' +
   '"observed_at_ms":1700000000000,"source":"live"},';
@@ -397,9 +397,9 @@ describe("vendor endpoints: permission presets from a newer Hub", () => {
     const golden = JSON.parse(GOLDEN_CATALOG);
     const [ask, open] = golden.permission_presets;
     const parsed = parseVendorCatalogResponse(
-      catalogWith({ permission_presets: [ask, { ...open, rules: "full" }] }),
+      catalogWith({ permission_presets: [{ ...ask, rules: "full" }, open] }),
     );
-    expect(parsed.permission_presets).toEqual([ask]);
+    expect(parsed.permission_presets).toEqual([open]);
     expect(parsed.permission_presets.some((p) => p.is_default)).toBe(false);
   });
 });

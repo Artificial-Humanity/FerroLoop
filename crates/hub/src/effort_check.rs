@@ -166,6 +166,7 @@ pub(crate) fn test_catalog(models: &[(&str, &[&str])]) -> VendorCatalog {
             .collect(),
         models_source: Provenance::built_in(),
         permission_modes: Vec::new(),
+        permission_presets: Vec::new(),
         permission_source: Provenance::built_in(),
     };
     catalog.validate().expect("a valid test catalog");

@@ -265,31 +265,48 @@ marks the default effort; `default_effort` does that.
 
 #### Permission presets
 
-A permission preset is a simple permission choice: one posture and sandbox choice under a
-plain name. The adapter gives the presets, not the Hub or FerroDeck. Each adapter starts from
-the same four presets, in this order:
+A permission preset is a simple permission choice: one posture, sandbox choice and rule set
+under a plain name. The adapter gives the presets, not the Hub or FerroDeck. Each adapter
+starts from the same four presets, in this order (owner decision on #668):
 
-| Preset | Posture | Sandbox |
+| Preset | Posture | Sandbox | Rule set |
+| --- | --- | --- | --- |
+| Read only | `plan` | on (vendor default) | `read-only` |
+| Ask before changes | `ask` | on (vendor default) | `workspace` |
+| Work in the project (the default) | `auto` | on (vendor default) | `workspace` |
+| Full access (needs a confirm step) | `bypass` | off | none (`null`): the vendor's default rules |
+
+The rule sets are the spin-up form's rule presets: `read-only` allows workspace reads and
+denies workspace writes and the web; `workspace` allows workspace reads and writes and denies
+the web. The other capabilities keep their canonical defaults.
+
+The adapter keeps a preset only when its posture is in `permission_modes` and the full
+permission compiler accepts the preset's posture, sandbox and rule set together (PTY
+transport, no proven facts, the vendor's default automatic approval). A preset that does not
+compile is hidden for that vendor. The adapter never drops the rule set to keep a preset.
+When the compiled plan shows that the vendor cannot turn its own sandbox off for Full access,
+the description says so. On a vendor whose automatic approval at `auto` is the vendor's
+automatic reviewer, Work in the project says that a reviewer approves each action. When the
+default preset is not kept, the first kept preset with the vendor's default posture becomes the
+default, but never a preset that needs a confirm step.
+
+Today the presets that compile are:
+
+| Vendor | Presets | Why the others are hidden |
 | --- | --- | --- |
-| Read only | `plan` | vendor default |
-| Ask before changes | `ask` | vendor default |
-| Work in the project (the default) | `auto` | vendor default |
-| Full access (needs a confirm step) | `bypass` | off |
+| Claude | all four | |
+| Grok | all four | |
+| Codex | Read only, Full access (no default) | no `ask` posture; `workspace` cannot deny writes to protected paths |
+| Muse | Full access (no default) | no `plan` posture; `workspace` cannot deny writes to protected paths |
+| Antigravity | Full access (no default) | no native deny for workspace writes or the web |
+| `local` | none | no permission compiler, so no rule set can apply |
 
-A preset sets the posture and the sandbox only. It has no rule preset (`rules` is `null`), so
-the rules stay the vendor's defaults, as in a default spin-up, which sends only the posture.
-The fine-grained rules are in the Advanced controls of the spin-up form.
+`VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
+with the `bypass` posture or the sandbox off does not need a confirm step or is the default.
 
-The adapter keeps a preset when its posture is in `permission_modes`, that is, when the
-vendor's permission compiler accepts the posture at launch, and when the compiler also accepts
-the preset's posture and sandbox pair. The adapter does not compile a rule set for a preset.
-When the compiled axes show that the vendor cannot turn its own sandbox off for Full access,
-the description says so. When the default preset is not kept, the
-first preset with the vendor's default posture becomes the default. Today Claude and Grok
-offer all four presets. Codex and Antigravity offer Read only, Work in the project and Full
-access. Muse offers Ask before changes, Work in the project and Full access. The `local`
-vendor has no permission compiler, so it offers only Work in the project, and the description
-says that no sandbox or rule applies. `VendorCatalog::validate` limits a catalog to 8 presets.
+A launch that uses a preset must send the preset's posture, sandbox and rule set. The launch
+today sends the posture only, with the vendor's default sandbox and rules, so a client must not
+offer presets until the launch accepts them (#667).
 
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain

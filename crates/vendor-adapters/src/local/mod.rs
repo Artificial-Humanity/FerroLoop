@@ -310,7 +310,10 @@ impl LocalCatalogAdapter {
             models,
             models_source,
             permission_modes: permission_modes(),
-            permission_presets: crate::catalog_common::presets_without_compiler(&permission_modes()),
+            // No presets: each preset carries a rule set (and a sandbox choice) that only the
+            // permission compiler can apply, and local engines have none. A preset is never
+            // offered without its rule set (`crate::catalog_common::default_presets`).
+            permission_presets: Vec::new(),
             permission_source: Provenance::built_in(),
         }
     }

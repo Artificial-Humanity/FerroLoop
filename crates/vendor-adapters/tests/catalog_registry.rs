@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use fl_core::permissions::{Posture, Preset as RulePreset, SandboxChoice};
 use fl_core::vendor_adapter::{
     Catalog, CatalogContext, CatalogSource, ColourToken, ModelOption, Provenance,
     VendorAdapterError, VendorCatalog,
@@ -143,85 +144,127 @@ fn every_built_in_catalog_is_valid_and_built_in() {
     }
 }
 
-/// `(id, is_default, description)` of each permission preset of `vendor`'s built-in catalog.
-fn presets(vendor: &str) -> Vec<(String, bool, String)> {
+/// `(id, label, is_default, description)` of each permission preset of `vendor`'s built-in
+/// catalog.
+fn presets(vendor: &str) -> Vec<(String, String, bool, String)> {
     adapter(vendor)
         .built_in()
         .permission_presets
         .into_iter()
-        .map(|p| (p.id, p.is_default, p.description.unwrap_or_default()))
+        .map(|p| {
+            (
+                p.id,
+                p.label,
+                p.is_default,
+                p.description.unwrap_or_default(),
+            )
+        })
         .collect()
 }
 
-fn preset(id: &str, is_default: bool, description: &str) -> (String, bool, String) {
-    (id.to_owned(), is_default, description.to_owned())
+fn preset(
+    id: &str,
+    label: &str,
+    is_default: bool,
+    description: &str,
+) -> (String, String, bool, String) {
+    (
+        id.to_owned(),
+        label.to_owned(),
+        is_default,
+        description.to_owned(),
+    )
 }
 
-const READ_ONLY: &str = "Reads and plans. Makes no changes.";
-const ASK: &str = "Asks before each change or command.";
-const WORKSPACE: &str = "Makes changes in the project without asking.";
-const FULL: &str = "No limits. Can change any file and run any command.";
-const FULL_SANDBOX_STAYS: &str = "No limits. Can change any file and run any command. The vendor's own sandbox, if any, \
-     stays on.";
+fn read_only() -> (String, String, bool, String) {
+    preset(
+        "read-only",
+        "Read only",
+        false,
+        "Reads and plans. Makes no changes.",
+    )
+}
 
-/// Each vendor offers the owner's presets whose posture its permission compiler accepts at
-/// launch (the posture list). A preset sets the posture and the sandbox only, as a default
-/// spin-up does, so the vendor's default rules apply and no rule set is compiled.
+fn ask() -> (String, String, bool, String) {
+    preset(
+        "ask",
+        "Ask before changes",
+        false,
+        "Asks before each change or command.",
+    )
+}
+
+fn workspace() -> (String, String, bool, String) {
+    preset(
+        "workspace",
+        "Work in the project",
+        true,
+        "Makes changes in the project without asking.",
+    )
+}
+
+fn full_access(sandbox_stays: bool) -> (String, String, bool, String) {
+    let description = if sandbox_stays {
+        "No limits. Can change any file and run any command. The vendor's own sandbox, if any, \
+         stays on."
+    } else {
+        "No limits. Can change any file and run any command."
+    };
+    preset("full-access", "Full access", false, description)
+}
+
+/// Each vendor offers the owner's presets (ids, labels and descriptions pinned here) whose
+/// posture, sandbox and rule set its permission compiler accepts at launch. A preset that does
+/// not compile is hidden, never offered without its rule set (owner decision on #668).
 #[test]
-fn permission_presets_are_the_owner_presets_whose_posture_compiles() {
-    let claude_shaped = vec![
-        preset("read-only", false, READ_ONLY),
-        preset("ask", false, ASK),
-        preset("workspace", true, WORKSPACE),
-        preset("full-access", false, FULL_SANDBOX_STAYS),
-    ];
-    assert_eq!(presets("claude"), claude_shaped);
-    assert_eq!(presets("grok"), claude_shaped);
-    // No `ask` posture.
-    assert_eq!(
-        presets("codex"),
-        [
-            preset("read-only", false, READ_ONLY),
-            preset("workspace", true, WORKSPACE),
-            preset("full-access", false, FULL),
-        ]
-    );
-    // No `plan` posture.
-    assert_eq!(
-        presets("muse"),
-        [
-            preset("ask", false, ASK),
-            preset("workspace", true, WORKSPACE),
-            preset("full-access", false, FULL),
-        ]
-    );
-    // No `ask` posture.
-    assert_eq!(
-        presets("antigravity"),
-        [
-            preset("read-only", false, READ_ONLY),
-            preset("workspace", true, WORKSPACE),
-            preset("full-access", false, FULL_SANDBOX_STAYS),
-        ]
-    );
-    // No permission compiler: only `auto`, so only `workspace`.
-    assert_eq!(
-        presets("local"),
-        [preset(
-            "workspace",
-            true,
-            "Makes changes in the project without asking. This vendor has no sandbox and no \
-             permission rules."
-        )]
-    );
+fn permission_presets_are_the_owner_presets_that_compile() {
+    let all = vec![read_only(), ask(), workspace(), full_access(true)];
+    assert_eq!(presets("claude"), all);
+    assert_eq!(presets("grok"), all);
+    // No `ask` posture; the `workspace` rule set leaves protected paths writable, which Codex
+    // cannot deny under a writable sandbox. With `workspace` gone, no preset is the default.
+    assert_eq!(presets("codex"), [read_only(), full_access(false)]);
+    // No `plan` posture; the `workspace` rule set refuses as for Codex.
+    assert_eq!(presets("muse"), [full_access(false)]);
+    // Antigravity has no native deny for workspace writes or the web, so every rule set refuses.
+    assert_eq!(presets("antigravity"), [full_access(true)]);
+    // No permission compiler, so no rule set can apply: no presets.
+    assert_eq!(presets("local"), []);
     for adapter in default_catalog_registry().iter() {
         let catalog = adapter.built_in();
         for preset in &catalog.permission_presets {
-            assert_eq!(preset.rules, None, "{}", preset.id);
+            let want = match preset.id.as_str() {
+                "read-only" => (
+                    Posture::Plan,
+                    SandboxChoice::VendorDefault,
+                    Some(RulePreset::ReadOnly),
+                    false,
+                ),
+                "ask" => (
+                    Posture::Ask,
+                    SandboxChoice::VendorDefault,
+                    Some(RulePreset::Workspace),
+                    false,
+                ),
+                "workspace" => (
+                    Posture::Auto,
+                    SandboxChoice::VendorDefault,
+                    Some(RulePreset::Workspace),
+                    false,
+                ),
+                "full-access" => (Posture::Bypass, SandboxChoice::Off, None, true),
+                other => panic!("unknown preset {other}"),
+            };
             assert_eq!(
-                preset.requires_confirmation,
-                preset.id == "full-access",
-                "{}",
+                (
+                    preset.posture,
+                    preset.sandbox,
+                    preset.rules,
+                    preset.requires_confirmation
+                ),
+                want,
+                "{} {}",
+                adapter.vendor_id(),
                 preset.id
             );
         }
