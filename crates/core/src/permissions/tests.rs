@@ -247,6 +247,40 @@ fn policy_wire_form_is_stable() {
     );
 }
 
+/// The sandbox axis and the rule presets keep their wire spelling under the old `fl-core`
+/// paths (both moved to `ferrohost-contracts` in #635).
+#[test]
+fn sandbox_choice_and_preset_wire_forms_are_stable() {
+    for (choice, text) in [
+        (SandboxChoice::Off, "off"),
+        (SandboxChoice::VendorDefault, "vendor-default"),
+    ] {
+        let json = format!("\"{text}\"");
+        assert_eq!(serde_json::to_string(&choice).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<SandboxChoice>(&json).unwrap(),
+            choice
+        );
+    }
+    assert!(serde_json::from_str::<SandboxChoice>("\"vendor_default\"").is_err());
+    assert!(SandboxChoice::Off < SandboxChoice::VendorDefault);
+    let names = [
+        (Preset::ReadOnly, "read-only"),
+        (Preset::Workspace, "workspace"),
+        (Preset::WorkspaceWeb, "workspace-web"),
+        (Preset::Custom, "custom"),
+    ];
+    assert_eq!(Preset::ALL, names.map(|(preset, _)| preset));
+    for (preset, text) in names {
+        let json = format!("\"{text}\"");
+        assert_eq!(preset.as_str(), text);
+        assert_eq!(serde_json::to_string(&preset).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Preset>(&json).unwrap(), preset);
+    }
+    assert!(serde_json::from_str::<Preset>("\"read_only\"").is_err());
+    assert!(serde_json::from_str::<Preset>("\"ReadOnly\"").is_err());
+}
+
 #[test]
 fn inputs_refuse_unknown_fields_and_values() {
     let bad = [
@@ -3752,6 +3786,35 @@ fn antigravity_does_not_claim_an_unemitted_posture_or_sandbox_off() {
         .find(|l| l.subject == ReceiptSubject::Sandbox)
         .unwrap();
     assert_eq!(s.class, ReceiptClass::Exact);
+}
+
+/// `compile_axes` with the vendor-default sandbox is `compile_posture`; with the sandbox off it
+/// compiles the sandbox axis alone, never a capability rule file.
+#[test]
+fn compile_axes_is_compile_posture_with_a_sandbox_choice() {
+    let pty = VendorFacts::new(Transport::Pty);
+    for vendor in Vendor::ALL {
+        for posture in [Posture::Auto, Posture::Bypass] {
+            let auto = vendor.default_auto_approval();
+            assert_eq!(
+                compile_axes(vendor, &pty, posture, SandboxChoice::VendorDefault, auto),
+                compile_posture(vendor, &pty, posture, auto),
+                "{vendor:?} {posture:?}"
+            );
+        }
+        let off = compile_axes(
+            vendor,
+            &pty,
+            Posture::Bypass,
+            SandboxChoice::Off,
+            vendor.default_auto_approval(),
+        )
+        .unwrap_or_else(|e| panic!("{vendor:?}: {e}"));
+        assert!(
+            off.receipts.iter().all(|line| line.origin == Origin::Axis),
+            "{vendor:?}"
+        );
+    }
 }
 
 #[test]

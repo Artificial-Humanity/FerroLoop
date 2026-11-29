@@ -9,8 +9,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use ferrohost_contracts::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, CatalogError, CatalogRegistry,
     CatalogSource, ColourToken, EffortOption, MAX_EFFORTS_PER_MODEL, MAX_ID_BYTES,
-    MAX_JSON_SAFE_INTEGER, MAX_LABEL_BYTES, MAX_MODELS, MAX_SELECTABLE_WINDOWS, ModelOption,
-    PermissionModeOption, Posture, Provenance, VendorAdapterError, VendorCatalog,
+    MAX_JSON_SAFE_INTEGER, MAX_LABEL_BYTES, MAX_MODELS, MAX_PERMISSION_PRESETS,
+    MAX_SELECTABLE_WINDOWS, ModelOption, PermissionModeOption, PermissionPreset, Posture,
+    Provenance, RulePreset, SandboxChoice, UnenforcedDefaults, VendorAdapterError, VendorCatalog,
 };
 
 /// A made-up vendor that only has a built-in catalog.
@@ -59,6 +60,7 @@ impl Catalog for Ember {
             models: Vec::new(),
             models_source: Provenance::built_in(),
             permission_modes: Vec::new(),
+            permission_presets: Vec::new(),
             permission_source: Provenance::built_in(),
         }
     }
@@ -101,6 +103,20 @@ fn effort(id: &str) -> EffortOption {
     }
 }
 
+fn preset(id: &str, posture: Posture) -> PermissionPreset {
+    PermissionPreset {
+        id: id.into(),
+        label: format!("Preset {id}"),
+        description: None,
+        posture,
+        sandbox: SandboxChoice::VendorDefault,
+        rules: None,
+        unenforced_defaults: UnenforcedDefaults::Refuse,
+        requires_confirmation: false,
+        is_default: false,
+    }
+}
+
 /// A catalog with every field set.
 fn catalog() -> VendorCatalog {
     VendorCatalog {
@@ -138,6 +154,30 @@ fn catalog() -> VendorCatalog {
                 is_default: true,
             },
         ],
+        permission_presets: vec![
+            PermissionPreset {
+                id: "careful".into(),
+                label: "Careful".into(),
+                description: Some("Asks first.".into()),
+                posture: Posture::Ask,
+                sandbox: SandboxChoice::VendorDefault,
+                rules: Some(RulePreset::ReadOnly),
+                unenforced_defaults: UnenforcedDefaults::Acknowledge,
+                requires_confirmation: false,
+                is_default: true,
+            },
+            PermissionPreset {
+                id: "loose".into(),
+                label: "Loose".into(),
+                description: None,
+                posture: Posture::AcceptEdits,
+                sandbox: SandboxChoice::Off,
+                rules: None,
+                unenforced_defaults: UnenforcedDefaults::Refuse,
+                requires_confirmation: true,
+                is_default: false,
+            },
+        ],
         permission_source: Provenance::built_in(),
     }
 }
@@ -154,6 +194,12 @@ const CATALOG_JSON: &str = concat!(
     r#""models_source":{"source":"cache","observed_at_ms":1764400000123,"max_age_ms":3600000},"#,
     r#""permission_modes":[{"posture":"ask","is_default":false},"#,
     r#"{"posture":"accept-edits","is_default":true}],"#,
+    r#""permission_presets":[{"id":"careful","label":"Careful","description":"Asks first.","#,
+    r#""posture":"ask","sandbox":"vendor-default","rules":"read-only","#,
+    r#""unenforced_defaults":"acknowledge","requires_confirmation":false,"is_default":true},"#,
+    r#"{"id":"loose","label":"Loose","description":null,"posture":"accept-edits","#,
+    r#""sandbox":"off","rules":null,"unenforced_defaults":"refuse","requires_confirmation":true,"#,
+    r#""is_default":false}],"#,
     r#""permission_source":{"source":"built_in","observed_at_ms":null,"max_age_ms":null}}"#,
 );
 
@@ -305,6 +351,55 @@ fn minimal_json_reads_defaults() {
     );
     let catalog: VendorCatalog = serde_json::from_str(minimal).unwrap();
     assert_eq!(catalog, Ember.built_in());
+
+    // Absent and `null` rules both read as the vendor's default rules.
+    for json in [
+        r#"{"id":"p","label":"Preset p","posture":"ask","sandbox":"vendor-default"}"#,
+        r#"{"id":"p","label":"Preset p","posture":"ask","sandbox":"vendor-default","rules":null}"#,
+    ] {
+        let preset: PermissionPreset = serde_json::from_str(json).unwrap();
+        assert_eq!(preset, self::preset("p", Posture::Ask), "{json}");
+    }
+    let preset: PermissionPreset = serde_json::from_str(
+        r#"{"id":"p","label":"Preset p","posture":"ask","sandbox":"vendor-default","rules":"workspace"}"#,
+    )
+    .unwrap();
+    assert_eq!(preset.rules, Some(RulePreset::Workspace));
+    // A preset serialized before `unenforced_defaults` existed refuses unenforced defaults.
+    assert_eq!(preset.unenforced_defaults, UnenforcedDefaults::Refuse);
+    let mut old = serde_json::to_value(self::catalog()).unwrap();
+    for preset in old["permission_presets"].as_array_mut().unwrap() {
+        preset
+            .as_object_mut()
+            .unwrap()
+            .remove("unenforced_defaults");
+    }
+    let old: VendorCatalog = serde_json::from_value(old).unwrap();
+    assert!(
+        old.permission_presets
+            .iter()
+            .all(|p| p.unenforced_defaults == UnenforcedDefaults::Refuse)
+    );
+    assert!(
+        serde_json::from_str::<PermissionPreset>(
+            r#"{"id":"p","label":"P","posture":"ask","sandbox":"off","unenforced_defaults":"ignore"}"#,
+        )
+        .is_err()
+    );
+
+    // A catalog serialized before `permission_presets` existed reads with none.
+    let mut value = serde_json::to_value(catalog_without_presets()).unwrap();
+    value.as_object_mut().unwrap().remove("permission_presets");
+    assert_eq!(
+        serde_json::from_value::<VendorCatalog>(value).unwrap(),
+        catalog_without_presets()
+    );
+}
+
+fn catalog_without_presets() -> VendorCatalog {
+    let mut value = catalog();
+    value.permission_presets.clear();
+    value
 }
 
 #[test]
@@ -313,6 +408,24 @@ fn json_requires_ids_postures_and_provenance() {
     assert!(serde_json::from_str::<EffortOption>(r#"{"label":"Low"}"#).is_err());
     assert!(serde_json::from_str::<PermissionModeOption>(r#"{"is_default":true}"#).is_err());
     assert!(serde_json::from_str::<Provenance>("{}").is_err());
+    for missing in ["id", "label", "posture", "sandbox"] {
+        let mut value = serde_json::to_value(&catalog().permission_presets[0]).unwrap();
+        value.as_object_mut().unwrap().remove(missing);
+        assert!(
+            serde_json::from_value::<PermissionPreset>(value).is_err(),
+            "{missing}"
+        );
+    }
+    for bad in [
+        r#"{"id":"p","label":"P","posture":"yolo","sandbox":"off","rules":"custom"}"#,
+        r#"{"id":"p","label":"P","posture":"ask","sandbox":"on","rules":"custom"}"#,
+        r#"{"id":"p","label":"P","posture":"ask","sandbox":"off","rules":"full"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<PermissionPreset>(bad).is_err(),
+            "{bad}"
+        );
+    }
     for missing in ["models_source", "permission_source"] {
         let mut value = serde_json::to_value(catalog()).unwrap();
         value.as_object_mut().unwrap().remove(missing);
@@ -823,6 +936,240 @@ fn validate_rejects_bad_postures() {
 }
 
 #[test]
+fn validate_rejects_bad_preset_ids() {
+    for (bad, want) in [
+        ("", CatalogError::EmptyPresetId),
+        ("  ", CatalogError::EmptyPresetId),
+        (" loose", CatalogError::UntrimmedPresetId(" loose".into())),
+        ("loose\n", CatalogError::ControlCharacterInPresetId),
+        ("lo\u{1b}[31mose", CatalogError::ControlCharacterInPresetId),
+        ("careful", CatalogError::DuplicatePresetId("careful".into())),
+    ] {
+        assert_eq!(
+            invalid(|c| c.permission_presets[1].id = bad.into()),
+            want,
+            "{bad:?}"
+        );
+    }
+    let mut value = catalog();
+    value.permission_presets[1].id = "l".repeat(MAX_ID_BYTES);
+    assert_eq!(value.validate(), Ok(()));
+    assert_eq!(
+        invalid(|c| c.permission_presets[1].id = "l".repeat(MAX_ID_BYTES + 1)),
+        CatalogError::PresetIdTooLong {
+            len: MAX_ID_BYTES + 1
+        }
+    );
+}
+
+#[test]
+fn validate_rejects_bad_preset_labels_and_descriptions() {
+    let loose = || "loose".to_string();
+    assert_eq!(
+        invalid(|c| c.permission_presets[1].label = " ".into()),
+        CatalogError::EmptyPresetLabel { preset: loose() }
+    );
+    assert_eq!(
+        invalid(|c| c.permission_presets[1].label = "Lo\u{7f}ose".into()),
+        CatalogError::ControlCharacterInPresetLabel { preset: loose() }
+    );
+    assert_eq!(
+        invalid(|c| c.permission_presets[1].description = Some("No\nlimits.".into())),
+        CatalogError::ControlCharacterInPresetDescription { preset: loose() }
+    );
+    let at = "l".repeat(MAX_LABEL_BYTES);
+    let over = "l".repeat(MAX_LABEL_BYTES + 1);
+    let mut value = catalog();
+    value.permission_presets[1].label = at.clone();
+    value.permission_presets[1].description = Some(at);
+    assert_eq!(value.validate(), Ok(()));
+    assert_eq!(
+        invalid(|c| c.permission_presets[1].label = over.clone()),
+        CatalogError::PresetLabelTooLong {
+            preset: loose(),
+            len: MAX_LABEL_BYTES + 1
+        }
+    );
+    assert_eq!(
+        invalid(|c| c.permission_presets[1].description = Some(over.clone())),
+        CatalogError::PresetDescriptionTooLong {
+            preset: loose(),
+            len: MAX_LABEL_BYTES + 1
+        }
+    );
+}
+
+#[test]
+fn validate_rejects_two_default_presets() {
+    assert_eq!(
+        invalid(|c| {
+            // A sandbox-off preset cannot be the default at all; keep the sandbox on here.
+            c.permission_presets[1].sandbox = SandboxChoice::VendorDefault;
+            c.permission_presets[1].is_default = true;
+        }),
+        CatalogError::MultipleDefaultPresets
+    );
+    // No default preset is allowed.
+    let mut value = catalog();
+    value.permission_presets[0].is_default = false;
+    assert_eq!(value.validate(), Ok(()));
+}
+
+#[test]
+fn validate_limits_the_number_of_presets() {
+    let postures = [Posture::Ask, Posture::AcceptEdits];
+    let presets = |count: usize| {
+        (0..count)
+            .map(|i| preset(&format!("p{i}"), postures[i % 2]))
+            .collect::<Vec<_>>()
+    };
+    let mut value = catalog();
+    value.permission_presets = presets(MAX_PERMISSION_PRESETS);
+    assert_eq!(value.validate(), Ok(()));
+    assert_eq!(
+        invalid(|c| c.permission_presets = presets(MAX_PERMISSION_PRESETS + 1)),
+        CatalogError::TooManyPermissionPresets {
+            count: MAX_PERMISSION_PRESETS + 1
+        }
+    );
+}
+
+/// The limit is pinned as a literal: the other tests use the constant, so changing it would
+/// not fail them.
+#[test]
+fn the_preset_limit_is_eight() {
+    assert_eq!(MAX_PERMISSION_PRESETS, 8);
+}
+
+/// A bypass or sandbox-off preset asks for confirmation and is never the default.
+#[test]
+fn validate_guards_unrestricted_presets() {
+    // Pass: `loose` turns the sandbox off, asks for confirmation and is not the default; a
+    // confirmed bypass preset that is not the default passes too.
+    assert_eq!(catalog().validate(), Ok(()));
+    let mut value = catalog();
+    value.permission_modes.push(PermissionModeOption {
+        posture: Posture::Bypass,
+        is_default: false,
+    });
+    let mut full = preset("full", Posture::Bypass);
+    full.requires_confirmation = true;
+    value.permission_presets.push(full);
+    assert_eq!(value.validate(), Ok(()));
+
+    // Sandbox off without confirmation.
+    assert_eq!(
+        invalid(|c| c.permission_presets[1].requires_confirmation = false),
+        CatalogError::UnconfirmedUnrestrictedPreset {
+            preset: "loose".into()
+        }
+    );
+    // Sandbox off as the default, even when confirmed and the only default.
+    assert_eq!(
+        invalid(|c| {
+            c.permission_presets[0].is_default = false;
+            c.permission_presets[1].is_default = true;
+        }),
+        CatalogError::UnrestrictedDefaultPreset {
+            preset: "loose".into()
+        }
+    );
+    // Bypass with the sandbox on: the same two rules apply.
+    let bypass = |confirm: bool, default: bool| {
+        let mut value = catalog();
+        value.permission_modes.push(PermissionModeOption {
+            posture: Posture::Bypass,
+            is_default: false,
+        });
+        value.permission_presets[0].is_default = false;
+        let mut full = preset("full", Posture::Bypass);
+        full.requires_confirmation = confirm;
+        full.is_default = default;
+        value.permission_presets.push(full);
+        value.validate()
+    };
+    assert_eq!(bypass(true, false), Ok(()));
+    assert_eq!(
+        bypass(false, false),
+        Err(CatalogError::UnconfirmedUnrestrictedPreset {
+            preset: "full".into()
+        })
+    );
+    assert_eq!(
+        bypass(true, true),
+        Err(CatalogError::UnrestrictedDefaultPreset {
+            preset: "full".into()
+        })
+    );
+}
+
+/// Acknowledging unenforced defaults needs a rule set and a posture that applies defaults.
+#[test]
+fn validate_refuses_a_misplaced_acknowledgement() {
+    // Pass: `careful` acknowledges with a rule set under `ask`.
+    assert_eq!(
+        catalog().permission_presets[0].unenforced_defaults,
+        UnenforcedDefaults::Acknowledge
+    );
+    assert_eq!(catalog().validate(), Ok(()));
+    // No rule set.
+    assert_eq!(
+        invalid(|c| c.permission_presets[0].rules = None),
+        CatalogError::MisplacedAcknowledgement {
+            preset: "careful".into()
+        }
+    );
+    // The bypass posture, with a rule set (confirmed and not the default, so only this fails).
+    let mut value = catalog();
+    value.permission_modes.push(PermissionModeOption {
+        posture: Posture::Bypass,
+        is_default: false,
+    });
+    let mut full = preset("full", Posture::Bypass);
+    full.rules = Some(RulePreset::Workspace);
+    full.requires_confirmation = true;
+    full.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    value.permission_presets.push(full.clone());
+    assert_eq!(
+        value.validate(),
+        Err(CatalogError::MisplacedAcknowledgement {
+            preset: "full".into()
+        })
+    );
+    // The same preset without the acknowledgement passes.
+    value
+        .permission_presets
+        .last_mut()
+        .unwrap()
+        .unenforced_defaults = UnenforcedDefaults::Refuse;
+    assert_eq!(value.validate(), Ok(()));
+    assert_eq!(
+        CatalogError::MisplacedAcknowledgement { preset: "p".into() }.to_string(),
+        "permission preset `p` acknowledges unenforced defaults without a rule set or under the \
+         bypass posture"
+    );
+}
+
+#[test]
+fn validate_requires_preset_postures_to_be_listed() {
+    assert_eq!(
+        invalid(|c| c.permission_presets[1].posture = Posture::Bypass),
+        CatalogError::PresetPostureNotListed {
+            preset: "loose".into(),
+            posture: Posture::Bypass
+        }
+    );
+    // With no permission modes, no preset can be offered.
+    assert_eq!(
+        invalid(|c| c.permission_modes.clear()),
+        CatalogError::PresetPostureNotListed {
+            preset: "careful".into(),
+            posture: Posture::Ask
+        }
+    );
+}
+
+#[test]
 fn catalog_errors_name_the_value() {
     assert_eq!(
         CatalogError::UnknownDefaultEffort {
@@ -839,5 +1186,27 @@ fn catalog_errors_name_the_value() {
     assert_eq!(
         CatalogError::TooManyModels { count: 300 }.to_string(),
         "the catalog lists 300 models; the limit is 256"
+    );
+    assert_eq!(
+        CatalogError::PresetPostureNotListed {
+            preset: "p".into(),
+            posture: Posture::Bypass
+        }
+        .to_string(),
+        "permission preset `p` uses posture `bypass`, which the catalog does not list"
+    );
+    assert_eq!(
+        CatalogError::UnconfirmedUnrestrictedPreset { preset: "p".into() }.to_string(),
+        "permission preset `p` uses the bypass posture or turns the sandbox off, but does not \
+         ask for confirmation"
+    );
+    assert_eq!(
+        CatalogError::UnrestrictedDefaultPreset { preset: "p".into() }.to_string(),
+        "permission preset `p` uses the bypass posture or turns the sandbox off, so it cannot be \
+         the default"
+    );
+    assert_eq!(
+        CatalogError::UntrimmedPresetId(" p".into()).to_string(),
+        "permission preset id \" p\" has leading or trailing whitespace"
     );
 }

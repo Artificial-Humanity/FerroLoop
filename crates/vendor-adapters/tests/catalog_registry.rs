@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use fl_core::permissions::{Posture, Preset as RulePreset, SandboxChoice, UnenforcedDefaults};
 use fl_core::vendor_adapter::{
     Catalog, CatalogContext, CatalogSource, ColourToken, ModelOption, Provenance,
     VendorAdapterError, VendorCatalog,
@@ -133,15 +134,175 @@ fn every_built_in_catalog_is_valid_and_built_in() {
             &[]
         };
         assert_eq!(defaults, expected, "{}", adapter.vendor_id());
-        assert!(
-            catalog
-                .models
-                .iter()
-                .all(|m| m.efforts.iter().all(|e| e.label.is_none())),
-            "{}",
-            adapter.vendor_id()
-        );
+        // Every built-in effort has a shared label, and no label names the default.
+        for effort in catalog.models.iter().flat_map(|m| &m.efforts) {
+            let label = effort.label.as_deref().unwrap_or_else(|| {
+                panic!("{}: effort {} has no label", adapter.vendor_id(), effort.id)
+            });
+            assert!(!label.to_lowercase().contains("default"), "{label}");
+        }
     }
+}
+
+/// Every field of a permission preset that a test pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PresetRow {
+    id: String,
+    label: String,
+    description: String,
+    posture: Posture,
+    sandbox: SandboxChoice,
+    rules: Option<RulePreset>,
+    requires_confirmation: bool,
+    unenforced_defaults: UnenforcedDefaults,
+    is_default: bool,
+}
+
+/// Each permission preset of `vendor`'s built-in catalog.
+fn presets(vendor: &str) -> Vec<PresetRow> {
+    adapter(vendor)
+        .built_in()
+        .permission_presets
+        .into_iter()
+        .map(|p| PresetRow {
+            id: p.id,
+            label: p.label,
+            description: p.description.unwrap_or_default(),
+            posture: p.posture,
+            sandbox: p.sandbox,
+            rules: p.rules,
+            requires_confirmation: p.requires_confirmation,
+            unenforced_defaults: p.unenforced_defaults,
+            is_default: p.is_default,
+        })
+        .collect()
+}
+
+const PROTECTED_GAP: &str = "This vendor cannot block writes to protected paths, such as .git.";
+const MCP_UNGATED: &str = "This vendor does not ask before MCP tool calls.";
+
+fn read_only() -> PresetRow {
+    PresetRow {
+        id: "read-only".into(),
+        label: "Read only".into(),
+        description: "Reads and plans. Makes no changes.".into(),
+        posture: Posture::Plan,
+        sandbox: SandboxChoice::VendorDefault,
+        rules: Some(RulePreset::ReadOnly),
+        requires_confirmation: false,
+        unenforced_defaults: UnenforcedDefaults::Refuse,
+        is_default: false,
+    }
+}
+
+fn ask() -> PresetRow {
+    PresetRow {
+        id: "ask".into(),
+        label: "Ask before changes".into(),
+        description: "Asks before each change or command.".into(),
+        posture: Posture::Ask,
+        sandbox: SandboxChoice::VendorDefault,
+        rules: Some(RulePreset::Workspace),
+        requires_confirmation: false,
+        unenforced_defaults: UnenforcedDefaults::Refuse,
+        is_default: false,
+    }
+}
+
+fn workspace() -> PresetRow {
+    PresetRow {
+        id: "workspace".into(),
+        label: "Work in the project".into(),
+        description: "Makes changes in the project without asking.".into(),
+        posture: Posture::Auto,
+        sandbox: SandboxChoice::VendorDefault,
+        rules: Some(RulePreset::Workspace),
+        requires_confirmation: false,
+        unenforced_defaults: UnenforcedDefaults::Refuse,
+        is_default: true,
+    }
+}
+
+/// The `workspace` preset of a vendor whose automatic reviewer approves each action at `auto`.
+fn reviewed_workspace() -> PresetRow {
+    PresetRow {
+        description: "Makes changes in the project; an automatic reviewer approves each action."
+            .into(),
+        ..workspace()
+    }
+}
+
+/// `row` offered by acknowledging the protected-path default that the vendor cannot enforce.
+fn with_protected_gap(row: PresetRow) -> PresetRow {
+    PresetRow {
+        description: format!("{} {PROTECTED_GAP}", row.description),
+        unenforced_defaults: UnenforcedDefaults::Acknowledge,
+        ..row
+    }
+}
+
+/// `row` on a vendor that runs MCP tool calls without asking.
+fn with_mcp_ungated(row: PresetRow) -> PresetRow {
+    PresetRow {
+        description: format!("{} {MCP_UNGATED}", row.description),
+        ..row
+    }
+}
+
+fn full_access(sandbox_stays: bool) -> PresetRow {
+    let description = if sandbox_stays {
+        "No limits. Can change any file and run any command. The vendor's own sandbox, if any, \
+         stays on."
+    } else {
+        "No limits. Can change any file and run any command."
+    };
+    PresetRow {
+        id: "full-access".into(),
+        label: "Full access".into(),
+        description: description.into(),
+        posture: Posture::Bypass,
+        sandbox: SandboxChoice::Off,
+        rules: None,
+        requires_confirmation: true,
+        unenforced_defaults: UnenforcedDefaults::Refuse,
+        is_default: false,
+    }
+}
+
+/// Each vendor offers the owner's presets (every field pinned here) whose posture, sandbox and
+/// rule set its permission compiler accepts at launch (owner decisions on #668). A rule set
+/// that fails only on canonical defaults the vendor cannot enforce is offered with the
+/// acknowledgement and says so; any other refusal hides the preset, never offered without its
+/// rule set. When only full access would be left, no preset is offered.
+#[test]
+fn permission_presets_are_the_owner_presets_that_compile() {
+    let all = vec![read_only(), ask(), workspace(), full_access(true)];
+    assert_eq!(presets("claude"), all);
+    assert_eq!(presets("grok"), all);
+    // No `ask` posture. `workspace` leaves protected paths writable, which Codex cannot block.
+    // Codex does not gate MCP tool calls, so every rule-set preset says so.
+    assert_eq!(
+        presets("codex"),
+        [
+            with_mcp_ungated(read_only()),
+            with_mcp_ungated(with_protected_gap(reviewed_workspace())),
+            full_access(false)
+        ]
+    );
+    // No `plan` posture. The `workspace` rule set has the same gap as on Codex.
+    assert_eq!(
+        presets("muse"),
+        [
+            with_protected_gap(ask()),
+            with_protected_gap(reviewed_workspace()),
+            full_access(false)
+        ]
+    );
+    // Antigravity has no native deny for workspace writes or the web, so only full access
+    // compiles: advanced controls only.
+    assert_eq!(presets("antigravity"), []);
+    // No permission compiler, so no rule set can apply: no presets.
+    assert_eq!(presets("local"), []);
 }
 
 #[test]

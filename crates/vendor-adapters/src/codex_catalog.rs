@@ -7,7 +7,7 @@
 //! |---|---|
 //! | `slug` (trimmed) | `id` |
 //! | `display_name` (trimmed; blank or missing is `None`) | `label` |
-//! | `supported_reasoning_levels[].effort`, file order | `efforts` (labels `None`) |
+//! | `supported_reasoning_levels[].effort`, file order | `efforts` (shared labels) |
 //! | `default_reasoning_level`, if listed in `efforts` | `default_effort` |
 //! | `context_window`, if positive | `context_window` |
 //!
@@ -74,7 +74,8 @@ const CODEX_BUILT_IN_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 /// The Codex [`Catalog`]: models and efforts from the CLI's model cache, else built in.
 ///
-/// Permission postures are always built in ([`permission_modes_for`]: Codex has no `ask`). The
+/// Permission postures and presets are always built in ([`permission_modes_for`]: Codex has no
+/// `ask`; `crate::catalog_common::default_presets`). The
 /// cache answer has no maximum age, as for Grok: the CLI rewrites the file when it refreshes its
 /// list, so the file's age says nothing about whether the list is current.
 /// [`Catalog::reads_vendor_files`] is `true`, so the Hub reads the cache again about every 30 s.
@@ -157,6 +158,7 @@ fn codex_catalog(models: Vec<ModelOption>, models_source: Provenance) -> VendorC
         models,
         models_source,
         permission_modes: permission_modes_for(Vendor::Codex),
+        permission_presets: crate::catalog_common::default_presets(Vendor::Codex),
         permission_source: Provenance::built_in(),
     }
 }

@@ -22,6 +22,13 @@ const GOLDEN_MODELS =
   '"source":"cache"},' +
   '"permission_modes":[{"is_default":false,"posture":"ask"},' +
   '{"is_default":true,"posture":"auto"}],' +
+  '"permission_presets":[{"description":"Asks before each change or command.",' +
+  '"id":"ask","is_default":true,"label":"Ask before changes","posture":"ask",' +
+  '"requires_confirmation":false,"rules":null,"sandbox":"vendor-default",' +
+  '"unenforced_defaults":"refuse"},' +
+  '{"description":null,"id":"open","is_default":false,"label":"Open",' +
+  '"posture":"auto","requires_confirmation":true,"rules":"custom","sandbox":"off",' +
+  '"unenforced_defaults":"acknowledge"}],' +
   '"permission_source":{"max_age_ms":3153600000000,' +
   '"observed_at_ms":1700000000000,"source":"live"},';
 const GOLDEN_CATALOG = `{"error":null,${GOLDEN_MODELS}"stale":false,"vendor":"lumenfall"}`;
@@ -67,6 +74,11 @@ function catalogWith(patch: Record<string, unknown>): Record<string, unknown> {
 function modelWith(patch: Record<string, unknown>): Record<string, unknown> {
   const golden = JSON.parse(GOLDEN_CATALOG);
   return catalogWith({ models: [{ ...golden.models[0], ...patch }] });
+}
+
+function presetWith(patch: Record<string, unknown>): Record<string, unknown> {
+  const golden = JSON.parse(GOLDEN_CATALOG);
+  return catalogWith({ permission_presets: [{ ...golden.permission_presets[0], ...patch }] });
 }
 
 describe("vendor endpoints: the Hub's golden JSON", () => {
@@ -228,6 +240,22 @@ describe("vendor endpoints: malformed answers", () => {
     ["an unsafe context window", modelWith({ context_window: 2 ** 53 })],
     ["a string selectable window", modelWith({ selectable_windows: ["200000"] })],
     ["a permission mode without a posture", catalogWith({ permission_modes: [{ is_default: true }] })],
+    ["presets that are not an array", catalogWith({ permission_presets: {} })],
+    ["a preset that is not an object", catalogWith({ permission_presets: [null] })],
+    ["a preset without an id", presetWith({ id: undefined })],
+    ["a blank preset id", presetWith({ id: " " })],
+    ["a preset without a label", presetWith({ label: undefined })],
+    ["a blank preset label", presetWith({ label: "" })],
+    ["a numeric preset description", presetWith({ description: 3 })],
+    ["a preset without a posture", presetWith({ posture: undefined })],
+    ["a preset without a sandbox", presetWith({ sandbox: undefined })],
+    ["a numeric preset rules value", presetWith({ rules: 1 })],
+    ["a blank preset rules value", presetWith({ rules: "" })],
+    ["a numeric preset sandbox", presetWith({ sandbox: 1 })],
+    ["a numeric unenforced_defaults", presetWith({ unenforced_defaults: 1 })],
+    ["a null unenforced_defaults", presetWith({ unenforced_defaults: null })],
+    ["a string requires_confirmation", presetWith({ requires_confirmation: "no" })],
+    ["a string preset is_default", presetWith({ is_default: "yes" })],
   ])("rejects a catalog with %s", (_what, body) => {
     expect(() => parseVendorCatalogResponse(body)).toThrow(MalformedVendorResponseError);
   });
@@ -252,6 +280,37 @@ describe("vendor endpoints: malformed answers", () => {
       permission_modes: [{ posture: "plan" }],
       permission_source: { source: "built_in", observed_at_ms: null, max_age_ms: null },
     });
+    const withPreset = parseVendorCatalogResponse({
+      ...catalogWith({}),
+      permission_presets: [
+        { id: "read-only", label: "Read only", posture: "plan", sandbox: "off" },
+        { id: "custom", label: "Custom", posture: "plan", sandbox: "off", rules: "custom" },
+      ],
+    });
+    expect(withPreset.permission_presets).toEqual([
+      {
+        id: "read-only",
+        label: "Read only",
+        description: null,
+        posture: "plan",
+        sandbox: "off",
+        rules: null,
+        unenforced_defaults: "refuse",
+        requires_confirmation: false,
+        is_default: false,
+      },
+      {
+        id: "custom",
+        label: "Custom",
+        description: null,
+        posture: "plan",
+        sandbox: "off",
+        rules: "custom",
+        unenforced_defaults: "refuse",
+        requires_confirmation: false,
+        is_default: false,
+      },
+    ]);
     expect(parsed).toEqual({
       vendor: "quillmoor",
       stale: false,
@@ -270,6 +329,7 @@ describe("vendor endpoints: malformed answers", () => {
       ],
       models_source: { source: "built_in", observed_at_ms: null, max_age_ms: null },
       permission_modes: [{ posture: "plan", is_default: false }],
+      permission_presets: [],
       permission_source: { source: "built_in", observed_at_ms: null, max_age_ms: null },
     });
   });
@@ -321,6 +381,44 @@ describe("vendor endpoints: enum values from a newer Hub", () => {
   });
 });
 
+describe("vendor endpoints: permission presets from a newer Hub", () => {
+  it("leaves out a preset with an unknown posture, sandbox, rules or unenforced_defaults value", () => {
+    const golden = JSON.parse(GOLDEN_CATALOG);
+    const [ask, open] = golden.permission_presets;
+    const parsed = parseVendorCatalogResponse(
+      catalogWith({
+        permission_presets: [
+          ask,
+          { ...open, id: "yolo", posture: "yolo" },
+          { ...open, id: "jail", sandbox: "jail" },
+          { ...open, id: "web-only", rules: "web-only" },
+          { ...open, id: "ignore", unenforced_defaults: "ignore" },
+          open,
+        ],
+      }),
+    );
+    expect(parsed.permission_presets.map((p) => p.id)).toEqual(["ask", "open"]);
+  });
+
+  it("reads a preset without unenforced_defaults as refuse", () => {
+    const golden = JSON.parse(GOLDEN_CATALOG);
+    const [ask, open] = golden.permission_presets;
+    const { unenforced_defaults: _dropped, ...old } = open;
+    const parsed = parseVendorCatalogResponse(catalogWith({ permission_presets: [ask, old] }));
+    expect(parsed.permission_presets[1]).toEqual({ ...open, unenforced_defaults: "refuse" });
+  });
+
+  it("can leave no default preset when the default is dropped", () => {
+    const golden = JSON.parse(GOLDEN_CATALOG);
+    const [ask, open] = golden.permission_presets;
+    const parsed = parseVendorCatalogResponse(
+      catalogWith({ permission_presets: [{ ...ask, rules: "full" }, open] }),
+    );
+    expect(parsed.permission_presets).toEqual([open]);
+    expect(parsed.permission_presets.some((p) => p.is_default)).toBe(false);
+  });
+});
+
 describe("vendor ids: the Hub's canonical form", () => {
   it.each([
     ["  QuillMoor\t", "quillmoor"],
@@ -346,6 +444,8 @@ describe("vendor catalog: the contract's size limits", () => {
   // `\u00e9` is two UTF-8 bytes, so these strings are longer in bytes than in characters.
   const bytes = (n: number) => "\u00e9".repeat(Math.floor(n / 2)) + (n % 2 ? "a" : "");
   const noDefaultEffort = { default_effort: null, effort_required: false };
+  const presets = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({ ...golden.permission_presets[0], id: `p${i}` }));
 
   it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
     [
@@ -374,6 +474,22 @@ describe("vendor catalog: the contract's size limits", () => {
       "a 256-byte effort label",
       modelWith({ ...noDefaultEffort, efforts: [{ id: "low", label: bytes(256) }] }),
       modelWith({ ...noDefaultEffort, efforts: [{ id: "low", label: bytes(257) }] }),
+    ],
+    [
+      "8 permission presets",
+      catalogWith({ permission_presets: presets(8) }),
+      catalogWith({ permission_presets: presets(9) }),
+    ],
+    ["a 128-byte preset id", presetWith({ id: bytes(128) }), presetWith({ id: bytes(129) })],
+    [
+      "a 256-byte preset label",
+      presetWith({ label: bytes(256) }),
+      presetWith({ label: bytes(257) }),
+    ],
+    [
+      "a 256-byte preset description",
+      presetWith({ description: bytes(256) }),
+      presetWith({ description: bytes(257) }),
     ],
   ])("accepts %s and rejects one more", (_what, atLimit, overLimit) => {
     expect(() => parseVendorCatalogResponse(atLimit)).not.toThrow();

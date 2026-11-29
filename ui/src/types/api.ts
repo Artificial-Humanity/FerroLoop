@@ -2536,7 +2536,8 @@ export interface Provenance {
 export interface EffortOption {
   /** The value passed to the vendor at launch. */
   id: string;
-  /** Display text; `null` shows `id`. */
+  /** Display text from the adapter; `null` shows `id`. The default effort is marked by
+   * `ModelOption.default_effort`, never in a label. */
   label: string | null;
 }
 
@@ -2569,6 +2570,50 @@ export interface PermissionModeOption {
   is_default: boolean;
 }
 
+/** The sandbox axis (`SandboxChoice` in ferrohost/contracts/src/permissions.rs). */
+export type SandboxChoice = "off" | "vendor-default";
+
+/** A named rule set (`RulePreset` in ferrohost/contracts/src/permissions.rs). */
+export type RulePreset = "read-only" | "workspace" | "workspace-web" | "custom";
+
+/**
+ * What a compile does with a canonical default the vendor cannot enforce
+ * (`UnenforcedDefaults` in ferrohost/contracts/src/permissions.rs).
+ */
+export type UnenforcedDefaults = "refuse" | "acknowledge";
+
+/**
+ * A simple permission choice that the vendor's adapter offers: one posture, sandbox choice and
+ * rule set under a plain name. With `rules` `null`, the vendor's own default rules apply. The
+ * adapter offers only presets whose posture, sandbox and rules its permission compiler accepts
+ * together. A launch of a preset must send all of them and `unenforced_defaults`; the launch
+ * today sends only the posture, so presets are not offered yet (#667). The client drops a preset
+ * whose posture, sandbox, rules or unenforced-defaults value it does not know (see
+ * `parseVendorCatalogResponse`), so the Hub's default preset can be missing from the list a
+ * consumer receives.
+ */
+export interface PermissionPreset {
+  /** Stable identifier. Not shown. */
+  id: string;
+  label: string;
+  /** What the preset allows, and what the vendor cannot enforce. */
+  description: string | null;
+  posture: PermissionPosture;
+  sandbox: SandboxChoice;
+  /** A named rule set, or `null` for the vendor's default rules. */
+  rules: RulePreset | null;
+  /**
+   * `acknowledge` when the rule set compiles for this vendor only by accepting canonical
+   * defaults it cannot enforce (the description names them). Missing from an older Hub:
+   * `refuse`.
+   */
+  unenforced_defaults: UnenforcedDefaults;
+  /** Ask the user to confirm before applying this preset. */
+  requires_confirmation: boolean;
+  /** Selected when the user has chosen none. */
+  is_default: boolean;
+}
+
 /** Why the last adapter call failed. Only a 200 answer carries this object; a non-2xx Hub
  * error has the usual string `error`. A Peer gets the `kind` and a fixed message. */
 export interface VendorCatalogError {
@@ -2580,6 +2625,8 @@ export interface VendorCatalog {
   models: ModelOption[];
   models_source: Provenance;
   permission_modes: PermissionModeOption[];
+  /** Permission presets in display order; each preset's posture is in `permission_modes`. */
+  permission_presets: PermissionPreset[];
   permission_source: Provenance;
 }
 

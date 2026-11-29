@@ -6,9 +6,13 @@
 
 use serde::{Deserialize, Serialize};
 
-// The posture axis and the auto-approval choice live in `ferrohost-contracts`, because a launch
-// request carries them. This re-export keeps the old paths.
-pub use ferrohost_contracts::{AutoApproval, Posture};
+// The posture axis, the auto-approval choice, the sandbox axis, the rule presets and the
+// unenforced-defaults choice live in `ferrohost-contracts`, because a launch request or a
+// catalog carries them. This re-export keeps the old paths; the rule presets keep their old
+// name, `Preset`.
+pub use ferrohost_contracts::{
+    AutoApproval, Posture, RulePreset as Preset, SandboxChoice, UnenforcedDefaults,
+};
 
 /// The only policy schema version this build reads and writes.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -24,16 +28,6 @@ pub const MAX_TOKEN_BYTES: usize = 256;
 pub const MAX_SHELL_GLOB_STARS: usize = 8;
 /// Most path segments in a glob.
 pub const MAX_PATH_SEGMENTS: usize = 64;
-
-/// The sandbox axis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SandboxChoice {
-    /// No OS sandbox under the rules.
-    Off,
-    /// Leave the vendor's sandbox as the vendor ships it.
-    VendorDefault,
-}
 
 /// The eight capabilities a rule can address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -237,21 +231,6 @@ impl Rule {
             None => format!("{} {}", self.effect.as_str(), self.capability.as_str()),
         }
     }
-}
-
-/// What a compile does with a canonical default or a requested deny the vendor cannot enforce.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum UnenforcedDefaults {
-    /// Refuse the plan, naming the capability and vendor.
-    #[default]
-    Refuse,
-    /// Emit the plan with its `unsupported` receipt and list the capability in
-    /// `CompiledPlan::unenforced`. Whoever applies the plan must surface that list; the Owner's
-    /// explicit acknowledgement is collected outside the compiler.
-    Acknowledge,
 }
 
 /// The canonical policy of one agent.
@@ -655,40 +634,16 @@ impl PermissionPolicy {
     }
 }
 
-/// The four presets of the spin-up form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Preset {
-    /// Plan posture. Workspace reads allowed; workspace writes and the web denied. Shell,
-    /// MCP and external access keep the canonical ask default.
-    ReadOnly,
-    /// Ask posture. Workspace reads and writes allowed; the web denied.
-    Workspace,
-    /// Ask posture. Workspace reads and writes and the web allowed.
-    WorkspaceWeb,
-    /// Ask posture and no rules: every capability at its canonical default, ready to edit.
-    Custom,
+/// The rules of a [`Preset`] (moved to `ferrohost-contracts` as `RulePreset`; the rules stay
+/// here with the policy).
+pub trait PresetPolicy {
+    /// The preset's policy, sandbox at the vendor default: read-only under the plan posture,
+    /// the others under ask.
+    fn policy(self) -> PermissionPolicy;
 }
 
-impl Preset {
-    pub const ALL: [Preset; 4] = [
-        Preset::ReadOnly,
-        Preset::Workspace,
-        Preset::WorkspaceWeb,
-        Preset::Custom,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Preset::ReadOnly => "read-only",
-            Preset::Workspace => "workspace",
-            Preset::WorkspaceWeb => "workspace-web",
-            Preset::Custom => "custom",
-        }
-    }
-
-    /// The preset's policy, sandbox at the vendor default.
-    pub fn policy(self) -> PermissionPolicy {
+impl PresetPolicy for Preset {
+    fn policy(self) -> PermissionPolicy {
         use Capability::*;
         use Effect::*;
         let base = |p| PermissionPolicy::new(p, SandboxChoice::VendorDefault);

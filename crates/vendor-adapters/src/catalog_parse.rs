@@ -228,8 +228,9 @@ pub(crate) fn selectable_windows<'a>(
 
 /// Build an effort list from candidate ids in display order. Each id is trimmed; blank ids, ids
 /// longer than [`MAX_ID_BYTES`] or with a control character, repeats and entries past
-/// [`MAX_EFFORTS_PER_MODEL`] are left out and counted. A `None` candidate is an entry with no usable id. Labels are `None` (FerroDeck
-/// shows the id).
+/// [`MAX_EFFORTS_PER_MODEL`] are left out and counted. A `None` candidate is an entry with no
+/// usable id. Labels come from the shared table (`catalog_common::effort_label`); an id not in it
+/// has no label, and FerroDeck shows the id.
 pub(crate) fn efforts(
     candidates: impl IntoIterator<Item = Option<String>>,
     report: &mut ParseReport,
@@ -243,10 +244,7 @@ pub(crate) fn efforts(
             .filter(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES && !has_control(id));
         match id {
             Some(id) if efforts.len() < MAX_EFFORTS_PER_MODEL && seen.insert(id.to_owned()) => {
-                efforts.push(EffortOption {
-                    id: id.to_owned(),
-                    label: None,
-                });
+                efforts.push(crate::catalog_common::effort(id));
             }
             _ => report.skipped_efforts += 1,
         }
@@ -405,14 +403,9 @@ pub(crate) mod test_support {
         CatalogSource, EffortOption, ModelOption, Provenance, VendorCatalog,
     };
 
-    /// Effort options with no labels, in the order given.
+    /// Effort options in the order given, labelled as the parsers label them.
     pub(crate) fn efforts(ids: &[&str]) -> Vec<EffortOption> {
-        ids.iter()
-            .map(|id| EffortOption {
-                id: (*id).to_owned(),
-                label: None,
-            })
-            .collect()
+        crate::catalog_common::efforts(ids)
     }
 
     /// A cache-sourced catalog of `models`, validated.
@@ -425,6 +418,7 @@ pub(crate) mod test_support {
                 max_age: None,
             },
             permission_modes: Vec::new(),
+            permission_presets: Vec::new(),
             permission_source: Provenance::built_in(),
         };
         catalog.validate().expect("parsed catalog validates");

@@ -1,7 +1,7 @@
-//! Permission data that a launch carries: the posture axis and how a vendor fulfills
-//! [`Posture::Auto`].
+//! Permission data that a launch or a catalog carries: the posture axis, how a vendor fulfills
+//! [`Posture::Auto`], the sandbox axis, the named rule sets and the unenforced-defaults choice.
 //!
-//! Moved from `fl_core::permissions` (#635), which re-exports both types. The permission
+//! Moved from `fl_core::permissions` (#635), which re-exports these types. The permission
 //! policy and its compiler stay in `fl-core`.
 
 use serde::{Deserialize, Serialize};
@@ -108,4 +108,73 @@ impl std::str::FromStr for AutoApproval {
             _ => Err("auto_approval must be vendor-reviewer, ask-human or native".to_string()),
         }
     }
+}
+
+/// The sandbox axis.
+///
+/// Moved from `fl_core::permissions` (#635), which re-exports it, because a catalog
+/// [`crate::PermissionPreset`] carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxChoice {
+    /// No OS sandbox under the rules.
+    Off,
+    /// Leave the vendor's sandbox as the vendor ships it.
+    VendorDefault,
+}
+
+/// A named rule set: the capability rules of the spin-up form's rule presets.
+///
+/// Moved from `fl_core::permissions` (#635), which re-exports it as `Preset`, because a catalog
+/// [`crate::PermissionPreset`] names one. The rules themselves (`Preset::policy` in `fl-core`)
+/// stay with the permission policy and its compiler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RulePreset {
+    /// Workspace reads allowed; workspace writes and the web denied. Shell, MCP and external
+    /// access keep the canonical ask default.
+    ReadOnly,
+    /// Workspace reads and writes allowed; the web denied.
+    Workspace,
+    /// Workspace reads and writes and the web allowed.
+    WorkspaceWeb,
+    /// No rules: every capability at its canonical default, ready to edit.
+    Custom,
+}
+
+impl RulePreset {
+    pub const ALL: [RulePreset; 4] = [
+        RulePreset::ReadOnly,
+        RulePreset::Workspace,
+        RulePreset::WorkspaceWeb,
+        RulePreset::Custom,
+    ];
+
+    /// Wire spelling (`read-only`, `workspace`, `workspace-web`, `custom`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RulePreset::ReadOnly => "read-only",
+            RulePreset::Workspace => "workspace",
+            RulePreset::WorkspaceWeb => "workspace-web",
+            RulePreset::Custom => "custom",
+        }
+    }
+}
+
+/// What a compile does with a canonical default or a requested deny the vendor cannot enforce.
+///
+/// Moved from `fl_core::permissions` (#668), which re-exports it, because a catalog
+/// [`crate::PermissionPreset`] carries the acknowledgement that a launch of the preset sends.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnenforcedDefaults {
+    /// Refuse the plan, naming the capability and vendor.
+    #[default]
+    Refuse,
+    /// Emit the plan with its `unsupported` receipt and list the capability in
+    /// `CompiledPlan::unenforced`. Whoever applies the plan must surface that list; the Owner's
+    /// explicit acknowledgement is collected outside the compiler.
+    Acknowledge,
 }

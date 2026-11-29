@@ -523,6 +523,9 @@ impl Catalog for ClaudeHostAdapter {
             permission_modes: crate::catalog_common::permission_modes_for(
                 fl_core::permissions::Vendor::Claude,
             ),
+            permission_presets: crate::catalog_common::default_presets(
+                fl_core::permissions::Vendor::Claude,
+            ),
             permission_source: Provenance::built_in(),
         }
     }

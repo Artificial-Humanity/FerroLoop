@@ -9,7 +9,7 @@
 //! | `model_id` (trimmed) | `id` |
 //! | `display_label` (trimmed; blank or missing is `None`) | `label` |
 //! | `is_default` | `is_default` (the first default wins) |
-//! | `reasoning_effort_variants[].tier` (lowercased), minus `none` and `ultra` | `efforts` (labels `None`) |
+//! | `reasoning_effort_variants[].tier` (lowercased), minus `none` and `ultra` | `efforts` (shared labels) |
 //! | `context_limit`, the first positive one for the id | `context_window` |
 //!
 //! **Merging.** Files are read in name order and rows in file order; when several rows name the
@@ -120,7 +120,8 @@ pub(crate) const MAX_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The Muse [`Catalog`]: models and efforts from the CLI's model-catalog files, else built in.
 ///
-/// Permission postures are always built in ([`permission_modes_for`]: Muse has no `plan`). The
+/// Permission postures and presets are always built in ([`permission_modes_for`]: Muse has no
+/// `plan`; `crate::catalog_common::default_presets`). The
 /// cache answer has no maximum age and is observed at the newest modification time of the files
 /// read. [`Catalog::reads_vendor_files`] is `true`, so the Hub reads the files again about every
 /// 30 s.
@@ -277,6 +278,7 @@ fn muse_catalog(mut models: Vec<ModelOption>, models_source: Provenance) -> Vend
         models,
         models_source,
         permission_modes: permission_modes_for(Vendor::Muse),
+        permission_presets: crate::catalog_common::default_presets(Vendor::Muse),
         permission_source: Provenance::built_in(),
     }
 }

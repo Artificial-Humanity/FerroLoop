@@ -8,9 +8,9 @@
 
 use ferrohost_contracts::{
     AdapterIdentityBinding, AttachOrResumeRequest, AutoApproval, LaunchPrerequisiteRefusal,
-    LaunchSignInIssue, LaunchSpec, PostCompactionContext, Posture, StartupPromptRule,
-    TeardownOutcome, TeardownTarget, VendorAdapterError, VendorDaemonLaunchEvidence,
-    VendorLaunchOptions, VendorLaunchPlan, VendorLaunchRequest,
+    LaunchSignInIssue, LaunchSpec, PostCompactionContext, Posture, RulePreset, SandboxChoice,
+    StartupPromptRule, TeardownOutcome, TeardownTarget, UnenforcedDefaults, VendorAdapterError,
+    VendorDaemonLaunchEvidence, VendorLaunchOptions, VendorLaunchPlan, VendorLaunchRequest,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -87,6 +87,42 @@ fn auto_approval_serde_display_and_parse() {
     // Serde takes only the kebab-case spelling.
     assert!(serde_json::from_str::<AutoApproval>("\"VendorReviewer\"").is_err());
     assert!(serde_json::from_str::<AutoApproval>("\"vendor_reviewer\"").is_err());
+}
+
+/// Moved from `fl_core::permissions` with the catalog permission presets (#635); the same
+/// assertions run there under the old names.
+#[test]
+fn sandbox_choice_serde() {
+    golden(&SandboxChoice::Off, "\"off\"");
+    golden(&SandboxChoice::VendorDefault, "\"vendor-default\"");
+    assert!(serde_json::from_str::<SandboxChoice>("\"vendor_default\"").is_err());
+    assert!(SandboxChoice::Off < SandboxChoice::VendorDefault);
+}
+
+/// Moved from `fl_core::permissions` with the preset acknowledgement (#668).
+#[test]
+fn unenforced_defaults_serde() {
+    golden(&UnenforcedDefaults::Refuse, "\"refuse\"");
+    golden(&UnenforcedDefaults::Acknowledge, "\"acknowledge\"");
+    assert_eq!(UnenforcedDefaults::default(), UnenforcedDefaults::Refuse);
+    assert!(serde_json::from_str::<UnenforcedDefaults>("\"Acknowledge\"").is_err());
+}
+
+#[test]
+fn rule_preset_serde_and_names() {
+    let cases = [
+        (RulePreset::ReadOnly, "read-only"),
+        (RulePreset::Workspace, "workspace"),
+        (RulePreset::WorkspaceWeb, "workspace-web"),
+        (RulePreset::Custom, "custom"),
+    ];
+    for (preset, text) in cases {
+        golden(&preset, &format!("\"{text}\""));
+        assert_eq!(preset.as_str(), text);
+    }
+    assert_eq!(RulePreset::ALL, cases.map(|(preset, _)| preset));
+    assert!(serde_json::from_str::<RulePreset>("\"read_only\"").is_err());
+    assert!(serde_json::from_str::<RulePreset>("\"ReadOnly\"").is_err());
 }
 
 #[test]
