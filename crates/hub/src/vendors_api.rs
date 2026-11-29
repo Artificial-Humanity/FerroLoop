@@ -10,6 +10,7 @@
 //! `{"vendors":[{"id","label","colour","capabilities":[...]}]}`, ordered by id. The Hub
 //! computes `capabilities` from the registries that hold the id, in this order: `catalog`
 //! (always), `doctor` (the version registry) and `launch` (the host or CLI adapter registry).
+//! When an adapter's `descriptor()` panics, the list leaves that vendor out and the Hub logs it.
 //!
 //! # `GET /api/v1/vendors/{id}/catalog[?refresh=1]`
 //!
@@ -28,28 +29,35 @@
 //! * After a failed call, no call for that vendor for [`ERROR_BACKOFF`]; then the next request
 //!   starts one, also when a last good answer is still valid. After a good call, no
 //!   call for [`MIN_REFRESH_INTERVAL`], so an answer that is already old does not cause a call
-//!   on each request.
+//!   on each request. A thread that does not start is a failed call (`spawn`), so each request
+//!   does not try to start one again.
+//! * An `observed_at` later than the Hub's wall clock (or a wall clock that went back) counts as
+//!   expired. The monotonic [`MIN_REFRESH_INTERVAL`] still limits the calls.
 //! * A call that runs for [`ERROR_BACKOFF`] or longer is abandoned: the entry records a
 //!   `timeout` failure and forgets the call. No new call starts for that vendor until the
 //!   abandoned call returns, and its answer is then discarded. So each vendor has at most one
-//!   stuck thread.
+//!   stuck thread. An adapter call that never returns keeps that thread until the Hub restarts,
+//!   and the vendor gets no new answer until then: `?refresh=1` cannot clear it.
 //! * Every adapter answer must pass [`VendorCatalog::validate`]. An answer that fails is an
-//!   adapter error. A built-in catalog that fails is a programming error: that vendor's
-//!   endpoint returns 500.
+//!   adapter error. A built-in catalog that fails, or a `built_in()` that panics, is a
+//!   programming error: that vendor's endpoint returns 500.
 //!
 //! Any authenticated caller may read. `?refresh=1` forces an adapter call (still single flight)
 //! and is Owner only. An adapter error message can name files, so a Peer gets only the error
-//! kind and a fixed message.
+//! kind and a fixed message. All other fields are the same for a Peer and the Owner: a Peer
+//! also gets the model and effort ids and labels that the adapter returns, and an adapter can
+//! read these from the vendor's cache files.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use fl_core::VendorAdapterError;
 use fl_core::vendor_adapter::{
-    Catalog, CatalogContext, CatalogError, CatalogRegistry, Provenance, VendorCatalog,
+    Catalog, CatalogContext, CatalogError, CatalogRegistry, MAX_ID_BYTES, Provenance, VendorCatalog,
 };
 use serde_json::{Value, json};
 
@@ -137,7 +145,8 @@ pub(crate) fn route(
     }
 }
 
-/// The list body. `has_launch` and `has_doctor` tell whether another registry holds an id.
+/// The list body. `has_launch` and `has_doctor` tell whether another registry holds an id. A
+/// vendor whose `descriptor()` panics is left out, so one broken adapter does not fail the list.
 fn list_body(
     registry: &CatalogRegistry,
     has_launch: impl Fn(&str) -> bool,
@@ -145,9 +154,15 @@ fn list_body(
 ) -> Value {
     let vendors: Vec<Value> = registry
         .iter()
-        .map(|adapter| {
+        .filter_map(|adapter| {
             let id = canonical_id(adapter.vendor_id());
-            let descriptor = adapter.descriptor();
+            let Ok(descriptor) = catch_unwind(AssertUnwindSafe(|| adapter.descriptor())) else {
+                eprintln!(
+                    "fl-hub: vendor `{id}`: the catalog adapter's descriptor panicked; the \
+                     vendor list leaves it out"
+                );
+                return None;
+            };
             let mut capabilities = vec!["catalog"];
             if has_doctor(&id) {
                 capabilities.push("doctor");
@@ -155,12 +170,12 @@ fn list_body(
             if has_launch(&id) {
                 capabilities.push("launch");
             }
-            json!({
+            Some(json!({
                 "id": id,
                 "label": descriptor.label,
                 "colour": descriptor.colour,
                 "capabilities": capabilities,
-            })
+            }))
         })
         .collect();
     json!({ "vendors": vendors })
@@ -193,7 +208,8 @@ fn handle_catalog(
         return HttpResponse::json(403, json!({"error": "owner authority required"}));
     }
     let Some(adapter) = with_catalog_registry(|registry| registry.lookup(vendor)) else {
-        return HttpResponse::json(404, json!({"error": format!("unknown vendor `{vendor}`")}));
+        let shown = echoed_id(vendor);
+        return HttpResponse::json(404, json!({"error": format!("unknown vendor `{shown}`")}));
     };
     let id = canonical_id(adapter.vendor_id());
     let inputs = CatalogInputs::for_hub(state);
@@ -205,7 +221,7 @@ fn handle_catalog(
         Err(err) => {
             return HttpResponse::json(
                 500,
-                json!({"error": format!("the built-in catalog of vendor `{id}` is invalid: {err}")}),
+                json!({"error": format!("the built-in catalog of vendor `{id}` {err}")}),
             );
         }
     };
@@ -230,6 +246,32 @@ fn handle_catalog(
     body.insert("stale".into(), json!(served.stale));
     body.insert("error".into(), error.unwrap_or(Value::Null));
     HttpResponse::json(200, Value::Object(body))
+}
+
+/// The requested id as a 404 shows it: at most [`MAX_ID_BYTES`], cut on a character boundary,
+/// with `...` when cut. Only the request-line limit bounds the id in the path.
+fn echoed_id(vendor: &str) -> String {
+    if vendor.len() <= MAX_ID_BYTES {
+        return vendor.to_string();
+    }
+    format!("{}...", &vendor[..vendor.floor_char_boundary(MAX_ID_BYTES)])
+}
+
+/// Why a vendor's built-in catalog could not be served: a programming error in the adapter.
+#[derive(Debug)]
+pub(crate) enum BuiltInError {
+    Invalid(CatalogError),
+    Panicked,
+}
+
+impl std::fmt::Display for BuiltInError {
+    /// Completes "the built-in catalog of vendor `{id}` ...".
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(err) => write!(f, "is invalid: {err}"),
+            Self::Panicked => f.write_str("panicked"),
+        }
+    }
 }
 
 /// The home and environment a catalog call may read.
@@ -414,18 +456,30 @@ impl Entry {
 }
 
 /// A list is past its maximum age. A list with no observation time ages from the call that
-/// returned it. A list with no maximum age never expires.
+/// returned it. A list with no maximum age never expires. An observation time later than `at`
+/// (a wrong vendor clock, or a wall clock that went back) counts as expired, so such an answer
+/// cannot stay valid for ever; [`MIN_REFRESH_INTERVAL`] still limits the calls.
 fn expired(catalog: &VendorCatalog, fetched: At, at: At) -> bool {
     let list_expired = |source: &Provenance| {
         let Some(max_age) = source.max_age else {
             return false;
         };
         let observed = source.observed_at.unwrap_or(fetched.wall);
-        at.wall
-            .duration_since(observed)
-            .is_ok_and(|age| age >= max_age)
+        match at.wall.duration_since(observed) {
+            Ok(age) => age >= max_age,
+            Err(_) => true,
+        }
     };
     list_expired(&catalog.models_source) || list_expired(&catalog.permission_source)
+}
+
+/// Runs one adapter call on a new thread with the given name. `Err` when the thread did not
+/// start.
+pub(crate) type SpawnFn = fn(String, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>;
+
+/// The [`SpawnFn`] outside tests: a named OS thread.
+fn spawn_thread(name: String, work: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    std::thread::Builder::new().name(name).spawn(work).map(drop)
 }
 
 /// The per-vendor catalog cache. Held in [`HubState`]; see the module documentation.
@@ -434,6 +488,8 @@ pub(crate) struct CatalogCache {
     entries: Mutex<BTreeMap<String, Entry>>,
     /// How long a request waits for an adapter call; [`REQUEST_WAIT`] outside tests.
     wait: Duration,
+    /// Starts the thread of an adapter call; [`spawn_thread`] outside tests.
+    spawn: SpawnFn,
 }
 
 impl Default for CatalogCache {
@@ -447,19 +503,29 @@ impl CatalogCache {
         Self {
             entries: Mutex::new(BTreeMap::new()),
             wait,
+            spawn: spawn_thread,
+        }
+    }
+
+    /// A cache that starts adapter-call threads with `spawn`, so a test can make it fail.
+    #[cfg(test)]
+    pub(crate) fn with_spawn(wait: Duration, spawn: SpawnFn) -> Self {
+        Self {
+            spawn,
+            ..Self::with_wait(wait)
         }
     }
 
     /// The answer for `adapter`'s vendor at `at`. Starts an adapter call when one is due (or
     /// `force`), and waits for it when there is no answer yet or when `force` is set. `Err`
-    /// means the built-in catalog was needed and failed validation.
+    /// means the built-in catalog was needed and failed validation or panicked.
     pub(crate) fn serve(
         self: &Arc<Self>,
         adapter: Arc<dyn Catalog>,
         inputs: CatalogInputs,
         at: At,
         force: bool,
-    ) -> Result<Served, CatalogError> {
+    ) -> Result<Served, BuiltInError> {
         let key = canonical_id(adapter.vendor_id());
         let wait_for = {
             let mut entries = self.lock();
@@ -499,8 +565,13 @@ impl CatalogCache {
             }),
             None => {
                 drop(entries);
-                let catalog = adapter.built_in();
-                catalog.validate()?;
+                let Ok(catalog) = catch_unwind(AssertUnwindSafe(|| adapter.built_in())) else {
+                    eprintln!(
+                        "fl-hub: catalog of vendor `{key}`: the adapter's built_in() panicked"
+                    );
+                    return Err(BuiltInError::Panicked);
+                };
+                catalog.validate().map_err(BuiltInError::Invalid)?;
                 Ok(Served {
                     catalog,
                     stale: true,
@@ -527,16 +598,18 @@ impl CatalogCache {
         let mine = Arc::clone(&flight);
         let key = key.to_string();
         let deadline = self.wait;
-        std::thread::Builder::new()
-            .name(format!("catalog-{key}"))
-            .spawn(move || {
+        let name = format!("catalog-{key}");
+        (self.spawn)(
+            name,
+            Box::new(move || {
                 // Declared first, so it drops last: waiters wake after `finish`, and also when
                 // anything below unwinds.
                 let _complete = CompleteOnDrop(Arc::clone(&mine));
                 let outcome = call_adapter(adapter.as_ref(), &inputs, deadline);
                 cache.finish(&key, &mine, at, outcome);
-            })
-            .ok()?;
+            }),
+        )
+        .ok()?;
         Some(flight)
     }
 
