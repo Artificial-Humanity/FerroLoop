@@ -124,6 +124,24 @@ fn with_catalog_registry<T>(f: impl FnOnce(&CatalogRegistry) -> T) -> T {
     }
 }
 
+/// The built-in catalog of the catalog adapter registered for `vendor` ([`Catalog::built_in`]:
+/// pure, no I/O). `None` when no adapter is registered for `vendor`, when its `built_in()`
+/// panics (logged), or when the answer fails [`VendorCatalog::validate`]. It never calls
+/// [`Catalog::catalog`] and never touches the cache. The effort check
+/// ([`crate::effort_check`]) uses this when the cache holds no good answer.
+pub(crate) fn built_in_catalog(vendor: &str) -> Option<VendorCatalog> {
+    let adapter = with_catalog_registry(|registry| registry.lookup(vendor))?;
+    let Ok(catalog) = catch_unwind(AssertUnwindSafe(|| adapter.built_in())) else {
+        eprintln!(
+            "fl-hub: catalog of vendor `{}`: the adapter's built_in() panicked",
+            canonical_id(vendor)
+        );
+        return None;
+    };
+    catalog.validate().ok()?;
+    Some(catalog)
+}
+
 pub(crate) fn route(
     state: &HubState,
     authority: &HubAuthority,
@@ -657,6 +675,29 @@ impl CatalogCache {
                 })
             }
         }
+    }
+
+    /// Read the last good answer for `vendor` with `read`, without blocking on an adapter:
+    /// `None` when the cache holds no good answer. It starts no adapter call and no refresh, and
+    /// it never waits for a call in flight; it only takes the entry lock, which no adapter call
+    /// holds. An answer past its maximum age still counts, as the endpoint also serves it (as
+    /// `stale`). The effort check ([`crate::effort_check`]) uses this.
+    pub(crate) fn peek<T>(
+        &self,
+        vendor: &str,
+        read: impl FnOnce(&VendorCatalog) -> T,
+    ) -> Option<T> {
+        let entries = self.lock();
+        let (catalog, _) = entries.get(&canonical_id(vendor))?.good.as_ref()?;
+        Some(read(catalog))
+    }
+
+    /// Put `catalog` in the cache as `vendor`'s last good answer, as if an adapter call that
+    /// started at `at` returned it.
+    #[cfg(test)]
+    pub(crate) fn seed(&self, vendor: &str, catalog: VendorCatalog, at: At) {
+        let mut entries = self.lock();
+        entries.entry(canonical_id(vendor)).or_default().good = Some((catalog, at));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry>> {

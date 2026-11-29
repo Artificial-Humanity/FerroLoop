@@ -113,6 +113,27 @@ The Hub keeps the last good answer for each vendor and returns it at once:
 The adapter reads the Hub's home: `home_override`, or else `$HOME`. A Hub with a home
 override gives the adapter no environment variables.
 
+The live model switch (`POST /api/v1/sessions/{id}/model`) uses the catalog to check an
+effort (`thinking_level`). First, the Hub trims the effort and makes it lowercase. The switch
+accepts the effort when one of these conditions is true:
+
+* The effort is `low`, `medium` or `high`. This is the rule from before, for every vendor and
+  model.
+* The vendor's catalog lists the model with that effort, and the vendor's CLI adapter also
+  accepts the effort. Thus the catalog cannot add an effort that the launch drops or refuses
+  (for example, a Muse tier that the CLI does not apply).
+
+A different effort, or a value that is not a plain token, gets a 400. When the catalog lists the
+model, the error lists the efforts that the switch accepts for it. Otherwise the error is the
+text from before. A route with no CLI adapter (for example a webhook) accepts only `low`,
+`medium` and `high`, as before. The catalog is the last good answer in the Hub's cache. When
+the cache has no answer, it is the adapter's built-in catalog (no I/O; a panic means no
+catalog). The check does not call the adapter's `catalog()` and does not wait. The model id
+matches without a context-window tag (`[1m]`) and in any case.
+
+In this phase, spin-up, remodel and the restore after a failed remodel do not change: only the
+vendor's CLI adapter checks the effort there.
+
 An adapter that reads a vendor cache file (for example Grok's `~/.grok/models_cache.json`)
 uses one reader with these rules. An adapter that reads a directory of cache files (Muse) uses
 the same rules for each file, but it skips and counts an entry that is not usable. One bad
