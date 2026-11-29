@@ -8516,9 +8516,11 @@ pub(crate) fn handle_post_session_model_with(
         Ok(model) => model,
         Err(e) => return HttpResponse::json(400, json!({ "error": e })),
     };
+    // `low`, `medium` and `high` pass here; another plain token waits for the vendor (see
+    // [`crate::effort_check`]); anything else is the 400 from before.
     let thinking_level = match body.get("thinking_level") {
         None | Some(Value::Null) => None,
-        Some(Value::String(raw)) => match session_actions::validate_thinking_level(raw) {
+        Some(Value::String(raw)) => match crate::effort_check::normalize_live_effort(raw) {
             Ok(level) => Some(level),
             Err(e) => return HttpResponse::json(400, json!({ "error": e })),
         },
@@ -8528,6 +8530,20 @@ pub(crate) fn handle_post_session_model_with(
                 json!({ "error": "`thinking_level` must be a string" }),
             );
         }
+    };
+
+    // An effort beyond `low`, `medium` and `high` is checked once the vendor is known. A
+    // request that fails before then answers as before: that effort was a 400 first.
+    let effort_refused_before_vendor = || {
+        thinking_level
+            .as_deref()
+            .filter(|level| !crate::effort_check::is_fixed_effort(level))
+            .map(|_| {
+                HttpResponse::json(
+                    400,
+                    json!({ "error": crate::effort_check::fixed_refusal() }),
+                )
+            })
     };
 
     let snap = load_discovery_snapshot(state);
@@ -8546,7 +8562,7 @@ pub(crate) fn handle_post_session_model_with(
     // Do not turn a store error into a recordless success: persistence must precede all effects.
     let store = match open_store_response(state) {
         Ok(store) => store,
-        Err(()) => return store_open_failure(),
+        Err(()) => return effort_refused_before_vendor().unwrap_or_else(store_open_failure),
     };
     // When the live route supplies a vendor, never fall back to an unqualified persona:
     // that could select another vendor's record and persist an incompatible model.
@@ -8570,6 +8586,9 @@ pub(crate) fn handle_post_session_model_with(
     let hosted = match lifecycle::find_hosted_session(&*store, &keys) {
         Ok(hosted) => hosted,
         Err(err) => {
+            if let Some(refused) = effort_refused_before_vendor() {
+                return refused;
+            }
             return HttpResponse::json(
                 500,
                 json!({"error": format!("failed to find hosted session: {err}")}),
@@ -8582,6 +8601,9 @@ pub(crate) fn handle_post_session_model_with(
         route_vendor_hint.is_none_or(|vendor| record.vendor.eq_ignore_ascii_case(vendor))
     });
     if matched.is_none() && route.is_none() && hosted.is_none() {
+        if let Some(refused) = effort_refused_before_vendor() {
+            return refused;
+        }
         return HttpResponse::json(
             404,
             json!({ "error": format!("unknown session `{trimmed}`") }),
@@ -8594,6 +8616,16 @@ pub(crate) fn handle_post_session_model_with(
         (None, None, Some(record)) => record.vendor.clone(),
         (None, None, None) => "unknown".to_string(),
     };
+    // Beyond `low`, `medium` and `high`: the vendor's catalog must list the effort for the
+    // model and its CLI adapter must accept it (see [`crate::effort_check`]). Reads the cache or
+    // the built-in catalog only; never waits for a catalog adapter call. Checked before anything
+    // is saved or sent.
+    if let Some(level) = thinking_level.as_deref()
+        && let Err(e) =
+            crate::effort_check::check_live_effort(&state.vendor_catalogs, &vendor, &model, level)
+    {
+        return HttpResponse::json(400, json!({ "error": e }));
+    }
 
     if vendor == "antigravity" && thinking_level.is_none() {
         let normalized_model = model.trim().to_ascii_lowercase();
