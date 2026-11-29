@@ -56,6 +56,9 @@ registry) and `launch` (the host or CLI adapter registry).
 | `stale` | `true` when the answer is a fallback or is past its maximum age. |
 | `error` | `null`, or `{"kind","message"}` when the last adapter call failed. |
 
+Only a 200 answer has `error` as `{"kind","message"}` or `null`. A Hub error with a non-2xx
+status (400, 403, 404, 405 or 500) has the usual string `error`.
+
 The Hub keeps the last good answer for each vendor and returns it at once:
 
 * When the answer is past its maximum age, the Hub calls the adapter in the background.
@@ -65,6 +68,12 @@ The Hub keeps the last good answer for each vendor and returns it at once:
 * The Hub runs one adapter call at a time for each vendor, on its own thread.
 * After a failed call, the Hub does not call that adapter again for 30 seconds. After a good
   call, it does not call again for 30 seconds.
+* Thus the shortest refresh interval is 30 seconds. An answer with a `max_age_ms` of less than
+  30 seconds comes back with `stale: true` until the Hub can call the adapter again.
+* When a call does not return in 30 seconds, the Hub stops waiting for it and records the
+  error kind `timeout`. The Hub starts no new call for that vendor until the old call returns,
+  and it discards the answer of the old call. Until then, requests get the last good answer
+  or the built-in catalog, with `stale: true`.
 * Each answer must pass `VendorCatalog::validate`. An answer that fails is an adapter error.
   The Hub then returns the last good answer, or the built-in catalog, with `stale: true`.
   If the built-in catalog fails, that vendor's endpoint returns 500.

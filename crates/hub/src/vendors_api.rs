@@ -29,6 +29,10 @@
 //!   starts one, also when a last good answer is still valid. After a good call, no
 //!   call for [`MIN_REFRESH_INTERVAL`], so an answer that is already old does not cause a call
 //!   on each request.
+//! * A call that runs for [`ERROR_BACKOFF`] or longer is abandoned: the entry records a
+//!   `timeout` failure and forgets the call. No new call starts for that vendor until the
+//!   abandoned call returns, and its answer is then discarded. So each vendor has at most one
+//!   stuck thread.
 //! * Every adapter answer must pass [`VendorCatalog::validate`]. An answer that fails is an
 //!   adapter error. A built-in catalog that fails is a programming error: that vendor's
 //!   endpoint returns 500.
@@ -75,6 +79,12 @@ thread_local! {
     /// A test's catalog adapters. When set, it replaces the global registry on this thread.
     pub(crate) static TEST_CATALOG_REGISTRY: std::cell::RefCell<Option<CatalogRegistry>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// The cache key and the id the endpoints show: trimmed, ASCII lowercase, as the
+/// [`CatalogRegistry`] keys its adapters.
+fn canonical_id(vendor_id: &str) -> String {
+    vendor_id.trim().to_ascii_lowercase()
 }
 
 /// Install the [`CatalogRegistry`] composed at `fl-cli` into `fl-hub`. The first call wins.
@@ -136,13 +146,13 @@ fn list_body(
     let vendors: Vec<Value> = registry
         .iter()
         .map(|adapter| {
-            let id = adapter.vendor_id();
+            let id = canonical_id(adapter.vendor_id());
             let descriptor = adapter.descriptor();
             let mut capabilities = vec!["catalog"];
-            if has_doctor(id) {
+            if has_doctor(&id) {
                 capabilities.push("doctor");
             }
-            if has_launch(id) {
+            if has_launch(&id) {
                 capabilities.push("launch");
             }
             json!({
@@ -185,7 +195,7 @@ fn handle_catalog(
     let Some(adapter) = with_catalog_registry(|registry| registry.lookup(vendor)) else {
         return HttpResponse::json(404, json!({"error": format!("unknown vendor `{vendor}`")}));
     };
-    let id = adapter.vendor_id();
+    let id = canonical_id(adapter.vendor_id());
     let inputs = CatalogInputs::for_hub(state);
     let served = match state
         .vendor_catalogs
@@ -262,7 +272,7 @@ impl At {
 /// Why the last adapter call for a vendor failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AdapterFailure {
-    /// A [`VendorAdapterError`] kind, `invalid_catalog`, `panic` or `spawn`.
+    /// A [`VendorAdapterError`] kind, `invalid_catalog`, `panic`, `spawn` or `timeout`.
     pub(crate) kind: &'static str,
     /// The full message. Only the Owner sees it.
     pub(crate) message: String,
@@ -304,13 +314,23 @@ pub(crate) struct Served {
 }
 
 /// One running adapter call. Requests that must wait for it block on `cv`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Flight {
+    /// When the call started, on the monotonic clock of the [`At`] that started it.
+    started: Instant,
     done: Mutex<bool>,
     cv: Condvar,
 }
 
 impl Flight {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
     fn complete(&self) {
         *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.cv.notify_all();
@@ -327,16 +347,50 @@ impl Flight {
     }
 }
 
+/// Completes its flight when dropped, also when the worker thread unwinds.
+struct CompleteOnDrop(Arc<Flight>);
+
+impl Drop for CompleteOnDrop {
+    fn drop(&mut self) {
+        self.0.complete();
+    }
+}
+
 #[derive(Debug, Default)]
 struct Entry {
     /// The last answer that passed validation, and when the call that made it started.
     good: Option<(VendorCatalog, At)>,
-    /// The last call failed: when it started, and why. A good call clears it.
+    /// The last call failed: when it started (or, for a `timeout`, when it was abandoned), and
+    /// why. A good call clears it.
     failure: Option<(Instant, AdapterFailure)>,
     flight: Option<Arc<Flight>>,
+    /// Calls that ran too long and were forgotten but have not returned yet. While one is
+    /// left, no new call starts.
+    abandoned: usize,
 }
 
 impl Entry {
+    /// Forget a call that has run for [`ERROR_BACKOFF`] or longer, and record a `timeout`.
+    fn abandon_hung_flight(&mut self, key: &str, at: At) {
+        let hung = self.flight.as_ref().is_some_and(|flight| {
+            at.mono.saturating_duration_since(flight.started) >= ERROR_BACKOFF
+        });
+        if !hung {
+            return;
+        }
+        let failure = AdapterFailure {
+            kind: "timeout",
+            message: format!(
+                "the catalog adapter did not return within {} s; the Hub stopped waiting for it",
+                ERROR_BACKOFF.as_secs()
+            ),
+        };
+        eprintln!("fl-hub: catalog of vendor `{key}`: {}", failure.message);
+        self.flight = None;
+        self.abandoned += 1;
+        self.failure = Some((at.mono, failure));
+    }
+
     fn in_backoff(&self, at: At) -> bool {
         self.failure
             .as_ref()
@@ -406,11 +460,13 @@ impl CatalogCache {
         at: At,
         force: bool,
     ) -> Result<Served, CatalogError> {
-        let key = adapter.vendor_id().trim().to_ascii_lowercase();
+        let key = canonical_id(adapter.vendor_id());
         let wait_for = {
             let mut entries = self.lock();
             let entry = entries.entry(key.clone()).or_default();
-            if entry.flight.is_none() && (force || entry.wants_refresh(at)) {
+            entry.abandon_hung_flight(&key, at);
+            if entry.flight.is_none() && entry.abandoned == 0 && (force || entry.wants_refresh(at))
+            {
                 entry.flight = self.start(&key, Arc::clone(&adapter), inputs, at);
                 if entry.flight.is_none() {
                     let failure = AdapterFailure {
@@ -466,38 +522,61 @@ impl CatalogCache {
         inputs: CatalogInputs,
         at: At,
     ) -> Option<Arc<Flight>> {
-        let flight = Arc::new(Flight::default());
+        let flight = Arc::new(Flight::new(at.mono));
         let cache = Arc::clone(self);
-        let done = Arc::clone(&flight);
+        let mine = Arc::clone(&flight);
         let key = key.to_string();
         let deadline = self.wait;
         std::thread::Builder::new()
             .name(format!("catalog-{key}"))
             .spawn(move || {
+                // Declared first, so it drops last: waiters wake after `finish`, and also when
+                // anything below unwinds.
+                let _complete = CompleteOnDrop(Arc::clone(&mine));
                 let outcome = call_adapter(adapter.as_ref(), &inputs, deadline);
-                cache.finish(&key, at, outcome);
-                done.complete();
+                cache.finish(&key, &mine, at, outcome);
             })
             .ok()?;
         Some(flight)
     }
 
-    fn finish(&self, key: &str, at: At, outcome: Result<VendorCatalog, AdapterFailure>) {
-        let mut entries = self.lock();
-        let entry = entries.entry(key.to_string()).or_default();
-        entry.flight = None;
-        match outcome {
-            Ok(catalog) => {
-                entry.good = Some((catalog, at));
-                entry.failure = None;
+    /// Record the outcome of `flight`. An abandoned flight's outcome is discarded.
+    fn finish(
+        &self,
+        key: &str,
+        flight: &Arc<Flight>,
+        at: At,
+        outcome: Result<VendorCatalog, AdapterFailure>,
+    ) {
+        let log = {
+            let mut entries = self.lock();
+            let entry = entries.entry(key.to_string()).or_default();
+            if entry
+                .flight
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, flight))
+            {
+                entry.flight = None;
+                match outcome {
+                    Ok(catalog) => {
+                        entry.good = Some((catalog, at));
+                        entry.failure = None;
+                        None
+                    }
+                    Err(failure) => {
+                        let log = format!("{}: {}", failure.kind, failure.message);
+                        entry.failure = Some((at.mono, failure));
+                        Some(log)
+                    }
+                }
+            } else {
+                entry.abandoned = entry.abandoned.saturating_sub(1);
+                Some("an abandoned call returned; its answer is discarded".to_string())
             }
-            Err(failure) => {
-                eprintln!(
-                    "fl-hub: catalog of vendor `{key}`: {}: {}",
-                    failure.kind, failure.message
-                );
-                entry.failure = Some((at.mono, failure));
-            }
+        };
+        // Logged after the entry is updated and unlocked.
+        if let Some(log) = log {
+            eprintln!("fl-hub: catalog of vendor `{key}`: {log}");
         }
     }
 
@@ -509,33 +588,37 @@ impl CatalogCache {
     }
 }
 
-/// One adapter call, with its answer validated. A panic is a failure, so the cache entry never
-/// keeps a call that will not finish.
+/// One adapter call, with its answer validated. A panic anywhere in the call or the
+/// validation is a failure, so the cache entry never keeps a call that will not finish.
 fn call_adapter(
     adapter: &dyn Catalog,
     inputs: &CatalogInputs,
     deadline: Duration,
 ) -> Result<VendorCatalog, AdapterFailure> {
-    let read_env = inputs.read_env;
-    let env = move |key: &str| -> Option<OsString> {
-        if read_env {
-            std::env::var_os(key)
-        } else {
-            None
-        }
+    let call = || {
+        let read_env = inputs.read_env;
+        let env = move |key: &str| -> Option<OsString> {
+            if read_env {
+                std::env::var_os(key)
+            } else {
+                None
+            }
+        };
+        let cx = CatalogContext::new(inputs.home.as_deref(), &env, Instant::now() + deadline);
+        let catalog = adapter
+            .catalog(&cx)
+            .map_err(|err| AdapterFailure::from_adapter(&err))?;
+        catalog
+            .validate()
+            .map_err(|err| AdapterFailure::invalid(&err))?;
+        Ok(catalog)
     };
-    let cx = CatalogContext::new(inputs.home.as_deref(), &env, Instant::now() + deadline);
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| adapter.catalog(&cx))) {
-        Ok(Ok(catalog)) => match catalog.validate() {
-            Ok(()) => Ok(catalog),
-            Err(err) => Err(AdapterFailure::invalid(&err)),
-        },
-        Ok(Err(err)) => Err(AdapterFailure::from_adapter(&err)),
-        Err(_) => Err(AdapterFailure {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).unwrap_or_else(|_| {
+        Err(AdapterFailure {
             kind: "panic",
             message: "the catalog adapter panicked".into(),
-        }),
-    }
+        })
+    })
 }
 
 #[cfg(test)]

@@ -186,8 +186,10 @@ impl Drop for Installed {
     }
 }
 
+/// A Hub whose requests wait up to 5 s for an adapter call, so a test that expects the
+/// adapter's answer does not depend on how fast the worker thread runs.
 fn hub(tmp: &TempDir) -> HubState {
-    HubState::new(HubServerConfig {
+    let mut state = HubState::new(HubServerConfig {
         listen: "127.0.0.1:0".into(),
         store_path: tmp.path().join("store.redb"),
         repo_root: tmp.path().to_path_buf(),
@@ -201,7 +203,9 @@ fn hub(tmp: &TempDir) -> HubState {
         session_ttl_secs: 3600,
         home_override: Some(tmp.path().to_path_buf()),
         github: crate::github_pr::HubGithub::default(),
-    })
+    });
+    state.vendor_catalogs = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    state
 }
 
 fn request(state: &HubState, method: &str, target: &str, token: Option<&str>) -> (u16, Value) {
@@ -319,6 +323,30 @@ fn catalog_serves_the_adapter_answer_with_vendor_stale_and_error() {
     assert_eq!(
         *vendor.seen.lock().unwrap(),
         Some((Some(tmp.path().to_path_buf()), None))
+    );
+}
+
+#[test]
+fn list_and_catalog_show_the_canonical_id_of_a_padded_mixed_case_vendor_id() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let _installed = install(&[fake(" QuillFast ", |_, _| {
+        Ok(catalog("live-model", Provenance::built_in()))
+    })]);
+    let (status, body) = get(&state, "/api/v1/vendors", PEER);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["vendors"][0]["id"], "quillfast");
+    let (status, body) = get(&state, "/api/v1/vendors/QUILLFAST/catalog", PEER);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["vendor"], "quillfast");
+    assert_eq!(body["models"][0]["id"], "live-model");
+    // The other registries are asked with the canonical id too.
+    let mut registry = CatalogRegistry::default();
+    registry.register(fake(" QuillFast ", |_, _| Err(transport_error())) as Arc<dyn Catalog>);
+    let body = list_body(&registry, |id| id == "quillfast", |id| id == "quillfast");
+    assert_eq!(
+        body["vendors"][0]["capabilities"],
+        json!(["catalog", "doctor", "launch"])
     );
 }
 
@@ -569,6 +597,10 @@ fn a_panicking_adapter_is_a_failure_and_frees_the_flight() {
         .unwrap();
     assert_eq!(served.failure.unwrap().kind, "panic");
     assert!(cache.wait_idle("aurelith", Duration::ZERO));
+    // No flight is left behind, and nothing counts as abandoned.
+    let entries = cache.lock();
+    assert!(entries["aurelith"].flight.is_none());
+    assert_eq!(entries["aurelith"].abandoned, 0);
 }
 
 #[test]
@@ -584,4 +616,79 @@ fn context_deadline_is_the_request_wait() {
     cache.serve(vendor, inputs(), clock.at(0), false).unwrap();
     let remaining = remaining.lock().unwrap().unwrap();
     assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(5));
+}
+
+#[test]
+fn a_hung_call_is_abandoned_after_thirty_seconds_and_its_late_answer_is_discarded() {
+    let clock = Clock::new();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let vendor = fake("aurelith", move |n, _| {
+        if n == 1 {
+            // Hangs until the end of the test.
+            gate.lock().unwrap().recv().unwrap();
+            return Ok(catalog("late-model", Provenance::built_in()));
+        }
+        Ok(catalog("live-model", Provenance::built_in()))
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_millis(50)));
+    let serve = |secs, force| {
+        cache
+            .serve(vendor.clone(), inputs(), clock.at(secs), force)
+            .unwrap()
+    };
+    let abandoned = || cache.lock()["aurelith"].abandoned;
+    let first = serve(0, false);
+    assert_eq!(model_of(&first), "built-in-model");
+    assert_eq!(first.failure, None);
+    let stuck = cache.lock()["aurelith"].flight.clone().unwrap();
+    // Not yet abandoned just before the limit.
+    assert_eq!(serve(29, false).failure, None);
+    assert!(Arc::ptr_eq(
+        cache.lock()["aurelith"].flight.as_ref().unwrap(),
+        &stuck
+    ));
+    // At the limit: a timeout, the fallback marked stale, and the call forgotten.
+    let served = serve(ERROR_BACKOFF.as_secs(), false);
+    assert_eq!(model_of(&served), "built-in-model");
+    assert!(served.stale);
+    assert_eq!(served.failure.unwrap().kind, "timeout");
+    assert!(cache.lock()["aurelith"].flight.is_none());
+    assert_eq!(abandoned(), 1);
+    // While the abandoned call has not returned, no new call starts: not after the timeout's
+    // back-off, and not when forced.
+    for (secs, force) in [(61, false), (62, true)] {
+        let served = serve(secs, force);
+        assert_eq!(served.failure.unwrap().kind, "timeout", "at {secs} s");
+        assert!(cache.lock()["aurelith"].flight.is_none(), "at {secs} s");
+    }
+    assert_eq!(calls(&vendor), 1);
+    // The stuck call returns: its answer is discarded and the count goes back to 0.
+    release.send(()).unwrap();
+    assert!(stuck.wait(Duration::from_secs(5)));
+    assert_eq!(abandoned(), 0);
+    assert!(cache.lock()["aurelith"].good.is_none());
+    assert_eq!(calls(&vendor), 1);
+    // The next request starts a new call, as the timeout's back-off is over.
+    serve(63, false);
+    assert!(cache.wait_idle("aurelith", Duration::from_secs(5)));
+    assert_eq!(calls(&vendor), 2);
+    let served = serve(64, false);
+    assert_eq!(model_of(&served), "live-model");
+    assert!(!served.stale);
+    assert_eq!(served.failure, None);
+}
+
+#[test]
+fn the_flight_completes_when_the_worker_unwinds_after_the_call() {
+    // `finish` and anything else after the adapter call run under `CompleteOnDrop`: a panic
+    // there still wakes every waiter.
+    let flight = Arc::new(Flight::new(Instant::now()));
+    let guarded = Arc::clone(&flight);
+    let unwound = std::panic::catch_unwind(move || {
+        let _complete = CompleteOnDrop(guarded);
+        panic!("fake panic in finish");
+    });
+    assert!(unwound.is_err());
+    assert!(flight.wait(Duration::ZERO));
 }

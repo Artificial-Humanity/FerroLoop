@@ -45,8 +45,9 @@ pub use ferrohost_contracts::{
     VendorAdapterError, VendorDaemonLaunchEvidence, VendorLaunchPlan, VendorLaunchRequest,
 };
 
-// The Catalog contract is new in phase 2 and keeps its `ferrohost-contracts` names. It is not
-// re-exported at the crate root, where `Catalog` is the store trait.
+// The Catalog contract is new in phase 2 and keeps its `ferrohost-contracts` names. They are
+// not re-exported at the crate root because two of them clash with root names there:
+// `fl_core::Catalog` is the store trait and `fl_core::Provenance` is the escalation type.
 pub use ferrohost_contracts::{
     AdapterDescriptor, Catalog, CatalogContext, CatalogError, CatalogRegistry, CatalogSource,
     ColourToken, EffortOption, ModelOption, PermissionModeOption, Provenance, VendorCatalog,
