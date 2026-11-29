@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ferrohost_contracts::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, CatalogError, CatalogRegistry,
-    CatalogSource, ColourToken, EffortOption, ModelOption, PermissionModeOption, Posture,
-    Provenance, VendorAdapterError, VendorCatalog,
+    CatalogSource, ColourToken, EffortOption, MAX_JSON_MILLIS, ModelOption, PermissionModeOption,
+    Posture, Provenance, VendorAdapterError, VendorCatalog,
 };
 
 /// A made-up vendor that only has a built-in catalog.
@@ -274,6 +274,17 @@ fn provenance_rejects_times_it_cannot_represent() {
     );
 }
 
+#[test]
+fn provenance_missing_times_read_as_none() {
+    let value: Provenance = serde_json::from_str(r#"{"source":"built_in"}"#).unwrap();
+    assert_eq!(value, Provenance::built_in());
+    // Serialization still writes the absent times as `null`.
+    assert_eq!(
+        serde_json::to_string(&value).unwrap(),
+        r#"{"source":"built_in","observed_at_ms":null,"max_age_ms":null}"#
+    );
+}
+
 fn invalid(change: impl FnOnce(&mut VendorCatalog)) -> CatalogError {
     let mut value = catalog();
     change(&mut value);
@@ -354,6 +365,68 @@ fn validate_rejects_a_default_window_that_is_not_selectable() {
             window: 64_000
         }
     );
+}
+
+#[test]
+fn validate_rejects_a_zero_context_window() {
+    let zero = || CatalogError::ZeroContextWindow {
+        model: "quill-large".into(),
+    };
+    assert_eq!(invalid(|c| c.models[0].context_window = Some(0)), zero());
+    assert_eq!(invalid(|c| c.models[0].selectable_windows.push(0)), zero());
+    // A zero default window is rejected even without a choice of windows.
+    assert_eq!(
+        invalid(|c| {
+            c.models[0].selectable_windows.clear();
+            c.models[0].context_window = Some(0);
+        }),
+        zero()
+    );
+}
+
+#[test]
+fn validate_rejects_duplicate_selectable_windows() {
+    assert_eq!(
+        invalid(|c| c.models[0].selectable_windows.push(1_000_000)),
+        CatalogError::DuplicateContextWindow {
+            model: "quill-large".into(),
+            window: 1_000_000
+        }
+    );
+}
+
+#[test]
+fn validate_rejects_provenance_json_cannot_carry() {
+    let limit = Duration::from_millis(MAX_JSON_MILLIS);
+    let over = limit + Duration::from_millis(1);
+    type Field = fn(&mut VendorCatalog) -> &mut Provenance;
+    let fields: [(&str, Field); 2] = [
+        ("models_source", |c| &mut c.models_source),
+        ("permission_source", |c| &mut c.permission_source),
+    ];
+    for (name, field) in fields {
+        assert_eq!(
+            invalid(|c| field(c).observed_at = Some(UNIX_EPOCH - Duration::from_millis(1))),
+            CatalogError::ObservedBeforeEpoch { provenance: name }
+        );
+        assert_eq!(
+            invalid(|c| field(c).observed_at = Some(UNIX_EPOCH + over)),
+            CatalogError::ObservedAtOutOfRange { provenance: name }
+        );
+        assert_eq!(
+            invalid(|c| field(c).max_age = Some(over)),
+            CatalogError::MaxAgeOutOfRange { provenance: name }
+        );
+
+        // The limit itself is accepted.
+        let mut value = catalog();
+        *field(&mut value) = Provenance {
+            source: CatalogSource::Live,
+            observed_at: Some(UNIX_EPOCH + limit),
+            max_age: Some(limit),
+        };
+        assert_eq!(value.validate(), Ok(()));
+    }
 }
 
 #[test]

@@ -27,7 +27,8 @@ mod session;
 pub use adapter::Adapter;
 pub use catalog::{
     AdapterDescriptor, Catalog, CatalogContext, CatalogError, CatalogRegistry, CatalogSource,
-    ColourToken, EffortOption, ModelOption, PermissionModeOption, Provenance, VendorCatalog,
+    ColourToken, EffortOption, MAX_JSON_MILLIS, ModelOption, PermissionModeOption, Provenance,
+    VendorCatalog,
 };
 pub use doctor::{
     Doctor, VendorCliVersionProbe, VendorDoctorContext, VendorDoctorFacts, VendorInstalledVersion,

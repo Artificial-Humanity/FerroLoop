@@ -15,7 +15,9 @@
 //! [`Provenance::observed_at`] serializes as `observed_at_ms`, integer milliseconds since the
 //! Unix epoch, and [`Provenance::max_age`] as `max_age_ms`, integer milliseconds. Both are
 //! `null` when absent. Integers need no date library, sort and compare directly in JavaScript,
-//! and carry their unit in the field name. Sub-millisecond precision is dropped.
+//! and carry their unit in the field name. Sub-millisecond precision is dropped. A missing field
+//! reads as `null`. [`VendorCatalog::validate`] keeps both values at or below
+//! [`MAX_JSON_MILLIS`], so JavaScript reads them exactly.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -26,6 +28,10 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::{Adapter, Posture, VendorAdapterError};
+
+/// The largest millisecond value a [`Provenance`] may carry: `2^53 - 1`, JavaScript's
+/// `Number.MAX_SAFE_INTEGER`. A larger value loses precision when FerroDeck parses it.
+pub const MAX_JSON_MILLIS: u64 = (1 << 53) - 1;
 
 /// Where a catalog answer came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -45,11 +51,11 @@ pub struct Provenance {
     pub source: CatalogSource,
     /// When the vendor produced the answer (a live call, or the cache file's write time).
     /// `None` for built-in answers.
-    #[serde(rename = "observed_at_ms", with = "unix_millis")]
+    #[serde(rename = "observed_at_ms", default, with = "unix_millis")]
     pub observed_at: Option<SystemTime>,
     /// How long after `observed_at` the answer stays valid. `None` means valid until the
     /// adapter or the vendor is upgraded.
-    #[serde(rename = "max_age_ms", with = "millis")]
+    #[serde(rename = "max_age_ms", default, with = "millis")]
     pub max_age: Option<Duration>,
 }
 
@@ -159,6 +165,16 @@ pub enum CatalogError {
     EffortRequiredWithoutEfforts { model: String },
     #[error("model `{model}` defaults to context window {window}, which is not selectable")]
     ContextWindowNotSelectable { model: String, window: u64 },
+    #[error("model `{model}` has a context window of 0 tokens")]
+    ZeroContextWindow { model: String },
+    #[error("model `{model}` lists context window {window} more than once")]
+    DuplicateContextWindow { model: String, window: u64 },
+    #[error("`{provenance}` has an observation time before the Unix epoch")]
+    ObservedBeforeEpoch { provenance: &'static str },
+    #[error("`{provenance}` has an observation time past the JSON millisecond limit")]
+    ObservedAtOutOfRange { provenance: &'static str },
+    #[error("`{provenance}` has a maximum age past the JSON millisecond limit")]
+    MaxAgeOutOfRange { provenance: &'static str },
     #[error("posture `{0}` is listed more than once")]
     DuplicatePosture(Posture),
     #[error("more than one posture is the default")]
@@ -169,11 +185,15 @@ impl VendorCatalog {
     /// Check the invariants that the Hub and FerroDeck rely on: model ids are nonempty and
     /// unique, at most one model is the default, each model's effort ids are nonempty and
     /// unique, `default_effort` is one of `efforts`, `effort_required` implies some efforts,
-    /// a model with both a `context_window` and `selectable_windows` lists the default among
-    /// the choices, and postures are unique with at most one default.
+    /// context windows are nonzero and `selectable_windows` has no repeats, a model with both a
+    /// `context_window` and `selectable_windows` lists the default among the choices, postures
+    /// are unique with at most one default, and each [`Provenance`] has no `observed_at` before
+    /// the Unix epoch and no millisecond value above [`MAX_JSON_MILLIS`].
     ///
     /// A catalog may have no default model: the vendor then picks.
     pub fn validate(&self) -> Result<(), CatalogError> {
+        self.models_source.validate("models_source")?;
+        self.permission_source.validate("permission_source")?;
         let mut model_ids = BTreeSet::new();
         for model in &self.models {
             if model.id.trim().is_empty() {
@@ -232,6 +252,18 @@ impl ModelOption {
         if self.effort_required && self.efforts.is_empty() {
             return Err(CatalogError::EffortRequiredWithoutEfforts { model: model() });
         }
+        if self.context_window == Some(0) || self.selectable_windows.contains(&0) {
+            return Err(CatalogError::ZeroContextWindow { model: model() });
+        }
+        let mut windows = BTreeSet::new();
+        for &window in &self.selectable_windows {
+            if !windows.insert(window) {
+                return Err(CatalogError::DuplicateContextWindow {
+                    model: model(),
+                    window,
+                });
+            }
+        }
         if let Some(window) = self.context_window
             && !self.selectable_windows.is_empty()
             && !self.selectable_windows.contains(&window)
@@ -240,6 +272,27 @@ impl ModelOption {
                 model: model(),
                 window,
             });
+        }
+        Ok(())
+    }
+}
+
+impl Provenance {
+    /// `name` is the field that holds this provenance, for the error.
+    fn validate(&self, name: &'static str) -> Result<(), CatalogError> {
+        let within = |duration: Duration| duration.as_millis() <= u128::from(MAX_JSON_MILLIS);
+        if let Some(time) = self.observed_at {
+            let since = time
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| CatalogError::ObservedBeforeEpoch { provenance: name })?;
+            if !within(since) {
+                return Err(CatalogError::ObservedAtOutOfRange { provenance: name });
+            }
+        }
+        if let Some(age) = self.max_age
+            && !within(age)
+        {
+            return Err(CatalogError::MaxAgeOutOfRange { provenance: name });
         }
         Ok(())
     }
@@ -290,7 +343,9 @@ pub trait Catalog: Adapter {
 
     /// The best current catalog: live or cached where the adapter can read them, otherwise
     /// [`Self::built_in`]. Reads home and environment only through `cx`, and returns by
-    /// `cx.deadline`.
+    /// `cx.deadline`. On `Err` the Hub keeps its last good answer for this vendor, or uses
+    /// [`Self::built_in`] if it has none; return [`VendorAdapterError::Transport`] when the
+    /// deadline passes before an answer.
     fn catalog(&self, _cx: &CatalogContext<'_>) -> Result<VendorCatalog, VendorAdapterError> {
         Ok(self.built_in())
     }
