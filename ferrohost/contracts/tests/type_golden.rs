@@ -84,6 +84,9 @@ fn auto_approval_serde_display_and_parse() {
         "reviewer".parse::<AutoApproval>(),
         Err("auto_approval must be vendor-reviewer, ask-human or native".to_string())
     );
+    // Serde takes only the kebab-case spelling.
+    assert!(serde_json::from_str::<AutoApproval>("\"VendorReviewer\"").is_err());
+    assert!(serde_json::from_str::<AutoApproval>("\"vendor_reviewer\"").is_err());
 }
 
 #[test]
@@ -133,6 +136,23 @@ fn vendor_launch_request_serde() {
     assert_eq!(
         serde_json::from_str::<VendorLaunchRequest>(&without_posture).unwrap(),
         request
+    );
+    // Unknown fields are ignored (no type uses `deny_unknown_fields`).
+    let with_extra = format!(
+        r#"{{"binding":{BINDING_JSON},"persona":"ferris","model":"gpt-5","thinking_effort":null,"initial_prompt":"hello","cwd":"/work","home_dir":null,"remote_control":false,"posture":"auto","future_field":42}}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<VendorLaunchRequest>(&with_extra).unwrap(),
+        request
+    );
+    // Unlike `AttachOrResumeRequest`, `remote_control` has no default here: it is required.
+    let without_remote_control = format!(
+        r#"{{"binding":{BINDING_JSON},"persona":"ferris","model":"gpt-5","thinking_effort":null,"initial_prompt":"hello","cwd":"/work","home_dir":null,"posture":"auto"}}"#
+    );
+    let error = serde_json::from_str::<VendorLaunchRequest>(&without_remote_control).unwrap_err();
+    assert!(
+        error.to_string().contains("missing field `remote_control`"),
+        "{error}"
     );
 }
 
@@ -236,6 +256,12 @@ fn teardown_target_and_outcome_serde() {
         },
         r#"{"status":"unsupported","reason":"no archive"}"#,
     );
+    // An unknown tag is an error (no `#[serde(other)]` variant).
+    let error = serde_json::from_str::<TeardownOutcome>(r#"{"status":"archived"}"#).unwrap_err();
+    assert!(
+        error.to_string().contains("unknown variant `archived`"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -306,6 +332,15 @@ fn vendor_adapter_error_serde_and_display() {
         assert_eq!(error.to_string(), display);
         let _: &dyn std::error::Error = &error;
     }
+    // An unknown tag is an error (no `#[serde(other)]` variant).
+    let error = serde_json::from_str::<VendorAdapterError>(
+        r#"{"kind":"rate_limited","vendor":"codex","reason":"why"}"#,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("unknown variant `rate_limited`"),
+        "{error}"
+    );
 }
 
 #[test]
