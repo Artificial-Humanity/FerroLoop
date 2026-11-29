@@ -36,6 +36,46 @@ Attempt rows from the store have no `quota_usage`. Claude Code, Antigravity, and
 fill `quota_usage` from a direct probe, an override JSON value, or a rate-limit error
 in the transcript.
 
+### Vendor catalogs
+
+These endpoints show what each vendor offers. FerroDeck uses them to build its vendor, model
+and effort menus. The vendors are the adapters that implement the `Catalog` contract in
+`ferrohost-contracts`. The Hub code has no vendor names.
+
+`GET /api/v1/vendors` returns `{"vendors":[{"id","label","colour","capabilities"}]}`, in
+order of `id`. `colour` is a neutral colour token. The Hub sets `capabilities` from the
+registries that hold the `id`, in this order: `catalog` (always), `doctor` (the version
+registry) and `launch` (the host or CLI adapter registry).
+
+`GET /api/v1/vendors/{id}/catalog` returns the `VendorCatalog` JSON (`models`,
+`models_source`, `permission_modes` and `permission_source`) and three more fields:
+
+| Field | Meaning |
+| --- | --- |
+| `vendor` | The canonical vendor id. The `{id}` in the path can use any case. |
+| `stale` | `true` when the answer is a fallback or is past its maximum age. |
+| `error` | `null`, or `{"kind","message"}` when the last adapter call failed. |
+
+The Hub keeps the last good answer for each vendor and returns it at once:
+
+* When the answer is past its maximum age, the Hub calls the adapter in the background.
+  A provenance with no `max_age_ms` does not expire.
+* With no answer yet, a request waits 1 second at most. Then it gets the built-in catalog
+  with `stale: true`, and the call continues.
+* The Hub runs one adapter call at a time for each vendor, on its own thread.
+* After a failed call, the Hub does not call that adapter again for 30 seconds. After a good
+  call, it does not call again for 30 seconds.
+* Each answer must pass `VendorCatalog::validate`. An answer that fails is an adapter error.
+  The Hub then returns the last good answer, or the built-in catalog, with `stale: true`.
+  If the built-in catalog fails, that vendor's endpoint returns 500.
+
+The adapter reads the Hub's home: `home_override`, or else `$HOME`. A Hub with a home
+override gives the adapter no environment variables.
+
+Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
+adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain
+file paths, so a Peer gets the error `kind` and a fixed message. An unknown vendor gets 404.
+
 ### Hosted launch versions
 
 `GET /api/v1/hosted-sessions` and `fl host list --json` expose `vendor_versions` when
