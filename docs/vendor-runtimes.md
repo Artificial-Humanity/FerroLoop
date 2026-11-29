@@ -50,7 +50,8 @@ panics while it gives its label and colour, the list does not show that vendor, 
 writes the panic to its log.
 
 `GET /api/v1/vendors/{id}/catalog` returns the `VendorCatalog` JSON (`models`,
-`models_source`, `permission_modes` and `permission_source`) and three more fields:
+`models_source`, `permission_modes`, `permission_presets` and `permission_source`) and three
+more fields:
 
 | Field | Meaning |
 | --- | --- |
@@ -235,6 +236,34 @@ Notes about the adapters:
   * No launch adapter has the id `local` yet, so `GET /api/v1/vendors` shows `local` with
     only the `catalog` capability. Launches with the vendor ids `ollama` and `lemonade` work
     as before. A later change adds the launch from `local`.
+
+Effort labels come from the adapters. They share one table: `minimal` is "Minimal", `low` is
+"Low", `medium` is "Medium", `high` is "High", `xhigh` is "Extra high" and `max` is "Maximum".
+An effort id that is not in the table has no label, and FerroDeck shows the id. A label never
+marks the default effort; `default_effort` does that.
+
+#### Permission presets
+
+A permission preset is a simple permission choice: one posture, sandbox and rule preset under a
+plain name. The adapter gives the presets, not the Hub or FerroDeck. Each adapter starts from
+the same four presets, in this order:
+
+| Preset | Posture | Sandbox | Rules |
+| --- | --- | --- | --- |
+| Read only | `plan` | vendor default | `read-only` |
+| Ask before changes | `ask` | vendor default | `workspace` |
+| Work in the project (the default) | `auto` | vendor default | `workspace` |
+| Full access (needs a confirm step) | `bypass` | off | `workspace` |
+
+The adapter keeps a preset only when the vendor's permission compiler accepts all of it. The
+compiler compiles the posture, the sandbox and the rules together, as a launch compiles them,
+and refuses unenforced defaults. The preset's posture must also be in `permission_modes`. A
+downgrade is accepted. When the vendor cannot give the sandbox choice, the description says so.
+When the default preset is not kept, the first preset with the vendor's default posture becomes
+the default. Today Claude and Grok offer all four presets. Codex offers Read only and Full
+access. Muse and Antigravity offer only Full access. The `local` vendor has no permission
+compiler, so it offers only Work in the project, and the description says that no sandbox or
+rule applies. `VendorCatalog::validate` limits a catalog to 8 presets.
 
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain
