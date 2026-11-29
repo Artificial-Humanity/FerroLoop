@@ -296,9 +296,9 @@ Today the presets that compile are:
 | --- | --- | --- |
 | Claude | all four | |
 | Grok | all four | |
-| Codex | Read only, Full access (no default) | no `ask` posture; `workspace` cannot deny writes to protected paths |
-| Muse | Full access (no default) | no `plan` posture; `workspace` cannot deny writes to protected paths |
-| Antigravity | Full access (no default) | no native deny for workspace writes or the web |
+| Codex | Read only, Full access (no default) | Ask before changes: no `ask` posture. Work in the project: the `workspace` rules leave the canonical default deny of `fs_write_protected`, which Codex cannot enforce under a writable sandbox; a preset does not acknowledge unenforced defaults, so the compiler refuses it |
+| Muse | Full access (no default) | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed. Ask before changes and Work in the project: the `workspace` rules leave the canonical default deny of `fs_write_protected`, which Muse cannot enforce; a preset does not acknowledge unenforced defaults, so the compiler refuses them |
+| Antigravity | Full access (no default) | Ask before changes: no `ask` posture. Read only and Work in the project: no native deny for workspace writes or the web |
 | `local` | none | no permission compiler, so no rule set can apply |
 
 `VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
