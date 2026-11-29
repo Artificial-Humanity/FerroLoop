@@ -681,8 +681,7 @@ fn spin_up_and_restart_launch_muse_with_reasoning_effort_and_no_auto_update_env(
         Caller::Owner,
     )
     .unwrap();
-    // Trimmed and lowercase (see `crate::effort_check`).
-    assert_eq!(out.thinking_level.as_deref(), Some("high"));
+    assert_eq!(out.thinking_level.as_deref(), Some("HIGH"));
     let spec = first.launches.borrow()[0].1.clone().unwrap();
     assert!(
         spec.env

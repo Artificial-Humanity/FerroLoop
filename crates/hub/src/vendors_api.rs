@@ -122,6 +122,24 @@ fn with_catalog_registry<T>(f: impl FnOnce(&CatalogRegistry) -> T) -> T {
     }
 }
 
+/// The built-in catalog of the catalog adapter registered for `vendor` ([`Catalog::built_in`]:
+/// pure, no I/O). `None` when no adapter is registered for `vendor`, when its `built_in()`
+/// panics (logged), or when the answer fails [`VendorCatalog::validate`]. It never calls
+/// [`Catalog::catalog`] and never touches the cache. The effort check
+/// ([`crate::effort_check`]) uses this when the cache holds no good answer.
+pub(crate) fn built_in_catalog(vendor: &str) -> Option<VendorCatalog> {
+    let adapter = with_catalog_registry(|registry| registry.lookup(vendor))?;
+    let Ok(catalog) = catch_unwind(AssertUnwindSafe(|| adapter.built_in())) else {
+        eprintln!(
+            "fl-hub: catalog of vendor `{}`: the adapter's built_in() panicked",
+            canonical_id(vendor)
+        );
+        return None;
+    };
+    catalog.validate().ok()?;
+    Some(catalog)
+}
+
 pub(crate) fn route(
     state: &HubState,
     authority: &HubAuthority,

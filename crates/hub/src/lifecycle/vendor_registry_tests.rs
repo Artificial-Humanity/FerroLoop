@@ -1004,10 +1004,9 @@ fn muse_accepts_its_eight_reasoning_effort_tiers_and_refuses_unknown_levels() {
             thinking_level: Some(level.into()),
             ..req("ada", "muse")
         };
-        // Kept trimmed and lowercase (see `crate::effort_check`).
         assert_eq!(
-            r.validate().unwrap().thinking_level,
-            Some(level.trim().to_ascii_lowercase()),
+            r.validate().unwrap().thinking_level.as_deref(),
+            Some(level.trim()),
             "{level}"
         );
     }
@@ -1057,125 +1056,6 @@ fn antigravity_accepts_only_low_medium_high_and_needs_a_model() {
         ..req("ada", "antigravity")
     };
     assert!(oss_medium.validate().is_ok());
-}
-
-/// `wide` takes five efforts, `narrow` three, `flat` none.
-const CATALOG_MODELS: &[(&str, &[&str])] = &[
-    ("wide", &["low", "medium", "high", "xhigh", "max"]),
-    ("narrow", &["low", "medium", "high"]),
-    ("flat", &[]),
-];
-
-/// Spin-up validation of `vendor`, `model` and `level` with `cache` as the Hub's catalog cache.
-fn check_with(
-    cache: Option<&crate::vendors_api::CatalogCache>,
-    vendor: &str,
-    model: Option<&str>,
-    level: &str,
-) -> Result<Option<String>, String> {
-    SpinUpRequest {
-        model: model.map(Into::into),
-        thinking_level: Some(level.into()),
-        ..req("ada", vendor)
-    }
-    .validate_with(cache)
-    .map(|v| v.thinking_level)
-    .map_err(|e| e.to_string())
-}
-
-#[test]
-fn a_cached_catalog_refuses_no_spin_up_effort_that_the_adapter_accepts() {
-    // Muse's catalog does not list `none` and `ultra`; its CLI adapter accepts them.
-    let muse = crate::effort_check::test_cache(
-        "muse",
-        &[(
-            "muse-spark-1.3",
-            &["minimal", "low", "medium", "high", "xhigh", "max"],
-        )],
-    );
-    // Claude's catalog lists no `xhigh` or `max` for this model; its CLI adapter accepts any
-    // plain token.
-    let claude = crate::effort_check::test_cache(
-        "claude",
-        &[("claude-haiku-4-5", &["low", "medium", "high"])],
-    );
-    for (cache, vendor, model, level) in [
-        (&muse, "muse", "muse-spark-1.3", "none"),
-        (&muse, "muse", "muse-spark-1.3", "ULTRA"),
-        (&claude, "claude", "claude-haiku-4-5", "xhigh"),
-        (&claude, "claude", "claude-haiku-4-5", "max"),
-    ] {
-        let before = check_with(None, vendor, Some(model), level).unwrap();
-        let lower = Some(level.to_ascii_lowercase());
-        assert_eq!(before, lower, "{vendor} {level}");
-        assert_eq!(
-            check_with(Some(cache), vendor, Some(model), level).unwrap(),
-            lower,
-            "{vendor} {level}"
-        );
-    }
-}
-
-#[test]
-fn a_cached_catalog_adds_the_spin_up_efforts_it_lists() {
-    // This CLI adapter takes no effort; the catalog lists five for `wide`.
-    let cache = crate::effort_check::test_cache("grok", CATALOG_MODELS);
-    let adapter_says = "thinking_level: vendor `grok` does not support thinking_level; omit it";
-    assert_eq!(
-        check_with(None, "grok", Some("wide"), "xhigh").unwrap_err(),
-        adapter_says
-    );
-    assert_eq!(
-        check_with(Some(&cache), "grok", Some("wide"), " XHIGH ")
-            .unwrap()
-            .as_deref(),
-        Some("xhigh")
-    );
-    // An effort the catalog does not list for the model, or a model it does not list: the
-    // adapter's refusal, word for word as before.
-    for (model, level) in [
-        (Some("narrow"), "xhigh"),
-        (Some("flat"), "low"),
-        (Some("custom"), "high"),
-        (None, "high"),
-    ] {
-        assert_eq!(
-            check_with(Some(&cache), "grok", model, level).unwrap_err(),
-            adapter_says,
-            "{model:?} {level}"
-        );
-    }
-    // The same for an adapter that refuses one model's other levels.
-    let agy = crate::effort_check::test_cache("antigravity", &[("gpt-oss-120b", &["medium"])]);
-    assert_eq!(
-        check_with(Some(&agy), "antigravity", Some("gpt-oss-120b"), "low").unwrap_err(),
-        "thinking_level: model gpt-oss-120b only runs at thinking_level medium, not `low`"
-    );
-}
-
-#[test]
-fn spin_up_with_the_hub_cache_launches_an_effort_the_catalog_does_not_list() {
-    let store = MemStore::default();
-    let home = TempDir::new().unwrap();
-    let fake = FakeRuntime::default();
-    let cache = crate::effort_check::test_cache("claude", CATALOG_MODELS);
-    let env = LifecycleEnv {
-        effort_catalog: Some(&cache),
-        ..env_with(&home, &fake, &ProvisionedKeys)
-    };
-    let narrow = SpinUpRequest {
-        model: Some("narrow".into()),
-        thinking_level: Some("MAX".into()),
-        ..req("ada", "claude")
-    };
-    let out = spin_up(&store, &env, &narrow, "owner", Caller::Owner).unwrap();
-    assert_eq!(out.thinking_level.as_deref(), Some("max"));
-    let launches = fake.launches.borrow();
-    let argv = &launches[0].1.as_ref().unwrap().argv;
-    assert!(
-        argv.windows(2).any(|w| w == ["--effort", "max"]),
-        "{argv:?}"
-    );
 }
 
 #[test]

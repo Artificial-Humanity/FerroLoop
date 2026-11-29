@@ -1,141 +1,126 @@
-//! How the Hub checks a thinking level (effort) for a vendor and model (#635, FerroHost phase 2).
+//! How the live model switch (`POST /api/v1/sessions/:id/model`) checks a thinking level
+//! (effort) against the vendor catalog (#635, FerroHost phase 2).
 //!
-//! In this phase the vendor catalog only widens what the Hub accepts. An effort that the Hub
-//! accepted before this check still passes; the refusals still come from the vendor's CLI
-//! adapter. [`check_effort_for`] is the one rule for the live model switch
-//! (`POST /api/v1/sessions/:id/model`), spin-up and remodel ([`EffortPath`]):
+//! This phase fixes one defect: Agent Settings offers an effort such as `xhigh` from the vendor
+//! catalog, and the live switch refused it. Spin-up, remodel and the restore of a failed remodel
+//! do not use this module: the vendor's CLI adapter (`check_thinking_level`) decides there, as
+//! before.
 //!
-//! 1. The Hub trims the effort and makes it ASCII lowercase. The result must be a plain token
-//!    (letters, digits, `.`, `_` or `-`; at most 64 characters). A different value is refused.
-//! 2. Spin-up and remodel ([`EffortPath::Launch`]) accept the effort when a cached catalog lists
-//!    the model with that effort, or when the vendor's CLI adapter accepts it
-//!    (`check_thinking_level`, the rule before this check). When both say no, the refusal is the
-//!    adapter's message, as before. A vendor with no CLI adapter takes no effort, as before
-//!    (nothing applies it at launch).
-//! 3. The live switch ([`EffortPath::LiveSwitch`]) accepts the effort when a cached catalog lists
-//!    the model with that effort, or the CLI adapter accepts it, or it is `low`, `medium` or
-//!    `high` (the fixed list the switch used before). When all three say no, the refusal lists
-//!    the catalog's efforts for a listed model (and the three fixed ones), else it is the old
-//!    text. A route with no CLI adapter (a webhook, for example) keeps any plain token: the
-//!    switch only records the effort there as an override.
+//! The rule of the live switch:
 //!
-//! The check reads only what [`CatalogCache`] already holds ([`CatalogCache::peek`]). It never
-//! calls a catalog adapter, never starts a refresh and never waits for one. The cache fills when
-//! a client reads `GET /api/v1/vendors/{id}/catalog`.
+//! 1. The Hub trims the effort and makes it ASCII lowercase ([`normalize_live_effort`], before
+//!    the session lookup). `low`, `medium` and `high` pass for every vendor and model, as
+//!    before. Any other value that is not a plain token (letters, digits, `.`, `_` or `-`; at
+//!    most 64 characters) is refused with the text from before.
+//! 2. After the session lookup gives the vendor ([`check_live_effort`]), a different plain token
+//!    passes only when both:
+//!    * the vendor's catalog lists the model with that effort, and
+//!    * the vendor's CLI adapter accepts the effort for the model (`check_thinking_level`), so
+//!      the catalog cannot admit an effort that a launch drops or refuses.
+//! 3. A route with no CLI adapter (a webhook, for example) gets the rule from before: only
+//!    `low`, `medium` and `high`.
 //!
-//! A request with no effort is not checked here. Each caller keeps its own rule for that case:
-//! the catalog's `effort_required` does not make a request without an effort fail.
+//! The catalog is the vendor's last good answer in [`CatalogCache`] ([`CatalogCache::peek`])
+//! when the cache holds one. Otherwise it is the built-in catalog of the vendor's registered
+//! catalog adapter ([`crate::vendors_api::built_in_catalog`]: pure, no I/O; a panic means no
+//! catalog). The check never calls a catalog adapter's `catalog()`, never starts a refresh and
+//! never waits for one. The model matches the catalog id without a trailing context-window tag
+//! (`[1m]`), exactly first and then ASCII case-insensitively.
 //!
-//! Changes from the checks before this rule:
-//!
-//! * Spin-up and remodel accept an effort that a cached catalog lists for the model, also when
-//!   the CLI adapter refuses it.
-//! * The live switch accepts an effort that the catalog or the CLI adapter accepts, for example
-//!   `xhigh` or `max`. Before, only `low`, `medium` and `high` passed. A route with no CLI
-//!   adapter keeps any plain token.
-//! * Spin-up and remodel store the effort trimmed and in ASCII lowercase, also when the
-//!   catalog spells it in another case. Before, they stored it trimmed, in the case the request
-//!   gave.
-//!
-//! The restore of a failed remodel uses the same check as spin-up ([`EffortPath::Launch`], with
-//! the catalog): the catalog only adds efforts, so a session that started on an effort only the
-//! catalog lists comes back too.
+//! The refusal text is the text from before, unless the catalog lists the model: then it names
+//! the efforts the switch accepts for that model (the catalog's efforts that the CLI adapter
+//! accepts, then `low`, `medium`, `high`).
 
 use fl_core::vendor_adapter::VendorCatalog;
 
+use crate::session_actions::validate_thinking_level;
 use crate::vendors_api::CatalogCache;
 
-/// Which request checks the effort: this sets what [`check_effort_for`] does when the catalog
-/// does not accept the effort.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EffortPath {
-    /// Spin-up and remodel: the vendor's CLI adapter decides; no CLI adapter, no effort.
-    Launch,
-    /// The live model switch: the CLI adapter, or the fixed list [`LIVE_SWITCH_EFFORTS`]; a
-    /// route with no CLI adapter keeps the effort (the switch only records it).
-    LiveSwitch,
-}
-
-/// The efforts the live switch accepted for every vendor and model before the catalog check.
-// P7: remove this list (and its use in `check_effort_for`) when FerroDeck's effort menus come
-// from the vendor catalog instead of a fixed `low`, `medium`, `high` for every vendor.
+/// The efforts the live switch accepts for every vendor and model (the rule before the catalog).
 pub(crate) const LIVE_SWITCH_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 
-/// Why an effort that is not a plain token is refused.
-pub(crate) const EFFORT_SYNTAX: &str =
-    "must be letters, digits, '.', '_' or '-' (at most 64 characters)";
-
-/// `raw` trimmed and ASCII lowercase, when it is a plain token. `Err` is [`EFFORT_SYNTAX`].
-pub(crate) fn normalize_effort(raw: &str) -> Result<String, String> {
-    let effort = raw.trim().to_ascii_lowercase();
-    if fl_wire::vendor_adapter::is_plain_model_id(&effort) {
-        Ok(effort)
-    } else {
-        Err(EFFORT_SYNTAX.to_string())
-    }
-}
-
-/// Check `raw` as the effort of `model` on `vendor` for `path` (see the module documentation).
-/// `catalogs` is `None` where the Hub has no catalog cache (a direct CLI operation); then the
-/// rule before the catalog applies. `Ok` is the effort to store and pass to the vendor: always
-/// the trimmed, ASCII lowercase effort, also when the catalog spells it in another case. `Err`
-/// is a message for the operator, without a field name.
-pub(crate) fn check_effort_for(
-    catalogs: Option<&CatalogCache>,
-    vendor: &str,
-    model: Option<&str>,
-    raw: &str,
-    path: EffortPath,
-) -> Result<String, String> {
-    let effort = normalize_effort(raw)?;
-    let Some(adapter) = fl_wire::vendor_adapter::lookup_vendor_cli_adapter(vendor) else {
-        return match path {
-            EffortPath::Launch => Err(format!(
-                "vendor `{vendor}` does not support thinking_level; omit it"
-            )),
-            EffortPath::LiveSwitch => Ok(effort),
-        };
-    };
-    let listed =
-        model.and_then(|model| catalogs?.peek(vendor, |catalog| model_efforts(catalog, model))?);
-    if let Some((_, allowed)) = &listed
-        && allowed.iter().any(|id| id.eq_ignore_ascii_case(&effort))
-    {
-        return Ok(effort);
-    }
-    let refused = match adapter.check_thinking_level(model, &effort) {
-        Ok(()) => return Ok(effort),
-        Err(refused) => refused,
-    };
-    match path {
-        EffortPath::Launch => Err(refused),
-        EffortPath::LiveSwitch if LIVE_SWITCH_EFFORTS.contains(&effort.as_str()) => Ok(effort),
-        EffortPath::LiveSwitch => Err(match listed {
-            Some((model_id, mut allowed)) => {
-                for fixed in LIVE_SWITCH_EFFORTS {
-                    if !allowed.iter().any(|id| id.eq_ignore_ascii_case(fixed)) {
-                        allowed.push(fixed.to_string());
-                    }
-                }
-                not_offered(&effort, &model_id, &allowed)
+/// `raw` trimmed and ASCII lowercase, as the live switch normalised it before. `Err` is the
+/// refusal from before, for a value that is not `low`, `medium` or `high` and not a plain token
+/// either. A plain token other than those three is `Ok` here; [`check_live_effort`] decides it
+/// once the vendor is known.
+pub(crate) fn normalize_live_effort(raw: &str) -> Result<String, String> {
+    match validate_thinking_level(raw) {
+        Ok(level) => Ok(level),
+        Err(refused) => {
+            let effort = raw.trim().to_ascii_lowercase();
+            if fl_wire::vendor_adapter::is_plain_model_id(&effort) {
+                Ok(effort)
+            } else {
+                Err(refused)
             }
-            None => format!("must be one of {}", LIVE_SWITCH_EFFORTS.join(", ")),
-        }),
+        }
     }
 }
 
-/// The live switch's refusal when the catalog lists `model_id` but not `effort`: the efforts
-/// the switch accepts for the model, in catalog order.
-pub(crate) fn not_offered(effort: &str, model_id: &str, allowed: &[String]) -> String {
-    format!(
-        "`{effort}` is not an effort of model `{model_id}`; allowed: {}",
-        allowed.join(", ")
-    )
+/// Whether `effort` (from [`normalize_live_effort`]) passes for every vendor and model.
+pub(crate) fn is_fixed_effort(effort: &str) -> bool {
+    LIVE_SWITCH_EFFORTS.contains(&effort)
 }
 
-/// The catalog's id and effort ids for `model`, when the catalog lists it. A trailing
-/// context-window tag (`[1m]`) is not part of the catalog id. An exact id match comes first,
-/// then an ASCII case-insensitive one.
+/// The refusal from before for an effort outside [`LIVE_SWITCH_EFFORTS`], with the field name.
+pub(crate) fn fixed_refusal() -> String {
+    validate_thinking_level("").unwrap_err()
+}
+
+/// Check `effort` (from [`normalize_live_effort`]) as the effort of `model` on `vendor` (see the
+/// module documentation). `Err` is the whole message for the operator, with the field name.
+pub(crate) fn check_live_effort(
+    catalogs: &CatalogCache,
+    vendor: &str,
+    model: &str,
+    effort: &str,
+) -> Result<(), String> {
+    if is_fixed_effort(effort) {
+        return Ok(());
+    }
+    let Some(adapter) = fl_wire::vendor_adapter::lookup_vendor_cli_adapter(vendor) else {
+        return Err(fixed_refusal());
+    };
+    let Some((model_id, listed)) = listed_efforts(catalogs, vendor, model) else {
+        return Err(fixed_refusal());
+    };
+    let applies = |id: &str| adapter.check_thinking_level(Some(model), id).is_ok();
+    if listed.iter().any(|id| id == effort) && applies(effort) {
+        return Ok(());
+    }
+    let mut allowed: Vec<String> = Vec::new();
+    let candidates = listed
+        .into_iter()
+        .filter(|id| applies(id))
+        .chain(LIVE_SWITCH_EFFORTS.map(String::from));
+    for id in candidates {
+        if !allowed.contains(&id) {
+            allowed.push(id);
+        }
+    }
+    Err(format!(
+        "thinking_level `{effort}` is not an effort of model `{model_id}`; allowed: {}",
+        allowed.join(", ")
+    ))
+}
+
+/// The catalog id of `model` and its effort ids (ASCII lowercase), when `vendor`'s catalog lists
+/// the model: the cached answer when there is one, else the adapter's built-in catalog.
+fn listed_efforts(
+    catalogs: &CatalogCache,
+    vendor: &str,
+    model: &str,
+) -> Option<(String, Vec<String>)> {
+    match catalogs.peek(vendor, |catalog| model_efforts(catalog, model)) {
+        Some(found) => found,
+        None => crate::vendors_api::built_in_catalog(vendor)
+            .and_then(|catalog| model_efforts(&catalog, model)),
+    }
+}
+
+/// The catalog's id and effort ids (ASCII lowercase) for `model`, when the catalog lists it. A
+/// trailing context-window tag (`[1m]`) is not part of the catalog id. An exact id match comes
+/// first, then an ASCII case-insensitive one.
 fn model_efforts(catalog: &VendorCatalog, model: &str) -> Option<(String, Vec<String>)> {
     let model = model.trim();
     let base = fl_wire::vendor_adapter::split_window_tag(model).map_or(model, |(base, _)| base);
@@ -147,7 +132,11 @@ fn model_efforts(catalog: &VendorCatalog, model: &str) -> Option<(String, Vec<St
     })?;
     Some((
         found.id.clone(),
-        found.efforts.iter().map(|e| e.id.clone()).collect(),
+        found
+            .efforts
+            .iter()
+            .map(|e| e.id.to_ascii_lowercase())
+            .collect(),
     ))
 }
 
@@ -181,14 +170,6 @@ pub(crate) fn test_catalog(models: &[(&str, &[&str])]) -> VendorCatalog {
     };
     catalog.validate().expect("a valid test catalog");
     catalog
-}
-
-/// A cache that holds `test_catalog(models)` for `vendor`.
-#[cfg(test)]
-pub(crate) fn test_cache(vendor: &str, models: &[(&str, &[&str])]) -> CatalogCache {
-    let cache = CatalogCache::default();
-    cache.seed(vendor, test_catalog(models), crate::vendors_api::At::now());
-    cache
 }
 
 #[cfg(test)]

@@ -112,21 +112,26 @@ The Hub keeps the last good answer for each vendor and returns it at once:
 The adapter reads the Hub's home: `home_override`, or else `$HOME`. A Hub with a home
 override gives the adapter no environment variables.
 
-The Hub uses the catalog to check an effort (`thinking_level`). In this phase the catalog
-only widens what the Hub accepts: an effort that the Hub accepted before still passes, and the
-refusals still come from the vendor's CLI adapter. First, the Hub trims the effort and makes it
-lowercase; a value that is not a plain token is refused. At spin-up and remodel, the Hub
-accepts the effort when its cache has a good answer for the vendor that lists the model with
-that effort, or when the vendor's CLI adapter accepts the effort. When both refuse it, the
-error is the adapter's message, as before. A vendor with no CLI adapter takes no effort at
-spin-up and remodel. Spin-up and remodel store the effort in lowercase. The live model switch
-also accepts `low`, `medium` and `high` for every vendor and model, as before, until the
-FerroDeck menus come from the catalog. Its error lists the efforts of the model when the
-catalog lists the model. The live switch keeps the effort for a route with no CLI adapter (for
-example a webhook), because it only records the effort. The check only reads the cache. It
-does not call an adapter and does not wait. The cache fills when a client reads
-`GET /api/v1/vendors/{id}/catalog`. The restore after a failed remodel uses the same check
-as spin-up, so a session that started on an effort that only the catalog lists comes back too.
+The live model switch (`POST /api/v1/sessions/{id}/model`) uses the catalog to check an
+effort (`thinking_level`). First, the Hub trims the effort and makes it lowercase. The switch
+accepts the effort when one of these conditions is true:
+
+* The effort is `low`, `medium` or `high`. This is the rule from before, for every vendor and
+  model.
+* The vendor's catalog lists the model with that effort, and the vendor's CLI adapter also
+  accepts the effort. Thus the catalog cannot add an effort that the launch drops or refuses
+  (for example, a Muse tier that the CLI does not apply).
+
+A different effort, or a value that is not a plain token, gets a 400. When the catalog lists the
+model, the error lists the efforts that the switch accepts for it. Otherwise the error is the
+text from before. A route with no CLI adapter (for example a webhook) accepts only `low`,
+`medium` and `high`, as before. The catalog is the last good answer in the Hub's cache. When
+the cache has no answer, it is the adapter's built-in catalog (no I/O; a panic means no
+catalog). The check does not call the adapter's `catalog()` and does not wait. The model id
+matches without a context-window tag (`[1m]`) and in any case.
+
+In this phase, spin-up, remodel and the restore after a failed remodel do not change: only the
+vendor's CLI adapter checks the effort there.
 
 An adapter that reads a vendor cache file (for example Grok's `~/.grok/models_cache.json`)
 uses one reader with these rules:

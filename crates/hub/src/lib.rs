@@ -8335,9 +8335,7 @@ mod tests {
             json!({ "model": "esc\u{1b}[0m" }),
             json!({ "model": too_long }),
             json!({ "model": 5 }),
-            // Not a plain token. A webhook route has no CLI adapter, so a plain token such as
-            // `extreme` is kept as an override (see `crate::effort_check`).
-            json!({ "model": "ok", "thinking_level": "--extreme" }),
+            json!({ "model": "ok", "thinking_level": "extreme" }),
             json!({ "model": "ok", "thinking_level": "" }),
             json!({ "model": "ok", "thinking_level": 3 }),
         ] {
@@ -8553,174 +8551,323 @@ mod tests {
         assert_ne!(ada["thinking_level"], "high");
     }
 
-    /// The live switch of `persona`'s session with deliveries that all succeed: the status, the
-    /// commands typed into the pane, and the error text.
-    fn switch_effort(
-        state: &HubState,
-        persona: &str,
-        model: &str,
-        effort: &str,
-    ) -> (u16, Vec<String>, String) {
-        let req = HttpRequest::new("POST", format!("/api/v1/sessions/{persona}/model"))
-            .with_json_body(&json!({"model": model, "thinking_level": effort}));
-        let authority = auth::HubAuthority::Owner {
-            login: "owner".into(),
-        };
-        let mut commands = Vec::new();
-        let response = crate::api::handle_post_session_model_with(
+    // ---- #635 P5: the live switch takes catalog efforts that the CLI adapter accepts ------
+
+    /// A catalog adapter for the live-switch effort tests: `built_in()` returns `built_in` (or
+    /// panics), and `catalog()` only counts its calls (the check must never make one).
+    struct EffortCatalog {
+        id: &'static str,
+        built_in: Option<fl_core::vendor_adapter::VendorCatalog>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl std::fmt::Debug for EffortCatalog {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.id)
+        }
+    }
+
+    impl fl_core::vendor_adapter::Adapter for EffortCatalog {
+        fn vendor_id(&self) -> &'static str {
+            self.id
+        }
+    }
+
+    impl fl_core::vendor_adapter::Catalog for EffortCatalog {
+        fn descriptor(&self) -> fl_core::vendor_adapter::AdapterDescriptor {
+            fl_core::vendor_adapter::AdapterDescriptor {
+                label: "Fake".into(),
+                colour: fl_core::vendor_adapter::ColourToken::Teal,
+            }
+        }
+
+        fn built_in(&self) -> fl_core::vendor_adapter::VendorCatalog {
+            self.built_in.clone().expect("fake built_in panic")
+        }
+
+        fn catalog(
+            &self,
+            _cx: &fl_core::vendor_adapter::CatalogContext<'_>,
+        ) -> Result<fl_core::vendor_adapter::VendorCatalog, fl_core::VendorAdapterError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.built_in.clone().unwrap())
+        }
+    }
+
+    impl EffortCatalog {
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A fake catalog adapter for `id` whose built-in catalog lists `models` (`None`: panics).
+    fn effort_catalog(id: &'static str, models: Option<&[(&str, &[&str])]>) -> Arc<EffortCatalog> {
+        Arc::new(EffortCatalog {
+            id,
+            built_in: models.map(crate::effort_check::test_catalog),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Puts `adapter` in this thread's catalog registry until dropped.
+    struct EffortRegistry;
+
+    fn install_effort_catalog(adapter: &Arc<EffortCatalog>) -> EffortRegistry {
+        let mut registry = fl_core::vendor_adapter::CatalogRegistry::default();
+        registry.register(Arc::clone(adapter) as Arc<dyn fl_core::vendor_adapter::Catalog>);
+        crate::vendors_api::TEST_CATALOG_REGISTRY.with(|slot| *slot.borrow_mut() = Some(registry));
+        EffortRegistry
+    }
+
+    impl Drop for EffortRegistry {
+        fn drop(&mut self) {
+            crate::vendors_api::TEST_CATALOG_REGISTRY.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Spin up `persona` on `vendor` (a hosted record the live switch finds by `vendor:persona`).
+    fn spun_on(state: &HubState, vendor: &str, persona: &str) {
+        let mut body = spin_up_body(persona);
+        body["vendor"] = json!(vendor);
+        let resp = spin_up(state, &body);
+        assert_eq!(resp.status, 200, "{vendor}: {}", error_text(&resp));
+    }
+
+    /// `POST /api/v1/sessions/{session}/model` through the real handler: the status, and the
+    /// stored effort (200) or the error text.
+    fn switch_effort(state: &HubState, session: &str, model: &str, effort: &str) -> (u16, String) {
+        let resp = call(
             state,
-            &authority,
-            persona,
-            &req,
-            lifecycle::set_hosted_session_model,
-            |_, command| {
-                commands.push(command.to_string());
-                Ok(())
-            },
+            "POST",
+            &format!("/api/v1/sessions/{session}/model"),
+            OWNER,
+            &json!({"model": model, "thinking_level": effort}),
         );
-        let error = if response.status == 200 {
-            String::new()
+        if resp.status == 200 {
+            let body = resp.json_value().unwrap();
+            let level = body["thinking_level"].as_str().unwrap_or_default();
+            (200, level.to_string())
         } else {
-            error_text(&response)
-        };
-        (response.status, commands, error)
+            (resp.status, error_text(&resp))
+        }
+    }
+
+    const OLD_EFFORT_REFUSAL: &str = "thinking_level must be one of low, medium, high";
+
+    #[test]
+    fn live_switch_takes_an_effort_the_cached_catalog_lists_and_the_cli_adapter_accepts() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        spun_on(&state, "claude", "test-635-cached");
+        let session = "claude:test-635-cached";
+        // The built-in catalog lists another model: a cached answer decides alone.
+        let fake = effort_catalog("claude", Some(&[("built-in-model", &["xhigh"])]));
+        let _registry = install_effort_catalog(&fake);
+        state.vendor_catalogs.seed(
+            "claude",
+            crate::effort_check::test_catalog(&[(
+                "cached-model",
+                &["low", "medium", "high", "XHigh"],
+            )]),
+            crate::vendors_api::At::now(),
+        );
+        for model in ["cached-model", "Cached-Model[1m]"] {
+            for effort in ["xhigh", " XHIGH "] {
+                assert_eq!(
+                    switch_effort(&state, session, model, effort),
+                    (200, "xhigh".to_string()),
+                    "{model} {effort:?}"
+                );
+            }
+        }
+        assert_eq!(
+            switch_effort(&state, session, "cached-model", "max"),
+            (
+                400,
+                "thinking_level `max` is not an effort of model `cached-model`; allowed: low, medium, high, xhigh"
+                    .to_string()
+            )
+        );
+        // Not listed in the cached answer (only in the built-in one), or not listed at all.
+        for model in ["built-in-model", "custom-model"] {
+            assert_eq!(
+                switch_effort(&state, session, model, "xhigh"),
+                (400, OLD_EFFORT_REFUSAL.to_string()),
+                "{model}"
+            );
+        }
+        assert_eq!(fake.calls(), 0);
     }
 
     #[test]
-    fn live_effort_switch_adds_the_cached_catalog_and_the_cli_adapter() {
-        use fl_wire::identity::VendorRoute;
+    fn live_switch_uses_the_built_in_catalog_while_nothing_is_cached() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
-        install_route(
-            tmp.path(),
-            "ada",
-            VendorRoute::Claude {
-                pid: 0,
-                session_id: "cs-ada".into(),
-                socket_path: tmp.path().join("missing"),
-                key_path: Some(tmp.path().join("missing")),
-            },
-        );
-        // No cached catalog: this CLI adapter accepts any plain token. Before, `xhigh` and `max`
-        // were a 400.
-        for effort in ["xhigh", "MAX"] {
-            let (status, commands, error) = switch_effort(&state, "ada", "narrow", effort);
-            assert_eq!(status, 200, "{effort}: {error}");
-            let lower = effort.to_ascii_lowercase();
-            assert_eq!(
-                commands,
-                ["/model narrow".to_string(), format!("/effort {lower}")]
-            );
-            let chosen = state.session_model_override("cs-ada").unwrap();
-            assert_eq!(chosen.thinking_level.as_deref(), Some(lower.as_str()));
-        }
-        // A cached catalog that lists fewer efforts for the model refuses nothing the adapter
-        // accepts.
-        state.vendor_catalogs.seed(
+        spun_on(&state, "claude", "test-635-builtin");
+        let fake = effort_catalog(
             "claude",
-            crate::effort_check::test_catalog(&[
-                ("wide", &["low", "medium", "high", "xhigh", "max"]),
-                ("narrow", &["low", "medium", "high"]),
-            ]),
+            Some(&[("built-in-model", &["low", "medium", "high", "xhigh"])]),
+        );
+        let _registry = install_effort_catalog(&fake);
+        let session = "claude:test-635-builtin";
+        assert_eq!(
+            switch_effort(&state, session, "built-in-model", "xhigh"),
+            (200, "xhigh".to_string())
+        );
+        // A token that main refused is still refused, short or long.
+        assert_eq!(
+            switch_effort(&state, session, "built-in-model", "banana"),
+            (
+                400,
+                "thinking_level `banana` is not an effort of model `built-in-model`; allowed: low, medium, high, xhigh"
+                    .to_string()
+            )
+        );
+        for effort in [
+            "banana",
+            "x".repeat(40).as_str(),
+            "x".repeat(65).as_str(),
+            "-x",
+        ] {
+            assert_eq!(
+                switch_effort(&state, session, "custom-model", effort),
+                (400, OLD_EFFORT_REFUSAL.to_string()),
+                "{effort}"
+            );
+        }
+        // The built-in catalog does not fill the cache, and no adapter call ran.
+        assert!(state.vendor_catalogs.peek("claude", |_| ()).is_none());
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[test]
+    fn live_switch_refuses_a_catalog_effort_that_the_cli_adapter_refuses() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        spun_on(&state, "muse", "test-635-muse");
+        let session = "muse:test-635-muse";
+        // The catalog keeps a tier that the CLI adapter (and so the launch) does not apply.
+        let fake = effort_catalog(
+            "muse",
+            Some(&[(
+                "muse-model",
+                &["low", "medium", "high", "xhigh", "experimental"],
+            )]),
+        );
+        let _registry = install_effort_catalog(&fake);
+        assert_eq!(
+            switch_effort(&state, session, "muse-model", "experimental"),
+            (
+                400,
+                "thinking_level `experimental` is not an effort of model `muse-model`; allowed: low, medium, high, xhigh"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            switch_effort(&state, session, "muse-model", "xhigh"),
+            (200, "xhigh".to_string())
+        );
+        // The same with the catalog cached.
+        state.vendor_catalogs.seed(
+            "muse",
+            crate::effort_check::test_catalog(&[("muse-model", &["experimental"])]),
             crate::vendors_api::At::now(),
         );
-        for model in ["wide", "narrow", "custom-model"] {
-            let (status, commands, error) = switch_effort(&state, "ada", model, "xhigh");
-            assert_eq!(status, 200, "{model}: {error}");
+        let (status, _) = switch_effort(&state, session, "muse-model", "experimental");
+        assert_eq!(status, 400);
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[test]
+    fn live_switch_takes_low_medium_high_for_every_vendor_as_before() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let vendors = [
+            "claude",
+            "codex",
+            "muse",
+            "grok",
+            "lemonade",
+            "ollama",
+            "antigravity",
+        ];
+        for vendor in vendors {
+            spun_on(&state, vendor, &format!("test-635-{vendor}"));
+            // A catalog that lists the model with no effort refuses none of the three.
+            state.vendor_catalogs.seed(
+                vendor,
+                crate::effort_check::test_catalog(&[("flat", &[])]),
+                crate::vendors_api::At::now(),
+            );
+            for model in ["flat", "custom-model"] {
+                for effort in ["low", "Medium", " HIGH "] {
+                    assert_eq!(
+                        switch_effort(
+                            &state,
+                            &format!("{vendor}:test-635-{vendor}"),
+                            model,
+                            effort
+                        ),
+                        (200, effort.trim().to_ascii_lowercase()),
+                        "{vendor} {model} {effort}"
+                    );
+                }
+            }
+        }
+        // An unknown session: the three are a 404, anything else the 400 from before.
+        let (status, _) = switch_effort(&state, "nobody", "flat", "high");
+        assert_eq!(status, 404);
+        for effort in ["xhigh", "banana", "x y"] {
             assert_eq!(
-                commands,
-                [format!("/model {model}"), "/effort xhigh".to_string()]
+                switch_effort(&state, "nobody", "flat", effort),
+                (400, OLD_EFFORT_REFUSAL.to_string()),
+                "{effort}"
             );
         }
+    }
 
-        // A route with no CLI adapter keeps any plain token as an override, as it kept
-        // `low`, `medium` and `high` before; a token that is not plain is still a 400.
+    #[test]
+    fn live_switch_on_a_webhook_route_keeps_the_old_list() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
         install_route(
             tmp.path(),
             "felicia",
             webhook_route(&tmp.path().join("felicia.sock")),
         );
-        let (status, _, error) = switch_effort(&state, "felicia", "m", "XHIGH");
-        assert_eq!(status, 200, "{error}");
-        let (status, _, error) = switch_effort(&state, "felicia", "m", "x y");
-        assert_eq!(status, 400);
-        assert_eq!(
-            error,
-            "thinking_level must be letters, digits, '.', '_' or '-' (at most 64 characters)"
-        );
-    }
-
-    /// The live switch still accepts every effort it accepted before the catalog check, also
-    /// where the vendor's CLI adapter and a cached catalog both refuse it; the catalog adds the
-    /// efforts it lists; an effort that the catalog, the adapter and the old list all refuse is
-    /// a 400 before anything is saved.
-    #[test]
-    fn live_effort_switch_keeps_the_old_list_and_adds_the_catalog() {
-        let tmp = TempDir::new().unwrap();
-        let state = test_hub_state(&tmp);
-        let switch = |vendor: &str, persona: &str, model: &str, effort: &str| {
-            let resp = call(
-                &state,
-                "POST",
-                &format!("/api/v1/sessions/{vendor}:{persona}/model"),
-                OWNER,
-                &json!({"model": model, "thinking_level": effort}),
-            );
-            (resp.status, error_text(&resp))
-        };
-        // These CLI adapters take no effort. Each catalog lists `flat` with none, `wide` with
-        // five.
-        for (vendor, persona) in [
-            ("grok", "test-635-grok"),
-            ("lemonade", "test-635-lemonade"),
-            ("ollama", "test-635-ollama"),
-        ] {
-            let mut body = spin_up_body(persona);
-            body["vendor"] = json!(vendor);
-            let resp = spin_up(&state, &body);
-            assert_eq!(resp.status, 200, "{vendor}: {}", error_text(&resp));
-            state.vendor_catalogs.seed(
-                vendor,
-                crate::effort_check::test_catalog(&[
-                    ("flat", &[]),
-                    ("wide", &["low", "medium", "high", "xhigh", "max"]),
-                ]),
-                crate::vendors_api::At::now(),
-            );
-            for model in ["flat", "custom-model"] {
-                let (status, error) = switch(vendor, persona, model, "high");
-                assert_eq!(status, 200, "{vendor} {model}: {error}");
-            }
-            for effort in ["xhigh", "max"] {
-                let (status, error) = switch(vendor, persona, "wide", effort);
-                assert_eq!(status, 200, "{vendor} {effort}: {error}");
-            }
-            let key = format!("{vendor}:{persona}");
-            let before = state.session_model_override(&key);
-            let (status, error) = switch(vendor, persona, "flat", "xhigh");
-            assert_eq!(status, 400, "{vendor}");
-            assert_eq!(
-                error,
-                "thinking_level `xhigh` is not an effort of model `flat`; allowed: low, medium, high"
-            );
-            let (status, error) = switch(vendor, persona, "custom-model", "xhigh");
-            assert_eq!(status, 400, "{vendor}");
-            assert_eq!(error, "thinking_level must be one of low, medium, high");
-            assert_eq!(state.session_model_override(&key), before, "{vendor}");
-        }
-
-        // A model that its CLI adapter runs at `medium` only, in a catalog that lists `medium`
-        // only: `low` still passes, as before.
-        let mut body = spin_up_body("test-635-agy");
-        body["vendor"] = json!("antigravity");
-        assert_eq!(spin_up(&state, &body).status, 200);
+        // Even a catalog for the route's vendor id that lists the effort does not widen it.
+        let fake = effort_catalog("webhook", Some(&[("m", &["low", "xhigh"])]));
+        let _registry = install_effort_catalog(&fake);
         state.vendor_catalogs.seed(
-            "antigravity",
-            crate::effort_check::test_catalog(&[("gpt-oss-120b", &["medium"])]),
+            "webhook",
+            crate::effort_check::test_catalog(&[("m", &["low", "xhigh"])]),
             crate::vendors_api::At::now(),
         );
-        let (status, error) = switch("antigravity", "test-635-agy", "gpt-oss-120b", "low");
-        assert_eq!(status, 200, "{error}");
+        assert_eq!(
+            switch_effort(&state, "felicia", "m", "XHIGH"),
+            (400, OLD_EFFORT_REFUSAL.to_string())
+        );
+        assert_eq!(switch_effort(&state, "felicia", "m", "High").0, 200);
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[test]
+    fn live_switch_with_a_panicking_built_in_catalog_keeps_the_old_list() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        spun_on(&state, "claude", "test-635-panic");
+        let session = "claude:test-635-panic";
+        let fake = effort_catalog("claude", None);
+        let _registry = install_effort_catalog(&fake);
+        assert_eq!(
+            switch_effort(&state, session, "any-model", "xhigh"),
+            (400, OLD_EFFORT_REFUSAL.to_string())
+        );
+        assert_eq!(
+            switch_effort(&state, session, "any-model", "high"),
+            (200, "high".to_string())
+        );
+        assert_eq!(fake.calls(), 0);
     }
 
     #[test]
