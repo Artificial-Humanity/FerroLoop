@@ -11,6 +11,7 @@ pub mod codex;
 mod codex_catalog;
 mod doctor;
 mod grok;
+mod local;
 mod muse;
 mod muse_catalog;
 
@@ -48,6 +49,7 @@ pub fn default_catalog_registry() -> CatalogRegistry {
     registry.register(Arc::new(antigravity::AntigravityCatalogAdapter));
     registry.register(Arc::new(claude::ClaudeHostAdapter::new()));
     registry.register(Arc::new(grok::GrokCatalogAdapter));
+    registry.register(Arc::new(local::LocalCatalogAdapter));
     registry
 }
 
