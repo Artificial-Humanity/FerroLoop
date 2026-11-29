@@ -38,6 +38,13 @@
 //! Catalogs can come from vendor cache files that FerroLoop does not control, so
 //! [`VendorCatalog::validate`] limits their size: [`MAX_MODELS`], [`MAX_EFFORTS_PER_MODEL`],
 //! [`MAX_SELECTABLE_WINDOWS`], [`MAX_ID_BYTES`] and [`MAX_LABEL_BYTES`].
+//!
+//! # Control characters
+//!
+//! Model and effort ids and labels must not contain control characters ([`char::is_control`]:
+//! C0, DEL and C1). FerroDeck shows these strings and the Hub writes them to its log, and a
+//! control character there can change what an operator sees. The errors for these rules do not
+//! repeat the bad string.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -203,6 +210,10 @@ pub enum CatalogError {
     ModelIdTooLong { len: usize },
     #[error("model id `{0}` has leading or trailing whitespace")]
     UntrimmedModelId(String),
+    #[error("a model id contains a control character")]
+    ControlCharacterInModelId,
+    #[error("model `{model}` has a label that contains a control character")]
+    ControlCharacterInModelLabel { model: String },
     #[error("model `{model}` has a label {len} bytes long; the limit is {MAX_LABEL_BYTES}")]
     ModelLabelTooLong { model: String, len: usize },
     #[error("model `{0}` is listed more than once")]
@@ -217,6 +228,10 @@ pub enum CatalogError {
     EffortIdTooLong { model: String, len: usize },
     #[error("model `{model}` has effort id `{effort}` with leading or trailing whitespace")]
     UntrimmedEffortId { model: String, effort: String },
+    #[error("model `{model}` has an effort id that contains a control character")]
+    ControlCharacterInEffortId { model: String },
+    #[error("model `{model}` has effort `{effort}` with a label that contains a control character")]
+    ControlCharacterInEffortLabel { model: String, effort: String },
     #[error(
         "model `{model}` has effort `{effort}` with a label {len} bytes long; the limit is \
          {MAX_LABEL_BYTES}"
@@ -259,7 +274,8 @@ pub enum CatalogError {
 
 impl VendorCatalog {
     /// Check the invariants that the Hub and FerroDeck rely on: model ids are nonempty, have
-    /// no leading or trailing whitespace and are unique, at most one model is the default, each
+    /// no leading or trailing whitespace and are unique, ids and labels of models and efforts
+    /// have no control characters, at most one model is the default, each
     /// model's effort ids obey the same id rules, `default_effort` is one of `efforts`,
     /// `effort_required` implies some efforts, context windows are nonzero, at or below
     /// [`MAX_JSON_SAFE_INTEGER`] and `selectable_windows` has no repeats, a model with both a
@@ -293,6 +309,9 @@ impl VendorCatalog {
             }
             if model.id.trim() != model.id {
                 return Err(CatalogError::UntrimmedModelId(model.id.clone()));
+            }
+            if has_control(&model.id) {
+                return Err(CatalogError::ControlCharacterInModelId);
             }
             if !model_ids.insert(model.id.as_str()) {
                 return Err(CatalogError::DuplicateModelId(model.id.clone()));
@@ -332,6 +351,9 @@ impl ModelOption {
                 len: label.len(),
             });
         }
+        if self.label.as_deref().is_some_and(has_control) {
+            return Err(CatalogError::ControlCharacterInModelLabel { model: model() });
+        }
         if self.efforts.len() > MAX_EFFORTS_PER_MODEL {
             return Err(CatalogError::TooManyEfforts {
                 model: model(),
@@ -355,6 +377,9 @@ impl ModelOption {
                     effort: effort.id.clone(),
                 });
             }
+            if has_control(&effort.id) {
+                return Err(CatalogError::ControlCharacterInEffortId { model: model() });
+            }
             if !effort_ids.insert(effort.id.as_str()) {
                 return Err(CatalogError::DuplicateEffortId {
                     model: model(),
@@ -368,6 +393,12 @@ impl ModelOption {
                     model: model(),
                     effort: effort.id.clone(),
                     len: label.len(),
+                });
+            }
+            if effort.label.as_deref().is_some_and(has_control) {
+                return Err(CatalogError::ControlCharacterInEffortLabel {
+                    model: model(),
+                    effort: effort.id.clone(),
                 });
             }
         }
@@ -422,6 +453,11 @@ impl ModelOption {
         }
         Ok(())
     }
+}
+
+/// Whether `text` contains a control character ([`char::is_control`]).
+fn has_control(text: &str) -> bool {
+    text.chars().any(char::is_control)
 }
 
 impl Provenance {

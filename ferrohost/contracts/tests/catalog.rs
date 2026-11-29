@@ -407,6 +407,57 @@ fn validate_rejects_bad_model_ids() {
     assert_eq!(value.validate(), Ok(()));
 }
 
+/// Control characters (C0, DEL and C1) are refused in model and effort ids and labels, and the
+/// error does not repeat the string. Other non-ASCII text is allowed.
+#[test]
+fn validate_rejects_control_characters() {
+    for bad in [
+        "quill\u{0}small",
+        "quill\u{1b}[31msmall",
+        "quill\u{7f}",
+        "quill\u{9b}small",
+        "a\tb",
+    ] {
+        assert_eq!(
+            invalid(|c| c.models[1].id = bad.into()),
+            CatalogError::ControlCharacterInModelId,
+            "{bad:?}"
+        );
+        assert_eq!(
+            invalid(|c| c.models[1].label = Some(bad.into())),
+            CatalogError::ControlCharacterInModelLabel {
+                model: "quill-small".into()
+            },
+            "{bad:?}"
+        );
+        assert_eq!(
+            invalid(|c| c.models[0].efforts[1].id = bad.into()),
+            CatalogError::ControlCharacterInEffortId {
+                model: "quill-large".into()
+            },
+            "{bad:?}"
+        );
+        assert_eq!(
+            invalid(|c| c.models[0].efforts[1].label = Some(bad.into())),
+            CatalogError::ControlCharacterInEffortLabel {
+                model: "quill-large".into(),
+                effort: "high".into()
+            },
+            "{bad:?}"
+        );
+    }
+    assert!(
+        !CatalogError::ControlCharacterInModelId
+            .to_string()
+            .contains('\u{1b}')
+    );
+    let mut value = catalog();
+    value.models[1].id = "quill-petite-é".into();
+    value.models[1].label = Some("Quill «Petite» 小".into());
+    value.models[0].efforts[1].label = Some("High — default".into());
+    assert_eq!(value.validate(), Ok(()));
+}
+
 #[test]
 fn validate_rejects_two_default_models() {
     assert_eq!(
