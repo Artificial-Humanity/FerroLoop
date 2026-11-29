@@ -67,6 +67,12 @@ The Hub keeps the last good answer for each vendor and returns it at once:
 * When the answer is past its maximum age, the Hub calls the adapter in the background.
   A provenance with no `max_age_ms` does not expire. An `observed_at_ms` that is later than
   the Hub clock counts as expired.
+* Some answers come from a cache file that the vendor's own tools write. These answers have
+  `models_source.source` set to `cache`. The vendor can write the file again at any time. Thus
+  the Hub reads these answers again in the background about every 30 seconds. The Hub does not
+  mark them `stale` because of their age. The request does not wait for this read.
+* The Hub does not read a `built_in` answer again on this rule. A `live` answer is read again
+  only when it is past its maximum age.
 * With no answer yet, a request waits 1 second at most. Then it gets the built-in catalog
   with `stale: true`, and the call continues.
 * The Hub runs one adapter call at a time for each vendor, on its own thread.

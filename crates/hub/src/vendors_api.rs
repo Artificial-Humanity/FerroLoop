@@ -22,6 +22,11 @@
 //!
 //! * A request gets the last good answer at once. When that answer is past its maximum age, a
 //!   background refresh starts and the answer is `stale`.
+//! * An answer whose `models_source` is [`CatalogSource::Cache`] was read from a file that the
+//!   vendor's own tools write, and they can write it again at any time. So the Hub reads it again
+//!   in the background each [`MIN_REFRESH_INTERVAL`], also when it has not expired, and does not
+//!   mark it `stale` for this. See [`rereads`]. `BuiltIn` answers never re-read for this rule,
+//!   and `Live` answers re-read only when they expire.
 //! * With no answer yet, a request waits at most [`REQUEST_WAIT`] for the adapter. After that it
 //!   gets the adapter's built-in catalog with `stale: true`, and the refresh continues.
 //! * One adapter call at a time for each vendor (single flight). Adapter calls run on their own
@@ -57,7 +62,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use fl_core::VendorAdapterError;
 use fl_core::vendor_adapter::{
-    Catalog, CatalogContext, CatalogError, CatalogRegistry, MAX_ID_BYTES, Provenance, VendorCatalog,
+    Catalog, CatalogContext, CatalogError, CatalogRegistry, CatalogSource, MAX_ID_BYTES,
+    Provenance, VendorCatalog,
 };
 use serde_json::{Value, json};
 
@@ -448,11 +454,23 @@ impl Entry {
             None => true,
             Some(_) if self.failure.is_some() => true,
             Some((catalog, fetched)) => {
-                expired(catalog, *fetched, at)
+                (expired(catalog, *fetched, at) || rereads(catalog))
                     && at.mono.saturating_duration_since(fetched.mono) >= MIN_REFRESH_INTERVAL
             }
         }
     }
+}
+
+/// The Hub reads this answer again each [`MIN_REFRESH_INTERVAL`], also before it expires: its
+/// model list came from a vendor's cache file ([`CatalogSource::Cache`]). The vendor's tools can
+/// rewrite that file at any time, and the file's age does not tell whether it is current, so an
+/// adapter cannot give it a useful `max_age`. The re-read does not make the answer `stale`.
+///
+/// Only `models_source` counts: the model list is what a vendor's cache file holds, and it is
+/// what changes when the vendor rewrites the file. A `permission_source` of `Cache` alone does
+/// not cause re-reads.
+fn rereads(catalog: &VendorCatalog) -> bool {
+    catalog.models_source.source == CatalogSource::Cache
 }
 
 /// A list is past its maximum age. A list with no observation time ages from the call that
