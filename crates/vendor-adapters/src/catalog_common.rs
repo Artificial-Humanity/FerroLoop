@@ -73,13 +73,17 @@ pub(crate) fn file_provenance(meta: &Metadata, max_age: Option<Duration>) -> Pro
 
 /// Read the vendor cache file at `rel_path` under [`CatalogContext::home`].
 ///
-/// * `Ok(None)` when the context has no home or the file does not exist.
+/// * `Ok(None)` when the context has no home, the file does not exist, or a parent of the file
+///   is not a directory (for example `~/.grok` is a regular file), as the Hub's discovery
+///   falls back to its default list in those cases.
 /// * `Err(Transport)` when the deadline has passed or the file cannot be read.
 /// * `Err(InvalidConfig)` when the path is not a regular file or is larger than
 ///   [`MAX_CACHE_FILE_BYTES`].
 ///
-/// `rel_path` must be relative and must not leave the home directory (no `..`, no root); the
-/// caller passes a constant. Error messages name `rel_path`, never the home directory.
+/// `rel_path` must be lexically under the home directory: relative, with no `..` and no root
+/// or prefix components; the caller passes a constant. The check is lexical only: symlinks in
+/// the path are followed, as the Hub's discovery does. Error messages name `rel_path`, never
+/// the home directory.
 pub(crate) fn read_cache_file(
     cx: &CatalogContext<'_>,
     vendor: &str,
@@ -118,7 +122,11 @@ pub(crate) fn read_cache_file(
                 reason: format!("`~/{rel_path}` is not a regular file"),
             });
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        // ENOTDIR (a parent is a regular file) counts as missing. Windows reports that case as
+        // ERROR_PATH_NOT_FOUND, which is already `NotFound`.
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
         Err(error) => return Err(io_error(error)),
     }
     let file = open_nonblocking(&path).map_err(io_error)?;
@@ -245,6 +253,21 @@ mod tests {
             read_cache_file(&cx, "x", ".x/cache.json"),
             Err(VendorAdapterError::InvalidConfig { .. })
         ));
+    }
+
+    /// A parent that is a regular file (`~/.y` is a file, not a directory) reads as a missing
+    /// cache, as the Hub's discovery treats it.
+    #[test]
+    fn read_cache_file_under_a_regular_file_is_none() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".y"), b"not a directory").unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
+        let cx = CatalogContext::new(Some(home.path()), &no_env, far);
+        assert!(
+            read_cache_file(&cx, "y", ".y/cache.json")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

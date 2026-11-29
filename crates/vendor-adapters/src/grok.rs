@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::path::Path;
 
@@ -140,6 +142,12 @@ impl Catalog for GrokCatalogAdapter {
     /// order, with `info.context_window` and the sizes in `info.context_windows`. A missing file,
     /// or one that lists no visible model, gives [`Catalog::built_in`]. A file that is not JSON,
     /// has no `models` object, or gives an invalid catalog is an error.
+    ///
+    /// Models keep the cache FILE order, the "vendor cache order" the owner chose for Codex.
+    /// The Hub's discovery lists them in alphabetical key order today only because
+    /// `serde_json` sorts object keys (the workspace does not enable `preserve_order`). A model
+    /// id that the file repeats is read as discovery reads it: the last entry's data wins (see
+    /// `OrderedEntries`).
     fn catalog(&self, cx: &CatalogContext<'_>) -> Result<VendorCatalog, VendorAdapterError> {
         let vendor = self.vendor_id();
         let Some((bytes, meta)) = read_cache_file(cx, vendor, GROK_MODELS_CACHE)? else {
@@ -232,6 +240,10 @@ struct GrokModelsCache {
 
 /// A JSON object's entries in file order. `serde_json` sorts object keys (the workspace never
 /// enables `preserve_order`), and list order is display order.
+///
+/// A key that the object repeats gives one entry, as a `serde_json` map does: the LAST
+/// occurrence's value, at the position of the FIRST occurrence. So a repeated model id in the
+/// cache is not a duplicate-id error, and the Hub's discovery and the catalog agree on its data.
 struct OrderedEntries(Vec<(String, Value)>);
 
 impl<'de> Deserialize<'de> for OrderedEntries {
@@ -246,9 +258,16 @@ impl<'de> Deserialize<'de> for OrderedEntries {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut entries = Vec::new();
-                while let Some(entry) = map.next_entry::<String, Value>()? {
-                    entries.push(entry);
+                let mut entries: Vec<(String, Value)> = Vec::new();
+                let mut positions: HashMap<String, usize> = HashMap::new();
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    match positions.entry(key) {
+                        Entry::Occupied(seen) => entries[*seen.get()].1 = value,
+                        Entry::Vacant(new) => {
+                            entries.push((new.key().clone(), value));
+                            new.insert(entries.len() - 1);
+                        }
+                    }
                 }
                 Ok(OrderedEntries(entries))
             }

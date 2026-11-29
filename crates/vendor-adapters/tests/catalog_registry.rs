@@ -277,6 +277,44 @@ fn grok_without_a_cache_or_visible_models_is_built_in() {
     assert_eq!(catalog_in("grok", home.path()).unwrap(), grok.built_in());
 }
 
+/// A repeated model id is read as `serde_json` reads a map (and so as the Hub's discovery
+/// does): the last entry's data, at the position where the id first appears.
+#[test]
+fn grok_cache_repeated_model_id_keeps_the_last_entry_at_the_first_position() {
+    let home = tempfile::tempdir().unwrap();
+    write_grok_cache(
+        home.path(),
+        br#"{"models": {
+            "grok-b": {"info": {"context_window": 1000}},
+            "grok-a": {},
+            "grok-b": {"info": {"context_window": 2000, "context_windows": [4000]}},
+            "grok-c": {"info": {"hidden": true}},
+            "grok-c": {}
+        }}"#,
+    );
+    let catalog = catalog_in("grok", home.path()).unwrap();
+    catalog.validate().unwrap();
+    assert_eq!(ids(&catalog), ["grok-b", "grok-a", "grok-c"]);
+    assert_eq!(catalog.models[0].context_window, Some(2000));
+    assert_eq!(catalog.models[0].selectable_windows, [2000, 4000]);
+
+    // A later `hidden: true` hides the id, as the last entry decides.
+    write_grok_cache(
+        home.path(),
+        br#"{"models": {"grok-a": {}, "grok-b": {}, "grok-a": {"info": {"hidden": true}}}}"#,
+    );
+    assert_eq!(ids(&catalog_in("grok", home.path()).unwrap()), ["grok-b"]);
+}
+
+/// `~/.grok` as a regular file reads as a missing cache: the built-in list, as discovery gives.
+#[test]
+fn grok_with_a_grok_file_instead_of_a_directory_is_built_in() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join(".grok"), b"not a directory").unwrap();
+    let grok = adapter("grok");
+    assert_eq!(catalog_in("grok", home.path()).unwrap(), grok.built_in());
+}
+
 #[test]
 fn grok_cache_that_is_not_a_model_list_is_an_error() {
     let home = tempfile::tempdir().unwrap();
