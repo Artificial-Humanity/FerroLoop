@@ -1387,9 +1387,17 @@ fn a_forced_refresh_that_joins_a_quiet_re_read_shows_its_failure() {
     std::thread::scope(|scope| {
         let forced = scope.spawn(|| serve(true));
         // The forced request joins the call in flight: it holds one more reference to it.
-        while Arc::strong_count(&held) == holders {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&held) == holders
+            && !forced.is_finished()
+            && Instant::now() < deadline
+        {
             std::thread::yield_now();
         }
+        assert!(
+            Arc::strong_count(&held) > holders,
+            "the forced request did not join the re-read in flight within 5 s"
+        );
         // A request at the same moment that is not forced is not held, and stays quiet.
         let served = serve(false);
         assert_eq!(model_of(&served), "good");
