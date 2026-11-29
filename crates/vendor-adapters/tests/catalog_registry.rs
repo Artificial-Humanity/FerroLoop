@@ -337,11 +337,13 @@ fn grok_cache_that_is_not_a_model_list_is_an_error() {
     }
 }
 
+/// The limit is 1 MiB, the Hub discovery's `MODEL_FILE_MAX_BYTES`, so the catalog never serves
+/// a cache that discovery cannot read.
 #[test]
 fn grok_cache_larger_than_the_limit_is_an_error() {
     let home = tempfile::tempdir().unwrap();
     let mut contents = br#"{"models": {"grok-4.7": {}}}"#.to_vec();
-    contents.resize(4 * 1024 * 1024 + 1, b' ');
+    contents.resize(1024 * 1024 + 1, b' ');
     write_grok_cache(home.path(), &contents);
     let error = catalog_in("grok", home.path()).unwrap_err();
     assert!(
@@ -349,7 +351,7 @@ fn grok_cache_larger_than_the_limit_is_an_error() {
         "{error:?}"
     );
     // Exactly at the limit is read.
-    contents.truncate(4 * 1024 * 1024);
+    contents.truncate(1024 * 1024);
     write_grok_cache(home.path(), &contents);
     assert_eq!(ids(&catalog_in("grok", home.path()).unwrap()), ["grok-4.7"]);
 }

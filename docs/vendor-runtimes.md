@@ -90,6 +90,22 @@ The Hub keeps the last good answer for each vendor and returns it at once:
 The adapter reads the Hub's home: `home_override`, or else `$HOME`. A Hub with a home
 override gives the adapter no environment variables.
 
+An adapter that reads a vendor cache file (for example Grok's `~/.grok/models_cache.json`)
+uses one reader with these rules:
+
+* The reader never follows a symbolic link as the final part of the path. It refuses the link
+  with the error kind `invalid_config` and a fixed message, so the Hub serves the built-in
+  catalog. This is the Doctor's rule for files that the user owns.
+* A directory on the path can be a link. The directory that holds the file must resolve to a
+  location in the home directory. Thus a `~/.grok` link to another directory in the home is
+  read, and a `~/.grok` link to a location outside the home is refused (`invalid_config`).
+* The reader does not wait on a FIFO and does not read a device or a directory. The path must
+  be a regular file.
+* The limit is 1 MiB, the same limit as the Hub's model discovery (`MODEL_FILE_MAX_BYTES`).
+  A larger file is an `invalid_config` error.
+* Error messages are fixed text with a cause, for example "not valid JSON" or "has the wrong
+  shape". They never contain text from the file.
+
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain
 file paths, so a Peer gets the error `kind` and a fixed message. An unknown vendor gets 404.
