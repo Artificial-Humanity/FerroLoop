@@ -155,30 +155,46 @@ const PRESETS: [PresetSpec; 4] = [
 ];
 
 /// The description of a preset with the `auto` posture, from who approves each action there:
-/// nobody ([`AutoApproval::Native`]), the vendor's automatic reviewer, or the user. It says
-/// that the preset can use the web only when `grants_web`: the compiled plan grants the rule
-/// set's web allow exactly ([`grants_web`]).
-fn auto_description(auto_approval: AutoApproval, grants_web: bool) -> &'static str {
-    match (auto_approval, grants_web) {
-        (AutoApproval::Native, true) => {
-            "Makes changes in the project and can use the web without asking."
+/// nobody ([`AutoApproval::Native`]), the vendor's automatic reviewer, or the user, and from
+/// what the compiled plan grants exactly ([`Grants`]). It says that the preset makes changes in
+/// the project only when the plan grants the workspace-write allow (else the vendor's own
+/// settings decide which changes it can make), and that it can use the web only when the plan
+/// grants the web allow.
+fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
+    let subject = if grants.writes {
+        "Makes changes in the project"
+    } else {
+        "Works in the project"
+    };
+    let web = if grants.web {
+        " and can use the web"
+    } else {
+        ""
+    };
+    let approval = match auto_approval {
+        AutoApproval::Native if grants.writes => " without asking.",
+        AutoApproval::Native => ".",
+        AutoApproval::VendorReviewer => "; an automatic reviewer approves each action.",
+        AutoApproval::AskHuman => "; asks you when the vendor wants approval.",
+    };
+    let settings = match (grants.writes, auto_approval) {
+        (true, _) => "",
+        (false, AutoApproval::Native) => {
+            " The vendor's own settings decide which changes it can make without asking."
         }
-        (AutoApproval::Native, false) => "Makes changes in the project without asking.",
-        (AutoApproval::VendorReviewer, true) => {
-            "Makes changes in the project and can use the web; an automatic reviewer approves \
-             each action."
-        }
-        (AutoApproval::VendorReviewer, false) => {
-            "Makes changes in the project; an automatic reviewer approves each action."
-        }
-        (AutoApproval::AskHuman, true) => {
-            "Makes changes in the project and can use the web; asks you when the vendor wants \
-             approval."
-        }
-        (AutoApproval::AskHuman, false) => {
-            "Makes changes in the project; asks you when the vendor wants approval."
-        }
-    }
+        (false, _) => " The vendor's own settings decide which changes it can make.",
+    };
+    format!("{subject}{web}{approval}{settings}")
+}
+
+/// What a compiled plan grants exactly ([`grants_exactly`]) of the allows that the preset
+/// descriptions claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Grants {
+    /// The rule allow of `fs_write_workspace`.
+    writes: bool,
+    /// The rule allow of `network_web`.
+    web: bool,
 }
 
 /// Whether a vendor can launch a preset's posture, sandbox and rule set, and what the preset's
@@ -194,9 +210,9 @@ enum PresetFit {
         /// [`UnenforcedDefaults::Acknowledge`] when the preset compiles only by acknowledging
         /// canonical defaults that the vendor cannot enforce.
         unenforced_defaults: UnenforcedDefaults,
-        /// Whether the compiled plan grants the rule set's web allow exactly ([`grants_web`]);
-        /// only then does the `auto` description say that the preset can use the web.
-        grants_web: bool,
+        /// Which of the rule set's workspace-write and web allows the compiled plan grants
+        /// exactly; the `auto` description claims only those.
+        grants: Grants,
     },
 }
 
@@ -225,21 +241,28 @@ fn presets_from(
             let PresetFit::Offered {
                 notes,
                 unenforced_defaults,
-                grants_web,
+                grants,
             } = fit(spec.posture, spec.sandbox, spec.rules)
             else {
                 return None;
             };
-            let description = if spec.posture == Posture::Auto {
-                auto_description(auto_approval, grants_web)
+            let (description, notes) = if spec.posture == Posture::Auto {
+                // When the plan does not grant workspace writes, the base text already says the
+                // vendor's settings decide the changes: the workspace-write note would repeat it.
+                let repeated = ungranted_allow_note(Capability::FsWriteWorkspace);
+                let notes = notes
+                    .into_iter()
+                    .filter(|note| grants.writes || *note != repeated)
+                    .collect();
+                (auto_description(auto_approval, grants), notes)
             } else {
-                spec.description
+                (spec.description.to_owned(), notes)
             };
             Some(PermissionPreset {
                 id: spec.id.to_owned(),
                 label: spec.label.to_owned(),
                 description: Some(
-                    std::iter::once(description)
+                    std::iter::once(description.as_str())
                         .chain(notes)
                         .collect::<Vec<_>>()
                         .join(" "),
@@ -396,19 +419,27 @@ fn ungranted_allows(plan: &CompiledPlan) -> Vec<Capability> {
     capabilities
 }
 
-/// Whether `plan` grants a web allow exactly: it has a rule allow on `network_web` and every
-/// receipt line of that allow is exact.
-fn grants_web(plan: &CompiledPlan) -> bool {
+/// Whether `plan` grants an allow of `capability` exactly: it has a rule allow on `capability`
+/// and every receipt line of that allow is exact.
+fn grants_exactly(plan: &CompiledPlan, capability: Capability) -> bool {
     let mut lines = plan
         .receipts
         .iter()
         .filter(|line| {
-            line.subject == ReceiptSubject::Capability(Capability::NetworkWeb)
+            line.subject == ReceiptSubject::Capability(capability)
                 && line.origin == Origin::Rule
                 && line.effect == Some(Effect::Allow)
         })
         .peekable();
     lines.peek().is_some() && lines.all(|line| line.class == ReceiptClass::Exact)
+}
+
+/// What `plan` grants exactly of the allows that the preset descriptions claim.
+fn grants_of(plan: &CompiledPlan) -> Grants {
+    Grants {
+        writes: grants_exactly(plan, Capability::FsWriteWorkspace),
+        web: grants_exactly(plan, Capability::NetworkWeb),
+    }
 }
 
 /// The fixed sentence a preset's description gains for an allow on `capability` that the
@@ -482,8 +513,9 @@ fn compiler_fit(
 /// ([`unenforced_note`]), one for each rule allow the plan does not grant
 /// ([`ungranted_allow_note`]), one for each ask the vendor does not gate ([`ungated_ask_note`],
 /// whatever the acknowledgement), and, for a sandbox-off preset whose sandbox receipt is not
-/// exact, that the vendor's own sandbox can stay on. The fit also carries whether the plan
-/// grants the web exactly ([`grants_web`]), which sets the `auto` description.
+/// exact, that the vendor's own sandbox can stay on. The fit also carries which of the
+/// workspace-write and web allows the plan grants exactly ([`grants_of`]), which sets the
+/// `auto` description.
 fn fit_from(
     compiled: Result<(CompiledPlan, UnenforcedDefaults), CompileRefusal>,
     sandbox: SandboxChoice,
@@ -512,7 +544,7 @@ fn fit_from(
     PresetFit::Offered {
         notes,
         unenforced_defaults,
-        grants_web: grants_web(&plan),
+        grants: grants_of(&plan),
     }
 }
 
@@ -1341,12 +1373,18 @@ mod tests {
         }
     }
 
-    /// A kept preset with at most one note, no acknowledgement and the web granted.
+    /// A plan that grants the workspace writes and the web exactly.
+    const GRANTED: Grants = Grants {
+        writes: true,
+        web: true,
+    };
+
+    /// A kept preset with at most one note, no acknowledgement and every claimed allow granted.
     fn offered(note: Option<&'static str>) -> PresetFit {
         PresetFit::Offered {
             notes: note.into_iter().collect(),
             unenforced_defaults: UnenforcedDefaults::Refuse,
-            grants_web: true,
+            grants: GRANTED,
         }
     }
 
@@ -1528,46 +1566,75 @@ mod tests {
     #[test]
     fn the_auto_preset_description_follows_the_auto_approval() {
         let modes = [mode(Posture::Auto, true)];
-        let describe = |auto_approval, grants_web| {
+        let describe = |auto_approval, writes, web| {
             let fit = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered {
-                notes: Vec::new(),
+                notes: vec![ungranted_allow_note(Capability::FsWriteWorkspace)],
                 unenforced_defaults: UnenforcedDefaults::Refuse,
-                grants_web,
+                grants: Grants { writes, web },
             };
             presets_from(&modes, auto_approval, fit)[0]
                 .description
                 .clone()
                 .unwrap()
         };
+        let write_note = ungranted_allow_note(Capability::FsWriteWorkspace);
         assert_eq!(
-            describe(AutoApproval::Native, true),
-            "Makes changes in the project and can use the web without asking."
+            describe(AutoApproval::Native, true, true),
+            format!(
+                "Makes changes in the project and can use the web without asking. {write_note}"
+            )
         );
         assert_eq!(
-            describe(AutoApproval::VendorReviewer, true),
-            "Makes changes in the project and can use the web; an automatic reviewer approves \
-             each action."
+            describe(AutoApproval::VendorReviewer, true, true),
+            format!(
+                "Makes changes in the project and can use the web; an automatic reviewer \
+                 approves each action. {write_note}"
+            )
         );
         assert_eq!(
-            describe(AutoApproval::AskHuman, true),
-            "Makes changes in the project and can use the web; asks you when the vendor wants \
-             approval."
+            describe(AutoApproval::AskHuman, true, true),
+            format!(
+                "Makes changes in the project and can use the web; asks you when the vendor \
+                 wants approval. {write_note}"
+            )
         );
         // A plan that does not grant the web: the description does not claim it.
         assert_eq!(
-            describe(AutoApproval::Native, false),
-            "Makes changes in the project without asking."
+            describe(AutoApproval::Native, true, false),
+            format!("Makes changes in the project without asking. {write_note}")
         );
         assert_eq!(
-            describe(AutoApproval::VendorReviewer, false),
-            "Makes changes in the project; an automatic reviewer approves each action."
+            describe(AutoApproval::VendorReviewer, true, false),
+            format!(
+                "Makes changes in the project; an automatic reviewer approves each action. \
+                 {write_note}"
+            )
         );
         assert_eq!(
-            describe(AutoApproval::AskHuman, false),
-            "Makes changes in the project; asks you when the vendor wants approval."
+            describe(AutoApproval::AskHuman, true, false),
+            format!(
+                "Makes changes in the project; asks you when the vendor wants approval. {write_note}"
+            )
+        );
+        // A plan that does not grant workspace writes: no claim of changes, the vendor's
+        // settings decide, and the workspace-write note, which would repeat that, is left out.
+        assert_eq!(
+            describe(AutoApproval::Native, false, true),
+            "Works in the project and can use the web. The vendor's own settings decide which \
+             changes it can make without asking."
+        );
+        assert_eq!(
+            describe(AutoApproval::VendorReviewer, false, true),
+            "Works in the project and can use the web; an automatic reviewer approves each \
+             action. The vendor's own settings decide which changes it can make."
+        );
+        assert_eq!(
+            describe(AutoApproval::AskHuman, false, false),
+            "Works in the project; asks you when the vendor wants approval. The vendor's own \
+             settings decide which changes it can make."
         );
         // Each vendor's `auto` preset, when offered, starts with its default auto-approval's
-        // text for whether its plan grants the web (notes follow it).
+        // text for what its plan grants (notes follow it).
         for vendor in Vendor::ALL {
             if let Some(preset) = default_presets(vendor)
                 .into_iter()
@@ -1577,9 +1644,9 @@ mod tests {
                     compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
                 let description = preset.description.unwrap();
                 assert!(
-                    description.starts_with(auto_description(
+                    description.starts_with(&auto_description(
                         vendor.default_auto_approval(),
-                        grants_web(&plan)
+                        grants_of(&plan)
                     )),
                     "{vendor:?}: {description}"
                 );
@@ -1587,14 +1654,17 @@ mod tests {
         }
     }
 
-    /// "Work in the project" allows the web: every vendor that offers it either compiles the
-    /// web allow exactly and says the preset can use the web, or does not grant it, says so in
-    /// a note and makes no web claim. Derived from each vendor's plan, not a vendor list.
+    /// "Work in the project" allows workspace writes and the web: every vendor that offers it
+    /// either compiles each allow exactly and claims it, or does not grant it and makes no such
+    /// claim. A web allow not granted has a note; a workspace-write allow not granted is said by
+    /// the base text, with no repeated note. Derived from each vendor's plan, not a vendor list.
     #[test]
-    fn the_workspace_preset_claims_the_web_only_when_the_plan_grants_it() {
-        let claim = "can use the web";
-        let note = ungranted_allow_note(Capability::NetworkWeb);
-        let mut seen = (0, 0);
+    fn the_workspace_preset_claims_only_what_the_plan_grants() {
+        let web_claim = "can use the web";
+        let web_note = ungranted_allow_note(Capability::NetworkWeb);
+        let write_claim = "Makes changes in the project";
+        let write_note = ungranted_allow_note(Capability::FsWriteWorkspace);
+        let (mut web, mut writes) = ((0, 0), (0, 0));
         for vendor in Vendor::ALL {
             let Some(preset) = default_presets(vendor)
                 .into_iter()
@@ -1606,20 +1676,55 @@ mod tests {
             let (plan, _) =
                 compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
             let description = preset.description.unwrap();
-            if grants_web(&plan) {
-                seen.0 += 1;
-                assert!(description.contains(claim), "{vendor:?}: {description}");
-                assert!(!description.contains(note), "{vendor:?}: {description}");
-                assert!(!ungranted_allows(&plan).contains(&Capability::NetworkWeb));
+            let ungranted = ungranted_allows(&plan);
+            if grants_exactly(&plan, Capability::NetworkWeb) {
+                web.0 += 1;
+                assert!(description.contains(web_claim), "{vendor:?}: {description}");
+                assert!(!description.contains(web_note), "{vendor:?}: {description}");
+                assert!(!ungranted.contains(&Capability::NetworkWeb), "{vendor:?}");
             } else {
-                seen.1 += 1;
-                assert!(!description.contains(claim), "{vendor:?}: {description}");
-                assert!(description.contains(note), "{vendor:?}: {description}");
+                web.1 += 1;
+                assert!(
+                    !description.contains(web_claim),
+                    "{vendor:?}: {description}"
+                );
+                assert!(description.contains(web_note), "{vendor:?}: {description}");
+            }
+            assert!(
+                !description.contains(write_note),
+                "{vendor:?}: {description}"
+            );
+            if grants_exactly(&plan, Capability::FsWriteWorkspace) {
+                writes.0 += 1;
+                assert!(
+                    description.starts_with(write_claim),
+                    "{vendor:?}: {description}"
+                );
+                assert!(
+                    !ungranted.contains(&Capability::FsWriteWorkspace),
+                    "{vendor:?}"
+                );
+            } else {
+                writes.1 += 1;
+                assert!(
+                    !description.contains(write_claim),
+                    "{vendor:?}: {description}"
+                );
+                assert!(
+                    description.starts_with("Works in the project"),
+                    "{vendor:?}: {description}"
+                );
+                assert!(
+                    description.contains("The vendor's own settings decide which changes"),
+                    "{vendor:?}: {description}"
+                );
             }
         }
-        // Both cases occur today: Claude, Grok, Codex and Muse grant the web; Antigravity has
-        // no web grammar and does not.
-        assert_eq!(seen, (4, 1));
+        // Both cases occur today. The web: Claude, Grok, Codex and Muse grant it; Antigravity
+        // has no web grammar. Workspace writes: all but Muse, which has no verified workspace
+        // profile, grant them.
+        assert_eq!(web, (4, 1));
+        assert_eq!(writes, (4, 1));
     }
 
     /// Every vendor's presets validate in a catalog with its permission modes (each preset's
@@ -1976,7 +2081,7 @@ mod tests {
             PresetFit::Offered {
                 notes: vec![unenforced_note(Capability::FsWriteProtected)],
                 unenforced_defaults: UnenforcedDefaults::Acknowledge,
-                grants_web: true,
+                grants: GRANTED,
             }
         });
         assert_eq!(presets.len(), 1);

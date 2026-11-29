@@ -316,13 +316,19 @@ fn permission_presets_are_the_owner_presets_that_compile() {
         ]
     );
     // No `plan` posture. The `workspace` rule set has the same gap as on Codex. Without a
-    // verified workspace profile Muse does not grant the workspace-write allow, so both presets
-    // say so.
+    // verified workspace profile Muse does not grant the workspace-write allow: `ask` notes it,
+    // and `workspace` does not claim changes; its base text says the vendor's settings decide.
     assert_eq!(
         presets("muse"),
         [
             with_writes_not_granted(with_protected_gap(ask())),
-            with_writes_not_granted(with_protected_gap(reviewed_workspace())),
+            with_protected_gap(PresetRow {
+                description: "Works in the project and can use the web; an automatic reviewer \
+                              approves each action. The vendor's own settings decide which \
+                              changes it can make."
+                    .into(),
+                ..workspace()
+            }),
             full_access(false)
         ]
     );
