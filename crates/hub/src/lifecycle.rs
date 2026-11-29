@@ -217,6 +217,10 @@ pub struct LifecycleEnv<'a> {
     /// Borrowed proof for nested helpers; never a bypass for a different persona.
     pub(crate) lifecycle_fence: Option<&'a lock::LifecycleFence>,
     pub(crate) blocker_evidence: Option<&'a blockers::PromptExitEvidence>,
+    /// The Hub's vendor catalog cache, read without blocking by the effort check of spin-up and
+    /// remodel (see [`crate::effort_check`]). `None` (a direct CLI operation, a remodel's
+    /// restore): the vendor's CLI adapter decides alone.
+    pub(crate) effort_catalog: Option<&'a crate::vendors_api::CatalogCache>,
 }
 
 /// Process-wide [`fl_core::VendorHostAdapterRegistry`] slot injected at startup by `fl-cli`.
@@ -267,6 +271,7 @@ impl<'a> LifecycleEnv<'a> {
             direct_version_receipts: None,
             lifecycle_fence: None,
             blocker_evidence: None,
+            effort_catalog: None,
         }
     }
 
@@ -2876,6 +2881,7 @@ impl FakeRuntime {
             lifecycle_fence: None,
             blocker_evidence: None,
             direct_version_receipts: None,
+            effort_catalog: None,
         }
     }
 
@@ -3527,11 +3533,26 @@ fn check_slug_free<S: StateStore>(store: &S, session_id: &str) -> Result<(), Lif
 impl SpinUpRequest {
     /// Check the ordinary request contract before acquiring lifecycle ownership. Execution
     /// repeats the full validation under the fence before using the normalized fields.
-    pub(crate) fn validate_request(&self) -> Result<(), LifecycleError> {
-        self.validate().map(|_| ())
+    ///
+    /// `efforts` is the Hub's catalog cache for the effort check (see [`crate::effort_check`]).
+    pub(crate) fn validate_request(
+        &self,
+        efforts: Option<&crate::vendors_api::CatalogCache>,
+    ) -> Result<(), LifecycleError> {
+        self.validate_with(efforts).map(|_| ())
     }
 
+    /// [`Self::validate_with`] with no catalog cache: the CLI adapter decides the effort.
+    #[cfg(test)]
     fn validate(&self) -> Result<ValidSpinUp, LifecycleError> {
+        self.validate_with(None)
+    }
+
+    /// `efforts`: see [`LifecycleEnv::effort_catalog`].
+    fn validate_with(
+        &self,
+        efforts: Option<&crate::vendors_api::CatalogCache>,
+    ) -> Result<ValidSpinUp, LifecycleError> {
         let persona = self.persona.trim().to_string();
         let slug_ok = persona
             .bytes()
@@ -3582,28 +3603,27 @@ impl SpinUpRequest {
         if let Some(model) = &model {
             check_text("model", model)?;
         }
-        let thinking_level = trimmed_opt(&self.thinking_level);
-        if let Some(level) = &thinking_level {
-            check_text("thinking_level", level)?;
-            if !fl_wire::vendor_adapter::is_plain_model_id(level) {
-                return Err(invalid_field(
-                    "thinking_level",
-                    "must be letters, digits, '.', '_' or '-' (at most 64 characters)",
-                ));
-            }
-            // The adapter owns what its CLI can apply; no adapter (a prompt-delivery vendor)
-            // means nothing applies the level.
-            match fl_wire::vendor_adapter::lookup_vendor_cli_adapter(&vendor) {
-                Some(adapter) => adapter
-                    .check_thinking_level(model.as_deref(), level)
+        let thinking_level = match trimmed_opt(&self.thinking_level) {
+            None => None,
+            Some(level) => {
+                check_text("thinking_level", &level)?;
+                crate::effort_check::normalize_effort(&level)
+                    .map_err(|why| invalid_field("thinking_level", &why))?;
+                // A cached catalog that lists the model decides; else the CLI adapter owns what
+                // its CLI can apply, and no adapter (a prompt-delivery vendor) means nothing
+                // applies the level.
+                Some(
+                    crate::effort_check::check_effort_for(
+                        efforts,
+                        &vendor,
+                        model.as_deref(),
+                        &level,
+                        crate::effort_check::WithoutCliAdapter::Refuse,
+                    )
                     .map_err(|msg| LifecycleError::Invalid(format!("thinking_level: {msg}")))?,
-                None => {
-                    return Err(LifecycleError::Invalid(format!(
-                        "thinking_level: vendor `{vendor}` does not support thinking_level; omit it"
-                    )));
-                }
+                )
             }
-        }
+        };
         let node_id = trimmed_opt(&self.node_id).unwrap_or_else(|| DEFAULT_NODE_ID.to_string());
         if !node_id
             .bytes()
@@ -6622,7 +6642,7 @@ where
     G: std::ops::Deref<Target = S>,
     F: FnMut() -> Result<G, LifecycleError>,
 {
-    let persona = req.validate()?.persona;
+    let persona = req.validate_with(env.effort_catalog)?.persona;
     if env.lifecycle_fence.is_some_and(|f| f.covers(&persona)) {
         return spin_up_fenced(
             store_guard,
@@ -6673,7 +6693,7 @@ where
     } else {
         req
     };
-    let mut v = req.validate()?;
+    let mut v = req.validate_with(env.effort_catalog)?;
     v.permission_receipts = fl_wire::vendor_adapter::launch_permissions_with_auto_approval(
         &v.vendor,
         v.posture,
@@ -10936,7 +10956,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
         context_window: None,
         posture: req.posture,
     }
-    .validate()?;
+    .validate_with(env.effort_catalog)?;
     to.permission_receipts = fl_wire::vendor_adapter::launch_permissions_with_auto_approval(
         &to.vendor,
         to.posture,
@@ -11474,8 +11494,11 @@ fn remodel_fenced<S: AgentRegistry + StateStore + Catalog + MessageStore>(
     // with Owner authority: a half-registered new session must not lock its own restore out.
     // The key check is skipped (see [`RestoreKeys`]): the restore must not fail on a key that
     // vanished since the session first ran, which would leave the persona down for nothing.
+    // The catalog is not used either: the restore puts back a session that ran, and a catalog
+    // that lists fewer efforts than the adapter accepts must not keep the persona down.
     let restore_env = LifecycleEnv {
         key_probe: &RestoreKeys,
+        effort_catalog: None,
         ..*env
     };
     let restored = match &plan.restore {
@@ -12151,6 +12174,7 @@ mod tests {
             lifecycle_fence: None,
             blocker_evidence: None,
             direct_version_receipts: None,
+            effort_catalog: None,
         }
     }
 

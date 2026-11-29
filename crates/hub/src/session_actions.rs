@@ -112,15 +112,6 @@ pub fn context_window_command(tokens: u64) -> String {
     format!("/context-window {tokens}")
 }
 
-/// `low`, `medium` or `high` in any case, normalized to lowercase.
-pub fn validate_thinking_level(raw: &str) -> Result<String, String> {
-    let level = raw.trim().to_ascii_lowercase();
-    match level.as_str() {
-        "low" | "medium" | "high" => Ok(level),
-        _ => Err("thinking_level must be one of low, medium, high".to_string()),
-    }
-}
-
 /// Put each session's override over what discovery found, and drop an override the vendor has
 /// superseded. An override is keyed by a session id or by a lowercased persona (see
 /// `HubState::set_session_model_override`): a session matches on its id first and its persona
@@ -310,17 +301,6 @@ mod tests {
             context_window_command(u64::MAX),
             format!("/context-window {}", u64::MAX)
         );
-    }
-
-    #[test]
-    fn thinking_level_is_one_of_three_and_lowercased() {
-        assert_eq!(validate_thinking_level(" HIGH ").unwrap(), "high");
-        assert_eq!(validate_thinking_level("Low").unwrap(), "low");
-        for bad in ["", "max", "extreme", "med", "high\n"] {
-            // A trailing newline is trimmed, so only the first four are errors.
-            let r = validate_thinking_level(bad);
-            assert_eq!(r.is_err(), bad != "high\n", "{bad:?}");
-        }
     }
 
     fn session(id: &str, persona: Option<&str>) -> DiscoveredSessionSummary {

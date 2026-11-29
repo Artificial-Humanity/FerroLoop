@@ -8516,11 +8516,15 @@ pub(crate) fn handle_post_session_model_with(
         Ok(model) => model,
         Err(e) => return HttpResponse::json(400, json!({ "error": e })),
     };
+    // The syntax only: the vendor is not known yet. The catalog or adapter check follows once
+    // it is (see [`crate::effort_check`]).
     let thinking_level = match body.get("thinking_level") {
         None | Some(Value::Null) => None,
-        Some(Value::String(raw)) => match session_actions::validate_thinking_level(raw) {
+        Some(Value::String(raw)) => match crate::effort_check::normalize_effort(raw) {
             Ok(level) => Some(level),
-            Err(e) => return HttpResponse::json(400, json!({ "error": e })),
+            Err(e) => {
+                return HttpResponse::json(400, json!({ "error": format!("thinking_level {e}") }));
+            }
         },
         Some(_) => {
             return HttpResponse::json(
@@ -8593,6 +8597,23 @@ pub(crate) fn handle_post_session_model_with(
         (None, Some(s), _) => s.adapter.clone(),
         (None, None, Some(record)) => record.vendor.clone(),
         (None, None, None) => "unknown".to_string(),
+    };
+    // The vendor's cached catalog decides for a model it lists, else the vendor's CLI adapter.
+    // Never waits for a catalog adapter call. Checked before anything is saved or sent.
+    let thinking_level = match thinking_level {
+        None => None,
+        Some(level) => match crate::effort_check::check_effort_for(
+            Some(&state.vendor_catalogs),
+            &vendor,
+            Some(&model),
+            &level,
+            crate::effort_check::WithoutCliAdapter::Keep,
+        ) {
+            Ok(level) => Some(level),
+            Err(e) => {
+                return HttpResponse::json(400, json!({ "error": format!("thinking_level: {e}") }));
+            }
+        },
     };
 
     if vendor == "antigravity" && thinking_level.is_none() {
@@ -9001,6 +9022,7 @@ pub(crate) fn lifecycle_env(state: &HubState) -> LifecycleEnv<'_> {
     let mut env = LifecycleEnv::new(state.config.home_override.as_deref());
     env.workspace_root = state.config.repo_root.parent();
     env.blocker_evidence = Some(&state.hosted_blocker_evidence);
+    env.effort_catalog = Some(&state.vendor_catalogs);
     env
 }
 
@@ -9028,7 +9050,7 @@ fn handle_post_session_spin_up(
             json!({ "error": "only Owner authority may choose a session's context window" }),
         );
     }
-    if let Err(error) = payload.validate_request() {
+    if let Err(error) = payload.validate_request(Some(&state.vendor_catalogs)) {
         return lifecycle_error_response(&error);
     }
     let env = lifecycle_env(state);

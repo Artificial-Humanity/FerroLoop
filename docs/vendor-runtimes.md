@@ -112,6 +112,18 @@ The Hub keeps the last good answer for each vendor and returns it at once:
 The adapter reads the Hub's home: `home_override`, or else `$HOME`. A Hub with a home
 override gives the adapter no environment variables.
 
+The Hub uses the catalog to check an effort (`thinking_level`). The live model switch,
+spin-up and remodel use the same rule. First, the Hub trims the effort and makes it
+lowercase. Then, when the Hub has a good answer in its cache for the vendor, and that answer
+lists the model, the effort must be in the list of that model. A model with an empty list
+takes no effort. The error message gives the allowed efforts, or `none`. In all other cases
+the vendor's CLI adapter checks the effort, as before. At spin-up and remodel, a vendor with
+no CLI adapter takes no effort. The live switch keeps the effort for a route with no CLI
+adapter (for example a webhook), because it only records the effort. The check only reads the
+cache. It does not call an adapter and does not wait. The cache fills when a client reads
+`GET /api/v1/vendors/{id}/catalog`. The restore after a failed remodel does not use the
+catalog.
+
 An adapter that reads a vendor cache file (for example Grok's `~/.grok/models_cache.json`)
 uses one reader with these rules:
 

@@ -226,6 +226,7 @@ fn teardown_that_stops_nothing_leaves_the_restore_source_alone() {
         runtime: &TmuxRuntime,
         key_probe: &ProvisionedKeys,
         workspace_root: None,
+        effort_catalog: None,
     };
     let target = spun(&store, &off, "fiona");
     let out = teardown_session(&store, &off, &target, "owner", Caller::Owner, |_| {}).unwrap();

@@ -1004,9 +1004,10 @@ fn muse_accepts_its_eight_reasoning_effort_tiers_and_refuses_unknown_levels() {
             thinking_level: Some(level.into()),
             ..req("ada", "muse")
         };
+        // Kept trimmed and lowercase (see `crate::effort_check`).
         assert_eq!(
-            r.validate().unwrap().thinking_level.as_deref(),
-            Some(level.trim()),
+            r.validate().unwrap().thinking_level,
+            Some(level.trim().to_ascii_lowercase()),
             "{level}"
         );
     }
@@ -1056,6 +1057,92 @@ fn antigravity_accepts_only_low_medium_high_and_needs_a_model() {
         ..req("ada", "antigravity")
     };
     assert!(oss_medium.validate().is_ok());
+}
+
+/// `wide` takes five efforts, `narrow` three, `flat` none.
+const CATALOG_MODELS: &[(&str, &[&str])] = &[
+    ("wide", &["low", "medium", "high", "xhigh", "max"]),
+    ("narrow", &["low", "medium", "high"]),
+    ("flat", &[]),
+];
+
+#[test]
+fn a_cached_catalog_decides_the_spin_up_effort_for_the_models_it_lists() {
+    // This vendor's CLI adapter accepts any plain token.
+    let cache = crate::effort_check::test_cache("claude", CATALOG_MODELS);
+    let check = |model: Option<&str>, level: &str| {
+        SpinUpRequest {
+            model: model.map(Into::into),
+            thinking_level: Some(level.into()),
+            ..req("ada", "claude")
+        }
+        .validate_with(Some(&cache))
+        .map(|v| v.thinking_level)
+    };
+    assert_eq!(
+        check(Some("wide"), " XHIGH ").unwrap().as_deref(),
+        Some("xhigh")
+    );
+    let refused = check(Some("narrow"), "xhigh").unwrap_err();
+    assert!(matches!(refused, LifecycleError::Invalid(_)), "{refused:?}");
+    assert_eq!(
+        refused.to_string(),
+        "thinking_level: `xhigh` is not an effort of model `narrow`; allowed: low, medium, high"
+    );
+    let none = check(Some("flat"), "low").unwrap_err().to_string();
+    assert!(none.ends_with("allowed: none"), "{none}");
+    // A pair the catalog does not know keeps the adapter's answer.
+    assert_eq!(
+        check(Some("opus"), "ultra").unwrap().as_deref(),
+        Some("ultra")
+    );
+    assert_eq!(check(None, "xhigh").unwrap().as_deref(), Some("xhigh"));
+    // Without the cache (a direct CLI spin-up), the adapter decides as before.
+    let direct = SpinUpRequest {
+        model: Some("narrow".into()),
+        thinking_level: Some("xhigh".into()),
+        ..req("ada", "claude")
+    };
+    assert!(direct.validate_with(None).is_ok());
+}
+
+#[test]
+fn spin_up_with_the_hub_cache_refuses_an_effort_the_catalog_does_not_list() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    let fake = FakeRuntime::default();
+    let cache = crate::effort_check::test_cache("claude", CATALOG_MODELS);
+    let env = LifecycleEnv {
+        effort_catalog: Some(&cache),
+        ..env_with(&home, &fake, &ProvisionedKeys)
+    };
+    let narrow = SpinUpRequest {
+        model: Some("narrow".into()),
+        thinking_level: Some("max".into()),
+        ..req("ada", "claude")
+    };
+    let err = spin_up(&store, &env, &narrow, "owner", Caller::Owner).unwrap_err();
+    assert_eq!(err.status(), 400, "{err}");
+    assert!(
+        err.to_string().contains("allowed: low, medium, high"),
+        "{err}"
+    );
+    assert!(fake.launches.borrow().is_empty());
+    assert!(list_hosted_sessions(&store).unwrap().is_empty());
+
+    let wide = SpinUpRequest {
+        model: Some("wide".into()),
+        thinking_level: Some("MAX".into()),
+        ..req("ada", "claude")
+    };
+    let out = spin_up(&store, &env, &wide, "owner", Caller::Owner).unwrap();
+    assert_eq!(out.thinking_level.as_deref(), Some("max"));
+    let launches = fake.launches.borrow();
+    let argv = &launches[0].1.as_ref().unwrap().argv;
+    assert!(
+        argv.windows(2).any(|w| w == ["--effort", "max"]),
+        "{argv:?}"
+    );
 }
 
 #[test]

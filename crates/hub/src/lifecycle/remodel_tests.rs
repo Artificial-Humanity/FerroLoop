@@ -18,6 +18,7 @@ fn env(home: &TempDir) -> LifecycleEnv<'_> {
         lifecycle_fence: None,
         blocker_evidence: None,
         direct_version_receipts: None,
+        effort_catalog: None,
     }
 }
 
@@ -2739,4 +2740,95 @@ fn remodel_prepare_adopts_a_live_route_over_a_decommissioned_record() {
     assert_eq!(out.status, "decommissioning");
     assert_eq!(record(&store, "claude:ada").status, "decommissioned");
     assert_eq!(record(&store, &out.session_id).status, "decommissioning");
+}
+
+// ------------------------------------------------------------------- effort from the catalog
+
+/// `wide` takes five efforts, `narrow` three.
+const CATALOG_MODELS: &[(&str, &[&str])] = &[
+    ("wide", &["low", "medium", "high", "xhigh", "max"]),
+    ("narrow", &["low", "medium", "high"]),
+];
+
+#[test]
+fn a_remodel_to_an_effort_the_catalog_does_not_list_is_refused_before_the_teardown() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    let cache = crate::effort_check::test_cache("claude", CATALOG_MODELS);
+    let env = LifecycleEnv {
+        effort_catalog: Some(&cache),
+        ..env(&home)
+    };
+    spin_with(
+        &store,
+        &env,
+        "felicity",
+        "assistant",
+        "claude",
+        Some("wide"),
+        None,
+    );
+    let before = record(&store, "claude:felicity");
+    let req = RemodelRequest {
+        model: Some("narrow".into()),
+        thinking_level: Some("xhigh".into()),
+        ..remodel_req("claude")
+    };
+    let err = remodel(&store, &env, "felicity", &req, Caller::Owner).unwrap_err();
+    assert!(matches!(err, LifecycleError::Invalid(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "thinking_level: `xhigh` is not an effort of model `narrow`; allowed: low, medium, high"
+    );
+    assert_eq!(record(&store, "claude:felicity"), before);
+    assert!(handoff(&store, "felicity").is_none());
+
+    // The same request on a model that lists the effort, or one the catalog does not know.
+    for model in ["wide", "custom-model"] {
+        let req = RemodelRequest {
+            model: Some(model.into()),
+            thinking_level: Some("XHIGH".into()),
+            ..remodel_req("claude")
+        };
+        remodel(&store, &env, "felicity", &req, Caller::Owner).unwrap();
+        let rec = record(&store, "claude:felicity");
+        assert_eq!(rec.model.as_deref(), Some(model));
+        assert_eq!(rec.thinking_level.as_deref(), Some("xhigh"));
+    }
+}
+
+#[test]
+fn the_restore_of_a_failed_remodel_does_not_use_the_catalog() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    register(&store, "felicity", AgentRole::Assistant);
+    // The session started with an effort that its CLI adapter accepts and that the catalog,
+    // cached later, does not list for its model.
+    let request = SpinUpRequest {
+        persona: "felicity".into(),
+        project: "FerroLoop".into(),
+        role: "assistant".into(),
+        vendor: "claude".into(),
+        model: Some("narrow".into()),
+        thinking_level: Some("max".into()),
+        ..SpinUpRequest::default()
+    };
+    spin_up(&store, &env(&home), &request, "owner", Caller::Owner).unwrap();
+    let cache = crate::effort_check::test_cache("claude", CATALOG_MODELS);
+    let env = LifecycleEnv {
+        effort_catalog: Some(&cache),
+        ..env(&home)
+    };
+    let req = RemodelRequest {
+        model: Some("gpt-6".into()),
+        ..remodel_req("codex")
+    };
+    let (out, calls) = remodel_failing(&store, &env, "claude:felicity", &req, &["codex"]);
+    let err = out.unwrap_err();
+    assert_eq!(calls, ["codex", "claude"]);
+    assert_eq!(restored_of(&err), Some("claude:felicity"), "{err}");
+    let rec = record(&store, "claude:felicity");
+    assert_eq!(rec.status, STATUS_RUNNING);
+    assert_eq!(rec.model.as_deref(), Some("narrow"));
+    assert_eq!(rec.thinking_level.as_deref(), Some("max"));
 }

@@ -657,6 +657,29 @@ impl CatalogCache {
         }
     }
 
+    /// Read the last good answer for `vendor` with `read`, without blocking on an adapter:
+    /// `None` when the cache holds no good answer. It starts no adapter call and no refresh, and
+    /// it never waits for a call in flight; it only takes the entry lock, which no adapter call
+    /// holds. An answer past its maximum age still counts, as the endpoint also serves it (as
+    /// `stale`). The effort check ([`crate::effort_check`]) uses this.
+    pub(crate) fn peek<T>(
+        &self,
+        vendor: &str,
+        read: impl FnOnce(&VendorCatalog) -> T,
+    ) -> Option<T> {
+        let entries = self.lock();
+        let (catalog, _) = entries.get(&canonical_id(vendor))?.good.as_ref()?;
+        Some(read(catalog))
+    }
+
+    /// Put `catalog` in the cache as `vendor`'s last good answer, as if an adapter call that
+    /// started at `at` returned it.
+    #[cfg(test)]
+    pub(crate) fn seed(&self, vendor: &str, catalog: VendorCatalog, at: At) {
+        let mut entries = self.lock();
+        entries.entry(canonical_id(vendor)).or_default().good = Some((catalog, at));
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry>> {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
