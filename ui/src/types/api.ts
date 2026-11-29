@@ -2558,6 +2558,12 @@ export interface ModelOption {
   selectable_windows: number[];
 }
 
+/**
+ * One permission mode a vendor offers. The client drops a mode whose `posture` it does not know
+ * (see `parseVendorCatalogResponse`), so the Hub's default mode can be missing from the list a
+ * consumer receives. Consumers must handle a catalog in which no mode has `is_default`: fall
+ * back to the first mode, or to the vendor's own default when the list is empty.
+ */
 export interface PermissionModeOption {
   posture: PermissionPosture;
   is_default: boolean;

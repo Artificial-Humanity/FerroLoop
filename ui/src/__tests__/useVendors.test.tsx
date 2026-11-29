@@ -1,3 +1,4 @@
+import { StrictMode, type ReactNode } from "react";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HubApiClient } from "../api/client";
@@ -48,6 +49,51 @@ function hub(route: Route) {
   const client = new HubApiClient({ fetchImpl: fetchImpl as unknown as typeof fetch });
   const urls = () => fetchImpl.mock.calls.map(([input]) => String(input));
   return { client, fetchImpl, urls };
+}
+
+interface Pending {
+  url: string;
+  respond: (status: number, body: unknown) => Promise<void>;
+}
+
+/** A Hub whose answers the test sends by hand, in any order. */
+function deferredHub() {
+  const pending: Pending[] = [];
+  const fetchImpl = vi.fn(
+    (input: RequestInfo | URL) =>
+      new Promise<Response>((resolve) => {
+        const url = String(input);
+        pending.push({
+          url,
+          respond: async (status, body) => {
+            await act(async () => {
+              resolve(
+                new Response(JSON.stringify(body), {
+                  status,
+                  headers: { "Content-Type": "application/json" },
+                }),
+              );
+            });
+          },
+        });
+      }),
+  );
+  const client = new HubApiClient({ fetchImpl: fetchImpl as unknown as typeof fetch });
+  /** The one pending request whose URL matches; it is removed from the list. */
+  const take = (match: (url: string) => boolean): Pending => {
+    const found = pending.filter((p) => match(p.url));
+    expect(found.map((p) => p.url)).toHaveLength(1);
+    pending.splice(pending.indexOf(found[0]), 1);
+    return found[0];
+  };
+  return { client, fetchImpl, pending, take };
+}
+
+const isRefresh = (url: string) => url.includes("refresh=1");
+const isPlain = (url: string) => !url.includes("refresh=1");
+
+function source(source: string) {
+  return catalog({ models_source: { source, observed_at_ms: NOW, max_age_ms: null } });
 }
 
 let now = NOW;
@@ -223,6 +269,153 @@ describe("useVendorCatalog", () => {
     await waitFor(() => expect(result.current.catalog?.vendor).toBe("brightwater"));
     rerender({ id: null });
     expect(result.current).toMatchObject({ catalog: null, loading: false });
+  });
+
+  it("keeps the vendor chosen last when the answers arrive out of order", async () => {
+    const hub = deferredHub();
+    const { result, rerender } = renderHook(({ id }) => useVendorCatalog(id, hub.client), {
+      initialProps: { id: "quillmoor" },
+    });
+    rerender({ id: "brightwater" });
+    await waitFor(() => expect(hub.pending).toHaveLength(2));
+
+    await hub.take((u) => u.includes("brightwater")).respond(200, catalog({ vendor: "brightwater" }));
+    await waitFor(() => expect(result.current.catalog?.vendor).toBe("brightwater"));
+
+    await hub.take((u) => u.includes("quillmoor")).respond(200, catalog({ vendor: "quillmoor" }));
+    await act(async () => {});
+    expect(result.current.catalog?.vendor).toBe("brightwater");
+    expect(result.current.loading).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("keeps the answer of the request that started last in the cache", async () => {
+    const hub = deferredHub();
+    const { result } = renderHook(() => useVendorCatalog("quillmoor", hub.client));
+    await waitFor(() => expect(hub.pending).toHaveLength(1));
+    let refreshed!: Promise<void>;
+    act(() => {
+      refreshed = result.current.refresh();
+    });
+    await waitFor(() => expect(hub.pending).toHaveLength(2));
+
+    await hub.take(isRefresh).respond(200, source("live"));
+    await act(async () => {
+      await refreshed;
+    });
+    await hub.take(isPlain).respond(200, source("cache"));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.catalog?.models_source.source).toBe("live");
+    const reopened = renderHook(() => useVendorCatalog("quillmoor", hub.client));
+    expect(reopened.result.current.catalog?.models_source.source).toBe("live");
+    expect(hub.fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not cache an error: a reopened dialog fetches again", async () => {
+    const { client, fetchImpl } = hub(() => ({ status: 404, body: { error: "unknown vendor" } }));
+    const first = renderHook(() => useVendorCatalog("quillmoor", client));
+    await waitFor(() => expect(first.result.current.errorStatus).toBe(404));
+    first.unmount();
+
+    const second = renderHook(() => useVendorCatalog("quillmoor", client));
+    expect(second.result.current.loading).toBe(true);
+    await waitFor(() => expect(second.result.current.errorStatus).toBe(404));
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("updates no state when it unmounts before the answer arrives", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    const hub = deferredHub();
+    const { result, unmount } = renderHook(() => useVendorCatalog("quillmoor", hub.client));
+    await waitFor(() => expect(hub.pending).toHaveLength(1));
+    const before = result.current;
+    unmount();
+
+    await hub.take(isPlain).respond(200, catalog());
+    await act(async () => {});
+    expect(result.current).toBe(before);
+    expect(consoleError).not.toHaveBeenCalled();
+    // The answer still fills the cache.
+    const reopened = renderHook(() => useVendorCatalog("quillmoor", hub.client));
+    expect(reopened.result.current.catalog?.vendor).toBe("quillmoor");
+  });
+
+  it("fetches once under StrictMode", async () => {
+    const { client, fetchImpl } = hub(() => ({ status: 200, body: catalog() }));
+    const wrapper = ({ children }: { children: ReactNode }) => <StrictMode>{children}</StrictMode>;
+    const { result } = renderHook(() => useVendorCatalog("quillmoor", client), { wrapper });
+    await waitFor(() => expect(result.current.catalog?.vendor).toBe("quillmoor"));
+    expect(result.current.loading).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not make a plain load join a refresh in flight", async () => {
+    const hub = deferredHub();
+    const a = renderHook(() => useVendorCatalog("quillmoor", hub.client));
+    await waitFor(() => expect(hub.pending).toHaveLength(1));
+    await hub.take(isPlain).respond(200, source("cache"));
+    await waitFor(() => expect(a.result.current.catalog).not.toBeNull());
+
+    let refreshed!: Promise<void>;
+    act(() => {
+      refreshed = a.result.current.refresh();
+    });
+    await waitFor(() => expect(hub.pending).toHaveLength(1));
+    // The cached answer expires while the Peer's refresh runs; a second dialog opens.
+    now += VENDOR_CATALOG_TTL_MS + 1;
+    const b = renderHook(() => useVendorCatalog("quillmoor", hub.client));
+    await waitFor(() => expect(hub.pending).toHaveLength(2));
+
+    await hub.take(isRefresh).respond(403, { error: "owner authority required" });
+    await act(async () => {
+      await refreshed;
+    });
+    expect(a.result.current.errorStatus).toBe(403);
+    expect(b.result.current.error).toBeNull();
+    expect(b.result.current.loading).toBe(true);
+
+    await hub.take(isPlain).respond(200, source("live"));
+    await waitFor(() => expect(b.result.current.loading).toBe(false));
+    expect(b.result.current.error).toBeNull();
+    expect(b.result.current.catalog?.models_source.source).toBe("live");
+  });
+
+  it("returns the running refresh when refresh is called again", async () => {
+    const hub = deferredHub();
+    const { result } = renderHook(() => useVendorCatalog("quillmoor", hub.client));
+    await waitFor(() => expect(hub.pending).toHaveLength(1));
+    await hub.take(isPlain).respond(200, source("cache"));
+    await waitFor(() => expect(result.current.catalog).not.toBeNull());
+
+    let first!: Promise<void>;
+    let second!: Promise<void>;
+    act(() => {
+      first = result.current.refresh();
+    });
+    act(() => {
+      second = result.current.refresh();
+    });
+    expect(second).toBe(first);
+    expect(result.current.refreshing).toBe(true);
+    await waitFor(() => expect(hub.pending).toHaveLength(1));
+
+    await hub.take(isRefresh).respond(200, source("live"));
+    await act(async () => {
+      await first;
+    });
+    expect(result.current.refreshing).toBe(false);
+    expect(result.current.catalog?.models_source.source).toBe("live");
+    expect(hub.fetchImpl.mock.calls.filter(([u]) => isRefresh(String(u)))).toHaveLength(1);
+
+    // A refresh after that one ends starts a new request.
+    act(() => {
+      void result.current.refresh();
+    });
+    await waitFor(() => expect(hub.pending).toHaveLength(1));
+    await hub.take(isRefresh).respond(200, source("live"));
+    await waitFor(() => expect(result.current.refreshing).toBe(false));
+    expect(hub.fetchImpl).toHaveBeenCalledTimes(3);
   });
 });
 

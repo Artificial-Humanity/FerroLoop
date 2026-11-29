@@ -157,6 +157,11 @@ function parseModel(c: Checker, raw: unknown, path: string): ModelOption {
   };
 }
 
+/**
+ * Keep the modes whose posture this client knows; drop the others. A dropped mode can be the
+ * one with `is_default`, so the result can have no default mode. Consumers must handle that:
+ * fall back to the first mode, or to the vendor's own default when no mode is left.
+ */
 function parsePermissionModes(c: Checker, raw: unknown): PermissionModeOption[] {
   const modes: PermissionModeOption[] = [];
   c.list(raw, "permission_modes").forEach((entry, i) => {
@@ -180,6 +185,10 @@ function parseCatalogError(c: Checker, raw: unknown): VendorCatalogError | null 
 /**
  * Parse a 200 answer of `GET /api/v1/vendors/{id}/catalog`. Throws
  * `MalformedVendorResponseError` on a malformed body.
+ *
+ * A permission mode with an unknown posture is dropped, so `permission_modes` can have no mode
+ * with `is_default` even when the Hub marked one. Consumers must then fall back to the first
+ * mode, or to the vendor's own default when the list is empty.
  */
 export function parseVendorCatalogResponse(raw: unknown): VendorCatalogResponse {
   const c = new Checker("vendor catalog");

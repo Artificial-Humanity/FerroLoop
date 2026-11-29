@@ -15,7 +15,10 @@ import type { VendorCatalogResponse, VendorSummary } from "../types/api";
  *   `STALE_VENDOR_CATALOG_TTL_MS`: the Hub refreshes it in the background, so the next open
  *   fetches again. The same short time is the floor for a provenance expiry, so a browser clock
  *   that is ahead of the Hub clock does not cause a fetch on every render.
- * - Concurrent loads of one key share one request. Errors are not cached.
+ * - Concurrent plain loads of one key share one request. A forced load (`refresh()`,
+ *   `reload()`) always starts its own request, and plain loads never join it: a Peer's refresh
+ *   can end in 403, and a hook that only wanted the catalog must not inherit that error. A
+ *   forced answer still goes into the cache. Errors are not cached.
  * - When answers arrive out of order, the answer of the request that started last is kept.
  */
 
@@ -25,7 +28,10 @@ export const STALE_VENDOR_CATALOG_TTL_MS = 5_000;
 
 interface Slot<T> {
   entry: { data: T; expiresAt: number; seq: number } | null;
+  /** The plain request in flight, which other plain loads join. */
   inflight: Promise<T> | null;
+  /** Forced requests in flight. Nothing joins them; they are tracked only for completeness. */
+  forced: Set<Promise<T>>;
 }
 
 let requestSeq = 0;
@@ -41,7 +47,7 @@ export function clearVendorCaches(): void {
 function slotFor<T>(map: Map<string, Slot<T>>, key: string): Slot<T> {
   let slot = map.get(key);
   if (!slot) {
-    slot = { entry: null, inflight: null };
+    slot = { entry: null, inflight: null, forced: new Set() };
     map.set(key, slot);
   }
   return slot;
@@ -52,8 +58,8 @@ function freshData<T>(slot: Slot<T> | undefined): T | null {
 }
 
 /**
- * Resolve a fresh answer: the cached one, the request in flight, or a new request. `force`
- * always starts a new request, which later loads join.
+ * Resolve a fresh answer: the cached one, the plain request in flight, or a new request.
+ * `force` always starts a new request. Plain loads join only plain requests, never a forced one.
  */
 function load<T>(
   slot: Slot<T>,
@@ -73,9 +79,11 @@ function load<T>(
     }
     return slot.entry.data;
   });
-  slot.inflight = request;
+  if (force) slot.forced.add(request);
+  else slot.inflight = request;
   const clear = () => {
     if (slot.inflight === request) slot.inflight = null;
+    slot.forced.delete(request);
   };
   request.then(clear, clear);
   return request;
@@ -247,28 +255,40 @@ export function useVendorCatalog(vendorId: string | null, apiClient?: HubApiClie
     };
   }, [client, id, key]);
 
-  const refresh = useCallback(async () => {
-    if (!id || !key) return;
+  // The refresh this hook is running, tagged with the session it belongs to.
+  const running = useRef<{ session: number; promise: Promise<void> } | null>(null);
+
+  /** A call while a refresh of the same vendor runs returns that refresh's promise. */
+  const refresh = useCallback((): Promise<void> => {
+    if (!id || !key) return Promise.resolve();
     const current = session.current;
+    if (running.current && running.current.session === current) return running.current.promise;
     setRefreshing(true);
     setState((prev) => ({ ...prev, error: null, errorStatus: null }));
-    try {
-      const data = await load(
-        slotFor(catalogs, key),
-        () => client.getVendorCatalog(id, { refresh: true }),
-        catalogExpiresAt,
-        true,
-      );
-      if (session.current === current) {
-        setState({ key, data, loading: false, error: null, errorStatus: null });
-      }
-    } catch (err) {
-      if (session.current === current) {
-        setState((prev) => ({ ...prev, ...describe(err, "Unable to refresh the vendor catalog") }));
-      }
-    } finally {
-      if (session.current === current) setRefreshing(false);
-    }
+    const promise = load(
+      slotFor(catalogs, key),
+      () => client.getVendorCatalog(id, { refresh: true }),
+      catalogExpiresAt,
+      true,
+    )
+      .then(
+        (data) => {
+          if (session.current === current) {
+            setState({ key, data, loading: false, error: null, errorStatus: null });
+          }
+        },
+        (err: unknown) => {
+          if (session.current === current) {
+            setState((prev) => ({ ...prev, ...describe(err, "Unable to refresh the vendor catalog") }));
+          }
+        },
+      )
+      .finally(() => {
+        if (running.current?.promise === promise) running.current = null;
+        if (session.current === current) setRefreshing(false);
+      });
+    running.current = { session: current, promise };
+    return promise;
   }, [client, id, key]);
 
   const current = state.key === key;
