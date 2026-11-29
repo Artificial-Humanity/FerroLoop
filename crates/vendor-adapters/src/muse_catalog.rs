@@ -173,7 +173,7 @@ impl Catalog for MuseCatalogAdapter {
                 format!("~/{DEFAULT_DATA_DIR}/{MUSE_CATALOG_DIR}"),
             ),
         };
-        let Some(files) = read_cache_dir(
+        let Some(dir) = read_cache_dir(
             cx,
             vendor,
             root,
@@ -184,7 +184,15 @@ impl Catalog for MuseCatalogAdapter {
         else {
             return Ok(self.built_in());
         };
+        let files = dir.files;
         if files.is_empty() {
+            log_parse_report(
+                vendor,
+                &ParseReport {
+                    unread_files: dir.skipped,
+                    ..ParseReport::default()
+                },
+            );
             return Ok(self.built_in());
         }
         let protocol = |problem: String| VendorAdapterError::Protocol {
@@ -210,6 +218,7 @@ impl Catalog for MuseCatalogAdapter {
         })?;
         // The files' own default flags are replaced below, so a second flag is not a problem.
         parsed.report.extra_default_models = 0;
+        parsed.report.unread_files = dir.skipped;
         log_parse_report(vendor, &parsed.report);
         if parsed.models.is_empty() {
             return Ok(self.built_in());

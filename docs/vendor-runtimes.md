@@ -123,17 +123,25 @@ the same rules for each file:
   location in the home directory. Thus a `~/.grok` link to another directory in the home is
   read, and a `~/.grok` link to a location outside the home is refused (`invalid_config`).
 * The reader does not wait on a FIFO and does not read a device or a directory. The path must
-  be a regular file.
+  be a regular file. In a directory of cache files, the reader skips an entry that is a
+  directory (for example `old.json/`), as the Hub's discovery does. A FIFO, a device or a link
+  in that directory is an `invalid_config` error.
 * The limit is 1 MiB, the same limit as the Hub's model discovery (`MODEL_FILE_MAX_BYTES`).
-  A larger file is an `invalid_config` error.
+  A larger single cache file is an `invalid_config` error. In a directory of cache files, the
+  reader skips a larger file and reads the other files, as the Hub's discovery does.
 * `VendorCatalog::validate` refuses a control character in a model or effort id or label.
 * The error messages of the reader and of the parsers are fixed text with a cause, for
   example "is not valid JSON" or "has the wrong shape". They never contain text from the file.
   A directory error does not name a file.
 * A parser can remove or change a bad entry, for example an empty id or a repeated id. When
-  it does, the adapter writes one line to the Hub log for each read. The line gives only
-  counts, for example "2 skipped rows". It never gives an id, a file name or file text. The
-  line does not count rows that the vendor or an owner rule hides.
+  it does, the adapter writes one line to the Hub log. The line gives only counts, for
+  example "2 skipped rows". It never gives an id, a file name or file text. The line does not
+  count rows that the vendor or an owner rule hides. Entries that the directory reader skips
+  count as skipped files.
+* The adapter writes this line only when the counts change. The Hub reads the files again
+  each 30 seconds, but a fault that stays in the file gives one line. When the next read is
+  clean again, the adapter writes one line that says "the cache parse is clean again". A
+  first clean read writes no line.
 
 Notes about the adapters:
 
@@ -169,9 +177,12 @@ Notes about the adapters:
   its files there. The catalog directory must resolve to a location in `$XDG_DATA_HOME`. A
   `muse` link to a location outside it is refused (`invalid_config`). An error message shows
   the name `$XDG_DATA_HOME`, not its value. With no home, the adapter reads no files.
+  Note: the catalog uses an absolute `$XDG_DATA_HOME`, but the Hub's session discovery finds
+  Muse sessions only under `~/.local/share/muse`.
 * Muse limits: the adapter reads at most 64 JSON files and at most 4 MiB from all files
-  together. Each file has the 1 MiB limit. More files or more bytes is an `invalid_config`
-  error. The adapter ignores names that do not end in `.json`. It reads the files in name
+  together. More files or more bytes is an `invalid_config` error. The adapter skips a file
+  larger than 1 MiB and a directory with a `.json` name. The adapter ignores names that do not
+  end in `.json`. It reads the files in name
   order and merges their rows. A file that is not correct is skipped. When no file is
   correct, the result is a `protocol` error.
 * Muse default model: a launch with no model sends `muse-wonder-full-1.0`

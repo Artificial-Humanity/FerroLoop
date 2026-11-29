@@ -952,6 +952,27 @@ fn muse_catalog_caps_the_file_count_and_total_bytes() {
     );
 }
 
+/// A directory named `*.json` and a file past the 1 MiB cap are skipped, as the Hub's discovery
+/// skips them; the other files are served. With only skipped entries, the answer is built in.
+#[test]
+fn muse_catalog_skips_json_directories_and_oversized_files() {
+    let muse = adapter("muse");
+    let home = tempfile::tempdir().unwrap();
+    let dir = muse_dir(home.path());
+    fs::create_dir_all(dir.join("old.json")).unwrap();
+    assert_eq!(catalog_in("muse", home.path()).unwrap(), muse.built_in());
+    let mut big = br#"{"rows": [{"model_id": "muse-big", "visibility": "visible"}]}"#.to_vec();
+    big.resize(1024 * 1024 + 1, b' ');
+    fs::write(dir.join("b.json"), &big).unwrap();
+    assert_eq!(catalog_in("muse", home.path()).unwrap(), muse.built_in());
+    fs::write(
+        dir.join("c.json"),
+        br#"{"rows": [{"model_id": "muse-a", "visibility": "visible"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(ids(&catalog_in("muse", home.path()).unwrap()), ["muse-a"]);
+}
+
 /// When no file is usable the answer is a `Protocol` error with fixed text; one usable file is
 /// enough. No message repeats file content.
 #[test]

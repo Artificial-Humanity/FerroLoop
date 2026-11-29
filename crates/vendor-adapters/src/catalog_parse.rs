@@ -56,6 +56,9 @@ pub(crate) struct ParseReport {
     pub(crate) skipped_rows: Vec<SkippedRow>,
     /// Files left out because they are not JSON or have the wrong shape (Muse only).
     pub(crate) skipped_files: Vec<SkippedFile>,
+    /// JSON entries the cache reader left out before parsing: a directory named `*.json`, or a
+    /// file past the 1 MiB cap (Muse only). The log line counts them as skipped files.
+    pub(crate) unread_files: usize,
     /// Effort entries left out: no usable id, a repeat, or past [`MAX_EFFORTS_PER_MODEL`].
     /// Efforts withheld by an owner rule (Muse `none` and `ultra`) are not counted.
     pub(crate) skipped_efforts: usize,
