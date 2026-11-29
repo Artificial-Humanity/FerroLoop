@@ -36,8 +36,9 @@
 //! * Spin-up and remodel store the effort trimmed and in ASCII lowercase (or as the catalog
 //!   spells it). Before, they stored it trimmed, in the case the request gave.
 //!
-//! The restore of a failed remodel does not use the catalog: it starts the old session again
-//! with the adapter check alone.
+//! The restore of a failed remodel uses the same check as spin-up ([`EffortPath::Launch`], with
+//! the catalog): the catalog only adds efforts, so a session that started on an effort only the
+//! catalog lists comes back too.
 
 use fl_core::vendor_adapter::VendorCatalog;
 
@@ -74,8 +75,8 @@ pub(crate) fn normalize_effort(raw: &str) -> Result<String, String> {
 }
 
 /// Check `raw` as the effort of `model` on `vendor` for `path` (see the module documentation).
-/// `catalogs` is `None` where the Hub has no catalog cache (a direct CLI operation, a remodel's
-/// restore); then the rule before the catalog applies. `Ok` is the effort to store and pass to
+/// `catalogs` is `None` where the Hub has no catalog cache (a direct CLI operation); then the
+/// rule before the catalog applies. `Ok` is the effort to store and pass to
 /// the vendor: the catalog's id when the catalog accepted it, else the trimmed, ASCII lowercase
 /// effort. `Err` is a message for the operator, without a field name.
 pub(crate) fn check_effort_for(

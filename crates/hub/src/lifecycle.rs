@@ -217,9 +217,9 @@ pub struct LifecycleEnv<'a> {
     /// Borrowed proof for nested helpers; never a bypass for a different persona.
     pub(crate) lifecycle_fence: Option<&'a lock::LifecycleFence>,
     pub(crate) blocker_evidence: Option<&'a blockers::PromptExitEvidence>,
-    /// The Hub's vendor catalog cache, read without blocking by the effort check of spin-up and
-    /// remodel (see [`crate::effort_check`]). `None` (a direct CLI operation, a remodel's
-    /// restore): the vendor's CLI adapter decides alone.
+    /// The Hub's vendor catalog cache, read without blocking by the effort check of spin-up,
+    /// remodel and a failed remodel's restore (see [`crate::effort_check`]). `None` (a direct
+    /// CLI operation): the vendor's CLI adapter decides alone.
     pub(crate) effort_catalog: Option<&'a crate::vendors_api::CatalogCache>,
 }
 
@@ -11494,10 +11494,11 @@ fn remodel_fenced<S: AgentRegistry + StateStore + Catalog + MessageStore>(
     // with Owner authority: a half-registered new session must not lock its own restore out.
     // The key check is skipped (see [`RestoreKeys`]): the restore must not fail on a key that
     // vanished since the session first ran, which would leave the persona down for nothing.
-    // The catalog is not used either: the CLI adapter alone checks the restored effort.
+    // The effort check is the spin-up one (a cached catalog or the CLI adapter): the catalog
+    // only adds efforts, so a session that started on an effort only the catalog lists comes
+    // back too.
     let restore_env = LifecycleEnv {
         key_probe: &RestoreKeys,
-        effort_catalog: None,
         ..*env
     };
     let restored = match &plan.restore {

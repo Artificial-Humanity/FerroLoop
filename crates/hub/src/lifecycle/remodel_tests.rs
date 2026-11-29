@@ -2823,22 +2823,36 @@ fn a_remodel_to_an_effort_that_the_catalog_and_the_adapter_refuse_is_refused_bef
     }
 }
 
-#[test]
-fn the_restore_of_a_failed_remodel_puts_back_the_old_effort_with_a_catalog_cached() {
-    let store = MemStore::default();
-    let home = TempDir::new().unwrap();
-    register(&store, "felicity", AgentRole::Assistant);
+/// `felicity` running on a vendor whose CLI adapter takes no effort, at an effort that only the
+/// cached catalog lists for the model.
+fn spun_on_a_catalog_only_effort(
+    store: &MemStore,
+    home: &TempDir,
+    cache: &crate::vendors_api::CatalogCache,
+) {
+    register(store, "felicity", AgentRole::Assistant);
     let request = SpinUpRequest {
         persona: "felicity".into(),
         project: "FerroLoop".into(),
         role: "assistant".into(),
-        vendor: "claude".into(),
-        model: Some("narrow".into()),
-        thinking_level: Some("max".into()),
+        vendor: "grok".into(),
+        model: Some("wide".into()),
+        thinking_level: Some("xhigh".into()),
         ..SpinUpRequest::default()
     };
-    spin_up(&store, &env(&home), &request, "owner", Caller::Owner).unwrap();
-    let cache = crate::effort_check::test_cache("claude", CATALOG_MODELS);
+    let with_catalog = LifecycleEnv {
+        effort_catalog: Some(cache),
+        ..env(home)
+    };
+    spin_up(store, &with_catalog, &request, "owner", Caller::Owner).unwrap();
+}
+
+#[test]
+fn the_restore_of_a_failed_remodel_takes_an_effort_only_the_catalog_lists() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    let cache = crate::effort_check::test_cache("grok", CATALOG_MODELS);
+    spun_on_a_catalog_only_effort(&store, &home, &cache);
     let env = LifecycleEnv {
         effort_catalog: Some(&cache),
         ..env(&home)
@@ -2847,12 +2861,60 @@ fn the_restore_of_a_failed_remodel_puts_back_the_old_effort_with_a_catalog_cache
         model: Some("gpt-6".into()),
         ..remodel_req("codex")
     };
-    let (out, calls) = remodel_failing(&store, &env, "claude:felicity", &req, &["codex"]);
+    let (out, calls) = remodel_failing(&store, &env, "grok:felicity", &req, &["codex"]);
     let err = out.unwrap_err();
-    assert_eq!(calls, ["codex", "claude"]);
-    assert_eq!(restored_of(&err), Some("claude:felicity"), "{err}");
-    let rec = record(&store, "claude:felicity");
+    assert_eq!(calls, ["codex", "grok"]);
+    assert_eq!(restored_of(&err), Some("grok:felicity"), "{err}");
+    let rec = record(&store, "grok:felicity");
     assert_eq!(rec.status, STATUS_RUNNING);
-    assert_eq!(rec.model.as_deref(), Some("narrow"));
-    assert_eq!(rec.thinking_level.as_deref(), Some("max"));
+    assert_eq!(rec.model.as_deref(), Some("wide"));
+    assert_eq!(rec.thinking_level.as_deref(), Some("xhigh"));
+}
+
+#[test]
+fn the_restore_of_a_failed_remodel_still_fails_on_an_effort_the_catalog_and_adapter_refuse() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    let cache = crate::effort_check::test_cache("grok", CATALOG_MODELS);
+    spun_on_a_catalog_only_effort(&store, &home, &cache);
+    // The catalog is gone (or no longer lists the effort): the adapter's refusal decides.
+    let empty = crate::vendors_api::CatalogCache::default();
+    for catalogs in [Some(&empty), None] {
+        let failing = LifecycleEnv {
+            effort_catalog: catalogs,
+            ..env(&home)
+        };
+        let req = RemodelRequest {
+            model: Some("gpt-6".into()),
+            ..remodel_req("codex")
+        };
+        let (out, calls) = remodel_failing(&store, &failing, "grok:felicity", &req, &["codex"]);
+        let err = out.unwrap_err();
+        assert_eq!(calls, ["codex", "grok"]);
+        assert_eq!(restored_of(&err), None, "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(
+                "restore on grok ALSO failed: thinking_level: vendor `grok` does not support \
+                 thinking_level; omit it"
+            ),
+            "{msg}"
+        );
+        assert!(msg.ends_with("the persona is DOWN"), "{msg}");
+        // Bring the persona back for the next round.
+        let back = LifecycleEnv {
+            effort_catalog: Some(&cache),
+            ..env(&home)
+        };
+        let again = SpinUpRequest {
+            persona: "felicity".into(),
+            project: "FerroLoop".into(),
+            role: "assistant".into(),
+            vendor: "grok".into(),
+            model: Some("wide".into()),
+            thinking_level: Some("xhigh".into()),
+            ..SpinUpRequest::default()
+        };
+        spin_up(&store, &back, &again, "owner", Caller::Owner).unwrap();
+    }
 }

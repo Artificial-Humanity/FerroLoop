@@ -125,8 +125,8 @@ FerroDeck menus come from the catalog. Its error lists the efforts of the model 
 catalog lists the model. The live switch keeps the effort for a route with no CLI adapter (for
 example a webhook), because it only records the effort. The check only reads the cache. It
 does not call an adapter and does not wait. The cache fills when a client reads
-`GET /api/v1/vendors/{id}/catalog`. The restore after a failed remodel does not use the
-catalog.
+`GET /api/v1/vendors/{id}/catalog`. The restore after a failed remodel uses the same check
+as spin-up, so a session that started on an effort that only the catalog lists comes back too.
 
 An adapter that reads a vendor cache file (for example Grok's `~/.grok/models_cache.json`)
 uses one reader with these rules:
