@@ -47,7 +47,9 @@ pub fn default_catalog_registry() -> CatalogRegistry {
     let mut registry = CatalogRegistry::default();
     registry.register(Arc::new(antigravity::AntigravityCatalogAdapter));
     registry.register(Arc::new(claude::ClaudeHostAdapter::new()));
+    registry.register(Arc::new(codex_catalog::CodexCatalogAdapter));
     registry.register(Arc::new(grok::GrokCatalogAdapter));
+    registry.register(Arc::new(muse_catalog::MuseCatalogAdapter));
     registry
 }
 

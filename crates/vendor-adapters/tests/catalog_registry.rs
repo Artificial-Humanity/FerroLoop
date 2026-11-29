@@ -1,5 +1,5 @@
 //! The catalog adapters in `default_catalog_registry` (#635, FerroHost phase 2): Claude,
-//! Antigravity and Grok. Model ids are pinned to the lists FerroDeck (`ChatPane.tsx`
+//! Antigravity, Codex, Grok and Muse. Model ids are pinned to the lists FerroDeck (`ChatPane.tsx`
 //! `getVendorModelOptions`) and the Hub (`discovery.rs` default model lists) offer today.
 
 use std::ffi::OsString;
@@ -19,6 +19,14 @@ const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/grok/models_cache.json"
 );
+const CODEX_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/codex/models_cache.json"
+);
+const MUSE_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/muse");
+
+/// `MUSE_DEFAULT_MODEL` in `crates/wire/src/vendor_adapter.rs`.
+const MUSE_DEFAULT_MODEL: &str = "muse-wonder-full-1.0";
 
 fn adapter(vendor: &str) -> Arc<dyn Catalog> {
     default_catalog_registry()
@@ -52,7 +60,7 @@ fn postures(catalog: &VendorCatalog) -> Vec<(&'static str, bool)> {
 }
 
 #[test]
-fn registry_holds_claude_antigravity_and_grok_with_todays_labels_and_colours() {
+fn registry_holds_every_vendor_with_todays_labels_and_colours() {
     let registry = default_catalog_registry();
     let listed: Vec<_> = registry
         .iter()
@@ -70,18 +78,23 @@ fn registry_holds_claude_antigravity_and_grok_with_todays_labels_and_colours() {
                 ColourToken::Violet
             ),
             ("claude", "Claude Code CLI".into(), ColourToken::Orange),
+            ("codex", "OpenAI Codex".into(), ColourToken::Teal),
             ("grok", "xAI Grok".into(), ColourToken::Amber),
+            ("muse", "Muse Code".into(), ColourToken::Cyan),
         ]
     );
 }
 
 #[test]
-fn only_grok_reads_vendor_files() {
-    // The Grok CLI rewrites its model cache at any time, so the Hub reads it again. The
-    // Claude and Antigravity catalogs are built in.
-    assert!(adapter("grok").reads_vendor_files());
-    assert!(!adapter("claude").reads_vendor_files());
-    assert!(!adapter("antigravity").reads_vendor_files());
+fn only_the_cache_reading_adapters_read_vendor_files() {
+    // The Codex, Grok and Muse CLIs rewrite their model caches at any time, so the Hub reads
+    // them again. The Claude and Antigravity catalogs are built in.
+    for vendor in ["codex", "grok", "muse"] {
+        assert!(adapter(vendor).reads_vendor_files(), "{vendor}");
+    }
+    for vendor in ["claude", "antigravity"] {
+        assert!(!adapter(vendor).reads_vendor_files(), "{vendor}");
+    }
 }
 
 #[test]
@@ -95,13 +108,23 @@ fn every_built_in_catalog_is_valid_and_built_in() {
         assert_eq!(catalog.permission_source, Provenance::built_in());
         assert!(!catalog.models.is_empty(), "{}", adapter.vendor_id());
         assert!(
-            catalog
-                .models
-                .iter()
-                .all(|m| m.label.is_none() && !m.is_default),
-            "{}: today's lists show bare ids and name no default model",
+            catalog.models.iter().all(|m| m.label.is_none()),
+            "{}: today's lists show bare ids",
             adapter.vendor_id()
         );
+        // Only Muse names a default: the model a Muse launch sends when none is chosen.
+        let defaults: Vec<_> = catalog
+            .models
+            .iter()
+            .filter(|m| m.is_default)
+            .map(|m| m.id.as_str())
+            .collect();
+        let expected: &[&str] = if adapter.vendor_id() == "muse" {
+            &[MUSE_DEFAULT_MODEL]
+        } else {
+            &[]
+        };
+        assert_eq!(defaults, expected, "{}", adapter.vendor_id());
         assert!(
             catalog
                 .models
@@ -447,4 +470,561 @@ fn grok_catalog_past_its_deadline_is_a_transport_error() {
         matches!(error, VendorAdapterError::Transport { .. }),
         "{error:?}"
     );
+}
+
+// --- Codex ------------------------------------------------------------------
+
+fn write_codex_cache(home: &Path, contents: &[u8]) -> std::path::PathBuf {
+    let path = home.join(".codex/models_cache.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, contents).unwrap();
+    path
+}
+
+fn set_mtime(path: &Path, at: std::time::SystemTime) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+#[test]
+fn codex_built_in_matches_todays_lists() {
+    let catalog = adapter("codex").built_in();
+    // `CODEX_DEFAULT_MODELS` in `discovery.rs` and `CODEX_MODEL_OPTIONS` in `ChatPane.tsx`.
+    assert_eq!(
+        ids(&catalog),
+        [
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna"
+        ]
+    );
+    for model in &catalog.models {
+        // `THINKING_LEVEL_OPTIONS` in `AgentSettingsModal.tsx`.
+        assert_eq!(effort_ids(model), ["low", "medium", "high", "xhigh"]);
+        assert_eq!(model.default_effort, None);
+        assert!(!model.effort_required);
+        assert_eq!(model.context_window, None);
+        assert!(model.selectable_windows.is_empty());
+    }
+    // Codex has no `ask` posture.
+    assert_eq!(
+        postures(&catalog),
+        [
+            ("accept-edits", false),
+            ("auto", true),
+            ("plan", false),
+            ("bypass", false)
+        ]
+    );
+}
+
+#[test]
+fn codex_cache_gives_listed_models_in_cache_order_observed_at_fetch_time() {
+    let home = tempfile::tempdir().unwrap();
+    let path = write_codex_cache(home.path(), &fs::read(CODEX_FIXTURE).unwrap());
+    set_mtime(&path, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    let catalog = catalog_in("codex", home.path()).unwrap();
+    catalog.validate().unwrap();
+    // The fixture's `fetched_at` is 2026-11-28T12:00:00.123456789Z; provenance keeps it to
+    // the nanosecond within the millisecond limit.
+    let fetched = UNIX_EPOCH + Duration::new(1_795_867_200, 123_456_789);
+    assert_eq!(
+        catalog.models_source,
+        Provenance {
+            source: CatalogSource::Cache,
+            observed_at: Some(fetched),
+            max_age: None,
+        }
+    );
+    assert_eq!(catalog.permission_source, Provenance::built_in());
+    assert_eq!(
+        ids(&catalog),
+        ["gpt-9-sol", "gpt-9-astra", "gpt-8-luna", "gpt-8-terra"]
+    );
+    assert!(catalog.models.iter().all(|m| !m.is_default));
+    assert_eq!(
+        catalog.permission_modes,
+        adapter("codex").built_in().permission_modes
+    );
+}
+
+/// Without a `fetched_at` (or with one that is not a time), the file modification time is used.
+#[test]
+fn codex_cache_without_a_fetch_time_is_observed_at_the_file_time() {
+    let home = tempfile::tempdir().unwrap();
+    let mtime = UNIX_EPOCH + Duration::from_millis(1_795_000_000_123);
+    for contents in [
+        &br#"{"models": [{"slug": "gpt-x", "visibility": "list"}]}"#[..],
+        br#"{"fetched_at": "yesterday", "models": [{"slug": "gpt-x", "visibility": "list"}]}"#,
+    ] {
+        let path = write_codex_cache(home.path(), contents);
+        set_mtime(&path, mtime);
+        let catalog = catalog_in("codex", home.path()).unwrap();
+        catalog.validate().unwrap();
+        assert_eq!(ids(&catalog), ["gpt-x"]);
+        assert_eq!(catalog.models_source.observed_at, Some(mtime));
+        assert_eq!(catalog.models_source.max_age, None);
+    }
+}
+
+#[test]
+fn codex_without_a_cache_or_listed_models_is_built_in() {
+    let codex = adapter("codex");
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(catalog_in("codex", home.path()).unwrap(), codex.built_in());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let no_home = CatalogContext::new(None, &no_env, deadline);
+    assert_eq!(codex.catalog(&no_home).unwrap(), codex.built_in());
+
+    write_codex_cache(
+        home.path(),
+        br#"{"models": [{"slug": "gpt-x", "visibility": "hide"}, {"slug": "gpt-y"}]}"#,
+    );
+    assert_eq!(catalog_in("codex", home.path()).unwrap(), codex.built_in());
+    write_codex_cache(home.path(), br#"{"models": []}"#);
+    assert_eq!(catalog_in("codex", home.path()).unwrap(), codex.built_in());
+}
+
+#[test]
+fn codex_cache_that_is_not_a_model_list_is_an_error_without_its_content() {
+    let home = tempfile::tempdir().unwrap();
+    let path = "codex model cache `~/.codex/models_cache.json`";
+    for (contents, problem) in [
+        (
+            &br#"{"models": [{"slug": "TOPSECRET-token-abc"#[..],
+            "is not valid JSON",
+        ),
+        (b"TOPSECRET-token-abc", "is not valid JSON"),
+        (
+            br#"{"version": "TOPSECRET-token-abc"}"#,
+            "has the wrong shape",
+        ),
+        (
+            br#"{"models": {"TOPSECRET-token-abc": 1}}"#,
+            "has the wrong shape",
+        ),
+        (br#"["TOPSECRET-token-abc"]"#, "has the wrong shape"),
+    ] {
+        write_codex_cache(home.path(), contents);
+        let error = catalog_in("codex", home.path()).unwrap_err();
+        let VendorAdapterError::Protocol { reason, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(reason, &format!("{path} {problem}"));
+        assert!(!error.to_string().contains("TOPSECRET"), "{error}");
+    }
+}
+
+#[test]
+fn codex_cache_larger_than_the_limit_is_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    let mut contents = br#"{"models": [{"slug": "gpt-x", "visibility": "list"}]}"#.to_vec();
+    contents.resize(1024 * 1024 + 1, b' ');
+    write_codex_cache(home.path(), &contents);
+    let error = catalog_in("codex", home.path()).unwrap_err();
+    assert!(
+        matches!(error, VendorAdapterError::InvalidConfig { .. }),
+        "{error:?}"
+    );
+    contents.truncate(1024 * 1024);
+    write_codex_cache(home.path(), &contents);
+    assert_eq!(ids(&catalog_in("codex", home.path()).unwrap()), ["gpt-x"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_cache_that_is_a_symbolic_link_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let real = home.path().join("real.json");
+    fs::write(&real, fs::read(CODEX_FIXTURE).unwrap()).unwrap();
+    fs::create_dir(home.path().join(".codex")).unwrap();
+    std::os::unix::fs::symlink(&real, home.path().join(".codex/models_cache.json")).unwrap();
+    let error = catalog_in("codex", home.path()).unwrap_err();
+    let VendorAdapterError::InvalidConfig { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        reason,
+        "`~/.codex/models_cache.json` is a symbolic link; vendor cache links are not followed"
+    );
+}
+
+/// `CODEX_HOME` is not read: the Hub's discovery reads `~/.codex` for the model list.
+#[test]
+fn codex_catalog_ignores_codex_home() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    write_codex_cache(elsewhere.path(), &fs::read(CODEX_FIXTURE).unwrap());
+    let home = tempfile::tempdir().unwrap();
+    let codex_home = elsewhere.path().join(".codex");
+    let env = move |key: &str| (key == "CODEX_HOME").then(|| codex_home.as_os_str().to_owned());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let codex = adapter("codex");
+    let catalog = codex
+        .catalog(&CatalogContext::new(Some(home.path()), &env, deadline))
+        .unwrap();
+    assert_eq!(catalog, codex.built_in());
+}
+
+// --- Muse -------------------------------------------------------------------
+
+/// The default Muse catalog directory under `home`.
+fn muse_dir(home: &Path) -> std::path::PathBuf {
+    home.join(".local/share/muse/model-catalog")
+}
+
+fn copy_muse_fixtures(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    for name in ["10-meta.json", "20-extra.json"] {
+        fs::copy(Path::new(MUSE_FIXTURES).join(name), dir.join(name)).unwrap();
+    }
+}
+
+fn muse_with_env(
+    home: &Path,
+    env: &(dyn Fn(&str) -> Option<OsString> + Send + Sync),
+) -> Result<VendorCatalog, VendorAdapterError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    adapter("muse").catalog(&CatalogContext::new(Some(home), env, deadline))
+}
+
+fn defaults(catalog: &VendorCatalog) -> Vec<&str> {
+    catalog
+        .models
+        .iter()
+        .filter(|m| m.is_default)
+        .map(|m| m.id.as_str())
+        .collect()
+}
+
+#[test]
+fn muse_built_in_matches_todays_lists_with_the_launch_default() {
+    let catalog = adapter("muse").built_in();
+    // `MUSE_CATALOG_MODELS` in `crates/wire` and `MUSE_MODEL_OPTIONS` in `ChatPane.tsx`.
+    assert_eq!(
+        ids(&catalog),
+        [MUSE_DEFAULT_MODEL, "muse-wonder-1.0", "muse-spark-1.3"]
+    );
+    assert_eq!(defaults(&catalog), [MUSE_DEFAULT_MODEL]);
+    for model in &catalog.models {
+        assert_eq!(effort_ids(model), ["low", "medium", "high", "xhigh"]);
+        assert_eq!(model.default_effort, None);
+        assert!(!model.effort_required);
+    }
+    // Muse has no `plan` posture.
+    assert_eq!(
+        postures(&catalog),
+        [
+            ("ask", false),
+            ("accept-edits", false),
+            ("auto", true),
+            ("bypass", false)
+        ]
+    );
+}
+
+/// The files merge in name order; the files' own default flags are cleared, and the fixtures
+/// do not list `MUSE_DEFAULT_MODEL`, so no model is the default.
+#[test]
+fn muse_files_merge_and_name_no_default_without_the_launch_model() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = muse_dir(home.path());
+    copy_muse_fixtures(&dir);
+    fs::write(dir.join("notes.txt"), b"TOPSECRET not JSON").unwrap();
+    let older = UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+    let newer = UNIX_EPOCH + Duration::from_secs(1_795_000_000);
+    set_mtime(&dir.join("10-meta.json"), newer);
+    set_mtime(&dir.join("20-extra.json"), older);
+
+    let catalog = catalog_in("muse", home.path()).unwrap();
+    catalog.validate().unwrap();
+    assert_eq!(
+        ids(&catalog),
+        [
+            "muse-alpha-2",
+            "muse-beta-1",
+            "muse-gamma-1",
+            "muse-delta-1"
+        ]
+    );
+    assert!(defaults(&catalog).is_empty(), "{:?}", defaults(&catalog));
+    assert_eq!(
+        catalog.models_source,
+        Provenance {
+            source: CatalogSource::Cache,
+            observed_at: Some(newer),
+            max_age: None,
+        }
+    );
+    assert_eq!(
+        effort_ids(&catalog.models[0]),
+        ["minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(catalog.models[1].context_window, Some(128_000));
+    assert_eq!(
+        catalog.permission_modes,
+        adapter("muse").built_in().permission_modes
+    );
+}
+
+/// `MUSE_DEFAULT_MODEL` becomes the only default when a file lists it, whatever the files'
+/// own flags say.
+#[test]
+fn muse_launch_default_is_the_only_default() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = muse_dir(home.path());
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("a.json"),
+        br#"{"rows": [
+            {"model_id": "muse-spark-1.3", "visibility": "visible", "is_default": true},
+            {"model_id": "muse-wonder-full-1.0", "visibility": "visible", "is_default": false},
+            {"model_id": "muse-wonder-1.0", "visibility": "visible", "is_default": true}
+        ]}"#,
+    )
+    .unwrap();
+    let catalog = catalog_in("muse", home.path()).unwrap();
+    catalog.validate().unwrap();
+    assert_eq!(
+        ids(&catalog),
+        ["muse-spark-1.3", MUSE_DEFAULT_MODEL, "muse-wonder-1.0"]
+    );
+    assert_eq!(defaults(&catalog), [MUSE_DEFAULT_MODEL]);
+}
+
+#[test]
+fn muse_without_files_or_visible_models_is_built_in() {
+    let muse = adapter("muse");
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(catalog_in("muse", home.path()).unwrap(), muse.built_in());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let no_home = CatalogContext::new(None, &no_env, deadline);
+    assert_eq!(muse.catalog(&no_home).unwrap(), muse.built_in());
+
+    let dir = muse_dir(home.path());
+    fs::create_dir_all(&dir).unwrap();
+    assert_eq!(catalog_in("muse", home.path()).unwrap(), muse.built_in());
+    fs::write(dir.join("readme.txt"), b"not a catalog").unwrap();
+    assert_eq!(catalog_in("muse", home.path()).unwrap(), muse.built_in());
+    fs::write(
+        dir.join("a.json"),
+        br#"{"rows": [{"model_id": "assetgen-x", "visibility": "visible"},
+                      {"model_id": "muse-y", "visibility": "hidden"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(catalog_in("muse", home.path()).unwrap(), muse.built_in());
+}
+
+/// `$XDG_DATA_HOME` (absolute) replaces `~/.local/share`, also outside the home directory; a
+/// relative or empty value is ignored.
+#[test]
+fn muse_reads_xdg_data_home_when_it_is_absolute() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    fs::create_dir_all(muse_dir(home.path())).unwrap();
+    fs::write(
+        muse_dir(home.path()).join("a.json"),
+        br#"{"rows": [{"model_id": "muse-home", "visibility": "visible"}]}"#,
+    )
+    .unwrap();
+    let xdg_dir = data.path().join("muse/model-catalog");
+    fs::create_dir_all(&xdg_dir).unwrap();
+    fs::write(
+        xdg_dir.join("a.json"),
+        br#"{"rows": [{"model_id": "muse-xdg", "visibility": "visible"}]}"#,
+    )
+    .unwrap();
+
+    let data_path = data.path().to_owned();
+    let xdg = move |key: &str| (key == "XDG_DATA_HOME").then(|| data_path.as_os_str().to_owned());
+    assert_eq!(
+        ids(&muse_with_env(home.path(), &xdg).unwrap()),
+        ["muse-xdg"]
+    );
+    assert_eq!(
+        ids(&catalog_in("muse", home.path()).unwrap()),
+        ["muse-home"]
+    );
+    for ignored in ["", "relative/data"] {
+        let env = move |key: &str| (key == "XDG_DATA_HOME").then(|| OsString::from(ignored));
+        assert_eq!(
+            ids(&muse_with_env(home.path(), &env).unwrap()),
+            ["muse-home"],
+            "{ignored:?}"
+        );
+    }
+    // With no home, nothing is read, even with `$XDG_DATA_HOME` set.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let muse = adapter("muse");
+    assert_eq!(
+        muse.catalog(&CatalogContext::new(None, &xdg, deadline))
+            .unwrap(),
+        muse.built_in()
+    );
+}
+
+/// A `$XDG_DATA_HOME/muse` link that leaves `$XDG_DATA_HOME` is refused, and the message names
+/// the variable, not its value.
+#[cfg(unix)]
+#[test]
+fn muse_catalog_directory_must_stay_under_xdg_data_home() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    copy_muse_fixtures(&elsewhere.path().join("model-catalog"));
+    std::os::unix::fs::symlink(elsewhere.path(), data.path().join("muse")).unwrap();
+    let data_path = data.path().to_owned();
+    let xdg = move |key: &str| (key == "XDG_DATA_HOME").then(|| data_path.as_os_str().to_owned());
+    let error = muse_with_env(home.path(), &xdg).unwrap_err();
+    let VendorAdapterError::InvalidConfig { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        reason,
+        "`$XDG_DATA_HOME/muse/model-catalog` resolves outside `$XDG_DATA_HOME`"
+    );
+    assert!(!reason.contains(&*data.path().to_string_lossy()));
+}
+
+#[cfg(unix)]
+#[test]
+fn muse_catalog_file_that_is_a_symbolic_link_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = muse_dir(home.path());
+    copy_muse_fixtures(&dir);
+    std::os::unix::fs::symlink(dir.join("10-meta.json"), dir.join("30-link.json")).unwrap();
+    let error = catalog_in("muse", home.path()).unwrap_err();
+    let VendorAdapterError::InvalidConfig { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        reason,
+        "a JSON file in `~/.local/share/muse/model-catalog` is a symbolic link; vendor cache \
+         links are not followed"
+    );
+}
+
+#[test]
+fn muse_catalog_caps_the_file_count_and_total_bytes() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = muse_dir(home.path());
+    fs::create_dir_all(&dir).unwrap();
+    let row = br#"{"rows": [{"model_id": "muse-a", "visibility": "visible"}]}"#;
+    for n in 0..64 {
+        fs::write(dir.join(format!("{n:02}.json")), row).unwrap();
+    }
+    assert_eq!(ids(&catalog_in("muse", home.path()).unwrap()), ["muse-a"]);
+    fs::write(dir.join("64.json"), row).unwrap();
+    let error = catalog_in("muse", home.path()).unwrap_err();
+    let VendorAdapterError::InvalidConfig { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        reason,
+        "`~/.local/share/muse/model-catalog` holds more than 64 JSON files"
+    );
+
+    // Five files of 1 MiB - 1 are over the 4 MiB budget together, though each is allowed.
+    for entry in fs::read_dir(&dir).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let mut big = row.to_vec();
+    big.resize(1024 * 1024 - 1, b' ');
+    for n in 0..4 {
+        fs::write(dir.join(format!("{n}.json")), &big).unwrap();
+    }
+    assert_eq!(ids(&catalog_in("muse", home.path()).unwrap()), ["muse-a"]);
+    fs::write(dir.join("4.json"), &big).unwrap();
+    let error = catalog_in("muse", home.path()).unwrap_err();
+    let VendorAdapterError::InvalidConfig { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        reason,
+        "the JSON files in `~/.local/share/muse/model-catalog` hold more than 4194304 bytes \
+         together"
+    );
+}
+
+/// When no file is usable the answer is a `Protocol` error with fixed text; one usable file is
+/// enough. No message repeats file content.
+#[test]
+fn muse_catalog_with_no_usable_file_is_an_error_without_its_content() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = muse_dir(home.path());
+    fs::create_dir_all(&dir).unwrap();
+    let shown = "muse model catalog `~/.local/share/muse/model-catalog`";
+    for (contents, problem) in [
+        (
+            &br#"{"rows": [{"model_id": "TOPSECRET-token-abc"#[..],
+            "has no usable file; the first file is not valid JSON",
+        ),
+        (
+            br#"{"rows": "TOPSECRET-token-abc"}"#,
+            "has no usable file; the first file has the wrong shape",
+        ),
+        (
+            br#"["TOPSECRET-token-abc"]"#,
+            "has no usable file; the first file has the wrong shape",
+        ),
+    ] {
+        fs::write(dir.join("TOPSECRET-name.json"), contents).unwrap();
+        let error = catalog_in("muse", home.path()).unwrap_err();
+        let VendorAdapterError::Protocol { reason, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(reason, &format!("{shown} {problem}"));
+        assert!(!error.to_string().contains("TOPSECRET"), "{error}");
+    }
+    fs::write(
+        dir.join("a.json"),
+        br#"{"rows": [{"model_id": "muse-a", "visibility": "visible"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(ids(&catalog_in("muse", home.path()).unwrap()), ["muse-a"]);
+}
+
+#[test]
+fn every_cache_answer_validates() {
+    let home = tempfile::tempdir().unwrap();
+    write_grok_cache(home.path(), &fs::read(FIXTURE).unwrap());
+    write_codex_cache(home.path(), &fs::read(CODEX_FIXTURE).unwrap());
+    copy_muse_fixtures(&muse_dir(home.path()));
+    for vendor in ["codex", "grok", "muse"] {
+        let catalog = catalog_in(vendor, home.path()).unwrap();
+        catalog
+            .validate()
+            .unwrap_or_else(|e| panic!("{vendor}: {e}"));
+        assert_eq!(
+            catalog.models_source.source,
+            CatalogSource::Cache,
+            "{vendor}"
+        );
+    }
+}
+
+#[test]
+fn codex_and_muse_past_their_deadline_are_transport_errors() {
+    let home = tempfile::tempdir().unwrap();
+    write_codex_cache(home.path(), &fs::read(CODEX_FIXTURE).unwrap());
+    copy_muse_fixtures(&muse_dir(home.path()));
+    for vendor in ["codex", "muse"] {
+        let error = adapter(vendor)
+            .catalog(&CatalogContext::new(
+                Some(home.path()),
+                &no_env,
+                Instant::now(),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, VendorAdapterError::Transport { .. }),
+            "{vendor}: {error:?}"
+        );
+    }
 }

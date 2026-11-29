@@ -50,16 +50,198 @@
 //!
 //! The files carry no fetch time, so [`ParsedCatalog::fetched_at`] is `None`; the caller uses the
 //! file modification time.
-// Wired into the Catalog impls in the next commit; until then only the tests call this module.
-#![cfg_attr(not(test), allow(dead_code))]
+//!
+//! **The adapter** ([`MuseCatalogAdapter`]) reads the `*.json` files of
+//! `<data>/muse/model-catalog`, where `<data>` is `$XDG_DATA_HOME` when it is set to an absolute
+//! path, else `<home>/.local/share` (the XDG default; a relative or empty value is ignored, as
+//! the XDG specification says). An explicit `$XDG_DATA_HOME` can be outside the home directory:
+//! the user set it, and the Muse CLI writes its catalog there. The catalog directory must then
+//! resolve under `$XDG_DATA_HOME`. The variable is read only through [`CatalogContext::var`];
+//! a Hub with a home override gives no variables, so it reads `<home>/.local/share`.
+//!
+//! **Default model.** A launch with no model sends `MUSE_DEFAULT_MODEL` (`muse-wonder-full-1.0`,
+//! `crates/wire/src/vendor_adapter.rs`). So the catalog marks that model as the default when it
+//! lists it, and clears the files' own `is_default` flags. When the list does not have that
+//! model, no model is the default.
 
-use fl_core::vendor_adapter::ModelOption;
+use std::time::SystemTime;
+
+use fl_core::permissions::Vendor;
+use fl_core::vendor_adapter::{
+    Adapter, AdapterDescriptor, Catalog, CatalogContext, ColourToken, ModelOption, Provenance,
+    VendorAdapterError, VendorCatalog,
+};
 use serde_json::Value;
 
+use crate::catalog_common::{
+    CacheRoot, cache_provenance, log_parse_report, permission_modes_for, read_cache_dir,
+};
 use crate::catalog_parse::{
     ModelList, ParseError, ParseReport, ParsedCatalog, SkipReason, SkippedFile, SkippedRow,
     context_window, efforts, label, parse_json, row_id,
 };
+
+/// The model a Muse launch sends when no model is chosen: `MUSE_DEFAULT_MODEL` in
+/// `crates/wire/src/vendor_adapter.rs`. This crate does not depend on `fl-wire`; the composition
+/// test in `fl-cli` (`cmd::agent::tests`) checks that the two are equal.
+pub(crate) const MUSE_DEFAULT_MODEL: &str = "muse-wonder-full-1.0";
+
+/// Muse models FerroDeck (`MUSE_MODEL_OPTIONS` in `ChatPane.tsx`) and the Hub
+/// (`MUSE_CATALOG_MODELS` in `crates/wire/src/vendor_adapter.rs`) offer today, in that order.
+const MUSE_BUILT_IN_MODELS: [&str; 3] = [MUSE_DEFAULT_MODEL, "muse-wonder-1.0", "muse-spark-1.3"];
+
+/// The efforts FerroDeck offers every model today (`THINKING_LEVEL_OPTIONS` in
+/// `AgentSettingsModal.tsx`). A launch sends no effort unless the user chooses one.
+const MUSE_BUILT_IN_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+/// The environment variable that names the XDG data directory.
+const XDG_DATA_HOME: &str = "XDG_DATA_HOME";
+
+/// The catalog directory under the XDG data directory.
+const MUSE_CATALOG_DIR: &str = "muse/model-catalog";
+
+/// The XDG data directory under the home directory when `$XDG_DATA_HOME` is not used.
+const DEFAULT_DATA_DIR: &str = ".local/share";
+
+/// At most this many JSON files are read. The CLI writes one file for each provider profile.
+pub(crate) const MAX_CATALOG_FILES: usize = 64;
+
+/// At most this many bytes are read from all the JSON files together (each file is also capped
+/// at 1 MiB, as the Hub's discovery caps it).
+pub(crate) const MAX_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The Muse [`Catalog`]: models and efforts from the CLI's model-catalog files, else built in.
+///
+/// Permission postures are always built in ([`permission_modes_for`]: Muse has no `plan`). The
+/// cache answer has no maximum age and is observed at the newest modification time of the files
+/// read. [`Catalog::reads_vendor_files`] is `true`, so the Hub reads the files again about every
+/// 30 s.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct MuseCatalogAdapter;
+
+impl Adapter for MuseCatalogAdapter {
+    fn vendor_id(&self) -> &'static str {
+        "muse"
+    }
+}
+
+impl Catalog for MuseCatalogAdapter {
+    fn descriptor(&self) -> AdapterDescriptor {
+        AdapterDescriptor {
+            label: "Muse Code".to_owned(),
+            colour: ColourToken::Cyan,
+        }
+    }
+
+    fn built_in(&self) -> VendorCatalog {
+        let models = MUSE_BUILT_IN_MODELS
+            .into_iter()
+            .map(|id| ModelOption {
+                id: id.to_owned(),
+                label: None,
+                is_default: false,
+                efforts: crate::catalog_common::efforts(&MUSE_BUILT_IN_EFFORTS),
+                default_effort: None,
+                effort_required: false,
+                context_window: None,
+                selectable_windows: Vec::new(),
+            })
+            .collect();
+        muse_catalog(models, Provenance::built_in())
+    }
+
+    /// The `*.json` files of the Muse model-catalog directory, parsed by
+    /// [`parse_muse_catalog_files`]. No home, a missing directory, a directory with no JSON file,
+    /// or files with no visible model give [`Catalog::built_in`]. When every file is unusable,
+    /// the answer is a `Protocol` error with fixed text: no file name or content is put in an
+    /// error.
+    fn catalog(&self, cx: &CatalogContext<'_>) -> Result<VendorCatalog, VendorAdapterError> {
+        let vendor = self.vendor_id();
+        let setting = cx.var(XDG_DATA_HOME).map(std::path::PathBuf::from);
+        let (root, rel_dir, shown) = match setting.as_deref() {
+            Some(path) if path.is_absolute() => (
+                CacheRoot::Setting {
+                    name: "$XDG_DATA_HOME",
+                    path,
+                },
+                MUSE_CATALOG_DIR.to_owned(),
+                format!("$XDG_DATA_HOME/{MUSE_CATALOG_DIR}"),
+            ),
+            _ => (
+                CacheRoot::Home,
+                format!("{DEFAULT_DATA_DIR}/{MUSE_CATALOG_DIR}"),
+                format!("~/{DEFAULT_DATA_DIR}/{MUSE_CATALOG_DIR}"),
+            ),
+        };
+        let Some(files) = read_cache_dir(
+            cx,
+            vendor,
+            root,
+            &rel_dir,
+            MAX_CATALOG_FILES,
+            MAX_CATALOG_BYTES,
+        )?
+        else {
+            return Ok(self.built_in());
+        };
+        if files.is_empty() {
+            return Ok(self.built_in());
+        }
+        let protocol = |problem: String| VendorAdapterError::Protocol {
+            vendor: vendor.to_owned(),
+            reason: format!("muse model catalog `{shown}` {problem}"),
+        };
+        let inputs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|file| (file.name.as_str(), file.bytes.as_slice()))
+            .collect();
+        let mut parsed = parse_muse_catalog_files(&inputs).map_err(|error| {
+            protocol(
+                match error {
+                    ParseError::InvalidJson(_) => {
+                        "has no usable file; the first file is not valid JSON"
+                    }
+                    ParseError::WrongShape(_) => {
+                        "has no usable file; the first file has the wrong shape"
+                    }
+                }
+                .to_owned(),
+            )
+        })?;
+        // The files' own default flags are replaced below, so a second flag is not a problem.
+        parsed.report.extra_default_models = 0;
+        log_parse_report(vendor, &parsed.report);
+        if parsed.models.is_empty() {
+            return Ok(self.built_in());
+        }
+        let observed_at: Option<SystemTime> = files.iter().filter_map(|file| file.modified).max();
+        let catalog = muse_catalog(parsed.models, cache_provenance(observed_at, None));
+        // The parser only gives valid models; this guards that promise without echoing ids.
+        catalog
+            .validate()
+            .map_err(|_| protocol("gives an invalid catalog".to_owned()))?;
+        Ok(catalog)
+    }
+
+    /// The CLI writes and rewrites its model-catalog files at any time.
+    fn reads_vendor_files(&self) -> bool {
+        true
+    }
+}
+
+/// A Muse catalog of `models` with the launch default ([`MUSE_DEFAULT_MODEL`]) as the only
+/// default model, when it is listed.
+fn muse_catalog(mut models: Vec<ModelOption>, models_source: Provenance) -> VendorCatalog {
+    for model in &mut models {
+        model.is_default = model.id == MUSE_DEFAULT_MODEL;
+    }
+    VendorCatalog {
+        models,
+        models_source,
+        permission_modes: permission_modes_for(Vendor::Muse),
+        permission_source: Provenance::built_in(),
+    }
+}
 
 /// Muse effort tiers in the order the CLI accepts them.
 const TIER_ORDER: [&str; 8] = [

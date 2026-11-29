@@ -25,8 +25,6 @@
 //! A row whose trimmed id has one is skipped ([`SkipReason::ControlCharacter`]), an effort id with
 //! one is skipped like any unusable effort, and a label with one is dropped (the model stays and
 //! FerroDeck shows its id), counted in [`ParseReport::control_character_labels`].
-// Wired into the Catalog impls in the next commit; until then only the tests call this module.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::BTreeSet;
 use std::time::SystemTime;

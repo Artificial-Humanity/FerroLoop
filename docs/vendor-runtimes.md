@@ -113,7 +113,8 @@ The adapter reads the Hub's home: `home_override`, or else `$HOME`. A Hub with a
 override gives the adapter no environment variables.
 
 An adapter that reads a vendor cache file (for example Grok's `~/.grok/models_cache.json`)
-uses one reader with these rules:
+uses one reader with these rules. An adapter that reads a directory of cache files (Muse) uses
+the same rules for each file:
 
 * The reader never follows a symbolic link as the final part of the path. It refuses the link
   with the error kind `invalid_config` and a fixed message, so the Hub serves the built-in
@@ -126,8 +127,13 @@ uses one reader with these rules:
 * The limit is 1 MiB, the same limit as the Hub's model discovery (`MODEL_FILE_MAX_BYTES`).
   A larger file is an `invalid_config` error.
 * `VendorCatalog::validate` refuses a control character in a model or effort id or label.
-* The error messages of the reader and of the Grok parser are fixed text with a cause, for
+* The error messages of the reader and of the parsers are fixed text with a cause, for
   example "is not valid JSON" or "has the wrong shape". They never contain text from the file.
+  A directory error does not name a file.
+* A parser can remove or change a bad entry, for example an empty id or a repeated id. When
+  it does, the adapter writes one line to the Hub log for each read. The line gives only
+  counts, for example "2 skipped rows". It never gives an id, a file name or file text. The
+  line does not count rows that the vendor or an owner rule hides.
 
 Notes about the adapters:
 
@@ -144,6 +150,39 @@ Notes about the adapters:
   too. The Grok adapter reports `reads_vendor_files() == true`, so the Hub reads the cache
   file again each 30 seconds, also after a built-in answer. Thus a cache file that the Grok
   CLI writes later is seen without a Hub restart or `?refresh=1`.
+* Codex: the models come from `~/.codex/models_cache.json`. The Hub's model discovery reads
+  the same file. The adapter does not read `CODEX_HOME`, because discovery does not read it
+  for models. The adapter shows only the rows with `visibility` set to `list`, in the cache
+  order. No model is the default. The answer is observed at the `fetched_at` time in the file.
+  When the file has no correct `fetched_at`, the answer is observed at the file modification
+  time. The answer has no maximum age. When the file is missing or lists no model, the adapter
+  gives its built-in list. This list is the FerroDeck and Hub list of today:
+  `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol` and `gpt-6-luna`. Each built-in
+  model offers `low`, `medium`, `high` and `xhigh`. Codex does not offer the `ask` posture.
+* Muse: the models come from the `*.json` files in `$XDG_DATA_HOME/muse/model-catalog`. When
+  `XDG_DATA_HOME` is not set, is empty or is not an absolute path, the directory is
+  `~/.local/share/muse/model-catalog`. The adapter reads the variable only from the Hub
+  environment. A Hub with a home override gives no variables, so it reads the default
+  directory.
+* Muse and `XDG_DATA_HOME`: the variable can point to a location outside the home directory.
+  The adapter reads that location, because the user set the variable and the Muse CLI writes
+  its files there. The catalog directory must resolve to a location in `$XDG_DATA_HOME`. A
+  `muse` link to a location outside it is refused (`invalid_config`). An error message shows
+  the name `$XDG_DATA_HOME`, not its value. With no home, the adapter reads no files.
+* Muse limits: the adapter reads at most 64 JSON files and at most 4 MiB from all files
+  together. Each file has the 1 MiB limit. More files or more bytes is an `invalid_config`
+  error. The adapter ignores names that do not end in `.json`. It reads the files in name
+  order and merges their rows. A file that is not correct is skipped. When no file is
+  correct, the result is a `protocol` error.
+* Muse default model: a launch with no model sends `muse-wonder-full-1.0`
+  (`MUSE_DEFAULT_MODEL`). Thus the catalog marks this model as the default when the list has
+  it. The adapter ignores the `is_default` flags in the files. When the list does not have
+  this model, no model is the default. The built-in list is the FerroDeck and Hub list of
+  today: `muse-wonder-full-1.0` (the default), `muse-wonder-1.0` and `muse-spark-1.3`. Each
+  built-in model offers `low`, `medium`, `high` and `xhigh`. Muse does not offer the `plan`
+  posture.
+* Codex and Muse report `reads_vendor_files() == true`, as Grok does. The Hub reads their
+  files again each 30 seconds.
 
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain
