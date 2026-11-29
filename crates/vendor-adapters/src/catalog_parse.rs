@@ -85,6 +85,10 @@ pub(crate) struct ParseReport {
     pub(crate) truncated_models: usize,
     /// The file has a `fetched_at` that is not an RFC 3339 time within the provenance range.
     pub(crate) invalid_fetched_at: bool,
+    /// Sources asked live that gave no usable answer while another source answered (the
+    /// `local` vendor's engines): they timed out, broke the connection, gave an unusable answer
+    /// or have an unusable address setting. An engine that is not running is not counted.
+    pub(crate) failed_engines: usize,
 }
 
 /// A row that the parser left out, by its position in its file.

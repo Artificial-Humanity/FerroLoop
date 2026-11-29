@@ -25,14 +25,27 @@
 //! No engine needs authentication. Error messages are fixed text: they name the engine or the
 //! setting, never the setting's value or the answer's content.
 //!
-//! * An engine that does not answer (not running, refused, unknown host, or too slow) is left
-//!   out. A good answer from the other engine is still served.
-//! * When no engine answers at all, the answer is an empty `live` list: no local model is
-//!   running. An empty list is a valid catalog.
-//! * When no engine gives a usable answer, a setting that is not a usable address makes the
-//!   call an `InvalidConfig` error; otherwise an unusable answer (a redirect, an error status,
-//!   more than 1 MiB, or JSON of the wrong shape) makes it a `Protocol` error. When the other
-//!   engine answers, its models are served and the problem is not reported.
+//! * **Not running** is only a clear "no" from the network: the connection is refused, or the
+//!   host or network is unreachable. Such an engine is left out.
+//! * **Not answering** is a failure of that engine: it accepts the connection and stalls, a
+//!   connect or name lookup does not finish in time, the connection breaks, or the answer is
+//!   not usable. ureq gives one timeout for the whole call and does not say which step timed
+//!   out, so every timeout counts as not answering (see `http::classify`).
+//! * **A host name that does not resolve** is a failure too, not "not running": the default
+//!   addresses are loopback names that always resolve, so a failed lookup means a wrong host
+//!   name in a setting or a DNS fault. As a failure, it keeps the Hub's last good list (with
+//!   the error) and does not replace it with an empty one.
+//! * When at least one engine answers (also with no models), its models are served as a `live`
+//!   list. Each other engine that failed (not answering, or a setting that is not a usable
+//!   address) is counted in the [`ParseReport`] and its log line (a count only).
+//! * When no engine answers and every engine is not running, the answer is an empty `live`
+//!   list: no local model is running. An empty list is a valid catalog.
+//! * When no engine answers and one has failed, the call is an error, so the Hub serves the
+//!   last good answer (or the built-in list), marked stale, with the error. A setting that is
+//!   not a usable address is an `InvalidConfig` error; else an unusable answer (a redirect, an
+//!   error status, more than 1 MiB, or JSON of the wrong shape) is a `Protocol` error; else an
+//!   engine whose host name does not resolve, that did not answer in time or that broke the
+//!   connection is a `Transport` error.
 //! * Rows without a usable id (blank, too long, with a control character, or repeated) are
 //!   skipped by the `catalog_parse` rules. Ids that the engine's launch adapter would replace
 //!   with its default model are skipped too, so a chosen model is the model that runs.
@@ -67,6 +80,7 @@ use fl_core::vendor_adapter::{
 };
 use serde_json::Value;
 
+use crate::catalog_common::{ReportSource, log_parse_report};
 use crate::catalog_parse::{ModelList, ParseError, ParseReport, SkipReason, SkippedRow, row_id};
 use http::{BaseUrl, FetchError};
 
@@ -141,8 +155,11 @@ enum EngineOutcome {
     /// The engine answered: its usable model names, sorted. Rows without a usable id, hidden
     /// rows and names that the launch adapter would not run as given are left out.
     Up(Vec<String>),
-    /// No answer: the engine is not running or not reachable.
+    /// Not running: the connection was refused, or there is no route.
     Down,
+    /// No full answer: the host name did not resolve, the request timed out or the connection
+    /// broke. Fixed text that completes "the <engine> engine ...".
+    Silent(&'static str),
     /// The answer is not usable. Fixed text that completes "the <engine> engine ...".
     Failed(&'static str),
     /// The address setting with this name is not usable.
@@ -156,12 +173,21 @@ struct Probe {
 }
 
 impl Probe {
-    /// Engines that did not answer.
+    /// Engines that are not running.
     #[cfg(test)]
     fn down(&self) -> usize {
         self.outcomes
             .iter()
             .filter(|(_, outcome)| *outcome == EngineOutcome::Down)
+            .count()
+    }
+
+    /// Engines that did not give a full answer in time.
+    #[cfg(test)]
+    fn silent(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|(_, outcome)| matches!(outcome, EngineOutcome::Silent(_)))
             .count()
     }
 }
@@ -218,7 +244,14 @@ fn ask(engine: Engine, target: Result<BaseUrl, &'static str>, timeout: Duration)
     };
     let bytes = match http::get(&base.join(engine.models_path()), timeout) {
         Ok(bytes) => bytes,
-        Err(FetchError::Unreachable) => return EngineOutcome::Down,
+        Err(FetchError::NotRunning) => return EngineOutcome::Down,
+        Err(FetchError::HostNotFound) => {
+            return EngineOutcome::Silent("host name does not resolve");
+        }
+        Err(FetchError::TimedOut) => return EngineOutcome::Silent("did not answer in time"),
+        Err(FetchError::ConnectionBroken) => {
+            return EngineOutcome::Silent("broke the connection before a full answer");
+        }
         Err(FetchError::Redirect) => {
             return EngineOutcome::Failed("answered with a redirect, which is not followed");
         }
@@ -334,13 +367,28 @@ impl Catalog for LocalCatalogAdapter {
     }
 
     fn catalog(&self, cx: &CatalogContext<'_>) -> Result<VendorCatalog, VendorAdapterError> {
-        let probe = probe(cx)?;
+        let (catalog, report) = Self::assemble(probe(cx)?)?;
+        log_parse_report(VENDOR, &report, ReportSource::LiveProbe);
+        Ok(catalog)
+    }
+
+    /// Nothing is read from files: the models come from the engines' HTTP answers.
+    fn reads_vendor_files(&self) -> bool {
+        false
+    }
+}
+
+impl LocalCatalogAdapter {
+    /// The catalog (or the error) for the engines' outcomes, and what was left out. See the
+    /// module documentation for the rules.
+    fn assemble(probe: Probe) -> Result<(VendorCatalog, ParseReport), VendorAdapterError> {
         let observed_at = SystemTime::now();
         let mut list = ModelList::default();
         let mut report = ParseReport::default();
         let mut answered = false;
         let mut misconfigured = Vec::new();
         let mut failed = Vec::new();
+        let mut silent = Vec::new();
         for (engine, outcome) in probe.outcomes {
             match outcome {
                 EngineOutcome::Up(names) => {
@@ -366,6 +414,9 @@ impl Catalog for LocalCatalogAdapter {
                     }
                 }
                 EngineOutcome::Down => {}
+                EngineOutcome::Silent(problem) => {
+                    silent.push(format!("the {} engine {problem}", engine.label()));
+                }
                 EngineOutcome::Failed(problem) => {
                     failed.push(format!("the {} engine {problem}", engine.label()));
                 }
@@ -389,6 +440,14 @@ impl Catalog for LocalCatalogAdapter {
                 reason: failed.join("; "),
             });
         }
+        if !answered && !silent.is_empty() {
+            return Err(VendorAdapterError::Transport {
+                vendor: VENDOR.to_owned(),
+                reason: silent.join("; "),
+            });
+        }
+        // An engine answered: the others that failed are counted, not hidden.
+        report.failed_engines = misconfigured.len() + failed.len() + silent.len();
         let catalog = Self::catalog_of(
             list.finish(&mut report),
             Provenance {
@@ -404,12 +463,7 @@ impl Catalog for LocalCatalogAdapter {
                 vendor: VENDOR.to_owned(),
                 reason: "the local engines gave an invalid catalog".to_owned(),
             })?;
-        Ok(catalog)
-    }
-
-    /// Nothing is read from files: the models come from the engines' HTTP answers.
-    fn reads_vendor_files(&self) -> bool {
-        false
+        Ok((catalog, report))
     }
 }
 

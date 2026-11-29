@@ -80,7 +80,8 @@ use fl_core::vendor_adapter::{
 use serde_json::Value;
 
 use crate::catalog_common::{
-    CacheRoot, cache_provenance, log_parse_report, permission_modes_for, read_cache_dir,
+    CacheRoot, ReportSource, cache_provenance, log_parse_report, permission_modes_for,
+    read_cache_dir,
 };
 use crate::catalog_parse::{
     ModelList, ParseError, ParseReport, ParsedCatalog, SkipReason, SkippedFile, SkippedRow,
@@ -167,7 +168,7 @@ impl Catalog for MuseCatalogAdapter {
     fn catalog(&self, cx: &CatalogContext<'_>) -> Result<VendorCatalog, VendorAdapterError> {
         let (catalog, report) = self.catalog_with_report(cx)?;
         if let Some(report) = report {
-            log_parse_report(self.vendor_id(), &report);
+            log_parse_report(self.vendor_id(), &report, ReportSource::CacheFile);
         }
         Ok(catalog)
     }

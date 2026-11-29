@@ -211,7 +211,7 @@ fn both_engines_are_merged_in_a_fixed_order_and_validate() {
 }
 
 #[test]
-fn an_engine_that_is_down_is_skipped_and_counted() {
+fn an_engine_that_is_down_is_skipped_and_not_counted_as_failed() {
     let ollama = TestEngine::json(OLLAMA_TAGS);
     let env = engines_at(ollama.port, closed_port());
     let cx = CatalogContext::new(None, env.as_ref(), Instant::now() + far());
@@ -219,8 +219,10 @@ fn an_engine_that_is_down_is_skipped_and_counted() {
     assert_eq!(probe.down(), 1);
     assert_eq!(probe.outcomes[1], (Engine::Lemonade, EngineOutcome::Down));
 
-    let catalog = catalog_with(&env, far()).unwrap();
+    let (catalog, report) = assembled(&env).unwrap();
     assert_eq!(ids(&catalog), ["ollama:llama3.2:latest", "ollama:qwen3:8b"]);
+    assert_eq!(report.failed_engines, 0);
+    assert_eq!(crate::catalog_common::report_summary(&report), None);
 }
 
 /// With no engine running, the answer is a valid, empty live list with a maximum age, so the
@@ -228,6 +230,8 @@ fn an_engine_that_is_down_is_skipped_and_counted() {
 #[test]
 fn no_engine_running_is_an_empty_live_list() {
     let env = engines_at(closed_port(), closed_port());
+    let (_, report) = assembled(&env).unwrap();
+    assert_eq!(report.failed_engines, 0);
     let catalog = catalog_with(&env, far()).unwrap();
     catalog.validate().unwrap();
     assert!(catalog.models.is_empty());
@@ -236,10 +240,17 @@ fn no_engine_running_is_an_empty_live_list() {
     assert_eq!(catalog.permission_modes, permission_modes());
 }
 
-/// A slow engine is cut off at 500 ms (or the context deadline, when sooner) and left out; the
-/// other engine's models are served. A stalled body counts as slow too.
+/// The probe and the catalog with the report of what was left out.
+fn assembled(env: &Env) -> Result<(VendorCatalog, ParseReport), VendorAdapterError> {
+    let cx = CatalogContext::new(None, env.as_ref(), Instant::now() + far());
+    LocalCatalogAdapter::assemble(probe(&cx).unwrap())
+}
+
+/// A slow engine is cut off at 500 ms (or the context deadline, when sooner); the other
+/// engine's models are served, and the slow engine is counted as failed. A stalled body counts
+/// as slow too.
 #[test]
-fn a_slow_engine_is_cut_off_and_skipped() {
+fn a_slow_engine_is_cut_off_and_counted() {
     let stall = Duration::from_secs(3);
     let silent = TestEngine::start(move |_| vec![(stall, response("200 OK", "", b"{}"))]);
     let body = br#"{"data":[{"id":"Qwen3-8B-GGUF"}]}"#;
@@ -270,12 +281,194 @@ fn a_slow_engine_is_cut_off_and_skipped() {
         assert_eq!(ids(&catalog), ["lemonade:Qwen3-8B-GGUF"]);
     }
 
-    // A slow Lemonade is cut off the same way.
-    let stalled_lemonade = TestEngine::start(move |_| vec![(stall, response("200 OK", "", body))]);
-    let env = engines_at(closed_port(), stalled_lemonade.port);
-    let started = Instant::now();
-    assert!(catalog_with(&env, far()).unwrap().models.is_empty());
-    assert!(started.elapsed() < Duration::from_millis(1500));
+    let env = engines_at(silent.port, lemonade.port);
+    let (catalog, report) = assembled(&env).unwrap();
+    assert_eq!(ids(&catalog), ["lemonade:Qwen3-8B-GGUF"]);
+    assert_eq!(catalog.models_source.source, CatalogSource::Live);
+    assert_eq!(report.failed_engines, 1);
+    assert_eq!(
+        crate::catalog_common::report_summary_from(
+            &report,
+            crate::catalog_common::ReportSource::LiveProbe
+        )
+        .as_deref(),
+        Some("1 engine without a usable answer")
+    );
+}
+
+/// An engine that accepts the connection and never answers is not "not running": with the
+/// other engine not running, the call is a `Transport` error (so the Hub serves its last good
+/// answer, marked stale), not an empty list. It ends within the 500 ms request limit.
+#[test]
+fn a_stalled_engine_alone_is_a_transport_error() {
+    let stall = Duration::from_secs(3);
+    // Accepts, reads the request, and sends nothing until long after the limit.
+    let stalled = || TestEngine::start(move |_| vec![(stall, response("200 OK", "", b"{}"))]);
+    let (ollama, lemonade) = (stalled(), stalled());
+    for (env, engine) in [
+        (engines_at(ollama.port, closed_port()), "Ollama"),
+        (engines_at(closed_port(), lemonade.port), "Lemonade"),
+    ] {
+        let started = Instant::now();
+        let error = catalog_with(&env, far()).unwrap_err();
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(1500), "took {took:?}");
+        assert!(
+            matches!(error, VendorAdapterError::Transport { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            reason(&error),
+            format!("the {engine} engine did not answer in time")
+        );
+
+        let cx = CatalogContext::new(None, env.as_ref(), Instant::now() + far());
+        let probe = probe(&cx).unwrap();
+        assert_eq!((probe.down(), probe.silent()), (1, 1));
+    }
+
+    // Both stalled: one error that names both engines.
+    let env = engines_at(ollama.port, lemonade.port);
+    let error = catalog_with(&env, far()).unwrap_err();
+    assert_eq!(
+        reason(&error),
+        "the Ollama engine did not answer in time; the Lemonade engine did not answer in time"
+    );
+}
+
+/// An engine that closes the connection in the middle of its answer has failed too.
+#[test]
+fn a_connection_broken_mid_answer_is_a_transport_error() {
+    let body = OLLAMA_TAGS.as_bytes();
+    let mut head = response("200 OK", "", body);
+    head.truncate(head.len() - body.len() + 10);
+    // Writes part of the body and closes: the body is shorter than its `Content-Length`.
+    let broken = TestEngine::start(move |_| vec![(Duration::ZERO, head.clone())]);
+    let env = engines_at(broken.port, closed_port());
+    let error = catalog_with(&env, far()).unwrap_err();
+    assert!(
+        matches!(error, VendorAdapterError::Transport { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        reason(&error),
+        "the Ollama engine broke the connection before a full answer"
+    );
+}
+
+/// An engine that answers with no models still answered: the list is served (empty, `live`)
+/// and the stalled engine is counted, not turned into an error.
+#[test]
+fn an_empty_answer_with_a_stalled_engine_is_an_empty_counted_list() {
+    let stall = Duration::from_secs(3);
+    let stalled = TestEngine::start(move |_| vec![(stall, response("200 OK", "", b"{}"))]);
+    let empty = TestEngine::json(r#"{"object":"list","data":[]}"#);
+    let env = engines_at(stalled.port, empty.port);
+    let (catalog, report) = assembled(&env).unwrap();
+    assert!(catalog.models.is_empty());
+    assert_eq!(catalog.models_source.source, CatalogSource::Live);
+    assert_eq!(report.failed_engines, 1);
+}
+
+/// The live-probe log summary of `report`, as the local catalog logs it.
+fn live_summary(report: &ParseReport) -> Option<String> {
+    crate::catalog_common::report_summary_from(report, ReportSource::LiveProbe)
+}
+
+/// An engine that answers with an error status, next to one that answers, is counted as one
+/// engine without a usable answer.
+#[test]
+fn an_error_status_next_to_an_answer_is_counted() {
+    let failing = TestEngine::start(|_| {
+        vec![(
+            Duration::ZERO,
+            response("500 Internal Server Error", "", b"TOPSECRET"),
+        )]
+    });
+    let lemonade = TestEngine::json(LEMONADE_MODELS);
+    let env = engines_at(failing.port, lemonade.port);
+    let (catalog, report) = assembled(&env).unwrap();
+    assert_eq!(ids(&catalog), ["lemonade:Qwen3-8B-GGUF"]);
+    assert_eq!(report.failed_engines, 1);
+    assert_eq!(
+        live_summary(&report).as_deref(),
+        Some("1 engine without a usable answer")
+    );
+}
+
+/// An unusable address setting, next to an engine that answers, is counted as one engine
+/// without a usable answer.
+#[test]
+fn an_unusable_setting_next_to_an_answer_is_counted() {
+    let ollama = TestEngine::json(OLLAMA_TAGS);
+    let env = settings(vec![
+        ("OLLAMA_HOST", format!("127.0.0.1:{}", ollama.port)),
+        ("FL_LEMONADE_HOST", "127.0.0.1".to_owned()),
+        ("FL_LEMONADE_PORT", "0".to_owned()),
+    ]);
+    let (catalog, report) = assembled(&env).unwrap();
+    assert_eq!(ids(&catalog), ["ollama:llama3.2:latest", "ollama:qwen3:8b"]);
+    assert_eq!(report.failed_engines, 1);
+    assert_eq!(
+        live_summary(&report).as_deref(),
+        Some("1 engine without a usable answer")
+    );
+}
+
+/// `catalog()` logs its report once per call, for the `local` vendor and as the live probe.
+#[test]
+fn the_catalog_logs_its_report_as_the_live_probe() {
+    use crate::catalog_common::take_reports_logged;
+
+    let ollama = TestEngine::json(OLLAMA_TAGS);
+    let failing = TestEngine::start(|_| {
+        vec![(
+            Duration::ZERO,
+            response("500 Internal Server Error", "", b""),
+        )]
+    });
+    take_reports_logged();
+    catalog_with(&engines_at(ollama.port, failing.port), far()).unwrap();
+    catalog_with(&engines_at(ollama.port, closed_port()), far()).unwrap();
+    assert_eq!(
+        take_reports_logged(),
+        [
+            (
+                "local".to_owned(),
+                ReportSource::LiveProbe,
+                Some("1 engine without a usable answer".to_owned())
+            ),
+            ("local".to_owned(), ReportSource::LiveProbe, None),
+        ]
+    );
+}
+
+/// A host name that does not resolve is a failure, not "not running": with the other engine
+/// not running, the call is a `Transport` error (so the Hub keeps its last good list), not an
+/// empty list. `.invalid` never resolves (RFC 6761); a lookup that does not finish in 500 ms is
+/// a failure too.
+#[test]
+fn a_host_name_that_does_not_resolve_is_a_transport_error() {
+    let env = settings(vec![
+        ("OLLAMA_HOST", "no-such-engine.invalid:11434".to_owned()),
+        ("FL_LEMONADE_HOST", "127.0.0.1".to_owned()),
+        ("FL_LEMONADE_PORT", closed_port().to_string()),
+    ]);
+    let error = catalog_with(&env, far()).unwrap_err();
+    assert!(
+        matches!(error, VendorAdapterError::Transport { .. }),
+        "{error:?}"
+    );
+    let reason = reason(&error);
+    assert!(
+        [
+            "the Ollama engine host name does not resolve",
+            "the Ollama engine did not answer in time"
+        ]
+        .contains(&reason),
+        "{reason}"
+    );
+    assert!(!reason.contains("no-such-engine"), "{reason}");
 }
 
 #[test]
