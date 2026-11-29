@@ -325,26 +325,63 @@ fn grok_with_a_grok_file_instead_of_a_directory_is_built_in() {
     assert_eq!(catalog_in("grok", home.path()).unwrap(), grok.built_in());
 }
 
+/// A file that is not a model list is a `Protocol` error with fixed text and a kind; the
+/// message never repeats file content (the Hub shows it to the Owner and logs it).
 #[test]
-fn grok_cache_that_is_not_a_model_list_is_an_error() {
+fn grok_cache_that_is_not_a_model_list_is_an_error_without_its_content() {
     let home = tempfile::tempdir().unwrap();
-    for contents in [
-        &b"{ nope"[..],
-        br#"{"version": 2}"#,
-        br#"{"models": ["grok-4.7"]}"#,
-        br#"{"models": {" grok-4.7": {}}}"#,
-        br#"{"models": {"grok-4.7": {"info": {"context_window": 9007199254740992}}}}"#,
+    let path = "grok model cache `~/.grok/models_cache.json`";
+    for (contents, problem) in [
+        (
+            &br#"{ "models": {"TOPSECRET-token-abc"#[..],
+            "is not valid JSON",
+        ),
+        (b"TOPSECRET-token-abc", "is not valid JSON"),
+        (br#"{"version": 2}"#, "has the wrong shape"),
+        (
+            br#"{"models": ["TOPSECRET-token-abc"]}"#,
+            "has the wrong shape",
+        ),
+        (
+            br#"{"models": "TOPSECRET-token-abc"}"#,
+            "has the wrong shape",
+        ),
     ] {
         write_grok_cache(home.path(), contents);
-        assert!(
-            matches!(
-                catalog_in("grok", home.path()),
-                Err(VendorAdapterError::Protocol { .. })
-            ),
-            "{}",
-            String::from_utf8_lossy(contents)
-        );
+        let error = catalog_in("grok", home.path()).unwrap_err();
+        let VendorAdapterError::Protocol { reason, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(reason, &format!("{path} {problem}"));
+        assert!(!error.to_string().contains("TOPSECRET"), "{error}");
     }
+}
+
+/// One bad entry does not discard the list: a padded id is trimmed, and a blank, over-long or
+/// control-character id, or a window past the JSON integer limit, is left out while the other
+/// models are served from the cache.
+#[test]
+fn grok_cache_bad_entries_are_skipped_and_the_rest_served() {
+    let home = tempfile::tempdir().unwrap();
+    let long = "g".repeat(129);
+    write_grok_cache(
+        home.path(),
+        format!(
+            r#"{{"models": {{
+                " grok-4.7 ": {{}},
+                "": {{}},
+                "{long}": {{}},
+                "grok-\u001b[31m": {{}},
+                "grok-4.6": {{"info": {{"context_window": 9007199254740992}}}}
+            }}}}"#
+        )
+        .as_bytes(),
+    );
+    let catalog = catalog_in("grok", home.path()).unwrap();
+    catalog.validate().unwrap();
+    assert_eq!(catalog.models_source.source, CatalogSource::Cache);
+    assert_eq!(ids(&catalog), ["grok-4.7", "grok-4.6"]);
+    assert_eq!(catalog.models[1].context_window, None);
 }
 
 /// The limit is 1 MiB, the Hub discovery's `MODEL_FILE_MAX_BYTES`, so the catalog never serves

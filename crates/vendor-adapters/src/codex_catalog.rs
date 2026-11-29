@@ -348,4 +348,37 @@ mod tests {
         assert_eq!(parsed.report.hidden_rows, 1);
         assert!(parsed.report.skipped_rows.is_empty());
     }
+
+    /// `validate()` refuses control characters, so a row whose slug has one is skipped, an
+    /// effort with one is left out and a label with one is dropped; the rest still validates.
+    #[test]
+    fn control_characters_are_left_out() {
+        let bytes = json!({"models": [
+            {"slug": "gpt-\u{1b}[2J", "visibility": "list"},
+            {"slug": "gpt-a", "visibility": "list", "display_name": "GPT\u{7}A",
+             "supported_reasoning_levels": [{"effort": "low"}, {"effort": "hi\u{0}gh"}],
+             "default_reasoning_level": "hi\u{0}gh"},
+        ]})
+        .to_string();
+        let parsed = parse_codex_models_cache(bytes.as_bytes()).unwrap();
+        assert_eq!(
+            parsed.models,
+            vec![ModelOption {
+                efforts: efforts(&["low"]),
+                ..model("gpt-a", None)
+            }]
+        );
+        assert_eq!(
+            parsed.report.skipped_rows,
+            vec![SkippedRow {
+                file: None,
+                index: 0,
+                reason: SkipReason::ControlCharacter,
+            }]
+        );
+        assert_eq!(parsed.report.control_character_labels, 1);
+        assert_eq!(parsed.report.skipped_efforts, 1);
+        assert_eq!(parsed.report.unlisted_default_efforts, 1);
+        assert_valid(parsed.models, None);
+    }
 }

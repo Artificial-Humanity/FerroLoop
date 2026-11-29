@@ -18,8 +18,13 @@
 //! ids are trimmed, nonempty, unique and at most [`MAX_ID_BYTES`] long, labels are cut to
 //! [`MAX_LABEL_BYTES`], efforts are capped at [`MAX_EFFORTS_PER_MODEL`] and models at
 //! [`MAX_MODELS`] (the first ones in display order are kept), context windows are positive and at
-//! most [`MAX_JSON_SAFE_INTEGER`], at most one model is the default, and a default effort is one
-//! of the listed efforts.
+//! most [`MAX_JSON_SAFE_INTEGER`], selectable windows are capped at [`MAX_SELECTABLE_WINDOWS`], at
+//! most one model is the default, and a default effort is one of the listed efforts.
+//!
+//! **Control characters** ([`char::is_control`]) are refused by `validate()` in ids and labels.
+//! A row whose trimmed id has one is skipped ([`SkipReason::ControlCharacter`]), an effort id with
+//! one is skipped like any unusable effort, and a label with one is dropped (the model stays and
+//! FerroDeck shows its id), counted in [`ParseReport::control_character_labels`].
 // Wired into the Catalog impls in the next commit; until then only the tests call this module.
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -28,7 +33,7 @@ use std::time::SystemTime;
 
 use fl_core::vendor_adapter::{
     EffortOption, MAX_EFFORTS_PER_MODEL, MAX_ID_BYTES, MAX_JSON_SAFE_INTEGER, MAX_LABEL_BYTES,
-    MAX_MODELS, ModelOption,
+    MAX_MODELS, MAX_SELECTABLE_WINDOWS, ModelOption,
 };
 use serde_json::Value;
 
@@ -64,6 +69,10 @@ pub(crate) struct ParseReport {
     pub(crate) extra_default_models: usize,
     /// Labels cut to [`MAX_LABEL_BYTES`].
     pub(crate) truncated_labels: usize,
+    /// Labels dropped because they contain a control character.
+    pub(crate) control_character_labels: usize,
+    /// Selectable context windows dropped past [`MAX_SELECTABLE_WINDOWS`].
+    pub(crate) truncated_windows: usize,
     /// Valid models dropped past [`MAX_MODELS`].
     pub(crate) truncated_models: usize,
     /// The file has a `fetched_at` that is not an RFC 3339 time within the provenance range.
@@ -89,6 +98,8 @@ pub(crate) enum SkipReason {
     IdTooLong {
         len: usize,
     },
+    /// The trimmed id contains a control character ([`char::is_control`]).
+    ControlCharacter,
     /// An earlier row already lists this id; the first row wins.
     DuplicateId(String),
 }
@@ -114,25 +125,43 @@ pub(crate) fn parse_json(bytes: &[u8]) -> Result<Value, ParseError> {
     serde_json::from_slice(bytes).map_err(|e| ParseError::InvalidJson(e.to_string()))
 }
 
-/// A row's model id: the trimmed string, if nonempty and at most [`MAX_ID_BYTES`] long.
+/// A row's model id: the trimmed string, if nonempty, at most [`MAX_ID_BYTES`] long and free of
+/// control characters.
 pub(crate) fn row_id(value: Option<&Value>) -> Result<String, SkipReason> {
-    let id = value
-        .and_then(Value::as_str)
+    trimmed_id(value.and_then(Value::as_str))
+}
+
+/// [`row_id`] for an id that is not a JSON value, such as an object key.
+pub(crate) fn trimmed_id(text: Option<&str>) -> Result<String, SkipReason> {
+    let id = text
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or(SkipReason::MissingId)?;
     if id.len() > MAX_ID_BYTES {
         return Err(SkipReason::IdTooLong { len: id.len() });
     }
+    if has_control(id) {
+        return Err(SkipReason::ControlCharacter);
+    }
     Ok(id.to_owned())
 }
 
-/// A trimmed, nonempty string label, cut to [`MAX_LABEL_BYTES`] on a character boundary.
+/// Whether `text` contains a control character, which `validate()` refuses in ids and labels.
+fn has_control(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+/// A trimmed, nonempty string label, cut to [`MAX_LABEL_BYTES`] on a character boundary. A
+/// label with a control character is dropped and counted.
 pub(crate) fn label(value: Option<&Value>, report: &mut ParseReport) -> Option<String> {
     let text = value
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
+    if has_control(text) {
+        report.control_character_labels += 1;
+        return None;
+    }
     if text.len() <= MAX_LABEL_BYTES {
         return Some(text.to_owned());
     }
@@ -157,9 +186,35 @@ pub(crate) fn context_window(value: Option<&Value>, report: &mut ParseReport) ->
     window
 }
 
+/// The selectable context windows: each valid candidate (see [`context_window`]) and `default`,
+/// ascending and without repeats, cut to [`MAX_SELECTABLE_WINDOWS`]. The cut keeps `default` (so
+/// the model's window stays selectable) and the smallest of the others, and is counted in
+/// [`ParseReport::truncated_windows`].
+pub(crate) fn selectable_windows<'a>(
+    default: Option<u64>,
+    candidates: impl IntoIterator<Item = &'a Value>,
+    report: &mut ParseReport,
+) -> Vec<u64> {
+    let mut others: Vec<u64> = candidates
+        .into_iter()
+        .filter_map(|value| context_window(Some(value), report))
+        .filter(|&window| Some(window) != default)
+        .collect();
+    others.sort_unstable();
+    others.dedup();
+    let room = MAX_SELECTABLE_WINDOWS - usize::from(default.is_some());
+    if others.len() > room {
+        report.truncated_windows += others.len() - room;
+        others.truncate(room);
+    }
+    others.extend(default);
+    others.sort_unstable();
+    others
+}
+
 /// Build an effort list from candidate ids in display order. Each id is trimmed; blank ids, ids
-/// longer than [`MAX_ID_BYTES`], repeats and entries past [`MAX_EFFORTS_PER_MODEL`] are left out
-/// and counted. A `None` candidate is an entry with no usable id. Labels are `None` (FerroDeck
+/// longer than [`MAX_ID_BYTES`] or with a control character, repeats and entries past
+/// [`MAX_EFFORTS_PER_MODEL`] are left out and counted. A `None` candidate is an entry with no usable id. Labels are `None` (FerroDeck
 /// shows the id).
 pub(crate) fn efforts(
     candidates: impl IntoIterator<Item = Option<String>>,
@@ -171,7 +226,7 @@ pub(crate) fn efforts(
         let id = candidate
             .as_deref()
             .map(str::trim)
-            .filter(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES);
+            .filter(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES && !has_control(id));
         match id {
             Some(id) if efforts.len() < MAX_EFFORTS_PER_MODEL && seen.insert(id.to_owned()) => {
                 efforts.push(EffortOption {
@@ -247,6 +302,84 @@ impl ModelList {
             self.models.truncate(MAX_MODELS);
         }
         self.models
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ids_with_control_characters_are_skipped() {
+        for bad in ["grok\u{1b}[2J", "a\u{0}b", "a\u{7f}", "a\u{85}b", "a\tb"] {
+            assert_eq!(
+                row_id(Some(&json!(bad))),
+                Err(SkipReason::ControlCharacter),
+                "{bad:?}"
+            );
+            assert_eq!(trimmed_id(Some(bad)), Err(SkipReason::ControlCharacter));
+        }
+        // Surrounding whitespace (including newlines) is trimmed, not refused.
+        assert_eq!(trimmed_id(Some("\n grok-4 \t")), Ok("grok-4".to_owned()));
+        assert_eq!(trimmed_id(Some(" ")), Err(SkipReason::MissingId));
+        assert_eq!(trimmed_id(None), Err(SkipReason::MissingId));
+    }
+
+    #[test]
+    fn labels_and_efforts_with_control_characters_are_dropped() {
+        let mut report = ParseReport::default();
+        assert_eq!(label(Some(&json!("Grok\u{1b}[31m")), &mut report), None);
+        assert_eq!(
+            label(Some(&json!("Grok «4» é")), &mut report).as_deref(),
+            Some("Grok «4» é")
+        );
+        assert_eq!(report.control_character_labels, 1);
+        let kept = efforts(
+            [
+                Some("low".to_owned()),
+                Some("hi\u{7}gh".to_owned()),
+                Some("max".to_owned()),
+            ],
+            &mut report,
+        );
+        let ids: Vec<_> = kept.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["low", "max"]);
+        assert_eq!(report.skipped_efforts, 1);
+    }
+
+    #[test]
+    fn selectable_windows_are_capped_and_keep_the_default() {
+        let mut report = ParseReport::default();
+        let many: Vec<Value> = (1..=40u64).rev().map(|n| json!(n * 1000)).collect();
+        let windows = selectable_windows(Some(40_000), &many, &mut report);
+        assert_eq!(windows.len(), MAX_SELECTABLE_WINDOWS);
+        assert!(windows.contains(&40_000));
+        assert!(windows.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(
+            windows[..31],
+            (1..=31u64).map(|n| n * 1000).collect::<Vec<_>>()[..]
+        );
+        assert_eq!(report.truncated_windows, 40 - MAX_SELECTABLE_WINDOWS);
+
+        let mut report = ParseReport::default();
+        let windows = selectable_windows(None, &many, &mut report);
+        assert_eq!(windows, (1..=32u64).map(|n| n * 1000).collect::<Vec<_>>());
+        assert_eq!(report.truncated_windows, 8);
+
+        // Invalid candidates are counted and left out; repeats and the default collapse.
+        let mut report = ParseReport::default();
+        let odd = [
+            json!(0),
+            json!(MAX_JSON_SAFE_INTEGER + 1),
+            json!("x"),
+            json!(5),
+            json!(5),
+            json!(9),
+        ];
+        assert_eq!(selectable_windows(Some(9), &odd, &mut report), [5, 9]);
+        assert_eq!(report.invalid_context_windows, 3);
+        assert_eq!(report.truncated_windows, 0);
     }
 }
 

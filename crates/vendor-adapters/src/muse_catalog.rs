@@ -536,4 +536,35 @@ mod tests {
         );
         assert_valid(parsed.models, None);
     }
+
+    /// `validate()` refuses control characters, so a row whose id has one is skipped, a tier
+    /// with one is left out and a label with one is dropped; the rest still validates.
+    #[test]
+    fn control_characters_are_left_out() {
+        let bytes = json!({"rows": [
+            {"model_id": "muse-\u{9b}x", "visibility": "visible"},
+            {"model_id": "muse-a", "visibility": "visible", "display_label": "Muse\u{1b}A",
+             "reasoning_effort_variants": [{"tier": "low"}, {"tier": "hi\u{7f}gh"}]},
+        ]})
+        .to_string();
+        let parsed = parse_muse_catalog_files(&[("a.json", bytes.as_bytes())]).unwrap();
+        assert_eq!(
+            parsed.models,
+            vec![ModelOption {
+                efforts: efforts(&["low"]),
+                ..model("muse-a", None)
+            }]
+        );
+        assert_eq!(
+            parsed.report.skipped_rows,
+            vec![SkippedRow {
+                file: Some("a.json".into()),
+                index: 0,
+                reason: SkipReason::ControlCharacter,
+            }]
+        );
+        assert_eq!(parsed.report.control_character_labels, 1);
+        assert_eq!(parsed.report.skipped_efforts, 1);
+        assert_valid(parsed.models, None);
+    }
 }
