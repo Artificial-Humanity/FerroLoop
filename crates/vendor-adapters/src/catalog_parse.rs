@@ -210,6 +210,14 @@ impl ModelList {
         self.ids.contains(id)
     }
 
+    /// The listed model with `id`, to fill a field a later row supplies.
+    pub(crate) fn get_mut(&mut self, id: &str) -> Option<&mut ModelOption> {
+        if !self.ids.contains(id) {
+            return None;
+        }
+        self.models.iter_mut().find(|m| m.id == id)
+    }
+
     /// Add `model`, whose id must not be listed yet. A second default loses its flag.
     pub(crate) fn push(&mut self, mut model: ModelOption, report: &mut ParseReport) {
         debug_assert!(!self.ids.contains(&model.id));

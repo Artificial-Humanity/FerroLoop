@@ -9,12 +9,15 @@
 //! | `model_id` (trimmed) | `id` |
 //! | `display_label` (trimmed; blank or missing is `None`) | `label` |
 //! | `is_default` | `is_default` (the first default wins) |
-//! | `reasoning_effort_variants[].tier`, minus `none` and `ultra` | `efforts` (labels `None`) |
-//! | `context_limit`, if positive | `context_window` |
+//! | `reasoning_effort_variants[].tier` (lowercased), minus `none` and `ultra` | `efforts` (labels `None`) |
+//! | `context_limit`, the first positive one for the id | `context_window` |
 //!
 //! **Merging.** Files are read in name order and rows in file order; when several rows name the
-//! same model the first wins. This is the order the Hub uses to look up a Muse context limit
-//! (`muse_catalog_context_limit` in `crates/hub/src/discovery.rs`). A file that is not JSON or
+//! same model the first wins and supplies the label, efforts and default flag. The context
+//! window is the first positive `context_limit` among the visible rows for that id, so a later
+//! row (in the same file or a later one) fills it when the winning row has none. This matches
+//! the Hub's lookup (`muse_catalog_context_limit` in `crates/hub/src/discovery.rs`), except that
+//! the Hub also reads hidden rows. A file that is not JSON or
 //! has no `rows` array is left out and reported; the parse fails only when every given file is
 //! unusable. The file-level `source` (observed: `provider_catalog`) is not checked.
 //!
@@ -101,7 +104,11 @@ pub(crate) fn parse_muse_catalog_files(
                 report.hidden_rows += 1;
                 continue;
             }
-            if list.contains(&id) {
+            if let Some(first) = list.get_mut(&id) {
+                // The Hub takes the first positive limit for an id, not the winning row's.
+                if first.context_window.is_none() {
+                    first.context_window = context_window(row.get("context_limit"), &mut report);
+                }
                 report.skipped_rows.push(skip(SkipReason::DuplicateId(id)));
                 continue;
             }
@@ -148,7 +155,9 @@ fn is_hidden_id(id: &str) -> bool {
 }
 
 /// The effort candidates of `reasoning_effort_variants` (`[{"tier": …}]` or bare strings) in
-/// display order, without the withheld tiers. A `null` or missing list is no efforts.
+/// display order, without the withheld tiers. Tiers are lowercased (ASCII), as a launch
+/// lowercases them (`normalize_muse_reasoning_effort` in `crates/wire/src/vendor_adapter.rs`).
+/// A `null` or missing list is no efforts.
 fn offered_tiers(variants: Option<&Value>) -> Vec<Option<String>> {
     let mut tiers: Vec<Option<String>> = variants
         .and_then(Value::as_array)
@@ -158,7 +167,7 @@ fn offered_tiers(variants: Option<&Value>) -> Vec<Option<String>> {
         .map(|v| {
             v.as_str()
                 .or_else(|| v.get("tier").and_then(Value::as_str))
-                .map(|t| t.trim().to_owned())
+                .map(|t| t.trim().to_ascii_lowercase())
         })
         .filter(|t| !t.as_deref().is_some_and(|t| WITHHELD_TIERS.contains(&t)))
         .collect();
@@ -209,11 +218,16 @@ mod tests {
                 context_window: Some(1_000_000),
                 ..model("muse-alpha-2", Some("Muse Alpha"))
             },
-            // `reasoning_effort_variants` and `context_limit` are null.
-            model("muse-beta-1", Some("muse-beta-1")),
+            // `reasoning_effort_variants` and `context_limit` are null; the window comes from
+            // the visible duplicate row in the second file (the label and efforts do not).
+            ModelOption {
+                context_window: Some(128_000),
+                ..model("muse-beta-1", Some("muse-beta-1"))
+            },
             ModelOption {
                 // A second default loses its flag; the unknown tier follows the known ones and
-                // the repeated `low` is dropped; the 0 limit is dropped.
+                // the repeated `low` is dropped; the 0 limit is dropped, and the second file's
+                // limit for this id is on a hidden row, so it is not used.
                 efforts: efforts(&["low", "medium", "experimental"]),
                 ..model("muse-gamma-1", Some("Muse Gamma"))
             },
@@ -235,8 +249,8 @@ mod tests {
 
         let report = &parsed.report;
         // 10-meta: assetgen (hidden), assetgen (visible), contributor (visible), image (hidden).
-        // 20-extra: a row with no visibility.
-        assert_eq!(report.hidden_rows, 5);
+        // 20-extra: a row with no visibility, and the hidden muse-gamma-1 row.
+        assert_eq!(report.hidden_rows, 6);
         assert_eq!(
             report.skipped_rows,
             vec![
@@ -249,6 +263,11 @@ mod tests {
                     file: Some("20-extra.json".into()),
                     index: 2,
                     reason: SkipReason::MissingId,
+                },
+                SkippedRow {
+                    file: Some("20-extra.json".into()),
+                    index: 4,
+                    reason: SkipReason::DuplicateId("muse-beta-1".into()),
                 },
             ]
         );
@@ -275,6 +294,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn context_window_is_the_first_positive_limit_for_the_id() {
+        let row = |label: &str, visibility: &str, limit: Value| {
+            json!({
+                "model_id": "m",
+                "display_label": label,
+                "visibility": visibility,
+                "context_limit": limit,
+            })
+        };
+        let first = json!({"rows": [row("First", "visible", json!(null))]}).to_string();
+        let second = json!({"rows": [
+            row("Zero", "visible", json!(0)),
+            row("Hidden", "hidden", json!(32_000)),
+            row("Second", "visible", json!(64_000)),
+            row("Third", "visible", json!(96_000)),
+        ]})
+        .to_string();
+        let parsed = parse_muse_catalog_files(&[
+            ("b.json", second.as_bytes()),
+            ("a.json", first.as_bytes()),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.models,
+            vec![ModelOption {
+                context_window: Some(64_000),
+                ..model("m", Some("First"))
+            }]
+        );
+        assert_eq!(parsed.report.invalid_context_windows, 1, "the 0 limit");
+    }
+
+    #[test]
+    fn tiers_are_lowercased_before_filtering_ordering_and_dedup() {
+        let bytes = json!({"rows": [{
+            "model_id": "m",
+            "visibility": "visible",
+            "reasoning_effort_variants": [
+                {"tier": "Ultra"},
+                {"tier": "NONE"},
+                {"tier": "High"},
+                {"tier": "low"},
+                {"tier": "high"},
+                {"tier": " Medium "},
+            ],
+        }]})
+        .to_string();
+        let parsed = parse_muse_catalog_files(&[("a.json", bytes.as_bytes())]).unwrap();
+        assert_eq!(
+            parsed.models[0].efforts,
+            efforts(&["low", "medium", "high"])
+        );
+        assert_eq!(parsed.report.skipped_efforts, 1, "the repeated `high`");
     }
 
     #[test]

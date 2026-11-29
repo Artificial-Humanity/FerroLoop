@@ -1,7 +1,7 @@
 //! Codex model catalog from the CLI's own `~/.codex/models_cache.json` (bytes in, values out).
 //!
-//! The file is one JSON object: `fetched_at` (RFC 3339), `etag`, `client_version` and `models`,
-//! an array of rows. Rows carry many fields; the parser reads only these:
+//! The file is one JSON object: `fetched_at` (RFC 3339), `etag`, `client_version`, `identity`
+//! and `models`, an array of rows. Rows carry many fields; the parser reads only these:
 //!
 //! | Row field | [`ModelOption`] field |
 //! |---|---|

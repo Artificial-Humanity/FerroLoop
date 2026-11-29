@@ -103,6 +103,58 @@
       "supports_image_generation": false,
       "supports_video": false,
       "supports_3d_generation": false
+    },
+    {
+      "model_id": "muse-beta-1",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "Muse Beta (second file)",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "visibility": "visible",
+      "roles": [],
+      "reasoning_effort_variants": [
+        {
+          "tier": "high",
+          "description": null
+        }
+      ],
+      "context_limit": 128000,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false
+    },
+    {
+      "model_id": "muse-gamma-1",
+      "provider_id": "fixture",
+      "profile_id": "test",
+      "display_label": "Muse Gamma (hidden, second file)",
+      "description": null,
+      "is_default": false,
+      "is_current": true,
+      "visibility": "hidden",
+      "roles": [],
+      "reasoning_effort_variants": [
+        {
+          "tier": "high",
+          "description": null
+        }
+      ],
+      "context_limit": 256000,
+      "output_limit": null,
+      "cost": null,
+      "display_order": null,
+      "release_date": "2026-01-01",
+      "background_agent_model": null,
+      "supports_image_generation": false,
+      "supports_video": false,
+      "supports_3d_generation": false
     }
   ]
 }
