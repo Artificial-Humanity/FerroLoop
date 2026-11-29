@@ -10,6 +10,10 @@ pub use fl_core::vendor_adapter::{
     validate_claude_transcript_path,
 };
 
+// The launch and screen data types live in `ferrohost-contracts`. These re-exports keep the old
+// paths.
+pub use ferrohost_contracts::{LaunchSpec, StartupPromptRule, VendorLaunchOptions};
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -22,39 +26,6 @@ use fl_core::permissions::{
 };
 use fl_host_proto::{ChildState, SessionId, SessionSummary};
 use serde::{Deserialize, Serialize};
-
-/// The command a runtime session starts in place of a blank shell: run as an argument vector,
-/// never through a shell, so no argument needs quoting.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchSpec {
-    /// Environment variables set for the command.
-    pub env: Vec<(String, String)>,
-    /// The program, then its arguments.
-    pub argv: Vec<String>,
-}
-
-/// Per-session launch options interpreted by the vendor's [`VendorCliAdapter`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VendorLaunchOptions {
-    /// Whether the session should start with the vendor's remote-control / remote-interface
-    /// bridge enabled when supported by the vendor CLI (`true` by default).
-    pub remote_control: bool,
-    /// Permission posture compiled into the vendor's launch flags (`Posture::Auto` by default).
-    pub posture: Posture,
-    /// Explicit [`AutoApproval`] choice used when `posture == Posture::Auto`. When `None`, the
-    /// vendor's compiler default ([`Vendor::default_auto_approval`]) is used.
-    pub auto_approval: Option<AutoApproval>,
-}
-
-impl Default for VendorLaunchOptions {
-    fn default() -> Self {
-        Self {
-            remote_control: true,
-            posture: Posture::Auto,
-            auto_approval: None,
-        }
-    }
-}
 
 /// One permission receipt line returned by spin-up and remodel (`permission_receipts`).
 ///
@@ -160,15 +131,6 @@ pub fn launch_permissions_with_auto_approval(
             ),
         })],
     })
-}
-
-/// Interactive startup modal or trust prompt that the host supervisor dismisses or accepts on
-/// first launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartupPromptRule {
-    pub match_text: &'static str,
-    pub response_keys: &'static str,
-    pub warn_on_miss: bool,
 }
 
 /// Unified adapter interface for an interactive vendor CLI hosted in `fl-host`.

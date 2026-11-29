@@ -22,7 +22,7 @@ Survey of `main` at `a24ad898` (2026-11-28).
   | Mechanism | Place | Used for |
   |---|---|---|
   | `VendorHostAdapter` | `crates/core/src/vendor_adapter.rs` | Launch, auth probe, Claude transcripts. Only Claude and Codex implement it. Most of its methods (turn delivery, readiness, catalog, teardown) have no caller. |
-  | `VendorVersionAdapter` | `crates/core/src/vendor_adapter.rs` | Versions, update policy, Doctor. All five CLIs. Fully trait-driven. |
+  | `VendorVersionAdapter` | `crates/core/src/vendor_adapter.rs` (moved to `ferrohost/contracts/src/doctor.rs` as `Doctor` in #651) | Versions, update policy, Doctor. All five CLIs. Fully trait-driven. |
   | `VendorCliAdapter` | `crates/wire/src/vendor_adapter.rs` | Launch specs for seven vendors. Its interrupt, reset and paste methods disagree with what the dispatcher does. |
   | `VendorDescriptor` | `crates/core/src/vendor.rs` | Display names, MCP paths, environment prefixes. FerroDeck never receives it. |
 

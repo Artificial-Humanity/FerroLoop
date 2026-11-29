@@ -315,7 +315,12 @@ label = "connects to fl-host for status, list, capture, send, and kill CLI subco
 [[edges]]
 from = "fl_core"
 to = "ferrohost_contracts"
-label = "re-exports the Doctor contract and its data types under the old vendor_adapter names"
+label = "re-exports the Doctor contract and the launch, session and permission data types under their old names"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_contracts"
+label = "re-exports the CLI launch spec, launch options and startup prompt rule under the old vendor_adapter names"
 
 [[edges]]
 from = "fl_vendor_adapters"

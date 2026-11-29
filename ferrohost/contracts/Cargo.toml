@@ -11,3 +11,8 @@ description = "Vendor adapter contracts for FerroHost; depends on no FerroLoop c
 # ferrohost-* dependencies (fl-core `check_contracts_isolation`).
 [dependencies]
 semver.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
