@@ -12,6 +12,9 @@
  * - an unknown capability, provenance `source` or error `kind` is kept as its string;
  * - an unknown permission posture is left out of `permission_modes`, because FerroDeck cannot
  *   offer a posture it cannot launch with.
+ *
+ * The size limits of `VendorCatalog::validate` (ferrohost/contracts/src/catalog.rs) apply here
+ * too: a catalog over a limit is malformed.
  */
 import {
   COLOUR_TOKENS,
@@ -27,6 +30,41 @@ import {
   type VendorSummary,
   type VendorsResponse,
 } from "../types/api";
+
+/** `MAX_MODELS` in ferrohost/contracts/src/catalog.rs. */
+export const MAX_MODELS = 256;
+/** `MAX_EFFORTS_PER_MODEL` in the contract. */
+export const MAX_EFFORTS_PER_MODEL = 32;
+/** `MAX_SELECTABLE_WINDOWS` in the contract. */
+export const MAX_SELECTABLE_WINDOWS = 32;
+/** `MAX_ID_BYTES` in the contract: the UTF-8 length of a model or effort id. */
+export const MAX_ID_BYTES = 128;
+/** `MAX_LABEL_BYTES` in the contract: the UTF-8 length of a model or effort label. */
+export const MAX_LABEL_BYTES = 256;
+
+// Rust's `char::is_whitespace` (Unicode White_Space), which `str::trim` removes. JavaScript's
+// `trim` differs: it removes U+FEFF and keeps U+0085.
+const RUST_WHITESPACE =
+  "\t\n\u000b\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000";
+const RUST_TRIM = new RegExp(`^[${RUST_WHITESPACE}]+|[${RUST_WHITESPACE}]+$`, "g");
+
+/**
+ * The id the Hub keys a vendor by: `vendor_id.trim().to_ascii_lowercase()` in Rust. Only A-Z
+ * fold; other letters keep their case, as on the Hub. Can be empty.
+ */
+export function canonicalVendorId(vendorId: string): string {
+  return vendorId.replace(RUST_TRIM, "").replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/** The length of `value` in UTF-8 bytes, as Rust's `str::len` counts it. */
+export function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (const ch of value) {
+    const cp = ch.codePointAt(0) ?? 0;
+    bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+  }
+  return bytes;
+}
 
 /** A vendor endpoint answered 200 with JSON that does not match the contract. */
 export class MalformedVendorResponseError extends Error {
@@ -81,9 +119,17 @@ class Checker {
     return typeof value === "boolean" ? value : this.fail(path, "a boolean");
   }
 
-  list(value: unknown, path: string): unknown[] {
+  list(value: unknown, path: string, max = Infinity): unknown[] {
     if (value === undefined) return [];
-    return Array.isArray(value) ? value : this.fail(path, "an array");
+    if (!Array.isArray(value)) this.fail(path, "an array");
+    return value.length <= max ? value : this.fail(path, `an array of at most ${max} items`);
+  }
+
+  /** A string of at most `maxBytes` UTF-8 bytes. */
+  bounded(value: string, path: string, maxBytes: number): string {
+    return utf8ByteLength(value) <= maxBytes
+      ? value
+      : this.fail(path, `at most ${maxBytes} bytes long`);
   }
 
   /** A JSON-safe integer at or above `min`. */
@@ -136,23 +182,31 @@ function parseProvenance(c: Checker, raw: unknown, path: string): Provenance {
 
 function parseEffort(c: Checker, raw: unknown, path: string): EffortOption {
   const e = c.object(raw, path);
-  return { id: c.id(e.id, `${path}.id`), label: c.optionalString(e.label, `${path}.label`) };
+  return {
+    id: c.bounded(c.id(e.id, `${path}.id`), `${path}.id`, MAX_ID_BYTES),
+    label: optionalLabel(c, e.label, `${path}.label`),
+  };
+}
+
+function optionalLabel(c: Checker, raw: unknown, path: string): string | null {
+  const label = c.optionalString(raw, path);
+  return label === null ? null : c.bounded(label, path, MAX_LABEL_BYTES);
 }
 
 function parseModel(c: Checker, raw: unknown, path: string): ModelOption {
   const m = c.object(raw, path);
   return {
-    id: c.id(m.id, `${path}.id`),
-    label: c.optionalString(m.label, `${path}.label`),
+    id: c.bounded(c.id(m.id, `${path}.id`), `${path}.id`, MAX_ID_BYTES),
+    label: optionalLabel(c, m.label, `${path}.label`),
     is_default: c.flag(m.is_default, `${path}.is_default`),
     efforts: c
-      .list(m.efforts, `${path}.efforts`)
+      .list(m.efforts, `${path}.efforts`, MAX_EFFORTS_PER_MODEL)
       .map((effort, i) => parseEffort(c, effort, `${path}.efforts[${i}]`)),
     default_effort: c.optionalString(m.default_effort, `${path}.default_effort`),
     effort_required: c.flag(m.effort_required, `${path}.effort_required`),
     context_window: c.optionalInteger(m.context_window, `${path}.context_window`, 1),
     selectable_windows: c
-      .list(m.selectable_windows, `${path}.selectable_windows`)
+      .list(m.selectable_windows, `${path}.selectable_windows`, MAX_SELECTABLE_WINDOWS)
       .map((w, i) => c.integer(w, `${path}.selectable_windows[${i}]`, 1)),
   };
 }
@@ -189,16 +243,29 @@ function parseCatalogError(c: Checker, raw: unknown): VendorCatalogError | null 
  * A permission mode with an unknown posture is dropped, so `permission_modes` can have no mode
  * with `is_default` even when the Hub marked one. Consumers must then fall back to the first
  * mode, or to the vendor's own default when the list is empty.
+ *
+ * `requested` is the canonical id that was asked for (see `canonicalVendorId`). When it is
+ * given, a `vendor` that is not exactly that id is malformed: the Hub answers with the
+ * canonical id of the vendor it looked up.
  */
-export function parseVendorCatalogResponse(raw: unknown): VendorCatalogResponse {
+export function parseVendorCatalogResponse(
+  raw: unknown,
+  requested?: string,
+): VendorCatalogResponse {
   const c = new Checker("vendor catalog");
   const body = c.object(raw, "body");
   if (typeof body.stale !== "boolean") c.fail("stale", "a boolean");
+  const vendor = c.id(body.vendor, "vendor");
+  if (requested !== undefined && vendor !== requested) {
+    c.fail("vendor", `the requested vendor \`${requested}\``);
+  }
   return {
-    vendor: c.id(body.vendor, "vendor"),
+    vendor,
     stale: body.stale as boolean,
     error: parseCatalogError(c, body.error),
-    models: c.list(body.models, "models").map((m, i) => parseModel(c, m, `models[${i}]`)),
+    models: c
+      .list(body.models, "models", MAX_MODELS)
+      .map((m, i) => parseModel(c, m, `models[${i}]`)),
     models_source: parseProvenance(c, body.models_source, "models_source"),
     permission_modes: parsePermissionModes(c, body.permission_modes),
     permission_source: parseProvenance(c, body.permission_source, "permission_source"),

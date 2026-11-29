@@ -118,7 +118,7 @@ import {
   type WatchThresholdOverrides,
 } from "../types/api";
 import { canAttachTokenTo, isSafeLinkUrl } from "../lib/safeUrl";
-import { parseVendorCatalogResponse, parseVendorsResponse } from "./vendors";
+import { canonicalVendorId, parseVendorCatalogResponse, parseVendorsResponse } from "./vendors";
 import { getActiveTimeZone, normalizeTimeZone } from "../lib/datetime";
 
 function isAutoApproval(val: unknown): val is AutoApproval {
@@ -852,6 +852,34 @@ export class ProjectDeleteConflictError extends HubApiError {
   }
 }
 
+/** Listeners told when any `HubApiClient` changes its session token (login, pairing, logout). */
+const tokenListeners = new Set<() => void>();
+
+/**
+ * Call `listener` after any `HubApiClient` changes its session token to a different value.
+ * Returns the function that removes it. Per-principal caches (the vendor hooks) use this to
+ * fetch again as the new principal.
+ */
+export function subscribeToTokenChanges(listener: () => void): () => void {
+  tokenListeners.add(listener);
+  return () => {
+    tokenListeners.delete(listener);
+  };
+}
+
+/** A small number per distinct token seen in this page, so a cache key never holds a token. */
+const principalIds = new Map<string, number>();
+
+function principalIdOf(token: string | null): string {
+  if (token === null) return "anonymous";
+  let id = principalIds.get(token);
+  if (id === undefined) {
+    id = principalIds.size + 1;
+    principalIds.set(token, id);
+  }
+  return `principal-${id}`;
+}
+
 export interface HubApiClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
@@ -892,8 +920,18 @@ export class HubApiClient {
     return this.memoryToken ?? this.readStoredToken();
   }
 
+  /**
+   * An opaque key for the credential this client sends now: equal for the same token, different
+   * for different tokens, and never the token itself. Cache answers that depend on the principal
+   * under it.
+   */
+  public getPrincipalKey(): string {
+    return principalIdOf(this.getToken());
+  }
+
   public setToken(token: string | null): void {
     const clean = token && token.trim().length > 0 ? token.trim() : null;
+    const before = this.getToken();
     this.memoryToken = clean;
     try {
       if (typeof window !== "undefined" && window.localStorage) {
@@ -905,6 +943,9 @@ export class HubApiClient {
       }
     } catch {
       // Ignore storage errors.
+    }
+    if (this.getToken() !== before) {
+      for (const listener of [...tokenListeners]) listener();
     }
   }
 
@@ -1051,16 +1092,23 @@ export class HubApiClient {
    * One vendor's catalog. A 200 answer can still be `stale` or carry an adapter `error`; a
    * non-2xx answer throws `HubApiError` with the Hub's string `error`. `refresh` makes the Hub
    * call the adapter now and is Owner-only on the Hub: a Peer gets `HubApiError` 403.
+   *
+   * The request uses the canonical id (`canonicalVendorId`). An id that is empty after the trim,
+   * or is `.` or `..`, throws before any request. An answer for another vendor id is malformed.
    */
   public async getVendorCatalog(
     vendorId: string,
     options: { refresh?: boolean } = {},
   ): Promise<VendorCatalogResponse> {
-    const id = vendorId.trim();
+    const id = canonicalVendorId(vendorId);
     if (!id) throw new Error("A vendor id is required");
+    // `encodeURIComponent` leaves dots alone, so `..` would become a dot segment that the URL
+    // parser removes, and this request, with its token, would go to another path.
+    if (id === "." || id === "..") throw new Error(`\`${id}\` is not a vendor id`);
     const query = options.refresh ? "?refresh=1" : "";
     return parseVendorCatalogResponse(
       await this.request<unknown>(`/api/v1/vendors/${encodeURIComponent(id)}/catalog${query}`),
+      id,
     );
   }
 

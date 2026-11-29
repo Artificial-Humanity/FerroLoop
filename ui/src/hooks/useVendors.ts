@@ -1,25 +1,38 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { HubApiClient, HubApiError } from "../api/client";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { HubApiClient, HubApiError, subscribeToTokenChanges } from "../api/client";
+import { canonicalVendorId } from "../api/vendors";
 import type { VendorCatalogResponse, VendorSummary } from "../types/api";
 
 /**
  * Vendor list and vendor catalog hooks (#635). Nothing polls: a hook fetches when it mounts or
- * its vendor changes, and only when the module cache has no fresh answer.
+ * its vendor, Hub or principal changes, and only when the module cache has no fresh answer.
  *
- * Cache policy (module level, keyed by Hub base URL and canonical vendor id, so reopening a
- * dialog does not fetch again at once):
- * - The vendor list is fresh for `VENDOR_LIST_TTL_MS`. It changes only when the Hub restarts.
- * - A catalog is fresh for `VENDOR_CATALOG_TTL_MS`, or until a provenance expires
+ * Cache policy (module level, keyed by Hub base URL, principal and canonical vendor id, so
+ * reopening a dialog does not fetch again at once):
+ * - The principal is the session token the client sends (`HubApiClient.getPrincipalKey()`). A
+ *   Peer gets a redacted catalog, so one principal never reads another's answers. A token
+ *   change on any client (login, pairing, logout) drops every cached answer, and a mounted hook
+ *   fetches again as the new principal.
+ * - The vendor list is fresh for `VENDOR_LIST_TTL_MS` (5 minutes). It changes only when the Hub
+ *   restarts.
+ * - A catalog is fresh for `VENDOR_CATALOG_TTL_MS` (60 s), or until a provenance expires
  *   (`observed_at_ms + max_age_ms`), whichever comes first.
  * - A catalog that is `stale` or carries an `error` is fresh only for
- *   `STALE_VENDOR_CATALOG_TTL_MS`: the Hub refreshes it in the background, so the next open
- *   fetches again. The same short time is the floor for a provenance expiry, so a browser clock
- *   that is ahead of the Hub clock does not cause a fetch on every render.
+ *   `STALE_VENDOR_CATALOG_TTL_MS` (5 s): the Hub refreshes it in the background, so the next
+ *   open fetches again. The Hub marks every answer with an `error` as `stale`; an `error` with
+ *   `stale: false` gets the same 5 s. The same 5 s is the floor for a provenance expiry, also
+ *   for a provenance that has already expired, so a browser clock that is ahead of the Hub
+ *   clock does not cause a fetch on every render.
  * - Concurrent plain loads of one key share one request. A forced load (`refresh()`,
  *   `reload()`) always starts its own request, and plain loads never join it: a Peer's refresh
  *   can end in 403, and a hook that only wanted the catalog must not inherit that error. A
- *   forced answer still goes into the cache. Errors are not cached.
+ *   forced answer still goes into the cache. Errors are not cached, and a key whose requests
+ *   all failed keeps no cache slot.
  * - When answers arrive out of order, the answer of the request that started last is kept.
+ *
+ * A `refresh()` or `reload()` kept from an earlier render does nothing once its hook has
+ * unmounted or moved to another vendor, Hub or principal: it starts no request and updates no
+ * state.
  */
 
 export const VENDOR_LIST_TTL_MS = 5 * 60_000;
@@ -30,7 +43,7 @@ interface Slot<T> {
   entry: { data: T; expiresAt: number; seq: number } | null;
   /** The plain request in flight, which other plain loads join. */
   inflight: Promise<T> | null;
-  /** Forced requests in flight. Nothing joins them; they are tracked only for completeness. */
+  /** Forced requests in flight. Nothing joins them; they keep the slot while they run. */
   forced: Set<Promise<T>>;
 }
 
@@ -38,19 +51,17 @@ let requestSeq = 0;
 const vendorLists = new Map<string, Slot<VendorSummary[]>>();
 const catalogs = new Map<string, Slot<VendorCatalogResponse>>();
 
-/** Forget every cached vendor answer (tests, or after the Hub or the session changes). */
+/** Forget every cached vendor answer. Runs on every session token change. */
 export function clearVendorCaches(): void {
   vendorLists.clear();
   catalogs.clear();
 }
 
-function slotFor<T>(map: Map<string, Slot<T>>, key: string): Slot<T> {
-  let slot = map.get(key);
-  if (!slot) {
-    slot = { entry: null, inflight: null, forced: new Set() };
-    map.set(key, slot);
-  }
-  return slot;
+subscribeToTokenChanges(clearVendorCaches);
+
+/** How many cache slots exist (for tests). */
+export function vendorCacheSize(): { lists: number; catalogs: number } {
+  return { lists: vendorLists.size, catalogs: catalogs.size };
 }
 
 function freshData<T>(slot: Slot<T> | undefined): T | null {
@@ -62,30 +73,41 @@ function freshData<T>(slot: Slot<T> | undefined): T | null {
  * `force` always starts a new request. Plain loads join only plain requests, never a forced one.
  */
 function load<T>(
-  slot: Slot<T>,
+  map: Map<string, Slot<T>>,
+  key: string,
   fetcher: () => Promise<T>,
   expiresAt: (data: T, fetchedAt: number) => number,
   force: boolean,
 ): Promise<T> {
-  if (!force) {
+  let slot = map.get(key);
+  if (!force && slot) {
     const fresh = freshData(slot);
     if (fresh !== null) return Promise.resolve(fresh);
     if (slot.inflight) return slot.inflight;
   }
+  if (!slot) {
+    slot = { entry: null, inflight: null, forced: new Set() };
+    map.set(key, slot);
+  }
+  const target = slot;
   const seq = ++requestSeq;
   const request = fetcher().then((data) => {
-    if (!slot.entry || slot.entry.seq < seq) {
-      slot.entry = { data, expiresAt: expiresAt(data, Date.now()), seq };
+    if (!target.entry || target.entry.seq < seq) {
+      target.entry = { data, expiresAt: expiresAt(data, Date.now()), seq };
     }
-    return slot.entry.data;
+    return target.entry.data;
   });
-  if (force) slot.forced.add(request);
-  else slot.inflight = request;
-  const clear = () => {
-    if (slot.inflight === request) slot.inflight = null;
-    slot.forced.delete(request);
+  if (force) target.forced.add(request);
+  else target.inflight = request;
+  const settle = () => {
+    if (target.inflight === request) target.inflight = null;
+    target.forced.delete(request);
+    // A slot with no answer and nothing in flight is dropped, so failed probes leave nothing.
+    if (!target.entry && !target.inflight && target.forced.size === 0 && map.get(key) === target) {
+      map.delete(key);
+    }
   };
-  request.then(clear, clear);
+  request.then(settle, settle);
   return request;
 }
 
@@ -101,13 +123,18 @@ function catalogExpiresAt(catalog: VendorCatalogResponse, fetchedAt: number): nu
   return at;
 }
 
-function listKey(client: HubApiClient): string {
-  return client.getBaseUrl();
+/** The principal `client` sends now; a token change re-renders the hook. */
+function usePrincipal(client: HubApiClient): string {
+  const read = useCallback(() => client.getPrincipalKey(), [client]);
+  return useSyncExternalStore(subscribeToTokenChanges, read, read);
 }
 
-/** The Hub keys vendors by trimmed, ASCII-lowercase id. */
-function catalogKey(client: HubApiClient, vendorId: string): string {
-  return `${client.getBaseUrl()}\n${vendorId.trim().toLowerCase()}`;
+function listKey(client: HubApiClient, principal: string): string {
+  return JSON.stringify([client.getBaseUrl(), principal]);
+}
+
+function catalogKey(client: HubApiClient, principal: string, vendorId: string): string {
+  return JSON.stringify([client.getBaseUrl(), principal, vendorId]);
 }
 
 function describe(err: unknown, fallback: string): { error: string; errorStatus: number | null } {
@@ -128,18 +155,19 @@ interface LoadState<T> {
 /** The vendors the Hub serves catalogs for, in the Hub's order. */
 export function useVendors(apiClient?: HubApiClient) {
   const client = useMemo(() => apiClient ?? new HubApiClient(), [apiClient]);
-  const key = listKey(client);
+  const key = listKey(client, usePrincipal(client));
   const [state, setState] = useState<LoadState<VendorSummary[]>>(() => {
     const data = freshData(vendorLists.get(key));
     return { key, data, loading: data === null, error: null, errorStatus: null };
   });
   const session = useRef(0);
+  // The key of the mounted effect; null after unmount.
+  const activeKey = useRef<string | null>(null);
 
   const run = useCallback(
     (force: boolean) => {
       const current = ++session.current;
-      const slot = slotFor(vendorLists, key);
-      const cached = freshData(slot);
+      const cached = freshData(vendorLists.get(key));
       if (!force && cached !== null) {
         setState({ key, data: cached, loading: false, error: null, errorStatus: null });
         return Promise.resolve();
@@ -151,7 +179,8 @@ export function useVendors(apiClient?: HubApiClient) {
         error: null,
         errorStatus: null,
       }));
-      return load(slot, () => client.getVendors(), (_, at) => at + VENDOR_LIST_TTL_MS, force).then(
+      const expires = (_: VendorSummary[], at: number) => at + VENDOR_LIST_TTL_MS;
+      return load(vendorLists, key, () => client.getVendors(), expires, force).then(
         (data) => {
           if (session.current === current) {
             setState({ key, data, loading: false, error: null, errorStatus: null });
@@ -172,13 +201,18 @@ export function useVendors(apiClient?: HubApiClient) {
   );
 
   useEffect(() => {
+    activeKey.current = key;
     void run(false);
     return () => {
       ++session.current;
+      activeKey.current = null;
     };
-  }, [run]);
+  }, [run, key]);
 
-  const reload = useCallback(() => run(true), [run]);
+  const reload = useCallback(
+    (): Promise<void> => (activeKey.current === key ? run(true) : Promise.resolve()),
+    [run, key],
+  );
   const current = state.key === key;
   return {
     vendors: current ? (state.data ?? []) : [],
@@ -199,8 +233,9 @@ export function useVendors(apiClient?: HubApiClient) {
  */
 export function useVendorCatalog(vendorId: string | null, apiClient?: HubApiClient) {
   const client = useMemo(() => apiClient ?? new HubApiClient(), [apiClient]);
-  const id = vendorId?.trim() || null;
-  const key = id ? catalogKey(client, id) : null;
+  const principal = usePrincipal(client);
+  const id = vendorId === null ? null : canonicalVendorId(vendorId) || null;
+  const key = id ? catalogKey(client, principal, id) : null;
   const [state, setState] = useState<LoadState<VendorCatalogResponse>>(() => {
     const slot = key ? catalogs.get(key) : undefined;
     const fresh = freshData(slot);
@@ -214,26 +249,33 @@ export function useVendorCatalog(vendorId: string | null, apiClient?: HubApiClie
   });
   const [refreshing, setRefreshing] = useState(false);
   const session = useRef(0);
+  // The key of the mounted effect; null after unmount.
+  const activeKey = useRef<string | null>(null);
 
   useEffect(() => {
     const current = ++session.current;
+    activeKey.current = key;
+    const stop = () => {
+      ++session.current;
+      activeKey.current = null;
+    };
     setRefreshing(false);
     if (!id || !key) {
       setState({ key: null, data: null, loading: false, error: null, errorStatus: null });
-      return;
+      return stop;
     }
-    const slot = slotFor(catalogs, key);
+    const slot = catalogs.get(key);
     const cached = freshData(slot);
     // An expired answer stays visible while the new one loads.
     setState({
       key,
-      data: cached ?? slot.entry?.data ?? null,
+      data: cached ?? slot?.entry?.data ?? null,
       loading: cached === null,
       error: null,
       errorStatus: null,
     });
     if (cached === null) {
-      load(slot, () => client.getVendorCatalog(id), catalogExpiresAt, false).then(
+      load(catalogs, key, () => client.getVendorCatalog(id), catalogExpiresAt, false).then(
         (data) => {
           if (session.current === current) {
             setState({ key, data, loading: false, error: null, errorStatus: null });
@@ -250,9 +292,7 @@ export function useVendorCatalog(vendorId: string | null, apiClient?: HubApiClie
         },
       );
     }
-    return () => {
-      ++session.current;
-    };
+    return stop;
   }, [client, id, key]);
 
   // The refresh this hook is running, tagged with the session it belongs to.
@@ -260,13 +300,14 @@ export function useVendorCatalog(vendorId: string | null, apiClient?: HubApiClie
 
   /** A call while a refresh of the same vendor runs returns that refresh's promise. */
   const refresh = useCallback((): Promise<void> => {
-    if (!id || !key) return Promise.resolve();
+    if (!id || !key || activeKey.current !== key) return Promise.resolve();
     const current = session.current;
     if (running.current && running.current.session === current) return running.current.promise;
     setRefreshing(true);
     setState((prev) => ({ ...prev, error: null, errorStatus: null }));
     const promise = load(
-      slotFor(catalogs, key),
+      catalogs,
+      key,
       () => client.getVendorCatalog(id, { refresh: true }),
       catalogExpiresAt,
       true,

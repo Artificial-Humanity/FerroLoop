@@ -3,11 +3,11 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HubApiClient } from "../api/client";
 import {
-  STALE_VENDOR_CATALOG_TTL_MS,
   VENDOR_CATALOG_TTL_MS,
   clearVendorCaches,
   useVendorCatalog,
   useVendors,
+  vendorCacheSize,
 } from "../hooks/useVendors";
 
 const NOW = 1_800_000_000_000;
@@ -36,20 +36,41 @@ function catalog(overrides: Record<string, unknown> = {}) {
   };
 }
 
-type Route = (url: string) => { status: number; body: unknown };
+type Route = (url: string, authorization: string | null) => { status: number; body: unknown };
 
-function hub(route: Route) {
-  const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
-    const { status, body } = route(String(input));
+let clientCount = 0;
+
+function hub(route: Route, options: { baseUrl?: string; token?: string } = {}) {
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const { status, body } = route(String(input), new Headers(init?.headers).get("Authorization"));
     return new Response(JSON.stringify(body), {
       status,
       headers: { "Content-Type": "application/json" },
     });
   });
-  const client = new HubApiClient({ fetchImpl: fetchImpl as unknown as typeof fetch });
+  const client = new HubApiClient({
+    baseUrl: options.baseUrl,
+    fetchImpl: fetchImpl as unknown as typeof fetch,
+    storageKey: `vendor-hook-test-${++clientCount}`,
+  });
+  if (options.token) client.setToken(options.token);
   const urls = () => fetchImpl.mock.calls.map(([input]) => String(input));
-  return { client, fetchImpl, urls };
+  const auths = () =>
+    fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers).get("Authorization"));
+  return { client, fetchImpl, urls, auths };
 }
+
+/** The catalog the Hub would show each principal; the Peer's is redacted. */
+function catalogFor(authorization: string | null) {
+  return source(authorization === "Bearer owner-token" ? "owner-view" : "peer-view");
+}
+
+function vendorsFor(authorization: string | null) {
+  const label = authorization === "Bearer owner-token" ? "Owner view" : "Peer view";
+  return { vendors: [{ id: "quillmoor", label, colour: "teal", capabilities: [] }] };
+}
+
+const viewOf = (token: string) => (token === "owner-token" ? "owner-view" : "peer-view");
 
 interface Pending {
   url: string;
@@ -106,6 +127,218 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  window.localStorage.clear();
+});
+
+/**
+ * Load `body` once at NOW, then open the hook again `ms` later. Returns how many requests the
+ * Hub got: 1 when the answer was still fresh, 2 when it had expired.
+ */
+async function catalogRequestsAfter(body: unknown, ms: number): Promise<number> {
+  clearVendorCaches();
+  now = NOW;
+  const { client, fetchImpl } = hub(() => ({ status: 200, body }));
+  const first = renderHook(() => useVendorCatalog("quillmoor", client));
+  await waitFor(() => expect(first.result.current.catalog).not.toBeNull());
+  first.unmount();
+  now = NOW + ms;
+  const second = renderHook(() => useVendorCatalog("quillmoor", client));
+  await waitFor(() => expect(second.result.current.loading).toBe(false));
+  expect(second.result.current.catalog).not.toBeNull();
+  second.unmount();
+  return fetchImpl.mock.calls.length;
+}
+
+async function listRequestsAfter(ms: number): Promise<number> {
+  clearVendorCaches();
+  now = NOW;
+  const { client, fetchImpl } = hub((_, auth) => ({ status: 200, body: vendorsFor(auth) }));
+  const first = renderHook(() => useVendors(client));
+  await waitFor(() => expect(first.result.current.vendors).toHaveLength(1));
+  first.unmount();
+  now = NOW + ms;
+  const second = renderHook(() => useVendors(client));
+  await waitFor(() => expect(second.result.current.loading).toBe(false));
+  second.unmount();
+  return fetchImpl.mock.calls.length;
+}
+
+describe("cache times (the documented numbers)", () => {
+  const expiredProvenance = {
+    source: "cache",
+    observed_at_ms: NOW - 100_000,
+    max_age_ms: 1_000,
+  };
+  it.each<[string, number, unknown]>([
+    ["a fresh catalog", 60_000, catalog()],
+    ["a stale catalog", 5_000, catalog({ stale: true })],
+    [
+      "a catalog with an error and stale: false",
+      5_000,
+      catalog({ stale: false, error: { kind: "transport", message: "down" } }),
+    ],
+    [
+      "a catalog whose provenance has already expired",
+      5_000,
+      catalog({ permission_source: expiredProvenance }),
+    ],
+    [
+      "a catalog whose provenance expires in 20 s",
+      20_000,
+      catalog({ models_source: { source: "cache", observed_at_ms: NOW, max_age_ms: 20_000 } }),
+    ],
+  ])("keeps %s for exactly %i ms", async (_what, ttl, body) => {
+    expect(await catalogRequestsAfter(body, ttl - 1)).toBe(1);
+    expect(await catalogRequestsAfter(body, ttl)).toBe(2);
+  });
+
+  it("keeps the vendor list for exactly 300_000 ms", async () => {
+    expect(await listRequestsAfter(299_999)).toBe(1);
+    expect(await listRequestsAfter(300_000)).toBe(2);
+  });
+});
+
+describe("cache identity", () => {
+  it.each([
+    ["peer-token", "owner-token"],
+    ["owner-token", "peer-token"],
+  ])("refetches a mounted catalog when the token goes from %s to %s", async (from, to) => {
+    const { client, fetchImpl, auths } = hub((_, auth) => ({ status: 200, body: catalogFor(auth) }), {
+      token: from,
+    });
+    const { result } = renderHook(() => useVendorCatalog("quillmoor", client));
+    await waitFor(() => expect(result.current.catalog?.models_source.source).toBe(viewOf(from)));
+
+    act(() => client.setToken(to));
+    // The old principal's catalog is never shown to the new one.
+    expect(result.current.catalog?.models_source.source).not.toBe(viewOf(from));
+    await waitFor(() => expect(result.current.catalog?.models_source.source).toBe(viewOf(to)));
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(auths()).toEqual([`Bearer ${from}`, `Bearer ${to}`]);
+
+    // A dialog opened after the change reads the new principal's answer from the cache.
+    const reopened = renderHook(() => useVendorCatalog("quillmoor", client));
+    expect(reopened.result.current.catalog?.models_source.source).toBe(viewOf(to));
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["peer-token", "owner-token"],
+    ["owner-token", "peer-token"],
+  ])("refetches a mounted vendor list when the token goes from %s to %s", async (from, to) => {
+    const { client, fetchImpl, auths } = hub((_, auth) => ({ status: 200, body: vendorsFor(auth) }), {
+      token: from,
+    });
+    const label = (token: string) => (token === "owner-token" ? "Owner view" : "Peer view");
+    const { result } = renderHook(() => useVendors(client));
+    await waitFor(() => expect(result.current.vendors[0]?.label).toBe(label(from)));
+
+    act(() => client.setToken(to));
+    expect(result.current.vendors[0]?.label).not.toBe(label(from));
+    await waitFor(() => expect(result.current.vendors[0]?.label).toBe(label(to)));
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(auths()).toEqual([`Bearer ${from}`, `Bearer ${to}`]);
+  });
+
+  it("drops the old principal's cached answers on a token change, and not on a same-token set", async () => {
+    const { client } = hub((_, auth) => ({ status: 200, body: catalogFor(auth) }), {
+      token: "peer-token",
+    });
+    const first = renderHook(() => useVendorCatalog("quillmoor", client));
+    await waitFor(() => expect(first.result.current.catalog).not.toBeNull());
+    first.unmount();
+    client.setToken("peer-token");
+    expect(vendorCacheSize().catalogs).toBe(1);
+    client.setToken("owner-token");
+    expect(vendorCacheSize().catalogs).toBe(0);
+  });
+
+  it("does not share answers between two clients with different tokens", async () => {
+    const peer = hub((_, auth) => ({ status: 200, body: catalogFor(auth) }), { token: "peer-token" });
+    const owner = hub((_, auth) => ({ status: 200, body: catalogFor(auth) }), {
+      token: "owner-token",
+    });
+    const a = renderHook(() => useVendorCatalog("quillmoor", peer.client));
+    await waitFor(() => expect(a.result.current.catalog?.models_source.source).toBe("peer-view"));
+    const b = renderHook(() => useVendorCatalog("quillmoor", owner.client));
+    expect(b.result.current.catalog).toBeNull();
+    await waitFor(() => expect(b.result.current.catalog?.models_source.source).toBe("owner-view"));
+    expect(owner.fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not share answers between two Hubs (list and catalog)", async () => {
+    const route: Route = (url, auth) => ({
+      status: 200,
+      body: url.endsWith("/vendors") ? vendorsFor(auth) : catalog(),
+    });
+    const a = hub(route, { baseUrl: "http://hub-a.test" });
+    const b = hub(route, { baseUrl: "http://hub-b.test" });
+    for (const h of [a, b]) {
+      const list = renderHook(() => useVendors(h.client));
+      const cat = renderHook(() => useVendorCatalog("quillmoor", h.client));
+      await waitFor(() => expect(list.result.current.loading).toBe(false));
+      await waitFor(() => expect(cat.result.current.loading).toBe(false));
+    }
+    expect(a.urls()).toEqual([
+      "http://hub-a.test/api/v1/vendors",
+      "http://hub-a.test/api/v1/vendors/quillmoor/catalog",
+    ]);
+    expect(b.urls()).toEqual([
+      "http://hub-b.test/api/v1/vendors",
+      "http://hub-b.test/api/v1/vendors/quillmoor/catalog",
+    ]);
+  });
+
+  it("shares the canonical entry with a padded, mixed-case id", async () => {
+    const { client, fetchImpl } = hub(() => ({ status: 200, body: catalog() }));
+    const first = renderHook(() => useVendorCatalog("quillmoor", client));
+    await waitFor(() => expect(first.result.current.catalog).not.toBeNull());
+    const second = renderHook(() => useVendorCatalog(" \tQuillMOOR\u3000", client));
+    expect(second.result.current.loading).toBe(false);
+    expect(second.result.current.catalog?.vendor).toBe("quillmoor");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fold non-ASCII letters into one entry", async () => {
+    const { client, urls } = hub((url) => ({
+      status: 200,
+      body: catalog({ vendor: decodeURIComponent(url.split("/")[4]) }),
+    }));
+    const upper = renderHook(() => useVendorCatalog("\u00c4RGO", client));
+    await waitFor(() => expect(upper.result.current.catalog?.vendor).toBe("\u00c4rgo"));
+    const lower = renderHook(() => useVendorCatalog("\u00e4rgo", client));
+    await waitFor(() => expect(lower.result.current.catalog?.vendor).toBe("\u00e4rgo"));
+    expect(urls()).toEqual([
+      "/api/v1/vendors/%C3%84rgo/catalog",
+      "/api/v1/vendors/%C3%A4rgo/catalog",
+    ]);
+  });
+
+  it("keeps no cache slot for an id whose requests all failed", async () => {
+    const { client } = hub((url) =>
+      url.includes("/quillmoor/")
+        ? { status: 200, body: catalog() }
+        : { status: 404, body: { error: "unknown vendor" } },
+    );
+    for (const probe of ["nope-1", "nope-2", "nope-3"]) {
+      const { result } = renderHook(() => useVendorCatalog(probe, client));
+      await waitFor(() => expect(result.current.errorStatus).toBe(404));
+    }
+    expect(vendorCacheSize().catalogs).toBe(0);
+    const ok = renderHook(() => useVendorCatalog("quillmoor", client));
+    await waitFor(() => expect(ok.result.current.catalog).not.toBeNull());
+    expect(vendorCacheSize().catalogs).toBe(1);
+  });
+
+  it("refuses a dot-segment vendor without a request", async () => {
+    const { client, fetchImpl } = hub(() => ({ status: 200, body: catalog() }));
+    const { result } = renderHook(() => useVendorCatalog(" .. ", client));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.error).toBe("`..` is not a vendor id");
+    expect(result.current.catalog).toBeNull();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(vendorCacheSize().catalogs).toBe(0);
+  });
 });
 
 describe("useVendorCatalog", () => {
@@ -172,11 +405,11 @@ describe("useVendorCatalog", () => {
     await waitFor(() => expect(first.result.current.catalog).not.toBeNull());
     first.unmount();
 
-    now += VENDOR_CATALOG_TTL_MS - 1;
+    now += 59_999;
     renderHook(() => useVendorCatalog("quillmoor", client)).unmount();
     expect(fetchImpl).toHaveBeenCalledTimes(1);
 
-    now += 2;
+    now += 1;
     const third = renderHook(() => useVendorCatalog("quillmoor", client));
     await waitFor(() => expect(third.result.current.loading).toBe(true));
     expect(third.result.current.catalog?.vendor).toBe("quillmoor");
@@ -190,7 +423,7 @@ describe("useVendorCatalog", () => {
     await waitFor(() => expect(first.result.current.catalog?.stale).toBe(true));
     first.unmount();
 
-    now += STALE_VENDOR_CATALOG_TTL_MS + 1;
+    now += 5_000;
     const second = renderHook(() => useVendorCatalog("quillmoor", client));
     await waitFor(() => expect(second.result.current.loading).toBe(false));
     expect(fetchImpl).toHaveBeenCalledTimes(2);
@@ -341,6 +574,23 @@ describe("useVendorCatalog", () => {
     expect(reopened.result.current.catalog?.vendor).toBe("quillmoor");
   });
 
+  it("does nothing when a refresh kept from before is called after unmount", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    const { client, fetchImpl } = hub(() => ({ status: 200, body: catalog() }));
+    const { result, unmount } = renderHook(() => useVendorCatalog("quillmoor", client));
+    await waitFor(() => expect(result.current.catalog).not.toBeNull());
+    const { refresh } = result.current;
+    const before = result.current;
+    unmount();
+
+    await act(async () => {
+      await refresh();
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(result.current).toBe(before);
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
   it("fetches once under StrictMode", async () => {
     const { client, fetchImpl } = hub(() => ({ status: 200, body: catalog() }));
     const wrapper = ({ children }: { children: ReactNode }) => <StrictMode>{children}</StrictMode>;
@@ -456,6 +706,39 @@ describe("useVendors", () => {
       await second.result.current.reload();
     });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("updates no state when it unmounts before the answer arrives", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    const hub = deferredHub();
+    const { result, unmount } = renderHook(() => useVendors(hub.client));
+    await waitFor(() => expect(hub.pending).toHaveLength(1));
+    const before = result.current;
+    unmount();
+
+    await hub.take(() => true).respond(200, vendorsFor(null));
+    await act(async () => {});
+    expect(result.current).toBe(before);
+    expect(consoleError).not.toHaveBeenCalled();
+    const reopened = renderHook(() => useVendors(hub.client));
+    expect(reopened.result.current.vendors).toHaveLength(1);
+  });
+
+  it("does nothing when a reload kept from before is called after unmount", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    const { client, fetchImpl } = hub((_, auth) => ({ status: 200, body: vendorsFor(auth) }));
+    const { result, unmount } = renderHook(() => useVendors(client));
+    await waitFor(() => expect(result.current.vendors).toHaveLength(1));
+    const { reload } = result.current;
+    const before = result.current;
+    unmount();
+
+    await act(async () => {
+      await reload();
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(result.current).toBe(before);
+    expect(consoleError).not.toHaveBeenCalled();
   });
 
   it("shows an error state", async () => {

@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { HubApiClient, HubApiError } from "../api/client";
 import {
   MalformedVendorResponseError,
+  canonicalVendorId,
   parseVendorCatalogResponse,
   parseVendorsResponse,
+  utf8ByteLength,
 } from "../api/vendors";
 
 // Copied byte for byte from `golden_json_of_both_endpoints` in
@@ -36,6 +38,20 @@ function clientAnswering(status: number, body: string) {
   const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
     respond(status, body),
   );
+  const client = new HubApiClient({
+    baseUrl: "http://hub.test",
+    fetchImpl: fetchImpl as unknown as typeof fetch,
+    storageKey: "vendor-client-test-token",
+  });
+  return { client, fetchImpl };
+}
+
+/** A Hub that answers every catalog request with the golden catalog for the id in the path. */
+function echoingClient() {
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+    const segment = /\/vendors\/([^/]*)\/catalog/.exec(String(input))?.[1] ?? "";
+    return respond(200, JSON.stringify(catalogWith({ vendor: decodeURIComponent(segment) })));
+  });
   const client = new HubApiClient({
     baseUrl: "http://hub.test",
     fetchImpl: fetchImpl as unknown as typeof fetch,
@@ -88,7 +104,7 @@ describe("vendor endpoints: the Hub's golden JSON", () => {
 
 describe("vendor endpoints: requests and Hub errors", () => {
   it("asks for refresh=1 and encodes the trimmed vendor id", async () => {
-    const { client, fetchImpl } = clientAnswering(200, GOLDEN_CATALOG);
+    const { client, fetchImpl } = echoingClient();
     await client.getVendorCatalog("  quill moor ", { refresh: true });
     expect(String(fetchImpl.mock.calls[0][0])).toBe(
       "http://hub.test/api/v1/vendors/quill%20moor/catalog?refresh=1",
@@ -102,6 +118,50 @@ describe("vendor endpoints: requests and Hub errors", () => {
   it("rejects an empty vendor id without a request", async () => {
     const { client, fetchImpl } = clientAnswering(200, GOLDEN_CATALOG);
     await expect(client.getVendorCatalog("  ")).rejects.toThrow("A vendor id is required");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("sends the canonical id: Rust's trim and ASCII-only lowercase", async () => {
+    const { client, fetchImpl } = echoingClient();
+    const catalog = await client.getVendorCatalog("\u0085 \u00c4RGO\u3000");
+    expect(String(fetchImpl.mock.calls[0][0])).toBe(
+      "http://hub.test/api/v1/vendors/%C3%84rgo/catalog",
+    );
+    expect(catalog.vendor).toBe("\u00c4rgo");
+  });
+
+  it("rejects an answer for another vendor", async () => {
+    const { client } = clientAnswering(200, JSON.stringify(catalogWith({ vendor: "brightwater" })));
+    await expect(client.getVendorCatalog("quillmoor")).rejects.toThrow(
+      "Invalid vendor catalog response: `vendor` must be the requested vendor `quillmoor`",
+    );
+  });
+
+  it("rejects a vendor that only a Unicode lowercase would match", async () => {
+    // The Hub folds only A-Z: `ÄRGO` is `Ärgo` there, never `ärgo`.
+    const { client } = clientAnswering(200, JSON.stringify(catalogWith({ vendor: "\u00e4rgo" })));
+    await expect(client.getVendorCatalog("\u00c4RGO")).rejects.toBeInstanceOf(
+      MalformedVendorResponseError,
+    );
+  });
+
+  it.each([".", "..", " .. ", "\u3000.\u0085"])(
+    "rejects the dot segment %j without a request",
+    async (id) => {
+      const { client, fetchImpl } = clientAnswering(200, GOLDEN_CATALOG);
+      await expect(client.getVendorCatalog(id)).rejects.toThrow(/is not a vendor id$/);
+      await expect(client.getVendorCatalog(id, { refresh: true })).rejects.toThrow(
+        /is not a vendor id$/,
+      );
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects an id that Rust's trim empties, without a request", async () => {
+    const { client, fetchImpl } = clientAnswering(200, GOLDEN_CATALOG);
+    await expect(client.getVendorCatalog("\u0085\u2028")).rejects.toThrow(
+      "A vendor id is required",
+    );
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
@@ -258,5 +318,74 @@ describe("vendor endpoints: enum values from a newer Hub", () => {
       { posture: "accept-edits", is_default: false },
       { posture: "bypass", is_default: false },
     ]);
+  });
+});
+
+describe("vendor ids: the Hub's canonical form", () => {
+  it.each([
+    ["  QuillMoor\t", "quillmoor"],
+    ["\u0085quill\u2028", "quill"],
+    ["\u00c4RGO", "\u00c4rgo"],
+    ["\u0130STANBUL", "\u0130stanbul"],
+    ["\ufeffquill", "\ufeffquill"],
+    ["\u3000", ""],
+  ])("canonicalVendorId(%j) is %j", (raw, canonical) => {
+    expect(canonicalVendorId(raw)).toBe(canonical);
+  });
+
+  it("counts UTF-8 bytes as Rust does", () => {
+    expect(utf8ByteLength("a\u00e9\u20ac\u{1f600}")).toBe(1 + 2 + 3 + 4);
+  });
+});
+
+describe("vendor catalog: the contract's size limits", () => {
+  const golden = JSON.parse(GOLDEN_CATALOG);
+  const model = (i: number) => ({ ...golden.models[0], id: `m${i}`, is_default: false });
+  const efforts = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `e${i}` }));
+  const windows = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+  // `\u00e9` is two UTF-8 bytes, so these strings are longer in bytes than in characters.
+  const bytes = (n: number) => "\u00e9".repeat(Math.floor(n / 2)) + (n % 2 ? "a" : "");
+  const noDefaultEffort = { default_effort: null, effort_required: false };
+
+  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    [
+      "256 models",
+      catalogWith({ models: Array.from({ length: 256 }, (_, i) => model(i)) }),
+      catalogWith({ models: Array.from({ length: 257 }, (_, i) => model(i)) }),
+    ],
+    [
+      "32 efforts",
+      modelWith({ ...noDefaultEffort, efforts: efforts(32) }),
+      modelWith({ ...noDefaultEffort, efforts: efforts(33) }),
+    ],
+    [
+      "32 selectable windows",
+      modelWith({ selectable_windows: windows(32) }),
+      modelWith({ selectable_windows: windows(33) }),
+    ],
+    ["a 128-byte model id", modelWith({ id: bytes(128) }), modelWith({ id: bytes(129) })],
+    [
+      "a 128-byte effort id",
+      modelWith({ ...noDefaultEffort, efforts: [{ id: bytes(128) }] }),
+      modelWith({ ...noDefaultEffort, efforts: [{ id: bytes(129) }] }),
+    ],
+    ["a 256-byte model label", modelWith({ label: bytes(256) }), modelWith({ label: bytes(257) })],
+    [
+      "a 256-byte effort label",
+      modelWith({ ...noDefaultEffort, efforts: [{ id: "low", label: bytes(256) }] }),
+      modelWith({ ...noDefaultEffort, efforts: [{ id: "low", label: bytes(257) }] }),
+    ],
+  ])("accepts %s and rejects one more", (_what, atLimit, overLimit) => {
+    expect(() => parseVendorCatalogResponse(atLimit)).not.toThrow();
+    expect(() => parseVendorCatalogResponse(overLimit)).toThrow(MalformedVendorResponseError);
+  });
+
+  it("names the limit in the message", () => {
+    expect(() => parseVendorCatalogResponse(modelWith({ id: bytes(129) }))).toThrow(
+      "`models[0].id` must be at most 128 bytes long",
+    );
+    expect(() => parseVendorCatalogResponse(modelWith({ selectable_windows: windows(33) }))).toThrow(
+      "`models[0].selectable_windows` must be an array of at most 32 items",
+    );
   });
 });
