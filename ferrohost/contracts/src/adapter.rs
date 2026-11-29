@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-/// The supertrait of [`crate::Launch`], [`crate::Session`] and [`crate::Screen`], so an adapter
-/// that implements several contracts has one `vendor_id`.
+/// The supertrait of [`crate::Catalog`], [`crate::Launch`], [`crate::Session`] and
+/// [`crate::Screen`], so an adapter that implements several contracts has one `vendor_id`.
 ///
 /// [`crate::Doctor`] keeps its own `vendor_id` in phase 1: its implementations are separate
 /// types for three vendors, so making it an `Adapter` would change every Doctor implementation

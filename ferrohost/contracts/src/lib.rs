@@ -10,9 +10,12 @@
 //! (`ferrohost_contracts` has no outgoing edges) enforce that.
 //!
 //! The contracts move here one at a time in FerroHost migration phase 1 (#635). `fl-core`
-//! re-exports each one under its old name, so FerroLoop call sites do not change.
+//! re-exports each one under its old name, so FerroLoop call sites do not change. The `Catalog`
+//! contract is new in phase 2; adapters read home and environment for it only through
+//! [`CatalogContext`].
 
 mod adapter;
+mod catalog;
 mod doctor;
 mod error;
 mod identity;
@@ -22,6 +25,10 @@ mod screen;
 mod session;
 
 pub use adapter::Adapter;
+pub use catalog::{
+    AdapterDescriptor, Catalog, CatalogContext, CatalogError, CatalogRegistry, CatalogSource,
+    ColourToken, EffortOption, ModelOption, PermissionModeOption, Provenance, VendorCatalog,
+};
 pub use doctor::{
     Doctor, VendorCliVersionProbe, VendorDoctorContext, VendorDoctorFacts, VendorInstalledVersion,
     VendorRuntimeFacts, VendorUpdateStatus, VendorVersionRegistry, valid_release_version,
