@@ -75,8 +75,8 @@ pub(crate) fn file_provenance(meta: &Metadata, max_age: Option<Duration>) -> Pro
 
 /// Read the vendor cache file at `rel_path` under [`CatalogContext::home`].
 ///
-/// * `Ok(None)` when the context has no home, the file or a directory on its path does not
-///   exist, or a parent of the file is not a directory (for example `~/.grok` is a regular file),
+/// * `Ok(None)` when the context has no home, the home directory, the file or a directory on its
+///   path does not exist, or a parent of the file is not a directory (for example `~/.grok` is a regular file),
 ///   as the Hub's discovery falls back to its default list in those cases.
 /// * `Err(Transport)` when the deadline has passed or the file cannot be read.
 /// * `Err(InvalidConfig)` when the path is refused by the link policy below, is not a regular
@@ -89,8 +89,13 @@ pub(crate) fn file_provenance(meta: &Metadata, max_age: Option<Duration>) -> Pro
 ///   swapped in after the `lstat` check is refused too (`ELOOP`).
 /// * Directories on the path may be links, but the directory that holds the file must resolve
 ///   (canonically) to a place under the canonical home directory. So `~/.grok` linked to another
-///   directory in the home is read, and `~/.grok` linked outside the home is refused. The file is
-///   then opened through that resolved directory.
+///   directory in the home is read, and `~/.grok` linked outside the home is refused.
+///
+/// **Check, then open.** The directory is checked by canonicalization, and the file is then opened
+/// by its full path (the resolved directory joined with the file name) with `O_NOFOLLOW`. The two
+/// steps are not atomic: a process running as the same user can swap a directory on that path
+/// between them. This is accepted (no `openat` on the checked directory handle), because that user
+/// can already write the cache file itself.
 ///
 /// The file is opened with `O_NONBLOCK` and checked twice (by `lstat` before the open, and by
 /// `fstat` on the open handle), so a FIFO or device is never waited on or read; at most
@@ -173,15 +178,19 @@ fn is_missing(kind: ErrorKind) -> bool {
     matches!(kind, ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-/// `home/rel` with its parent directory resolved, or `None` when the parent does not exist.
-/// The parent must resolve under the canonical `home`.
+/// `home/rel` with its parent directory resolved, or `None` when the home directory or the parent
+/// does not exist. The parent must resolve under the canonical `home`. The returned path is only
+/// checked here: the caller opens it by path later, so a same-user swap in between is possible
+/// (see [`read_cache_file`]).
 fn resolve_under_home(home: &Path, rel: &Path) -> Result<Option<PathBuf>, CacheFileProblem> {
     let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
         return Err(CacheFileProblem::NotRegular);
     };
-    let home = home
-        .canonicalize()
-        .map_err(|error| CacheFileProblem::Io(error.kind()))?;
+    let home = match home.canonicalize() {
+        Ok(home) => home,
+        Err(error) if is_missing(error.kind()) => return Ok(None),
+        Err(error) => return Err(CacheFileProblem::Io(error.kind())),
+    };
     let dir = match home.join(parent).canonicalize() {
         Ok(dir) => dir,
         Err(error) if is_missing(error.kind()) => return Ok(None),
@@ -388,6 +397,34 @@ mod tests {
         );
     }
 
+    /// A home directory that does not exist reads as no cache (the built-in list), as it did
+    /// before the home was canonicalized, not as a transport error.
+    #[test]
+    fn read_cache_file_with_a_missing_home_is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
+        for home in [root.path().join("gone"), root.path().join("gone/deeper")] {
+            let cx = CatalogContext::new(Some(&home), &no_env, far);
+            assert!(
+                read_cache_file(&cx, "x", ".x/cache.json")
+                    .unwrap()
+                    .is_none(),
+                "{home:?}"
+            );
+        }
+        // A home path whose parent is a regular file is missing too (ENOTDIR).
+        let file = root.path().join("plain");
+        std::fs::write(&file, b"").unwrap();
+        let home = file.join("home");
+        let cx = CatalogContext::new(Some(&home), &no_env, far);
+        assert!(
+            read_cache_file(&cx, "x", ".x/cache.json")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
     fn cx_in(home: &Path) -> CatalogContext<'_> {
         CatalogContext::new(
             Some(home),
@@ -396,6 +433,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn reason(error: VendorAdapterError) -> String {
         match error {
             VendorAdapterError::InvalidConfig { reason, .. }

@@ -395,12 +395,24 @@ fn validate_rejects_bad_model_ids() {
         invalid(|c| c.models[1].id = "quill-large".into()),
         CatalogError::DuplicateModelId("quill-large".into())
     );
-    for id in [" quill-small", "quill-small\t", "\nquill-small\n"] {
+    // Whitespace that is not a control character (a tab or newline is; see
+    // `validate_checks_control_characters_before_whitespace`).
+    for id in [
+        " quill-small",
+        "quill-small ",
+        "\u{3000}quill-small",
+        "quill-small\u{2028}",
+    ] {
         assert_eq!(
             invalid(|c| c.models[1].id = id.into()),
             CatalogError::UntrimmedModelId(id.into())
         );
     }
+    // The message prints the id escaped.
+    assert_eq!(
+        CatalogError::UntrimmedModelId("quill-small\u{2028}".into()).to_string(),
+        "model id \"quill-small\\u{2028}\" has leading or trailing whitespace"
+    );
     // Ids are compared exactly: case is not folded.
     let mut value = catalog();
     value.models[1].id = "Quill-Large".into();
@@ -456,6 +468,79 @@ fn validate_rejects_control_characters() {
     value.models[1].label = Some("Quill «Petite» 小".into());
     value.models[0].efforts[1].label = Some("High — default".into());
     assert_eq!(value.validate(), Ok(()));
+}
+
+/// An id or label padded with a control character that is also whitespace (`\n`, `\t`,
+/// `\u{85}`) is a control-character error, which does not repeat the string, not a whitespace
+/// error. No message prints a raw control character.
+#[test]
+fn validate_checks_control_characters_before_whitespace() {
+    for bad in [
+        "quill-small\n",
+        "\tquill-small",
+        "quill-small\u{85}",
+        "\u{1b}[31mquill-small\n",
+        "quill\u{1b}]0;x\u{7}small\t",
+    ] {
+        let errors = [
+            (
+                invalid(|c| c.models[1].id = bad.into()),
+                CatalogError::ControlCharacterInModelId,
+            ),
+            (
+                invalid(|c| c.models[1].label = Some(bad.into())),
+                CatalogError::ControlCharacterInModelLabel {
+                    model: "quill-small".into(),
+                },
+            ),
+            (
+                invalid(|c| c.models[0].efforts[1].id = bad.into()),
+                CatalogError::ControlCharacterInEffortId {
+                    model: "quill-large".into(),
+                },
+            ),
+            (
+                invalid(|c| c.models[0].efforts[1].label = Some(bad.into())),
+                CatalogError::ControlCharacterInEffortLabel {
+                    model: "quill-large".into(),
+                    effort: "high".into(),
+                },
+            ),
+        ];
+        for (error, expected) in errors {
+            assert_eq!(error, expected, "{bad:?}");
+            assert!(!error.to_string().contains(char::is_control), "{bad:?}");
+        }
+    }
+    // A label that is both too long and holds a control character is a control-character error.
+    let long = format!("{}\u{1b}", "x".repeat(MAX_LABEL_BYTES + 1));
+    assert_eq!(
+        invalid(|c| c.models[1].label = Some(long.clone())),
+        CatalogError::ControlCharacterInModelLabel {
+            model: "quill-small".into()
+        }
+    );
+    // Strings not checked for control characters are printed escaped.
+    for error in [
+        CatalogError::UntrimmedModelId("x\u{1b} ".into()),
+        CatalogError::UntrimmedEffortId {
+            model: "quill-large".into(),
+            effort: "x\u{1b} ".into(),
+        },
+        CatalogError::UnknownDefaultEffort {
+            model: "quill-large".into(),
+            effort: "x\u{1b}[31m\n".into(),
+        },
+    ] {
+        let message = error.to_string();
+        assert!(!message.contains(char::is_control), "{message:?}");
+        assert!(message.contains("\\u{1b}"), "{message:?}");
+    }
+    assert!(
+        !invalid(|c| c.models[0].default_effort = Some("max\u{1b}[2J".into()))
+            .to_string()
+            .contains(char::is_control)
+    );
 }
 
 #[test]
@@ -737,7 +822,7 @@ fn catalog_errors_name_the_value() {
             effort: "e".into()
         }
         .to_string(),
-        "model `m` defaults to effort `e`, which it does not list"
+        "model `m` defaults to effort \"e\", which it does not list"
     );
     assert_eq!(
         CatalogError::DuplicatePosture(Posture::AcceptEdits).to_string(),

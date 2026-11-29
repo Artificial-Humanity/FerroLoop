@@ -36,6 +36,7 @@ use fl_core::vendor_adapter::{
     MAX_MODELS, MAX_SELECTABLE_WINDOWS, ModelOption,
 };
 use serde_json::Value;
+use serde_json::error::Category;
 
 /// The models a vendor cache file offers, in display order, and what the parser left out.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -111,18 +112,20 @@ pub(crate) struct SkippedFile {
     pub(crate) error: ParseError,
 }
 
-/// The whole input is unusable.
+/// The whole input is unusable. Fixed text: never file content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ParseError {
-    #[error("the file is not valid JSON: {0}")]
-    InvalidJson(String),
+    /// Only serde's error category is kept (`Syntax`, `Eof`, ...): its message can quote file
+    /// content.
+    #[error("the file is not valid JSON ({0:?} error)")]
+    InvalidJson(Category),
     #[error("the file has the wrong shape: {0}")]
     WrongShape(&'static str),
 }
 
 /// Parse `bytes` as JSON.
 pub(crate) fn parse_json(bytes: &[u8]) -> Result<Value, ParseError> {
-    serde_json::from_slice(bytes).map_err(|e| ParseError::InvalidJson(e.to_string()))
+    serde_json::from_slice(bytes).map_err(|e| ParseError::InvalidJson(e.classify()))
 }
 
 /// A row's model id: the trimmed string, if nonempty, at most [`MAX_ID_BYTES`] long and free of

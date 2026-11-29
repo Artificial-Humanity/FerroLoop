@@ -146,6 +146,7 @@ mod tests {
     use super::*;
     use crate::catalog_parse::test_support::{assert_valid, efforts};
     use fl_core::vendor_adapter::{MAX_EFFORTS_PER_MODEL, MAX_LABEL_BYTES, MAX_MODELS};
+    use serde_json::error::Category;
     use serde_json::json;
 
     const FIXTURE: &[u8] = include_bytes!(concat!(
@@ -242,14 +243,21 @@ mod tests {
 
     #[test]
     fn malformed_json_is_an_error() {
-        assert!(matches!(
-            parse_codex_models_cache(b"{ \"models\": [ "),
-            Err(ParseError::InvalidJson(_))
-        ));
-        assert!(matches!(
-            parse_codex_models_cache(b""),
-            Err(ParseError::InvalidJson(_))
-        ));
+        assert_eq!(
+            parse_codex_models_cache(b"{ \"models\": [ ").err(),
+            Some(ParseError::InvalidJson(Category::Eof))
+        );
+        assert_eq!(
+            parse_codex_models_cache(b"").err(),
+            Some(ParseError::InvalidJson(Category::Eof))
+        );
+        // The error keeps serde's category, never the file content that serde's message quotes.
+        let error = parse_codex_models_cache(b"{\"models\": [TOPSECRET-token-abc]}").unwrap_err();
+        assert_eq!(error, ParseError::InvalidJson(Category::Syntax));
+        assert_eq!(
+            error.to_string(),
+            "the file is not valid JSON (Syntax error)"
+        );
     }
 
     #[test]

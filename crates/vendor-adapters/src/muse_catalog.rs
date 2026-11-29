@@ -211,6 +211,7 @@ mod tests {
     use super::*;
     use crate::catalog_parse::test_support::{assert_valid, efforts};
     use fl_core::vendor_adapter::MAX_MODELS;
+    use serde_json::error::Category;
     use serde_json::json;
 
     const META: &[u8] = include_bytes!(concat!(
@@ -460,7 +461,7 @@ mod tests {
             .map(|f| {
                 (
                     f.name.as_str(),
-                    matches!(f.error, ParseError::InvalidJson(_)),
+                    f.error == ParseError::InvalidJson(Category::Syntax),
                 )
             })
             .collect();
@@ -472,10 +473,14 @@ mod tests {
 
     #[test]
     fn malformed_json_is_an_error() {
-        assert!(matches!(
-            parse_muse_catalog_files(&[("a.json", b"{\"rows\": [")]),
-            Err(ParseError::InvalidJson(_))
-        ));
+        assert_eq!(
+            parse_muse_catalog_files(&[("a.json", b"{\"rows\": [")]).err(),
+            Some(ParseError::InvalidJson(Category::Eof))
+        );
+        let error =
+            parse_muse_catalog_files(&[("a.json", b"{\"rows\": [\"TOPSECRET\" x]}")]).unwrap_err();
+        assert_eq!(error, ParseError::InvalidJson(Category::Syntax));
+        assert!(!error.to_string().contains("TOPSECRET"), "{error}");
     }
 
     #[test]

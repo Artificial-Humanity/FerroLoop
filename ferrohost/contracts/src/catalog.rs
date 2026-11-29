@@ -44,7 +44,10 @@
 //! Model and effort ids and labels must not contain control characters ([`char::is_control`]:
 //! C0, DEL and C1). FerroDeck shows these strings and the Hub writes them to its log, and a
 //! control character there can change what an operator sees. The errors for these rules do not
-//! repeat the bad string.
+//! repeat the bad string, and the control-character check runs before the whitespace check, so
+//! an id padded with a newline is a control-character error. No [`CatalogError`] message prints
+//! a string that may hold a control character: a string not yet checked (an untrimmed id, a
+//! default effort that the model does not list) is printed escaped, with `{:?}`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -208,7 +211,8 @@ pub enum CatalogError {
     EmptyModelId,
     #[error("a model id is {len} bytes long; the limit is {MAX_ID_BYTES}")]
     ModelIdTooLong { len: usize },
-    #[error("model id `{0}` has leading or trailing whitespace")]
+    /// The id, printed escaped (`{:?}`), has no control character but has whitespace at an end.
+    #[error("model id {0:?} has leading or trailing whitespace")]
     UntrimmedModelId(String),
     #[error("a model id contains a control character")]
     ControlCharacterInModelId,
@@ -226,7 +230,9 @@ pub enum CatalogError {
     EmptyEffortId { model: String },
     #[error("model `{model}` has an effort id {len} bytes long; the limit is {MAX_ID_BYTES}")]
     EffortIdTooLong { model: String, len: usize },
-    #[error("model `{model}` has effort id `{effort}` with leading or trailing whitespace")]
+    /// The effort id, printed escaped (`{:?}`), has no control character but has whitespace at
+    /// an end.
+    #[error("model `{model}` has effort id {effort:?} with leading or trailing whitespace")]
     UntrimmedEffortId { model: String, effort: String },
     #[error("model `{model}` has an effort id that contains a control character")]
     ControlCharacterInEffortId { model: String },
@@ -243,7 +249,8 @@ pub enum CatalogError {
     },
     #[error("model `{model}` lists effort `{effort}` more than once")]
     DuplicateEffortId { model: String, effort: String },
-    #[error("model `{model}` defaults to effort `{effort}`, which it does not list")]
+    /// The default effort is not checked for control characters, so it is printed escaped.
+    #[error("model `{model}` defaults to effort {effort:?}, which it does not list")]
     UnknownDefaultEffort { model: String, effort: String },
     #[error("model `{model}` requires an effort but lists none")]
     EffortRequiredWithoutEfforts { model: String },
@@ -307,11 +314,13 @@ impl VendorCatalog {
                     len: model.id.len(),
                 });
             }
-            if model.id.trim() != model.id {
-                return Err(CatalogError::UntrimmedModelId(model.id.clone()));
-            }
+            // Before the whitespace check: `\n` and `\t` are both, and the control-character
+            // error does not repeat the id.
             if has_control(&model.id) {
                 return Err(CatalogError::ControlCharacterInModelId);
+            }
+            if model.id.trim() != model.id {
+                return Err(CatalogError::UntrimmedModelId(model.id.clone()));
             }
             if !model_ids.insert(model.id.as_str()) {
                 return Err(CatalogError::DuplicateModelId(model.id.clone()));
@@ -342,7 +351,11 @@ impl VendorCatalog {
 
 impl ModelOption {
     fn validate(&self) -> Result<(), CatalogError> {
+        // `self.id` has passed the control-character check in `VendorCatalog::validate`.
         let model = || self.id.clone();
+        if self.label.as_deref().is_some_and(has_control) {
+            return Err(CatalogError::ControlCharacterInModelLabel { model: model() });
+        }
         if let Some(label) = &self.label
             && label.len() > MAX_LABEL_BYTES
         {
@@ -350,9 +363,6 @@ impl ModelOption {
                 model: model(),
                 len: label.len(),
             });
-        }
-        if self.label.as_deref().is_some_and(has_control) {
-            return Err(CatalogError::ControlCharacterInModelLabel { model: model() });
         }
         if self.efforts.len() > MAX_EFFORTS_PER_MODEL {
             return Err(CatalogError::TooManyEfforts {
@@ -371,17 +381,23 @@ impl ModelOption {
                     len: effort.id.len(),
                 });
             }
+            if has_control(&effort.id) {
+                return Err(CatalogError::ControlCharacterInEffortId { model: model() });
+            }
             if effort.id.trim() != effort.id {
                 return Err(CatalogError::UntrimmedEffortId {
                     model: model(),
                     effort: effort.id.clone(),
                 });
             }
-            if has_control(&effort.id) {
-                return Err(CatalogError::ControlCharacterInEffortId { model: model() });
-            }
             if !effort_ids.insert(effort.id.as_str()) {
                 return Err(CatalogError::DuplicateEffortId {
+                    model: model(),
+                    effort: effort.id.clone(),
+                });
+            }
+            if effort.label.as_deref().is_some_and(has_control) {
+                return Err(CatalogError::ControlCharacterInEffortLabel {
                     model: model(),
                     effort: effort.id.clone(),
                 });
@@ -393,12 +409,6 @@ impl ModelOption {
                     model: model(),
                     effort: effort.id.clone(),
                     len: label.len(),
-                });
-            }
-            if effort.label.as_deref().is_some_and(has_control) {
-                return Err(CatalogError::ControlCharacterInEffortLabel {
-                    model: model(),
-                    effort: effort.id.clone(),
                 });
             }
         }
