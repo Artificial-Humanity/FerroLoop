@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use fl_core::VendorAdapterError;
-use fl_core::permissions::{Posture, Preset, SandboxChoice};
+use fl_core::permissions::{Posture, Preset, SandboxChoice, UnenforcedDefaults};
 use fl_core::pr_policy::ReviewerApps;
 use fl_core::vendor_adapter::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, CatalogRegistry, CatalogSource,
@@ -931,6 +931,7 @@ fn full_catalog() -> VendorCatalog {
                 posture: Posture::Ask,
                 sandbox: SandboxChoice::VendorDefault,
                 rules: None,
+                unenforced_defaults: UnenforcedDefaults::Refuse,
                 requires_confirmation: false,
                 is_default: true,
             },
@@ -943,6 +944,7 @@ fn full_catalog() -> VendorCatalog {
                 posture: Posture::Auto,
                 sandbox: SandboxChoice::Off,
                 rules: Some(Preset::Custom),
+                unenforced_defaults: UnenforcedDefaults::Acknowledge,
                 requires_confirmation: true,
                 is_default: false,
             },
@@ -1002,9 +1004,11 @@ fn golden_json_of_both_endpoints() {
         r#"{"is_default":true,"posture":"auto"}],"#,
         r#""permission_presets":[{"description":"Asks before each change or command.","#,
         r#""id":"ask","is_default":true,"label":"Ask before changes","posture":"ask","#,
-        r#""requires_confirmation":false,"rules":null,"sandbox":"vendor-default"},"#,
+        r#""requires_confirmation":false,"rules":null,"sandbox":"vendor-default","#,
+        r#""unenforced_defaults":"refuse"},"#,
         r#"{"description":null,"id":"open","is_default":false,"label":"Open","#,
-        r#""posture":"auto","requires_confirmation":true,"rules":"custom","sandbox":"off"}],"#,
+        r#""posture":"auto","requires_confirmation":true,"rules":"custom","sandbox":"off","#,
+        r#""unenforced_defaults":"acknowledge"}],"#,
         r#""permission_source":{"max_age_ms":3153600000000,"#,
         r#""observed_at_ms":1700000000000,"source":"live"},"#,
     );

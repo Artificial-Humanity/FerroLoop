@@ -12,9 +12,10 @@
  * - an unknown capability, provenance `source` or error `kind` is kept as its string;
  * - an unknown permission posture is left out of `permission_modes`, because FerroDeck cannot
  *   offer a posture it cannot launch with;
- * - a permission preset with an unknown posture, sandbox or rules value is left out of
- *   `permission_presets`, for the same reason. A preset's `rules` may be missing or `null`:
- *   the vendor's default rules apply.
+ * - a permission preset with an unknown posture, sandbox, rules or `unenforced_defaults` value
+ *   is left out of `permission_presets`, for the same reason. A preset's `rules` may be missing
+ *   or `null`: the vendor's default rules apply. A missing `unenforced_defaults` reads as
+ *   `refuse`.
  *
  * The size limits of `VendorCatalog::validate` (ferrohost/contracts/src/catalog.rs) apply here
  * too: a catalog over a limit is malformed.
@@ -31,6 +32,7 @@ import {
   type Provenance,
   type RulePreset,
   type SandboxChoice,
+  type UnenforcedDefaults,
   type VendorCatalogError,
   type VendorCatalogResponse,
   type VendorSummary,
@@ -99,6 +101,8 @@ const KNOWN_RULE_PRESETS: readonly RulePreset[] = [
   "workspace-web",
   "custom",
 ];
+
+const KNOWN_UNENFORCED_DEFAULTS: readonly UnenforcedDefaults[] = ["refuse", "acknowledge"];
 
 type Raw = Record<string, unknown>;
 
@@ -249,7 +253,8 @@ function parsePermissionModes(c: Checker, raw: unknown): PermissionModeOption[] 
 }
 
 /**
- * Keep the presets whose posture, sandbox and rules this client knows; drop the others. A
+ * Keep the presets whose posture, sandbox, rules and unenforced-defaults value this client
+ * knows; drop the others. A
  * dropped preset can be the one with `is_default`, so the result can have no default preset.
  * Every other field is checked as strictly as a model's: a missing id or label, or a value of
  * the wrong type, is malformed.
@@ -266,12 +271,18 @@ function parsePermissionPresets(c: Checker, raw: unknown): PermissionPreset[] {
     const sandbox = c.id(p.sandbox, `${at}.sandbox`);
     // Missing or `null`: the vendor's default rules.
     const rules = p.rules === undefined || p.rules === null ? null : c.id(p.rules, `${at}.rules`);
+    // Missing: a Hub from before the field refuses unenforced defaults.
+    const unenforced_defaults =
+      p.unenforced_defaults === undefined
+        ? "refuse"
+        : c.id(p.unenforced_defaults, `${at}.unenforced_defaults`);
     const requires_confirmation = c.flag(p.requires_confirmation, `${at}.requires_confirmation`);
     const is_default = c.flag(p.is_default, `${at}.is_default`);
     if (
       (KNOWN_POSTURES as readonly string[]).includes(posture) &&
       (KNOWN_SANDBOX_CHOICES as readonly string[]).includes(sandbox) &&
-      (rules === null || (KNOWN_RULE_PRESETS as readonly string[]).includes(rules))
+      (rules === null || (KNOWN_RULE_PRESETS as readonly string[]).includes(rules)) &&
+      (KNOWN_UNENFORCED_DEFAULTS as readonly string[]).includes(unenforced_defaults)
     ) {
       presets.push({
         id,
@@ -280,6 +291,7 @@ function parsePermissionPresets(c: Checker, raw: unknown): PermissionPreset[] {
         posture: posture as PermissionPosture,
         sandbox: sandbox as SandboxChoice,
         rules: rules as RulePreset | null,
+        unenforced_defaults: unenforced_defaults as UnenforcedDefaults,
         requires_confirmation,
         is_default,
       });

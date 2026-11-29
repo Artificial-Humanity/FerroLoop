@@ -6,10 +6,13 @@
 
 use serde::{Deserialize, Serialize};
 
-// The posture axis, the auto-approval choice, the sandbox axis and the rule presets live in
-// `ferrohost-contracts`, because a launch request or a catalog carries them. This re-export
-// keeps the old paths; the rule presets keep their old name, `Preset`.
-pub use ferrohost_contracts::{AutoApproval, Posture, RulePreset as Preset, SandboxChoice};
+// The posture axis, the auto-approval choice, the sandbox axis, the rule presets and the
+// unenforced-defaults choice live in `ferrohost-contracts`, because a launch request or a
+// catalog carries them. This re-export keeps the old paths; the rule presets keep their old
+// name, `Preset`.
+pub use ferrohost_contracts::{
+    AutoApproval, Posture, RulePreset as Preset, SandboxChoice, UnenforcedDefaults,
+};
 
 /// The only policy schema version this build reads and writes.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -228,21 +231,6 @@ impl Rule {
             None => format!("{} {}", self.effect.as_str(), self.capability.as_str()),
         }
     }
-}
-
-/// What a compile does with a canonical default or a requested deny the vendor cannot enforce.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum UnenforcedDefaults {
-    /// Refuse the plan, naming the capability and vendor.
-    #[default]
-    Refuse,
-    /// Emit the plan with its `unsupported` receipt and list the capability in
-    /// `CompiledPlan::unenforced`. Whoever applies the plan must surface that list; the Owner's
-    /// explicit acknowledgement is collected outside the compiler.
-    Acknowledge,
 }
 
 /// The canonical policy of one agent.

@@ -282,31 +282,49 @@ the web. The other capabilities keep their canonical defaults.
 
 The adapter keeps a preset only when its posture is in `permission_modes` and the full
 permission compiler accepts the preset's posture, sandbox and rule set together (PTY
-transport, no proven facts, the vendor's default automatic approval). A preset that does not
-compile is hidden for that vendor. The adapter never drops the rule set to keep a preset.
+transport, no proven facts, the vendor's default automatic approval). The adapter never drops
+the rule set to keep a preset.
+
+The compiler first runs with `unenforced_defaults: refuse`. When that is refused, it runs
+again with `acknowledge` ("accept the gap", owner decision on #668). The adapter keeps the
+preset only when that second compile succeeds and each deny it leaves unenforced is a canonical
+default, that is, a capability that the rule set does not name. The preset then has
+`"unenforced_defaults": "acknowledge"`, and its description gets one fixed sentence for each
+such capability. For `fs_write_protected` the sentence is "This vendor cannot block writes to
+protected paths, such as .git." A preset that compiles with `refuse` always has `refuse`. A
+preset that is refused for any other reason is hidden for that vendor.
+
 When the compiled plan shows that the vendor cannot turn its own sandbox off for Full access,
 the description says so. On a vendor whose automatic approval at `auto` is the vendor's
 automatic reviewer, Work in the project says that a reviewer approves each action. When the
 default preset is not kept, the first kept preset with the vendor's default posture becomes the
 default, but never a preset that needs a confirm step.
 
-Today the presets that compile are:
+Advanced only (owner decision on #668): when every kept preset needs a confirm step, that is,
+when Full access would be the only preset, the adapter offers no presets. The client then shows
+the advanced permission controls directly.
+
+Today the presets are:
 
 | Vendor | Presets | Why the others are hidden |
 | --- | --- | --- |
-| Claude | all four | |
-| Grok | all four | |
-| Codex | Read only, Full access (no default) | Ask before changes: no `ask` posture. Work in the project: the `workspace` rules leave the canonical default deny of `fs_write_protected`, which Codex cannot enforce under a writable sandbox; a preset does not acknowledge unenforced defaults, so the compiler refuses it |
-| Muse | Full access (no default) | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed. Ask before changes and Work in the project: the `workspace` rules leave the canonical default deny of `fs_write_protected`, which Muse cannot enforce; a preset does not acknowledge unenforced defaults, so the compiler refuses them |
-| Antigravity | Full access (no default) | Ask before changes: no `ask` posture. Read only and Work in the project: no native deny for workspace writes or the web |
+| Claude | all four (default: Work in the project) | |
+| Grok | all four (default: Work in the project) | |
+| Codex | Read only; Work in the project (default, acknowledged); Full access | Ask before changes: no `ask` posture |
+| Muse | Ask before changes (acknowledged); Work in the project (default, acknowledged); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
+| Antigravity | none (advanced only) | Ask before changes: no `ask` posture. Read only and Work in the project: no native deny for workspace writes or the web, which is a requested deny, not a canonical default, so it is not acknowledged. Only Full access compiles, so no preset is offered |
 | `local` | none | no permission compiler, so no rule set can apply |
+
+On Codex and Muse, the acknowledged presets accept one gap: the `workspace` rules leave the
+canonical default deny of `fs_write_protected`, which the vendor cannot enforce under a
+writable sandbox.
 
 `VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
 with the `bypass` posture or the sandbox off does not need a confirm step or is the default.
 
-A launch that uses a preset must send the preset's posture, sandbox and rule set. The launch
-today sends the posture only, with the vendor's default sandbox and rules, so a client must not
-offer presets until the launch accepts them (#667).
+A launch that uses a preset must send the preset's posture, sandbox, rule set and
+`unenforced_defaults`. The launch today sends the posture only, with the vendor's default
+sandbox and rules, so a client must not offer presets until the launch accepts them (#667).
 
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain

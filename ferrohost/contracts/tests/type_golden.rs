@@ -9,7 +9,7 @@
 use ferrohost_contracts::{
     AdapterIdentityBinding, AttachOrResumeRequest, AutoApproval, LaunchPrerequisiteRefusal,
     LaunchSignInIssue, LaunchSpec, PostCompactionContext, Posture, RulePreset, SandboxChoice,
-    StartupPromptRule, TeardownOutcome, TeardownTarget, VendorAdapterError,
+    StartupPromptRule, TeardownOutcome, TeardownTarget, UnenforcedDefaults, VendorAdapterError,
     VendorDaemonLaunchEvidence, VendorLaunchOptions, VendorLaunchPlan, VendorLaunchRequest,
 };
 use serde::Serialize;
@@ -97,6 +97,15 @@ fn sandbox_choice_serde() {
     golden(&SandboxChoice::VendorDefault, "\"vendor-default\"");
     assert!(serde_json::from_str::<SandboxChoice>("\"vendor_default\"").is_err());
     assert!(SandboxChoice::Off < SandboxChoice::VendorDefault);
+}
+
+/// Moved from `fl_core::permissions` with the preset acknowledgement (#668).
+#[test]
+fn unenforced_defaults_serde() {
+    golden(&UnenforcedDefaults::Refuse, "\"refuse\"");
+    golden(&UnenforcedDefaults::Acknowledge, "\"acknowledge\"");
+    assert_eq!(UnenforcedDefaults::default(), UnenforcedDefaults::Refuse);
+    assert!(serde_json::from_str::<UnenforcedDefaults>("\"Acknowledge\"").is_err());
 }
 
 #[test]

@@ -11,7 +11,7 @@ use ferrohost_contracts::{
     CatalogSource, ColourToken, EffortOption, MAX_EFFORTS_PER_MODEL, MAX_ID_BYTES,
     MAX_JSON_SAFE_INTEGER, MAX_LABEL_BYTES, MAX_MODELS, MAX_PERMISSION_PRESETS,
     MAX_SELECTABLE_WINDOWS, ModelOption, PermissionModeOption, PermissionPreset, Posture,
-    Provenance, RulePreset, SandboxChoice, VendorAdapterError, VendorCatalog,
+    Provenance, RulePreset, SandboxChoice, UnenforcedDefaults, VendorAdapterError, VendorCatalog,
 };
 
 /// A made-up vendor that only has a built-in catalog.
@@ -111,6 +111,7 @@ fn preset(id: &str, posture: Posture) -> PermissionPreset {
         posture,
         sandbox: SandboxChoice::VendorDefault,
         rules: None,
+        unenforced_defaults: UnenforcedDefaults::Refuse,
         requires_confirmation: false,
         is_default: false,
     }
@@ -161,6 +162,7 @@ fn catalog() -> VendorCatalog {
                 posture: Posture::Ask,
                 sandbox: SandboxChoice::VendorDefault,
                 rules: Some(RulePreset::ReadOnly),
+                unenforced_defaults: UnenforcedDefaults::Acknowledge,
                 requires_confirmation: false,
                 is_default: true,
             },
@@ -171,6 +173,7 @@ fn catalog() -> VendorCatalog {
                 posture: Posture::AcceptEdits,
                 sandbox: SandboxChoice::Off,
                 rules: None,
+                unenforced_defaults: UnenforcedDefaults::Refuse,
                 requires_confirmation: true,
                 is_default: false,
             },
@@ -193,9 +196,9 @@ const CATALOG_JSON: &str = concat!(
     r#"{"posture":"accept-edits","is_default":true}],"#,
     r#""permission_presets":[{"id":"careful","label":"Careful","description":"Asks first.","#,
     r#""posture":"ask","sandbox":"vendor-default","rules":"read-only","#,
-    r#""requires_confirmation":false,"is_default":true},"#,
+    r#""unenforced_defaults":"acknowledge","requires_confirmation":false,"is_default":true},"#,
     r#"{"id":"loose","label":"Loose","description":null,"posture":"accept-edits","#,
-    r#""sandbox":"off","rules":null,"requires_confirmation":true,"#,
+    r#""sandbox":"off","rules":null,"unenforced_defaults":"refuse","requires_confirmation":true,"#,
     r#""is_default":false}],"#,
     r#""permission_source":{"source":"built_in","observed_at_ms":null,"max_age_ms":null}}"#,
 );
@@ -362,6 +365,27 @@ fn minimal_json_reads_defaults() {
     )
     .unwrap();
     assert_eq!(preset.rules, Some(RulePreset::Workspace));
+    // A preset serialized before `unenforced_defaults` existed refuses unenforced defaults.
+    assert_eq!(preset.unenforced_defaults, UnenforcedDefaults::Refuse);
+    let mut old = serde_json::to_value(self::catalog()).unwrap();
+    for preset in old["permission_presets"].as_array_mut().unwrap() {
+        preset
+            .as_object_mut()
+            .unwrap()
+            .remove("unenforced_defaults");
+    }
+    let old: VendorCatalog = serde_json::from_value(old).unwrap();
+    assert!(
+        old.permission_presets
+            .iter()
+            .all(|p| p.unenforced_defaults == UnenforcedDefaults::Refuse)
+    );
+    assert!(
+        serde_json::from_str::<PermissionPreset>(
+            r#"{"id":"p","label":"P","posture":"ask","sandbox":"off","unenforced_defaults":"ignore"}"#,
+        )
+        .is_err()
+    );
 
     // A catalog serialized before `permission_presets` existed reads with none.
     let mut value = serde_json::to_value(catalog_without_presets()).unwrap();

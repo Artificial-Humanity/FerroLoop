@@ -12,9 +12,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fl_core::permissions::{
-    AutoApproval, CompileRefusal, CompiledPlan, Posture, Preset as RulePreset, PresetPolicy,
-    ReceiptClass, ReceiptSubject, SandboxChoice, Transport, Vendor, VendorFacts, compile,
-    compile_axes, compile_posture,
+    AutoApproval, Capability, CompileRefusal, CompiledPlan, Effect, Posture, Preset as RulePreset,
+    PresetPolicy, ReceiptClass, ReceiptSubject, SandboxChoice, Transport, UnenforcedDefaults,
+    Vendor, VendorFacts, compile, compile_axes, compile_posture,
 };
 use fl_core::vendor_adapter::{
     CatalogContext, CatalogSource, EffortOption, MAX_JSON_SAFE_INTEGER, PermissionModeOption,
@@ -169,12 +169,18 @@ fn auto_description(auto_approval: AutoApproval) -> &'static str {
 
 /// Whether a vendor can launch a preset's posture, sandbox and rule set, and what the preset's
 /// description then gains.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PresetFit {
     /// The vendor refuses the preset: it is left out.
     Refused,
-    /// The vendor accepts the preset. The note is the sentence the description gains, if any.
-    Offered(Option<&'static str>),
+    /// The vendor accepts the preset.
+    Offered {
+        /// The sentences the description gains, in order.
+        notes: Vec<&'static str>,
+        /// [`UnenforcedDefaults::Acknowledge`] when the preset compiles only by acknowledging
+        /// canonical defaults that the vendor cannot enforce.
+        unenforced_defaults: UnenforcedDefaults,
+    },
 }
 
 /// The owner's presets whose posture is in `modes` and that `fit` does not refuse, in display
@@ -184,8 +190,12 @@ enum PresetFit {
 /// The default is "Work in the project". When that preset is left out, the first preset whose
 /// posture is the default of `modes` is the default; else there is none. A preset that asks for
 /// confirmation (full access) is never made the default. `fit` gives, from a preset's posture,
-/// sandbox choice and rule set, whether the preset is kept and the sentence its description
-/// gains, if any.
+/// sandbox choice and rule set, whether the preset is kept, the sentences its description
+/// gains and its unenforced-defaults choice.
+///
+/// Advanced only (owner decision on #668): when every kept preset asks for confirmation, that
+/// is, full access would be the only preset, no preset is offered, so the client shows the
+/// advanced permission controls directly.
 fn presets_from(
     modes: &[PermissionModeOption],
     auto_approval: AutoApproval,
@@ -195,7 +205,11 @@ fn presets_from(
         .iter()
         .filter(|spec| modes.iter().any(|mode| mode.posture == spec.posture))
         .filter_map(|spec| {
-            let PresetFit::Offered(note) = fit(spec.posture, spec.sandbox, spec.rules) else {
+            let PresetFit::Offered {
+                notes,
+                unenforced_defaults,
+            } = fit(spec.posture, spec.sandbox, spec.rules)
+            else {
                 return None;
             };
             let description = if spec.posture == Posture::Auto {
@@ -206,18 +220,24 @@ fn presets_from(
             Some(PermissionPreset {
                 id: spec.id.to_owned(),
                 label: spec.label.to_owned(),
-                description: Some(match note {
-                    Some(note) => format!("{description} {note}"),
-                    None => description.to_owned(),
-                }),
+                description: Some(
+                    std::iter::once(description)
+                        .chain(notes)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
                 posture: spec.posture,
                 sandbox: spec.sandbox,
                 rules: spec.rules,
+                unenforced_defaults,
                 requires_confirmation: spec.requires_confirmation,
                 is_default: spec.is_default,
             })
         })
         .collect();
+    if presets.iter().all(|preset| preset.requires_confirmation) {
+        return Vec::new();
+    }
     if !presets.iter().any(|preset| preset.is_default) {
         let default_posture = modes.iter().find(|mode| mode.is_default).map(|m| m.posture);
         if let Some(preset) = presets
@@ -231,56 +251,110 @@ fn presets_from(
 }
 
 /// The plan a launch of `posture`, `sandbox` and `rules` would compile for `vendor`, with a PTY
-/// transport, no proven facts and the vendor's default automatic approval. With a rule set the
-/// full permission compiler ([`compile`]) runs on the rule set's rules under the preset's posture
-/// and sandbox; with none, only the posture and sandbox axes compile ([`compile_axes`]) and the
-/// vendor's default rules stand.
+/// transport, no proven facts and the vendor's default automatic approval, and the
+/// unenforced-defaults choice that the plan needs.
+///
+/// With a rule set the full permission compiler ([`compile`]) runs on the rule set's rules under
+/// the preset's posture and sandbox, first with [`UnenforcedDefaults::Refuse`]. Only when that
+/// is refused does it compile again with [`UnenforcedDefaults::Acknowledge`] ("accept the gap",
+/// owner decision on #668), and the plan is kept only when each deny it leaves unenforced is a
+/// canonical default (a capability that no rule of the rule set names); otherwise the first
+/// refusal stands. With no rule set, only the posture and sandbox axes compile
+/// ([`compile_axes`]) and the vendor's default rules stand.
 fn compile_preset(
     vendor: Vendor,
     posture: Posture,
     sandbox: SandboxChoice,
     rules: Option<RulePreset>,
-) -> Result<CompiledPlan, CompileRefusal> {
+) -> Result<(CompiledPlan, UnenforcedDefaults), CompileRefusal> {
     let facts = VendorFacts::new(Transport::Pty);
     let auto_approval = vendor.default_auto_approval();
-    match rules {
-        Some(rules) => {
-            let mut policy = rules.policy().with_auto_approval(auto_approval);
-            policy.posture = posture;
-            policy.sandbox = sandbox;
-            compile(vendor, &facts, &policy)
+    let Some(rules) = rules else {
+        return compile_axes(vendor, &facts, posture, sandbox, auto_approval)
+            .map(|plan| (plan, UnenforcedDefaults::Refuse));
+    };
+    let mut policy = rules.policy().with_auto_approval(auto_approval);
+    policy.posture = posture;
+    policy.sandbox = sandbox;
+    policy.unenforced_defaults = UnenforcedDefaults::Refuse;
+    let refusal = match compile(vendor, &facts, &policy) {
+        Ok(plan) => return Ok((plan, UnenforcedDefaults::Refuse)),
+        Err(refusal) => refusal,
+    };
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let Ok(plan) = compile(vendor, &facts, &policy) else {
+        return Err(refusal);
+    };
+    let only_canonical_defaults =
+        acknowledged_denies(&plan).all(|capability| policy.rules_for(capability).next().is_none());
+    if only_canonical_defaults {
+        Ok((plan, UnenforcedDefaults::Acknowledge))
+    } else {
+        Err(refusal)
+    }
+}
+
+/// The capabilities whose deny `plan` leaves unenforced, in order.
+fn acknowledged_denies(plan: &CompiledPlan) -> impl Iterator<Item = Capability> + '_ {
+    plan.unenforced
+        .iter()
+        .filter(|item| item.kind == Effect::Deny)
+        .map(|item| item.capability)
+}
+
+/// The fixed sentence an acknowledged preset's description gains for a deny on `capability`
+/// that the vendor cannot enforce.
+fn unenforced_note(capability: Capability) -> &'static str {
+    match capability {
+        Capability::FsWriteProtected => {
+            "This vendor cannot block writes to protected paths, such as .git."
         }
-        None => compile_axes(vendor, &facts, posture, sandbox, auto_approval),
+        Capability::FsReadWorkspace => "This vendor cannot block reads in the project.",
+        Capability::FsReadExternal => "This vendor cannot block reads outside the project.",
+        Capability::FsWriteWorkspace => "This vendor cannot block writes in the project.",
+        Capability::FsWriteExternal => "This vendor cannot block writes outside the project.",
+        Capability::ShellExec => "This vendor cannot block shell commands.",
+        Capability::NetworkWeb => "This vendor cannot block web access.",
+        Capability::McpToolCall => "This vendor cannot block MCP tool calls.",
     }
 }
 
 /// Whether `vendor` can launch a preset's posture, sandbox and rule set ([`compile_preset`]):
-/// [`PresetFit::Refused`] when it does not compile. A sandbox-off preset whose sandbox receipt
-/// is not exact notes that the vendor's own sandbox can stay on. Other presets get no note.
+/// [`PresetFit::Refused`] when it does not compile. An acknowledged preset's description names
+/// each unenforced deny ([`unenforced_note`]). A sandbox-off preset whose sandbox receipt is not
+/// exact notes that the vendor's own sandbox can stay on.
 fn compiler_fit(
     vendor: Vendor,
     posture: Posture,
     sandbox: SandboxChoice,
     rules: Option<RulePreset>,
 ) -> PresetFit {
-    let Ok(plan) = compile_preset(vendor, posture, sandbox, rules) else {
+    let Ok((plan, unenforced_defaults)) = compile_preset(vendor, posture, sandbox, rules) else {
         return PresetFit::Refused;
     };
+    let mut notes = Vec::new();
+    if unenforced_defaults == UnenforcedDefaults::Acknowledge {
+        notes.extend(acknowledged_denies(&plan).map(unenforced_note));
+    }
     let exact = plan
         .receipts
         .iter()
         .filter(|line| line.subject == ReceiptSubject::Sandbox)
         .all(|line| line.class == ReceiptClass::Exact);
-    PresetFit::Offered(match (exact, sandbox) {
-        (false, SandboxChoice::Off) => Some("The vendor's own sandbox, if any, stays on."),
-        _ => None,
-    })
+    if !exact && sandbox == SandboxChoice::Off {
+        notes.push("The vendor's own sandbox, if any, stays on.");
+    }
+    PresetFit::Offered {
+        notes,
+        unenforced_defaults,
+    }
 }
 
 /// The owner's permission presets that `vendor` can launch, in display order: those whose
 /// posture [`permission_modes_for`] lists and whose posture, sandbox and rule set compile
-/// ([`compile_preset`]). A preset that does not compile is left out, never offered without its
-/// rule set. When a sandbox-off receipt is not exact, the description says so. Pure: no I/O.
+/// ([`compile_preset`], acknowledging canonical defaults the vendor cannot enforce only when
+/// needed). A preset that does not compile is left out, never offered without its rule set, and
+/// when only full access is left, no preset is offered ([`presets_from`]). Pure: no I/O.
 pub(crate) fn default_presets(vendor: Vendor) -> Vec<PermissionPreset> {
     presets_from(
         &permission_modes_for(vendor),
@@ -987,6 +1061,14 @@ mod tests {
         }
     }
 
+    /// A kept preset with at most one note and no acknowledgement.
+    fn offered(note: Option<&'static str>) -> PresetFit {
+        PresetFit::Offered {
+            notes: note.into_iter().collect(),
+            unenforced_defaults: UnenforcedDefaults::Refuse,
+        }
+    }
+
     fn ids_and_defaults(presets: &[PermissionPreset]) -> Vec<(&str, bool)> {
         presets
             .iter()
@@ -1002,8 +1084,7 @@ mod tests {
             mode(Posture::Plan, false),
             mode(Posture::Bypass, false),
         ];
-        let no_note =
-            |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered(None);
+        let no_note = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| offered(None);
         let presets = presets_from(&all, AutoApproval::Native, no_note);
         assert_eq!(
             ids_and_defaults(&presets),
@@ -1081,7 +1162,7 @@ mod tests {
         // The posture is listed, but the vendor refuses the sandbox choice of the preset.
         let refuse_off = |_: Posture, sandbox: SandboxChoice, _: Option<RulePreset>| match sandbox {
             SandboxChoice::Off => PresetFit::Refused,
-            SandboxChoice::VendorDefault => PresetFit::Offered(None),
+            SandboxChoice::VendorDefault => offered(None),
         };
         assert_eq!(
             ids_and_defaults(&presets_from(&all, AutoApproval::Native, refuse_off)),
@@ -1092,7 +1173,7 @@ mod tests {
             if rules == Some(RulePreset::Workspace) {
                 PresetFit::Refused
             } else {
-                PresetFit::Offered(None)
+                offered(None)
             }
         };
         assert_eq!(
@@ -1110,7 +1191,7 @@ mod tests {
             if posture == Posture::Auto {
                 PresetFit::Refused
             } else {
-                PresetFit::Offered(None)
+                offered(None)
             }
         };
         assert_eq!(
@@ -1127,7 +1208,7 @@ mod tests {
     fn preset_descriptions_note_what_the_vendor_cannot_give() {
         let modes = [mode(Posture::Auto, true), mode(Posture::Bypass, false)];
         let descriptions: Vec<_> = presets_from(&modes, AutoApproval::Native, |_, sandbox, _| {
-            PresetFit::Offered(Some(match sandbox {
+            offered(Some(match sandbox {
                 SandboxChoice::VendorDefault => "Note A.",
                 SandboxChoice::Off => "Note B.",
             }))
@@ -1148,8 +1229,7 @@ mod tests {
     #[test]
     fn the_auto_preset_description_follows_the_auto_approval() {
         let modes = [mode(Posture::Auto, true)];
-        let no_note =
-            |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered(None);
+        let no_note = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| offered(None);
         let describe = |auto_approval| {
             presets_from(&modes, auto_approval, no_note)[0]
                 .description
@@ -1168,16 +1248,17 @@ mod tests {
             describe(AutoApproval::AskHuman),
             "Makes changes in the project; asks you when the vendor wants approval."
         );
-        // Each vendor's `auto` preset, when offered, uses its default auto-approval's text.
+        // Each vendor's `auto` preset, when offered, starts with its default auto-approval's
+        // text (an acknowledged gap adds a note after it).
         for vendor in Vendor::ALL {
             if let Some(preset) = default_presets(vendor)
                 .into_iter()
                 .find(|p| p.posture == Posture::Auto)
             {
-                assert_eq!(
-                    preset.description.as_deref(),
-                    Some(auto_description(vendor.default_auto_approval())),
-                    "{vendor:?}"
+                let description = preset.description.unwrap();
+                assert!(
+                    description.starts_with(auto_description(vendor.default_auto_approval())),
+                    "{vendor:?}: {description}"
                 );
             }
         }
@@ -1187,7 +1268,8 @@ mod tests {
     /// posture is listed, ids are unique, at most one is the default, and a bypass or
     /// sandbox-off preset asks for confirmation and is not the default), and each preset's
     /// posture, sandbox and rule set compile with the full permission compiler: the rule set's
-    /// rules under the preset's posture and sandbox, with the vendor's default auto-approval.
+    /// rules under the preset's posture and sandbox, with the vendor's default auto-approval and
+    /// the preset's unenforced-defaults choice.
     #[test]
     fn default_presets_validate_for_every_vendor() {
         use fl_core::vendor_adapter::VendorCatalog;
@@ -1211,6 +1293,7 @@ mod tests {
                             .with_auto_approval(vendor.default_auto_approval());
                         policy.posture = preset.posture;
                         policy.sandbox = preset.sandbox;
+                        policy.unenforced_defaults = preset.unenforced_defaults;
                         compile(vendor, &facts, &policy)
                     }
                     None => compile_axes(
@@ -1227,25 +1310,179 @@ mod tests {
     }
 
     /// A preset whose rule set the compiler refuses is left out, not offered without its rules:
-    /// every owner preset that `default_presets` drops fails [`compile_preset`], and every
-    /// one it keeps carries the spec's rule set.
+    /// every owner preset that `default_presets` drops fails [`compile_preset`] or falls to the
+    /// advanced-only rule, and every one it keeps carries the spec's rule set and the
+    /// unenforced-defaults choice that [`compile_preset`] needed.
     #[test]
     fn default_presets_hide_a_preset_that_does_not_compile() {
         for vendor in Vendor::ALL {
             let offered = default_presets(vendor);
             let modes = permission_modes_for(vendor);
+            let compiling: Vec<_> = PRESETS
+                .iter()
+                .filter(|spec| modes.iter().any(|m| m.posture == spec.posture))
+                .filter(|spec| {
+                    compile_preset(vendor, spec.posture, spec.sandbox, spec.rules).is_ok()
+                })
+                .collect();
+            let advanced_only = compiling.iter().all(|spec| spec.requires_confirmation);
             for spec in &PRESETS {
-                let listed = modes.iter().any(|m| m.posture == spec.posture);
-                let compiles =
-                    compile_preset(vendor, spec.posture, spec.sandbox, spec.rules).is_ok();
                 let kept = offered.iter().find(|p| p.id == spec.id);
-                assert_eq!(kept.is_some(), listed && compiles, "{vendor:?} {}", spec.id);
+                let compiles = compiling.iter().any(|c| c.id == spec.id);
+                assert_eq!(
+                    kept.is_some(),
+                    compiles && !advanced_only,
+                    "{vendor:?} {}",
+                    spec.id
+                );
                 if let Some(kept) = kept {
                     assert_eq!(kept.rules, spec.rules, "{vendor:?} {}", spec.id);
                     assert_eq!(kept.sandbox, spec.sandbox, "{vendor:?} {}", spec.id);
+                    let (_, needed) =
+                        compile_preset(vendor, spec.posture, spec.sandbox, spec.rules).unwrap();
+                    assert_eq!(kept.unenforced_defaults, needed, "{vendor:?} {}", spec.id);
                 }
             }
         }
+    }
+
+    /// Refuse first, acknowledge only when refused: a preset that compiles under
+    /// `UnenforcedDefaults::Refuse` never carries an acknowledgement, and an acknowledged
+    /// preset's only unenforced denies are canonical defaults, named in its description.
+    #[test]
+    fn compile_preset_acknowledges_only_when_refuse_is_refused() {
+        let facts = VendorFacts::new(Transport::Pty);
+        for vendor in Vendor::ALL {
+            for spec in &PRESETS {
+                let Ok((plan, choice)) =
+                    compile_preset(vendor, spec.posture, spec.sandbox, spec.rules)
+                else {
+                    continue;
+                };
+                let compiles_under_refuse = match spec.rules {
+                    Some(rules) => {
+                        let mut policy = rules
+                            .policy()
+                            .with_auto_approval(vendor.default_auto_approval());
+                        policy.posture = spec.posture;
+                        policy.sandbox = spec.sandbox;
+                        compile(vendor, &facts, &policy).is_ok()
+                    }
+                    None => true,
+                };
+                assert_eq!(
+                    choice == UnenforcedDefaults::Acknowledge,
+                    !compiles_under_refuse,
+                    "{vendor:?} {}",
+                    spec.id
+                );
+                if choice == UnenforcedDefaults::Acknowledge {
+                    let policy = spec.rules.unwrap().policy();
+                    let denies: Vec<_> = acknowledged_denies(&plan).collect();
+                    assert!(!denies.is_empty(), "{vendor:?} {}", spec.id);
+                    for capability in denies {
+                        assert!(policy.rules_for(capability).next().is_none());
+                    }
+                }
+            }
+        }
+        // The cases the owner named: Claude needs no acknowledgement for `workspace`; Codex and
+        // Muse accept the protected-path gap; Antigravity's missing native denies and Muse's
+        // `plan` posture stay refused even with the acknowledgement.
+        let workspace = |vendor| {
+            compile_preset(
+                vendor,
+                Posture::Auto,
+                SandboxChoice::VendorDefault,
+                Some(RulePreset::Workspace),
+            )
+            .map(|(plan, choice)| (acknowledged_denies(&plan).collect::<Vec<_>>(), choice))
+        };
+        assert_eq!(
+            workspace(Vendor::Claude).unwrap(),
+            (vec![], UnenforcedDefaults::Refuse)
+        );
+        for vendor in [Vendor::Codex, Vendor::Muse] {
+            assert_eq!(
+                workspace(vendor).unwrap(),
+                (
+                    vec![Capability::FsWriteProtected],
+                    UnenforcedDefaults::Acknowledge
+                ),
+                "{vendor:?}"
+            );
+        }
+        assert!(workspace(Vendor::Antigravity).is_err());
+        assert!(
+            compile_preset(
+                Vendor::Muse,
+                Posture::Plan,
+                SandboxChoice::VendorDefault,
+                Some(RulePreset::ReadOnly)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            unenforced_note(Capability::FsWriteProtected),
+            "This vendor cannot block writes to protected paths, such as .git."
+        );
+    }
+
+    /// Advanced only: when full access would be the only preset, none is offered.
+    #[test]
+    fn presets_are_left_out_when_only_full_access_survives() {
+        let all = [
+            mode(Posture::Ask, false),
+            mode(Posture::Auto, true),
+            mode(Posture::Plan, false),
+            mode(Posture::Bypass, false),
+        ];
+        let only_off = |_: Posture, sandbox: SandboxChoice, _: Option<RulePreset>| match sandbox {
+            SandboxChoice::Off => offered(None),
+            SandboxChoice::VendorDefault => PresetFit::Refused,
+        };
+        assert!(presets_from(&all, AutoApproval::Native, only_off).is_empty());
+        // Only the bypass posture is listed: the same.
+        let bypass_only = [mode(Posture::Bypass, true)];
+        let keep_all = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| offered(None);
+        assert!(presets_from(&bypass_only, AutoApproval::Native, keep_all).is_empty());
+        // One preset without a confirm step keeps full access beside it.
+        let plan_and_bypass = [mode(Posture::Plan, false), mode(Posture::Bypass, true)];
+        assert_eq!(
+            ids_and_defaults(&presets_from(
+                &plan_and_bypass,
+                AutoApproval::Native,
+                keep_all
+            )),
+            [("read-only", false), ("full-access", false)]
+        );
+        // Antigravity keeps only full access today, so it offers no preset.
+        assert!(default_presets(Vendor::Antigravity).is_empty());
+    }
+
+    /// An acknowledged preset carries the choice and its description names the gap after the
+    /// base text.
+    #[test]
+    fn an_acknowledged_preset_names_the_gap() {
+        let modes = [mode(Posture::Auto, true)];
+        let presets = presets_from(&modes, AutoApproval::VendorReviewer, |_, _, _| {
+            PresetFit::Offered {
+                notes: vec![unenforced_note(Capability::FsWriteProtected)],
+                unenforced_defaults: UnenforcedDefaults::Acknowledge,
+            }
+        });
+        assert_eq!(presets.len(), 1);
+        assert_eq!(
+            presets[0].unenforced_defaults,
+            UnenforcedDefaults::Acknowledge
+        );
+        assert_eq!(
+            presets[0].description.as_deref(),
+            Some(
+                "Makes changes in the project; an automatic reviewer approves each action. This \
+                 vendor cannot block writes to protected paths, such as .git."
+            )
+        );
     }
 
     fn no_env(_: &str) -> Option<OsString> {

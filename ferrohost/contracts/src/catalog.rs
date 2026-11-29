@@ -68,7 +68,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Adapter, Posture, RulePreset, SandboxChoice, VendorAdapterError};
+use crate::{Adapter, Posture, RulePreset, SandboxChoice, UnenforcedDefaults, VendorAdapterError};
 
 /// The largest integer a catalog may carry in JSON (a millisecond value in a [`Provenance`] or a
 /// context window): `2^53 - 1`, JavaScript's `Number.MAX_SAFE_INTEGER`. A larger value loses
@@ -222,6 +222,12 @@ pub struct PermissionPreset {
     /// A named rule set, or `None` (JSON `null` or absent) for the vendor's default rules.
     #[serde(default)]
     pub rules: Option<RulePreset>,
+    /// [`UnenforcedDefaults::Acknowledge`] when the rule set compiles for this vendor only by
+    /// acknowledging canonical defaults that the vendor cannot enforce; the description then
+    /// names them. A launch of the preset must send this choice with the rules. Absent in JSON
+    /// from an older Hub: [`UnenforcedDefaults::Refuse`].
+    #[serde(default)]
+    pub unenforced_defaults: UnenforcedDefaults,
     /// FerroDeck asks the user to confirm before it applies this preset.
     #[serde(default)]
     pub requires_confirmation: bool,
@@ -245,12 +251,15 @@ pub struct VendorCatalog {
     /// Permission presets in display order. Each preset's posture is one of
     /// `permission_modes`. [`Self::permission_source`] covers both lists.
     ///
-    /// A launch that uses a preset must send the preset's posture, sandbox choice and rule set
-    /// together: the preset's promise (and the compile check behind it) covers all three. The
-    /// launch today sends the posture only, with the vendor's default sandbox and rules
-    /// (`launch_permissions_with_auto_approval` in `fl-wire`), so it does not keep that promise.
-    /// A client must not offer presets until the launch accepts a preset's sandbox and rules
-    /// (#667).
+    /// A launch that uses a preset must send the preset's posture, sandbox choice, rule set and
+    /// `unenforced_defaults` together: the preset's promise (and the compile check behind it)
+    /// covers all of them. The launch today sends the posture only, with the vendor's default
+    /// sandbox and rules (`launch_permissions_with_auto_approval` in `fl-wire`), so it does not
+    /// keep that promise. A client must not offer presets until the launch accepts a preset's
+    /// sandbox, rules and acknowledgement (#667).
+    ///
+    /// An empty list means the vendor offers no simple choice (no compiler, or only a preset
+    /// that needs confirmation would be left): the client shows the advanced controls.
     #[serde(default)]
     pub permission_presets: Vec<PermissionPreset>,
     pub permission_source: Provenance,

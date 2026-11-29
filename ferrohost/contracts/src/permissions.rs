@@ -1,5 +1,5 @@
 //! Permission data that a launch or a catalog carries: the posture axis, how a vendor fulfills
-//! [`Posture::Auto`], the sandbox axis and the named rule sets.
+//! [`Posture::Auto`], the sandbox axis, the named rule sets and the unenforced-defaults choice.
 //!
 //! Moved from `fl_core::permissions` (#635), which re-exports these types. The permission
 //! policy and its compiler stay in `fl-core`.
@@ -159,4 +159,22 @@ impl RulePreset {
             RulePreset::Custom => "custom",
         }
     }
+}
+
+/// What a compile does with a canonical default or a requested deny the vendor cannot enforce.
+///
+/// Moved from `fl_core::permissions` (#668), which re-exports it, because a catalog
+/// [`crate::PermissionPreset`] carries the acknowledgement that a launch of the preset sends.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnenforcedDefaults {
+    /// Refuse the plan, naming the capability and vendor.
+    #[default]
+    Refuse,
+    /// Emit the plan with its `unsupported` receipt and list the capability in
+    /// `CompiledPlan::unenforced`. Whoever applies the plan must surface that list; the Owner's
+    /// explicit acknowledgement is collected outside the compiler.
+    Acknowledge,
 }

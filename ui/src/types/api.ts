@@ -2577,11 +2577,18 @@ export type SandboxChoice = "off" | "vendor-default";
 export type RulePreset = "read-only" | "workspace" | "workspace-web" | "custom";
 
 /**
- * A simple permission choice that the vendor's adapter offers: one posture and sandbox choice
- * under a plain name. A preset mirrors a default spin-up: with `rules` `null`, the vendor's own
- * default rules apply. The adapter offers only presets whose posture its permission compiler
- * accepts. The
- * client drops a preset whose posture, sandbox or rules it does not know (see
+ * What a compile does with a canonical default the vendor cannot enforce
+ * (`UnenforcedDefaults` in ferrohost/contracts/src/permissions.rs).
+ */
+export type UnenforcedDefaults = "refuse" | "acknowledge";
+
+/**
+ * A simple permission choice that the vendor's adapter offers: one posture, sandbox choice and
+ * rule set under a plain name. With `rules` `null`, the vendor's own default rules apply. The
+ * adapter offers only presets whose posture, sandbox and rules its permission compiler accepts
+ * together. A launch of a preset must send all of them and `unenforced_defaults`; the launch
+ * today sends only the posture, so presets are not offered yet (#667). The client drops a preset
+ * whose posture, sandbox, rules or unenforced-defaults value it does not know (see
  * `parseVendorCatalogResponse`), so the Hub's default preset can be missing from the list a
  * consumer receives.
  */
@@ -2595,6 +2602,12 @@ export interface PermissionPreset {
   sandbox: SandboxChoice;
   /** A named rule set, or `null` for the vendor's default rules. */
   rules: RulePreset | null;
+  /**
+   * `acknowledge` when the rule set compiles for this vendor only by accepting canonical
+   * defaults it cannot enforce (the description names them). Missing from an older Hub:
+   * `refuse`.
+   */
+  unenforced_defaults: UnenforcedDefaults;
   /** Ask the user to confirm before applying this preset. */
   requires_confirmation: boolean;
   /** Selected when the user has chosen none. */

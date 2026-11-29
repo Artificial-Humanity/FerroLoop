@@ -24,9 +24,11 @@ const GOLDEN_MODELS =
   '{"is_default":true,"posture":"auto"}],' +
   '"permission_presets":[{"description":"Asks before each change or command.",' +
   '"id":"ask","is_default":true,"label":"Ask before changes","posture":"ask",' +
-  '"requires_confirmation":false,"rules":null,"sandbox":"vendor-default"},' +
+  '"requires_confirmation":false,"rules":null,"sandbox":"vendor-default",' +
+  '"unenforced_defaults":"refuse"},' +
   '{"description":null,"id":"open","is_default":false,"label":"Open",' +
-  '"posture":"auto","requires_confirmation":true,"rules":"custom","sandbox":"off"}],' +
+  '"posture":"auto","requires_confirmation":true,"rules":"custom","sandbox":"off",' +
+  '"unenforced_defaults":"acknowledge"}],' +
   '"permission_source":{"max_age_ms":3153600000000,' +
   '"observed_at_ms":1700000000000,"source":"live"},';
 const GOLDEN_CATALOG = `{"error":null,${GOLDEN_MODELS}"stale":false,"vendor":"lumenfall"}`;
@@ -250,6 +252,8 @@ describe("vendor endpoints: malformed answers", () => {
     ["a numeric preset rules value", presetWith({ rules: 1 })],
     ["a blank preset rules value", presetWith({ rules: "" })],
     ["a numeric preset sandbox", presetWith({ sandbox: 1 })],
+    ["a numeric unenforced_defaults", presetWith({ unenforced_defaults: 1 })],
+    ["a null unenforced_defaults", presetWith({ unenforced_defaults: null })],
     ["a string requires_confirmation", presetWith({ requires_confirmation: "no" })],
     ["a string preset is_default", presetWith({ is_default: "yes" })],
   ])("rejects a catalog with %s", (_what, body) => {
@@ -291,6 +295,7 @@ describe("vendor endpoints: malformed answers", () => {
         posture: "plan",
         sandbox: "off",
         rules: null,
+        unenforced_defaults: "refuse",
         requires_confirmation: false,
         is_default: false,
       },
@@ -301,6 +306,7 @@ describe("vendor endpoints: malformed answers", () => {
         posture: "plan",
         sandbox: "off",
         rules: "custom",
+        unenforced_defaults: "refuse",
         requires_confirmation: false,
         is_default: false,
       },
@@ -376,7 +382,7 @@ describe("vendor endpoints: enum values from a newer Hub", () => {
 });
 
 describe("vendor endpoints: permission presets from a newer Hub", () => {
-  it("leaves out a preset with an unknown posture, sandbox or rules value", () => {
+  it("leaves out a preset with an unknown posture, sandbox, rules or unenforced_defaults value", () => {
     const golden = JSON.parse(GOLDEN_CATALOG);
     const [ask, open] = golden.permission_presets;
     const parsed = parseVendorCatalogResponse(
@@ -386,11 +392,20 @@ describe("vendor endpoints: permission presets from a newer Hub", () => {
           { ...open, id: "yolo", posture: "yolo" },
           { ...open, id: "jail", sandbox: "jail" },
           { ...open, id: "web-only", rules: "web-only" },
+          { ...open, id: "ignore", unenforced_defaults: "ignore" },
           open,
         ],
       }),
     );
     expect(parsed.permission_presets.map((p) => p.id)).toEqual(["ask", "open"]);
+  });
+
+  it("reads a preset without unenforced_defaults as refuse", () => {
+    const golden = JSON.parse(GOLDEN_CATALOG);
+    const [ask, open] = golden.permission_presets;
+    const { unenforced_defaults: _dropped, ...old } = open;
+    const parsed = parseVendorCatalogResponse(catalogWith({ permission_presets: [ask, old] }));
+    expect(parsed.permission_presets[1]).toEqual({ ...open, unenforced_defaults: "refuse" });
   });
 
   it("can leave no default preset when the default is dropped", () => {
