@@ -17558,9 +17558,9 @@ mod tests {
     #[test]
     fn claude_spin_up_restart_and_teardown_route_through_vendor_host_adapter_with_session_uuid() {
         use fl_core::vendor_adapter::{
-            AttachOrResumeRequest, ConfigEffectiveScope, TeardownOutcome, TeardownTarget,
-            VendorAdapterError, VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry,
-            VendorLaunchPlan, VendorLaunchRequest,
+            Adapter, AttachOrResumeRequest, ConfigEffectiveScope, Launch, Session, TeardownOutcome,
+            TeardownTarget, VendorAdapterError, VendorConfigSpec, VendorHostAdapter,
+            VendorHostAdapterRegistry, VendorLaunchPlan, VendorLaunchRequest,
         };
         use std::sync::{Arc, Mutex};
 
@@ -17569,15 +17569,15 @@ mod tests {
             archived: Mutex<Vec<(Option<String>, Option<PathBuf>)>>,
         }
 
-        impl VendorHostAdapter for StubClaudeHostAdapter {
-            fn vendor_id(&self) -> &str {
+        impl Adapter for StubClaudeHostAdapter {
+            fn vendor_id(&self) -> &'static str {
                 "claude"
             }
+        }
+
+        impl Launch for StubClaudeHostAdapter {
             fn default_binary(&self) -> &str {
                 "claude"
-            }
-            fn binary_env_var(&self) -> Option<&str> {
-                Some("FL_WIRE_CLAUDE_BIN")
             }
             fn prepare_launch(
                 &self,
@@ -17635,6 +17635,12 @@ mod tests {
                     remote_control: req.remote_control,
                 })
             }
+        }
+
+        impl VendorHostAdapter for StubClaudeHostAdapter {
+            fn binary_env_var(&self) -> Option<&str> {
+                Some("FL_WIRE_CLAUDE_BIN")
+            }
             fn validate_config(
                 &self,
                 model: Option<&str>,
@@ -17647,6 +17653,9 @@ mod tests {
                     thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
                 })
             }
+        }
+
+        impl Session for StubClaudeHostAdapter {
             fn archive(
                 &self,
                 target: &TeardownTarget,
@@ -17979,9 +17988,9 @@ mod tests {
      {
         use fl_core::permissions::Posture;
         use fl_core::{
-            ConfigEffectiveScope, TeardownOutcome, TeardownTarget, VendorAdapterError,
-            VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry, VendorLaunchPlan,
-            VendorLaunchRequest,
+            Adapter, ConfigEffectiveScope, Launch, Session, TeardownOutcome, TeardownTarget,
+            VendorAdapterError, VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry,
+            VendorLaunchPlan, VendorLaunchRequest,
         };
         use std::sync::Arc;
 
@@ -17991,10 +18000,13 @@ mod tests {
             err: Option<VendorAdapterError>,
         }
 
-        impl VendorHostAdapter for StubHostAdapter {
-            fn vendor_id(&self) -> &str {
+        impl Adapter for StubHostAdapter {
+            fn vendor_id(&self) -> &'static str {
                 self.vendor
             }
+        }
+
+        impl Launch for StubHostAdapter {
             fn default_binary(&self) -> &str {
                 self.vendor
             }
@@ -18014,6 +18026,9 @@ mod tests {
                     }),
                 }
             }
+        }
+
+        impl VendorHostAdapter for StubHostAdapter {
             fn validate_config(
                 &self,
                 model: Option<&str>,
@@ -18026,6 +18041,9 @@ mod tests {
                     thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
                 })
             }
+        }
+
+        impl Session for StubHostAdapter {
             fn archive(
                 &self,
                 _target: &TeardownTarget,
@@ -18249,9 +18267,9 @@ mod tests {
     fn launch_tiers_keep_their_order_and_exact_error_text() {
         use fl_core::permissions::Posture;
         use fl_core::{
-            ConfigEffectiveScope, TeardownOutcome, TeardownTarget, VendorAdapterError,
-            VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry, VendorLaunchPlan,
-            VendorLaunchRequest,
+            Adapter, ConfigEffectiveScope, Launch, Session, TeardownOutcome, TeardownTarget,
+            VendorAdapterError, VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry,
+            VendorLaunchPlan, VendorLaunchRequest,
         };
         use std::sync::Arc;
 
@@ -18261,10 +18279,13 @@ mod tests {
             err: VendorAdapterError,
         }
 
-        impl VendorHostAdapter for RefusingHostAdapter {
-            fn vendor_id(&self) -> &str {
+        impl Adapter for RefusingHostAdapter {
+            fn vendor_id(&self) -> &'static str {
                 self.vendor
             }
+        }
+
+        impl Launch for RefusingHostAdapter {
             fn default_binary(&self) -> &str {
                 "host-binary"
             }
@@ -18274,6 +18295,9 @@ mod tests {
             ) -> Result<VendorLaunchPlan, VendorAdapterError> {
                 Err(self.err.clone())
             }
+        }
+
+        impl VendorHostAdapter for RefusingHostAdapter {
             fn validate_config(
                 &self,
                 model: Option<&str>,
@@ -18286,6 +18310,9 @@ mod tests {
                     thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
                 })
             }
+        }
+
+        impl Session for RefusingHostAdapter {
             fn archive(
                 &self,
                 _target: &TeardownTarget,
@@ -18389,9 +18416,9 @@ mod tests {
     fn resume_tiers_keep_their_order_and_exact_error_text() {
         use fl_core::permissions::Posture;
         use fl_core::{
-            AttachOrResumeRequest, ConfigEffectiveScope, TeardownOutcome, TeardownTarget,
-            VendorAdapterError, VendorConfigSpec, VendorHostAdapter, VendorHostAdapterRegistry,
-            VendorLaunchPlan, VendorLaunchRequest,
+            Adapter, AttachOrResumeRequest, ConfigEffectiveScope, Launch, Session, TeardownOutcome,
+            TeardownTarget, VendorAdapterError, VendorConfigSpec, VendorHostAdapter,
+            VendorHostAdapterRegistry, VendorLaunchPlan, VendorLaunchRequest,
         };
         use std::sync::Arc;
 
@@ -18408,50 +18435,68 @@ mod tests {
             err: VendorAdapterError,
         }
 
-        macro_rules! common_host_methods {
-            () => {
-                fn default_binary(&self) -> &str {
-                    "host-binary"
+        impl Adapter for DefaultResumeHostAdapter {
+            fn vendor_id(&self) -> &'static str {
+                self.vendor
+            }
+        }
+        impl Adapter for RefusingResumeHostAdapter {
+            fn vendor_id(&self) -> &'static str {
+                self.vendor
+            }
+        }
+
+        macro_rules! common_host_impls {
+            ($stub:ty) => {
+                impl VendorHostAdapter for $stub {
+                    fn validate_config(
+                        &self,
+                        model: Option<&str>,
+                        thinking_effort: Option<&str>,
+                    ) -> Result<VendorConfigSpec, VendorAdapterError> {
+                        Ok(VendorConfigSpec {
+                            normalized_model: model.map(str::to_string),
+                            normalized_thinking_effort: thinking_effort.map(str::to_string),
+                            model_scope: ConfigEffectiveScope::NextLaunch,
+                            thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
+                        })
+                    }
                 }
-                fn prepare_launch(
-                    &self,
-                    _req: &VendorLaunchRequest,
-                ) -> Result<VendorLaunchPlan, VendorAdapterError> {
-                    panic!("resume must not call prepare_launch")
-                }
-                fn validate_config(
-                    &self,
-                    model: Option<&str>,
-                    thinking_effort: Option<&str>,
-                ) -> Result<VendorConfigSpec, VendorAdapterError> {
-                    Ok(VendorConfigSpec {
-                        normalized_model: model.map(str::to_string),
-                        normalized_thinking_effort: thinking_effort.map(str::to_string),
-                        model_scope: ConfigEffectiveScope::NextLaunch,
-                        thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
-                    })
-                }
-                fn archive(
-                    &self,
-                    _target: &TeardownTarget,
-                ) -> Result<TeardownOutcome, VendorAdapterError> {
-                    Ok(TeardownOutcome::Completed)
+                impl Session for $stub {
+                    fn archive(
+                        &self,
+                        _target: &TeardownTarget,
+                    ) -> Result<TeardownOutcome, VendorAdapterError> {
+                        Ok(TeardownOutcome::Completed)
+                    }
                 }
             };
         }
+        common_host_impls!(DefaultResumeHostAdapter);
+        common_host_impls!(RefusingResumeHostAdapter);
 
-        impl VendorHostAdapter for DefaultResumeHostAdapter {
-            fn vendor_id(&self) -> &str {
-                self.vendor
+        impl Launch for DefaultResumeHostAdapter {
+            fn default_binary(&self) -> &str {
+                "host-binary"
             }
-            common_host_methods!();
+            fn prepare_launch(
+                &self,
+                _req: &VendorLaunchRequest,
+            ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+                panic!("resume must not call prepare_launch")
+            }
         }
 
-        impl VendorHostAdapter for RefusingResumeHostAdapter {
-            fn vendor_id(&self) -> &str {
-                self.vendor
+        impl Launch for RefusingResumeHostAdapter {
+            fn default_binary(&self) -> &str {
+                "host-binary"
             }
-            common_host_methods!();
+            fn prepare_launch(
+                &self,
+                _req: &VendorLaunchRequest,
+            ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+                panic!("resume must not call prepare_launch")
+            }
             fn prepare_resume(
                 &self,
                 _req: &AttachOrResumeRequest,

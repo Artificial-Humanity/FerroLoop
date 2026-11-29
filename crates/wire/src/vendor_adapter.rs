@@ -13,6 +13,8 @@ pub use fl_core::vendor_adapter::{
 // The launch and screen data types live in `ferrohost-contracts`. These re-exports keep the old
 // paths.
 pub use ferrohost_contracts::{LaunchSpec, StartupPromptRule, VendorLaunchOptions};
+// The contracts the CLI tier implements. Re-exported so FerroLoop callers can name them here.
+pub use ferrohost_contracts::{Adapter, Launch, Screen, Session};
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -133,12 +135,15 @@ pub fn launch_permissions_with_auto_approval(
     })
 }
 
-/// Unified adapter interface for an interactive vendor CLI hosted in `fl-host`.
-pub trait VendorCliAdapter: Send + Sync + std::fmt::Debug {
-    /// Canonical lowercase vendor identifier (`"claude"`, `"codex"`, `"antigravity"`, `"grok"`,
-    /// `"muse"`, `"lemonade"`, `"ollama"`).
-    fn vendor_id(&self) -> &str;
-
+/// The CLI launch tier: an interactive vendor CLI hosted in `fl-host` that implements the
+/// [`Launch`], [`Session`] and [`Screen`] contracts from `ferrohost-contracts`, plus the methods
+/// whose types or callers stay in FerroLoop.
+///
+/// The CLI launch spec builders stay here rather than in [`Launch`]: they return a `String` error
+/// that the Hub reports under the `posture` field, unlike the host tier's
+/// [`Launch::prepare_launch`] errors, and their permission flags come from the FerroLoop
+/// permission compiler (#635).
+pub trait VendorCliAdapter: Launch + Session + Screen {
     /// Extract a native identity for source-backed registration. Unsupported by default.
     fn registration_native_id<'a>(
         &self,
@@ -158,16 +163,8 @@ pub trait VendorCliAdapter: Send + Sync + std::fmt::Debug {
         false
     }
 
-    /// Whether tool commands execute under the hosted CLI process tree.
-    fn tool_processes_descend_from_cli(&self) -> bool {
-        true
-    }
-
     /// Optional environment variable overriding the binary path (`FL_WIRE_*_BIN`).
     fn binary_env_var(&self) -> Option<&str>;
-
-    /// Default executable name in `$HOME/.local/bin` or `$PATH`.
-    fn default_binary(&self) -> &str;
 
     /// Resolve the executable path using `self.binary_env_var()`, `<home>/.local/bin`, or `$PATH`.
     fn resolve_binary(&self, home: Option<&Path>) -> String {
@@ -243,65 +240,6 @@ pub trait VendorCliAdapter: Send + Sync + std::fmt::Debug {
         ))
     }
 
-    /// Locate the active session transcript file for `vendor_session_id` under `home_dir`
-    /// (excluding archived transcripts; never scanning by newest `mtime`).
-    fn find_active_session_transcript_path(
-        &self,
-        _home_dir: &Path,
-        _vendor_session_id: &str,
-    ) -> Result<Option<PathBuf>, VendorAdapterError> {
-        Err(VendorAdapterError::Unsupported {
-            vendor: self.vendor_id().to_string(),
-            operation: "find_active_session_transcript_path".to_string(),
-            reason: format!(
-                "vendor `{}` does not support active session transcript lookup",
-                self.vendor_id()
-            ),
-        })
-    }
-
-    /// Inspect the final non-empty line of a session transcript file and truncate any torn
-    /// trailing write back to the last complete valid record (`0` when already valid or empty).
-    fn repair_session_transcript_tail(
-        &self,
-        _transcript_path: &Path,
-    ) -> Result<usize, VendorAdapterError> {
-        Err(VendorAdapterError::Unsupported {
-            vendor: self.vendor_id().to_string(),
-            operation: "repair_session_transcript_tail".to_string(),
-            reason: format!(
-                "vendor `{}` does not support session transcript tail repair",
-                self.vendor_id()
-            ),
-        })
-    }
-
-    /// Estimate post-compaction active context tokens, conversational byte volume, latest
-    /// model ID, normalized turn count, and persisted bridge session identity from a transcript.
-    fn estimate_post_compaction_context(
-        &self,
-        _transcript_path: &Path,
-    ) -> Result<PostCompactionContext, VendorAdapterError> {
-        Err(VendorAdapterError::Unsupported {
-            vendor: self.vendor_id().to_string(),
-            operation: "estimate_post_compaction_context".to_string(),
-            reason: format!(
-                "vendor `{}` does not support post-compaction context estimation",
-                self.vendor_id()
-            ),
-        })
-    }
-
-    /// Whether a launch with `thinking_level` (already a plain token) can honour it. The default
-    /// refuses: a vendor with no launch option for it must not report a level it never applied.
-    /// An `Err` is an actionable message for the operator.
-    fn check_thinking_level(&self, _model: Option<&str>, _level: &str) -> Result<(), String> {
-        Err(format!(
-            "vendor `{}` does not support thinking_level; omit it",
-            self.vendor_id()
-        ))
-    }
-
     /// Whether a launch on this vendor can express `posture` with `auto_approval`, returning the
     /// compiled CLI flags and receipts when supported.
     fn check_posture_with_auto_approval(
@@ -310,11 +248,6 @@ pub trait VendorCliAdapter: Send + Sync + std::fmt::Debug {
         auto_approval: Option<AutoApproval>,
     ) -> Result<LaunchPermissions, String> {
         launch_permissions_with_auto_approval(self.vendor_id(), posture, auto_approval)
-    }
-
-    /// Interactive startup prompts to poll and answer right after spawning.
-    fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
-        &[]
     }
 }
 
@@ -361,6 +294,9 @@ pub const AGY_PROJECT_TRUST_PROMPT: &str = "Do you trust the contents of this pr
 /// The modal Claude Code prints on first launch when auto mode asks for environment setup.
 pub const CLAUDE_AUTO_MODE_PROMPT: &str = "Teach auto mode about your environment";
 
+// The Claude and Grok rules are dead data: `apply_startup_prompt_rules` in fl-hub handles these
+// two vendors with its own code before it reads `Screen::startup_prompt_rules`. They stay
+// unchanged in phase 1; phase 4 of the FerroHost migration (#635) removes the duplicate.
 static CLAUDE_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
     match_text: CLAUDE_AUTO_MODE_PROMPT,
     response_keys: "Escape",
@@ -661,11 +597,25 @@ impl ClaudeRegistrationBinding {
     }
 }
 
-impl VendorCliAdapter for ClaudeCliAdapter {
-    fn vendor_id(&self) -> &str {
+impl Adapter for ClaudeCliAdapter {
+    fn vendor_id(&self) -> &'static str {
+        "claude"
+    }
+}
+
+impl Launch for ClaudeCliAdapter {
+    fn default_binary(&self) -> &str {
         "claude"
     }
 
+    /// Any plain token is passed through (`--effort` / reasoning effort); it applies with or
+    /// without `--model`.
+    fn check_thinking_level(&self, _model: Option<&str>, _level: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl VendorCliAdapter for ClaudeCliAdapter {
     fn registration_native_id<'a>(
         &self,
         route: &'a crate::identity::VendorRoute,
@@ -695,10 +645,6 @@ impl VendorCliAdapter for ClaudeCliAdapter {
         Some("FL_WIRE_CLAUDE_BIN")
     }
 
-    fn default_binary(&self) -> &str {
-        "claude"
-    }
-
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
         normalize_plain_model(requested)
     }
@@ -709,12 +655,6 @@ impl VendorCliAdapter for ClaudeCliAdapter {
 
     fn remote_control_args(&self, _persona: &str) -> Vec<String> {
         vec!["--remote-control".to_string()]
-    }
-
-    /// Any plain token is passed through (`--effort` / reasoning effort); it applies with or
-    /// without `--model`.
-    fn check_thinking_level(&self, _model: Option<&str>, _level: &str) -> Result<(), String> {
-        Ok(())
     }
 
     fn build_launch_spec_with_options(
@@ -827,7 +767,9 @@ impl VendorCliAdapter for ClaudeCliAdapter {
             argv,
         })
     }
+}
 
+impl Session for ClaudeCliAdapter {
     fn find_active_session_transcript_path(
         &self,
         home_dir: &Path,
@@ -849,7 +791,9 @@ impl VendorCliAdapter for ClaudeCliAdapter {
     ) -> Result<PostCompactionContext, VendorAdapterError> {
         estimate_claude_post_compaction_context(transcript_path)
     }
+}
 
+impl Screen for ClaudeCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         &CLAUDE_STARTUP_RULES
     }
@@ -858,21 +802,31 @@ impl VendorCliAdapter for ClaudeCliAdapter {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CodexCliAdapter;
 
-impl VendorCliAdapter for CodexCliAdapter {
+impl Adapter for CodexCliAdapter {
+    fn vendor_id(&self) -> &'static str {
+        "codex"
+    }
+}
+
+impl Launch for CodexCliAdapter {
     fn tool_processes_descend_from_cli(&self) -> bool {
         false
     }
 
-    fn vendor_id(&self) -> &str {
-        "codex"
-    }
-
-    fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_CODEX_BIN")
-    }
-
     fn default_binary(&self) -> &str {
         "codex"
+    }
+
+    /// Any plain token is passed through (`--effort` / reasoning effort); it applies with or
+    /// without `--model`.
+    fn check_thinking_level(&self, _model: Option<&str>, _level: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl VendorCliAdapter for CodexCliAdapter {
+    fn binary_env_var(&self) -> Option<&str> {
+        Some("FL_WIRE_CODEX_BIN")
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
@@ -885,12 +839,6 @@ impl VendorCliAdapter for CodexCliAdapter {
 
     fn remote_control_args(&self, _persona: &str) -> Vec<String> {
         vec!["--remote".to_string(), "unix://".to_string()]
-    }
-
-    /// Any plain token is passed through (`--effort` / reasoning effort); it applies with or
-    /// without `--model`.
-    fn check_thinking_level(&self, _model: Option<&str>, _level: &str) -> Result<(), String> {
-        Ok(())
     }
 
     fn build_launch_spec_with_options(
@@ -926,35 +874,22 @@ impl VendorCliAdapter for CodexCliAdapter {
     }
 }
 
+impl Session for CodexCliAdapter {}
+
+impl Screen for CodexCliAdapter {}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AntigravityCliAdapter;
 
-impl VendorCliAdapter for AntigravityCliAdapter {
-    fn vendor_id(&self) -> &str {
+impl Adapter for AntigravityCliAdapter {
+    fn vendor_id(&self) -> &'static str {
         "antigravity"
     }
+}
 
-    fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_AGY_BIN")
-    }
-
+impl Launch for AntigravityCliAdapter {
     fn default_binary(&self) -> &str {
         "agy"
-    }
-
-    fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        requested
-            .map(|m| agy_cli_model_id(m, None))
-            .and_then(|m| normalize_plain_model(Some(&m)))
-            .filter(|m| split_window_tag(m).is_none())
-    }
-
-    fn supports_remote_control(&self) -> bool {
-        true
-    }
-
-    fn remote_control_args(&self, _persona: &str) -> Vec<String> {
-        vec!["--remote-control".to_string()]
     }
 
     /// Antigravity takes its level only as the `-low|-medium|-high` suffix of the model id, so
@@ -979,6 +914,27 @@ impl VendorCliAdapter for AntigravityCliAdapter {
             ));
         }
         Ok(())
+    }
+}
+
+impl VendorCliAdapter for AntigravityCliAdapter {
+    fn binary_env_var(&self) -> Option<&str> {
+        Some("FL_WIRE_AGY_BIN")
+    }
+
+    fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
+        requested
+            .map(|m| agy_cli_model_id(m, None))
+            .and_then(|m| normalize_plain_model(Some(&m)))
+            .filter(|m| split_window_tag(m).is_none())
+    }
+
+    fn supports_remote_control(&self) -> bool {
+        true
+    }
+
+    fn remote_control_args(&self, _persona: &str) -> Vec<String> {
+        vec!["--remote-control".to_string()]
     }
 
     fn build_launch_spec_with_options(
@@ -1011,7 +967,11 @@ impl VendorCliAdapter for AntigravityCliAdapter {
             argv,
         })
     }
+}
 
+impl Session for AntigravityCliAdapter {}
+
+impl Screen for AntigravityCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         &AGY_STARTUP_RULES
     }
@@ -1020,17 +980,21 @@ impl VendorCliAdapter for AntigravityCliAdapter {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GrokCliAdapter;
 
-impl VendorCliAdapter for GrokCliAdapter {
-    fn vendor_id(&self) -> &str {
+impl Adapter for GrokCliAdapter {
+    fn vendor_id(&self) -> &'static str {
         "grok"
     }
+}
 
-    fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_GROK_BIN")
-    }
-
+impl Launch for GrokCliAdapter {
     fn default_binary(&self) -> &str {
         "grok"
+    }
+}
+
+impl VendorCliAdapter for GrokCliAdapter {
+    fn binary_env_var(&self) -> Option<&str> {
+        Some("FL_WIRE_GROK_BIN")
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
@@ -1059,7 +1023,11 @@ impl VendorCliAdapter for GrokCliAdapter {
             argv,
         })
     }
+}
 
+impl Session for GrokCliAdapter {}
+
+impl Screen for GrokCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         &GROK_STARTUP_RULES
     }
@@ -1068,21 +1036,15 @@ impl VendorCliAdapter for GrokCliAdapter {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MuseCliAdapter;
 
-impl VendorCliAdapter for MuseCliAdapter {
-    fn vendor_id(&self) -> &str {
+impl Adapter for MuseCliAdapter {
+    fn vendor_id(&self) -> &'static str {
         "muse"
     }
+}
 
-    fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_MUSE_BIN")
-    }
-
+impl Launch for MuseCliAdapter {
     fn default_binary(&self) -> &str {
         "muse"
-    }
-
-    fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        Some(normalize_muse_model(requested))
     }
 
     /// Muse supports `--reasoning-effort <none|minimal|low|medium|high|xhigh|max|ultra>` with or
@@ -1097,6 +1059,16 @@ impl VendorCliAdapter for MuseCliAdapter {
                 level.trim().to_ascii_lowercase()
             ))
         }
+    }
+}
+
+impl VendorCliAdapter for MuseCliAdapter {
+    fn binary_env_var(&self) -> Option<&str> {
+        Some("FL_WIRE_MUSE_BIN")
+    }
+
+    fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
+        Some(normalize_muse_model(requested))
     }
 
     fn build_launch_spec_with_options(
@@ -1130,20 +1102,28 @@ impl VendorCliAdapter for MuseCliAdapter {
     }
 }
 
+impl Session for MuseCliAdapter {}
+
+impl Screen for MuseCliAdapter {}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LemonadeCliAdapter;
 
-impl VendorCliAdapter for LemonadeCliAdapter {
-    fn vendor_id(&self) -> &str {
+impl Adapter for LemonadeCliAdapter {
+    fn vendor_id(&self) -> &'static str {
         "lemonade"
     }
+}
 
-    fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_LEMONADE_BIN")
-    }
-
+impl Launch for LemonadeCliAdapter {
     fn default_binary(&self) -> &str {
         "lemonade"
+    }
+}
+
+impl VendorCliAdapter for LemonadeCliAdapter {
+    fn binary_env_var(&self) -> Option<&str> {
+        Some("FL_WIRE_LEMONADE_BIN")
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
@@ -1205,20 +1185,28 @@ impl VendorCliAdapter for LemonadeCliAdapter {
     }
 }
 
+impl Session for LemonadeCliAdapter {}
+
+impl Screen for LemonadeCliAdapter {}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OllamaCliAdapter;
 
-impl VendorCliAdapter for OllamaCliAdapter {
-    fn vendor_id(&self) -> &str {
+impl Adapter for OllamaCliAdapter {
+    fn vendor_id(&self) -> &'static str {
         "ollama"
     }
+}
 
-    fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_OLLAMA_BIN")
-    }
-
+impl Launch for OllamaCliAdapter {
     fn default_binary(&self) -> &str {
         "ollama"
+    }
+}
+
+impl VendorCliAdapter for OllamaCliAdapter {
+    fn binary_env_var(&self) -> Option<&str> {
+        Some("FL_WIRE_OLLAMA_BIN")
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
@@ -1263,6 +1251,10 @@ impl VendorCliAdapter for OllamaCliAdapter {
         })
     }
 }
+
+impl Session for OllamaCliAdapter {}
+
+impl Screen for OllamaCliAdapter {}
 
 // ---------------------------------------------------------------------------
 // HostVendorAdapterRegistry

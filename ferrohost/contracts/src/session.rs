@@ -1,12 +1,14 @@
-//! Session data: the post-compaction transcript summary and the teardown (`archive`) target and
-//! outcome.
+//! The `Session` contract and its data: the post-compaction transcript summary and the teardown
+//! (`archive`) target and outcome.
 //!
-//! Moved from `fl_core::vendor_adapter` (#635), which re-exports them.
+//! The data types moved from `fl_core::vendor_adapter` (#635), which re-exports them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::adapter::Adapter;
+use crate::error::VendorAdapterError;
 use crate::identity::AdapterIdentityBinding;
 
 /// Post-compaction transcript inspection summary for `--resume` eligibility and diagnostics.
@@ -45,4 +47,72 @@ pub enum TeardownOutcome {
     Completed,
     AlreadyAbsent,
     Unsupported { reason: String },
+}
+
+/// The `Session` contract: transcript lookup, repair and inspection, and session teardown.
+///
+/// Both FerroLoop launch tiers implement it (#635); the Hub asks the host tier first. Every
+/// method has an `Unsupported` default, so an adapter implements only what its vendor supports.
+pub trait Session: Adapter {
+    /// Locate the active session transcript file for `vendor_session_id` under `home_dir`
+    /// (excluding archived transcripts; never scanning by newest `mtime`).
+    fn find_active_session_transcript_path(
+        &self,
+        _home_dir: &Path,
+        _vendor_session_id: &str,
+    ) -> Result<Option<PathBuf>, VendorAdapterError> {
+        Err(VendorAdapterError::Unsupported {
+            vendor: self.vendor_id().to_string(),
+            operation: "find_active_session_transcript_path".to_string(),
+            reason: format!(
+                "vendor `{}` does not support active session transcript lookup",
+                self.vendor_id()
+            ),
+        })
+    }
+
+    /// Inspect the final non-empty line of a session transcript file and truncate any torn
+    /// trailing write back to the last complete valid record (`0` when already valid or empty).
+    fn repair_session_transcript_tail(
+        &self,
+        _transcript_path: &Path,
+    ) -> Result<usize, VendorAdapterError> {
+        Err(VendorAdapterError::Unsupported {
+            vendor: self.vendor_id().to_string(),
+            operation: "repair_session_transcript_tail".to_string(),
+            reason: format!(
+                "vendor `{}` does not support session transcript tail repair",
+                self.vendor_id()
+            ),
+        })
+    }
+
+    /// Estimate post-compaction active context tokens, conversational byte volume, latest
+    /// model ID, normalized turn count, and persisted bridge session identity from a transcript.
+    fn estimate_post_compaction_context(
+        &self,
+        _transcript_path: &Path,
+    ) -> Result<PostCompactionContext, VendorAdapterError> {
+        Err(VendorAdapterError::Unsupported {
+            vendor: self.vendor_id().to_string(),
+            operation: "estimate_post_compaction_context".to_string(),
+            reason: format!(
+                "vendor `{}` does not support post-compaction context estimation",
+                self.vendor_id()
+            ),
+        })
+    }
+
+    /// Archive the vendor session identified by `target.vendor_session_id` using the vendor's
+    /// native control protocol (for example `thread/archive` on Codex).
+    fn archive(&self, _target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
+        Err(VendorAdapterError::Unsupported {
+            vendor: self.vendor_id().to_string(),
+            operation: "archive".to_string(),
+            reason: format!(
+                "vendor `{}` does not support session archive",
+                self.vendor_id()
+            ),
+        })
+    }
 }
