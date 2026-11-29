@@ -226,11 +226,12 @@ fn workspace() -> PresetRow {
     }
 }
 
-/// The `workspace` preset of a vendor whose automatic reviewer approves each action at `auto`.
+/// The `workspace` preset of a vendor whose automatic reviewer approves each action at `auto`
+/// and whose web allow opens the sandbox network.
 fn reviewed_workspace() -> PresetRow {
     PresetRow {
         description: "Makes changes in the project and can use the web; an automatic reviewer \
-                      approves each action."
+                      approves each action. Commands can reach any host on the network."
             .into(),
         ..workspace()
     }
@@ -298,7 +299,9 @@ fn permission_presets_are_the_owner_presets_that_compile() {
     assert_eq!(presets("claude"), all);
     assert_eq!(presets("grok"), all);
     // No `ask` posture. `workspace` leaves protected paths writable, which Codex cannot block.
-    // Codex does not gate MCP tool calls, so every rule-set preset says so.
+    // Its web allow opens the sandbox network (`network_access=true`), so the text says that
+    // commands can reach any host ("Open the network", owner decision 2026-11-29). Codex does
+    // not gate MCP tool calls, so every rule-set preset says so.
     assert_eq!(
         presets("codex"),
         [
@@ -309,7 +312,8 @@ fn permission_presets_are_the_owner_presets_that_compile() {
     );
     // No `plan` posture. The `workspace` rule set has the same gap as on Codex. Without a
     // verified workspace profile Muse does not grant the workspace-write allow, so `workspace`
-    // does not claim changes; its base text says the vendor's settings decide. `ask` has no rule
+    // does not claim changes; its base text says the vendor's settings decide. Its web allow
+    // opens the sandbox network (`--sandbox-network enabled`), as on Codex. `ask` has no rule
     // set; the vendor default profile governs its ask posture (not exact), so it says so.
     assert_eq!(
         presets("muse"),
@@ -320,8 +324,8 @@ fn permission_presets_are_the_owner_presets_that_compile() {
             },
             with_protected_gap(PresetRow {
                 description: "Works in the project and can use the web; an automatic reviewer \
-                              approves each action. The vendor's own settings decide which \
-                              changes it can make."
+                              approves each action. Commands can reach any host on the network. \
+                              The vendor's own settings decide which changes it can make."
                     .into(),
                 ..workspace()
             }),

@@ -182,6 +182,11 @@ fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
         AutoApproval::VendorReviewer => "; an automatic reviewer approves each action.",
         AutoApproval::AskHuman => "; asks you when the vendor wants approval.",
     };
+    let network = if grants.web && grants.open_network {
+        OPEN_NETWORK_SENTENCE
+    } else {
+        ""
+    };
     let settings = match (grants.writes, auto_approval) {
         (true, _) => "",
         (false, AutoApproval::Native) => {
@@ -189,7 +194,34 @@ fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
         }
         (false, _) => " The vendor's own settings decide which changes it can make.",
     };
-    format!("{subject}{web}{approval}{settings}")
+    format!("{subject}{web}{approval}{network}{settings}")
+}
+
+/// What the `auto` description adds when the plan grants the web by opening the sandbox
+/// network ([`opens_sandbox_network`]) rather than through web tools only ("Open the network",
+/// owner decision 2026-11-29).
+const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network.";
+
+/// The native forms of a web allow that open the sandbox network to every host for commands,
+/// as the compiler records them on the allow's receipt lines: Codex's workspace-write sandbox
+/// setting and Muse's network mode. The plan has no typed field for this (a receipt line
+/// keeps no surface), so the native form is the narrowest signal the plan carries; a web allow
+/// whose native forms are tool rules (`WebFetch`, `WebSearch`) is scoped to those tools.
+const SANDBOX_NETWORK_FORMS: [&str; 2] = ["network_access=true", "--sandbox-network enabled"];
+
+/// Whether `plan` grants the web by opening the sandbox network: an exact rule allow of
+/// `network_web` whose native form is one of [`SANDBOX_NETWORK_FORMS`].
+fn opens_sandbox_network(plan: &CompiledPlan) -> bool {
+    plan.receipts.iter().any(|line| {
+        line.subject == ReceiptSubject::Capability(Capability::NetworkWeb)
+            && line.origin == Origin::Rule
+            && line.effect == Some(Effect::Allow)
+            && line.class == ReceiptClass::Exact
+            && line
+                .native
+                .iter()
+                .any(|form| SANDBOX_NETWORK_FORMS.contains(&form.as_str()))
+    })
 }
 
 /// What a compiled plan grants exactly ([`grants_exactly`]) of the allows that the preset
@@ -200,6 +232,8 @@ struct Grants {
     writes: bool,
     /// The rule allow of `network_web`.
     web: bool,
+    /// The web allow opens the sandbox network for commands ([`opens_sandbox_network`]).
+    open_network: bool,
 }
 
 /// Whether a vendor can launch a preset's posture, sandbox and rule set, and what the preset's
@@ -446,6 +480,7 @@ fn grants_of(plan: &CompiledPlan) -> Grants {
     Grants {
         writes: grants_exactly(plan, Capability::FsWriteWorkspace),
         web: grants_exactly(plan, Capability::NetworkWeb),
+        open_network: opens_sandbox_network(plan),
     }
 }
 
@@ -1403,6 +1438,7 @@ mod tests {
     const GRANTED: Grants = Grants {
         writes: true,
         web: true,
+        open_network: false,
     };
 
     /// A kept preset with at most one note, no acknowledgement and every claimed allow granted.
@@ -1588,7 +1624,11 @@ mod tests {
             let fit = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered {
                 notes: vec![ungranted_allow_note(Capability::FsWriteWorkspace)],
                 unenforced_defaults: UnenforcedDefaults::Refuse,
-                grants: Grants { writes, web },
+                grants: Grants {
+                    writes,
+                    web,
+                    open_network: false,
+                },
             };
             presets_from(&modes, auto_approval, fit)[0]
                 .description
@@ -1651,6 +1691,38 @@ mod tests {
             "Works in the project; asks you when the vendor wants approval. The vendor's own \
              settings decide which changes it can make."
         );
+        // A web allow that opens the sandbox network: commands can reach any host. Without the
+        // web grant the sentence is never added.
+        let describe_open = |auto_approval, writes, web| {
+            let fit = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered {
+                notes: Vec::new(),
+                unenforced_defaults: UnenforcedDefaults::Refuse,
+                grants: Grants {
+                    writes,
+                    web,
+                    open_network: true,
+                },
+            };
+            presets_from(&modes, auto_approval, fit)[0]
+                .description
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(
+            describe_open(AutoApproval::Native, true, true),
+            "Makes changes in the project and can use the web without asking. Commands can reach \
+             any host on the network."
+        );
+        assert_eq!(
+            describe_open(AutoApproval::VendorReviewer, false, true),
+            "Works in the project and can use the web; an automatic reviewer approves each \
+             action. Commands can reach any host on the network. The vendor's own settings \
+             decide which changes it can make."
+        );
+        assert_eq!(
+            describe_open(AutoApproval::AskHuman, true, false),
+            "Makes changes in the project; asks you when the vendor wants approval."
+        );
         // Each vendor's `auto` preset, when offered, starts with its default auto-approval's
         // text for what its plan grants (notes follow it).
         for vendor in Vendor::ALL {
@@ -1682,7 +1754,8 @@ mod tests {
         let web_note = ungranted_allow_note(Capability::NetworkWeb);
         let write_claim = "Makes changes in the project";
         let write_note = ungranted_allow_note(Capability::FsWriteWorkspace);
-        let (mut web, mut writes) = ((0, 0), (0, 0));
+        let network_claim = "Commands can reach any host on the network.";
+        let (mut web, mut writes, mut network) = ((0, 0), (0, 0), (0, 0));
         for vendor in Vendor::ALL {
             let Some(preset) = default_presets(vendor)
                 .into_iter()
@@ -1695,6 +1768,28 @@ mod tests {
                 compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
             let description = preset.description.unwrap();
             let ungranted = ungranted_allows(&plan);
+            // A web grant that opens the sandbox network says that commands can reach any
+            // host; one scoped to web tools (or no web grant) does not.
+            if grants_exactly(&plan, Capability::NetworkWeb) {
+                if opens_sandbox_network(&plan) {
+                    network.0 += 1;
+                    assert!(
+                        description.contains(network_claim),
+                        "{vendor:?}: {description}"
+                    );
+                } else {
+                    network.1 += 1;
+                    assert!(
+                        !description.contains(network_claim),
+                        "{vendor:?}: {description}"
+                    );
+                }
+            } else {
+                assert!(
+                    !description.contains(network_claim),
+                    "{vendor:?}: {description}"
+                );
+            }
             if grants_exactly(&plan, Capability::NetworkWeb) {
                 web.0 += 1;
                 assert!(description.contains(web_claim), "{vendor:?}: {description}");
@@ -1740,9 +1835,11 @@ mod tests {
         }
         // Both cases occur today. The web: Claude, Grok, Codex and Muse grant it; Antigravity
         // has no web grammar. Workspace writes: all but Muse, which has no verified workspace
-        // profile, grant them.
+        // profile, grant them. Of the web grants, Codex and Muse open the sandbox network and
+        // Claude and Grok scope it to their web tools.
         assert_eq!(web, (4, 1));
         assert_eq!(writes, (4, 1));
+        assert_eq!(network, (2, 2));
     }
 
     /// "Really ask" (owner decision, 2026-11-29): the `ask` preset carries no rule set, and its
@@ -2156,7 +2253,8 @@ mod tests {
                     vec![ungranted_allow_note(Capability::NetworkWeb)],
                     Grants {
                         writes: true,
-                        web: false
+                        web: false,
+                        open_network: false
                     }
                 ),
                 "{class:?}"

@@ -346,7 +346,12 @@ the workspace-write allow; otherwise it says "Works in the project" and adds "Th
 settings decide which changes it can make" (with "without asking" when nobody reviews), and the
 workspace-write note is left out because it would repeat that. It says that it can use the web
 only when the plan grants the web allow; otherwise it makes no web claim and has the web note
-above. Ask before changes says "Asks before each change or command." Its plan grants no allow.
+above. When the web allow opens the sandbox network rather than only web tools, it adds
+"Commands can reach any host on the network." ("Open the network", owner decision of
+2026-11-29). The plan has no typed field for this, since a receipt line does not keep its
+surface, so the adapter reads the native form on the web allow's exact receipt lines:
+`network_access=true` (Codex, workspace-write sandbox) and `--sandbox-network enabled` (Muse)
+open the sandbox network; `WebFetch` and `WebSearch` tool rules (Claude, Grok) do not. Ask before changes says "Asks before each change or command." Its plan grants no allow.
 When the compiled plan does not pin the `ask` posture exactly (a posture receipt line is not
 exact), it adds "The vendor's own settings may let some actions run without asking." When the
 default preset is not kept, the first kept preset with the vendor's default posture becomes the
@@ -362,8 +367,8 @@ Today the presets are:
 | --- | --- | --- |
 | Claude | all four (default: Work in the project) | |
 | Grok | all four (default: Work in the project) | |
-| Codex | Read only (notes ungated MCP tool calls); Work in the project (default, acknowledged, notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
-| Muse | Ask before changes (notes that the vendor's own settings may let some actions run without asking: the vendor default profile governs, which the plan does not pin); Work in the project (default, acknowledged; workspace writes not granted, so the base text says "Works in the project" and that the vendor's settings decide the changes); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
+| Codex | Read only (notes ungated MCP tool calls); Work in the project (default, acknowledged; says commands can reach any host on the network; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
+| Muse | Ask before changes (notes that the vendor's own settings may let some actions run without asking: the vendor default profile governs, which the plan does not pin); Work in the project (default, acknowledged; says commands can reach any host on the network; workspace writes not granted, so the base text says "Works in the project" and that the vendor's settings decide the changes); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
 | Antigravity | Work in the project (default, acknowledged; no web claim: Antigravity has no web grammar, so the web allow is not granted and the note says so; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture. Read only: the `read-only` rules deny workspace writes, which Antigravity has no native deny for; the compiler refuses it outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so it never reaches the acknowledgement |
 | `local` | none | no permission compiler, so no rule set can apply |
 
@@ -374,8 +379,10 @@ offer Work in the project; it is no longer advanced only. It does not grant the 
 though: its Work in the project reads "Makes changes in the project without asking." with the
 protected-path, web and MCP notes. Muse does not grant the workspace-write allow without a
 verified workspace profile. Its Work in the project reads "Works in the project and can use the
-web; an automatic reviewer approves each action. The vendor's own settings decide which changes
-it can make." with the protected-path note. Its Ask before changes reads "Asks before each
+web; an automatic reviewer approves each action. Commands can reach any host on the network. The
+vendor's own settings decide which changes it can make." with the protected-path note. Codex's
+Work in the project reads "Makes changes in the project and can use the web; an automatic reviewer approves each
+action. Commands can reach any host on the network." with the protected-path and MCP notes. Its Ask before changes reads "Asks before each
 change or command. The vendor's own settings may let some actions run without asking."
 
 `VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
