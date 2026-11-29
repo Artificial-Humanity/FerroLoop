@@ -1,7 +1,7 @@
 //! Helpers that the vendor `Catalog` implementations share (#635, FerroHost phase 2): the
 //! permission postures a vendor's compiler accepts, reading vendor cache files under
 //! [`CatalogContext::home`] (one file, or the JSON files of one directory), and logging what a
-//! cache parser left out.
+//! cache parser or the local live probe left out.
 
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::{File, Metadata, OpenOptions};
@@ -88,62 +88,154 @@ pub(crate) fn cache_provenance(
     }
 }
 
-/// One line for the Hub log that counts what a cache parser left out or changed, or `None` for a
-/// clean parse. Only counts: never a model id, a file name or file content. Rows that the vendor
-/// or an owner rule hides ([`ParseReport::hidden_rows`]) are intended and are not counted.
+/// Where a [`ParseReport`] came from. It sets the subject of the log line and how the counts are
+/// worded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReportSource {
+    /// A parser of vendor cache files (Codex, Grok, Muse). The line says "the cache parser" and
+    /// keeps its plural count nouns for every count ("1 skipped rows"), as it did before.
+    CacheFile,
+    /// The live probe of the local engines (`local`). The line says "the live probe" and uses
+    /// the singular for a count of 1 ("1 engine", "2 engines").
+    LiveProbe,
+}
+
+impl ReportSource {
+    /// The subject of the line that counts what was left out or changed.
+    fn subject(self) -> &'static str {
+        match self {
+            Self::CacheFile => "the cache parser",
+            Self::LiveProbe => "the live probe",
+        }
+    }
+
+    /// The line that says the source is clean again.
+    fn clean_again(self) -> &'static str {
+        match self {
+            Self::CacheFile => "the cache parse is clean again",
+            Self::LiveProbe => "the live probe is clean again",
+        }
+    }
+}
+
+/// [`report_summary_from`] for a cache parser ([`ReportSource::CacheFile`]).
+#[cfg(test)]
 pub(crate) fn report_summary(report: &ParseReport) -> Option<String> {
+    report_summary_from(report, ReportSource::CacheFile)
+}
+
+/// One line for the Hub log that counts what a parser or probe left out or changed, or `None`
+/// for a clean result. Only counts: never a model id, a file name or file content. Rows that the
+/// vendor or an owner rule hides ([`ParseReport::hidden_rows`]) are intended and are not counted.
+/// `source` sets the wording of the count nouns (see [`ReportSource`]).
+pub(crate) fn report_summary_from(report: &ParseReport, source: ReportSource) -> Option<String> {
     let counts = [
         (
             report.skipped_files.len() + report.unread_files,
+            "skipped file",
             "skipped files",
         ),
-        (report.refused_files, "refused links or special files"),
-        (report.skipped_rows.len(), "skipped rows"),
-        (report.skipped_efforts, "skipped efforts"),
-        (report.unlisted_default_efforts, "unlisted default efforts"),
-        (report.invalid_context_windows, "invalid context windows"),
-        (report.extra_default_models, "extra default models"),
-        (report.truncated_labels, "truncated labels"),
+        (
+            report.refused_files,
+            "refused link or special file",
+            "refused links or special files",
+        ),
+        (report.skipped_rows.len(), "skipped row", "skipped rows"),
+        (report.skipped_efforts, "skipped effort", "skipped efforts"),
+        (
+            report.unlisted_default_efforts,
+            "unlisted default effort",
+            "unlisted default efforts",
+        ),
+        (
+            report.invalid_context_windows,
+            "invalid context window",
+            "invalid context windows",
+        ),
+        (
+            report.extra_default_models,
+            "extra default model",
+            "extra default models",
+        ),
+        (
+            report.truncated_labels,
+            "truncated label",
+            "truncated labels",
+        ),
         (
             report.control_character_labels,
+            "label with control characters",
             "labels with control characters",
         ),
-        (report.truncated_windows, "truncated context windows"),
-        (report.truncated_models, "truncated models"),
+        (
+            report.truncated_windows,
+            "truncated context window",
+            "truncated context windows",
+        ),
+        (
+            report.truncated_models,
+            "truncated model",
+            "truncated models",
+        ),
         (
             usize::from(report.invalid_fetched_at),
+            "invalid fetch time",
             "invalid fetch times",
         ),
-        (report.failed_engines, "engines without a usable answer"),
+        (
+            report.failed_engines,
+            "engine without a usable answer",
+            "engines without a usable answer",
+        ),
     ];
     let parts: Vec<String> = counts
         .iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, what)| format!("{count} {what}"))
+        .filter(|(count, _, _)| *count > 0)
+        .map(|&(count, one, many)| {
+            let what = if count == 1 && source == ReportSource::LiveProbe {
+                one
+            } else {
+                many
+            };
+            format!("{count} {what}")
+        })
         .collect();
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-/// Write [`report_summary`] to standard error (the Hub log, as the Hub's own catalog messages)
-/// when it differs from the last summary logged for `vendor`. The adapter calls this once for
-/// each `catalog()` call, and the Hub calls `catalog()` again about every 30 s, so a fault that
-/// stays in the cache is logged once, not on each read. When a vendor's parse is clean again
-/// after a logged fault, one line says so. A first clean parse logs nothing.
-pub(crate) fn log_parse_report(vendor: &str, report: &ParseReport) {
+/// Write [`report_summary_from`] to standard error (the Hub log, as the Hub's own catalog
+/// messages) when it differs from the last summary logged for `vendor`. The adapter calls this
+/// once for each `catalog()` call, and the Hub calls `catalog()` again about every 30 s, so a
+/// fault that stays in the cache (or in the engines' answers) is logged once, not on each read.
+/// When a vendor's result is clean again after a logged fault, one line says so. A first clean
+/// result logs nothing. `source` sets the subject of the line (see [`ReportSource`]).
+pub(crate) fn log_parse_report(vendor: &str, report: &ParseReport, source: ReportSource) {
     /// The last summary logged for each vendor whose last parse was not clean. A vendor with a
     /// clean last parse has no entry.
     static LAST_LOGGED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
-    if let Some(line) = parse_report_log_line(&LAST_LOGGED, vendor, report_summary(report)) {
+    let summary = report_summary_from(report, source);
+    if let Some(line) = parse_report_log_line_from(&LAST_LOGGED, vendor, source, summary) {
         eprintln!("{line}");
     }
 }
 
-/// The log line for `summary` (see [`report_summary`]) of `vendor`, or `None` when it repeats
-/// what `last` says was logged before. Updates `last`. A poisoned lock is used as it is: the map
-/// holds only strings, so a panic while it was held cannot leave it half-written.
+/// [`parse_report_log_line_from`] for a cache parser ([`ReportSource::CacheFile`]).
+#[cfg(test)]
 pub(crate) fn parse_report_log_line(
     last: &Mutex<BTreeMap<String, String>>,
     vendor: &str,
+    summary: Option<String>,
+) -> Option<String> {
+    parse_report_log_line_from(last, vendor, ReportSource::CacheFile, summary)
+}
+
+/// The log line for `summary` (see [`report_summary_from`]) of `vendor` from `source`, or `None`
+/// when it repeats what `last` says was logged before. Updates `last`. A poisoned lock is used as
+/// it is: the map holds only strings, so a panic while it was held cannot leave it half-written.
+pub(crate) fn parse_report_log_line_from(
+    last: &Mutex<BTreeMap<String, String>>,
+    vendor: &str,
+    source: ReportSource,
     summary: Option<String>,
 ) -> Option<String> {
     let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
@@ -153,15 +245,17 @@ pub(crate) fn parse_report_log_line(
                 return None;
             }
             let line = format!(
-                "fl-vendor-adapters: catalog of vendor `{vendor}`: the cache parser left out or \
-                 changed entries: {summary}"
+                "fl-vendor-adapters: catalog of vendor `{vendor}`: {} left out or changed \
+                 entries: {summary}",
+                source.subject()
             );
             last.insert(vendor.to_owned(), summary);
             Some(line)
         }
         None => last.remove(vendor).map(|_| {
             format!(
-                "fl-vendor-adapters: catalog of vendor `{vendor}`: the cache parse is clean again"
+                "fl-vendor-adapters: catalog of vendor `{vendor}`: {}",
+                source.clean_again()
             )
         }),
     }
@@ -1501,6 +1595,87 @@ mod tests {
         assert_eq!(parse_report_log_line(&last, "v", None), None);
         // The same fault after a clean parse is logged again.
         assert!(parse_report_log_line(&last, "v", two()).is_some());
+    }
+
+    /// The live probe's line names the probe, not the cache parser, and its counts use the
+    /// singular for 1. A cache parser keeps its plural nouns.
+    #[test]
+    fn live_probe_lines_name_the_probe_and_use_the_singular() {
+        use crate::catalog_parse::ParseReport;
+        let one = ParseReport {
+            failed_engines: 1,
+            ..ParseReport::default()
+        };
+        let two = ParseReport {
+            failed_engines: 2,
+            ..ParseReport::default()
+        };
+        let live = |report: &ParseReport| report_summary_from(report, ReportSource::LiveProbe);
+        assert_eq!(
+            live(&one).as_deref(),
+            Some("1 engine without a usable answer")
+        );
+        assert_eq!(
+            live(&two).as_deref(),
+            Some("2 engines without a usable answer")
+        );
+        assert_eq!(
+            report_summary(&one).as_deref(),
+            Some("1 engines without a usable answer")
+        );
+        // Every count noun has a singular for the live probe.
+        let all_one = ParseReport {
+            unread_files: 1,
+            refused_files: 1,
+            skipped_efforts: 1,
+            unlisted_default_efforts: 1,
+            invalid_context_windows: 1,
+            extra_default_models: 1,
+            truncated_labels: 1,
+            control_character_labels: 1,
+            truncated_windows: 1,
+            truncated_models: 1,
+            invalid_fetched_at: true,
+            failed_engines: 1,
+            ..ParseReport::default()
+        };
+        assert_eq!(
+            live(&all_one).unwrap(),
+            "1 skipped file, 1 refused link or special file, 1 skipped effort, \
+             1 unlisted default effort, 1 invalid context window, 1 extra default model, \
+             1 truncated label, 1 label with control characters, 1 truncated context window, \
+             1 truncated model, 1 invalid fetch time, 1 engine without a usable answer"
+        );
+        let all_two = ParseReport {
+            unread_files: 2,
+            refused_files: 2,
+            skipped_efforts: 2,
+            unlisted_default_efforts: 2,
+            invalid_context_windows: 2,
+            extra_default_models: 2,
+            truncated_labels: 2,
+            control_character_labels: 2,
+            truncated_windows: 2,
+            truncated_models: 2,
+            failed_engines: 2,
+            ..ParseReport::default()
+        };
+        assert_eq!(live(&all_two), report_summary(&all_two));
+
+        let last = Mutex::new(BTreeMap::new());
+        let line =
+            |summary| parse_report_log_line_from(&last, "local", ReportSource::LiveProbe, summary);
+        assert_eq!(
+            line(live(&one)).unwrap(),
+            "fl-vendor-adapters: catalog of vendor `local`: the live probe left out or changed \
+             entries: 1 engine without a usable answer"
+        );
+        assert_eq!(line(live(&one)), None);
+        assert_eq!(
+            line(None).unwrap(),
+            "fl-vendor-adapters: catalog of vendor `local`: the live probe is clean again"
+        );
+        assert_eq!(line(None), None);
     }
 
     /// A lock poisoned by a panic elsewhere is still used.

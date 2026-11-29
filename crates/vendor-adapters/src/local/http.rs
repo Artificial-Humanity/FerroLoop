@@ -171,8 +171,10 @@ pub(super) fn get(url: &str, timeout: Duration) -> Result<Vec<u8>, FetchError> {
 /// ureq's default name resolver, except that a failed lookup is always
 /// [`ureq::Error::HostNotFound`]. The default resolver gives the system lookup error as
 /// `Error::Io`, which cannot be told apart from a socket error; this resolver is the only place
-/// that knows the error came from the lookup. A lookup that does not finish in time stays a
-/// timeout.
+/// that knows the error came from the lookup. So any lookup error counts as "not running",
+/// also a temporary one that comes back fast (for example `EAI_AGAIN`, "try again", when no
+/// DNS server answers). A lookup that does not finish in time stays a timeout, and a timeout
+/// counts as a failure.
 #[derive(Debug)]
 struct LookupResolver<R = DefaultResolver>(R);
 

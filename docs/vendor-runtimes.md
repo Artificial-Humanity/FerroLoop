@@ -217,12 +217,15 @@ Notes about the adapters:
     An answer of more than 1 MiB is an error.
   * Not running is different from not answering. An engine is not running only when the
     network says "no": the connection is refused, the host or network is unreachable, or the
-    host name does not resolve. The adapter leaves that engine out. An engine that accepts the
+    host name does not resolve. Any name lookup error counts as "not running", also a
+    temporary error that comes back fast (for example `EAI_AGAIN` when no DNS server answers).
+    The adapter leaves that engine out. An engine that accepts the
     connection and then does not answer in 500 ms, or that breaks the connection, has failed.
     A connect or name lookup that does not finish in time also counts as a failure, because
     ureq does not tell which step timed out. When at least one engine answers (also with no
     models), the catalog is a `live` list of its models, and the Hub log counts the engines
-    that failed. When every engine is not running, the catalog is an empty `live` list.
+    that failed, for example "the live probe left out or changed entries: 1 engine without a
+    usable answer". When no engine fails again, one line says "the live probe is clean again". When every engine is not running, the catalog is an empty `live` list.
     FerroDeck then shows that no local model is running. When no engine answers and one has
     failed, the call is an error, so the Hub serves the last good answer (or the built-in
     list) as stale, with the error.

@@ -77,7 +77,7 @@ use fl_core::vendor_adapter::{
 };
 use serde_json::Value;
 
-use crate::catalog_common::log_parse_report;
+use crate::catalog_common::{ReportSource, log_parse_report};
 use crate::catalog_parse::{ModelList, ParseError, ParseReport, SkipReason, SkippedRow, row_id};
 use http::{BaseUrl, FetchError};
 
@@ -359,7 +359,7 @@ impl Catalog for LocalCatalogAdapter {
 
     fn catalog(&self, cx: &CatalogContext<'_>) -> Result<VendorCatalog, VendorAdapterError> {
         let (catalog, report) = Self::assemble(probe(cx)?)?;
-        log_parse_report(VENDOR, &report);
+        log_parse_report(VENDOR, &report, ReportSource::LiveProbe);
         Ok(catalog)
     }
 

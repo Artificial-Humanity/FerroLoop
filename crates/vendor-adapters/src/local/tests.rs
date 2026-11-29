@@ -287,8 +287,12 @@ fn a_slow_engine_is_cut_off_and_counted() {
     assert_eq!(catalog.models_source.source, CatalogSource::Live);
     assert_eq!(report.failed_engines, 1);
     assert_eq!(
-        crate::catalog_common::report_summary(&report).as_deref(),
-        Some("1 engines without a usable answer")
+        crate::catalog_common::report_summary_from(
+            &report,
+            crate::catalog_common::ReportSource::LiveProbe
+        )
+        .as_deref(),
+        Some("1 engine without a usable answer")
     );
 }
 

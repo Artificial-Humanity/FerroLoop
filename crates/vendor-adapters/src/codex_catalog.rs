@@ -47,7 +47,7 @@ use fl_core::vendor_adapter::{
 use serde_json::Value;
 
 use crate::catalog_common::{
-    cache_provenance, log_parse_report, permission_modes_for, read_cache_file,
+    ReportSource, cache_provenance, log_parse_report, permission_modes_for, read_cache_file,
 };
 use crate::catalog_parse::{
     ModelList, ParseError, ParseReport, ParsedCatalog, SkipReason, SkippedRow, context_window,
@@ -133,7 +133,7 @@ impl Catalog for CodexCatalogAdapter {
                 ParseError::WrongShape(_) => "has the wrong shape",
             })
         })?;
-        log_parse_report(vendor, &parsed.report);
+        log_parse_report(vendor, &parsed.report, ReportSource::CacheFile);
         if parsed.models.is_empty() {
             return Ok(self.built_in());
         }
