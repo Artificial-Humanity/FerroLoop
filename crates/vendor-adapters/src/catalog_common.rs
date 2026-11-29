@@ -109,7 +109,8 @@ struct PresetSpec {
     is_default: bool,
 }
 
-/// The owner's presets in display order.
+/// The owner's presets in display order. "Work in the project" allows the web, as the default
+/// spin-up does (owner decision, 2026-11-29); "Ask before changes" keeps it blocked.
 const PRESETS: [PresetSpec; 4] = [
     PresetSpec {
         id: "read-only",
@@ -134,10 +135,10 @@ const PRESETS: [PresetSpec; 4] = [
     PresetSpec {
         id: "workspace",
         label: "Work in the project",
-        description: "Makes changes in the project without asking.",
+        description: "Makes changes in the project and can use the web without asking.",
         posture: Posture::Auto,
         sandbox: SandboxChoice::VendorDefault,
-        rules: Some(RulePreset::Workspace),
+        rules: Some(RulePreset::WorkspaceWeb),
         requires_confirmation: false,
         is_default: true,
     },
@@ -157,12 +158,14 @@ const PRESETS: [PresetSpec; 4] = [
 /// nobody ([`AutoApproval::Native`]), the vendor's automatic reviewer, or the user.
 fn auto_description(auto_approval: AutoApproval) -> &'static str {
     match auto_approval {
-        AutoApproval::Native => "Makes changes in the project without asking.",
+        AutoApproval::Native => "Makes changes in the project and can use the web without asking.",
         AutoApproval::VendorReviewer => {
-            "Makes changes in the project; an automatic reviewer approves each action."
+            "Makes changes in the project and can use the web; an automatic reviewer approves \
+             each action."
         }
         AutoApproval::AskHuman => {
-            "Makes changes in the project; asks you when the vendor wants approval."
+            "Makes changes in the project and can use the web; asks you when the vendor wants \
+             approval."
         }
     }
 }
@@ -1274,8 +1277,8 @@ mod tests {
             ]
         );
         // The owner's rule sets (#668): the everyday presets keep the vendor's sandbox and carry
-        // a rule set; full access turns the sandbox off, keeps the vendor's default rules and
-        // asks for confirmation.
+        // a rule set (`workspace` allows the web, `ask` blocks it); full access turns the sandbox
+        // off, keeps the vendor's default rules and asks for confirmation.
         assert_eq!(
             presets
                 .iter()
@@ -1297,7 +1300,7 @@ mod tests {
                 (
                     Posture::Auto,
                     SandboxChoice::VendorDefault,
-                    Some(RulePreset::Workspace),
+                    Some(RulePreset::WorkspaceWeb),
                     false
                 ),
                 (Posture::Bypass, SandboxChoice::Off, None, true),
@@ -1347,16 +1350,34 @@ mod tests {
             [("read-only", false), ("ask", false), ("workspace", true)]
         );
         // The vendor refuses a rule set: every preset that carries it is left out.
-        let refuse_workspace = |_: Posture, _: SandboxChoice, rules: Option<RulePreset>| {
-            if rules == Some(RulePreset::Workspace) {
-                PresetFit::Refused
-            } else {
-                offered(None)
+        let refuse_rules = |refused: RulePreset| {
+            move |_: Posture, _: SandboxChoice, rules: Option<RulePreset>| {
+                if rules == Some(refused) {
+                    PresetFit::Refused
+                } else {
+                    offered(None)
+                }
             }
         };
         assert_eq!(
-            ids_and_defaults(&presets_from(&all, AutoApproval::Native, refuse_workspace)),
-            [("read-only", false), ("full-access", false)]
+            ids_and_defaults(&presets_from(
+                &all,
+                AutoApproval::Native,
+                refuse_rules(RulePreset::Workspace)
+            )),
+            [
+                ("read-only", false),
+                ("workspace", true),
+                ("full-access", false)
+            ]
+        );
+        assert_eq!(
+            ids_and_defaults(&presets_from(
+                &all,
+                AutoApproval::Native,
+                refuse_rules(RulePreset::WorkspaceWeb)
+            )),
+            [("read-only", false), ("ask", false), ("full-access", false)]
         );
         // A refused default preset moves the default to the first kept preset with the default
         // posture of the modes.
@@ -1397,7 +1418,7 @@ mod tests {
         assert_eq!(
             descriptions,
             [
-                "Makes changes in the project without asking. Note A.",
+                "Makes changes in the project and can use the web without asking. Note A.",
                 "No limits. Can change any file and run any command. Note B."
             ]
         );
@@ -1416,15 +1437,17 @@ mod tests {
         };
         assert_eq!(
             describe(AutoApproval::Native),
-            "Makes changes in the project without asking."
+            "Makes changes in the project and can use the web without asking."
         );
         assert_eq!(
             describe(AutoApproval::VendorReviewer),
-            "Makes changes in the project; an automatic reviewer approves each action."
+            "Makes changes in the project and can use the web; an automatic reviewer approves \
+             each action."
         );
         assert_eq!(
             describe(AutoApproval::AskHuman),
-            "Makes changes in the project; asks you when the vendor wants approval."
+            "Makes changes in the project and can use the web; asks you when the vendor wants \
+             approval."
         );
         // Each vendor's `auto` preset, when offered, starts with its default auto-approval's
         // text (an acknowledged gap adds a note after it).
@@ -1564,23 +1587,21 @@ mod tests {
                 }
             }
         }
-        // The cases the owner named: Claude needs no acknowledgement for `workspace`; Codex and
-        // Muse accept the protected-path gap; Antigravity's missing native denies and Muse's
-        // `plan` posture stay refused even with the acknowledgement.
-        let workspace = |vendor| {
-            compile_preset(
-                vendor,
-                Posture::Auto,
-                SandboxChoice::VendorDefault,
-                Some(RulePreset::Workspace),
-            )
-            .map(|(plan, choice)| (acknowledged_denies(&plan).collect::<Vec<_>>(), choice))
+        // The cases the owner named: Claude needs no acknowledgement for `workspace`; Codex,
+        // Muse and Antigravity accept the protected-path gap (`workspace` allows the web, so
+        // Antigravity's missing web deny does not matter there); Antigravity's missing native
+        // denies (the web deny of the `Workspace` rule set, the write deny of `ReadOnly`) and
+        // Muse's `plan` posture stay refused even with the acknowledgement.
+        let compiled = |vendor, posture, rules| {
+            compile_preset(vendor, posture, SandboxChoice::VendorDefault, Some(rules))
+                .map(|(plan, choice)| (acknowledged_denies(&plan).collect::<Vec<_>>(), choice))
         };
+        let workspace = |vendor| compiled(vendor, Posture::Auto, RulePreset::WorkspaceWeb);
         assert_eq!(
             workspace(Vendor::Claude).unwrap(),
             (vec![], UnenforcedDefaults::Refuse)
         );
-        for vendor in [Vendor::Codex, Vendor::Muse] {
+        for vendor in [Vendor::Codex, Vendor::Muse, Vendor::Antigravity] {
             assert_eq!(
                 workspace(vendor).unwrap(),
                 (
@@ -1590,7 +1611,8 @@ mod tests {
                 "{vendor:?}"
             );
         }
-        assert!(workspace(Vendor::Antigravity).is_err());
+        assert!(compiled(Vendor::Antigravity, Posture::Auto, RulePreset::Workspace).is_err());
+        assert!(compiled(Vendor::Antigravity, Posture::Plan, RulePreset::ReadOnly).is_err());
         assert!(
             compile_preset(
                 Vendor::Muse,
@@ -1781,8 +1803,11 @@ mod tests {
             )),
             [("read-only", false), ("full-access", false)]
         );
-        // Antigravity keeps only full access today, so it offers no preset.
-        assert!(default_presets(Vendor::Antigravity).is_empty());
+        // Antigravity keeps `workspace` (it allows the web) beside full access, so it offers both.
+        assert_eq!(
+            ids_and_defaults(&default_presets(Vendor::Antigravity)),
+            [("workspace", true), ("full-access", false)]
+        );
     }
 
     /// An acknowledged preset carries the choice and its description names the gap after the
@@ -1804,8 +1829,8 @@ mod tests {
         assert_eq!(
             presets[0].description.as_deref(),
             Some(
-                "Makes changes in the project; an automatic reviewer approves each action. This \
-                 vendor cannot block writes to protected paths, such as .git."
+                "Makes changes in the project and can use the web; an automatic reviewer approves \
+                 each action. This vendor cannot block writes to protected paths, such as .git."
             )
         );
     }

@@ -213,10 +213,10 @@ fn workspace() -> PresetRow {
     PresetRow {
         id: "workspace".into(),
         label: "Work in the project".into(),
-        description: "Makes changes in the project without asking.".into(),
+        description: "Makes changes in the project and can use the web without asking.".into(),
         posture: Posture::Auto,
         sandbox: SandboxChoice::VendorDefault,
-        rules: Some(RulePreset::Workspace),
+        rules: Some(RulePreset::WorkspaceWeb),
         requires_confirmation: false,
         unenforced_defaults: UnenforcedDefaults::Refuse,
         is_default: true,
@@ -226,7 +226,8 @@ fn workspace() -> PresetRow {
 /// The `workspace` preset of a vendor whose automatic reviewer approves each action at `auto`.
 fn reviewed_workspace() -> PresetRow {
     PresetRow {
-        description: "Makes changes in the project; an automatic reviewer approves each action."
+        description: "Makes changes in the project and can use the web; an automatic reviewer \
+                      approves each action."
             .into(),
         ..workspace()
     }
@@ -273,7 +274,8 @@ fn full_access(sandbox_stays: bool) -> PresetRow {
 /// rule set its permission compiler accepts at launch (owner decisions on #668). A rule set
 /// that fails only on canonical defaults the vendor cannot enforce is offered with the
 /// acknowledgement and says so; any other refusal hides the preset, never offered without its
-/// rule set. When only full access would be left, no preset is offered.
+/// rule set. When only full access would be left, no preset is offered. `workspace` allows the
+/// web (owner decision, 2026-11-29); `ask` keeps it blocked.
 #[test]
 fn permission_presets_are_the_owner_presets_that_compile() {
     let all = vec![read_only(), ask(), workspace(), full_access(true)];
@@ -298,9 +300,16 @@ fn permission_presets_are_the_owner_presets_that_compile() {
             full_access(false)
         ]
     );
-    // Antigravity has no native deny for workspace writes or the web, so only full access
-    // compiles: advanced controls only.
-    assert_eq!(presets("antigravity"), []);
+    // No `ask` posture. Antigravity has no native deny for workspace writes, so `read-only` is
+    // hidden. `workspace` allows the web and names no deny, so it compiles once the
+    // protected-path default is acknowledged; Antigravity does not gate MCP tool calls either.
+    assert_eq!(
+        presets("antigravity"),
+        [
+            with_mcp_ungated(with_protected_gap(workspace())),
+            full_access(true)
+        ]
+    );
     // No permission compiler, so no rule set can apply: no presets.
     assert_eq!(presets("local"), []);
 }
