@@ -41,6 +41,8 @@ struct FakeVendor {
     built_in_panics: bool,
     /// `reads_vendor_files()` answer.
     reads_files: bool,
+    /// `reads_vendor_files()` panics.
+    reads_files_panics: bool,
     calls: AtomicUsize,
     seen: Mutex<Option<(Option<PathBuf>, Option<OsString>)>>,
 }
@@ -81,6 +83,7 @@ impl Catalog for FakeVendor {
     }
 
     fn reads_vendor_files(&self) -> bool {
+        assert!(!self.reads_files_panics, "fake reads_vendor_files panic");
         self.reads_files
     }
 }
@@ -98,6 +101,7 @@ fn fake(
         descriptor_panics: false,
         built_in_panics: false,
         reads_files: false,
+        reads_files_panics: false,
         calls: AtomicUsize::new(0),
         seen: Mutex::new(None),
     })
@@ -1418,4 +1422,125 @@ fn a_forced_refresh_that_joins_a_quiet_re_read_shows_its_failure() {
     assert_eq!(model_of(&served), "good");
     assert!(!served.stale);
     assert_eq!(served.failure, None);
+}
+
+#[test]
+fn a_hung_quiet_re_read_is_shown_as_a_timeout() {
+    let clock = Clock::new();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    // The re-read at 30 s hangs until the end of the test.
+    let (vendor, cache) = good_then(move |_| {
+        gate.lock().unwrap().recv().unwrap();
+        Err(transport_error())
+    });
+    let serve = |secs| {
+        cache
+            .serve(vendor.clone(), inputs(), clock.at(secs), false)
+            .unwrap()
+    };
+    assert!(!serve_idle(&cache, &vendor, clock.at(0)).stale);
+    let served = serve(30);
+    assert!(!served.stale);
+    assert_eq!(served.failure, None);
+    let stuck = cache.lock()["quillfast"]
+        .flight
+        .clone()
+        .expect("a background re-read in flight");
+    assert!(stuck.quiet_failure);
+    // Before the limit, the call in flight is not a failure.
+    let served = serve(59);
+    assert!(!served.stale);
+    assert_eq!(served.failure, None);
+    // At the limit the call is abandoned. The timeout is never quiet: it shows at once, also
+    // when the good answer has not expired.
+    for secs in [60, 61, 89] {
+        let served = serve(secs);
+        assert_eq!(model_of(&served), "good", "at {secs} s");
+        assert!(served.stale, "at {secs} s");
+        assert_eq!(served.failure.unwrap().kind, "timeout", "at {secs} s");
+    }
+    release.send(()).unwrap();
+    assert!(stuck.wait(Duration::from_secs(5)));
+    assert_eq!(calls(&vendor), 2);
+}
+
+static RE_READ_SPAWNS: AtomicUsize = AtomicUsize::new(0);
+
+/// A [`SpawnFn`] that starts only the first thread. Only one test uses it, as it counts in a
+/// static.
+fn spawn_only_the_first(
+    name: String,
+    work: Box<dyn FnOnce() + Send + 'static>,
+) -> std::io::Result<()> {
+    if RE_READ_SPAWNS.fetch_add(1, Ordering::SeqCst) == 0 {
+        spawn_thread(name, work)
+    } else {
+        Err(std::io::Error::other("fake: no thread"))
+    }
+}
+
+#[test]
+fn a_thread_that_does_not_start_for_a_re_read_is_shown_at_once() {
+    let clock = Clock::new();
+    let (vendor, _) = good_then(|_| Ok(catalog("never-read", Provenance::built_in())));
+    let cache = Arc::new(CatalogCache::with_spawn(
+        Duration::from_secs(5),
+        spawn_only_the_first,
+    ));
+    assert!(!serve_idle(&cache, &vendor, clock.at(0)).stale);
+    // The background re-read at 30 s cannot start its thread. That failure is never quiet.
+    for secs in [30, 31, 59] {
+        let served = serve_idle(&cache, &vendor, clock.at(secs));
+        assert_eq!(model_of(&served), "good", "at {secs} s");
+        assert!(served.stale, "at {secs} s");
+        assert_eq!(served.failure.unwrap().kind, "spawn", "at {secs} s");
+    }
+    assert_eq!(RE_READ_SPAWNS.load(Ordering::SeqCst), 2);
+    assert_eq!(calls(&vendor), 1);
+}
+
+#[test]
+fn a_panicking_reads_vendor_files_counts_as_false() {
+    let clock = Clock::new();
+    let mut vendor = Arc::into_inner(fake("aurelith", |n, _| {
+        Ok(catalog(&format!("model-{n}"), Provenance::built_in()))
+    }))
+    .unwrap();
+    vendor.reads_files_panics = true;
+    let vendor = Arc::new(vendor);
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    // A built-in answer: only `reads_vendor_files() == true` would read it again.
+    for secs in [0, 30, 31, 300] {
+        let served = serve_idle(&cache, &vendor, clock.at(secs));
+        assert_eq!(model_of(&served), "model-1", "at {secs} s");
+        assert!(!served.stale, "at {secs} s");
+        assert_eq!(served.failure, None, "at {secs} s");
+        assert_eq!(calls(&vendor), 1, "at {secs} s");
+    }
+}
+
+#[test]
+fn a_failed_re_read_of_a_live_permission_list_shows_at_once() {
+    let clock = Clock::new();
+    let written = clock.wall - Duration::from_secs(86_400);
+    let observed = clock.wall;
+    // The models come from a cache file, so the answer re-reads; the permission modes are live.
+    let vendor = fake("quillfast", move |n, _| {
+        if n == 1 {
+            let mut answer = catalog("good", cache_file(written));
+            answer.permission_source = live(observed, Duration::from_secs(3600));
+            Ok(answer)
+        } else {
+            Err(transport_error())
+        }
+    });
+    let cache = Arc::new(CatalogCache::with_wait(Duration::from_secs(5)));
+    assert!(!serve_idle(&cache, &vendor, clock.at(0)).stale);
+    serve_idle(&cache, &vendor, clock.at(30));
+    assert_eq!(calls(&vendor), 2);
+    let served = serve_idle(&cache, &vendor, clock.at(31));
+    assert_eq!(model_of(&served), "good");
+    assert!(served.stale);
+    assert_eq!(served.failure.unwrap().kind, "transport");
 }

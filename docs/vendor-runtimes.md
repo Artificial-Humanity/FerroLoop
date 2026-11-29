@@ -78,8 +78,11 @@ The Hub keeps the last good answer for each vendor and returns it at once:
   reads files that the vendor CLI writes. The Hub then reads all answers of that adapter again
   on the same rule. This includes a `built_in` answer. For example, the vendor CLI did not
   write its file yet when the Hub started.
-* Other `built_in` answers are not read again on this rule. A `live` answer is read again only
-  when it is past its maximum age.
+* Other `built_in` answers are not read again on this rule. A `live` answer
+  (`models_source.source` or `permission_source.source` set to `live`) is read again when it
+  is past its maximum age. Exception: when the adapter sets `reads_vendor_files()` to `true`,
+  the Hub reads its `live` answers again each 30 seconds too. A failed read of a `live` answer
+  is never quiet: the response shows `stale: true` and the error at once.
 * When one of these background reads fails for the first time, the Hub keeps the last good
   answer. If that answer is not past its maximum age, the response shows `stale: false` and
   `error: null`. For example, the read can occur while the vendor writes the file. The Hub does
