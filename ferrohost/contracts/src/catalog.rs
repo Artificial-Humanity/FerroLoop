@@ -543,6 +543,14 @@ pub trait Catalog: Adapter {
     fn catalog(&self, _cx: &CatalogContext<'_>) -> Result<VendorCatalog, VendorAdapterError> {
         Ok(self.built_in())
     }
+
+    /// `true` when [`Self::catalog`] reads files that the vendor CLI may write or rewrite. The
+    /// Hub then calls [`Self::catalog`] again about every 30 s, even when the last answer was
+    /// built-in (for example, because the file did not exist yet). Constant for an adapter
+    /// build, performs no I/O and must not panic. The default is `false`.
+    fn reads_vendor_files(&self) -> bool {
+        false
+    }
 }
 
 /// Catalog adapters composed at the application boundary, keyed by vendor id.

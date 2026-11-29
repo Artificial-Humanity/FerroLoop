@@ -67,6 +67,28 @@ The Hub keeps the last good answer for each vendor and returns it at once:
 * When the answer is past its maximum age, the Hub calls the adapter in the background.
   A provenance with no `max_age_ms` does not expire. An `observed_at_ms` that is later than
   the Hub clock counts as expired.
+* Some answers come from a cache file that the vendor's own tools write. These answers have
+  `models_source.source` or `permission_source.source` set to `cache`. The vendor can write the
+  file again at any time. Thus the Hub reads these answers again. The Hub does not use a timer.
+  The first request 30 seconds or more after the last good call starts the read in the
+  background. That request does not wait. It gets the old list. When the vendor wrote the file
+  again, the next request gets the new list. The Hub does not mark these answers `stale`
+  because of their age.
+* An adapter can set `reads_vendor_files()` to `true`. This tells the Hub that the adapter
+  reads files that the vendor CLI writes. The Hub then reads all answers of that adapter again
+  on the same rule. This includes a `built_in` answer. For example, the vendor CLI did not
+  write its file yet when the Hub started.
+* Other `built_in` answers are not read again on this rule. A `live` answer
+  (`models_source.source` or `permission_source.source` set to `live`) is read again when it
+  is past its maximum age. Exception: when the adapter sets `reads_vendor_files()` to `true`,
+  the Hub reads its `live` answers again each 30 seconds too. A failed read of a `live` answer
+  is never quiet: the response shows `stale: true` and the error at once.
+* When one of these background reads fails for the first time, the Hub keeps the last good
+  answer. If that answer is not past its maximum age, the response shows `stale: false` and
+  `error: null`. For example, the read can occur while the vendor writes the file. The Hub does
+  not call the adapter again for 30 seconds. When the next read also fails, the response shows
+  `stale: true` and the error. A good read resets this count. This rule does not apply to a
+  `live` answer, to a forced refresh, or to a request with no good answer yet.
 * With no answer yet, a request waits 1 second at most. Then it gets the built-in catalog
   with `stale: true`, and the call continues.
 * The Hub runs one adapter call at a time for each vendor, on its own thread.
@@ -119,9 +141,9 @@ Notes about the adapters:
   window that is too large) is removed or shortened, and the other models stay. The Codex and
   Muse cache parsers use the same rules. The Grok answer has no maximum age. When the cache
   file is missing, the adapter gives its built-in list, and that answer has no maximum age
-  too. Thus a cache file that the Grok CLI writes later is not seen until the Hub restarts or
-  the Owner uses `?refresh=1`. The Hub will read the cache again on its own only when the Grok
-  adapter reports `reads_vendor_files() == true`. That method comes with #662.
+  too. The Grok adapter reports `reads_vendor_files() == true`, so the Hub reads the cache
+  file again each 30 seconds, also after a built-in answer. Thus a cache file that the Grok
+  CLI writes later is seen without a Hub restart or `?refresh=1`.
 
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain
