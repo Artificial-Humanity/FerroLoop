@@ -11,7 +11,9 @@
  * - an unknown `colour` becomes `FALLBACK_COLOUR_TOKEN` (a neutral colour);
  * - an unknown capability, provenance `source` or error `kind` is kept as its string;
  * - an unknown permission posture is left out of `permission_modes`, because FerroDeck cannot
- *   offer a posture it cannot launch with.
+ *   offer a posture it cannot launch with;
+ * - a permission preset with an unknown posture, sandbox or rules value is left out of
+ *   `permission_presets`, for the same reason.
  *
  * The size limits of `VendorCatalog::validate` (ferrohost/contracts/src/catalog.rs) apply here
  * too: a catalog over a limit is malformed.
@@ -24,7 +26,10 @@ import {
   type ModelOption,
   type PermissionModeOption,
   type PermissionPosture,
+  type PermissionPreset,
   type Provenance,
+  type RulePreset,
+  type SandboxChoice,
   type VendorCatalogError,
   type VendorCatalogResponse,
   type VendorSummary,
@@ -37,9 +42,12 @@ export const MAX_MODELS = 256;
 export const MAX_EFFORTS_PER_MODEL = 32;
 /** `MAX_SELECTABLE_WINDOWS` in the contract. */
 export const MAX_SELECTABLE_WINDOWS = 32;
-/** `MAX_ID_BYTES` in the contract: the UTF-8 length of a model or effort id. */
+/** `MAX_PERMISSION_PRESETS` in the contract. */
+export const MAX_PERMISSION_PRESETS = 8;
+/** `MAX_ID_BYTES` in the contract: the UTF-8 length of a model, effort or preset id. */
 export const MAX_ID_BYTES = 128;
-/** `MAX_LABEL_BYTES` in the contract: the UTF-8 length of a model or effort label. */
+/** `MAX_LABEL_BYTES` in the contract: the UTF-8 length of a model, effort or preset label, or of
+ * a preset description. */
 export const MAX_LABEL_BYTES = 256;
 
 // Rust's `char::is_whitespace` (Unicode White_Space), which `str::trim` removes. JavaScript's
@@ -80,6 +88,15 @@ const KNOWN_POSTURES: readonly PermissionPosture[] = [
   "auto",
   "plan",
   "bypass",
+];
+
+const KNOWN_SANDBOX_CHOICES: readonly SandboxChoice[] = ["off", "vendor-default"];
+
+const KNOWN_RULE_PRESETS: readonly RulePreset[] = [
+  "read-only",
+  "workspace",
+  "workspace-web",
+  "custom",
 ];
 
 type Raw = Record<string, unknown>;
@@ -230,6 +247,45 @@ function parsePermissionModes(c: Checker, raw: unknown): PermissionModeOption[] 
   return modes;
 }
 
+/**
+ * Keep the presets whose posture, sandbox and rules this client knows; drop the others. A
+ * dropped preset can be the one with `is_default`, so the result can have no default preset.
+ * Every other field is checked as strictly as a model's: a missing id or label, or a value of
+ * the wrong type, is malformed.
+ */
+function parsePermissionPresets(c: Checker, raw: unknown): PermissionPreset[] {
+  const presets: PermissionPreset[] = [];
+  c.list(raw, "permission_presets", MAX_PERMISSION_PRESETS).forEach((entry, i) => {
+    const at = `permission_presets[${i}]`;
+    const p = c.object(entry, at);
+    const id = c.bounded(c.id(p.id, `${at}.id`), `${at}.id`, MAX_ID_BYTES);
+    const label = c.bounded(c.id(p.label, `${at}.label`), `${at}.label`, MAX_LABEL_BYTES);
+    const description = optionalLabel(c, p.description, `${at}.description`);
+    const posture = c.id(p.posture, `${at}.posture`);
+    const sandbox = c.id(p.sandbox, `${at}.sandbox`);
+    const rules = c.id(p.rules, `${at}.rules`);
+    const requires_confirmation = c.flag(p.requires_confirmation, `${at}.requires_confirmation`);
+    const is_default = c.flag(p.is_default, `${at}.is_default`);
+    if (
+      (KNOWN_POSTURES as readonly string[]).includes(posture) &&
+      (KNOWN_SANDBOX_CHOICES as readonly string[]).includes(sandbox) &&
+      (KNOWN_RULE_PRESETS as readonly string[]).includes(rules)
+    ) {
+      presets.push({
+        id,
+        label,
+        description,
+        posture: posture as PermissionPosture,
+        sandbox: sandbox as SandboxChoice,
+        rules: rules as RulePreset,
+        requires_confirmation,
+        is_default,
+      });
+    }
+  });
+  return presets;
+}
+
 function parseCatalogError(c: Checker, raw: unknown): VendorCatalogError | null {
   if (raw === undefined || raw === null) return null;
   const e = c.object(raw, "error");
@@ -242,7 +298,9 @@ function parseCatalogError(c: Checker, raw: unknown): VendorCatalogError | null 
  *
  * A permission mode with an unknown posture is dropped, so `permission_modes` can have no mode
  * with `is_default` even when the Hub marked one. Consumers must then fall back to the first
- * mode, or to the vendor's own default when the list is empty.
+ * mode, or to the vendor's own default when the list is empty. Likewise a permission preset with
+ * an unknown posture, sandbox or rules value is dropped, so `permission_presets` can have no
+ * default preset.
  *
  * `requested` is the canonical id that was asked for (see `canonicalVendorId`). When it is
  * given, a `vendor` that is not exactly that id is malformed: the Hub answers with the
@@ -268,6 +326,7 @@ export function parseVendorCatalogResponse(
       .map((m, i) => parseModel(c, m, `models[${i}]`)),
     models_source: parseProvenance(c, body.models_source, "models_source"),
     permission_modes: parsePermissionModes(c, body.permission_modes),
+    permission_presets: parsePermissionPresets(c, body.permission_presets),
     permission_source: parseProvenance(c, body.permission_source, "permission_source"),
   };
 }

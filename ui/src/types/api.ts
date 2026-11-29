@@ -2536,7 +2536,8 @@ export interface Provenance {
 export interface EffortOption {
   /** The value passed to the vendor at launch. */
   id: string;
-  /** Display text; `null` shows `id`. */
+  /** Display text from the adapter; `null` shows `id`. The default effort is marked by
+   * `ModelOption.default_effort`, never in a label. */
   label: string | null;
 }
 
@@ -2569,6 +2570,34 @@ export interface PermissionModeOption {
   is_default: boolean;
 }
 
+/** The sandbox axis (`SandboxChoice` in ferrohost/contracts/src/permissions.rs). */
+export type SandboxChoice = "off" | "vendor-default";
+
+/** A named rule set (`RulePreset` in ferrohost/contracts/src/permissions.rs). */
+export type RulePreset = "read-only" | "workspace" | "workspace-web" | "custom";
+
+/**
+ * A simple permission choice that the vendor's adapter offers: one posture, sandbox and rule set
+ * under a plain name. The adapter offers only presets its permission compiler accepts. The
+ * client drops a preset whose posture, sandbox or rules it does not know (see
+ * `parseVendorCatalogResponse`), so the Hub's default preset can be missing from the list a
+ * consumer receives.
+ */
+export interface PermissionPreset {
+  /** Stable identifier. Not shown. */
+  id: string;
+  label: string;
+  /** What the preset allows, and what the vendor cannot enforce. */
+  description: string | null;
+  posture: PermissionPosture;
+  sandbox: SandboxChoice;
+  rules: RulePreset;
+  /** Ask the user to confirm before applying this preset. */
+  requires_confirmation: boolean;
+  /** Selected when the user has chosen none. */
+  is_default: boolean;
+}
+
 /** Why the last adapter call failed. Only a 200 answer carries this object; a non-2xx Hub
  * error has the usual string `error`. A Peer gets the `kind` and a fixed message. */
 export interface VendorCatalogError {
@@ -2580,6 +2609,8 @@ export interface VendorCatalog {
   models: ModelOption[];
   models_source: Provenance;
   permission_modes: PermissionModeOption[];
+  /** Permission presets in display order; each preset's posture is in `permission_modes`. */
+  permission_presets: PermissionPreset[];
   permission_source: Provenance;
 }
 
