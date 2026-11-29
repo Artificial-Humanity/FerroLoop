@@ -23,10 +23,10 @@ pub(super) const LABEL: &str = "Ollama";
 pub(super) const MODELS_PATH: &str = "/api/tags";
 
 /// The setting that the `ollama` CLI reads for its server address.
-pub(super) const HOST_VAR: &str = "OLLAMA_HOST";
+pub const HOST_VAR: &str = "OLLAMA_HOST";
 
 /// Ollama's port when `OLLAMA_HOST` names none and has no scheme.
-const DEFAULT_PORT: u16 = 11434;
+pub const DEFAULT_PORT: u16 = 11434;
 
 /// The server address a launch reaches: `OLLAMA_HOST` if set, else `http://127.0.0.1:11434`.
 /// `Err` when the setting is not valid UTF-8 or not an address [`parse_ollama_host`] accepts.
@@ -136,7 +136,7 @@ pub(super) fn parse_models(
 /// unchanged: at most 64 bytes, starting with a letter or digit, of letters, digits and
 /// `. _ - : /`. Any other name launches Ollama's default model instead, so the catalog does not
 /// offer it.
-pub(super) fn launchable(name: &str) -> bool {
+pub fn launchable(name: &str) -> bool {
     name.len() <= 64
         && name
             .bytes()

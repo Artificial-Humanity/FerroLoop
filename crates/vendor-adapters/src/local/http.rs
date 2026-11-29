@@ -1,6 +1,7 @@
 //! The HTTP plumbing that the local engine modules share: an engine address read from a setting,
 //! and one bounded `GET` of a model list.
 
+use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
@@ -112,9 +113,13 @@ pub(super) fn get(url: &str, timeout: Duration) -> Result<Vec<u8>, FetchError> {
         .proxy(None)
         .build();
     let agent = ureq::Agent::new_with_config(config);
+    // `identity`: ureq asks for gzip by default and decodes it after its size limit, which
+    // counts the bytes on the wire. The body is also capped after decoding (below), for an
+    // engine that compresses anyway.
     let mut response = agent
         .get(url)
         .header("accept", "application/json")
+        .header("accept-encoding", "identity")
         .call()
         .map_err(classify)?;
     let status = response.status();
@@ -124,14 +129,20 @@ pub(super) fn get(url: &str, timeout: Duration) -> Result<Vec<u8>, FetchError> {
     if !status.is_success() {
         return Err(FetchError::Status(status.as_u16()));
     }
-    // ureq fails a read once its limit is used up, even at the end of the body, so it gets one
-    // byte more and the size is checked here: exactly `MAX_RESPONSE_BYTES` is read.
-    let bytes = response
+    // ureq's limit counts the bytes on the wire, before a `content-encoding` is decoded, so the
+    // decoded bytes are capped too (`take`). Both caps are one byte more than the maximum
+    // (ureq fails a read once its limit is used up, even at the end of the body), and the size
+    // is checked here: exactly `MAX_RESPONSE_BYTES` is read, and never more than one byte past
+    // it is decoded or held.
+    let mut bytes = Vec::new();
+    response
         .body_mut()
         .with_config()
         .limit(MAX_RESPONSE_BYTES + 1)
-        .read_to_vec()
-        .map_err(classify)?;
+        .reader()
+        .take(MAX_RESPONSE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| classify(ureq::Error::from(error)))?;
     if bytes.len() as u64 > MAX_RESPONSE_BYTES {
         return Err(FetchError::TooLarge);
     }

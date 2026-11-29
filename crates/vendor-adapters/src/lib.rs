@@ -26,6 +26,25 @@ pub mod muse_wire_copies {
     pub use crate::muse_catalog::{MUSE_BUILT_IN_EFFORTS, TIER_ORDER, WITHHELD_TIERS};
 }
 
+/// This crate's copies of the local engine launch rules that `fl-wire` owns: which model ids a
+/// launch passes on unchanged, and the Lemonade address settings and defaults. The Ollama
+/// setting and port are the `ollama` CLI's own (`fl-wire` does not read them). This crate does
+/// not depend on `fl-wire`, so the composition test in `fl-cli` (`cmd::agent::tests`) checks
+/// them against `fl-wire`. Not an API: exposed only for that test.
+#[doc(hidden)]
+pub mod local_wire_copies {
+    /// The Ollama copies.
+    pub mod ollama {
+        pub use crate::local::ollama::{DEFAULT_PORT, HOST_VAR, launchable};
+    }
+    /// The Lemonade copies.
+    pub mod lemonade {
+        pub use crate::local::lemonade::{
+            DEFAULT_HOST, DEFAULT_PORT, HOST_VARS, PORT_VARS, launchable,
+        };
+    }
+}
+
 use std::sync::Arc;
 
 use fl_core::vendor_adapter::{CatalogRegistry, valid_release_version};
