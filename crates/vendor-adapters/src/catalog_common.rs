@@ -96,13 +96,16 @@ pub(crate) fn efforts(ids: &[&str]) -> Vec<EffortOption> {
 /// permission compiler filter it. A preset sets the posture, the sandbox and a rule set (owner
 /// decision on #668): the three everyday presets keep the vendor's sandbox on; "Read only" and
 /// "Work in the project" carry a [`RulePreset`]. "Ask before changes" has no rule set ("Really
-/// ask", owner decision 2026-11-29), so no workspace allow skips the prompt, and "Full access"
-/// turns the sandbox off and has none either; for both the vendor's own default rules apply.
+/// ask", owner decision 2026-11-29), so it compiles no workspace allow that could skip the
+/// prompt (documented for Claude's `permissions.allow`; inferred for Grok's `--allow`, see
+/// docs/vendor-runtimes.md), and "Full access" turns the sandbox off and has none either; for
+/// both the vendor's own default rules apply.
 struct PresetSpec {
     id: &'static str,
     label: &'static str,
-    /// The description. The `auto` preset's text comes from [`auto_description`] instead.
-    description: &'static str,
+    /// The fixed description, or `None` when the text comes from the compiled plan
+    /// ([`auto_description`], the `auto` preset).
+    description: Option<&'static str>,
     posture: Posture,
     sandbox: SandboxChoice,
     rules: Option<RulePreset>,
@@ -117,7 +120,7 @@ const PRESETS: [PresetSpec; 4] = [
     PresetSpec {
         id: "read-only",
         label: "Read only",
-        description: "Reads and plans. Makes no changes.",
+        description: Some("Reads and plans. Makes no changes."),
         posture: Posture::Plan,
         sandbox: SandboxChoice::VendorDefault,
         rules: Some(RulePreset::ReadOnly),
@@ -127,7 +130,7 @@ const PRESETS: [PresetSpec; 4] = [
     PresetSpec {
         id: "ask",
         label: "Ask before changes",
-        description: "Asks before each change or command.",
+        description: Some("Asks before each change or command."),
         posture: Posture::Ask,
         sandbox: SandboxChoice::VendorDefault,
         rules: None,
@@ -137,7 +140,7 @@ const PRESETS: [PresetSpec; 4] = [
     PresetSpec {
         id: "workspace",
         label: "Work in the project",
-        description: "Makes changes in the project and can use the web without asking.",
+        description: None,
         posture: Posture::Auto,
         sandbox: SandboxChoice::VendorDefault,
         rules: Some(RulePreset::WorkspaceWeb),
@@ -147,7 +150,7 @@ const PRESETS: [PresetSpec; 4] = [
     PresetSpec {
         id: "full-access",
         label: "Full access",
-        description: "No limits. Can change any file and run any command.",
+        description: Some("No limits. Can change any file and run any command."),
         posture: Posture::Bypass,
         sandbox: SandboxChoice::Off,
         rules: None,
@@ -248,17 +251,19 @@ fn presets_from(
             else {
                 return None;
             };
-            let (description, notes) = if spec.posture == Posture::Auto {
-                // When the plan does not grant workspace writes, the base text already says the
-                // vendor's settings decide the changes: the workspace-write note would repeat it.
-                let repeated = ungranted_allow_note(Capability::FsWriteWorkspace);
-                let notes = notes
-                    .into_iter()
-                    .filter(|note| grants.writes || *note != repeated)
-                    .collect();
-                (auto_description(auto_approval, grants), notes)
-            } else {
-                (spec.description.to_owned(), notes)
+            let (description, notes) = match spec.description {
+                Some(text) => (text.to_owned(), notes),
+                None => {
+                    // When the plan does not grant workspace writes, the base text already says
+                    // the vendor's settings decide the changes: the workspace-write note would
+                    // repeat it.
+                    let repeated = ungranted_allow_note(Capability::FsWriteWorkspace);
+                    let notes = notes
+                        .into_iter()
+                        .filter(|note| grants.writes || *note != repeated)
+                        .collect();
+                    (auto_description(auto_approval, grants), notes)
+                }
             };
             Some(PermissionPreset {
                 id: spec.id.to_owned(),
@@ -2099,6 +2104,105 @@ mod tests {
             ),
             PresetFit::Refused
         );
+    }
+
+    /// Every rule allow the plan does not grant adds its note: a stricter downgrade (the vendor
+    /// withdrew or dropped it) and an unsupported line (the vendor has no native form) alike. An
+    /// allow with such a line is not granted exactly. No current vendor emits an unsupported
+    /// rule-allow line for these rule sets, so the plan is edited here.
+    #[test]
+    fn an_unsupported_or_downgraded_allow_adds_the_not_granted_note() {
+        let (plan, _) = compile_preset(
+            Vendor::Claude,
+            Posture::Auto,
+            SandboxChoice::VendorDefault,
+            Some(RulePreset::WorkspaceWeb),
+        )
+        .unwrap();
+        assert!(grants_exactly(&plan, Capability::NetworkWeb));
+        assert!(ungranted_allows(&plan).is_empty());
+        let with = |capability, class| {
+            let mut plan = plan.clone();
+            plan.receipts.push(fl_core::permissions::ReceiptLine {
+                subject: ReceiptSubject::Capability(capability),
+                origin: Origin::Rule,
+                effect: Some(Effect::Allow),
+                requested: String::new(),
+                native: Vec::new(),
+                class,
+                evidence: fl_core::permissions::EvidenceClass::Documented,
+                note: String::new(),
+            });
+            plan
+        };
+        let notes = |plan: CompiledPlan| match fit_from(
+            Ok((plan, UnenforcedDefaults::Refuse)),
+            Posture::Auto,
+            SandboxChoice::VendorDefault,
+        ) {
+            PresetFit::Offered { notes, grants, .. } => (notes, grants),
+            PresetFit::Refused => panic!("refused"),
+        };
+        for class in [ReceiptClass::Unsupported, ReceiptClass::StricterDowngrade] {
+            let edited = with(Capability::NetworkWeb, class);
+            assert_eq!(
+                ungranted_allows(&edited),
+                [Capability::NetworkWeb],
+                "{class:?}"
+            );
+            assert_eq!(
+                notes(edited),
+                (
+                    vec![ungranted_allow_note(Capability::NetworkWeb)],
+                    Grants {
+                        writes: true,
+                        web: false
+                    }
+                ),
+                "{class:?}"
+            );
+        }
+        // A tool-scoped allow is granted (within its tools), so it adds no note.
+        assert!(
+            ungranted_allows(&with(
+                Capability::NetworkWeb,
+                ReceiptClass::ToolScopedEmulation
+            ))
+            .is_empty()
+        );
+    }
+
+    /// No dead preset text: a preset has a fixed description exactly when its text does not
+    /// come from the compiled plan (the `auto` preset), and every fixed text reaches the preset.
+    #[test]
+    fn a_fixed_description_is_used_and_only_the_auto_preset_has_none() {
+        let all = [
+            mode(Posture::Ask, false),
+            mode(Posture::Auto, true),
+            mode(Posture::Plan, false),
+            mode(Posture::Bypass, false),
+        ];
+        let no_note = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| offered(None);
+        let presets = presets_from(&all, AutoApproval::Native, no_note);
+        for spec in &PRESETS {
+            assert_eq!(
+                spec.description.is_none(),
+                spec.posture == Posture::Auto,
+                "{}",
+                spec.id
+            );
+            let preset = presets.iter().find(|p| p.id == spec.id).unwrap();
+            let want = spec
+                .description
+                .map(str::to_owned)
+                .unwrap_or_else(|| auto_description(AutoApproval::Native, GRANTED));
+            assert_eq!(
+                preset.description.as_deref(),
+                Some(want.as_str()),
+                "{}",
+                spec.id
+            );
+        }
     }
 
     /// Advanced only: when full access would be the only preset, none is offered.

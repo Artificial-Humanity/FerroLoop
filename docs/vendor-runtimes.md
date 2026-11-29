@@ -296,9 +296,17 @@ The rule sets are the spin-up form's rule presets: `read-only` allows workspace 
 denies workspace writes and the web; `workspace-web` allows workspace reads and writes and the
 web. Work in the project allows the web, as the default spin-up does. The other capabilities
 keep their canonical defaults. Ask before changes has no rule set ("Really ask", owner decision
-of 2026-11-29): with the `workspace` rule set it allowed workspace writes, so on Claude and Grok
-project edits did not ask. With the vendor's default rules nothing is allowed by the preset, so
-edits, commands and the web all ask first. Like Full access, it compiles only the posture and
+of 2026-11-29). With the `workspace` rule set it compiled an allow of workspace writes, so
+project edits could skip the prompt:
+
+- Claude: documented. The plan put `Edit(./**)` and `Write(./**)` in `permissions.allow`, and
+  Claude Code documents that an allow rule lets a tool run without manual approval.
+- Grok: inferred, not observed. The plan passed `--allow Edit(./**)` (and `Write(./**)`), and the
+  compiler treats an allow as outranking an ask (`compile/mod.rs`: "an allow would outrank the
+  ask"). No run has shown Grok skipping the prompt.
+
+With the vendor's default rules the preset allows nothing, so edits, commands and the web all
+ask first. Like Full access, it compiles only the posture and
 sandbox axes and always has `"unenforced_defaults": "refuse"`.
 
 The adapter keeps a preset only when its posture is in `permission_modes` and the full
