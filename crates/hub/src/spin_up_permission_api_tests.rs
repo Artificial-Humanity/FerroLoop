@@ -100,8 +100,8 @@ fn policy(posture: &str, sandbox: &str, unenforced: &str) -> Value {
 
 /// The Lead ruling on the #683 review: a Peer needs Owner authority (403, the context window's
 /// mechanism) for `confirm_permission_preset`, a preset whose catalog entry needs confirmation,
-/// or a policy with posture `bypass`, sandbox `off` or `unenforced_defaults: acknowledge`.
-/// Nothing is recorded. The Owner launches each of them.
+/// a policy with posture `bypass`, sandbox `off` or `unenforced_defaults: acknowledge`, or a
+/// plain `posture: bypass` (#684). Nothing is recorded. The Owner launches each of them.
 #[test]
 fn a_peer_needs_the_owner_for_a_permission_past_the_unconfirmed_presets() {
     let _catalogs = Catalogs::install();
@@ -177,6 +177,12 @@ fn a_peer_needs_the_owner_for_a_permission_past_the_unconfirmed_presets() {
                 "permission_policy",
                 policy("accept-edits", "vendor-default", "acknowledge"),
             ),
+            200,
+        ),
+        // A posture alone, with no preset or policy (#684).
+        (
+            "plain posture bypass",
+            with(body("ada", "claude"), "posture", json!("bypass")),
             200,
         ),
     ];
@@ -258,6 +264,55 @@ fn a_peer_launches_the_unconfirmed_presets_and_a_plain_policy() {
         stored_permission(&state, "claude:plain").map(|p| p.posture()),
         Some(Posture::AcceptEdits)
     );
+}
+
+/// A plain `posture: bypass` from a Peer is refused by name, before anything starts (#684); the
+/// Owner's launches and is recorded with it. Every other plain posture stays open to a Peer.
+#[test]
+fn a_peer_needs_the_owner_for_a_plain_bypass_posture_only() {
+    let _catalogs = Catalogs::install();
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let bypass = with(body("ada", "claude"), "posture", json!("bypass"));
+    let mut frames = state.subscribe();
+    let resp = spin_up(&state, PEER, &bypass);
+    assert_eq!(resp.status, 403, "{}", error_of(&resp));
+    assert_eq!(
+        error_of(&resp),
+        "only Owner authority may choose a plain `posture: bypass`"
+    );
+    // Under `cfg(test)` no spin-up spawns a process; the record and the broadcast are what a
+    // launch would leave.
+    assert!(hosted_records(&state).is_empty());
+    assert!(
+        frames.try_recv().is_err(),
+        "a refused spin-up broadcasts nothing"
+    );
+
+    let resp = spin_up(&state, OWNER, &bypass);
+    assert_eq!(resp.status, 200, "{}", error_of(&resp));
+    let records = hosted_records(&state);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].posture, Posture::Bypass);
+    assert_eq!(records[0].launch_permission, None);
+
+    for (i, posture) in ["ask", "accept-edits", "auto", "plan"]
+        .into_iter()
+        .enumerate()
+    {
+        let persona = format!("peer-{i}");
+        let request = with(body(&persona, "claude"), "posture", json!(posture));
+        let resp = spin_up(&state, PEER, &request);
+        assert_eq!(resp.status, 200, "{posture}: {}", error_of(&resp));
+        let record = hosted_records(&state)
+            .into_iter()
+            .find(|r| r.persona == persona)
+            .unwrap_or_else(|| panic!("{posture}: no record"));
+        assert_eq!(
+            serde_json::to_value(record.posture).unwrap(),
+            json!(posture)
+        );
+    }
 }
 
 /// `SpinUpRequest` refuses unknown fields: a misspelled permission field is a 400, not a launch
