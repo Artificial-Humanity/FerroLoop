@@ -1075,3 +1075,475 @@ fn the_restore_after_a_failed_remodel_carries_the_old_permission() {
         );
     }
 }
+
+/// The preset of `id` in `vendor`'s built-in catalog.
+fn catalog_preset(vendor: &str, id: &str) -> PermissionPreset {
+    catalog_presets(vendor)
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap_or_else(|| panic!("{vendor} offers no `{id}` preset"))
+}
+
+/// The per-session arguments of `preset` for `vendor`, as the catalog compiles it.
+fn preset_args(vendor: &str, preset: &PermissionPreset) -> Vec<String> {
+    let cv = vendor_of(vendor);
+    compile_launch(
+        cv,
+        &VendorFacts::new(Transport::Pty),
+        &LaunchPermission::from_preset(preset, Some(cv.default_auto_approval())),
+    )
+    .unwrap_or_else(|e| panic!("{vendor} {}: {e}", preset.id))
+    .args()
+    .to_vec()
+}
+
+fn remodel_to(
+    store: &MemStore,
+    env: &LifecycleEnv<'_>,
+    from: &str,
+    vendor: &str,
+    caller: Caller,
+) -> Result<RemodelResponse, LifecycleError> {
+    let target = SessionTarget::resolve(store, from, None).unwrap();
+    remodel_session(
+        store,
+        env,
+        &target,
+        &RemodelRequest {
+            vendor: vendor.into(),
+            ..RemodelRequest::default()
+        },
+        "owner",
+        caller,
+        |_| {},
+    )
+}
+
+/// REQUIRED (review of #695): a Claude or Grok agent spun up with the catalog default
+/// `workspace` (whose policy Codex, Muse and Antigravity cannot compile as Claude's catalog
+/// resolves it) is remodelled to each of them: the remodel resolves `workspace` from the
+/// target's catalog, so the spawned argv is exactly the target catalog's `workspace` compile,
+/// with its own acknowledgement of the protected-path deny it cannot enforce. The new record
+/// keeps the preset id, so the agent can follow it again.
+#[test]
+fn the_workspace_preset_follows_the_agent_to_every_vendor_by_id() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        for from in ["claude", "grok"] {
+            let source = catalog_preset(from, "workspace");
+            for to in ["codex", "muse", "antigravity"] {
+                let what = format!("{from} -> {to} (host tier {host_tier})");
+                // Before the fix, the stored source policy is what the remodel compiled, and the
+                // target refuses it.
+                assert!(
+                    fl_wire::vendor_adapter::compile_launch_permission(
+                        to,
+                        &LaunchPermission::from_preset(&source, None),
+                        None,
+                    )
+                    .is_err(),
+                    "{what}: the source policy compiles on the target"
+                );
+                let store = MemStore::default();
+                let fake = FakeRuntime::default();
+                let env = fake.env(fx.home.path());
+                spin_up(
+                    &store,
+                    &env,
+                    &preset_req("ada", from, &source),
+                    "owner",
+                    Caller::Owner,
+                )
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let old = find_hosted_session(&store, &[&format!("{from}:ada")])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    old.permission_preset.as_deref(),
+                    Some("workspace"),
+                    "{what}"
+                );
+                assert!(!old.permission_preset_confirmed, "{what}");
+
+                let out = remodel_to(&store, &env, &format!("{from}:ada"), to, Caller::Owner)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let target = catalog_preset(to, "workspace");
+                assert_eq!(out.posture, target.posture, "{what}");
+                assert_carries_once(&last_argv(&fake), &preset_args(to, &target), &what);
+                let moved = find_hosted_session(&store, &[&format!("{to}:ada")])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    moved.launch_permission,
+                    Some(LaunchPermission::from_preset(&target, None)),
+                    "{what}"
+                );
+                assert_eq!(
+                    moved.permission_preset.as_deref(),
+                    Some("workspace"),
+                    "{what}"
+                );
+                assert!(!moved.permission_preset_confirmed, "{what}");
+
+                // And back: the source catalog's own `workspace` again.
+                remodel_to(&store, &env, &format!("{to}:ada"), from, Caller::Owner)
+                    .unwrap_or_else(|e| panic!("{what}, back: {e}"));
+                assert_carries_once(&last_argv(&fake), &preset_args(from, &source), &what);
+                let back = find_hosted_session(&store, &[&format!("{from}:ada")])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    back.launch_permission,
+                    Some(LaunchPermission::from_preset(&source, None)),
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+/// A target whose catalog has no preset with the agent's id refuses the remodel (400) with an
+/// error that names the id and the vendor; it never picks another preset. Nothing is launched
+/// and the old session keeps running with its preset.
+#[test]
+fn a_target_without_the_preset_id_refuses_the_remodel() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(true);
+    for (from, id, to) in [
+        ("claude", "ask", "codex"),
+        ("claude", "ask", "antigravity"),
+        ("grok", "read-only", "muse"),
+    ] {
+        let what = format!("{from} {id} -> {to}");
+        assert!(catalog_presets(to).iter().all(|p| p.id != id), "{what}");
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(fx.home.path());
+        let preset = catalog_preset(from, id);
+        spin_up(
+            &store,
+            &env,
+            &preset_req("ada", from, &preset),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let launches = fake.launches.borrow().len();
+        let err = remodel_to(&store, &env, &format!("{from}:ada"), to, Caller::Owner).unwrap_err();
+        assert_eq!(err.status(), 400, "{what}: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("preset `{id}` cannot follow it to vendor `{to}`")),
+            "{what}: {msg}"
+        );
+        assert_eq!(fake.launches.borrow().len(), launches, "{what}");
+        let kept = find_hosted_session(&store, &[&format!("{from}:ada")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.status, STATUS_RUNNING, "{what}");
+        assert_eq!(kept.permission_preset.as_deref(), Some(id), "{what}");
+        assert_eq!(
+            kept.launch_permission,
+            Some(LaunchPermission::from_preset(&preset, None)),
+            "{what}"
+        );
+        assert!(
+            find_hosted_session(&store, &[&format!("{to}:ada")])
+                .unwrap()
+                .is_none(),
+            "{what}"
+        );
+    }
+}
+
+/// Full access needs the Owner's confirmation at spin-up, which the record stores: a remodel
+/// (and so a balance switch) follows it to the target's `full-access` with that confirmation.
+/// A target preset that needs confirmation the Owner never gave (here the Hub's cached Codex
+/// catalog marks `workspace` so) refuses the remodel, for the Owner too: following a preset
+/// never confirms one.
+#[test]
+fn a_preset_that_needs_confirmation_follows_only_with_the_owners_confirmation() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(true);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    let full = catalog_preset("claude", "full-access");
+    assert!(full.requires_confirmation);
+    spin_up(
+        &store,
+        &env,
+        &preset_req("ada", "claude", &full),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let old = find_hosted_session(&store, &["claude:ada"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.permission_preset.as_deref(), Some("full-access"));
+    assert!(old.permission_preset_confirmed);
+    remodel_to(&store, &env, "claude:ada", "codex", Caller::Peer).unwrap();
+    let target = catalog_preset("codex", "full-access");
+    assert_carries_once(&last_argv(&fake), &preset_args("codex", &target), "full");
+    let moved = find_hosted_session(&store, &["codex:ada"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        moved.launch_permission,
+        Some(LaunchPermission::from_preset(&target, None))
+    );
+    assert_eq!(moved.permission_preset.as_deref(), Some("full-access"));
+    assert!(moved.permission_preset_confirmed);
+
+    // `workspace` needs no confirmation on Claude, but the cached Codex catalog asks for it.
+    let cache = crate::vendors_api::CatalogCache::default();
+    let mut codex = crate::vendors_api::built_in_catalog("codex").unwrap();
+    for preset in &mut codex.permission_presets {
+        if preset.id == "workspace" {
+            preset.requires_confirmation = true;
+        }
+    }
+    cache.seed("codex", codex, crate::vendors_api::At::now());
+    let mut env = fake.env(fx.home.path());
+    env.vendor_catalogs = Some(&cache);
+    spin_up(
+        &store,
+        &env,
+        &preset_req("bea", "claude", &catalog_preset("claude", "workspace")),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let launches = fake.launches.borrow().len();
+    for caller in [Caller::Owner, Caller::Peer] {
+        let err = remodel_to(&store, &env, "claude:bea", "codex", caller).unwrap_err();
+        assert_eq!(err.status(), 400, "{err}");
+        assert!(err.to_string().contains("needs confirmation"), "{err}");
+    }
+    assert_eq!(fake.launches.borrow().len(), launches);
+    assert_eq!(
+        find_hosted_session(&store, &["claude:bea"])
+            .unwrap()
+            .unwrap()
+            .status,
+        STATUS_RUNNING
+    );
+}
+
+/// A relaunch on the same vendor (restart, and so a respawn; a same-vendor remodel) launches
+/// the stored resolved permission, never the catalog's current preset: a changed cached catalog
+/// does not change a running agent.
+#[test]
+fn a_same_vendor_relaunch_keeps_the_stored_permission_when_the_catalog_changes() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(true);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let workspace = catalog_preset("claude", "workspace");
+    spin_up(
+        &store,
+        &fake.env(fx.home.path()),
+        &preset_req("ada", "claude", &workspace),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let stored = LaunchPermission::from_preset(&workspace, None);
+    let spun = last_argv(&fake);
+
+    // The cached Claude catalog now has a different `workspace` (read only, no rules).
+    let cache = crate::vendors_api::CatalogCache::default();
+    let mut claude = crate::vendors_api::built_in_catalog("claude").unwrap();
+    for preset in &mut claude.permission_presets {
+        if preset.id == "workspace" {
+            preset.posture = Posture::Plan;
+            preset.rules = None;
+        }
+    }
+    cache.seed("claude", claude, crate::vendors_api::At::now());
+    let mut env = fake.env(fx.home.path());
+    env.vendor_catalogs = Some(&cache);
+    let expected = fl_wire::vendor_adapter::compile_launch_permission(
+        "claude",
+        &stored,
+        env.auto_approval_for("claude"),
+    )
+    .unwrap()
+    .args;
+    assert_carries_once(&spun, &expected, "spin-up");
+
+    let restarted = restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
+    assert_eq!(restarted.record.launch_permission.as_ref(), Some(&stored));
+    assert_eq!(
+        restarted.record.permission_preset.as_deref(),
+        Some("workspace")
+    );
+    assert_carries_once(&last_argv(&fake), &expected, "restart");
+
+    // A same-vendor remodel (a model change) keeps it too.
+    let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+    remodel_session(
+        &store,
+        &env,
+        &target,
+        &RemodelRequest {
+            vendor: "claude".into(),
+            model: Some("sonnet".into()),
+            ..RemodelRequest::default()
+        },
+        "owner",
+        Caller::Owner,
+        |_| {},
+    )
+    .unwrap();
+    let record = find_hosted_session(&store, &["claude:ada"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.launch_permission.as_ref(), Some(&stored));
+    assert_eq!(record.permission_preset.as_deref(), Some("workspace"));
+    assert_carries_once(&last_argv(&fake), &expected, "same-vendor remodel");
+}
+
+/// A record with no preset id (written before the field existed, or a posture change after a
+/// preset spin-up) remodels as before: the stored permission is compiled for the target, so
+/// Codex refuses Claude's `workspace` policy and the session stays. The JSON of such a record
+/// round-trips without the new fields.
+#[test]
+fn a_record_without_a_preset_id_remodels_as_before() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(true);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    let workspace = catalog_preset("claude", "workspace");
+    spin_up(
+        &store,
+        &env,
+        &preset_req("ada", "claude", &workspace),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    // The record as a Hub before this field wrote it.
+    let mut record = find_hosted_session(&store, &["claude:ada"])
+        .unwrap()
+        .unwrap();
+    let mut json = serde_json::to_value(&record).unwrap();
+    assert_eq!(json["permission_preset"], "workspace");
+    assert!(json.get("permission_preset_confirmed").is_none(), "{json}");
+    json.as_object_mut().unwrap().remove("permission_preset");
+    let older: HostedSessionRecord = serde_json::from_value(json).unwrap();
+    assert_eq!(older.permission_preset, None);
+    assert!(!older.permission_preset_confirmed);
+    assert_eq!(older.launch_permission, record.launch_permission);
+    let written = serde_json::to_value(&older).unwrap();
+    assert!(written.get("permission_preset").is_none(), "{written}");
+    assert!(
+        written.get("permission_preset_confirmed").is_none(),
+        "{written}"
+    );
+    record.permission_preset = None;
+    assert_eq!(older, record);
+    persist_hosted_session(&store, &older, "owner").unwrap();
+
+    let launches = fake.launches.borrow().len();
+    let err = remodel_to(&store, &env, "claude:ada", "codex", Caller::Owner).unwrap_err();
+    assert_eq!(err.status(), 400, "{err}");
+    assert!(!err.to_string().contains("cannot follow"), "{err}");
+    assert_eq!(fake.launches.borrow().len(), launches);
+    assert_eq!(
+        find_hosted_session(&store, &["claude:ada"])
+            .unwrap()
+            .unwrap()
+            .status,
+        STATUS_RUNNING
+    );
+
+    // A posture change makes the permission no longer the preset: the id is dropped.
+    let mut changed = find_hosted_session(&store, &["claude:ada"])
+        .unwrap()
+        .unwrap();
+    changed.permission_preset = Some("workspace".into());
+    changed.set_posture(Posture::Auto);
+    assert_eq!(
+        changed.permission_preset.as_deref(),
+        Some("workspace"),
+        "same posture"
+    );
+    changed.set_posture(Posture::AcceptEdits);
+    assert_eq!(changed.permission_preset, None);
+}
+
+/// A policy (Advanced) spin-up stores no preset id; its remodel compiles the policy for the
+/// target as before (`remodel_carries_the_stored_permission_or_refuses`).
+#[test]
+fn a_policy_spin_up_stores_no_preset_id() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(true);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    spin_up(
+        &store,
+        &env,
+        &policy_req("ada", "claude"),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let record = find_hosted_session(&store, &["claude:ada"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.permission_preset, None);
+    assert!(!record.permission_preset_confirmed);
+    remodel_to(&store, &env, "claude:ada", "codex", Caller::Owner).unwrap();
+    let moved = find_hosted_session(&store, &["codex:ada"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        moved.launch_permission,
+        Some(LaunchPermission::Policy(web_deny_policy()))
+    );
+    assert_eq!(moved.permission_preset, None);
+    assert_carries_once(&last_argv(&fake), &web_deny_args(&env, "codex"), "policy");
+}
+
+/// A cross-vendor remodel of a preset agent whose new runtime does not start restores the old
+/// session with its own stored permission and its preset id, so it can follow again later.
+#[test]
+fn the_restore_after_a_failed_preset_remodel_keeps_the_preset_id() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(true);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    let workspace = catalog_preset("claude", "workspace");
+    spin_up(
+        &store,
+        &env,
+        &preset_req("ada", "claude", &workspace),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    fake.fail_windows.borrow_mut().push("codex".into());
+    let err = remodel_to(&store, &env, "claude:ada", "codex", Caller::Owner).unwrap_err();
+    assert_eq!(err.status(), 502, "{err}");
+    assert!(err.to_string().contains("restored on claude"), "{err}");
+    let restored = find_hosted_session(&store, &["claude:ada"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.status, STATUS_RUNNING);
+    assert_eq!(
+        restored.launch_permission,
+        Some(LaunchPermission::from_preset(&workspace, None))
+    );
+    assert_eq!(restored.permission_preset.as_deref(), Some("workspace"));
+    assert_carries_once(
+        &last_argv(&fake),
+        &preset_args("claude", &workspace),
+        "restore",
+    );
+}

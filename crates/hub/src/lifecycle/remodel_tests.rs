@@ -2190,6 +2190,8 @@ fn a_failed_remodel_refreshes_tombstones_when_it_undoes_the_new_record() {
         thinking_level: None,
         posture: fl_core::permissions::Posture::Auto,
         launch_permission: None,
+        permission_preset: None,
+        permission_preset_confirmed: false,
         node_id: DEFAULT_NODE_ID.into(),
         hosted: true,
         status: STATUS_DECOMMISSIONED.into(),

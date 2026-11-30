@@ -3427,6 +3427,11 @@ pub struct SpinUpRequest {
     /// with the two fields above.
     #[serde(skip)]
     pub launch_permission: Option<fl_core::permissions::LaunchPermission>,
+    /// The catalog preset that `launch_permission` was resolved from, carried with it by a
+    /// trusted in-process caller (a remodel, its restore) so that the new record keeps the
+    /// preset id. Never read from or written to JSON; only with `launch_permission`.
+    #[serde(skip)]
+    pub carried_preset: Option<PresetOrigin>,
     /// FerroDeck's worktree choice (`create`, `reuse` or `shared`). Accepted and not applied
     /// yet; see #682.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3518,6 +3523,18 @@ impl SpinUpRequest {
     }
 }
 
+/// The catalog preset a session was spun up with: its id, and whether the Owner confirmed it
+/// at that spin-up because its catalog entry needed confirmation (full access). A remodel or
+/// balance switch to another vendor resolves the same id from that vendor's catalog
+/// ([`follow_preset`]); a relaunch on the same vendor keeps the stored resolved permission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetOrigin {
+    /// The preset id, for example `workspace`.
+    pub id: String,
+    /// Whether the Owner confirmed the preset at spin-up because it needed confirmation.
+    pub confirmed: bool,
+}
+
 /// `SpinUpRequest` after validation and defaulting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ValidSpinUp {
@@ -3543,6 +3560,10 @@ struct ValidSpinUp {
     /// or a resolved launch permission carried by a remodel or restore. `false`: a request with
     /// only a posture.
     named_permission: bool,
+    /// The catalog preset `permission` was resolved from: the request's `permission_preset`
+    /// once resolved, or the preset a remodel or restore carries. `None` for a policy, a
+    /// posture alone, or a carried permission of a record that stores no preset id.
+    preset: Option<PresetOrigin>,
     permission_receipts: Vec<fl_wire::vendor_adapter::PermissionReceipt>,
 }
 
@@ -3616,6 +3637,39 @@ fn resolve_permission_preset(
         )));
     }
     Ok(preset.clone())
+}
+
+/// The launch permission of `origin`'s preset id in `to_vendor`'s catalog, for a remodel or
+/// balance switch of a session spun up with that preset: resolved as a spin-up resolves it
+/// ([`resolve_permission_preset`]: the Hub's cached catalog, else the built-in one), so the
+/// target's own tailoring applies (Codex's `workspace` acknowledges the protected-path deny it
+/// cannot enforce). Refused (400) when the target offers no preset with that id (never another
+/// preset in its place), and when the target's preset needs confirmation that the Owner did not
+/// give at spin-up. A stored confirmation was the Owner's, for this id, so a Peer's balance
+/// switch reaches no preset the Owner did not confirm.
+fn follow_preset(
+    env: &LifecycleEnv<'_>,
+    origin: &PresetOrigin,
+    to_vendor: &str,
+) -> Result<fl_core::permissions::LaunchPermission, LifecycleError> {
+    let id = &origin.id;
+    let preset = resolve_permission_preset(env, to_vendor, id, true).map_err(|e| {
+        LifecycleError::Invalid(format!(
+            "the agent's permission preset `{id}` cannot follow it to vendor `{to_vendor}`: \
+             {e}; spin the agent up on `{to_vendor}` with a preset it offers instead"
+        ))
+    })?;
+    if preset.requires_confirmation && !origin.confirmed {
+        return Err(LifecycleError::Invalid(format!(
+            "the agent's permission preset `{id}` cannot follow it to vendor `{to_vendor}`: \
+             there it (\"{}\") needs confirmation, and the Owner did not confirm it when the \
+             agent was spun up; spin the agent up on `{to_vendor}` with confirmation instead",
+            preset.label
+        )));
+    }
+    Ok(fl_core::permissions::LaunchPermission::from_preset(
+        &preset, None,
+    ))
 }
 
 fn trimmed_opt(raw: &Option<String>) -> Option<String> {
@@ -3914,6 +3968,7 @@ impl SpinUpRequest {
             permission,
             permission_preset,
             named_permission,
+            preset: self.carried_preset.clone(),
             permission_receipts,
         })
     }
@@ -3931,6 +3986,11 @@ impl SpinUpRequest {
             return Err(invalid_field(
                 "confirm_permission_preset",
                 "applies only with permission_preset",
+            ));
+        }
+        if self.carried_preset.is_some() && self.launch_permission.is_none() {
+            return Err(LifecycleError::Invalid(
+                "a carried permission preset comes with its resolved launch permission".into(),
             ));
         }
         if let Some(permission) = &self.launch_permission {
@@ -3977,6 +4037,12 @@ impl SpinUpRequest {
             check_request_posture(self.posture, &permission, "permission_preset")?;
             v.posture = permission.posture();
             v.permission = permission;
+            // Only the Owner may send the confirmation (the spin-up handler's gate), so a stored
+            // confirmation is the Owner's, for this id, where the catalog asked for it.
+            v.preset = Some(PresetOrigin {
+                id,
+                confirmed: self.confirm_permission_preset && preset.requires_confirmation,
+            });
         }
         v.permission_receipts = compile_launch_receipts(env, &v.vendor, &v.permission)?;
         Ok(v)
@@ -4099,6 +4165,20 @@ pub struct HostedSessionRecord {
     /// written before the field existed: [`Self::launch_permission`] is then the posture alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_permission: Option<fl_core::permissions::LaunchPermission>,
+    /// The id of the catalog permission preset the session was spun up with (`workspace`),
+    /// kept beside the resolved `launch_permission`. A relaunch on the same vendor uses the
+    /// stored `launch_permission` and never re-reads the catalog; a remodel or balance switch
+    /// to another vendor resolves this id from the target vendor's catalog and is refused when
+    /// that catalog has no such preset. Absent for a policy or posture spin-up, after a posture
+    /// change, and in records written before the field existed (a remodel then compiles the
+    /// stored `launch_permission` for the target, as before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_preset: Option<String>,
+    /// Whether the Owner confirmed `permission_preset` at spin-up because its catalog entry
+    /// needed confirmation (full access). A remodel or balance switch resolves a target preset
+    /// that needs confirmation only with it. Absent (`false`) otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub permission_preset_confirmed: bool,
     /// Whether the prompt was handed to the vendor; this is not acceptance evidence.
     pub hydration_dispatched: bool,
     #[serde(default)]
@@ -4143,8 +4223,24 @@ impl HostedSessionRecord {
             .unwrap_or_else(|| fl_core::permissions::LaunchPermission::axes(self.posture))
     }
 
+    /// The catalog preset the session was spun up with, when the record stores one with its
+    /// resolved launch permission.
+    pub fn preset_origin(&self) -> Option<PresetOrigin> {
+        self.launch_permission.as_ref()?;
+        self.permission_preset.clone().map(|id| PresetOrigin {
+            id,
+            confirmed: self.permission_preset_confirmed,
+        })
+    }
+
     /// Sets the posture, and the stored launch permission's posture with it, so the two agree.
+    /// A changed posture makes the permission no longer the spin-up preset, so the preset id is
+    /// dropped: a later remodel compiles the stored permission, posture included.
     fn set_posture(&mut self, posture: fl_core::permissions::Posture) {
+        if posture != self.launch_permission().posture() {
+            self.permission_preset = None;
+            self.permission_preset_confirmed = false;
+        }
         self.posture = posture;
         if let Some(permission) = self.launch_permission.take() {
             self.launch_permission = Some(permission.with_posture(posture));
@@ -7289,6 +7385,8 @@ where
         context_window: v.context_window,
         posture: v.posture,
         launch_permission: v.stored_permission(),
+        permission_preset: v.preset.as_ref().map(|p| p.id.clone()),
+        permission_preset_confirmed: v.preset.as_ref().is_some_and(|p| p.confirmed),
         hydration_dispatched: is_claude_resume,
         hydration_status: if is_claude_resume {
             crate::lifecycle::HydrationStatus::Confirmed
@@ -7872,6 +7970,8 @@ fn record_for_target<S: AgentRegistry>(
         context_window: None,
         posture: fl_core::permissions::Posture::Auto,
         launch_permission: None,
+        permission_preset: None,
+        permission_preset_confirmed: false,
         hydration_dispatched: false,
         hydration_status: crate::lifecycle::HydrationStatus::Unconfirmed,
         hydration_generation: None,
@@ -11036,6 +11136,8 @@ impl RemodelPlan {
             // The stored permission, so the new record stores it as the old one did; `None` for a
             // session with only a posture, which `posture` carries.
             launch_permission: self.to.stored_permission(),
+            // The preset id goes with it, so a later switch can follow it again.
+            carried_preset: self.to.preset.clone(),
             ..SpinUpRequest::default()
         }
     }
@@ -11272,11 +11374,28 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     let from_model = old.and_then(|r| r.model.clone());
     let from_thinking_level = old.and_then(|r| r.thinking_level.clone());
     let from_posture = old.map_or(fl_core::permissions::Posture::Auto, |r| r.posture);
-    // A session started with a permission preset or policy keeps it: the remodel compiles the
-    // stored permission for the new vendor, and a refusal fails the remodel before the old
-    // session is touched (never a silent fall back to the posture alone). The request's posture
-    // may only repeat it (`auto`, the absent value, keeps it).
-    let carried_permission = old.and_then(|r| r.launch_permission.clone());
+    // A session started with a catalog preset follows it by id: on another vendor, the remodel
+    // launches with that vendor's preset of the same id ([`follow_preset`]), or is refused when
+    // the vendor offers none. On the same vendor it keeps the stored resolved permission, so a
+    // catalog change does not change the agent silently.
+    //
+    // A session started with a policy, or a record with no preset id, keeps its stored
+    // permission: the remodel compiles it for the new vendor, and a refusal fails the remodel
+    // before the old session is touched (never a silent fall back to the posture alone). The
+    // request's posture may only repeat it (`auto`, the absent value, keeps it).
+    let old_preset = old.and_then(HostedSessionRecord::preset_origin);
+    let to_vendor = req.vendor.trim().to_ascii_lowercase();
+    let (carried_permission, carried_preset) = match old_preset {
+        // An unknown target vendor is left to the spin-up validation's own 400.
+        Some(origin)
+            if to_vendor != from_vendor.trim().to_ascii_lowercase()
+                && lookup_vendor(&to_vendor).is_some() =>
+        {
+            let permission = follow_preset(env, &origin, &to_vendor)?;
+            (Some(permission), Some(origin))
+        }
+        origin => (old.and_then(|r| r.launch_permission.clone()), origin),
+    };
     if let Some(carried) = &carried_permission {
         check_request_posture(
             req.posture,
@@ -11312,6 +11431,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
         context_window: None,
         posture: req.posture,
         launch_permission: carried_permission,
+        carried_preset,
         ..SpinUpRequest::default()
     }
     .validate_with_permission(env)?;
@@ -11357,6 +11477,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
             context_window: None,
             posture: from_posture,
             launch_permission: old.and_then(|r| r.launch_permission.clone()),
+            carried_preset: old.and_then(HostedSessionRecord::preset_origin),
             ..SpinUpRequest::default()
         })
     } else {
@@ -17067,6 +17188,8 @@ mod tests {
             thinking_level: None,
             posture: fl_core::permissions::Posture::Auto,
             launch_permission: None,
+            permission_preset: None,
+            permission_preset_confirmed: false,
             node_id: DEFAULT_NODE_ID.into(),
             hosted: true,
             status: status.into(),

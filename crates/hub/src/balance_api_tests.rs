@@ -597,6 +597,113 @@ fn a_warrant_holding_peer_switches_an_agent_stored_as_bypass() {
     }
 }
 
+/// Installs the real catalog adapters on this thread (the HTTP handler and the switch run on
+/// it); drop removes them.
+struct Catalogs;
+
+impl Catalogs {
+    fn install() -> Self {
+        crate::vendors_api::TEST_CATALOG_REGISTRY
+            .with(|slot| *slot.borrow_mut() = Some(fl_vendor_adapters::default_catalog_registry()));
+        Self
+    }
+}
+
+impl Drop for Catalogs {
+    fn drop(&mut self) {
+        crate::vendors_api::TEST_CATALOG_REGISTRY.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn muse_preset(id: &str) -> fl_core::vendor_adapter::PermissionPreset {
+    crate::vendors_api::built_in_catalog("muse")
+        .unwrap()
+        .permission_presets
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap_or_else(|| panic!("muse offers no `{id}`"))
+}
+
+/// A balance switch by a Peer holding an Owner warrant moves an agent spun up with a catalog
+/// preset onto the target vendor's preset of the same id (review of #695): the default
+/// `workspace`, which Muse cannot launch as Claude's catalog resolves it, and `full-access`,
+/// which the Owner confirmed at spin-up. A stored full-access preset without that confirmation
+/// is not switched: the precheck refuses it (400), so the Peer reaches no preset that needs
+/// confirmation the Owner did not give.
+#[test]
+fn a_warrant_holding_peer_switches_a_preset_agent_by_preset_id() {
+    use fl_core::permissions::LaunchPermission;
+    let _catalogs = Catalogs::install();
+    for (id, confirmed, moves) in [
+        ("workspace", false, true),
+        ("full-access", true, true),
+        ("full-access", false, false),
+    ] {
+        let what = format!("{id} (confirmed {confirmed})");
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let (status, v) = post(
+            &state,
+            "/api/v1/sessions/spin-up",
+            OWNER,
+            json!({
+                "persona": "ada", "project": "FerroLoop", "role": "assistant",
+                "vendor": "claude", "permission_preset": id,
+                "confirm_permission_preset": id == "full-access",
+            }),
+        );
+        assert_eq!(status, 200, "{what}: {v}");
+        spin_up(&state, "bo", "codex");
+        quota(&state, "claude", 95.0);
+        quota(&state, "codex", 40.0);
+        quota(&state, "muse", 10.0);
+        let mut ada = records(&state)
+            .into_iter()
+            .find(|r| r.persona == "ada")
+            .unwrap();
+        assert_eq!(ada.permission_preset.as_deref(), Some(id), "{what}");
+        assert_eq!(
+            ada.permission_preset_confirmed,
+            id == "full-access",
+            "{what}"
+        );
+        if !confirmed {
+            ada.permission_preset_confirmed = false;
+            lifecycle::persist_hosted_session(&*state.open_store().unwrap(), &ada, "test").unwrap();
+        }
+
+        let grant = issue(&state, "felicity", "watch.balance.apply", false);
+        let body = json!({ "warrant": grant["grant_id"] });
+        let (status, out) = call(&state, "POST", APPLY, PEER, Some("felicity"), Some(&body));
+        assert_eq!(status, 200, "{what}: {out}");
+        if !moves {
+            assert_eq!(out["results"], json!([]), "{what}: {out}");
+            let skip = skipped(&out["plan"], "claude:ada");
+            assert_eq!(skip["reason"], "not_remodelable", "{what}: {skip}");
+            let detail = skip["detail"].as_str().unwrap();
+            assert!(detail.contains("needs confirmation"), "{what}: {detail}");
+            assert!(detail.contains("(400)"), "{what}: {detail}");
+            assert_eq!(live(&state), vec!["claude:ada", "codex:bo"], "{what}");
+            continue;
+        }
+        let r = &out["results"][0];
+        assert_eq!(r["status"], "ok", "{what}: {r}");
+        assert_eq!(r["new_session_id"], "muse:ada", "{what}: {r}");
+        let moved = records(&state)
+            .into_iter()
+            .find(|r| r.session_id == "muse:ada")
+            .unwrap();
+        assert_eq!(moved.status, "running", "{what}");
+        assert_eq!(
+            moved.launch_permission,
+            Some(LaunchPermission::from_preset(&muse_preset(id), None)),
+            "{what}"
+        );
+        assert_eq!(moved.permission_preset.as_deref(), Some(id), "{what}");
+        assert_eq!(moved.permission_preset_confirmed, confirmed, "{what}");
+    }
+}
+
 #[test]
 fn a_failed_switch_is_recorded_and_a_down_persona_stops_the_apply() {
     let tmp = TempDir::new().unwrap();
