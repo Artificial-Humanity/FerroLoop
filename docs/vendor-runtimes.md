@@ -320,14 +320,14 @@ again with `acknowledge` ("accept the gap", owner decision on #668). The adapter
 preset only when that second compile succeeds and each deny it leaves unenforced is a canonical
 default, that is, a capability that the rule set does not name. The preset then has
 `"unenforced_defaults": "acknowledge"`, and its description gets one fixed sentence for each
-such capability. For `fs_write_protected` the sentence is "This vendor cannot block writes to
-protected paths, such as .git." A preset that compiles with `refuse` always has `refuse`. A
+such capability. For `fs_write_protected` the sentence is "Cannot block writes to protected
+paths such as .git." A preset that compiles with `refuse` always has `refuse`. A
 preset that is refused for any other reason is hidden for that vendor.
 
 Separately from the acknowledgement, the description gets one fixed sentence for each canonical
 ask that the compiled plan lists as not gated by the vendor, that is, an action the vendor runs
-without asking. For `mcp_tool_call` the sentence is "This vendor does not ask before MCP tool
-calls." Today Codex and Antigravity have one: they do not gate MCP tool calls, so their
+without asking. For `mcp_tool_call` the sentence is "Does not ask before MCP tool calls."
+Today Codex and Antigravity have one: they do not gate MCP tool calls, so their
 kept rule-set presets (Codex: Read only and Work in the project; Antigravity: Work in the
 project) say so.
 
@@ -338,14 +338,20 @@ cannot be told to allow the web; its own setting or prompt decides." For `fs_wri
 it is "This vendor cannot be told to allow changes in the project; its own setting or prompt
 decides." The notes come in this order: acknowledged denies, allows not granted, ungated asks.
 
+Every built-in preset description stays within 256 UTF-8 bytes. Readers accept up to 512
+(`MAX_DESCRIPTION_BYTES`), but FerroDeck clients deployed before #699 cap a description at 256
+and reject the whole catalog response when one is longer, which blocks spin-up for that vendor
+until the page is reloaded. A registry test checks every vendor's built-in presets against 256,
+so the sentences are terse.
+
 When the compiled plan shows that the vendor cannot turn its own sandbox off for Full access,
 the description says so. On a vendor whose automatic approval at `auto` is the vendor's
 automatic reviewer, Work in the project says that a reviewer approves each action. The base text
 of Work in the project claims only what the compiled plan grants exactly (every receipt line of
-the allow is exact). It says "Makes changes in the project" only when the plan grants the
+the allow is exact). It says "Changes the project" only when the plan grants the
 workspace-write allow; otherwise it says "Works in the project" and adds "The vendor's own
 settings decide which changes it can make" (with "without asking" when nobody reviews), and the
-workspace-write note is left out because it would repeat that. It says that it can use the web
+workspace-write note is left out because it would repeat that. It says that it "uses the web"
 only when the plan grants the web allow; otherwise it makes no web claim and has the web note
 above. When the web allow opens the sandbox network rather than only web tools, it adds
 "Commands can reach any host on the network." ("Open the network", owner decision of
@@ -354,7 +360,9 @@ surface, so the adapter reads the native form on the web allow's exact receipt l
 `network_access=true` (Codex, workspace-write sandbox) and `--sandbox-network enabled` (Muse)
 open the sandbox network; `WebFetch` and `WebSearch` tool rules (Claude, Grok) do not. The
 sentence is fail-safe: any one exact line that opens the network adds it, even when another line
-of the web allow is downgraded and the description makes no web claim. Ask before changes says
+of the web allow is downgraded and the description makes no web claim. When the open network
+is Codex's `network_access=true` on a hosted seat, the sentence is "Hosted: network reach
+unproven." instead (#697). Ask before changes says
 "Asks before each change or command." Its plan grants no allow. When the compiled plan does not
 pin the `ask` posture exactly (a posture receipt line is not exact), it adds "The vendor's own
 settings may let some actions run without asking." When the default preset is not kept, the
@@ -371,7 +379,7 @@ Today the presets are:
 | --- | --- | --- |
 | Claude | all four (default: Work in the project) | |
 | Grok | all four (default: Work in the project) | |
-| Codex | Read only (notes ungated MCP tool calls); Work in the project (default, acknowledged; says commands can reach any host on the network; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
+| Codex | Read only (notes ungated MCP tool calls); Work in the project (default, acknowledged; says the hosted network reach is unproven and that the app-server sets extra writable folders; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
 | Muse | Ask before changes (notes that the vendor's own settings may let some actions run without asking: the vendor default profile governs, which the plan does not pin); Work in the project (default, acknowledged; says commands can reach any host on the network; workspace writes not granted, so the base text says "Works in the project" and that the vendor's settings decide the changes); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
 | Antigravity | Work in the project (default, acknowledged; no web claim: Antigravity has no web grammar, so the web allow is not granted and the note says so; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture. Read only: the `read-only` rules deny workspace writes, which Antigravity has no native deny for; the compiler refuses it outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so it never reaches the acknowledgement |
 | `local` | none | no permission compiler, so no rule set can apply |
@@ -380,13 +388,15 @@ On Codex, Muse and Antigravity, the acknowledged presets accept one gap: the `wo
 rules leave the canonical default deny of `fs_write_protected`, which the vendor cannot enforce
 under a writable sandbox. Because `workspace-web` names no deny, Antigravity can offer Work in
 the project; it is no longer advanced only. It does not grant the web allow, though: its Work in
-the project reads "Makes changes in the project without asking." with the protected-path, web
+the project reads "Changes the project without asking." with the protected-path, web
 and MCP notes. Muse does not grant the workspace-write allow without a verified workspace
-profile. Its Work in the project reads "Works in the project and can use the web; an automatic
+profile. Its Work in the project reads "Works in the project and uses the web; an automatic
 reviewer approves each action. Commands can reach any host on the network. The vendor's own
 settings decide which changes it can make." with the protected-path note. Codex's Work in the
-project reads "Makes changes in the project and can use the web; an automatic reviewer approves
-each action. Commands can reach any host on the network." with the protected-path and MCP notes.
+project, compiled as a hosted launch, is the longest built-in description (254 bytes): "Changes
+the project and uses the web; an automatic reviewer approves each action. Hosted: network reach
+unproven. Cannot block writes to protected paths such as .git. Hosted: the app-server sets extra
+writable folders. Does not ask before MCP tool calls."
 Muse's Ask before changes reads "Asks before each change or command. The vendor's own settings
 may let some actions run without asking."
 
@@ -761,8 +771,8 @@ user's `config.toml` when the key is left out, and the empty list clears them.
 The shared app-server sets the extra writable roots of a hosted thread, and FerroLoop does not
 know them. In the `workspace-write` sandbox, writes inside those roots run without a prompt. So
 the receipt of the canonical external-write default is `unsupported` and listed as an ungated ask
-(disclosed; the launch goes ahead), and the Codex `workspace` preset text says "On hosted Codex
-the shared app-server sets the extra writable folders." A policy with an explicit external-write
+(disclosed; the launch goes ahead), and the Codex `workspace` preset text says "Hosted: the
+app-server sets extra writable folders." A policy with an explicit external-write
 deny or ask is refused before launch (`UnenforceableDeny` or `UnenforceableAsk`, HTTP 400),
 because it cannot hold inside the server's roots. The `read-only` sandbox writes nowhere and is
 not affected. The catalog compiles Codex as a hosted launch, the Hub's default; see
@@ -771,7 +781,7 @@ not affected. The catalog compiles Codex as a hosted launch, the Hub's default; 
 not fail on it, but the shared app-server runs the sandbox and it is not yet verified that the
 server applies this network setting. The receipt line stays `Exact`, so the open network is
 still disclosed, but its note says the key is passed to the server and not runtime-proven
-there; the catalog text says "Commands can reach any host (hosted: unproven)."
+there; the catalog text says "Hosted: network reach unproven."
 
 Spin-up, restart and remodel return HTTP 409 with `code: codex_app_server_unavailable`
 when this prerequisite is unavailable. Automatic recovery emits a

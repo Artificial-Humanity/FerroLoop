@@ -178,8 +178,8 @@ fn presets(vendor: &str) -> Vec<PresetRow> {
         .collect()
 }
 
-const PROTECTED_GAP: &str = "This vendor cannot block writes to protected paths, such as .git.";
-const MCP_UNGATED: &str = "This vendor does not ask before MCP tool calls.";
+const PROTECTED_GAP: &str = "Cannot block writes to protected paths such as .git.";
+const MCP_UNGATED: &str = "Does not ask before MCP tool calls.";
 const ASK_NOT_EXACT: &str = "The vendor's own settings may let some actions run without asking.";
 const WEB_NOT_GRANTED: &str =
     "This vendor cannot be told to allow the web; its own setting or prompt decides.";
@@ -216,7 +216,7 @@ fn workspace() -> PresetRow {
     PresetRow {
         id: "workspace".into(),
         label: "Work in the project".into(),
-        description: "Makes changes in the project and can use the web without asking.".into(),
+        description: "Changes the project and uses the web without asking.".into(),
         posture: Posture::Auto,
         sandbox: SandboxChoice::VendorDefault,
         rules: Some(RulePreset::WorkspaceWeb),
@@ -229,11 +229,11 @@ fn workspace() -> PresetRow {
 /// The `workspace` preset of Codex: its automatic reviewer approves each action at `auto`, and
 /// its web allow opens the sandbox network with `network_access=true`. A hosted Codex seat
 /// passes that key to the shared app-server, which runs the sandbox and is not yet proven to
-/// apply it (#697), so the open network is disclosed without the certainty.
+/// apply it (#697), so the network reach is disclosed without the certainty.
 fn codex_workspace() -> PresetRow {
     PresetRow {
-        description: "Makes changes in the project and can use the web; an automatic reviewer \
-                      approves each action. Commands can reach any host (hosted: unproven)."
+        description: "Changes the project and uses the web; an automatic reviewer approves \
+                      each action. Hosted: network reach unproven."
             .into(),
         ..workspace()
     }
@@ -254,7 +254,7 @@ fn with_protected_gap(row: PresetRow) -> PresetRow {
 fn acknowledged_workspace_without_web() -> PresetRow {
     PresetRow {
         description: format!(
-            "Makes changes in the project without asking. {PROTECTED_GAP} {WEB_NOT_GRANTED}"
+            "Changes the project without asking. {PROTECTED_GAP} {WEB_NOT_GRANTED}"
         ),
         unenforced_defaults: UnenforcedDefaults::Acknowledge,
         ..workspace()
@@ -301,18 +301,19 @@ fn permission_presets_are_the_owner_presets_that_compile() {
     assert_eq!(presets("claude"), all);
     assert_eq!(presets("grok"), all);
     // No `ask` posture. `workspace` leaves protected paths writable, which Codex cannot block.
-    // Its web allow opens the sandbox network (`network_access=true`), so the text says that
-    // commands can reach any host ("Open the network", owner decision 2026-11-29), and that
-    // this is unproven on a hosted seat, where the shared app-server runs the sandbox (#697).
+    // Its web allow opens the sandbox network (`network_access=true`), so the text discloses
+    // the network reach ("Open the network", owner decision 2026-11-29) as unproven on a hosted
+    // seat, where the shared app-server runs the sandbox (#697).
     // The catalog compiles Codex as a hosted launch: the shared app-server sets the extra
     // writable roots of the workspace-write sandbox, so `workspace` says so (#697); the
     // read-only sandbox writes nowhere and full access has no sandbox, so neither does. Codex
     // does not gate MCP tool calls, so every rule-set preset says so. The whole `workspace`
-    // text is pinned verbatim below, with its size under the catalog description limit.
+    // text is pinned verbatim below, with its size within the 256 bytes that deployed
+    // FerroDeck clients accept (#699).
     let hosted_workspace = with_protected_gap(codex_workspace());
     let hosted_workspace = PresetRow {
         description: format!(
-            "{} On hosted Codex the shared app-server sets the extra writable folders.",
+            "{} Hosted: the app-server sets extra writable folders.",
             hosted_workspace.description
         ),
         ..hosted_workspace
@@ -333,14 +334,13 @@ fn permission_presets_are_the_owner_presets_that_compile() {
         .description;
     assert_eq!(
         codex_workspace,
-        "Makes changes in the project and can use the web; an automatic reviewer approves each \
-         action. Commands can reach any host (hosted: unproven). This vendor cannot block writes \
-         to protected paths, such as .git. On hosted Codex the shared app-server sets the extra \
-         writable folders. This vendor does not ask before MCP tool calls."
+        "Changes the project and uses the web; an automatic reviewer approves each action. \
+         Hosted: network reach unproven. Cannot block writes to protected paths such as .git. \
+         Hosted: the app-server sets extra writable folders. Does not ask before MCP tool calls."
     );
-    // Over the 256-byte label limit, under the 512-byte description limit.
-    assert!(codex_workspace.len() > fl_core::vendor_adapter::MAX_LABEL_BYTES);
-    assert!(codex_workspace.len() <= fl_core::vendor_adapter::MAX_DESCRIPTION_BYTES);
+    // The longest built-in description: within the old 256-byte client limit
+    // (`every_built_in_preset_description_fits_the_deployed_client_limit`).
+    assert_eq!(codex_workspace.len(), 254);
     // No `plan` posture. The `workspace` rule set has the same gap as on Codex. Without a
     // verified workspace profile Muse does not grant the workspace-write allow, so `workspace`
     // does not claim changes; its base text says the vendor's settings decide. Its web allow
@@ -354,7 +354,7 @@ fn permission_presets_are_the_owner_presets_that_compile() {
                 ..ask()
             },
             with_protected_gap(PresetRow {
-                description: "Works in the project and can use the web; an automatic reviewer \
+                description: "Works in the project and uses the web; an automatic reviewer \
                               approves each action. Commands can reach any host on the network. \
                               The vendor's own settings decide which changes it can make."
                     .into(),
@@ -376,6 +376,35 @@ fn permission_presets_are_the_owner_presets_that_compile() {
     );
     // No permission compiler, so no rule set can apply: no presets.
     assert_eq!(presets("local"), []);
+}
+
+/// Readers accept a preset description up to `MAX_DESCRIPTION_BYTES` (512), but FerroDeck
+/// clients already deployed before #699 cap it at the old 256-byte limit (`MAX_LABEL_BYTES`)
+/// and reject the whole catalog response when one description is longer, which blocks spin-up
+/// for that vendor until the page reloads. So every built-in preset description, for every
+/// vendor, stays at or under 256 bytes; the larger reader limit is headroom only.
+#[test]
+fn every_built_in_preset_description_fits_the_deployed_client_limit() {
+    let old_client_limit = fl_core::vendor_adapter::MAX_LABEL_BYTES;
+    assert_eq!(old_client_limit, 256);
+    assert!(old_client_limit < fl_core::vendor_adapter::MAX_DESCRIPTION_BYTES);
+    let mut described = 0;
+    for adapter in default_catalog_registry().iter() {
+        for preset in adapter.built_in().permission_presets {
+            let Some(description) = preset.description else {
+                continue;
+            };
+            described += 1;
+            assert!(
+                description.len() <= old_client_limit,
+                "{} `{}`: {} bytes: {description}",
+                adapter.vendor_id(),
+                preset.id,
+                description.len()
+            );
+        }
+    }
+    assert!(described > 0);
 }
 
 #[test]

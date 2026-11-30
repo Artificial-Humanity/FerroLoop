@@ -93,9 +93,11 @@ pub const MAX_ID_BYTES: usize = 128;
 /// The longest model, effort or permission preset label, in UTF-8 bytes.
 pub const MAX_LABEL_BYTES: usize = 256;
 
-/// The longest permission preset description, in UTF-8 bytes. Longer than a label: a description
-/// carries every sentence about what the vendor cannot enforce, and those are never dropped to
-/// fit (the hosted Codex `workspace` text, #697).
+/// The longest permission preset description that a reader accepts, in UTF-8 bytes. Longer than
+/// a label: a description carries every sentence about what the vendor cannot enforce, and
+/// those are never dropped to fit. FerroDeck clients deployed before #699 still cap descriptions
+/// at [`MAX_LABEL_BYTES`] and reject the whole catalog when one is longer, so the built-in
+/// presets stay within 256 bytes (a registry test checks it); this larger limit is headroom.
 pub const MAX_DESCRIPTION_BYTES: usize = 512;
 
 /// Where a catalog answer came from.

@@ -179,15 +179,11 @@ const PRESETS: [PresetSpec; 4] = [
 /// grants the web allow.
 fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
     let subject = if grants.writes {
-        "Makes changes in the project"
+        "Changes the project"
     } else {
         "Works in the project"
     };
-    let web = if grants.web {
-        " and can use the web"
-    } else {
-        ""
-    };
+    let web = if grants.web { " and uses the web" } else { "" };
     let approval = match auto_approval {
         AutoApproval::Native if grants.writes => " without asking.",
         AutoApproval::Native => ".",
@@ -219,9 +215,10 @@ const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network
 /// [`OPEN_NETWORK_SENTENCE`] when the open network is Codex's `network_access=true`
 /// ([`SERVER_NETWORK_FORM`]). A hosted Codex seat is a `--remote` client of the shared
 /// app-server, which runs the sandbox, and it is not yet runtime-proven that the server applies
-/// the key (#697). The open network is still disclosed (the safe side); the sentence only drops
-/// the certainty.
-const SERVER_NETWORK_SENTENCE: &str = " Commands can reach any host (hosted: unproven).";
+/// the key (#697). The network reach is still disclosed (the safe side); the sentence only
+/// drops the certainty. It is terse so that the hosted Codex `workspace` text stays within the
+/// 256 bytes that deployed FerroDeck clients accept (#699).
+const SERVER_NETWORK_SENTENCE: &str = " Hosted: network reach unproven.";
 
 /// The native form of a web allow that a hosted Codex seat passes to the shared app-server
 /// rather than to a sandbox of its own ([`SERVER_NETWORK_SENTENCE`]).
@@ -453,20 +450,16 @@ fn ungated_asks(plan: &CompiledPlan) -> impl Iterator<Item = Capability> + '_ {
 /// does not gate.
 fn ungated_ask_note(capability: Capability) -> &'static str {
     match capability {
-        Capability::FsReadWorkspace => "This vendor does not ask before reading project files.",
-        Capability::FsReadExternal => {
-            "This vendor does not ask before reading files outside the project."
-        }
-        Capability::FsWriteWorkspace => "This vendor does not ask before changing project files.",
-        Capability::FsWriteExternal => {
-            "This vendor does not ask before changing files outside the project."
-        }
+        Capability::FsReadWorkspace => "Does not ask before reading project files.",
+        Capability::FsReadExternal => "Does not ask before reading files outside the project.",
+        Capability::FsWriteWorkspace => "Does not ask before changing project files.",
+        Capability::FsWriteExternal => "Does not ask before changing files outside the project.",
         Capability::FsWriteProtected => {
-            "This vendor does not ask before changing protected paths, such as .git."
+            "Does not ask before changing protected paths such as .git."
         }
-        Capability::ShellExec => "This vendor does not ask before shell commands.",
-        Capability::NetworkWeb => "This vendor does not ask before web access.",
-        Capability::McpToolCall => "This vendor does not ask before MCP tool calls.",
+        Capability::ShellExec => "Does not ask before shell commands.",
+        Capability::NetworkWeb => "Does not ask before web access.",
+        Capability::McpToolCall => "Does not ask before MCP tool calls.",
     }
 }
 
@@ -474,8 +467,8 @@ fn ungated_ask_note(capability: Capability) -> &'static str {
 /// external-write ask that a hosted Codex plan leaves ungated because the shared app-server sets
 /// the extra writable roots ([`CODEX_HOSTED_WRITABLE_ROOTS_NOTE`], #697). Codex still asks before
 /// writes outside the workspace and those roots, so the generic sentence would overstate it.
-const HOSTED_CODEX_ROOTS_SENTENCE: &str =
-    "On hosted Codex the shared app-server sets the extra writable folders.";
+/// Terse, as [`SERVER_NETWORK_SENTENCE`], for the 256-byte limit of deployed clients (#699).
+const HOSTED_CODEX_ROOTS_SENTENCE: &str = "Hosted: the app-server sets extra writable folders.";
 
 /// The sentence for each ask that `plan` leaves ungated ([`ungated_asks`]): the
 /// [`HOSTED_CODEX_ROOTS_SENTENCE`] for an external-write default whose receipt line carries
@@ -585,16 +578,14 @@ fn ungranted_allow_note(capability: Capability) -> &'static str {
 /// that the vendor cannot enforce.
 fn unenforced_note(capability: Capability) -> &'static str {
     match capability {
-        Capability::FsWriteProtected => {
-            "This vendor cannot block writes to protected paths, such as .git."
-        }
-        Capability::FsReadWorkspace => "This vendor cannot block reads in the project.",
-        Capability::FsReadExternal => "This vendor cannot block reads outside the project.",
-        Capability::FsWriteWorkspace => "This vendor cannot block writes in the project.",
-        Capability::FsWriteExternal => "This vendor cannot block writes outside the project.",
-        Capability::ShellExec => "This vendor cannot block shell commands.",
-        Capability::NetworkWeb => "This vendor cannot block web access.",
-        Capability::McpToolCall => "This vendor cannot block MCP tool calls.",
+        Capability::FsWriteProtected => "Cannot block writes to protected paths such as .git.",
+        Capability::FsReadWorkspace => "Cannot block reads in the project.",
+        Capability::FsReadExternal => "Cannot block reads outside the project.",
+        Capability::FsWriteWorkspace => "Cannot block writes in the project.",
+        Capability::FsWriteExternal => "Cannot block writes outside the project.",
+        Capability::ShellExec => "Cannot block shell commands.",
+        Capability::NetworkWeb => "Cannot block web access.",
+        Capability::McpToolCall => "Cannot block MCP tool calls.",
     }
 }
 
@@ -1670,7 +1661,7 @@ mod tests {
         assert_eq!(
             descriptions,
             [
-                "Makes changes in the project and can use the web without asking. Note A.",
+                "Changes the project and uses the web without asking. Note A.",
                 "No limits. Can change any file and run any command. Note B."
             ]
         );
@@ -1699,52 +1690,48 @@ mod tests {
         let write_note = ungranted_allow_note(Capability::FsWriteWorkspace);
         assert_eq!(
             describe(AutoApproval::Native, true, true),
-            format!(
-                "Makes changes in the project and can use the web without asking. {write_note}"
-            )
+            format!("Changes the project and uses the web without asking. {write_note}")
         );
         assert_eq!(
             describe(AutoApproval::VendorReviewer, true, true),
             format!(
-                "Makes changes in the project and can use the web; an automatic reviewer \
+                "Changes the project and uses the web; an automatic reviewer \
                  approves each action. {write_note}"
             )
         );
         assert_eq!(
             describe(AutoApproval::AskHuman, true, true),
             format!(
-                "Makes changes in the project and can use the web; asks you when the vendor \
+                "Changes the project and uses the web; asks you when the vendor \
                  wants approval. {write_note}"
             )
         );
         // A plan that does not grant the web: the description does not claim it.
         assert_eq!(
             describe(AutoApproval::Native, true, false),
-            format!("Makes changes in the project without asking. {write_note}")
+            format!("Changes the project without asking. {write_note}")
         );
         assert_eq!(
             describe(AutoApproval::VendorReviewer, true, false),
             format!(
-                "Makes changes in the project; an automatic reviewer approves each action. \
+                "Changes the project; an automatic reviewer approves each action. \
                  {write_note}"
             )
         );
         assert_eq!(
             describe(AutoApproval::AskHuman, true, false),
-            format!(
-                "Makes changes in the project; asks you when the vendor wants approval. {write_note}"
-            )
+            format!("Changes the project; asks you when the vendor wants approval. {write_note}")
         );
         // A plan that does not grant workspace writes: no claim of changes, the vendor's
         // settings decide, and the workspace-write note, which would repeat that, is left out.
         assert_eq!(
             describe(AutoApproval::Native, false, true),
-            "Works in the project and can use the web. The vendor's own settings decide which \
+            "Works in the project and uses the web. The vendor's own settings decide which \
              changes it can make without asking."
         );
         assert_eq!(
             describe(AutoApproval::VendorReviewer, false, true),
-            "Works in the project and can use the web; an automatic reviewer approves each \
+            "Works in the project and uses the web; an automatic reviewer approves each \
              action. The vendor's own settings decide which changes it can make."
         );
         assert_eq!(
@@ -1774,27 +1761,27 @@ mod tests {
             |auto_approval, writes, web| describe_network(auto_approval, writes, web, false);
         assert_eq!(
             describe_open(AutoApproval::Native, true, true),
-            "Makes changes in the project and can use the web without asking. Commands can reach \
+            "Changes the project and uses the web without asking. Commands can reach \
              any host on the network."
         );
         assert_eq!(
             describe_open(AutoApproval::VendorReviewer, false, true),
-            "Works in the project and can use the web; an automatic reviewer approves each \
+            "Works in the project and uses the web; an automatic reviewer approves each \
              action. Commands can reach any host on the network. The vendor's own settings \
              decide which changes it can make."
         );
         // Fail-safe: an open network is disclosed even without the web claim.
         assert_eq!(
             describe_open(AutoApproval::AskHuman, true, false),
-            "Makes changes in the project; asks you when the vendor wants approval. Commands can \
+            "Changes the project; asks you when the vendor wants approval. Commands can \
              reach any host on the network."
         );
         // Codex's `network_access=true` reaches the shared app-server on a hosted seat, unproven
         // to apply there (#697): still disclosed, without the certainty.
         assert_eq!(
             describe_network(AutoApproval::VendorReviewer, true, true, true),
-            "Makes changes in the project and can use the web; an automatic reviewer approves \
-             each action. Commands can reach any host (hosted: unproven)."
+            "Changes the project and uses the web; an automatic reviewer approves each action. \
+             Hosted: network reach unproven."
         );
         // Each vendor's `auto` preset, when offered, starts with its default auto-approval's
         // text for what its plan grants (notes follow it).
@@ -1823,12 +1810,20 @@ mod tests {
     /// the base text, with no repeated note. Derived from each vendor's plan, not a vendor list.
     #[test]
     fn the_workspace_preset_claims_only_what_the_plan_grants() {
-        let web_claim = "can use the web";
+        let web_claim = "uses the web";
         let web_note = ungranted_allow_note(Capability::NetworkWeb);
-        let write_claim = "Makes changes in the project";
+        let write_claim = "Changes the project";
         let write_note = ungranted_allow_note(Capability::FsWriteWorkspace);
-        // Codex's server-side sentence ([`SERVER_NETWORK_SENTENCE`]) starts the same way.
-        let network_claim = "Commands can reach any host";
+        // Either network sentence: the open one, or Codex's server-side one on a hosted seat.
+        let network_claims = [
+            OPEN_NETWORK_SENTENCE.trim_start(),
+            SERVER_NETWORK_SENTENCE.trim_start(),
+        ];
+        let network_claim = |description: &str| {
+            network_claims
+                .iter()
+                .any(|claim| description.contains(claim))
+        };
         let (mut web, mut writes, mut network) = ((0, 0), (0, 0), (0, 0));
         for vendor in Vendor::ALL {
             let Some(preset) = default_presets(vendor)
@@ -1847,22 +1842,13 @@ mod tests {
             if grants_exactly(&plan, Capability::NetworkWeb) {
                 if opens_sandbox_network(&plan) {
                     network.0 += 1;
-                    assert!(
-                        description.contains(network_claim),
-                        "{vendor:?}: {description}"
-                    );
+                    assert!(network_claim(&description), "{vendor:?}: {description}");
                 } else {
                     network.1 += 1;
-                    assert!(
-                        !description.contains(network_claim),
-                        "{vendor:?}: {description}"
-                    );
+                    assert!(!network_claim(&description), "{vendor:?}: {description}");
                 }
             } else {
-                assert!(
-                    !description.contains(network_claim),
-                    "{vendor:?}: {description}"
-                );
+                assert!(!network_claim(&description), "{vendor:?}: {description}");
             }
             if grants_exactly(&plan, Capability::NetworkWeb) {
                 web.0 += 1;
@@ -2170,7 +2156,7 @@ mod tests {
         );
         assert_eq!(
             unenforced_note(Capability::FsWriteProtected),
-            "This vendor cannot block writes to protected paths, such as .git."
+            "Cannot block writes to protected paths such as .git."
         );
     }
 
@@ -2308,16 +2294,16 @@ mod tests {
         assert_eq!(
             notes(UnenforcedDefaults::Acknowledge),
             [
-                "This vendor cannot block writes to protected paths, such as .git.",
+                "Cannot block writes to protected paths such as .git.",
                 HOSTED_CODEX_ROOTS_SENTENCE,
-                "This vendor does not ask before MCP tool calls."
+                "Does not ask before MCP tool calls."
             ]
         );
         assert_eq!(
             notes(UnenforcedDefaults::Refuse),
             [
                 HOSTED_CODEX_ROOTS_SENTENCE,
-                "This vendor does not ask before MCP tool calls."
+                "Does not ask before MCP tool calls."
             ]
         );
         // A local Codex plan enforces the external-write default: no sentence for it.
@@ -2332,7 +2318,7 @@ mod tests {
         }
         assert_eq!(
             ungated_ask_notes(&local).collect::<Vec<_>>(),
-            ["This vendor does not ask before MCP tool calls."]
+            ["Does not ask before MCP tool calls."]
         );
         // The hosted sentence needs the hosted receipt line: an ungated external-write ask
         // without it keeps the generic sentence.
@@ -2344,7 +2330,7 @@ mod tests {
             ungated_ask_notes(&generic).collect::<Vec<_>>(),
             [
                 ungated_ask_note(Capability::FsWriteExternal),
-                "This vendor does not ask before MCP tool calls."
+                "Does not ask before MCP tool calls."
             ]
         );
         assert_eq!(
@@ -2465,7 +2451,7 @@ mod tests {
             .description
             .clone()
             .unwrap();
-        assert!(!description.contains("can use the web"), "{description}");
+        assert!(!description.contains("uses the web"), "{description}");
         assert!(
             description.contains(SERVER_NETWORK_SENTENCE.trim_start()),
             "{description}"
@@ -2564,8 +2550,8 @@ mod tests {
         assert_eq!(
             presets[0].description.as_deref(),
             Some(
-                "Makes changes in the project and can use the web; an automatic reviewer approves \
-                 each action. This vendor cannot block writes to protected paths, such as .git."
+                "Changes the project and uses the web; an automatic reviewer approves \
+                 each action. Cannot block writes to protected paths such as .git."
             )
         );
     }
