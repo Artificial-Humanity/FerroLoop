@@ -1,6 +1,7 @@
 import { AreaBadge, areaReferenceIndex, CoverageChips } from "./AreaCoverage";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { HubApiClient, HubApiError } from "../api/client";
+import { effectsRecord } from "../api/ruleSets";
 import { roleLabel, roleOptions, selectedRoleOptions, useRoles } from "../hooks/useRoles";
 import { useRuleSets } from "../hooks/useRuleSets";
 import type { AreaRecord, HubAuthority, ProjectSummary, SessionQuotaUsage } from "../types/api";
@@ -546,7 +547,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     if (!ruleSets || agentPermissionMatrix) return;
     const set = ruleSetFor(ruleSets, agentRulePreset);
     if (set) {
-      setAgentPermissionMatrix({ ...set.effects });
+      setAgentPermissionMatrix(effectsRecord(set.effects));
       setAgentPatternRules(set.pattern_rules);
     }
   }, [ruleSets, agentPermissionMatrix, agentRulePreset]);
@@ -2114,7 +2115,10 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                         <option value="accept-edits">accept-edits</option>
                         <option value="auto">auto</option>
                         <option value="plan">plan</option>
-                        <option value="bypass">bypass (skip prompts)</option>
+                        {/* As in spin-up: no bypass without the Hub's rule sets (#667). */}
+                        <option value="bypass" disabled={rulesDisabled}>
+                          bypass (skip prompts)
+                        </option>
                       </select>
                     </div>
 
@@ -2208,7 +2212,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                           const set = ruleSets && ruleSetFor(ruleSets, nextPreset);
                           if (!set) return;
                           setAgentRulePreset(nextPreset);
-                          setAgentPermissionMatrix({ ...set.effects });
+                          setAgentPermissionMatrix(effectsRecord(set.effects));
                           setAgentPatternRules(set.pattern_rules);
                         }}
                         style={{
@@ -2328,7 +2332,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                       const rules = ruleSets && permissionModeRules(nextMode, ruleSets);
                       if (!rules) return;
                       setAgentPermissionMode(nextMode);
-                      setAgentPermissionMatrix({ ...rules.effects });
+                      setAgentPermissionMatrix(effectsRecord(rules.effects));
                       setAgentPatternRules(rules.pattern_rules);
                       if (nextMode === "auto-accept") {
                         setAgentPosture("bypass");
@@ -2425,7 +2429,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                               setAgentPermissionMode("granular");
                               setAgentRulePreset("custom");
                               setAgentPermissionMatrix(
-                                (prev) => prev && { ...prev, [cap]: nextAction },
+                                (prev) => prev && effectsRecord(prev, { [cap]: nextAction }),
                               );
                             }}
                           >

@@ -14,7 +14,8 @@ import type {
   SpinUpSessionResponse,
 } from "../types/api";
 import { TEST_PROJECTS } from "./fixtures/testAgents";
-import { goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
+import { parseRuleSetsResponse } from "../api/ruleSets";
+import { GOLDEN_RULE_SETS, goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
 
 afterEach(() => {
   cleanup();
@@ -240,6 +241,46 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     }
     expect(screen.queryByTestId("spin-up-bypass-note")).toBeNull();
   });
+
+  it.each(["ask", "bypass"] as const)(
+    "sends a served rule set's pattern rules under %s only when the posture applies rules",
+    async (posture) => {
+      // Fixture level: no preset has pattern rules today; a newer Hub could serve some.
+      const body = JSON.parse(GOLDEN_RULE_SETS) as {
+        rule_sets: { id: string; pattern_rules: unknown[] }[];
+      };
+      const allow = {
+        capability: "shell_exec",
+        effect: "allow",
+        pattern: { kind: "argv_prefix", argv: ["git", "status"] },
+      };
+      const deny = {
+        capability: "network_web",
+        effect: "deny",
+        pattern: { kind: "domain", domain: "example.com" },
+      };
+      body.rule_sets.find((set) => set.id === "workspace")!.pattern_rules = [allow, deny];
+      vi.spyOn(HubApiClient.prototype, "getRuleSets").mockResolvedValue(
+        parseRuleSetsResponse(body),
+      );
+      const onSpinUp = renderDialog();
+      await screen.findByTestId("spin-up-compile-receipt");
+      fireEvent.change(screen.getByTestId("spin-up-posture-select"), {
+        target: { value: posture },
+      });
+      fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
+      await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+      const policy = onSpinUp.mock.calls[0][0].permission_policy as CanonicalPermissionPolicy;
+      expect(policy.posture).toBe(posture);
+      const patternRules = policy.rules.filter((r) => r.pattern);
+      if (posture === "bypass") {
+        // Bypass enforces no rules: not the deny, and not the allow either.
+        expect(patternRules).toEqual([]);
+      } else {
+        expect(patternRules).toEqual([allow, deny]);
+      }
+    },
+  );
 
   it("builds auto-accept rules whose effect is the matrix value for every capability", () => {
     const ruleSets = goldenRuleSets();

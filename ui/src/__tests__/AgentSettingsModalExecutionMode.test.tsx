@@ -313,3 +313,49 @@ describe("AgentSettingsModal rule sets (#667)", () => {
     expect(screen.getByTestId("agent-save-permissions-btn")).toBeDisabled();
   });
 });
+
+describe("AgentSettingsModal bypass needs the rule sets, as in spin-up (#687)", () => {
+  /** The posture options by value. */
+  function postureOptions(): Record<string, HTMLOptionElement> {
+    const select = screen.getByTestId("agent-posture-select") as HTMLSelectElement;
+    return Object.fromEntries(Array.from(select.options).map((o) => [o.value, o]));
+  }
+
+  it("does not offer bypass while the rule sets load or after they fail", async () => {
+    let fail!: (err: Error) => void;
+    const getRuleSets = vi.fn(() => new Promise((_res, rej) => (fail = rej)));
+    render(
+      <AgentSettingsModal
+        {...modalProps({
+          initialTab: "permissions",
+          apiClient: { getRuleSets } as unknown as HubApiClient,
+        })}
+      />,
+    );
+    expect(postureOptions().bypass.disabled).toBe(true);
+    await waitFor(() => expect(getRuleSets).toHaveBeenCalledTimes(1));
+    expect(postureOptions().bypass.disabled).toBe(true);
+    fail(new Error("Hub is down"));
+    expect(await screen.findByText(/Rule sets unavailable \(Hub is down\)/)).toBeInTheDocument();
+    const options = postureOptions();
+    expect(options.bypass.disabled).toBe(true);
+    for (const value of ["ask", "accept-edits", "auto", "plan"]) {
+      expect(options[value].disabled, value).toBe(false);
+    }
+    expect(screen.getByTestId("agent-save-permissions-btn")).toBeDisabled();
+  });
+
+  it("offers bypass once the rule sets load", async () => {
+    const getRuleSets = vi.fn(async () => goldenRuleSets());
+    render(
+      <AgentSettingsModal
+        {...modalProps({
+          initialTab: "permissions",
+          apiClient: { getRuleSets } as unknown as HubApiClient,
+        })}
+      />,
+    );
+    await screen.findByTestId("agent-compile-receipt");
+    expect(postureOptions().bypass.disabled).toBe(false);
+  });
+});

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { HubApiClient } from "../api/client";
+import { effectsRecord } from "../api/ruleSets";
 import { roleOptions, selectedRoleOptions, useRoles } from "../hooks/useRoles";
 import { useRuleSets } from "../hooks/useRuleSets";
 import {
@@ -371,7 +372,7 @@ export function permissionModeRules(
   ruleSets: RuleSetsResponse,
 ): Pick<RuleSet, "effects" | "pattern_rules"> | null {
   if (mode === "auto-accept") {
-    const effects = {} as UniversalPermissionMatrix;
+    const effects = effectsRecord();
     for (const { id, default: canonicalDefault } of ruleSets.capabilities) {
       effects[id] = id === "fs_write_protected" ? canonicalDefault : "allow";
     }
@@ -393,7 +394,7 @@ export const BYPASS_GRID_NOTE =
 export function bypassEffects(
   capabilities: readonly CapabilityDefault[],
 ): UniversalPermissionMatrix {
-  const effects = {} as UniversalPermissionMatrix;
+  const effects = effectsRecord();
   for (const { id } of capabilities) effects[id] = "allow";
   return effects;
 }
@@ -832,7 +833,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     if (!ruleSets || permissionMatrix) return;
     const set = ruleSetFor(ruleSets, rulePreset);
     if (set) {
-      setPermissionMatrix({ ...set.effects });
+      setPermissionMatrix(effectsRecord(set.effects));
       setPatternRules(set.pattern_rules);
     }
   }, [ruleSets, permissionMatrix, rulePreset]);
@@ -1629,7 +1630,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                         if (!set) return;
                         setPermissionsTouched(true);
                         setRulePreset(nextPreset);
-                        setPermissionMatrix({ ...set.effects });
+                        setPermissionMatrix(effectsRecord(set.effects));
                         setPatternRules(set.pattern_rules);
                       }}
                       style={{ width: "100%", fontSize: "10.5px" }}
@@ -1733,7 +1734,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                     // Auto-accept is the bypass posture, whose all-allow grid is derived: the
                     // user's grid is kept for when they leave bypass.
                     if (nextMode !== "auto-accept") {
-                      setPermissionMatrix({ ...rules.effects });
+                      setPermissionMatrix(effectsRecord(rules.effects));
                       setPatternRules(rules.pattern_rules);
                     }
                     if (nextMode === "auto-accept") {
@@ -1799,7 +1800,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                           setPermissionMode("granular");
                           setRulePreset("custom");
                           setPermissionMatrix(
-                            (prev) => prev && { ...prev, [cap]: nextAction },
+                            (prev) => prev && effectsRecord(prev, { [cap]: nextAction }),
                           );
                         }}
                       >
