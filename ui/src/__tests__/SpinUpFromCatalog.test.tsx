@@ -478,7 +478,7 @@ describe("spin-up effort sends nothing unless chosen or required (#635)", () => 
     const onSpinUp = renderDialog();
     await catalogLoaded();
     expect(options(effortSelect())).toEqual([
-      ["", "Vendor default (High)"],
+      ["", "Vendor default (catalog: High)"],
       ["low", "Low"],
       ["high", "High"],
     ]);
@@ -524,12 +524,26 @@ describe("spin-up permission preview for a vendor it does not know (#635)", () =
       NO_PERMISSION_PREVIEW,
     );
     const posture = screen.getByTestId("spin-up-posture-select") as HTMLSelectElement;
-    // A bypass posture without a policy would skip the Hub's Owner check (#684).
-    expect(Array.from(posture.options).find((o) => o.value === "bypass")).toBeDisabled();
     fireEvent.change(posture, { target: { value: "ask" } });
     fireEvent.click(submit());
     await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
     expect(onSpinUp.mock.calls[0][0]).toMatchObject({ posture: "ask" });
+    expect(onSpinUp.mock.calls[0][0]).not.toHaveProperty("permission_policy");
+  });
+
+  it("offers bypass once the rule sets are ready and sends it as the plain posture", async () => {
+    // The Hub gates a plain `posture: bypass` on Owner authority (#688).
+    stubGoldenVendors();
+    const onSpinUp = renderDialog();
+    await catalogLoaded();
+    await screen.findByTestId("spin-up-no-permission-preview");
+    const posture = screen.getByTestId("spin-up-posture-select") as HTMLSelectElement;
+    expect(Array.from(posture.options).find((o) => o.value === "bypass")).toBeEnabled();
+    fireEvent.change(posture, { target: { value: "bypass" } });
+    expect(posture).toHaveValue("bypass");
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0]).toMatchObject({ posture: "bypass" });
     expect(onSpinUp.mock.calls[0][0]).not.toHaveProperty("permission_policy");
   });
 });

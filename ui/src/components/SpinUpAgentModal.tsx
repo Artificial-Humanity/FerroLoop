@@ -112,11 +112,12 @@ export function spinUpEffortLabel(effort: EffortOption, defaultEffort: string | 
 
 /**
  * The text of the effort select's "send nothing" option: `Vendor default`, with the catalog's
- * default effort named when the model lists it (`Vendor default (High)`).
+ * default effort named when the model lists it (`Vendor default (catalog: High)`). The user's
+ * own vendor config can override that default, so the label says where it comes from.
  */
 export function spinUpVendorDefaultEffortLabel(model: ModelOption | null): string {
   const effort = model?.efforts.find((e) => e.id === model.default_effort);
-  return effort ? `Vendor default (${effort.label ?? effort.id})` : "Vendor default";
+  return effort ? `Vendor default (catalog: ${effort.label ?? effort.id})` : "Vendor default";
 }
 
 /**
@@ -1157,13 +1158,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     }
 
     if (posture === "bypass" && !rulesReady) {
-      // The Hub checks Owner authority on a bypass policy, not on the plain posture (#684).
       setError("Posture bypass needs the Hub's rule sets; they are not available.");
-      return;
-    }
-    if (posture === "bypass" && !permissionPreviewKnown) {
-      // No policy is sent for this vendor, so the plain posture would skip that check (#684).
-      setError("Posture bypass is not offered for this vendor: it has no permission preview.");
       return;
     }
 
@@ -1834,9 +1829,10 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                       <option value="accept-edits">accept-edits</option>
                       <option value="auto">auto (default)</option>
                       <option value="plan">plan</option>
-                      {/* Without rule sets no policy is sent, and the Hub gates only a
-                          bypass policy (#684): the plain posture would skip that check. */}
-                      <option value="bypass" disabled={!rulesReady || !permissionPreviewKnown}>
+                      {/* Bypass waits for the Hub's rule sets. For a vendor without a
+                          permission preview it is sent as the plain posture, which the Hub
+                          gates on Owner authority too (#688). */}
+                      <option value="bypass" disabled={!rulesReady}>
                         bypass (skip prompts)
                       </option>
                     </select>

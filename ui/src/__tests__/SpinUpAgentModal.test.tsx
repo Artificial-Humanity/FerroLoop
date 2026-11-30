@@ -805,8 +805,8 @@ describe("SpinUpAgentModal", () => {
       },
     );
     const onClose = vi.fn();
-    // Bypass is offered only with the Hub's rule sets, so that it is sent as a policy, and only
-    // for a vendor the permission preview knows.
+    // Bypass is offered only with the Hub's rule sets. The vendor is one the permission preview
+    // knows, so bypass is sent as a policy.
     const ruleSetsStub = stubGoldenRuleSets();
     vendorStubs.vendors.mockImplementation(async () => previewedLaunchVendors());
 

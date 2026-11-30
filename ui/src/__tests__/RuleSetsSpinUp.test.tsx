@@ -150,7 +150,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     const onSpinUp = renderDialog();
     await screen.findByText(/Rule sets unavailable \(Hub is down\)/);
     expect(postureOptions().bypass.disabled).toBe(true);
-    // Even a forced selection is refused before the request: the Hub would not gate it.
+    // Even a forced selection is refused before the request.
     fireEvent.change(screen.getByTestId("spin-up-posture-select"), { target: { value: "bypass" } });
     await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
