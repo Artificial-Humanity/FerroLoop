@@ -554,7 +554,7 @@ fn tailored_presets_have_no_rule_set_and_claim_no_block() {
             }
         }
     }
-    assert_eq!(seen, 3, "the tailored presets of Antigravity and Codex");
+    assert_eq!(seen, 5, "the tailored presets of Antigravity and Codex");
 }
 
 /// Readers accept a preset description up to `MAX_DESCRIPTION_BYTES` (512), but FerroDeck
