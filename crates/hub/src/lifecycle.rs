@@ -3744,12 +3744,16 @@ impl SpinUpRequest {
     /// * `confirm_permission_preset`, or a `permission_preset` whose catalog entry (the same
     ///   catalog the launch resolves it from) has `requires_confirmation` (full access);
     /// * a `permission_policy` with posture `bypass`, sandbox `off` or
-    ///   `unenforced_defaults: acknowledge`.
+    ///   `unenforced_defaults: acknowledge`;
+    /// * a plain `posture: bypass`, with no preset or policy (#684).
     ///
     /// Every other catalog preset (a Codex or Muse workspace preset that acknowledges
-    /// unenforced defaults through its catalog entry too) and any other policy stay open to a
-    /// Peer. The plain `posture` field is not checked here. An unknown preset is not this
-    /// check's concern: the launch refuses it (400).
+    /// unenforced defaults through its catalog entry too), any other policy and any other plain
+    /// posture stay open to a Peer. An unknown preset is not this check's concern: the launch
+    /// refuses it (400).
+    ///
+    /// Only the spin-up HTTP handler calls this. A request built in-process (remodel, balance
+    /// switch, restore, restart) is not checked: it relaunches what the stored record holds.
     pub(crate) fn permission_only_the_owner_may_choose(
         &self,
         env: &LifecycleEnv<'_>,
@@ -3766,7 +3770,11 @@ impl SpinUpRequest {
                 return Some("a permission preset that needs confirmation");
             }
         }
-        let policy = self.permission_policy.as_ref()?;
+        let Some(policy) = self.permission_policy.as_ref() else {
+            let plain = trimmed_opt(&self.permission_preset).is_none();
+            return (plain && self.posture == Posture::Bypass)
+                .then_some("a plain `posture: bypass`");
+        };
         if policy.posture == Posture::Bypass {
             Some("a permission policy with posture `bypass`")
         } else if policy.sandbox == SandboxChoice::Off {
