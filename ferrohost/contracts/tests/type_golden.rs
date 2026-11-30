@@ -149,6 +149,7 @@ fn vendor_launch_request_serde() {
         remote_control: false,
         posture: Posture::Ask,
         auto_approval: None,
+        permission_args: None,
     };
     golden(
         &request,
@@ -189,6 +190,14 @@ fn vendor_launch_request_serde() {
     assert!(
         error.to_string().contains("missing field `remote_control`"),
         "{error}"
+    );
+    // `permission_args` is written when the caller compiled the arguments, and absent otherwise.
+    request.permission_args = Some(vec!["-a".into(), "never".into()]);
+    golden(
+        &request,
+        &format!(
+            r#"{{"binding":{BINDING_JSON},"persona":"ferris","model":"gpt-5","thinking_effort":null,"initial_prompt":"hello","cwd":"/work","home_dir":null,"remote_control":false,"posture":"auto","permission_args":["-a","never"]}}"#
+        ),
     );
 }
 
@@ -261,12 +270,13 @@ fn attach_or_resume_request_serde_and_defaults() {
         remote_control: false,
         posture: Posture::Bypass,
         auto_approval: Some(AutoApproval::Native),
+        permission_args: Some(vec!["--permission-mode".into(), "bypassPermissions".into()]),
         ..request.clone()
     };
     golden(
         &full,
         &format!(
-            r#"{{"binding":{BINDING_JSON},"vendor_session_id":"sid-9","control_endpoint":"unix:/run/c.sock","cwd":"/w","home_dir":"/h","persona":"ferris","model":"m","thinking_effort":"high","remote_control":false,"posture":"bypass","auto_approval":"native"}}"#
+            r#"{{"binding":{BINDING_JSON},"vendor_session_id":"sid-9","control_endpoint":"unix:/run/c.sock","cwd":"/w","home_dir":"/h","persona":"ferris","model":"m","thinking_effort":"high","remote_control":false,"posture":"bypass","auto_approval":"native","permission_args":["--permission-mode","bypassPermissions"]}}"#
         ),
     );
     // `remote_control` defaults to true and `posture` to auto when absent.
@@ -481,6 +491,7 @@ fn launch_and_screen_data_types_keep_their_defaults() {
             remote_control: true,
             posture: Posture::Auto,
             auto_approval: None,
+            permission_args: None,
         }
     );
     let spec = LaunchSpec {

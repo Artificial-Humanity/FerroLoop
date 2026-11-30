@@ -651,24 +651,18 @@ impl Launch for CodexHostAdapter {
         &self,
         request: &VendorLaunchRequest,
     ) -> Result<VendorLaunchPlan, VendorAdapterError> {
-        let auto_approval = request
-            .auto_approval
-            .unwrap_or_else(|| fl_core::permissions::Vendor::Codex.default_auto_approval());
-        let perms = fl_core::permissions::compile_posture(
+        let permission_args = crate::host_permission_args(
             fl_core::permissions::Vendor::Codex,
-            &fl_core::permissions::VendorFacts::new(fl_core::permissions::Transport::Pty),
+            self.vendor_id(),
+            request.permission_args.as_deref(),
             request.posture,
-            auto_approval,
-        )
-        .map_err(|e| VendorAdapterError::PermissionRefused {
-            vendor: self.vendor_id().to_string(),
-            reason: format!("posture: {e}"),
-        })?;
+            request.auto_approval,
+        )?;
         let cfg =
             self.validate_config(request.model.as_deref(), request.thinking_effort.as_deref())?;
         let binary = self.resolve_binary(request.home_dir.as_deref());
         let mut argv = vec![binary.clone()];
-        argv.extend(perms.launch_args);
+        argv.extend(permission_args.iter().cloned());
         if request.remote_control {
             argv.extend(["--remote".to_string(), "unix://".to_string()]);
         }
@@ -697,7 +691,7 @@ impl Launch for CodexHostAdapter {
             env: build_codex_launch_env(request.home_dir.as_deref()),
             cwd: request.cwd.clone(),
             remote_control: request.remote_control,
-            permission_args: Vec::new(),
+            permission_args,
         })
     }
 }
@@ -2484,6 +2478,40 @@ mod tests {
     }
 
     #[test]
+    fn precompiled_permission_args_are_used_as_they_are() {
+        let tmp = TempDir::new().unwrap();
+        let adapter = CodexHostAdapter::new();
+        let args: Vec<String> = [
+            "-a",
+            "on-request",
+            "-s",
+            "workspace-write",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+        ]
+        .map(String::from)
+        .to_vec();
+        let req = VendorLaunchRequest {
+            binding: AdapterIdentityBinding::new("codex:ada", 1, "Ada:codex", None),
+            persona: "ada".into(),
+            model: None,
+            thinking_effort: None,
+            initial_prompt: "Hydrate".into(),
+            cwd: None,
+            home_dir: Some(tmp.path().to_path_buf()),
+            remote_control: false,
+            posture: fl_core::permissions::Posture::Bypass,
+            auto_approval: None,
+            permission_args: Some(args.clone()),
+        };
+        let plan = adapter.prepare_launch(&req).unwrap();
+        let mut expected = args.clone();
+        expected.push("Hydrate".into());
+        assert_eq!(&plan.argv[1..], expected.as_slice());
+        assert_eq!(plan.permission_args, args);
+    }
+
+    #[test]
     fn prepare_launch_builds_expected_argv_and_omits_agent_persona() {
         let adapter = CodexHostAdapter::new();
         let req = VendorLaunchRequest {
@@ -2497,6 +2525,7 @@ mod tests {
             remote_control: true,
             posture: fl_core::permissions::Posture::Auto,
             auto_approval: None,
+            permission_args: None,
         };
         let plan = adapter.prepare_launch(&req).unwrap();
         assert_eq!(plan.vendor_id, "codex");

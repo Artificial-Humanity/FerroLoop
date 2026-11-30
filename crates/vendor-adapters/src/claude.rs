@@ -233,24 +233,48 @@ impl fl_core::VendorVersionAdapter for ClaudeHostAdapter {
     /// variable from the launching environment, so the switch alone can be undone by any of
     /// those files. Only managed settings outrank `--settings`.
     ///
-    /// When argv already has a `--settings` before any `--`, it is left alone and no second
-    /// one is added, because Claude does not document how two such flags combine. That
-    /// launch then relies on the environment switch only. This also makes the policy
-    /// idempotent.
+    /// When argv already has an inline JSON `--settings` before any `--` (a launch permission's
+    /// rules), the hosted settings are merged into it ([`merge_hosted_settings`]), so the argv
+    /// still holds exactly one. A `--settings` that names a file is left alone and no second
+    /// one is added, because Claude does not document how two such flags combine; that launch
+    /// relies on the environment switch only, as does one whose settings disagree with the
+    /// hosted ones (a launch the Hub refuses before it is built). The policy is idempotent.
     fn apply_cli_update_policy(&self, argv: &mut Vec<String>, env: &mut Vec<(String, String)>) {
         let (name, value) = CLAUDE_AUTO_UPDATE_DISABLED;
         env.retain(|(key, _)| key != name);
         env.push((name.into(), value.into()));
-        let Some(options) = argv.get(1..) else {
+        if argv.is_empty() {
             return;
-        };
-        let has_settings = options
+        }
+        let end = argv
             .iter()
-            .take_while(|arg| *arg != "--")
+            .skip(1)
+            .position(|arg| arg == "--")
+            .map_or(argv.len(), |at| at + 1);
+        let has_settings = argv[1..end]
+            .iter()
             .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
         if !has_settings {
             argv.splice(1..1, ["--settings".into(), CLAUDE_HOSTED_SETTINGS.into()]);
+            return;
         }
+        let mut options = argv[1..end].to_vec();
+        if let Ok(true) = merge_hosted_settings(&mut options) {
+            argv.splice(1..end, options);
+        }
+    }
+
+    /// Refuses a command whose inline `--settings` disagrees with the hosted settings
+    /// ([`merge_hosted_settings`]): the update policy would otherwise leave it without them.
+    fn check_cli_update_policy(&self, argv: &[String]) -> Result<(), String> {
+        let Some(options) = argv.get(1..) else {
+            return Ok(());
+        };
+        let end = options
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(options.len());
+        merge_hosted_settings(&mut options[..end].to_vec()).map(|_| ())
     }
 
     /// Each control follows Claude's documented settings precedence, highest first: the
@@ -332,7 +356,38 @@ const CLAUDE_AUTO_UPDATE_DISABLED: (&str, &str) = ("DISABLE_AUTOUPDATER", "1");
 
 /// The inline `--settings` document for hosted commands: [`CLAUDE_AUTO_UPDATE_DISABLED`] in
 /// an `env` block.
-const CLAUDE_HOSTED_SETTINGS: &str = r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#;
+pub const CLAUDE_HOSTED_SETTINGS: &str = r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#;
+
+/// Merges [`CLAUDE_HOSTED_SETTINGS`] into the inline JSON `--settings` of `options` (Claude
+/// arguments without the executable and without anything after `--`), with the launch
+/// permission merge ([`fl_core::permissions::merge_claude_settings`]), so they hold one
+/// `--settings` carrying both. `Ok(false)`, unchanged: `options` has no `--settings`, or one
+/// that is not an inline JSON object (a settings file). `Err`: a value of the existing settings
+/// disagrees with the hosted ones; it is refused, never overwritten.
+pub fn merge_hosted_settings(options: &mut Vec<String>) -> Result<bool, String> {
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < options.len() {
+        if options[i] == "--settings" {
+            values.push(options.get(i + 1).map(String::as_str));
+            i += 2;
+        } else {
+            if let Some(value) = options[i].strip_prefix("--settings=") {
+                values.push(Some(value));
+            }
+            i += 1;
+        }
+    }
+    let inline = |value: &Option<&str>| {
+        value.is_some_and(|v| serde_json::from_str::<serde_json::Map<_, _>>(v).is_ok())
+    };
+    if values.is_empty() || !values.iter().all(inline) {
+        return Ok(false);
+    }
+    fl_core::permissions::merge_claude_settings(options, CLAUDE_HOSTED_SETTINGS)
+        .map(|()| true)
+        .map_err(|e| format!("the launch settings disagree with the hosted settings: {e}"))
+}
 
 /// Claude's documented system directory for file-based managed settings on this platform.
 #[cfg(target_os = "macos")]
@@ -543,19 +598,13 @@ impl Launch for ClaudeHostAdapter {
         // Place `--remote-control` before `--permission-mode <mode>` so `--remote-control [name]`
         // in Commander.js is always followed by a `--` flag and never consumes a trailing
         // positional `<prompt>` when `model` and `thinking_effort` are both `None`.
-        let auto_approval = request
-            .auto_approval
-            .unwrap_or_else(|| fl_core::permissions::Vendor::Claude.default_auto_approval());
-        let perms = fl_core::permissions::compile_posture(
+        let permission_args = crate::host_permission_args(
             fl_core::permissions::Vendor::Claude,
-            &fl_core::permissions::VendorFacts::new(fl_core::permissions::Transport::Pty),
+            self.vendor_id(),
+            request.permission_args.as_deref(),
             request.posture,
-            auto_approval,
-        )
-        .map_err(|e| VendorAdapterError::PermissionRefused {
-            vendor: self.vendor_id().to_string(),
-            reason: format!("posture: {e}"),
-        })?;
+            request.auto_approval,
+        )?;
         let cfg =
             self.validate_config(request.model.as_deref(), request.thinking_effort.as_deref())?;
         let binary = self.resolve_binary(request.home_dir.as_deref());
@@ -563,7 +612,7 @@ impl Launch for ClaudeHostAdapter {
         if request.remote_control {
             argv.push("--remote-control".to_string());
         }
-        argv.extend(perms.launch_args);
+        argv.extend(permission_args.iter().cloned());
 
         if let Some(raw_sid) = request
             .binding
@@ -596,7 +645,7 @@ impl Launch for ClaudeHostAdapter {
             env: build_claude_launch_env(&request.persona, request.home_dir.as_deref()),
             cwd: request.cwd.clone(),
             remote_control: request.remote_control,
-            permission_args: Vec::new(),
+            permission_args,
         })
     }
 
@@ -604,19 +653,13 @@ impl Launch for ClaudeHostAdapter {
         &self,
         request: &AttachOrResumeRequest,
     ) -> Result<VendorLaunchPlan, VendorAdapterError> {
-        let auto_approval = request
-            .auto_approval
-            .unwrap_or_else(|| fl_core::permissions::Vendor::Claude.default_auto_approval());
-        let perms = fl_core::permissions::compile_posture(
+        let permission_args = crate::host_permission_args(
             fl_core::permissions::Vendor::Claude,
-            &fl_core::permissions::VendorFacts::new(fl_core::permissions::Transport::Pty),
+            self.vendor_id(),
+            request.permission_args.as_deref(),
             request.posture,
-            auto_approval,
-        )
-        .map_err(|e| VendorAdapterError::PermissionRefused {
-            vendor: self.vendor_id().to_string(),
-            reason: format!("posture: {e}"),
-        })?;
+            request.auto_approval,
+        )?;
         let session_id =
             validate_required_session_id(&request.vendor_session_id, "prepare_resume")?;
         let cfg =
@@ -626,7 +669,7 @@ impl Launch for ClaudeHostAdapter {
         if request.remote_control {
             argv.push("--remote-control".to_string());
         }
-        argv.extend(perms.launch_args);
+        argv.extend(permission_args.iter().cloned());
         argv.extend(["--resume".to_string(), session_id.to_string()]);
 
         if let Some(persona) = request.persona.as_deref()
@@ -649,7 +692,7 @@ impl Launch for ClaudeHostAdapter {
             env: build_claude_launch_env(persona, request.home_dir.as_deref()),
             cwd: request.cwd.clone(),
             remote_control: request.remote_control,
-            permission_args: Vec::new(),
+            permission_args,
         })
     }
 }
@@ -839,6 +882,7 @@ mod tests {
             remote_control: true,
             posture: fl_core::permissions::Posture::Auto,
             auto_approval: None,
+            permission_args: None,
         };
         let plan_minimal = adapter.prepare_launch(&req_minimal).unwrap();
         assert_eq!(
@@ -872,6 +916,7 @@ mod tests {
             remote_control: true,
             posture: fl_core::permissions::Posture::Auto,
             auto_approval: None,
+            permission_args: None,
         };
         let plan_bound = adapter.prepare_launch(&req_bound).unwrap();
         assert_eq!(
@@ -892,6 +937,59 @@ mod tests {
             ]
         );
         assert_eq!(plan_bound.cwd.as_deref(), Some(tmp.path()));
+    }
+
+    /// The caller's precompiled permission arguments take the place of the posture flags, once,
+    /// and the plan reports them; without them the plan reports the posture compile.
+    #[test]
+    fn precompiled_permission_args_are_used_as_they_are() {
+        let tmp = TempDir::new().unwrap();
+        let adapter = ClaudeHostAdapter::new();
+        let args: Vec<String> = [
+            "--permission-mode",
+            "acceptEdits",
+            "--settings",
+            r#"{"permissions":{"deny":["WebFetch"]}}"#,
+        ]
+        .map(String::from)
+        .to_vec();
+        let req = VendorLaunchRequest {
+            binding: sample_binding(),
+            persona: "ferris".into(),
+            model: None,
+            thinking_effort: None,
+            initial_prompt: "Hydrate".into(),
+            cwd: None,
+            home_dir: Some(tmp.path().to_path_buf()),
+            remote_control: true,
+            // A posture that would add a bypass flag: the precompiled arguments win.
+            posture: fl_core::permissions::Posture::Bypass,
+            auto_approval: None,
+            permission_args: Some(args.clone()),
+        };
+        let plan = adapter.prepare_launch(&req).unwrap();
+        let mut expected = vec!["--remote-control".to_string()];
+        expected.extend(args.iter().cloned());
+        expected.push("Hydrate".into());
+        assert_eq!(&plan.argv[1..], expected.as_slice());
+        assert_eq!(plan.permission_args, args);
+
+        let mut resume =
+            AttachOrResumeRequest::new(sample_binding(), "550e8400-e29b-41d4-a716-446655440000");
+        resume.posture = fl_core::permissions::Posture::Bypass;
+        resume.permission_args = Some(args.clone());
+        let plan = adapter.prepare_resume(&resume).unwrap();
+        assert!(plan.argv.windows(args.len()).any(|w| w == args.as_slice()));
+        assert!(!plan.argv.iter().any(|a| a == "bypassPermissions"));
+        assert_eq!(plan.permission_args, args);
+
+        let older = VendorLaunchRequest {
+            permission_args: None,
+            posture: fl_core::permissions::Posture::Auto,
+            ..req
+        };
+        let plan = adapter.prepare_launch(&older).unwrap();
+        assert_eq!(plan.permission_args, ["--permission-mode", "auto"]);
     }
 
     #[test]

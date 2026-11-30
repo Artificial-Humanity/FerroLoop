@@ -909,6 +909,7 @@ pub fn run_with_store_file<
                 hosted: Some(hosted),
                 cwd,
                 context_window: None,
+                ..SpinUpRequest::default()
             };
             let _ = composed_vendor_host_adapters();
             let mut env = LifecycleEnv::new(None);

@@ -241,14 +241,69 @@ sandbox change, is `respawn`. `requires_respawn` is true when a field the plan a
 `CompileRefusal` is one of: `InvalidPolicy`, `InvalidFacts`, `UnsupportedTransport`,
 `UnenforceableDeny`, `UnenforceableAsk`, `PostureNotEnforceable`, `SandboxConflict` (plan with
 sandbox off on Codex and Muse), `FsEnforcementRequired`, `UnenforcedRequest`,
-`InternalInvariant`. A refusal emits nothing.
+`InternalInvariant`, `NoPerSessionForm` (a launch only). A refusal emits nothing.
+
+## Launch
+
+A launch writes no file. `compile_launch` compiles a `LaunchPermission` (the posture axes, or a
+full policy) and turns each native file into per-session arguments: Claude settings become one
+`--settings <json>`, a Codex `config.toml` key becomes `-c key=value`. A file with no such form
+refuses the launch (`NoPerSessionForm`): a Codex execpolicy rules file (shell rules), and a Codex
+`mcp_servers.<server>.enabled` key, which aborts Codex at startup when the server is not
+defined. In a policy launch every rule field changes by `respawn` (no channel edits a running
+process's arguments), except the Codex shell rules.
+
+`POST /api/v1/sessions/spin-up` takes one of:
+
+* `posture` alone (or nothing): the posture axes, as before.
+* `permission_preset`: the id of a preset in the vendor's catalog (the Hub's cached catalog
+  answer, else the built-in one). An unknown id is a 400. A preset with `requires_confirmation`
+  also needs `confirm_permission_preset: true`.
+* `permission_policy`: a full canonical policy.
+
+Both a preset and a policy is a 400, and so is a `posture` other than `auto` that disagrees with
+the preset's or policy's posture. An unknown field is a 400, so a misspelled
+`permision_preset` does not launch with the posture alone. FerroDeck's `worktree_policy`,
+`allocated_port` and `allocated_vite_port` are accepted and not applied yet (#682).
+
+Only the Owner may choose a permission past the catalog's unconfirmed presets. Any other caller
+gets a 403, as for a chosen `context_window`, when the request has
+`confirm_permission_preset: true`, a preset whose catalog entry has `requires_confirmation`, or a
+`permission_policy` with posture `bypass`, sandbox `off` or `unenforced_defaults: acknowledge`.
+A Peer keeps every other catalog preset (including a Codex or Muse workspace preset that
+acknowledges unenforced defaults in its catalog entry) and any other policy. A remodel or balance
+switch takes no permission from its request: it compiles the stored one. The Hub compiles the permission with its auto-approval setting
+for the vendor; a refusal is a 400 with the compiler's reason, before anything starts. The hosted
+record stores the resolved permission (`launch_permission`) whenever the request named a preset
+or policy, even one that resolves to a posture alone (the `ask` preset), so a remodel or balance
+switch that omits the posture keeps it. It is absent for a request with a posture alone, and in
+older records, which launch with their `posture`. A preset is stored as what it resolved to, so
+a later catalog change does not change a running agent. Restart, respawn, Claude `--resume` and
+remodel compile the stored permission; a remodel compiles it for the new vendor and fails, before
+the old session stops, when that vendor refuses it. A remodel `posture` may only repeat it.
+
+The Hub compiles once and hands the arguments to the launch tier (`permission_args`), which puts
+them where its permission flags go and adds none of its own: no posture flag, and no Muse
+`--disable-sandbox`. A permission that is only a posture passes no arguments, and the tier
+compiles that posture as before (Muse `auto` still turns its sandbox off). For Claude, the hosted
+update settings (`env.DISABLE_AUTOUPDATER`) merge into the permission's one `--settings`; a value
+that disagrees with them is a 400.
+
+### Rolling the Hub back
+
+A Hub older than this launch support ignores the hosted record's `launch_permission` field. It
+relaunches each agent (restart, crash respawn, Claude `--resume`, remodel) from the record's
+`posture` alone: the preset's or policy's rules and sandbox choice are dropped, and a Muse
+workspace preset relaunches with the legacy `--disable-sandbox` of posture `auto`. Before you
+roll the Hub back, stop or respawn with a posture alone every agent that was spun up with a
+`permission_preset` or `permission_policy` (its record shows `launch_permission`).
 
 ## What this does not do
 
 * Live interception and remote resolution of approvals (spec section 3), the PTY bridge, and
   drift or sync-back from native files.
-* Wiring into the Hub: spin-up, the settings editor, the compile receipt in the UI, writing the
-  files, and applying a plan to a running session.
+* The settings editor, the compile receipt in the UI, and applying a plan to a running
+  session.
 * Reading a vendor's installed version, schema or settings; the caller supplies facts.
 * The open decisions D6 (Always Allow writes vendor-native rules) and D7 (Antigravity remote
   resolution).

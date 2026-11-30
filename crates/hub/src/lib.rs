@@ -2165,6 +2165,9 @@ mod remodel_api_tests;
 mod context_window_api_tests;
 
 #[cfg(test)]
+mod spin_up_permission_api_tests;
+
+#[cfg(test)]
 mod conn_and_auth_cache_tests;
 
 #[cfg(test)]

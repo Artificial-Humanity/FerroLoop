@@ -77,7 +77,7 @@ fn wait_until_executable(bin: &Path) {
 const EXEC_PROBE: &str = "--fl-exec-probe";
 
 /// A fake `<home>/.local/bin/muse`, so the binary resolves to a path of the tempdir.
-fn install_home_muse(home: &Path) -> PathBuf {
+pub(super) fn install_home_muse(home: &Path) -> PathBuf {
     let bin = home.join(".local").join("bin").join("muse");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
     std::fs::write(&bin, "#!/bin/sh\n").unwrap();
@@ -106,7 +106,7 @@ fn muse_launch(prompt: &str, home: &Path, persona: &str, generation: &str) -> La
 /// Serialises the tests that depend on `FL_WIRE_MUSE_BIN` (process-global) and restores it on
 /// drop. A test that asserts which Muse binary is launched holds one, so it does not depend on
 /// the developer's or CI's environment.
-struct MuseBinEnv {
+pub(super) struct MuseBinEnv {
     _lock: std::sync::MutexGuard<'static, ()>,
     prev: Option<std::ffi::OsString>,
 }
@@ -115,7 +115,7 @@ static MUSE_BIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl MuseBinEnv {
     /// Holds the lock with `FL_WIRE_MUSE_BIN` unset.
-    fn cleared() -> Self {
+    pub(super) fn cleared() -> Self {
         let lock = MUSE_BIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let this = Self {
             _lock: lock,

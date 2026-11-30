@@ -1,0 +1,1077 @@
+//! Spin-up with a permission preset or a full permission policy (#667, FerroHost phase 2 P6
+//! slice B): the Hub resolves a preset from the vendor's catalog, compiles the launch permission
+//! once, stores it on the hosted record and launches every later run with it. The spawned argv is
+//! read from the `FakeRuntime` spawn seam, never recomputed from the request.
+
+use super::muse_launch_tests::{MuseBinEnv, install_home_muse};
+use super::*;
+use fl_core::MemStore;
+use fl_core::permissions::{
+    Capability, Effect, LaunchPermission, Pattern, PermissionPolicy, Posture, SandboxChoice,
+    Transport, UnenforcedDefaults, Vendor, VendorFacts, compile_launch,
+};
+use fl_core::vendor_adapter::PermissionPreset;
+use tempfile::TempDir;
+
+/// Installs the real catalog adapters (and, for the host tier, the real Claude and Codex host
+/// adapters) on this thread; drop removes them.
+struct Registries;
+
+impl Registries {
+    fn install(host_tier: bool) -> Self {
+        crate::vendors_api::TEST_CATALOG_REGISTRY
+            .with(|slot| *slot.borrow_mut() = Some(fl_vendor_adapters::default_catalog_registry()));
+        TEST_HOST_ADAPTER_REGISTRY.with(|slot| {
+            *slot.borrow_mut() =
+                host_tier.then(fl_vendor_adapters::default_vendor_host_adapter_registry)
+        });
+        Self
+    }
+}
+
+impl Drop for Registries {
+    fn drop(&mut self) {
+        crate::vendors_api::TEST_CATALOG_REGISTRY.with(|slot| *slot.borrow_mut() = None);
+        TEST_HOST_ADAPTER_REGISTRY.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// A home where every built-in CLI vendor can launch under a `FakeRuntime`: a trusted Codex
+/// project, a fake Muse binary, and the process-wide locks the launch tests share.
+struct Fixture {
+    _tmux: std::sync::MutexGuard<'static, ()>,
+    _muse: MuseBinEnv,
+    _trusted: IsolatedCodexHome,
+    home: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmux = crate::TMUX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let muse = MuseBinEnv::cleared();
+        let home = TempDir::new().unwrap();
+        let trusted = trusted_codex_home(home.path(), &std::env::current_dir().unwrap());
+        install_home_muse(home.path());
+        Self {
+            _tmux: tmux,
+            _muse: muse,
+            _trusted: trusted,
+            home,
+        }
+    }
+}
+
+fn req(persona: &str, vendor: &str) -> SpinUpRequest {
+    SpinUpRequest {
+        persona: persona.into(),
+        project: "FerroLoop".into(),
+        role: "assistant".into(),
+        vendor: vendor.into(),
+        ..SpinUpRequest::default()
+    }
+}
+
+fn preset_req(persona: &str, vendor: &str, preset: &PermissionPreset) -> SpinUpRequest {
+    SpinUpRequest {
+        permission_preset: Some(preset.id.clone()),
+        confirm_permission_preset: preset.requires_confirmation,
+        ..req(persona, vendor)
+    }
+}
+
+fn vendor_of(id: &str) -> Vendor {
+    id.parse().unwrap()
+}
+
+/// The argv of the only launch `fake` spawned.
+fn only_argv(fake: &FakeRuntime) -> Vec<String> {
+    let launches = fake.launches.borrow();
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    launches[0].1.clone().expect("a launch spec").argv
+}
+
+/// The argv of the last launch `fake` spawned.
+fn last_argv(fake: &FakeRuntime) -> Vec<String> {
+    fake.launches
+        .borrow()
+        .last()
+        .expect("a launch")
+        .1
+        .clone()
+        .expect("a launch spec")
+        .argv
+}
+
+fn count(args: &[String], token: &str) -> usize {
+    args.iter().filter(|a| *a == token).count()
+}
+
+/// The launch arguments of `argv` that are not a permission: each vendor's fixed arguments,
+/// whatever the permission. Flags that take a value, and flags that take none.
+const FIXED_VALUED: [&str; 10] = [
+    "--model",
+    "--effort",
+    "--reasoning-effort",
+    "--session-id",
+    "--name",
+    "--resume",
+    "--remote",
+    "--system",
+    "--host",
+    "--port",
+];
+const FIXED_BARE: [&str; 3] = ["--remote-control", "--prompt-interactive", "--no-discovery"];
+/// The `-c` overrides that are not a permission (Codex): the effort and the update policy.
+const FIXED_OVERRIDES: [&str; 2] = ["model_reasoning_effort=", "check_for_update_on_startup="];
+
+/// `argv` without the executable, the prompt (the last argument, when it is the multi-line
+/// hydration prompt) and every fixed non-permission argument ([`FIXED_VALUED`],
+/// [`FIXED_BARE`], [`FIXED_OVERRIDES`]): what is left is the permission the launch carries.
+fn permission_remainder(argv: &[String]) -> Vec<String> {
+    let mut rest = argv.get(1..).unwrap_or_default().to_vec();
+    if rest.last().is_some_and(|prompt| prompt.contains('\n')) {
+        rest.pop();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        let next = rest.get(i + 1).map(String::as_str);
+        if FIXED_VALUED.contains(&arg)
+            || (arg == "-c"
+                && next.is_some_and(|v| FIXED_OVERRIDES.iter().any(|k| v.starts_with(k))))
+        {
+            i += 2;
+        } else if FIXED_BARE.contains(&arg) {
+            i += 1;
+        } else {
+            out.push(rest[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Permission tokens that widen access: none may be in a launch unless its compile emitted it.
+const WIDENING_TOKENS: [&str; 9] = [
+    "--disable-sandbox",
+    "--yolo",
+    "--dangerously-skip-permissions",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "bypassPermissions",
+    "danger-full-access",
+    "--approve-for-me",
+    "--always-approve",
+    "never",
+];
+
+/// The permission `argv` carries is EXACTLY `expected`: once, and with no other permission
+/// flag beside it (a flag an adapter adds on its own, such as a sandbox-off, fails here). As a
+/// second guard, no widening token is in `argv` unless `expected` has it.
+fn assert_carries_once(argv: &[String], expected: &[String], what: &str) {
+    assert_eq!(
+        permission_remainder(argv),
+        expected,
+        "{what}: the permission arguments of {argv:?}"
+    );
+    for token in WIDENING_TOKENS {
+        assert_eq!(
+            count(argv, token),
+            count(expected, token),
+            "{what}: `{token}` in {argv:?}"
+        );
+    }
+}
+
+/// The catalog's presets for `vendor`, as the spin-up resolves them with no Hub cache: the
+/// vendor's built-in catalog.
+fn catalog_presets(vendor: &str) -> Vec<PermissionPreset> {
+    crate::vendors_api::built_in_catalog(vendor)
+        .map(|c| c.permission_presets)
+        .unwrap_or_default()
+}
+
+/// The ids of the catalog vendors that can launch (a host or CLI adapter is registered).
+fn launchable_catalog_vendors(env: &LifecycleEnv<'_>) -> Vec<String> {
+    fl_vendor_adapters::default_catalog_registry()
+        .iter()
+        .map(|adapter| adapter.vendor_id().to_string())
+        .filter(|id| env.vendor_adapter(id).is_some() || env.host_vendor_adapter(id).is_some())
+        .collect()
+}
+
+/// A policy every vendor's compile accepts on its own but whose shell deny compiles, for Codex,
+/// to an execpolicy rules file that no launch argument carries.
+fn shell_deny_policy() -> PermissionPolicy {
+    let mut policy = PermissionPolicy::new(Posture::AcceptEdits, SandboxChoice::VendorDefault)
+        .rule(
+            Capability::ShellExec,
+            Effect::Deny,
+            Some(Pattern::ArgvPrefix {
+                argv: vec!["git".into(), "push".into()],
+            }),
+        );
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    policy
+}
+
+/// REQUIRED (#667): for every catalog vendor that can launch, and every preset its catalog
+/// offers, the spin-up spawns exactly what the catalog's compile of that preset gives (posture,
+/// sandbox, rules and unenforced-defaults choice, as per-session arguments), once, through both
+/// launch tiers. The record stores the resolved preset and the receipts are the launch's.
+#[test]
+fn every_catalog_preset_spawns_its_catalog_compile() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        let probe = FakeRuntime::default();
+        let vendors = launchable_catalog_vendors(&probe.env(fx.home.path()));
+        for must in ["claude", "codex", "muse", "grok", "antigravity"] {
+            assert!(vendors.iter().any(|v| v == must), "{must}: {vendors:?}");
+        }
+        let mut checked = 0;
+        for vendor in &vendors {
+            let presets = catalog_presets(vendor);
+            assert!(!presets.is_empty(), "{vendor} offers no preset");
+            for preset in presets {
+                let what = format!("{vendor} {} (host tier {host_tier})", preset.id);
+                let store = MemStore::default();
+                let fake = FakeRuntime::default();
+                let env = fake.env(fx.home.path());
+                // The catalog compiles with the vendor's default auto-approval; the Hub with its
+                // own setting, which is that default in a home with no settings file.
+                let cv = vendor_of(vendor);
+                assert_eq!(
+                    env.auto_approval_for(vendor),
+                    Some(cv.default_auto_approval()),
+                    "{what}"
+                );
+                let out = spin_up(
+                    &store,
+                    &env,
+                    &preset_req("ada", vendor, &preset),
+                    "owner",
+                    Caller::Owner,
+                )
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let argv = only_argv(&fake);
+
+                // The catalog's compile of the preset (the same posture, sandbox, rule set and
+                // unenforced-defaults choice), as per-session launch arguments.
+                let catalog = compile_launch(
+                    cv,
+                    &VendorFacts::new(Transport::Pty),
+                    &LaunchPermission::from_preset(&preset, Some(cv.default_auto_approval())),
+                )
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(catalog.plan.config_files.is_empty(), "{what}");
+                assert_carries_once(&argv, catalog.args(), &what);
+                assert_eq!(out.posture, preset.posture, "{what}");
+                let receipts: Vec<fl_wire::vendor_adapter::PermissionReceipt> = catalog
+                    .plan
+                    .receipts
+                    .iter()
+                    .cloned()
+                    .map(Into::into)
+                    .collect();
+                assert_eq!(out.permission_receipts, receipts, "{what}");
+
+                let record = find_hosted_session(&store, &[&out.session_id])
+                    .unwrap()
+                    .unwrap();
+                let resolved = LaunchPermission::from_preset(&preset, None);
+                assert_eq!(record.launch_permission(), resolved, "{what}");
+                // A named preset is stored even when it is only a posture (`ask`), so a later
+                // remodel that omits the posture keeps it.
+                assert_eq!(record.launch_permission.as_ref(), Some(&resolved), "{what}");
+                assert_eq!(record.posture, preset.posture, "{what}");
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 10,
+            "host tier {host_tier}: only {checked} presets"
+        );
+    }
+}
+
+/// A restart (and so a respawn after a crash, which runs the same restart) launches with the
+/// stored permission: the same per-session arguments as the spin-up, once.
+#[test]
+fn restart_keeps_the_stored_permission() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        for vendor in ["claude", "codex"] {
+            let preset = catalog_presets(vendor)
+                .into_iter()
+                .find(|p| p.rules.is_some())
+                .unwrap_or_else(|| panic!("{vendor} has no preset with rules"));
+            let store = MemStore::default();
+            let fake = FakeRuntime::default();
+            let out = spin_up(
+                &store,
+                &fake.env(fx.home.path()),
+                &preset_req("ada", vendor, &preset),
+                "owner",
+                Caller::Owner,
+            )
+            .unwrap();
+            let spun = only_argv(&fake);
+            let stored = find_hosted_session(&store, &[&out.session_id])
+                .unwrap()
+                .unwrap()
+                .launch_permission
+                .expect("a rules preset is stored");
+
+            let second = FakeRuntime::default();
+            let restarted = restart_hosted_session(
+                &store,
+                &second.env(fx.home.path()),
+                &out.session_id,
+                "owner",
+            )
+            .unwrap();
+            assert_eq!(restarted.record.launch_permission.as_ref(), Some(&stored));
+            let argv = only_argv(&second);
+            let expected = fl_wire::vendor_adapter::compile_launch_permission(
+                vendor,
+                &stored,
+                fake.env(fx.home.path()).auto_approval_for(vendor),
+            )
+            .unwrap()
+            .args;
+            assert_carries_once(&argv, &expected, vendor);
+            assert_carries_once(&spun, &expected, vendor);
+        }
+    }
+}
+
+/// A remodel keeps the stored permission and compiles it for the new vendor; a vendor that
+/// refuses it fails the remodel before the old session is touched (no silent downgrade).
+#[test]
+fn remodel_carries_the_stored_permission_or_refuses() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(true);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    let mut policy = PermissionPolicy::new(Posture::AcceptEdits, SandboxChoice::VendorDefault)
+        .rule(Capability::NetworkWeb, Effect::Deny, None::<Pattern>);
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let spun = spin_up(
+        &store,
+        &env,
+        &SpinUpRequest {
+            permission_policy: Some(policy.clone()),
+            ..req("ada", "claude")
+        },
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let stored = LaunchPermission::Policy(policy);
+    let old = find_hosted_session(&store, &[&spun.session_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.launch_permission.as_ref(), Some(&stored));
+
+    // To Codex: the same permission, compiled for Codex, in the spawned argv.
+    let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+    let out = remodel_session(
+        &store,
+        &env,
+        &target,
+        &RemodelRequest {
+            vendor: "codex".into(),
+            ..RemodelRequest::default()
+        },
+        "owner",
+        Caller::Owner,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(out.posture, Posture::AcceptEdits);
+    let record = find_hosted_session(&store, &["codex:ada"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.launch_permission.as_ref(), Some(&stored));
+    let expected = fl_wire::vendor_adapter::compile_launch_permission(
+        "codex",
+        &stored,
+        env.auto_approval_for("codex"),
+    )
+    .unwrap()
+    .args;
+    assert_carries_once(&last_argv(&fake), &expected, "remodel to codex");
+
+    // A remodel request may not change the stored posture.
+    let target = SessionTarget::resolve(&store, "codex:ada", None).unwrap();
+    let err = remodel_session(
+        &store,
+        &env,
+        &target,
+        &RemodelRequest {
+            vendor: "claude".into(),
+            posture: Posture::Bypass,
+            ..RemodelRequest::default()
+        },
+        "owner",
+        Caller::Owner,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err.status(), 400, "{err}");
+    assert!(err.to_string().contains("conflicts"), "{err}");
+
+    // A stored permission Codex refuses (a shell rule has no per-session form there): the
+    // remodel fails with the refusal, and the Claude session stays as it was.
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    spin_up(
+        &store,
+        &env,
+        &SpinUpRequest {
+            permission_policy: Some(shell_deny_policy()),
+            ..req("bea", "claude")
+        },
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let launches = fake.launches.borrow().len();
+    let target = SessionTarget::resolve(&store, "claude:bea", None).unwrap();
+    let err = remodel_session(
+        &store,
+        &env,
+        &target,
+        &RemodelRequest {
+            vendor: "codex".into(),
+            ..RemodelRequest::default()
+        },
+        "owner",
+        Caller::Owner,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err.status(), 400, "{err}");
+    assert!(err.to_string().contains("per-session"), "{err}");
+    assert_eq!(fake.launches.borrow().len(), launches);
+    let kept = find_hosted_session(&store, &["claude:bea"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.status, STATUS_RUNNING);
+    assert_eq!(
+        kept.launch_permission,
+        Some(LaunchPermission::Policy(shell_deny_policy()))
+    );
+    assert!(
+        find_hosted_session(&store, &["codex:bea"])
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The `ask` preset resolves to the posture alone, yet it is stored: a remodel or a balance
+/// switch (a remodel request with only the vendor, so `posture` is the absent `auto`) keeps
+/// `ask`, or is refused where the vendor cannot launch `ask`; it never widens to `auto`. A
+/// spin-up with only a posture still stores no permission.
+#[test]
+fn ask_preset_survives_a_remodel_that_omits_the_posture() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(false);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    let ask = catalog_presets("claude")
+        .into_iter()
+        .find(|p| p.id == "ask")
+        .expect("claude offers the ask preset");
+    let resolved = LaunchPermission::from_preset(&ask, None);
+    assert!(resolved.is_posture_only());
+    assert_eq!(resolved.posture(), Posture::Ask);
+    let spun = spin_up(
+        &store,
+        &env,
+        &preset_req("ada", "claude", &ask),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    assert_eq!(spun.posture, Posture::Ask);
+    let record = find_hosted_session(&store, &[&spun.session_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.launch_permission.as_ref(), Some(&resolved));
+
+    // A balance switch to a vendor that cannot launch `ask` (Codex) is refused, and the
+    // session stays as it was.
+    let launches = fake.launches.borrow().len();
+    let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+    let err = remodel_session(
+        &store,
+        &env,
+        &target,
+        &RemodelRequest {
+            vendor: "codex".into(),
+            ..RemodelRequest::default()
+        },
+        "owner",
+        Caller::Owner,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err.status(), 400, "{err}");
+    assert_eq!(fake.launches.borrow().len(), launches);
+    assert!(
+        find_hosted_session(&store, &["codex:ada"])
+            .unwrap()
+            .is_none()
+    );
+
+    // A remodel to a vendor that can launch `ask`, with no posture: still `ask`.
+    let to = ["muse", "grok", "antigravity"]
+        .into_iter()
+        .find(|v| catalog_presets(v).iter().any(|p| p.posture == Posture::Ask))
+        .expect("another vendor offers ask");
+    let out = remodel_session(
+        &store,
+        &env,
+        &target,
+        &RemodelRequest {
+            vendor: to.into(),
+            ..RemodelRequest::default()
+        },
+        "owner",
+        Caller::Owner,
+        |_| {},
+    )
+    .unwrap_or_else(|e| panic!("remodel to {to}: {e}"));
+    assert_eq!(out.posture, Posture::Ask, "{to}");
+    let moved = find_hosted_session(&store, &[&format!("{to}:ada")])
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.posture, Posture::Ask, "{to}");
+    assert_eq!(moved.launch_permission.as_ref(), Some(&resolved), "{to}");
+    let expected = fl_wire::vendor_adapter::compile_launch_permission(
+        to,
+        &resolved,
+        env.auto_approval_for(to),
+    )
+    .unwrap()
+    .args;
+    assert_carries_once(&last_argv(&fake), &expected, to);
+
+    // A posture-only spin-up stores nothing, as before.
+    let plain = spin_up(
+        &store,
+        &env,
+        &SpinUpRequest {
+            posture: Posture::Ask,
+            ..req("bea", "claude")
+        },
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let plain = find_hosted_session(&store, &[&plain.session_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(plain.posture, Posture::Ask);
+    assert_eq!(plain.launch_permission, None);
+}
+
+/// A record written before the field existed loads with no stored permission, and launches
+/// with its posture alone; a posture-only spin-up writes no field, so its record is unchanged.
+#[test]
+fn record_without_launch_permission_loads_as_posture_axes() {
+    let old = serde_json::json!({
+        "session_id": "claude:ada", "persona": "ada", "project": "FerroLoop",
+        "role": "assistant", "vendor": "claude", "model": null, "node_id": "local",
+        "hosted": true, "status": "running", "restart_policy": "on-failure",
+        "restart_count": 0, "tmux_target": "Ada:claude", "cwd": null, "posture": "plan",
+        "hydration_dispatched": false, "created_at_ms": 1, "updated_at_ms": 1,
+        "decommission_prepared_at_ms": null
+    });
+    let record: HostedSessionRecord = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(record.launch_permission, None);
+    assert_eq!(
+        record.launch_permission(),
+        LaunchPermission::Axes {
+            posture: Posture::Plan,
+            sandbox: SandboxChoice::VendorDefault,
+            auto_approval: None,
+        }
+    );
+    let written = serde_json::to_value(&record).unwrap();
+    assert!(written.get("launch_permission").is_none(), "{written}");
+
+    // A stored permission round-trips, and a posture change keeps the two postures together.
+    let mut record = record;
+    record.launch_permission = Some(LaunchPermission::Policy(shell_deny_policy()));
+    let back: HostedSessionRecord =
+        serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+    assert_eq!(back, record);
+    record.set_posture(Posture::Auto);
+    assert_eq!(record.launch_permission().posture(), Posture::Auto);
+}
+
+/// The request checks, each a 400 before any side effect: preset and policy together, an
+/// unknown preset (the error names the id and the vendor), a preset that needs confirmation
+/// without it, a confirmation without a preset, a posture that disagrees, and a compile
+/// refusal. Nothing is registered, recorded or spawned.
+#[test]
+fn bad_permission_requests_are_refused_before_any_side_effect() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(true);
+    let confirm = catalog_presets("claude")
+        .into_iter()
+        .find(|p| p.requires_confirmation)
+        .expect("claude offers a preset that needs confirmation");
+    let plain = catalog_presets("claude")
+        .into_iter()
+        .find(|p| !p.requires_confirmation && p.posture != Posture::Bypass)
+        .unwrap();
+    let cases: Vec<(&str, SpinUpRequest, &str)> = vec![
+        (
+            "both",
+            SpinUpRequest {
+                permission_preset: Some(plain.id.clone()),
+                permission_policy: Some(shell_deny_policy()),
+                ..req("ada", "claude")
+            },
+            "not both",
+        ),
+        (
+            "unknown preset",
+            SpinUpRequest {
+                permission_preset: Some("no-such-preset".into()),
+                ..req("ada", "claude")
+            },
+            "`no-such-preset` is not a preset of vendor `claude`",
+        ),
+        (
+            "unconfirmed",
+            SpinUpRequest {
+                permission_preset: Some(confirm.id.clone()),
+                ..req("ada", "claude")
+            },
+            "needs confirmation",
+        ),
+        (
+            "preset id not single-line",
+            SpinUpRequest {
+                permission_preset: Some("work\nspace".into()),
+                ..req("ada", "claude")
+            },
+            "permission_preset must be single-line text",
+        ),
+        (
+            "confirmation alone",
+            SpinUpRequest {
+                confirm_permission_preset: true,
+                ..req("ada", "claude")
+            },
+            "applies only with permission_preset",
+        ),
+        (
+            "posture conflict",
+            SpinUpRequest {
+                permission_preset: Some(plain.id.clone()),
+                posture: if plain.posture == Posture::Plan {
+                    Posture::Bypass
+                } else {
+                    Posture::Plan
+                },
+                ..req("ada", "claude")
+            },
+            "conflicts with the posture",
+        ),
+        (
+            "compile refusal",
+            SpinUpRequest {
+                permission_policy: Some(shell_deny_policy()),
+                ..req("ada", "codex")
+            },
+            "no per-session launch form",
+        ),
+        (
+            "no permission compiler",
+            SpinUpRequest {
+                permission_policy: Some(shell_deny_policy()),
+                ..req("ada", "lemonade")
+            },
+            "no permission compiler",
+        ),
+    ];
+    for (what, request, needle) in cases {
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let err = spin_up(
+            &store,
+            &fake.env(fx.home.path()),
+            &request,
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap_err();
+        assert_eq!(err.status(), 400, "{what}: {err}");
+        assert!(err.to_string().contains(needle), "{what}: {err}");
+        assert!(store.agent_by_name("ada").unwrap().is_none(), "{what}");
+        assert!(list_hosted_sessions(&store).unwrap().is_empty(), "{what}");
+        assert!(fake.launches.borrow().is_empty(), "{what}");
+    }
+
+    // The confirmed preset launches.
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    spin_up(
+        &store,
+        &fake.env(fx.home.path()),
+        &preset_req("ada", "claude", &confirm),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    assert_eq!(fake.launches.borrow().len(), 1);
+}
+
+/// A full policy launches with its rules: Claude gets them in one `--settings` argument, and the
+/// host tier adds no posture flag of its own beside the compiled ones.
+#[test]
+fn policy_spin_up_spawns_the_rules_once() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(fx.home.path());
+        let mut policy = PermissionPolicy::new(Posture::AcceptEdits, SandboxChoice::VendorDefault)
+            .rule(Capability::NetworkWeb, Effect::Deny, None::<Pattern>);
+        policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        let out = spin_up(
+            &store,
+            &env,
+            &SpinUpRequest {
+                // The UI sends the posture beside the policy; the same posture is accepted.
+                posture: Posture::AcceptEdits,
+                permission_policy: Some(policy.clone()),
+                ..req("ada", "claude")
+            },
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        assert_eq!(out.posture, Posture::AcceptEdits);
+        let argv = only_argv(&fake);
+        assert_eq!(count(&argv, "--settings"), 1, "{argv:?}");
+        assert_eq!(count(&argv, "--permission-mode"), 1, "{argv:?}");
+        let i = argv.iter().position(|a| a == "--settings").unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&argv[i + 1]).unwrap();
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        assert!(
+            deny.iter().any(|d| d.as_str() == Some("WebFetch")),
+            "{settings}"
+        );
+    }
+}
+
+/// The JSON form: both fields deserialize, and the Hub-internal resolved permission cannot be
+/// set from JSON: `launch_permission` is an unknown field there, so the request is refused.
+#[test]
+fn spin_up_request_json_carries_preset_and_policy() {
+    let request: SpinUpRequest = serde_json::from_value(serde_json::json!({
+        "persona": "ada", "vendor": "claude", "permission_preset": "workspace",
+        "confirm_permission_preset": true
+    }))
+    .unwrap();
+    assert_eq!(request.permission_preset.as_deref(), Some("workspace"));
+    assert!(request.confirm_permission_preset);
+    assert_eq!(request.launch_permission, None);
+    let err = serde_json::from_value::<SpinUpRequest>(serde_json::json!({
+        "persona": "ada", "vendor": "claude", "permission_preset": "workspace",
+        "launch_permission": {"kind": "axes", "posture": "bypass"}
+    }))
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unknown field `launch_permission`"),
+        "{err}"
+    );
+    let request: SpinUpRequest = serde_json::from_value(serde_json::json!({
+        "persona": "ada", "vendor": "claude",
+        "permission_policy": {"schema_version": 1, "posture": "auto", "sandbox": "vendor-default"}
+    }))
+    .unwrap();
+    assert_eq!(
+        request.permission_policy,
+        Some(PermissionPolicy::new(
+            Posture::Auto,
+            SandboxChoice::VendorDefault
+        ))
+    );
+    // A malformed policy is a 400 from the JSON parse, not dropped.
+    assert!(
+        serde_json::from_value::<SpinUpRequest>(serde_json::json!({
+            "persona": "ada", "permission_policy": {"posture": "auto", "unknown": 1}
+        }))
+        .is_err()
+    );
+}
+
+/// A Claude policy every vendor's per-session compile accepts: web fetch denied, so Claude's
+/// `--settings` carries `WebFetch` and a launch that loses the policy carries no `--settings`.
+fn web_deny_policy() -> PermissionPolicy {
+    let mut policy = PermissionPolicy::new(Posture::AcceptEdits, SandboxChoice::VendorDefault)
+        .rule(Capability::NetworkWeb, Effect::Deny, None::<Pattern>);
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    policy
+}
+
+fn policy_req(persona: &str, vendor: &str) -> SpinUpRequest {
+    SpinUpRequest {
+        permission_policy: Some(web_deny_policy()),
+        ..req(persona, vendor)
+    }
+}
+
+/// The per-session arguments of `vendor` for the web-deny policy, as the Hub compiles them.
+fn web_deny_args(env: &LifecycleEnv<'_>, vendor: &str) -> Vec<String> {
+    fl_wire::vendor_adapter::compile_launch_permission(
+        vendor,
+        &LaunchPermission::Policy(web_deny_policy()),
+        env.auto_approval_for(vendor),
+    )
+    .unwrap()
+    .args
+}
+
+fn launch_argvs(fake: &FakeRuntime) -> Vec<Vec<String>> {
+    fake.launches
+        .borrow()
+        .iter()
+        .map(|l| l.1.clone().expect("a launch spec").argv)
+        .collect()
+}
+
+/// A Claude session with the web-deny policy whose hydration was accepted and whose transcript
+/// exists, so its next restart or re-spin resumes it. Returns its vendor session id.
+fn resumable_claude(store: &MemStore, env: &LifecycleEnv<'_>, home: &Path) -> String {
+    let spun = spin_up(
+        store,
+        env,
+        &policy_req("ada", "claude"),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let generation = spun.hydration_generation.unwrap();
+    assert!(
+        record_hydration_ack(store, "ada", true, Some(&generation), Some("claude:ada")).unwrap()
+    );
+    let sid = find_hosted_session(store, &["claude:ada"])
+        .unwrap()
+        .unwrap()
+        .vendor_session_id
+        .unwrap();
+    super::tests::write_claude_transcript(home, false, &sid, "claude-opus-5-5", 10_000, false);
+    sid
+}
+
+/// Claude `--resume` carries the stored permission through BOTH launch tiers: the host adapter's
+/// `prepare_resume` (production Claude) and the CLI tier's resume spec.
+#[test]
+fn claude_resume_carries_the_stored_permission_on_both_tiers() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(fx.home.path());
+        let sid = resumable_claude(&store, &env, fx.home.path());
+        fake.clear();
+        fake.launches.borrow_mut().clear();
+        restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
+        let argv = only_argv(&fake);
+        assert!(
+            argv.windows(2).any(|w| w == ["--resume", &sid]),
+            "host tier {host_tier}: expected a resume: {argv:?}"
+        );
+        assert_carries_once(
+            &argv,
+            &web_deny_args(&env, "claude"),
+            &format!("resume (host tier {host_tier})"),
+        );
+    }
+}
+
+/// A `--resume` that does not survive startup falls back to a fresh launch, in a restart and in
+/// a re-spin of a stopped session; both launches carry the stored permission.
+#[test]
+fn the_fresh_launch_after_a_failed_resume_carries_the_stored_permission() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        for use_spin_up in [false, true] {
+            let what = format!("host tier {host_tier}, spin-up {use_spin_up}");
+            let store = MemStore::default();
+            let fake = FakeRuntime::default();
+            let env = fake.env(fx.home.path());
+            let sid = resumable_claude(&store, &env, fx.home.path());
+            fake.clear();
+            fake.launches.borrow_mut().clear();
+            // Alive at the first check, gone at the second.
+            fake.vanish_unit_after_owns_checks("Ada", 1);
+            let warnings = if use_spin_up {
+                let mut stopped = find_hosted_session(&store, &["claude:ada"])
+                    .unwrap()
+                    .unwrap();
+                stopped.status = STATUS_STOPPED.to_string();
+                persist_hosted_session(&store, &stopped, "owner").unwrap();
+                spin_up(
+                    &store,
+                    &env,
+                    &policy_req("ada", "claude"),
+                    "owner",
+                    Caller::Owner,
+                )
+                .unwrap()
+                .warnings
+            } else {
+                restart_hosted_session(&store, &env, "claude:ada", "owner")
+                    .unwrap()
+                    .warnings
+            };
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("resume_launch_did_not_survive")),
+                "{what}: {warnings:?}"
+            );
+            let argvs = launch_argvs(&fake);
+            assert_eq!(argvs.len(), 2, "{what}: {argvs:?}");
+            assert!(
+                argvs[0].windows(2).any(|w| w == ["--resume", &sid]),
+                "{what}"
+            );
+            assert!(!argvs[1].iter().any(|a| a == "--resume"), "{what}");
+            let expected = web_deny_args(&env, "claude");
+            assert_carries_once(&argvs[0], &expected, &format!("{what}: resume"));
+            assert_carries_once(&argvs[1], &expected, &format!("{what}: fresh fallback"));
+        }
+    }
+}
+
+/// A re-spin of a stopped Claude session that may not resume (its hydration was never
+/// accepted) launches fresh with the permission.
+#[test]
+fn the_fresh_launch_of_an_ineligible_resume_carries_the_permission() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(fx.home.path());
+        spin_up(
+            &store,
+            &env,
+            &policy_req("ada", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let mut stopped = find_hosted_session(&store, &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        super::tests::write_claude_transcript(
+            fx.home.path(),
+            false,
+            stopped.vendor_session_id.as_deref().unwrap(),
+            "claude-opus-5-5",
+            10_000,
+            false,
+        );
+        stopped.status = STATUS_STOPPED.to_string();
+        persist_hosted_session(&store, &stopped, "owner").unwrap();
+        fake.clear();
+        fake.launches.borrow_mut().clear();
+        let out = spin_up(
+            &store,
+            &env,
+            &policy_req("ada", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("unconfirmed_hydration")),
+            "host tier {host_tier}: {:?}",
+            out.warnings
+        );
+        assert_carries_once(
+            &only_argv(&fake),
+            &web_deny_args(&env, "claude"),
+            &format!("ineligible resume (host tier {host_tier})"),
+        );
+    }
+}
+
+/// A remodel whose new runtime does not start restores the old session with ITS stored
+/// permission, not with its posture alone.
+#[test]
+fn the_restore_after_a_failed_remodel_carries_the_old_permission() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(fx.home.path());
+        spin_up(
+            &store,
+            &env,
+            &policy_req("ada", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        fake.fail_windows.borrow_mut().push("codex".into());
+        let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+        let err = remodel_session(
+            &store,
+            &env,
+            &target,
+            &RemodelRequest {
+                vendor: "codex".into(),
+                ..RemodelRequest::default()
+            },
+            "owner",
+            Caller::Owner,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.status(), 502, "host tier {host_tier}: {err}");
+        assert!(
+            err.to_string().contains("restored on claude"),
+            "host tier {host_tier}: {err}"
+        );
+        let restored = find_hosted_session(&store, &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.status, STATUS_RUNNING);
+        assert_eq!(
+            restored.launch_permission,
+            Some(LaunchPermission::Policy(web_deny_policy()))
+        );
+        let argv = last_argv(&fake);
+        assert_carries_once(
+            &argv,
+            &web_deny_args(&env, "claude"),
+            &format!("restore (host tier {host_tier})"),
+        );
+    }
+}

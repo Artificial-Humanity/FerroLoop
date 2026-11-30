@@ -46,6 +46,13 @@ pub trait Doctor: fmt::Debug + Send + Sync {
         }
     }
 
+    /// Whether [`Self::apply_cli_update_policy`] can apply to `argv` (with the executable in
+    /// argv[0]) without overwriting a value the command already sets. `Err` names the conflict;
+    /// a launch with such a command is refused rather than started with either value dropped.
+    fn check_cli_update_policy(&self, _argv: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Observe documented CLI update controls in the caller's environment and config.
     /// Implementations only read passive evidence and never start a process.
     fn configured_cli_updates(&self, context: &VendorDoctorContext<'_>) -> VendorUpdateStatus {

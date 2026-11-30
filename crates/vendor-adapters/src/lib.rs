@@ -50,6 +50,35 @@ use std::sync::Arc;
 use fl_core::vendor_adapter::{CatalogRegistry, valid_release_version};
 use fl_core::{VendorHostAdapterRegistry, VendorVersionRegistry};
 
+/// The permission arguments of a host launch or resume plan. The caller's precompiled
+/// arguments (`permission_args` of the request, from `compile_launch` of the agent's launch
+/// permission) are used as they are: the adapter adds no permission flag of its own, so the argv
+/// carries the permission exactly once. Without them (an older caller), the adapter compiles
+/// `posture` with `auto_approval` (the vendor's default when `None`), as before.
+pub(crate) fn host_permission_args(
+    vendor: fl_core::permissions::Vendor,
+    vendor_id: &str,
+    permission_args: Option<&[String]>,
+    posture: fl_core::permissions::Posture,
+    auto_approval: Option<fl_core::permissions::AutoApproval>,
+) -> Result<Vec<String>, fl_core::VendorAdapterError> {
+    if let Some(args) = permission_args {
+        return Ok(args.to_vec());
+    }
+    let auto_approval = auto_approval.unwrap_or_else(|| vendor.default_auto_approval());
+    fl_core::permissions::compile_posture(
+        vendor,
+        &fl_core::permissions::VendorFacts::new(fl_core::permissions::Transport::Pty),
+        posture,
+        auto_approval,
+    )
+    .map(|plan| plan.launch_args)
+    .map_err(|e| fl_core::VendorAdapterError::PermissionRefused {
+        vendor: vendor_id.to_string(),
+        reason: format!("posture: {e}"),
+    })
+}
+
 /// Build a [`VendorHostAdapterRegistry`] pre-populated with all concrete vendor host adapters
 /// implemented in this crate.
 pub fn default_vendor_host_adapter_registry() -> VendorHostAdapterRegistry {
@@ -130,6 +159,7 @@ mod host_registry_tests {
                 remote_control: false,
                 posture: Default::default(),
                 auto_approval: None,
+                permission_args: None,
             });
             assert_overridden(&vendor, "prepare_launch", &launch);
 
@@ -248,7 +278,7 @@ mod version_evidence_tests {
     }
 
     #[test]
-    fn claude_update_policy_leaves_a_caller_settings_flag_alone() {
+    fn claude_update_policy_leaves_a_settings_file_alone() {
         let adapter = default_vendor_version_registry();
         let adapter = adapter.lookup("claude").unwrap();
         let apply = |argv: &[&str]| {
@@ -267,10 +297,15 @@ mod version_evidence_tests {
                 "--settings",
                 "/team/settings.json",
             ][..],
-            &["claude", "--settings={}", "auth", "status"],
+            &["claude", "--settings=/team/settings.json", "auth", "status"],
         ] {
             assert_eq!(apply(argv), argv);
         }
+        // An inline JSON `--settings` gets the hosted settings merged into it: still one.
+        assert_eq!(
+            apply(&["claude", "--settings={}", "auth", "status"]),
+            ["claude", "--settings", ours, "auth", "status"]
+        );
         // Arguments after `--` are not options and are never changed.
         assert_eq!(
             apply(&["claude", "--", "--settings", "x"]),
@@ -283,6 +318,74 @@ mod version_evidence_tests {
             ["claude", "--settings", ours, "--settings-file", "x"]
         );
         assert!(apply(&[]).is_empty());
+    }
+
+    /// A Claude preset with rules launches with one `--settings` that carries both the
+    /// permission rules and the hosted update settings (#667); the update policy merges them,
+    /// idempotently, and a launch whose settings disagree with the hosted ones is refused.
+    #[test]
+    fn claude_update_policy_merges_into_a_preset_settings_argument() {
+        use fl_core::permissions::{LaunchPermission, Transport, Vendor, VendorFacts};
+        let registry = default_vendor_version_registry();
+        let adapter = registry.lookup("claude").unwrap();
+        let preset = crate::catalog_common::default_presets(Vendor::Claude)
+            .into_iter()
+            .find(|p| p.rules.is_some())
+            .expect("a Claude preset with rules");
+        let compiled = fl_core::permissions::compile_launch(
+            Vendor::Claude,
+            &VendorFacts::new(Transport::Pty),
+            &LaunchPermission::from_preset(&preset, None),
+        )
+        .unwrap();
+        let rules = compiled.args().to_vec();
+        assert!(rules.iter().any(|a| a == "--settings"), "{rules:?}");
+        let mut argv: Vec<String> = std::iter::once("claude".to_owned())
+            .chain(rules.iter().cloned())
+            .chain([
+                "--model".to_owned(),
+                "opus".to_owned(),
+                "Hydrate".to_owned(),
+            ])
+            .collect();
+        assert_eq!(adapter.check_cli_update_policy(&argv), Ok(()));
+        let mut env = Vec::new();
+        adapter.apply_cli_update_policy(&mut argv, &mut env);
+        let once = argv.clone();
+        adapter.apply_cli_update_policy(&mut argv, &mut env);
+        assert_eq!(argv, once);
+        assert_eq!(argv.iter().filter(|a| *a == "--settings").count(), 1);
+        let at = argv.iter().position(|a| a == "--settings").unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&argv[at + 1]).unwrap();
+        assert_eq!(settings["env"]["DISABLE_AUTOUPDATER"], "1", "{settings}");
+        let rules_at = rules.iter().position(|a| a == "--settings").unwrap();
+        let compiled_settings: serde_json::Value =
+            serde_json::from_str(&rules[rules_at + 1]).unwrap();
+        assert_eq!(settings["permissions"], compiled_settings["permissions"]);
+        assert!(settings["permissions"].is_object(), "{settings}");
+        // Everything else is where it was.
+        assert_eq!(argv.len(), 1 + rules.len() + 3);
+        assert_eq!(&argv[argv.len() - 3..], ["--model", "opus", "Hydrate"]);
+
+        // A disagreeing value is refused, never overwritten; the policy leaves it alone.
+        let conflicting = vec![
+            "claude".to_owned(),
+            "--settings".to_owned(),
+            r#"{"env":{"DISABLE_AUTOUPDATER":"0"}}"#.to_owned(),
+        ];
+        let err = adapter.check_cli_update_policy(&conflicting).unwrap_err();
+        assert!(err.contains("DISABLE_AUTOUPDATER"), "{err}");
+        let mut argv = conflicting.clone();
+        adapter.apply_cli_update_policy(&mut argv, &mut Vec::new());
+        assert_eq!(argv, conflicting);
+        // A settings file, or no settings, is no conflict.
+        for argv in [
+            &["claude", "--settings", "/team/settings.json"][..],
+            &["claude", "--model", "opus"],
+        ] {
+            let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+            assert_eq!(adapter.check_cli_update_policy(&argv), Ok(()));
+        }
     }
 
     #[test]

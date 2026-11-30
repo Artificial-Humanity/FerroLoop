@@ -23,7 +23,7 @@ pub use facts::{
     ChangeField, MuseProfileFact, ProfileCeiling, ProvenFact, Surface, Transport, Vendor,
     VendorFacts,
 };
-pub use launch::{LaunchCompile, LaunchPermission, compile_launch};
+pub use launch::{LaunchCompile, LaunchPermission, compile_launch, merge_claude_settings};
 pub use plan::{
     ChangeClass, ChangeClassEntry, ChangeKey, CompileRefusal, CompiledPlan, ConfigBase,
     ConfigTarget, EvidenceClass, NativeFile, NativeFormat, Origin, ReceiptClass, ReceiptLine,

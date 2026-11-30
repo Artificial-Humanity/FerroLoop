@@ -9033,6 +9033,7 @@ pub(crate) fn lifecycle_env(state: &HubState) -> LifecycleEnv<'_> {
     let mut env = LifecycleEnv::new(state.config.home_override.as_deref());
     env.workspace_root = state.config.repo_root.parent();
     env.blocker_evidence = Some(&state.hosted_blocker_evidence);
+    env.vendor_catalogs = Some(&state.vendor_catalogs);
     env
 }
 
@@ -9060,10 +9061,20 @@ fn handle_post_session_spin_up(
             json!({ "error": "only Owner authority may choose a session's context window" }),
         );
     }
+    let env = lifecycle_env(state);
+    // A permission that widens past what the catalog offers without confirmation is an Owner
+    // decision too (#683 review). The plain `posture` field is not checked here.
+    if !authority.is_owner()
+        && let Some(what) = payload.permission_only_the_owner_may_choose(&env)
+    {
+        return HttpResponse::json(
+            403,
+            json!({ "error": format!("only Owner authority may choose {what}") }),
+        );
+    }
     if let Err(error) = payload.validate_request() {
         return lifecycle_error_response(&error);
     }
-    let env = lifecycle_env(state);
     let persona = payload.persona.clone();
     match lifecycle::with_lifecycle_fence(&env, &persona, "spin-up", |env| {
         let store = state.open_store().map_err(LifecycleError::from)?;

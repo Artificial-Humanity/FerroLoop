@@ -37,5 +37,9 @@ walkdir.workspace = true
 
 [dev-dependencies]
 fl-host-proto = { path = "../host-proto", features = ["hub-test-isolation"] }
+# Tests only: the real vendor catalogs and host adapters, so a test can check that a spin-up
+# spawns what each catalog preset compiles to (#667). The architecture check reads no
+# dev-dependencies; the Hub itself still never depends on this crate.
+fl-vendor-adapters = { path = "../vendor-adapters" }
 fl-github = { path = "../github", features = ["fake"] }
 tempfile.workspace = true
