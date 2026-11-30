@@ -538,6 +538,65 @@ fn a_peer_with_a_single_use_warrant_applies_once() {
     assert!(ok.is_ok(), "{ok:?}");
 }
 
+/// A balance switch by a Peer holding an Owner warrant relaunches an agent whose stored record
+/// is `bypass`: the switch builds its request in-process, so the spin-up's Owner gate on
+/// `posture: bypass` (#684) does not refuse it. A stored bypass policy carries over; a plain
+/// bypass record is remodeled with the switch's own posture, as before #684.
+#[test]
+fn a_warrant_holding_peer_switches_an_agent_stored_as_bypass() {
+    for (what, permission, kept) in [
+        (
+            "policy",
+            json!({ "permission_policy": {
+                "schema_version": 1, "posture": "bypass", "sandbox": "vendor-default",
+                "unenforced_defaults": "refuse",
+            } }),
+            true,
+        ),
+        ("plain", json!({ "posture": "bypass" }), false),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let state = hub(&tmp);
+        let mut request = json!({
+            "persona": "ada", "project": "FerroLoop", "role": "assistant", "vendor": "claude"
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(permission.as_object().unwrap().clone());
+        let (status, v) = post(&state, "/api/v1/sessions/spin-up", OWNER, request);
+        assert_eq!(status, 200, "{what}: {v}");
+        spin_up(&state, "bo", "codex");
+        quota(&state, "claude", 95.0);
+        quota(&state, "codex", 40.0);
+        quota(&state, "muse", 10.0);
+        let stored = records(&state);
+        let ada = stored.iter().find(|r| r.persona == "ada").unwrap();
+        assert_eq!(ada.posture, fl_core::permissions::Posture::Bypass, "{what}");
+
+        let grant = issue(&state, "felicity", "watch.balance.apply", false);
+        let body = json!({ "warrant": grant["grant_id"] });
+        let (status, out) = call(&state, "POST", APPLY, PEER, Some("felicity"), Some(&body));
+        assert_eq!(status, 200, "{what}: {out}");
+        let r = &out["results"][0];
+        assert_eq!(r["status"], "ok", "{what}: {r}");
+        assert_eq!(r["persona"], "ada", "{what}");
+        let new_id = r["new_session_id"].as_str().unwrap().to_string();
+        let moved = records(&state)
+            .into_iter()
+            .find(|r| r.session_id == new_id)
+            .unwrap_or_else(|| panic!("{what}: no record `{new_id}`"));
+        assert_eq!(moved.status, "running", "{what}");
+        assert_eq!(
+            moved.posture == fl_core::permissions::Posture::Bypass,
+            kept,
+            "{what}: {:?}",
+            moved.posture
+        );
+        assert_eq!(moved.launch_permission.is_some(), kept, "{what}");
+    }
+}
+
 #[test]
 fn a_failed_switch_is_recorded_and_a_down_persona_stops_the_apply() {
     let tmp = TempDir::new().unwrap();

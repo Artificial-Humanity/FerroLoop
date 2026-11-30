@@ -317,11 +317,14 @@ the preset's or policy's posture. An unknown field is a 400, so a misspelled
 
 Only the Owner may choose a permission past the catalog's unconfirmed presets. Any other caller
 gets a 403, as for a chosen `context_window`, when the request has
-`confirm_permission_preset: true`, a preset whose catalog entry has `requires_confirmation`, or a
-`permission_policy` with posture `bypass`, sandbox `off` or `unenforced_defaults: acknowledge`.
-A Peer keeps every other catalog preset (including a Codex or Muse workspace preset that
-acknowledges unenforced defaults in its catalog entry) and any other policy. A remodel or balance
-switch takes no permission from its request: it compiles the stored one. The Hub compiles the permission with its auto-approval setting
+`confirm_permission_preset: true`, a preset whose catalog entry has `requires_confirmation`, a
+`permission_policy` with posture `bypass`, sandbox `off` or `unenforced_defaults: acknowledge`,
+or a plain `posture: bypass` with no preset or policy (#684). A Peer keeps every other catalog
+preset (including a Codex or Muse workspace preset that acknowledges unenforced defaults in its
+catalog entry), any other policy and any other plain posture. A remodel or balance switch takes
+no permission from its request: it compiles the stored one. Remodel is Owner-only; a balance
+switch, which a Peer may run with an Owner warrant, is not refused for an agent whose stored
+permission is `bypass`. The Hub compiles the permission with its auto-approval setting
 for the vendor; a refusal is a 400 with the compiler's reason, before anything starts. The hosted
 record stores the resolved permission (`launch_permission`) whenever the request named a preset
 or policy, even one that resolves to a posture alone (the `ask` preset), so a remodel or balance

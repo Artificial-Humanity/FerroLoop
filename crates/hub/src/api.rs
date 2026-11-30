@@ -9066,7 +9066,9 @@ fn handle_post_session_spin_up(
     }
     let env = lifecycle_env(state);
     // A permission that widens past what the catalog offers without confirmation is an Owner
-    // decision too (#683 review). The plain `posture` field is not checked here.
+    // decision too (#683 review), and so is a plain `posture: bypass` (#684). The check stays
+    // here, not in `lifecycle::spin_up`: in-process relaunches (remodel, balance switch,
+    // restore, restart) carry the stored record's permission and must not be refused by it.
     if !authority.is_owner()
         && let Some(what) = payload.permission_only_the_owner_may_choose(&env)
     {

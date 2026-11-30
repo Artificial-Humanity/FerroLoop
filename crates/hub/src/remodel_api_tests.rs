@@ -369,10 +369,12 @@ fn a_peer_cannot_remodel_a_hosted_session_and_nothing_changes() {
     let invalidated = invalidations();
     let mut frames = state.subscribe();
 
-    // Both phases, and an unparsable body: the gate comes before the body is read.
+    // Both phases, and an unparsable body: the gate comes before the body is read. So a Peer's
+    // `posture: bypass` (Owner-only at spin-up, #684) never reaches the remodel either.
     for body in [
         json!({ "vendor": "codex" }),
         json!({ "vendor": "codex", "mode": "prepare" }),
+        json!({ "vendor": "codex", "posture": "bypass" }),
         json!({}),
     ] {
         let resp = remodel(&state, "claude%3Afelicity", PEER, &body);
