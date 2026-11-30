@@ -401,10 +401,11 @@ preset:
   `"unenforced_defaults": "refuse"`;
 - compiles through the same pipeline as the shared presets (PTY transport, no proven facts, the
   vendor's default automatic approval), and gets the same notes;
-- is offered only when its posture is in `permission_modes`, its axes compile, and the compiled
-  plan has an exact receipt line for each native form that its description describes; the
-  description therefore always matches what a launch emits;
-- is never the default.
+- is offered only when its posture is in `permission_modes`, its axes compile, it describes at
+  least one receipt line, and the compiled plan has an exact receipt line for each native form
+  that its description describes; the description therefore always matches what a launch emits;
+- is never the default, not even when the shared default is left out and the fallback picks a
+  preset with the vendor's default posture: the fallback considers only the shared presets.
 
 The presets are listed by posture, from the one that changes least on its own to the one that
 changes most: `plan`, `ask`, `accept-edits`, `auto`, `bypass`. The shared presets are already in
@@ -418,12 +419,17 @@ leave it in the chat, and that FerroLoop cannot stop writes.
 
 | Vendor | Id | Label | Posture | Compiled plan | Description |
 | --- | --- | --- | --- | --- | --- |
-| Antigravity | `antigravity-plan-first` | Plan first | `plan` | `--mode plan` (exact); no sandbox flag | Starts in plan mode, so the agent plans before it acts. This is a starting mode: you or the agent can leave it in the chat, and FerroLoop cannot stop writes. |
-| Antigravity | `antigravity-accept-edits` | Accept edits | `accept-edits` | `--mode accept-edits` (exact); no sandbox flag | Starts in accept-edits mode, so file edits run without asking. This is a starting mode: you or the agent can change it in the chat. The vendor's own settings decide the rest. |
-| Codex | `codex-accept-edits` | Accept edits | `accept-edits` | `-a on-request -s workspace-write` (both exact) | Edits files and runs commands in the workspace sandbox without asking. Asks you before a command runs outside the sandbox. |
+| Antigravity | `antigravity-plan-first` | Plan first | `plan` | `--mode plan` (exact); no sandbox flag | Starts in plan mode, so the agent plans before it acts. This is a starting mode: you or the agent can leave it in the chat, and FerroLoop cannot stop writes. This vendor does not ask before MCP tool calls. |
+| Antigravity | `antigravity-accept-edits` | Accept edits | `accept-edits` | `--mode accept-edits` (exact); no sandbox flag | Starts in accept-edits mode, so file edits run without asking. This is a starting mode: you or the agent can change it in the chat. This vendor does not ask before MCP tool calls. The vendor's own settings decide the rest. |
+| Codex | `codex-accept-edits` | Accept edits | `accept-edits` | `-a on-request -s workspace-write` (both exact) | Edits files and runs commands in the workspace sandbox without asking. Asks you before a command runs outside the sandbox. This vendor does not ask before MCP tool calls. The vendor's own settings decide the rest. |
 
-With no rule set the compiled plan has no canonical defaults, so a tailored preset gets no note
-about ungated asks (such as MCP tool calls); the vendor's own settings decide them. With no rule
+A preset promises no more than the plan enforces. With no rule set the compiled plan has no
+canonical defaults, so it records none of the default receipt lines behind the shared presets'
+notes. A tailored preset therefore carries fixed notes, with the same sentences: Codex and
+Antigravity never gate MCP tool calls, and no setting of theirs can make them ask, so all three
+texts say "This vendor does not ask before MCP tool calls." Codex's Accept edits pins no
+`~/.codex` `network_access`, `writable_roots` or `prefix_rule` allow, so it also says that the
+vendor's own settings decide the rest, as Antigravity's Accept edits does. With no rule
 set, the Antigravity plan sets no `allowNonWorkspaceAccess`, so neither Antigravity
 text says anything about access outside the project. Codex's Accept edits takes the place of Ask
 before changes, which Codex cannot launch.

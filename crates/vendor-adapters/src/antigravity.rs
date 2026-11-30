@@ -7,7 +7,10 @@ use fl_core::vendor_adapter::{
     VendorCliVersionProbe,
 };
 
-use crate::catalog_common::{TailoredPreset, efforts, permission_modes_for, presets_for};
+use crate::catalog_common::{
+    MCP_UNGATED_NOTE, TailoredPreset, VENDOR_DECIDES_REST_NOTE, efforts, permission_modes_for,
+    presets_for,
+};
 
 const AUTO_UPDATE_DISABLED: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 
@@ -64,6 +67,9 @@ const AGY_MEDIUM_ONLY_MODEL: &str = "gpt-oss-120b";
 /// or the agent can change it in the chat, so neither text claims that anything is blocked.
 /// With no rule set the plan emits only `--mode <mode>` (exact) and no sandbox flag; it sets no
 /// `allowNonWorkspaceAccess`, so the text says nothing about access outside the project.
+/// Antigravity never gates MCP tool calls, and an axes-only plan records no default ask to
+/// leave ungated, so both carry the shared MCP note; Accept edits also says that the vendor's
+/// settings decide the rest.
 pub(crate) const AGY_TAILORED_PRESETS: [TailoredPreset; 2] = [
     TailoredPreset {
         id: "antigravity-plan-first",
@@ -71,6 +77,7 @@ pub(crate) const AGY_TAILORED_PRESETS: [TailoredPreset; 2] = [
         description: "Starts in plan mode, so the agent plans before it acts. This is a starting \
                       mode: you or the agent can leave it in the chat, and FerroLoop cannot stop \
                       writes.",
+        notes: &[MCP_UNGATED_NOTE],
         posture: Posture::Plan,
         sandbox: SandboxChoice::VendorDefault,
         describes: &[(ReceiptSubject::Posture, &["--mode", "plan"])],
@@ -79,8 +86,8 @@ pub(crate) const AGY_TAILORED_PRESETS: [TailoredPreset; 2] = [
         id: "antigravity-accept-edits",
         label: "Accept edits",
         description: "Starts in accept-edits mode, so file edits run without asking. This is a \
-                      starting mode: you or the agent can change it in the chat. The vendor's \
-                      own settings decide the rest.",
+                      starting mode: you or the agent can change it in the chat.",
+        notes: &[MCP_UNGATED_NOTE, VENDOR_DECIDES_REST_NOTE],
         posture: Posture::AcceptEdits,
         sandbox: SandboxChoice::VendorDefault,
         describes: &[(ReceiptSubject::Posture, &["--mode", "accept-edits"])],

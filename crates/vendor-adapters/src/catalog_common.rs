@@ -344,9 +344,10 @@ const PRESET_POSTURE_ORDER: [Posture; 5] = [
 /// The kept presets in display order ([`PRESET_POSTURE_ORDER`]; a stable sort, so the order
 /// within one posture is kept), with the default and the advanced-only rule applied.
 ///
-/// The default is "Work in the project". When that preset is left out, the first preset whose
-/// posture is the default of `modes` is the default; else there is none. A preset that asks for
-/// confirmation (full access) is never made the default.
+/// The default is "Work in the project". When that preset is left out, the first owner preset
+/// whose posture is the default of `modes` is the default; else there is none. A preset that
+/// asks for confirmation (full access) and a tailored preset (an id not in
+/// [`SHARED_PRESET_IDS`]) are never made the default.
 ///
 /// Advanced only (owner decision on #668): when every kept preset asks for confirmation, that
 /// is, full access would be the only preset, no preset is offered, so the client shows the
@@ -365,10 +366,11 @@ fn finish_presets(
     }
     if !presets.iter().any(|preset| preset.is_default) {
         let default_posture = modes.iter().find(|mode| mode.is_default).map(|m| m.posture);
-        if let Some(preset) = presets
-            .iter_mut()
-            .find(|preset| Some(preset.posture) == default_posture && !preset.requires_confirmation)
-        {
+        if let Some(preset) = presets.iter_mut().find(|preset| {
+            Some(preset.posture) == default_posture
+                && !preset.requires_confirmation
+                && SHARED_PRESET_IDS.contains(&preset.id.as_str())
+        }) {
             preset.is_default = true;
         }
     }
@@ -387,17 +389,25 @@ pub(crate) const SHARED_PRESET_IDS: [&str; 4] = ["read-only", "ask", "workspace"
 ///
 /// A working mode is not a permission boundary: the user or the agent can leave it in the chat.
 /// The description says what the compiled plan emits and never claims that something is
-/// blocked. The preset is offered only when its posture is listed, its axes compile, and the
-/// plan has an exact receipt line for each native form in `describes`, so the fixed
-/// description always matches what a launch emits.
+/// blocked. The preset is offered only when its posture is listed, its axes compile, `describes`
+/// is not empty, and the plan has an exact receipt line for each native form in `describes`, so
+/// the fixed description always matches what a launch emits.
+///
+/// A preset promises no more than the plan enforces. An axes-only plan has no rule set, so it
+/// records none of the default receipt lines that carry the shared presets' notes (such as MCP
+/// tool calls the vendor never gates); `notes` restates each of those that applies, with the
+/// same sentence the shared presets use.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TailoredPreset {
     /// A vendor-specific id, prefixed with the vendor id; never one of [`SHARED_PRESET_IDS`].
     pub(crate) id: &'static str,
     pub(crate) label: &'static str,
-    /// The description, derived from the receipts named in `describes`. The compiled plan's
-    /// notes ([`fit_from`]) follow it.
+    /// The description, derived from the receipts named in `describes`. `notes`, then the
+    /// compiled plan's notes ([`fit_from`]) that `notes` does not already have, follow it.
     pub(crate) description: &'static str,
+    /// The fixed notes for what the plan does not enforce, in order: the same sentences the
+    /// shared presets use (such as [`MCP_UNGATED_NOTE`] and [`VENDOR_DECIDES_REST_NOTE`]).
+    pub(crate) notes: &'static [&'static str],
     pub(crate) posture: Posture,
     pub(crate) sandbox: SandboxChoice,
     /// The receipt lines that the description describes: for each, the subject and the native
@@ -419,14 +429,16 @@ fn has_exact_line(plan: &CompiledPlan, subject: ReceiptSubject, native: &[&str])
 }
 
 /// `spec` as `vendor` offers it, or `None` when it is not offered: its id is a shared one, its
-/// posture is not in `modes`, its axes do not compile ([`compile_preset`] with no rule set), or
-/// the plan lacks an exact receipt line that the description describes.
+/// posture is not in `modes`, it describes no receipt line (an empty `describes` would pass the
+/// check vacuously), its axes do not compile ([`compile_preset`] with no rule set), or the plan
+/// lacks an exact receipt line that the description describes.
 fn tailored_preset(
     vendor: Vendor,
     modes: &[PermissionModeOption],
     spec: &TailoredPreset,
 ) -> Option<PermissionPreset> {
     if SHARED_PRESET_IDS.contains(&spec.id)
+        || spec.describes.is_empty()
         || !modes.iter().any(|mode| mode.posture == spec.posture)
     {
         return None;
@@ -450,7 +462,14 @@ fn tailored_preset(
     Some(PermissionPreset {
         id: spec.id.to_owned(),
         label: spec.label.to_owned(),
-        description: Some(with_notes(spec.description, notes)),
+        description: Some(with_notes(
+            spec.description,
+            spec.notes
+                .iter()
+                .copied()
+                .chain(notes.into_iter().filter(|note| !spec.notes.contains(note)))
+                .collect(),
+        )),
         posture: spec.posture,
         sandbox: spec.sandbox,
         rules: None,
@@ -545,6 +564,15 @@ fn ungated_asks(plan: &CompiledPlan) -> impl Iterator<Item = Capability> + '_ {
         .map(|item| item.capability)
 }
 
+/// The note for MCP tool calls that the vendor does not gate ([`ungated_ask_note`]). A tailored
+/// preset whose vendor never gates MCP tool calls carries it as a fixed note
+/// ([`TailoredPreset::notes`]), as its axes-only plan records no ask to leave ungated.
+pub(crate) const MCP_UNGATED_NOTE: &str = "This vendor does not ask before MCP tool calls.";
+
+/// The note of a tailored preset whose vendor settings that FerroLoop does not pin (such as
+/// Codex's `~/.codex` sandbox and command rules) still decide what the text does not describe.
+pub(crate) const VENDOR_DECIDES_REST_NOTE: &str = "The vendor's own settings decide the rest.";
+
 /// The fixed sentence a preset's description gains for an ask on `capability` that the vendor
 /// does not gate.
 fn ungated_ask_note(capability: Capability) -> &'static str {
@@ -562,7 +590,7 @@ fn ungated_ask_note(capability: Capability) -> &'static str {
         }
         Capability::ShellExec => "This vendor does not ask before shell commands.",
         Capability::NetworkWeb => "This vendor does not ask before web access.",
-        Capability::McpToolCall => "This vendor does not ask before MCP tool calls.",
+        Capability::McpToolCall => MCP_UNGATED_NOTE,
     }
 }
 
@@ -2600,8 +2628,12 @@ mod tests {
                     .unwrap_or_else(|| panic!("{vendor:?} {} is not offered", spec.id));
                 assert_eq!(preset.rules, None);
                 assert!(!preset.is_default);
-                // The fixed text is the whole description: the axes plan adds no note.
-                assert_eq!(preset.description.as_deref(), Some(spec.description));
+                // The fixed text and notes are the whole description: the axes plan adds no note.
+                assert!(!spec.notes.is_empty(), "{}", spec.id);
+                assert_eq!(
+                    preset.description,
+                    Some(with_notes(spec.description, spec.notes.to_vec()))
+                );
             }
         }
         // Stable within one posture: an owner preset stays before a tailored one, which
@@ -2630,6 +2662,47 @@ mod tests {
                 ("x-auto", false)
             ]
         );
+        // The fallback default never picks a tailored preset, even one with the vendor's default
+        // posture: with "Work in the project" left out, only an owner preset can be the default.
+        let fallback_only_tailored = vec![tailored("x-auto", Posture::Auto)];
+        assert_eq!(
+            ids_and_defaults(&finish_presets(fallback_only_tailored, &modes)),
+            [("x-auto", false)]
+        );
+        let plan_default = [mode(Posture::Plan, true), mode(Posture::Auto, false)];
+        let read_only =
+            shared_presets(&plan_default, AutoApproval::Native, |_, _, _| offered(None))
+                .into_iter()
+                .filter(|preset| preset.id == "read-only")
+                .map(|preset| PermissionPreset {
+                    is_default: false,
+                    ..preset
+                });
+        let tailored_first = std::iter::once(tailored("x-plan", Posture::Plan))
+            .chain(read_only)
+            .collect();
+        assert_eq!(
+            ids_and_defaults(&finish_presets(tailored_first, &plan_default)),
+            [("x-plan", false), ("read-only", true)]
+        );
+    }
+
+    /// Every tailored preset of every adapter describes at least one receipt line, so its
+    /// receipt check is never vacuous ([`tailored_preset`] refuses an empty `describes`).
+    #[test]
+    fn every_tailored_preset_describes_a_receipt_line() {
+        for vendor in Vendor::ALL {
+            for spec in tailored_of(vendor) {
+                assert!(!spec.describes.is_empty(), "{vendor:?} {}", spec.id);
+            }
+        }
+        assert_eq!(
+            Vendor::ALL
+                .iter()
+                .map(|&v| tailored_of(v).len())
+                .sum::<usize>(),
+            3
+        );
     }
 
     /// A tailored preset is offered only when its id is not a shared one, its posture is listed,
@@ -2642,6 +2715,7 @@ mod tests {
             id: "antigravity-plan-first",
             label: "Plan first",
             description: "Starts in plan mode.",
+            notes: &[],
             posture: Posture::Plan,
             sandbox: SandboxChoice::VendorDefault,
             describes: &[(ReceiptSubject::Posture, &["--mode", "plan"])],
@@ -2669,11 +2743,17 @@ mod tests {
             ..spec
         };
         assert!(tailored_preset(Vendor::Antigravity, &modes, &inexact).is_none());
+        // An empty `describes` would pass the receipt check vacuously: refused.
+        let describes_nothing = TailoredPreset {
+            describes: &[],
+            ..spec
+        };
+        assert!(tailored_preset(Vendor::Antigravity, &modes, &describes_nothing).is_none());
         // A posture the vendor does not list: Codex has no `ask`.
         let ask = TailoredPreset {
             id: "codex-ask",
             posture: Posture::Ask,
-            describes: &[],
+            describes: &[(ReceiptSubject::Posture, &["-a", "untrusted"])],
             ..spec
         };
         assert!(

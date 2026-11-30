@@ -180,6 +180,7 @@ fn presets(vendor: &str) -> Vec<PresetRow> {
 
 const PROTECTED_GAP: &str = "This vendor cannot block writes to protected paths, such as .git.";
 const MCP_UNGATED: &str = "This vendor does not ask before MCP tool calls.";
+const VENDOR_DECIDES_REST: &str = "The vendor's own settings decide the rest.";
 const ASK_NOT_EXACT: &str = "The vendor's own settings may let some actions run without asking.";
 const WEB_NOT_GRANTED: &str =
     "This vendor cannot be told to allow the web; its own setting or prompt decides.";
@@ -305,38 +306,43 @@ fn tailored(id: &str, label: &str, description: &str, posture: Posture) -> Prese
 }
 
 /// Codex "Accept edits", in place of "Ask before changes": its plan emits `-a on-request` and
-/// `-s workspace-write`, both exact.
+/// `-s workspace-write`, both exact. Codex never gates MCP tool calls, and its `~/.codex`
+/// network, writable-root and command-rule allows are not pinned, so the text says both.
 fn codex_accept_edits() -> PresetRow {
     tailored(
         "codex-accept-edits",
         "Accept edits",
         "Edits files and runs commands in the workspace sandbox without asking. Asks you before \
-         a command runs outside the sandbox.",
+         a command runs outside the sandbox. This vendor does not ask before MCP tool calls. The \
+         vendor's own settings decide the rest.",
         Posture::AcceptEdits,
     )
 }
 
 /// Antigravity "Plan first": its plan emits `--mode plan` (exact) and nothing else. Plan is a
 /// starting mode the user or the agent can leave in the chat, so the text says so and that
-/// FerroLoop cannot stop writes.
+/// FerroLoop cannot stop writes. Antigravity never gates MCP tool calls, so the text says so.
 fn antigravity_plan_first() -> PresetRow {
     tailored(
         "antigravity-plan-first",
         "Plan first",
         "Starts in plan mode, so the agent plans before it acts. This is a starting mode: you or \
-         the agent can leave it in the chat, and FerroLoop cannot stop writes.",
+         the agent can leave it in the chat, and FerroLoop cannot stop writes. This vendor does \
+         not ask before MCP tool calls.",
         Posture::Plan,
     )
 }
 
 /// Antigravity "Accept edits": its plan emits `--mode accept-edits` (exact) and no
-/// `allowNonWorkspaceAccess`, so the text says nothing about access outside the project.
+/// `allowNonWorkspaceAccess`, so the text says nothing about access outside the project. It
+/// says that MCP tool calls are not gated and that the vendor's settings decide the rest.
 fn antigravity_accept_edits() -> PresetRow {
     tailored(
         "antigravity-accept-edits",
         "Accept edits",
         "Starts in accept-edits mode, so file edits run without asking. This is a starting mode: \
-         you or the agent can change it in the chat. The vendor's own settings decide the rest.",
+         you or the agent can change it in the chat. This vendor does not ask before MCP tool \
+         calls. The vendor's own settings decide the rest.",
         Posture::AcceptEdits,
     )
 }
@@ -448,7 +454,24 @@ fn tailored_presets_have_no_rule_set_and_claim_no_block() {
                 "{vendor} {}",
                 preset.id
             );
-            let text = preset.description.unwrap_or_default().to_lowercase();
+            let description = preset.description.unwrap_or_default();
+            // An axes-only plan records no default ask, so the fixed MCP note says what the
+            // vendor never gates, with the shared presets' sentence.
+            assert!(description.contains(MCP_UNGATED), "{vendor} {}", preset.id);
+            assert!(
+                description.len() <= fl_core::vendor_adapter::MAX_LABEL_BYTES,
+                "{vendor} {}",
+                preset.id
+            );
+            // An accept-edits preset leaves the vendor's unpinned settings in charge, and says so.
+            if preset.posture == Posture::AcceptEdits {
+                assert!(
+                    description.ends_with(VENDOR_DECIDES_REST),
+                    "{vendor} {}",
+                    preset.id
+                );
+            }
+            let text = description.to_lowercase();
             for claim in BLOCK_CLAIMS {
                 assert!(!text.contains(claim), "{vendor} {}: {text}", preset.id);
             }
