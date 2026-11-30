@@ -2597,11 +2597,11 @@ export type UnenforcedDefaults = "refuse" | "acknowledge";
  * A simple permission choice that the vendor's adapter offers: one posture, sandbox choice and
  * rule set under a plain name. With `rules` `null`, the vendor's own default rules apply. The
  * adapter offers only presets whose posture, sandbox and rules its permission compiler accepts
- * together. A launch of a preset must send all of them and `unenforced_defaults`; the launch
- * today sends only the posture, so presets are not offered yet (#667). The client drops a preset
- * whose posture, sandbox, rules or unenforced-defaults value it does not know (see
- * `parseVendorCatalogResponse`), so the Hub's default preset can be missing from the list a
- * consumer receives.
+ * together. The spin-up dialog offers the presets and sends the chosen one by id as
+ * `permission_preset`; the Hub resolves its posture, sandbox, rules and `unenforced_defaults`
+ * from its own catalog. The client drops a preset whose posture, sandbox, rules or
+ * unenforced-defaults value it does not know (see `parseVendorCatalogResponse`), so the Hub's
+ * default preset can be missing from the list a consumer receives.
  */
 export interface PermissionPreset {
   /** Stable identifier. Not shown. */

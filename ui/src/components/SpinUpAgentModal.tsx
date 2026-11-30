@@ -206,11 +206,11 @@ export function spinUpDefaultPreset(
 }
 
 /**
- * The text of the confirm step of a preset that needs confirmation. A `bypass` preset is full
- * access; another preset that needs confirmation is named only.
+ * The text of the confirm step of a preset that needs confirmation. Only a `bypass` preset with
+ * the sandbox off is full access; another preset that needs confirmation is named only.
  */
 export function spinUpPresetConfirmText(preset: PermissionPreset): string {
-  return preset.posture === "bypass"
+  return preset.posture === "bypass" && preset.sandbox === "off"
     ? `${preset.label}: no limits. The agent can change any file and run any command.`
     : `${preset.label} needs your confirmation.`;
 }
@@ -2011,6 +2011,8 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                 >
                   posture={selectedPreset.posture} · sandbox={selectedPreset.sandbox} · rules=
                   {selectedPreset.rules ?? "vendor default"}
+                  {selectedPreset.unenforced_defaults === "acknowledge" &&
+                    " · unenforced defaults acknowledged"}
                 </div>
               </div>
             )}

@@ -6,6 +6,7 @@ import { parseVendorCatalogResponse } from "../api/vendors";
 import {
   SpinUpAgentModal,
   spinUpDefaultPreset,
+  spinUpPresetConfirmText,
   spinUpPresetsAdvancedOnly,
 } from "../components/SpinUpAgentModal";
 import type { SpinUpSessionRequest, SpinUpSessionResponse } from "../types/api";
@@ -216,6 +217,32 @@ describe("spin-up permission presets from the vendor catalog (#635 slice E)", ()
       expect(permissionFields(await submitAndBody(onSpinUp))).toEqual({ permission_preset: id });
     },
   );
+
+  it("says in the receipt when a preset acknowledges unenforced defaults", async () => {
+    stubVendors();
+    renderDialog();
+    await waitForSpinUpCatalog();
+    expect(screen.getByTestId("spin-up-preset-summary")).not.toHaveTextContent("acknowledged");
+    fireEvent.click(radio("full"));
+    expect(screen.getByTestId("spin-up-preset-summary")).toHaveTextContent(
+      "posture=bypass · sandbox=off · rules=custom · unenforced defaults acknowledged",
+    );
+  });
+
+  it.each([
+    ["fail", () => Promise.reject(new Error("rule sets down"))],
+    ["are still loading", () => new Promise<never>(() => {})],
+  ])("sends the default preset when the rule sets %s", async (_, getRuleSets) => {
+    vi.spyOn(HubApiClient.prototype, "getRuleSets").mockImplementation(getRuleSets);
+    stubVendors();
+    const { onSpinUp } = renderDialog();
+    await waitForSpinUpCatalog();
+    expect(checkedOption()).toEqual(["spin-up-preset-option-work"]);
+    expect(submit()).toBeEnabled();
+    expect(permissionFields(await submitAndBody(onSpinUp))).toEqual({
+      permission_preset: "work",
+    });
+  });
 
   it("shows a preset without a description as such", async () => {
     stubVendors();
@@ -487,6 +514,19 @@ describe("spin-up preset defaults (#635 slice E)", () => {
     ).toBe("a");
     expect(spinUpDefaultPreset(parse([FULL_ACCESS]))).toBeNull();
     expect(spinUpDefaultPreset([])).toBeNull();
+  });
+
+  it("calls only a bypass preset with the sandbox off full access in its confirm step", () => {
+    const [full, sandboxed, asking] = parse([
+      FULL_ACCESS,
+      { ...FULL_ACCESS, id: "sandboxed", label: "Sandboxed bypass", sandbox: "vendor-default" },
+      { ...FULL_ACCESS, id: "asking", label: "Asking", posture: "ask" },
+    ]);
+    expect(spinUpPresetConfirmText(full)).toBe(
+      "Full access: no limits. The agent can change any file and run any command.",
+    );
+    expect(spinUpPresetConfirmText(sandboxed)).toBe("Sandboxed bypass needs your confirmation.");
+    expect(spinUpPresetConfirmText(asking)).toBe("Asking needs your confirmation.");
   });
 
   it("is Advanced only without a preset the user can pick unconfirmed", () => {
