@@ -10,6 +10,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HubApiClient } from "../api/client";
 import { SpinUpAgentModal } from "../components/SpinUpAgentModal";
+import { stubGoldenVendors, waitForSpinUpCatalog } from "./fixtures/vendors";
 import {
   AgentSettingsModal,
   type AgentSettingsModalProps,
@@ -168,6 +169,8 @@ describe("authenticated editable role catalog", () => {
   });
 
   it("creates with a neutral catalog Chair choice and retains executable legacy choices", async () => {
+    // The vendors come from the Hub's golden vendor catalog (#635).
+    stubGoldenVendors();
     const { client } = server();
     const onSpinUp = vi.fn().mockResolvedValue({});
     render(
@@ -195,6 +198,7 @@ describe("authenticated editable role catalog", () => {
     fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
       target: { value: "Advisor" },
     });
+    await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     await waitFor(() =>
       expect(onSpinUp).toHaveBeenCalledWith(

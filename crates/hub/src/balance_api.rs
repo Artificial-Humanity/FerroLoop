@@ -34,8 +34,8 @@
 //! per-agent peer tokens. A peer never runs a switch as more than `Caller::Peer`.
 //!
 //! **Vendors.** The candidate targets are the subscription vendors
-//! ([`lifecycle::SPIN_UP_VENDORS`]), never a metered API vendor of the registry; the policy's
-//! `allowed_target_vendors` and `excluded_target_vendors` only narrow them.
+//! ([`lifecycle::SUBSCRIPTION_CLI_VENDORS`]), never a metered API vendor of the registry; the
+//! policy's `allowed_target_vendors` and `excluded_target_vendors` only narrow them.
 //!
 //! **Quota.** The planner reads the discovered sessions' quota
 //! ([`crate::watch_api::discovered_quotas`]), an account probe for every subscription vendor no
@@ -214,7 +214,9 @@ fn handle_post_policy(
 /// The vendors an agent may be moved to: the subscription vendors, never a metered API vendor.
 /// The policy only narrows this list.
 pub(crate) fn candidate_vendors() -> Vec<String> {
-    lifecycle::SPIN_UP_VENDORS.map(String::from).to_vec()
+    lifecycle::SUBSCRIPTION_CLI_VENDORS
+        .map(String::from)
+        .to_vec()
 }
 
 fn caller_of(authority: &HubAuthority) -> Caller {

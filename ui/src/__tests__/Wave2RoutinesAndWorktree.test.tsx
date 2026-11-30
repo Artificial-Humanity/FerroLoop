@@ -1,8 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, onTestFinished } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { FerroFlowPane } from "../components/FerroFlowPane";
 import { SpinUpAgentModal, computeWorktreeBootstrapPreview } from "../components/SpinUpAgentModal";
 import { AgentSettingsModal } from "../components/AgentSettingsModal";
+import { stubGoldenVendors, waitForSpinUpCatalog } from "./fixtures/vendors";
 
 describe("Record #100 — Bounded Scheduled Workflow Routines (FerroFlowPane / HubDrawer)", () => {
   beforeEach(() => {
@@ -102,6 +103,12 @@ describe("Record #87 — Worktree Bootstrap & Port Allocation UI (SpinUpAgentMod
   });
 
   it("renders worktree policy selector, allocated ports badge, and .fl/worktree.toml hooks in SpinUpAgentModal and submits when changed", async () => {
+    // The vendors come from the Hub's golden vendor catalog (#635).
+    const vendorStubs = stubGoldenVendors();
+    onTestFinished(() => {
+      vendorStubs.vendors.mockRestore();
+      vendorStubs.catalog.mockRestore();
+    });
     const onSpinUp = vi.fn().mockResolvedValue({
       session_id: "sess-felix",
       persona: "felix",
@@ -141,6 +148,7 @@ describe("Record #87 — Worktree Bootstrap & Port Allocation UI (SpinUpAgentMod
       "~/Projects/Artificial-Humanity/.worktrees/ferroloop/reused-felix",
     );
 
+    await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
 
     await waitFor(() => {

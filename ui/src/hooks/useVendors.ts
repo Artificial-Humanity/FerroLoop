@@ -91,7 +91,8 @@ function load<T>(
   }
   const target = slot;
   const seq = ++requestSeq;
-  const request = fetcher().then((data) => {
+  // A fetcher that throws at once (a client without the method) is a failed request too.
+  const request = Promise.resolve().then(fetcher).then((data) => {
     if (!target.entry || target.entry.seq < seq) {
       target.entry = { data, expiresAt: expiresAt(data, Date.now()), seq };
     }
@@ -152,8 +153,11 @@ interface LoadState<T> {
   errorStatus: number | null;
 }
 
-/** The vendors the Hub serves catalogs for, in the Hub's order. */
-export function useVendors(apiClient?: HubApiClient) {
+/**
+ * The vendors the Hub serves catalogs for, in the Hub's order. While `enabled` is false the hook
+ * starts no request (a closed dialog); it still shows a fresh cached list.
+ */
+export function useVendors(apiClient?: HubApiClient, enabled = true) {
   const client = useMemo(() => apiClient ?? new HubApiClient(), [apiClient]);
   const key = listKey(client, usePrincipal(client));
   const [state, setState] = useState<LoadState<VendorSummary[]>>(() => {
@@ -201,13 +205,14 @@ export function useVendors(apiClient?: HubApiClient) {
   );
 
   useEffect(() => {
+    if (!enabled) return;
     activeKey.current = key;
     void run(false);
     return () => {
       ++session.current;
       activeKey.current = null;
     };
-  }, [run, key]);
+  }, [run, key, enabled]);
 
   const reload = useCallback(
     (): Promise<void> => (activeKey.current === key ? run(true) : Promise.resolve()),

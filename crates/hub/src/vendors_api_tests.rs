@@ -1038,6 +1038,39 @@ fn golden_json_of_both_endpoints() {
     );
 }
 
+/// The exact JSON of a vendor list in which some vendors can launch and one cannot. FerroDeck's
+/// spin-up dialog offers only the vendors with `launch` (ui/src/__tests__/fixtures/vendors.ts).
+#[test]
+fn golden_json_of_a_list_with_launchable_and_catalog_only_vendors() {
+    let mut registry = CatalogRegistry::default();
+    for (id, label, colour) in [
+        ("zephyrine", "Zephyrine CLI", ColourToken::Blue),
+        ("lumenfall", "Lumenfall", ColourToken::Violet),
+        ("aurelith", "Aurelith Code", ColourToken::Amber),
+    ] {
+        let mut vendor = Arc::into_inner(fake(id, |_, _| Err(transport_error()))).unwrap();
+        vendor.label = label;
+        vendor.colour = colour;
+        registry.register(Arc::new(vendor) as Arc<dyn Catalog>);
+    }
+    let body = list_body(
+        &registry,
+        |id| matches!(id, "aurelith" | "zephyrine"),
+        |id| matches!(id, "lumenfall" | "zephyrine"),
+    );
+    assert_eq!(
+        serde_json::to_string(&body).unwrap(),
+        concat!(
+            r#"{"vendors":[{"capabilities":["catalog","launch"],"colour":"amber","#,
+            r#""id":"aurelith","label":"Aurelith Code"},"#,
+            r#"{"capabilities":["catalog","doctor"],"colour":"violet","#,
+            r#""id":"lumenfall","label":"Lumenfall"},"#,
+            r#"{"capabilities":["catalog","doctor","launch"],"colour":"blue","#,
+            r#""id":"zephyrine","label":"Zephyrine CLI"}]}"#,
+        )
+    );
+}
+
 #[test]
 fn a_cache_file_answer_is_read_again_after_the_minimum_interval_and_is_not_stale() {
     let clock = Clock::new();
