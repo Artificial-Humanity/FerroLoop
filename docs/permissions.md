@@ -129,8 +129,12 @@ authenticated caller may read it, as for `GET /api/v1/vendors`.
   The posture and sandbox are not served: a launch takes them from the catalog preset or the
   request.
 
-FerroDeck's spin-up and agent settings rule controls read this endpoint. While it loads or after
-it fails, the controls are disabled and a spin-up sends the posture alone, never a policy. Before
+FerroDeck's spin-up and agent settings rule controls read this endpoint. While it loads, after
+it fails, or when it does not serve the selected preset, the controls are disabled and a spin-up
+sends the posture alone, never a policy. The spin-up then does not offer the `bypass` posture:
+the Hub checks Owner authority on a bypass policy, not on the plain posture (#684). FerroDeck
+keeps a capability it does not know as a plain id and sends its served effect back; it leaves out
+a rule set that changes a capability whose default it cannot read. Before
 #667 FerroDeck had its own matrices, which differed in nine places (for example, `workspace`
 asked for the web and allowed MCP tools); the served values are the Rust ones.
 

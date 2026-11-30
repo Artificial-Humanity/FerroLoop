@@ -2643,8 +2643,8 @@ export interface VendorCatalogResponse extends VendorCatalog {
 // presets; `crates/hub/src/permissions_api_tests.rs` pins the JSON. `parseRuleSetsResponse`
 // (src/api/ruleSets.ts) builds these values from untrusted JSON.
 
-/** A capability a rule can address (`Capability` in crates/core/src/permissions/policy.rs). */
-export type PermissionCapability =
+/** A capability this build knows (`Capability` in crates/core/src/permissions/policy.rs). */
+export type KnownPermissionCapability =
   | "fs_read_workspace"
   | "fs_read_external"
   | "fs_write_workspace"
@@ -2653,6 +2653,13 @@ export type PermissionCapability =
   | "shell_exec"
   | "network_web"
   | "mcp_tool_call";
+
+/**
+ * A capability a rule can address, as the Hub serves it. A newer Hub can serve a capability
+ * this build does not know: FerroDeck shows it by its id and sends its effect back unchanged,
+ * and the Hub that served it accepts it in a policy.
+ */
+export type PermissionCapability = KnownPermissionCapability | (string & {});
 
 /** What a rule decides (`Effect`). */
 export type PermissionEffect = "allow" | "ask" | "deny";
@@ -2684,7 +2691,8 @@ export interface CapabilityDefault {
 }
 
 /** The effect of every capability, as a rule set or the user's edits decide it. */
-export type CapabilityEffects = Record<PermissionCapability, PermissionEffect>;
+export type CapabilityEffects = Record<KnownPermissionCapability, PermissionEffect> &
+  Record<string, PermissionEffect>;
 
 /**
  * One rule preset. Its policy is the `effects` that differ from the capability's default, as

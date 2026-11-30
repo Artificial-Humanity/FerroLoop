@@ -2446,7 +2446,9 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                     >
                       {ruleSetsError
                         ? `Rule sets unavailable (${ruleSetsError}).`
-                        : "Loading rule sets…"}
+                        : ruleSets && !ruleSetFor(ruleSets, agentRulePreset)
+                          ? `Rule sets unavailable (the Hub does not offer the ${agentRulePreset} rule set).`
+                          : "Loading rule sets…"}
                     </div>
                   )}
 

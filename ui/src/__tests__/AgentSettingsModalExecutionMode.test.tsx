@@ -6,7 +6,7 @@ import {
   formatExecutionMode,
   type AgentSettingsModalProps,
 } from "../components/AgentSettingsModal";
-import { stubGoldenRuleSets } from "./fixtures/ruleSets";
+import { goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
 import type { HubApiClient } from "../api/client";
 
 function modalProps(overrides: Partial<AgentSettingsModalProps> = {}): AgentSettingsModalProps {
@@ -285,5 +285,31 @@ describe("AgentSettingsModal 3-tab layout, pinned header, scrollable body, and p
     expect(postureTiers.style.gridTemplateColumns).toBe(
       "repeat(auto-fit, minmax(140px, 1fr))",
     );
+  });
+});
+
+describe("AgentSettingsModal rule sets (#667)", () => {
+  it("reports a served answer without the selected rule set as an error, not as loading", async () => {
+    const served = goldenRuleSets();
+    const getRuleSets = vi.fn(async () => ({
+      ...served,
+      rule_sets: served.rule_sets.filter((set) => set.id !== "workspace"),
+    }));
+    render(
+      <AgentSettingsModal
+        {...modalProps({
+          initialTab: "permissions",
+          apiClient: { getRuleSets } as unknown as HubApiClient,
+        })}
+      />,
+    );
+    const status = await screen.findByText(/the Hub does not offer the workspace rule set/);
+    expect(status).toHaveTextContent(
+      "Rule sets unavailable (the Hub does not offer the workspace rule set).",
+    );
+    expect(screen.getByTestId("agent-rule-sets-status")).not.toHaveTextContent("Loading");
+    expect(screen.queryByTestId("agent-compile-receipt")).toBeNull();
+    expect(screen.getByTestId("agent-rule-preset-select")).toBeDisabled();
+    expect(screen.getByTestId("agent-save-permissions-btn")).toBeDisabled();
   });
 });

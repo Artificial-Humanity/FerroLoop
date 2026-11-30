@@ -362,8 +362,9 @@ export function ruleSetFor(
 /**
  * The matrix and pattern rules a permission mode selects: `workspace-write` is the `workspace`
  * rule set, `granular` the `workspace-web` rule set, and `auto-accept` allows every capability
- * but protected paths (it runs under the `bypass` posture, which keeps only allow rules).
- * `null` when the Hub does not offer the rule set.
+ * but protected paths. Protected paths keep their served default: `auto-accept` runs under the
+ * `bypass` posture, which keeps only allow rules, so the policy holds no rule for them and the
+ * grid must show what the policy says (#667). `null` when the Hub does not offer the rule set.
  */
 export function permissionModeRules(
   mode: UniversalPermissionMode,
@@ -371,8 +372,8 @@ export function permissionModeRules(
 ): Pick<RuleSet, "effects" | "pattern_rules"> | null {
   if (mode === "auto-accept") {
     const effects = {} as UniversalPermissionMatrix;
-    for (const { id } of ruleSets.capabilities) {
-      effects[id] = id === "fs_write_protected" ? "ask" : "allow";
+    for (const { id, default: canonicalDefault } of ruleSets.capabilities) {
+      effects[id] = id === "fs_write_protected" ? canonicalDefault : "allow";
     }
     return { effects, pattern_rules: [] };
   }
@@ -407,7 +408,10 @@ export function compileUniversalPermissions(
   const unenforced: CanonicalUnenforcedItem[] = [];
   const receiptLines: CanonicalReceiptLine[] = [];
 
-  const hasExplicitDeny = capabilities.some(({ id }) => matrix[id] === "deny");
+  // An explicit deny is a deny rule; a capability left at a default deny has none.
+  const hasExplicitDeny = capabilities.some(
+    ({ id, default: d }) => matrix[id] === "deny" && d !== "deny",
+  );
   if (posture === "bypass" && hasExplicitDeny) {
     refused.push(
       "posture=bypass skips rule evaluation and cannot enforce explicit deny rules.",
@@ -444,7 +448,8 @@ export function compileUniversalPermissions(
         evidence: "docs-verified",
       },
     );
-    if (matrix.fs_write_protected === "deny") {
+    // Bypass applies no defaults, so it compiles no protected-path denies.
+    if (matrix.fs_write_protected === "deny" && posture !== "bypass") {
       const msg =
         "fs_write_protected compiled as tool-scoped deny rules: Edit(.claude/**), Edit(.git/**), Write(.claude/**), Write(.git/**); Bash writes remain governed by shell_exec.";
       emulationNotices.push(msg);
@@ -899,6 +904,12 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     const trimmedProject = project.trim().toLowerCase();
     if (!trimmedProject) {
       setError("Please select a project.");
+      return;
+    }
+
+    if (posture === "bypass" && !rulesReady) {
+      // The Hub checks Owner authority on a bypass policy, not on the plain posture (#684).
+      setError("Posture bypass needs the Hub's rule sets; they are not available.");
       return;
     }
 
@@ -1517,7 +1528,11 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                       <option value="accept-edits">accept-edits</option>
                       <option value="auto">auto (default)</option>
                       <option value="plan">plan</option>
-                      <option value="bypass">bypass (skip prompts)</option>
+                      {/* Without rule sets no policy is sent, and the Hub gates only a
+                          bypass policy (#684): the plain posture would skip that check. */}
+                      <option value="bypass" disabled={!rulesReady}>
+                        bypass (skip prompts)
+                      </option>
                     </select>
                   </div>
 
@@ -1772,7 +1787,9 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                   >
                     {ruleSetsError
                       ? `Rule sets unavailable (${ruleSetsError}). Spin-up sends the posture only.`
-                      : "Loading rule sets…"}
+                      : ruleSets && !ruleSetFor(ruleSets, rulePreset)
+                        ? `Rule sets unavailable (the Hub does not offer the ${rulePreset} rule set). Spin-up sends the posture only.`
+                        : "Loading rule sets…"}
                   </div>
                 )}
 

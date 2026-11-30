@@ -40,16 +40,56 @@ describe("rule sets endpoint: the Hub's golden JSON", () => {
 });
 
 describe("parseRuleSetsResponse", () => {
-  it("leaves out a capability with an unknown id or default", () => {
-    const body = golden() as { capabilities: unknown[] };
+  it("keeps a capability with an unknown id and sends its served effect (#667)", () => {
+    // A newer Hub adds a capability whose default is `ask` and that `read-only` denies.
+    const body = golden() as {
+      capabilities: unknown[];
+      rule_sets: { id: string; effects: Record<string, string> }[];
+    };
     body.capabilities.push({ id: "gpu_access", default: "ask" });
-    body.capabilities[0] = { id: "fs_read_workspace", default: "maybe" };
+    for (const set of body.rule_sets) {
+      set.effects.gpu_access = set.id === "read-only" ? "deny" : "ask";
+    }
+    const parsed = parseRuleSetsResponse(body);
+    expect(parsed.capabilities.at(-1)).toEqual({ id: "gpu_access", default: "ask" });
+    expect(parsed.rule_sets.map((s) => s.id)).toEqual(goldenRuleSets().rule_sets.map((s) => s.id));
+    const readOnly = ruleSetFor(parsed, "read-only")!;
+    expect(readOnly.effects.gpu_access).toBe("deny");
+    const policy = buildCanonicalPermissionPolicy({
+      posture: "ask",
+      sandbox: "vendor-default",
+      capabilities: parsed.capabilities,
+      matrix: readOnly.effects,
+      patternRules: readOnly.pattern_rules,
+    });
+    // The deny is sent, so the launch is not wider than the preset.
+    expect(policy.rules).toContainEqual({ capability: "gpu_access", effect: "deny" });
+    // A pattern rule on the served capability is read too.
+    const rule = { capability: "gpu_access", effect: "allow", pattern: { kind: "mcp", server: "s" } };
+    body.rule_sets[0] = { ...body.rule_sets[0], pattern_rules: [rule] } as never;
+    expect(parseRuleSetsResponse(body).rule_sets[0].pattern_rules).toEqual([rule]);
+  });
+
+  it("leaves out a capability with an unknown default, and every rule set that moves it", () => {
+    const body = golden() as {
+      capabilities: unknown[];
+      rule_sets: { id: string; effects: Record<string, string> }[];
+    };
+    body.capabilities.push({ id: "gpu_access", default: "audit" });
+    for (const set of body.rule_sets) {
+      set.effects.gpu_access = set.id === "workspace" ? "deny" : "audit";
+    }
     const parsed = parseRuleSetsResponse(body);
     expect(parsed.capabilities.map((c) => c.id)).toEqual(
-      goldenRuleSets().capabilities.slice(1).map((c) => c.id),
+      goldenRuleSets().capabilities.map((c) => c.id),
     );
-    // The effects of a capability left out are not read.
-    expect(parsed.rule_sets[0].effects).not.toHaveProperty("fs_read_workspace");
+    // `workspace` changes the capability FerroDeck cannot send, so it is left out whole.
+    expect(parsed.rule_sets.map((s) => s.id)).toEqual(["read-only", "workspace-web", "custom"]);
+    expect(parsed.rule_sets[0].effects).not.toHaveProperty("gpu_access");
+    // A known capability with an unknown default: a rule set that moves it is left out too.
+    const known = golden() as { capabilities: unknown[] };
+    known.capabilities[0] = { id: "fs_read_workspace", default: "maybe" };
+    expect(parseRuleSetsResponse(known).rule_sets).toEqual([]);
   });
 
   it("leaves out a rule set with an unknown id, or a listed capability without a known effect", () => {
@@ -61,7 +101,7 @@ describe("parseRuleSetsResponse", () => {
     expect(ids(withFirstSet({ effects: { ...effects, shell_exec: "sometimes" } }))).toEqual(rest);
     const { network_web: _dropped, ...missing } = effects;
     expect(ids(withFirstSet({ effects: missing }))).toEqual(rest);
-    // An effect for a capability this build does not know is ignored.
+    // An effect for a capability the Hub did not list is ignored.
     expect(ids(withFirstSet({ effects: { ...effects, gpu_access: "allow" } }))).toEqual([
       "read-only",
       ...rest,
@@ -79,7 +119,7 @@ describe("parseRuleSetsResponse", () => {
       pattern_rules: [rule],
     });
     for (const bad of [
-      { ...rule, capability: "gpu_access" },
+      { ...rule, capability: "gpu_access" }, // not listed in `capabilities`
       { ...rule, effect: "sometimes" },
       { ...rule, pattern: { kind: "regex", re: ".*" } },
       { ...rule, pattern: { kind: "argv_prefix", argv: [1] } },

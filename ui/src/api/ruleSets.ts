@@ -4,12 +4,15 @@
  * canonical defaults; it reads them here. The Hub's JSON is untrusted input: a value with the
  * wrong type throws `MalformedRuleSetsResponseError`.
  *
- * Values that a newer Hub can add are left out, never fatal:
- * - a capability with an unknown id or default is left out of `capabilities`;
+ * Values that a newer Hub can add are kept or left out, never fatal:
+ * - a capability with an id this build does not know is kept as a plain string: FerroDeck shows
+ *   it and sends its effect back, so a preset that restricts it keeps that restriction;
+ * - a capability with an unknown default is left out of `capabilities`, and so is every rule set
+ *   whose effect for it differs from that default (FerroDeck could not send that difference);
  * - a rule set with an unknown id is left out of `rule_sets`;
  * - a rule set is left out when the effect of a listed capability is missing or unknown, or when
- *   one of its pattern rules has an unknown capability, effect or pattern. FerroDeck must not
- *   show or send part of a rule set: a dropped deny would widen it.
+ *   one of its pattern rules has an unlisted capability, or an unknown effect or pattern.
+ *   FerroDeck must not show or send part of a rule set: a dropped deny would widen it.
  */
 import type {
   CapabilityDefault,
@@ -24,17 +27,6 @@ import type {
   RuleSetsResponse,
 } from "../types/api";
 
-/** The capability ids this build can show; the Hub gives their order and defaults. */
-const KNOWN_CAPABILITIES: readonly PermissionCapability[] = [
-  "fs_read_workspace",
-  "fs_read_external",
-  "fs_write_workspace",
-  "fs_write_external",
-  "fs_write_protected",
-  "shell_exec",
-  "network_web",
-  "mcp_tool_call",
-];
 const KNOWN_EFFECTS: readonly PermissionEffect[] = ["allow", "ask", "deny"];
 const KNOWN_RULE_PRESETS: readonly RulePreset[] = [
   "read-only",
@@ -104,6 +96,7 @@ function parseRuleSet(
   raw: unknown,
   at: string,
   capabilities: readonly PermissionCapability[],
+  unknownDefaults: ReadonlyMap<string, string>,
 ): RuleSet | null {
   const s = object(raw, at);
   const id = string(s.id, `${at}.id`);
@@ -115,6 +108,10 @@ function parseRuleSet(
     const effect = rawEffects[capability];
     if (!known(KNOWN_EFFECTS, effect)) return null;
     effects[capability] = effect;
+  }
+  // A capability whose default this build cannot read: the set must leave it at that default.
+  for (const [capability, unknownDefault] of unknownDefaults) {
+    if (rawEffects[capability] !== unknownDefault) return null;
   }
   const pattern_rules: PermissionRule[] = [];
   for (const entry of rawRules) {
@@ -137,22 +134,22 @@ function parseRuleSet(
 export function parseRuleSetsResponse(raw: unknown): RuleSetsResponse {
   const body = object(raw, "body");
   const capabilities: CapabilityDefault[] = [];
+  const unknownDefaults = new Map<string, string>();
   list(body.capabilities, "capabilities").forEach((entry, i) => {
     const c = object(entry, `capabilities[${i}]`);
     const id = string(c.id, `capabilities[${i}].id`);
     const effect = string(c.default, `capabilities[${i}].default`);
-    if (
-      known(KNOWN_CAPABILITIES, id) &&
-      known(KNOWN_EFFECTS, effect) &&
-      !capabilities.some((seen) => seen.id === id)
-    ) {
+    if (!id || capabilities.some((seen) => seen.id === id) || unknownDefaults.has(id)) return;
+    if (known(KNOWN_EFFECTS, effect)) {
       capabilities.push({ id, default: effect });
+    } else {
+      unknownDefaults.set(id, effect);
     }
   });
   const ids = capabilities.map((c) => c.id);
   const rule_sets: RuleSet[] = [];
   list(body.rule_sets, "rule_sets").forEach((entry, i) => {
-    const set = parseRuleSet(entry, `rule_sets[${i}]`, ids);
+    const set = parseRuleSet(entry, `rule_sets[${i}]`, ids, unknownDefaults);
     if (set && !rule_sets.some((seen) => seen.id === set.id)) rule_sets.push(set);
   });
   return { capabilities, rule_sets };
