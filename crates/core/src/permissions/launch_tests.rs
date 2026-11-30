@@ -1,0 +1,639 @@
+//! Tests of the launch compile: axes parity with `compile_posture`, the per-session forms of
+//! native files, typed refusals and the `LaunchPermission` wire form.
+
+use super::*;
+use crate::permissions::{
+    Capability, ChangeClass, CompileRefusal, CompiledPlan, ConfigTarget, Effect, NativeFile,
+    NativeFormat, Pattern, PermissionPolicy, Posture, Preset, PresetPolicy, ProvenFact,
+    SandboxChoice, Transport, UnenforcedDefaults, Vendor, VendorFacts, compile, compile_posture,
+};
+
+const POSTURES: [Posture; 5] = [
+    Posture::Ask,
+    Posture::AcceptEdits,
+    Posture::Auto,
+    Posture::Plan,
+    Posture::Bypass,
+];
+
+/// The facts a launch and the vendor catalogs compile with: a PTY and nothing proven.
+fn pty() -> VendorFacts {
+    VendorFacts::new(Transport::Pty)
+}
+
+fn axes(posture: Posture, auto_approval: Option<AutoApproval>) -> LaunchPermission {
+    LaunchPermission::Axes {
+        posture,
+        sandbox: SandboxChoice::VendorDefault,
+        auto_approval,
+    }
+}
+
+fn count(args: &[String], flag: &str) -> usize {
+    args.iter().filter(|a| *a == flag).count()
+}
+
+/// The value after the only `--settings` in `args`, parsed.
+fn settings_arg(args: &[String]) -> Value {
+    assert_eq!(count(args, "--settings"), 1, "{args:?}");
+    let i = args.iter().position(|a| a == "--settings").unwrap();
+    serde_json::from_str(&args[i + 1]).unwrap()
+}
+
+/// The `-c` overrides in `args`, as `key=value` strings.
+fn overrides(args: &[String]) -> Vec<&str> {
+    args.windows(2)
+        .filter(|w| w[0] == "-c")
+        .map(|w| w[1].as_str())
+        .collect()
+}
+
+fn string_set(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect()
+}
+
+// ---------------------------------------------------------------- axes parity
+
+/// An axes launch gives exactly what every launch compiles today: `compile_posture`, for every
+/// vendor, posture and automatic-approval choice (explicit or the vendor default), refusals
+/// included.
+#[test]
+fn axes_launch_equals_compile_posture() {
+    let mut compiled = 0;
+    for vendor in Vendor::ALL {
+        let choices: Vec<Option<AutoApproval>> = std::iter::once(None)
+            .chain(AutoApproval::ALL.into_iter().map(Some))
+            .collect();
+        for posture in POSTURES {
+            for choice in &choices {
+                let resolved = choice.unwrap_or_else(|| vendor.default_auto_approval());
+                let today = compile_posture(vendor, &pty(), posture, resolved);
+                let launch = compile_launch(vendor, &pty(), &axes(posture, *choice));
+                match (today, launch) {
+                    (Ok(today), Ok(launch)) => {
+                        assert_eq!(launch.args(), today.launch_args.as_slice());
+                        assert_eq!(launch.plan.receipts, today.receipts);
+                        assert_eq!(launch.plan, today, "{vendor} {posture}");
+                        compiled += 1;
+                    }
+                    (Err(today), Err(launch)) => assert_eq!(launch, today),
+                    (today, launch) => {
+                        panic!("{vendor} {posture} {choice:?}: {today:?} vs {launch:?}")
+                    }
+                }
+            }
+        }
+    }
+    // Every vendor launches at least `auto` with its default choice.
+    assert!(compiled >= Vendor::ALL.len() * 2, "{compiled}");
+}
+
+// ---------------------------------------------------------------- catalog presets
+
+/// The four catalog presets (`fl-vendor-adapters` `catalog_common::PRESETS`) as full policies:
+/// (id, posture, sandbox, rule set).
+const CATALOG: [(&str, Posture, SandboxChoice, Option<Preset>); 4] = [
+    (
+        "read-only",
+        Posture::Plan,
+        SandboxChoice::VendorDefault,
+        Some(Preset::ReadOnly),
+    ),
+    ("ask", Posture::Ask, SandboxChoice::VendorDefault, None),
+    (
+        "workspace",
+        Posture::Auto,
+        SandboxChoice::VendorDefault,
+        Some(Preset::WorkspaceWeb),
+    ),
+    ("full-access", Posture::Bypass, SandboxChoice::Off, None),
+];
+
+fn catalog_policy(
+    posture: Posture,
+    sandbox: SandboxChoice,
+    rules: Option<Preset>,
+    unenforced: UnenforcedDefaults,
+) -> PermissionPolicy {
+    let mut policy = match rules {
+        Some(rules) => rules.policy(),
+        None => PermissionPolicy::new(posture, sandbox),
+    };
+    policy.posture = posture;
+    policy.sandbox = sandbox;
+    policy.unenforced_defaults = unenforced;
+    policy
+}
+
+/// A policy launch of a catalog preset, first refusing unenforced defaults and then, as the
+/// catalog does, acknowledging them. Returns the policy that compiled (or the first refusal).
+fn launch_preset(
+    vendor: Vendor,
+    posture: Posture,
+    sandbox: SandboxChoice,
+    rules: Option<Preset>,
+) -> (PermissionPolicy, Result<LaunchCompile, CompileRefusal>) {
+    let refuse = catalog_policy(posture, sandbox, rules, UnenforcedDefaults::Refuse);
+    let first = compile_launch(vendor, &pty(), &LaunchPermission::Policy(refuse.clone()));
+    let Err(refusal) = first else {
+        return (refuse, first);
+    };
+    let ack = catalog_policy(posture, sandbox, rules, UnenforcedDefaults::Acknowledge);
+    match compile_launch(vendor, &pty(), &LaunchPermission::Policy(ack.clone())) {
+        Ok(launch) => (ack, Ok(launch)),
+        Err(_) => (refuse, Err(refusal)),
+    }
+}
+
+/// Every catalog preset launches as a policy or is refused with a typed refusal. A launch that
+/// compiles carries no native file, and every file the full compiler emitted is in its argv:
+/// Claude's settings as the one `--settings` argument, Codex's config keys as `-c` overrides.
+/// Muse, Grok and Antigravity emit no native file for these presets.
+#[test]
+fn catalog_presets_launch_as_policies() {
+    let mut summary = Vec::new();
+    for vendor in Vendor::ALL {
+        for (id, posture, sandbox, rules) in CATALOG {
+            let (policy, launch) = launch_preset(vendor, posture, sandbox, rules);
+            let launch = match launch {
+                Ok(launch) => launch,
+                Err(refusal) => {
+                    summary.push(format!("{vendor} {id}: refused: {refusal}"));
+                    continue;
+                }
+            };
+            let plan = compile(vendor, &pty(), &policy).unwrap();
+            assert!(launch.plan.config_files.is_empty(), "{vendor} {id}");
+            let args = launch.args();
+            match vendor {
+                Vendor::Claude => {
+                    assert!(count(args, "--settings") <= 1, "{args:?}");
+                    for file in &plan.config_files {
+                        assert_eq!(file.target, ConfigTarget::ClaudeSettings);
+                        let content: Value = serde_json::from_str(&file.content).unwrap();
+                        assert_eq!(settings_arg(args), content, "{vendor} {id}");
+                    }
+                }
+                Vendor::Codex => {
+                    let o = overrides(args);
+                    for file in &plan.config_files {
+                        assert_eq!(file.target, ConfigTarget::CodexConfig, "{vendor} {id}");
+                        let table: toml::Table = toml::from_str(&file.content).unwrap();
+                        for (section, value) in &table {
+                            match value {
+                                toml::Value::Table(t) => {
+                                    for key in t.keys() {
+                                        let k = format!("{section}.{key}=");
+                                        assert!(o.iter().any(|x| x.starts_with(&k)), "{k} {o:?}");
+                                    }
+                                }
+                                _ => {
+                                    let k = format!("{section}=");
+                                    assert!(o.iter().any(|x| x.starts_with(&k)), "{k} {o:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+                Vendor::Muse | Vendor::Grok | Vendor::Antigravity => {
+                    assert!(plan.config_files.is_empty(), "{vendor} {id}");
+                    assert_eq!(launch.plan, plan, "{vendor} {id}: nothing to convert");
+                }
+            }
+            summary.push(format!(
+                "{vendor} {id} ({:?}): {}",
+                policy.unenforced_defaults,
+                args.join(" ")
+            ));
+        }
+    }
+    eprintln!("{}", summary.join("\n"));
+}
+
+/// Claude's catalog presets carry their rules in the one `--settings` argument: the read-only
+/// preset's denies and the workspace preset's allows.
+#[test]
+fn claude_preset_rules_are_in_the_settings_argument() {
+    let (_, read_only) = launch_preset(
+        Vendor::Claude,
+        Posture::Plan,
+        SandboxChoice::VendorDefault,
+        Some(Preset::ReadOnly),
+    );
+    let read_only = read_only.unwrap();
+    let s = settings_arg(read_only.args());
+    let deny = string_set(&s["permissions"]["deny"]);
+    for entry in [
+        "Edit(./**)",
+        "Write(./**)",
+        "WebFetch",
+        "WebSearch",
+        "Edit(.git/**)",
+    ] {
+        assert!(deny.iter().any(|d| d == entry), "{entry} in {deny:?}");
+    }
+    assert!(string_set(&s["permissions"]["allow"]).contains(&"Read(./**)".to_owned()));
+    assert!(
+        read_only
+            .args()
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "plan"])
+    );
+
+    let (_, workspace) = launch_preset(
+        Vendor::Claude,
+        Posture::Auto,
+        SandboxChoice::VendorDefault,
+        Some(Preset::WorkspaceWeb),
+    );
+    let s = settings_arg(workspace.unwrap().args());
+    let allow = string_set(&s["permissions"]["allow"]);
+    for entry in [
+        "Read(./**)",
+        "Edit(./**)",
+        "Write(./**)",
+        "WebFetch",
+        "WebSearch",
+    ] {
+        assert!(allow.iter().any(|a| a == entry), "{entry} in {allow:?}");
+    }
+}
+
+/// Codex's workspace preset carries its sandbox network keys as `-c` overrides, and the
+/// read-only preset its web-search key.
+#[test]
+fn codex_preset_keys_are_config_overrides() {
+    let (_, workspace) = launch_preset(
+        Vendor::Codex,
+        Posture::Auto,
+        SandboxChoice::VendorDefault,
+        Some(Preset::WorkspaceWeb),
+    );
+    let workspace = workspace.unwrap();
+    let o = overrides(workspace.args());
+    assert!(
+        o.contains(&"sandbox_workspace_write.network_access=true"),
+        "{o:?}"
+    );
+    assert!(
+        o.contains(&"sandbox_workspace_write.writable_roots=[]"),
+        "{o:?}"
+    );
+    assert!(workspace.args().contains(&"--search".to_owned()));
+
+    let (_, read_only) = launch_preset(
+        Vendor::Codex,
+        Posture::Plan,
+        SandboxChoice::VendorDefault,
+        Some(Preset::ReadOnly),
+    );
+    let read_only = read_only.unwrap();
+    assert!(overrides(read_only.args()).contains(&"web_search=\"disabled\""));
+    assert!(
+        read_only
+            .args()
+            .windows(2)
+            .any(|w| w == ["-s", "read-only"])
+    );
+}
+
+// ---------------------------------------------------------------- Claude settings
+
+/// A Claude launch with rules has exactly one `--settings`, even when one is already in the
+/// arguments: the two are merged, and the merged argument takes the existing one's place.
+#[test]
+fn claude_settings_merge_into_one_argument() {
+    let policy = Preset::Workspace.policy();
+    let mut plan = compile(Vendor::Claude, &pty(), &policy).unwrap();
+    assert_eq!(plan.config_files.len(), 1);
+    plan.launch_args.splice(
+        0..0,
+        [
+            "--settings".to_owned(),
+            r#"{"env":{"A":"1"},"permissions":{"allow":["Bash(ls)"]}}"#.to_owned(),
+        ],
+    );
+    let plan = per_session(plan).unwrap();
+    assert!(plan.config_files.is_empty());
+    assert_eq!(plan.launch_args[0], "--settings");
+    let s = settings_arg(&plan.launch_args);
+    assert_eq!(s["env"]["A"], "1");
+    let allow = string_set(&s["permissions"]["allow"]);
+    assert_eq!(allow[0], "Bash(ls)");
+    assert!(allow.contains(&"Edit(./**)".to_owned()), "{allow:?}");
+    assert!(string_set(&s["permissions"]["deny"]).contains(&"WebFetch".to_owned()));
+}
+
+/// Two settings that disagree on one value are refused: neither may be dropped.
+#[test]
+fn claude_settings_conflict_is_refused() {
+    let mut plan =
+        compile_posture(Vendor::Claude, &pty(), Posture::Auto, AutoApproval::Native).unwrap();
+    plan.launch_args
+        .extend(["--settings=".to_owned() + r#"{"model":"a"}"#]);
+    plan.config_files.push(NativeFile {
+        target: ConfigTarget::ClaudeSettings,
+        format: NativeFormat::Json,
+        content: r#"{"model":"b"}"#.to_owned(),
+    });
+    assert!(matches!(
+        per_session(plan),
+        Err(CompileRefusal::InternalInvariant(m)) if m.contains("`model`")
+    ));
+}
+
+/// A Claude policy launch carries its rules as a launch argument, so a rule edit needs a new
+/// process: no field stays `pending_next_start`, and the plan needs a respawn.
+#[test]
+fn converted_rules_change_by_respawn() {
+    let policy = Preset::Workspace.policy();
+    let before = compile(Vendor::Claude, &pty(), &policy).unwrap();
+    assert!(
+        before
+            .change_classes
+            .iter()
+            .any(|c| c.class == ChangeClass::PendingNextStart)
+    );
+    let launch = compile_launch(Vendor::Claude, &pty(), &LaunchPermission::Policy(policy)).unwrap();
+    assert!(
+        launch
+            .plan
+            .change_classes
+            .iter()
+            .all(|c| c.class != ChangeClass::PendingNextStart)
+    );
+    assert!(launch.plan.requires_respawn);
+}
+
+// ---------------------------------------------------------------- Codex
+
+/// A Codex shell rule compiles to an execpolicy rules file, which no launch argument carries:
+/// the launch is refused, typed, although the full compile succeeds.
+#[test]
+fn codex_execpolicy_rules_refuse_the_launch() {
+    let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault).rule(
+        Capability::ShellExec,
+        Effect::Deny,
+        Some(Pattern::ArgvPrefix {
+            argv: vec!["git".into(), "push".into()],
+        }),
+    );
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let plan = compile(Vendor::Codex, &pty(), &policy).unwrap();
+    assert!(
+        plan.config_files
+            .iter()
+            .any(|f| f.target == ConfigTarget::CodexRules)
+    );
+    assert_eq!(
+        compile_launch(Vendor::Codex, &pty(), &LaunchPermission::Policy(policy)),
+        Err(CompileRefusal::NoPerSessionForm {
+            vendor: Vendor::Codex,
+            target: ConfigTarget::CodexRules,
+            reason: "execpolicy rules load only from a rules file under the vendor home; no launch argument carries them, and a launch writes no file".to_owned(),
+        })
+    );
+}
+
+/// Nested tables flatten to dotted keys, and strings keep TOML quoting: a writable root with a
+/// space and a disabled MCP server.
+#[test]
+fn codex_config_flattens_to_dotted_overrides() {
+    let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault)
+        .rule(
+            Capability::FsWriteExternal,
+            Effect::Allow,
+            Some(Pattern::AbsPathGlob {
+                glob: "/opt/my dir/**".into(),
+            }),
+        )
+        .rule(
+            Capability::McpToolCall,
+            Effect::Deny,
+            Some(Pattern::Mcp {
+                server: "files".into(),
+                tool: None,
+            }),
+        );
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let facts = pty().with(ProvenFact::HardDeny(Capability::McpToolCall));
+    let launch = compile_launch(Vendor::Codex, &facts, &LaunchPermission::Policy(policy)).unwrap();
+    let o = overrides(launch.args());
+    assert!(o.contains(&"mcp_servers.files.enabled=false"), "{o:?}");
+    assert!(
+        o.contains(&r#"sandbox_workspace_write.writable_roots=["/opt/my dir"]"#),
+        "{o:?}"
+    );
+    // Each override parses back as TOML.
+    for kv in o {
+        let (_, value) = kv.split_once('=').unwrap();
+        toml::from_str::<toml::Table>(&format!("v = {value}")).unwrap();
+    }
+}
+
+#[test]
+fn toml_strings_are_escaped() {
+    let s = "a\"b\\c\nd\u{7f}";
+    let spelled = toml_string(s);
+    assert_eq!(spelled, r#""a\"b\\c\u000Ad\u007F""#);
+    let back: toml::Table = toml::from_str(&format!("v = {spelled}")).unwrap();
+    assert_eq!(back["v"].as_str(), Some(s));
+}
+
+/// A key segment Codex would split, or a value with no `-c` spelling, is refused, typed.
+#[test]
+fn codex_config_without_override_form_is_refused() {
+    let plan = |content: &str| {
+        let mut plan =
+            compile_posture(Vendor::Codex, &pty(), Posture::Auto, AutoApproval::AskHuman).unwrap();
+        plan.config_files.push(NativeFile {
+            target: ConfigTarget::CodexConfig,
+            format: NativeFormat::Toml,
+            content: content.to_owned(),
+        });
+        plan
+    };
+    for content in [
+        "[mcp_servers.\"a.b\"]\nenabled = false\n",
+        "x = 1.5\n",
+        "x = [[1]]\n",
+    ] {
+        assert!(
+            matches!(
+                per_session(plan(content)),
+                Err(CompileRefusal::NoPerSessionForm {
+                    target: ConfigTarget::CodexConfig,
+                    ..
+                })
+            ),
+            "{content}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- gate and other vendors
+
+/// A policy launch is refused for a posture a launch cannot start, as an axes launch is, even
+/// though the full compiler accepts it (Codex and Antigravity `ask`).
+#[test]
+fn policy_launch_keeps_the_launch_posture_gate() {
+    for vendor in [Vendor::Codex, Vendor::Antigravity] {
+        let mut ack = PermissionPolicy::new(Posture::Ask, SandboxChoice::VendorDefault);
+        ack.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        assert!(compile(vendor, &pty(), &ack).is_ok(), "{vendor}");
+        assert!(
+            matches!(
+                compile_launch(vendor, &pty(), &LaunchPermission::Policy(ack)),
+                Err(CompileRefusal::PostureNotEnforceable {
+                    posture: Posture::Ask,
+                    ..
+                })
+            ),
+            "{vendor}"
+        );
+    }
+}
+
+/// A native file a vendor has no per-session form for is refused, never dropped.
+#[test]
+fn foreign_native_file_is_refused() {
+    for vendor in [
+        Vendor::Muse,
+        Vendor::Grok,
+        Vendor::Antigravity,
+        Vendor::Codex,
+    ] {
+        let mut plan: CompiledPlan = compile_posture(
+            vendor,
+            &pty(),
+            Posture::Auto,
+            vendor.default_auto_approval(),
+        )
+        .unwrap();
+        plan.config_files.push(NativeFile {
+            target: ConfigTarget::ClaudeSettings,
+            format: NativeFormat::Json,
+            content: "{}".to_owned(),
+        });
+        assert!(
+            matches!(
+                per_session(plan),
+                Err(CompileRefusal::NoPerSessionForm {
+                    target: ConfigTarget::ClaudeSettings,
+                    ..
+                })
+            ),
+            "{vendor}"
+        );
+    }
+}
+
+/// Muse, Grok and Antigravity compile their rules into launch arguments only, for every rule
+/// preset: there is nothing to convert.
+#[test]
+fn other_vendors_emit_no_native_file() {
+    for vendor in [Vendor::Muse, Vendor::Grok, Vendor::Antigravity] {
+        for preset in Preset::ALL {
+            for unenforced in [UnenforcedDefaults::Refuse, UnenforcedDefaults::Acknowledge] {
+                let mut policy = preset.policy();
+                policy.unenforced_defaults = unenforced;
+                if let Ok(plan) = compile(vendor, &pty(), &policy) {
+                    assert!(plan.config_files.is_empty(), "{vendor} {preset:?}");
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- wire form
+
+fn golden(value: &LaunchPermission, json: &str) {
+    assert_eq!(serde_json::to_string(value).unwrap(), json);
+    assert_eq!(
+        &serde_json::from_str::<LaunchPermission>(json).unwrap(),
+        value
+    );
+}
+
+#[test]
+fn launch_permission_wire_form_is_stable() {
+    golden(
+        &axes(Posture::Auto, None),
+        r#"{"kind":"axes","posture":"auto"}"#,
+    );
+    golden(
+        &LaunchPermission::Axes {
+            posture: Posture::Bypass,
+            sandbox: SandboxChoice::Off,
+            auto_approval: Some(AutoApproval::AskHuman),
+        },
+        r#"{"kind":"axes","posture":"bypass","sandbox":"off","auto_approval":"ask-human"}"#,
+    );
+    golden(
+        &LaunchPermission::Policy(Preset::Workspace.policy()),
+        r#"{"kind":"policy","schema_version":1,"posture":"ask","sandbox":"vendor-default","require_fs_enforcement":false,"unenforced_defaults":"refuse","rules":[{"capability":"fs_read_workspace","effect":"allow"},{"capability":"fs_write_workspace","effect":"allow"},{"capability":"network_web","effect":"deny"}]}"#,
+    );
+    // Unknown fields are refused in both forms; the tag is required.
+    for bad in [
+        r#"{"kind":"axes","posture":"auto","rules":[]}"#,
+        r#"{"kind":"policy","schema_version":1,"posture":"ask","sandbox":"vendor-default","extra":1}"#,
+        r#"{"posture":"auto"}"#,
+        r#"{"kind":"preset","posture":"auto"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<LaunchPermission>(bad).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn from_preset_matches_the_catalog_compile() {
+    use ferrohost_contracts::{PermissionPreset, RulePreset};
+    let preset = |rules, posture, sandbox, unenforced_defaults| PermissionPreset {
+        id: "x".into(),
+        label: "X".into(),
+        description: None,
+        posture,
+        sandbox,
+        rules,
+        unenforced_defaults,
+        requires_confirmation: false,
+        is_default: false,
+    };
+    assert_eq!(
+        LaunchPermission::from_preset(
+            &preset(
+                None,
+                Posture::Bypass,
+                SandboxChoice::Off,
+                UnenforcedDefaults::Refuse
+            ),
+            None
+        ),
+        LaunchPermission::Axes {
+            posture: Posture::Bypass,
+            sandbox: SandboxChoice::Off,
+            auto_approval: None
+        }
+    );
+    let LaunchPermission::Policy(policy) = LaunchPermission::from_preset(
+        &preset(
+            Some(RulePreset::WorkspaceWeb),
+            Posture::Auto,
+            SandboxChoice::VendorDefault,
+            UnenforcedDefaults::Acknowledge,
+        ),
+        Some(AutoApproval::AskHuman),
+    ) else {
+        panic!("a rule set is a policy");
+    };
+    assert_eq!(policy.posture, Posture::Auto);
+    assert_eq!(policy.auto_approval, Some(AutoApproval::AskHuman));
+    assert_eq!(policy.unenforced_defaults, UnenforcedDefaults::Acknowledge);
+    assert_eq!(policy.rules, Preset::WorkspaceWeb.policy().rules);
+}

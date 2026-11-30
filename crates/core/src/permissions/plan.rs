@@ -242,6 +242,15 @@ pub enum CompileRefusal {
     },
     #[error("internal safety audit failed: {0}")]
     InternalInvariant(String),
+    /// A launch carries rules only as per-session arguments (`compile_launch`), never by
+    /// writing a file; this native file has no per-session form, so the launch is refused
+    /// rather than started without it.
+    #[error("{vendor:?} has no per-session launch form for the {target:?} file: {reason}")]
+    NoPerSessionForm {
+        vendor: Vendor,
+        target: ConfigTarget,
+        reason: String,
+    },
 }
 
 /// The evidence class of a vendor surface. Each row cites the spec section

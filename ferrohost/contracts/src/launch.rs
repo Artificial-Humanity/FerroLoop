@@ -44,6 +44,13 @@ pub struct VendorLaunchPlan {
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
     pub remote_control: bool,
+    /// The per-session permission arguments the adapter compiled for this launch
+    /// (`fl_core::permissions::compile_launch`), in order. They are already in [`Self::argv`];
+    /// this copy says which arguments carry the permission policy, so the caller can record
+    /// them. Empty when the adapter does not report them. Absent in JSON from an older adapter,
+    /// and left out of the JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_args: Vec<String>,
 }
 
 /// Request to attach to or resume an existing vendor session.

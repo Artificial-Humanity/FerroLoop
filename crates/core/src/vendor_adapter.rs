@@ -1091,6 +1091,7 @@ mod tests {
                 env: Vec::new(),
                 cwd: request.cwd.clone(),
                 remote_control: request.remote_control,
+                permission_args: Vec::new(),
             })
         }
     }

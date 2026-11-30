@@ -202,9 +202,42 @@ fn vendor_launch_plan_serde() {
             env: vec![("A".into(), "1".into())],
             cwd: None,
             remote_control: true,
+            permission_args: Vec::new(),
         },
         r#"{"vendor_id":"codex","binary":"codex","argv":["codex","--yolo"],"env":[["A","1"]],"cwd":null,"remote_control":true}"#,
     );
+}
+
+/// `permission_args` is new: absent from an older adapter's JSON (empty), left out when empty
+/// (so the JSON above is unchanged), and written when the adapter reports arguments.
+#[test]
+fn vendor_launch_plan_permission_args_serde() {
+    golden(
+        &VendorLaunchPlan {
+            vendor_id: "claude".into(),
+            binary: "claude".into(),
+            argv: vec![
+                "claude".into(),
+                "--permission-mode".into(),
+                "auto".into(),
+                "--settings".into(),
+                r#"{"permissions":{"deny":["WebFetch"]}}"#.into(),
+            ],
+            env: Vec::new(),
+            cwd: Some(PathBuf::from("/w")),
+            remote_control: false,
+            permission_args: vec![
+                "--permission-mode".into(),
+                "auto".into(),
+                "--settings".into(),
+                r#"{"permissions":{"deny":["WebFetch"]}}"#.into(),
+            ],
+        },
+        r#"{"vendor_id":"claude","binary":"claude","argv":["claude","--permission-mode","auto","--settings","{\"permissions\":{\"deny\":[\"WebFetch\"]}}"],"env":[],"cwd":"/w","remote_control":false,"permission_args":["--permission-mode","auto","--settings","{\"permissions\":{\"deny\":[\"WebFetch\"]}}"]}"#,
+    );
+    let older = r#"{"vendor_id":"codex","binary":"codex","argv":["codex"],"env":[],"cwd":null,"remote_control":true}"#;
+    let plan: VendorLaunchPlan = serde_json::from_str(older).unwrap();
+    assert!(plan.permission_args.is_empty());
 }
 
 #[test]

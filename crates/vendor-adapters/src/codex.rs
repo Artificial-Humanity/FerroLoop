@@ -697,6 +697,7 @@ impl Launch for CodexHostAdapter {
             env: build_codex_launch_env(request.home_dir.as_deref()),
             cwd: request.cwd.clone(),
             remote_control: request.remote_control,
+            permission_args: Vec::new(),
         })
     }
 }
