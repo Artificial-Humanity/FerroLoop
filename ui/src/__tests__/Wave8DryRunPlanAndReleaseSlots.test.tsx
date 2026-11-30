@@ -246,9 +246,14 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
         .value,
     ).toBe("workspace");
     expect(screen.getByTestId("spin-up-compile-receipt")).toBeTruthy();
-    expect(
-      screen.getByTestId("spin-up-compile-emulation").textContent,
-    ).toContain("Edit(.claude/**)");
+    // Claude matches file writes by Edit(path) rules only and ignores Write(path) rules (#691),
+    // so the preview names the protected-path denies as Edit rules and never as Write rules.
+    const emulation =
+      screen.getByTestId("spin-up-compile-emulation").textContent ?? "";
+    expect(emulation).toContain(
+      "fs_write_protected compiled as tool-scoped deny rules: Edit(.claude/**), Edit(.git/**) (Edit rules cover every file-editing tool); Bash writes remain governed by shell_exec.",
+    );
+    expect(emulation).not.toContain("Write(");
 
     for (const { id: cap } of goldenRuleSets().capabilities) {
       expect(screen.getByTestId(`spin-up-perm-cap-${cap}`)).toBeTruthy();
