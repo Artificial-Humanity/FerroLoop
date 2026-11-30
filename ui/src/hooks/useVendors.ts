@@ -232,9 +232,11 @@ export function useVendors(apiClient?: HubApiClient, enabled = true) {
 /**
  * One vendor's catalog. `vendorId` null means no vendor is chosen: the hook is idle.
  *
- * `catalog` stays on screen while a reload or a refresh runs, and when a refresh fails.
- * `refresh()` asks the Hub to call the adapter now (`?refresh=1`). That is Owner-only on the
- * Hub, so a Peer's refresh ends in `error` with `errorStatus` 403; the catalog it had stays.
+ * `catalog` stays on screen while a reload or a refresh runs, and when either fails.
+ * `reload()` fetches the catalog again, bypassing the cache, as any principal may (a retry after
+ * a failed load). `refresh()` asks the Hub to call the adapter now (`?refresh=1`). That is
+ * Owner-only on the Hub, so a Peer's refresh ends in `error` with `errorStatus` 403; the catalog
+ * it had stays.
  */
 export function useVendorCatalog(vendorId: string | null, apiClient?: HubApiClient) {
   const client = useMemo(() => apiClient ?? new HubApiClient(), [apiClient]);
@@ -256,6 +258,30 @@ export function useVendorCatalog(vendorId: string | null, apiClient?: HubApiClie
   const session = useRef(0);
   // The key of the mounted effect; null after unmount.
   const activeKey = useRef<string | null>(null);
+
+  /** Load the catalog for `current` (a session); the answer is dropped once the session ends. */
+  const fetchCatalog = useCallback(
+    (current: number, force: boolean): Promise<void> => {
+      if (!id || !key) return Promise.resolve();
+      return load(catalogs, key, () => client.getVendorCatalog(id), catalogExpiresAt, force).then(
+        (data) => {
+          if (session.current === current) {
+            setState({ key, data, loading: false, error: null, errorStatus: null });
+          }
+        },
+        (err: unknown) => {
+          if (session.current === current) {
+            setState((prev) => ({
+              ...prev,
+              loading: false,
+              ...describe(err, "Unable to load the vendor catalog"),
+            }));
+          }
+        },
+      );
+    },
+    [client, id, key],
+  );
 
   useEffect(() => {
     const current = ++session.current;
@@ -279,26 +305,24 @@ export function useVendorCatalog(vendorId: string | null, apiClient?: HubApiClie
       error: null,
       errorStatus: null,
     });
-    if (cached === null) {
-      load(catalogs, key, () => client.getVendorCatalog(id), catalogExpiresAt, false).then(
-        (data) => {
-          if (session.current === current) {
-            setState({ key, data, loading: false, error: null, errorStatus: null });
-          }
-        },
-        (err: unknown) => {
-          if (session.current === current) {
-            setState((prev) => ({
-              ...prev,
-              loading: false,
-              ...describe(err, "Unable to load the vendor catalog"),
-            }));
-          }
-        },
-      );
-    }
+    if (cached === null) void fetchCatalog(current, false);
     return stop;
-  }, [client, id, key]);
+  }, [fetchCatalog, id, key]);
+
+  /** Fetch the catalog again, bypassing the cache. It ends a refresh this hook is running. */
+  const reload = useCallback((): Promise<void> => {
+    if (!id || !key || activeKey.current !== key) return Promise.resolve();
+    const current = ++session.current;
+    setRefreshing(false);
+    setState((prev) => ({
+      key,
+      data: prev.key === key ? prev.data : null,
+      loading: true,
+      error: null,
+      errorStatus: null,
+    }));
+    return fetchCatalog(current, true);
+  }, [fetchCatalog, id, key]);
 
   // The refresh this hook is running, tagged with the session it belongs to.
   const running = useRef<{ session: number; promise: Promise<void> } | null>(null);
@@ -345,5 +369,6 @@ export function useVendorCatalog(vendorId: string | null, apiClient?: HubApiClie
     error: current ? state.error : null,
     errorStatus: current ? state.errorStatus : null,
     refresh,
+    reload,
   };
 }

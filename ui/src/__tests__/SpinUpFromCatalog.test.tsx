@@ -1,24 +1,31 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { HubApiClient } from "../api/client";
-import { parseVendorsResponse } from "../api/vendors";
+import { HubApiClient, HubApiError } from "../api/client";
+import { effectsRecord } from "../api/ruleSets";
+import { parseVendorCatalogResponse, parseVendorsResponse } from "../api/vendors";
 import {
   NO_PERMISSION_PREVIEW,
   SPIN_UP_LAST_VENDOR_STORAGE_KEY,
   SpinUpAgentModal,
+  compileUniversalPermissions,
+  ruleSetFor,
   spinUpVendorOptions,
 } from "../components/SpinUpAgentModal";
+import { clearVendorCaches } from "../hooks/useVendors";
 import type { SpinUpSessionRequest, SpinUpSessionResponse } from "../types/api";
-import { stubGoldenRuleSets } from "./fixtures/ruleSets";
+import { goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
 import { TEST_PROJECTS } from "./fixtures/testAgents";
 import {
   FIRST_LAUNCH_VENDOR,
+  GOLDEN_CATALOG,
   GOLDEN_LAUNCH_VENDORS,
   GOLDEN_STALE_CATALOG,
+  LAUNCHABLE_VENDOR_IDS,
   goldenCatalogJson,
   goldenLaunchVendors,
   goldenModelCatalogJson,
+  launchVendors,
   stubGoldenVendors,
 } from "./fixtures/vendors";
 
@@ -31,7 +38,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function renderDialog(fail = false) {
+function renderDialog(fail = false, apiClient?: HubApiClient) {
   const onSpinUp = vi.fn(
     async (req: SpinUpSessionRequest): Promise<SpinUpSessionResponse> => {
       if (fail) throw new Error("spin-up refused");
@@ -56,6 +63,7 @@ function renderDialog(fail = false) {
       initialProject="ai-lab-amd"
       projects={TEST_PROJECTS}
       onSpinUp={onSpinUp}
+      apiClient={apiClient}
     />,
   );
   fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
@@ -315,11 +323,15 @@ describe("spin-up dialog from the Hub's vendor catalog (#635)", () => {
     expect(onSpinUp.mock.calls[0][0]).toMatchObject({ vendor: FIRST_LAUNCH_VENDOR });
   });
 
-  it("cannot spin up when no vendor can launch", async () => {
-    stubGoldenVendors().vendors.mockResolvedValue(
-      goldenLaunchVendors().filter((v) => !v.capabilities.includes("launch")),
-    );
-    renderDialog();
+  it.each([
+    ["no vendor can launch", () => goldenLaunchVendors().filter((v) => !v.capabilities.includes("launch"))],
+    ["the Hub lists no vendor", () => []],
+  ])("cannot spin up when %s, and guesses no vendor", async (_, list) => {
+    const stubs = stubGoldenVendors();
+    stubs.vendors.mockResolvedValue(list());
+    // Not even the remembered vendor is guessed.
+    window.localStorage.setItem(SPIN_UP_LAST_VENDOR_STORAGE_KEY, "zephyrine");
+    const onSpinUp = renderDialog();
     await waitFor(() =>
       expect(screen.getByTestId("spin-up-vendor-status")).toHaveTextContent(
         "The Hub offers no vendor that can launch.",
@@ -327,6 +339,13 @@ describe("spin-up dialog from the Hub's vendor catalog (#635)", () => {
     );
     expect(options(vendorSelect())).toEqual([["", "No vendor can launch"]]);
     expect(submit()).toBeDisabled();
+    fireEvent.submit(screen.getByTestId("spin-up-agent-modal").querySelector("form")!);
+    expect(
+      await within(screen.getByTestId("spin-up-agent-modal")).findByRole("alert"),
+    ).toHaveTextContent("The Hub offers no vendor that can launch.");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stubs.catalog).not.toHaveBeenCalled();
+    expect(onSpinUp).not.toHaveBeenCalled();
   });
 
   it("cannot spin up while the vendor's catalog loads or after it fails", async () => {
@@ -392,12 +411,27 @@ describe("spin-up dialog remembers the last vendor used (#635)", () => {
   it.each([
     ["a vendor that cannot launch", "lumenfall"],
     ["a vendor the Hub does not list", "retired-vendor"],
-  ])("selects the first launchable vendor when the saved one is %s", async (_, savedVendor) => {
-    stubGoldenVendors();
+  ])("selects and sends the first launchable vendor when the saved one is %s", async (_, savedVendor) => {
+    const { catalog } = stubGoldenVendors();
     window.localStorage.setItem(SPIN_UP_LAST_VENDOR_STORAGE_KEY, savedVendor);
-    renderDialog();
+    const onSpinUp = renderDialog();
     await catalogLoaded();
     expect(vendorSelect().value).toBe(FIRST_LAUNCH_VENDOR);
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0].vendor).toBe(FIRST_LAUNCH_VENDOR);
+    expect(catalog.mock.calls.map(([id]) => id)).toEqual([FIRST_LAUNCH_VENDOR]);
+  });
+
+  it("selects and sends a saved vendor stored with surrounding whitespace", async () => {
+    stubGoldenVendors();
+    window.localStorage.setItem(SPIN_UP_LAST_VENDOR_STORAGE_KEY, "  zephyrine \n");
+    const onSpinUp = renderDialog();
+    await catalogLoaded();
+    expect(vendorSelect().value).toBe("zephyrine");
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0].vendor).toBe("zephyrine");
   });
 
   it("works when browser storage throws: first launchable vendor, spin-up still succeeds", async () => {
@@ -638,5 +672,336 @@ describe("spin-up context window note (#635)", () => {
     expect(screen.getByTestId("spin-up-window-note")).toHaveTextContent(
       "Recorded; not applied at launch yet.",
     );
+  });
+});
+
+/** The golden catalog's one model with `patch`, as a catalog model JSON. */
+function goldenModel(patch: Record<string, unknown> = {}): Record<string, unknown> {
+  return { ...JSON.parse(GOLDEN_CATALOG).models[0], ...patch };
+}
+
+/** A golden catalog for `vendor` listing `lumen-large` (the default) and `lumen-small`. */
+function twoModelCatalog(vendor: string, smallPatch: Record<string, unknown> = {}) {
+  return goldenCatalogJson(vendor, {
+    models: [
+      goldenModel(),
+      goldenModel({ id: "lumen-small", label: "Lumen Small", is_default: false, ...smallPatch }),
+    ],
+  });
+}
+
+/** Wait until the catalog has loaded and the selects are ready for input. */
+async function readyToChoose() {
+  await catalogLoaded();
+  await waitFor(() => expect(modelSelect()).toBeEnabled());
+}
+
+describe("spin-up sends a permission policy for every launchable vendor (#635)", () => {
+  // Posture `ask` with the `read-only` rule set: the policy is the same for every vendor; the
+  // receipt shows how that vendor compiles it.
+  const POLICY = {
+    schema_version: 1,
+    posture: "ask",
+    sandbox: "vendor-default",
+    require_fs_enforcement: false,
+    unenforced_defaults: "refuse",
+    rules: [
+      { capability: "fs_read_workspace", effect: "allow" },
+      { capability: "fs_write_workspace", effect: "deny" },
+      { capability: "network_web", effect: "deny" },
+    ],
+  };
+  const RECEIPTS: Record<string, [string, string]> = {
+    antigravity: ["antigravity", "terminalAutoExecutionPolicy=off · ~/.gemini/antigravity/settings.json"],
+    agy: ["antigravity", "terminalAutoExecutionPolicy=off · ~/.gemini/antigravity/settings.json"],
+    claude: ["claude", "--permission-mode default · .claude/settings.local.json (sandbox.enabled=true)"],
+    codex: ["codex", "--ask-for-approval untrusted --sandbox workspace-write · ~/.codex/rules/default.rules"],
+    grok: ["grok", "mode=default · ~/.grok/user-settings.json"],
+    muse: ["muse", "profile=default --sandbox · ~/.muse/settings.json"],
+  };
+
+  it("covers every launchable vendor", () => {
+    for (const id of LAUNCHABLE_VENDOR_IDS) expect(RECEIPTS).toHaveProperty(id);
+  });
+
+  // `agy` is the Antigravity CLI's name; the preview treats it as Antigravity.
+  it.each([...LAUNCHABLE_VENDOR_IDS, "agy"])(
+    "%s: sends the policy the selection implies, with that vendor's receipt",
+    async (vendorId) => {
+      const [receiptVendor, flags] = RECEIPTS[vendorId];
+      stubGoldenVendors().vendors.mockResolvedValue(
+        launchVendors([...LAUNCHABLE_VENDOR_IDS, "agy"]),
+      );
+      const onSpinUp = renderDialog();
+      await catalogLoaded();
+      fireEvent.change(vendorSelect(), { target: { value: vendorId } });
+      await catalogLoaded();
+      expect(vendorSelect().value).toBe(vendorId);
+      await screen.findByTestId("spin-up-compile-receipt");
+      expect(screen.queryByTestId("spin-up-no-permission-preview")).toBeNull();
+      fireEvent.change(screen.getByTestId("spin-up-posture-select"), { target: { value: "ask" } });
+      fireEvent.change(screen.getByTestId("spin-up-rule-preset-select"), {
+        target: { value: "read-only" },
+      });
+      expect(screen.getByTestId("spin-up-compile-native-flags")).toHaveTextContent(
+        `Compiled (${receiptVendor}): ${flags}`,
+      );
+      fireEvent.click(submit());
+      await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+      const body = onSpinUp.mock.calls[0][0];
+      expect(body.vendor).toBe(vendorId);
+      expect(body.posture).toBe("ask");
+      expect(body.permission_policy).toEqual(POLICY);
+    },
+  );
+
+  it("compiles a vendor it does not know to the neutral receipt, never another vendor's", () => {
+    const ruleSets = goldenRuleSets();
+    for (const posture of ["ask", "auto", "bypass"] as const) {
+      const receipt = compileUniversalPermissions("aurelith", {
+        posture,
+        sandbox: "vendor-default",
+        capabilities: ruleSets.capabilities,
+        matrix: effectsRecord(ruleSetFor(ruleSets, "workspace")!.effects),
+      });
+      expect(receipt).toMatchObject({
+        vendor: "aurelith",
+        nativeFlagsOrConfig: NO_PERMISSION_PREVIEW,
+        receiptLines: [],
+        downgrades: [],
+        emulationNotices: [],
+        unenforced: [],
+        respawnOnLaterChange: [],
+      });
+    }
+  });
+});
+
+describe("spin-up model and window choices are checked against the catalog (#635)", () => {
+  it("sends no window after Default is chosen again", async () => {
+    stubGoldenVendors();
+    const onSpinUp = renderDialog();
+    await readyToChoose();
+    fireEvent.change(windowSelect(), { target: { value: "1000000" } });
+    expect(windowSelect().value).toBe("1000000");
+    fireEvent.change(windowSelect(), { target: { value: "" } });
+    expect(windowSelect().value).toBe("");
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0]).not.toHaveProperty("context_window");
+  });
+
+  it("drops a window choice when the model changes, even to one with the same window", async () => {
+    stubGoldenVendors({ [FIRST_LAUNCH_VENDOR]: twoModelCatalog(FIRST_LAUNCH_VENDOR) });
+    const onSpinUp = renderDialog();
+    await readyToChoose();
+    fireEvent.change(modelSelect(), { target: { value: "lumen-small" } });
+    fireEvent.change(windowSelect(), { target: { value: "1000000" } });
+    fireEvent.change(modelSelect(), { target: { value: "lumen-large" } });
+    expect(windowSelect().value).toBe("");
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0]).toMatchObject({ model: "lumen-large" });
+    expect(onSpinUp.mock.calls[0][0]).not.toHaveProperty("context_window");
+  });
+
+  /**
+   * Render with a client of its own, load `first` as the catalog, let `choose` pick, then change
+   * the session token so the dialog loads `second` for the same vendor, run `inspect`, and spin up.
+   */
+  async function spinUpAcrossCatalogChange(
+    first: Record<string, unknown>,
+    second: Record<string, unknown>,
+    choose: () => void,
+    inspect: () => void,
+  ): Promise<SpinUpSessionRequest> {
+    const { catalog } = stubGoldenVendors();
+    let served = first;
+    catalog.mockImplementation(async (id: string) => parseVendorCatalogResponse(served, id));
+    const client = new HubApiClient({ storageKey: "spin-up-catalog-change-test" });
+    try {
+      const onSpinUp = renderDialog(false, client);
+      await readyToChoose();
+      choose();
+      served = second;
+      act(() => client.setToken("another-principal"));
+      await waitFor(() => expect(catalog).toHaveBeenCalledTimes(2));
+      await readyToChoose();
+      inspect();
+      fireEvent.click(submit());
+      await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+      return onSpinUp.mock.calls[0][0];
+    } finally {
+      act(() => client.setToken(null));
+    }
+  }
+
+  it("drops a window the model no longer offers after the catalog changes", async () => {
+    const body = await spinUpAcrossCatalogChange(
+      goldenCatalogJson(FIRST_LAUNCH_VENDOR),
+      goldenModelCatalogJson(FIRST_LAUNCH_VENDOR, { selectable_windows: [200000, 400000] }),
+      () => fireEvent.change(windowSelect(), { target: { value: "1000000" } }),
+      () =>
+        expect(options(windowSelect())).toEqual([
+          ["", "Default"],
+          ["200000", "200K tokens (model default)"],
+          ["400000", "400K tokens"],
+        ]),
+    );
+    expect(body).not.toHaveProperty("context_window");
+  });
+
+  it("drops a model the catalog no longer lists after the catalog changes", async () => {
+    const body = await spinUpAcrossCatalogChange(
+      twoModelCatalog(FIRST_LAUNCH_VENDOR),
+      goldenCatalogJson(FIRST_LAUNCH_VENDOR),
+      () => fireEvent.change(modelSelect(), { target: { value: "lumen-small" } }),
+      () => expect(options(modelSelect()).map(([value]) => value)).toEqual(["", "lumen-large"]),
+    );
+    expect(body).not.toHaveProperty("model");
+  });
+});
+
+describe("spin-up retries a failed vendor catalog (#635)", () => {
+  it("offers Retry after the catalog fails, and spins up once it loads", async () => {
+    const { catalog } = stubGoldenVendors();
+    catalog.mockRejectedValueOnce(new HubApiError(500, "catalog down"));
+    const onSpinUp = renderDialog();
+    expect(await screen.findByText("Models unavailable: catalog down")).toBeInTheDocument();
+    expect(submit()).toBeDisabled();
+    expect(screen.queryByTestId("spin-up-vendor-retry-btn")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("spin-up-catalog-retry-btn"));
+    await catalogLoaded();
+    expect(screen.queryByTestId("spin-up-catalog-retry-btn")).toBeNull();
+    expect(catalog.mock.calls.map(([id, opts]) => [id, opts?.refresh ?? false])).toEqual([
+      [FIRST_LAUNCH_VENDOR, false],
+      [FIRST_LAUNCH_VENDOR, false],
+    ]);
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0].vendor).toBe(FIRST_LAUNCH_VENDOR);
+  });
+});
+
+describe("spin-up starts every open from the defaults (#635)", () => {
+  function dialog(isOpen: boolean, onSpinUp: (req: SpinUpSessionRequest) => Promise<SpinUpSessionResponse>) {
+    return (
+      <SpinUpAgentModal
+        isOpen={isOpen}
+        onClose={vi.fn()}
+        initialProject="ai-lab-amd"
+        projects={TEST_PROJECTS}
+        onSpinUp={onSpinUp}
+      />
+    );
+  }
+  const spunUp = async (req: SpinUpSessionRequest): Promise<SpinUpSessionResponse> => ({
+    session_id: "fixture",
+    persona: req.persona,
+    project: req.project,
+    role: req.role,
+    vendor: req.vendor,
+    model: req.model ?? null,
+    node_id: "",
+    hosted: true,
+    status: "running",
+    hydration_dispatched: true,
+  });
+
+  async function reopenAfter(choose: () => void) {
+    const onSpinUp = vi.fn(spunUp);
+    const { rerender } = render(dialog(true, onSpinUp));
+    await readyToChoose();
+    choose();
+    // Cancel: close without a spin-up, then open again.
+    rerender(dialog(false, onSpinUp));
+    rerender(dialog(true, onSpinUp));
+    fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
+      target: { value: "fixture-persona" },
+    });
+    await readyToChoose();
+    return onSpinUp;
+  }
+
+  it("drops the model of a cancelled open", async () => {
+    stubGoldenVendors();
+    const onSpinUp = await reopenAfter(() =>
+      fireEvent.change(modelSelect(), { target: { value: "lumen-large" } }),
+    );
+    expect(modelSelect().value).toBe("");
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0]).not.toHaveProperty("model");
+  });
+
+  it("drops the effort and window of a cancelled open", async () => {
+    stubGoldenVendors();
+    const onSpinUp = await reopenAfter(() => {
+      fireEvent.change(effortSelect(), { target: { value: "low" } });
+      fireEvent.change(windowSelect(), { target: { value: "1000000" } });
+    });
+    expect(effortSelect().value).toBe("high");
+    expect(windowSelect().value).toBe("");
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0]).toMatchObject({ thinking_level: "high" });
+    expect(onSpinUp.mock.calls[0][0]).not.toHaveProperty("context_window");
+  });
+});
+
+describe("spin-up after the vendor list fails with an earlier list on hand (#635)", () => {
+  it("disables the vendor select and spin-up until a retry loads the list", async () => {
+    const { vendors } = stubGoldenVendors();
+    const onSpinUp = vi.fn(async (req: SpinUpSessionRequest) => ({
+      session_id: "fixture",
+      persona: req.persona,
+      project: req.project,
+      role: req.role,
+      vendor: req.vendor,
+      model: null,
+      node_id: "",
+      hosted: true,
+      status: "running",
+      hydration_dispatched: true,
+    }));
+    const dialog = (isOpen: boolean) => (
+      <SpinUpAgentModal
+        isOpen={isOpen}
+        onClose={vi.fn()}
+        initialProject="ai-lab-amd"
+        projects={TEST_PROJECTS}
+        onSpinUp={onSpinUp}
+      />
+    );
+    const { rerender } = render(dialog(true));
+    await catalogLoaded();
+    rerender(dialog(false));
+    // The cached list is gone (as after its 5 minutes); the next read fails.
+    clearVendorCaches();
+    vendors.mockRejectedValueOnce(new Error("Hub unreachable"));
+    rerender(dialog(true));
+    fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
+      target: { value: "fixture-persona" },
+    });
+    expect(await screen.findByText("Vendors unavailable: Hub unreachable")).toBeInTheDocument();
+    // The earlier list is still on screen, but it can be neither chosen from nor launched.
+    expect(options(vendorSelect())).toEqual([
+      ["aurelith", "Aurelith Code"],
+      ["zephyrine", "Zephyrine CLI"],
+    ]);
+    expect(vendorSelect()).toBeDisabled();
+    expect(submit()).toBeDisabled();
+    fireEvent.submit(screen.getByTestId("spin-up-agent-modal").querySelector("form")!);
+    expect(
+      await screen.findByText("The vendor list could not be loaded: Hub unreachable"),
+    ).toBeInTheDocument();
+    expect(onSpinUp).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("spin-up-vendor-retry-btn"));
+    await catalogLoaded();
+    expect(vendorSelect()).toBeEnabled();
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
   });
 });

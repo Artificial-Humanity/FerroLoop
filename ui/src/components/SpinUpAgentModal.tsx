@@ -1075,7 +1075,12 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
         ),
       );
       setNodeIdTouched(false);
+      // Every open starts at the remembered vendor with its defaults: no model, effort or window
+      // from an earlier open, cancelled or not.
       setVendorChoice(readLastSpinUpVendor());
+      setModel("");
+      setEffortChoice(null);
+      setWindowChoice(null);
       setPosture("auto");
       setWorktreePolicyTouched(false);
       setPermissionsTouched(false);
@@ -1592,6 +1597,20 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                   className="fd-btn"
                   data-testid="spin-up-vendor-retry-btn"
                   onClick={() => void vendorList.reload()}
+                  style={{ fontSize: "11px", padding: "0 6px" }}
+                >
+                  Retry
+                </button>
+              </>
+            )}
+            {!vendorList.error && vendorOptions.length > 0 && vendorCatalog.error && (
+              <>
+                {" "}
+                <button
+                  type="button"
+                  className="fd-btn"
+                  data-testid="spin-up-catalog-retry-btn"
+                  onClick={() => void vendorCatalog.reload()}
                   style={{ fontSize: "11px", padding: "0 6px" }}
                 >
                   Retry

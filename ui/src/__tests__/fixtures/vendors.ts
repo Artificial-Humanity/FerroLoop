@@ -58,6 +58,19 @@ export function previewedLaunchVendors(): VendorSummary[] {
   }).vendors;
 }
 
+/**
+ * The vendors that can launch today: `SUBSCRIPTION_CLI_VENDORS` in crates/hub/src/lifecycle.rs,
+ * each with a CLI adapter. The spin-up permission preview knows every one of them.
+ */
+export const LAUNCHABLE_VENDOR_IDS = ["antigravity", "claude", "codex", "grok", "muse"] as const;
+
+/** A launchable vendor list with these ids, as `HubApiClient.getVendors` returns it. */
+export function launchVendors(ids: readonly string[]): VendorSummary[] {
+  return parseVendorsResponse({
+    vendors: ids.map((id) => ({ id, label: id, colour: "slate", capabilities: ["launch"] })),
+  }).vendors;
+}
+
 /** The first vendor the spin-up dialog offers for `GOLDEN_LAUNCH_VENDORS`. */
 export const FIRST_LAUNCH_VENDOR = "aurelith";
 
