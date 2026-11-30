@@ -282,9 +282,9 @@ marks the default effort; `default_effort` does that.
 #### Permission presets
 
 A permission preset groups a posture, sandbox choice, optional rule set and optional reviewer
-under a plain name. Each adapter provides its own catalog and starts
-starts from the same four presets, in this order (owner decisions on #668 and of 2026-11-29),
-and an adapter can add tailored presets for its own working modes (see Tailored presets below):
+under a plain name. Each adapter starts its catalog with the same four shared presets
+(owner decisions on #668 and of 2026-11-29). It can add tailored presets for its own working
+modes, as described below. The table lists the shared presets in catalog order.
 
 | Preset | Posture | Sandbox | Rule set |
 | --- | --- | --- | --- |
