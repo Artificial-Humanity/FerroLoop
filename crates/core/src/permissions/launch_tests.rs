@@ -599,30 +599,19 @@ fn codex_shell_rules_keep_their_change_class() {
 }
 
 /// Nested tables flatten to dotted keys, and strings keep TOML quoting: a writable root with a
-/// space and a disabled MCP server.
+/// space.
 #[test]
 fn codex_config_flattens_to_dotted_overrides() {
-    let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault)
-        .rule(
-            Capability::FsWriteExternal,
-            Effect::Allow,
-            Some(Pattern::AbsPathGlob {
-                glob: "/opt/my dir/**".into(),
-            }),
-        )
-        .rule(
-            Capability::McpToolCall,
-            Effect::Deny,
-            Some(Pattern::Mcp {
-                server: "files".into(),
-                tool: None,
-            }),
-        );
+    let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault).rule(
+        Capability::FsWriteExternal,
+        Effect::Allow,
+        Some(Pattern::AbsPathGlob {
+            glob: "/opt/my dir/**".into(),
+        }),
+    );
     policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
-    let facts = pty().with(ProvenFact::HardDeny(Capability::McpToolCall));
-    let launch = compile_launch(Vendor::Codex, &facts, &LaunchPermission::Policy(policy)).unwrap();
+    let launch = compile_launch(Vendor::Codex, &pty(), &LaunchPermission::Policy(policy)).unwrap();
     let o = overrides(launch.args());
-    assert!(o.contains(&"mcp_servers.files.enabled=false"), "{o:?}");
     assert!(
         o.contains(&r#"sandbox_workspace_write.writable_roots=["/opt/my dir"]"#),
         "{o:?}"
@@ -632,6 +621,141 @@ fn codex_config_flattens_to_dotted_overrides() {
         let (_, value) = kv.split_once('=').unwrap();
         toml::from_str::<toml::Table>(&format!("v = {value}")).unwrap();
     }
+}
+
+/// A disabled MCP server compiles to `[mcp_servers.<s>] enabled = false` (only with
+/// `HardDeny(McpToolCall)` proven). As `-c mcp_servers.<s>.enabled=false` it aborts Codex at
+/// startup when the server is not defined, which a launch cannot check: the launch is refused,
+/// typed, although the full compile succeeds.
+#[test]
+fn codex_mcp_server_override_refuses_the_launch() {
+    let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault).rule(
+        Capability::McpToolCall,
+        Effect::Deny,
+        Some(Pattern::Mcp {
+            server: "files".into(),
+            tool: None,
+        }),
+    );
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let facts = pty().with(ProvenFact::HardDeny(Capability::McpToolCall));
+    let plan = compile(Vendor::Codex, &facts, &policy).unwrap();
+    assert!(
+        plan.config_files
+            .iter()
+            .any(|f| f.content.contains("[mcp_servers.files]")),
+        "{:?}",
+        plan.config_files
+    );
+    let refusal =
+        compile_launch(Vendor::Codex, &facts, &LaunchPermission::Policy(policy)).unwrap_err();
+    assert!(
+        matches!(
+            &refusal,
+            CompileRefusal::NoPerSessionForm {
+                vendor: Vendor::Codex,
+                target: ConfigTarget::CodexConfig,
+                reason,
+            } if reason.contains("mcp_servers.files.enabled")
+        ),
+        "{refusal:?}"
+    );
+    // The same key added by hand to an axes plan is refused the same way.
+    assert!(matches!(
+        per_session(codex_plan_with_config("[mcp_servers.x]\nenabled = false\n")),
+        Err(CompileRefusal::NoPerSessionForm { .. })
+    ));
+}
+
+/// With a hot edit of every rule field proven, a policy launch still changes each
+/// argument-delivered rule field by respawn: no channel edits a running process's arguments.
+/// Codex shell rules have no per-session form and keep their class. Posture keeps its class.
+#[test]
+fn hot_rule_fields_change_by_respawn_in_a_policy_launch() {
+    let mut facts = pty().with(ProvenFact::HotEdit(ChangeField::Posture));
+    for cap in Capability::ALL {
+        facts = facts.with(ProvenFact::HotEdit(ChangeField::Rules(cap)));
+    }
+    let mut checked = Vec::new();
+    for vendor in Vendor::ALL {
+        let mut policy = Preset::WorkspaceWeb.policy();
+        policy.posture = Posture::Auto;
+        policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        let Ok(before) = compile(vendor, &facts, &policy) else {
+            continue;
+        };
+        assert!(
+            before
+                .change_classes
+                .iter()
+                .any(|c| c.class == ChangeClass::Hot),
+            "{vendor:?}"
+        );
+        let Ok(launch) = compile_launch(vendor, &facts, &LaunchPermission::Policy(policy)) else {
+            continue;
+        };
+        checked.push(vendor);
+        for entry in &launch.plan.change_classes {
+            match entry.field {
+                ChangeField::Rules(Capability::ShellExec) if vendor == Vendor::Codex => {
+                    let original = before
+                        .change_classes
+                        .iter()
+                        .find(|c| c.field == entry.field)
+                        .unwrap();
+                    assert_eq!(entry.class, original.class, "{vendor:?}");
+                }
+                ChangeField::Rules(_) => {
+                    assert_eq!(entry.class, ChangeClass::Respawn, "{vendor:?} {entry:?}")
+                }
+                ChangeField::Posture => {
+                    assert_eq!(entry.class, ChangeClass::Session, "{vendor:?}")
+                }
+                ChangeField::Sandbox => {
+                    assert_eq!(entry.class, ChangeClass::Respawn, "{vendor:?}")
+                }
+            }
+        }
+    }
+    assert!(checked.contains(&Vendor::Claude), "{checked:?}");
+    assert!(checked.contains(&Vendor::Codex), "{checked:?}");
+}
+
+/// The helpers a launcher uses on a stored permission.
+#[test]
+fn launch_permission_helpers() {
+    let legacy = LaunchPermission::axes(Posture::Plan);
+    assert!(legacy.is_posture_only());
+    assert_eq!(legacy.posture(), Posture::Plan);
+    assert_eq!(legacy.auto_approval(), None);
+    let filled = legacy.clone().or_auto_approval(Some(AutoApproval::Native));
+    assert_eq!(filled.auto_approval(), Some(AutoApproval::Native));
+    assert!(!filled.is_posture_only());
+    // An explicit choice stays.
+    assert_eq!(
+        filled
+            .or_auto_approval(Some(AutoApproval::AskHuman))
+            .auto_approval(),
+        Some(AutoApproval::Native)
+    );
+    let sandboxed = LaunchPermission::Axes {
+        posture: Posture::Auto,
+        sandbox: SandboxChoice::Off,
+        auto_approval: None,
+    };
+    assert!(!sandboxed.is_posture_only());
+    let policy = LaunchPermission::Policy(Preset::Workspace.policy());
+    assert!(!policy.is_posture_only());
+    let moved = policy.clone().with_posture(Posture::AcceptEdits);
+    assert_eq!(moved.posture(), Posture::AcceptEdits);
+    let LaunchPermission::Policy(moved) = moved else {
+        panic!()
+    };
+    let LaunchPermission::Policy(original) = policy else {
+        panic!()
+    };
+    assert_eq!(moved.rules, original.rules);
+    assert_eq!(moved.sandbox, original.sandbox);
 }
 
 #[test]

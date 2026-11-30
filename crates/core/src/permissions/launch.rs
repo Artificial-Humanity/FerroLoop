@@ -9,7 +9,9 @@
 //! * Claude: the settings content becomes one `--settings <json>` argument, merged with any
 //!   `--settings` argument the axes already emit, so the argv holds exactly one.
 //! * Codex: each `config.toml` key becomes a `-c key=value` override, the value in TOML
-//!   spelling. An execpolicy rules file has no per-session form, so the launch is refused.
+//!   spelling. An execpolicy rules file has no per-session form, so the launch is refused. An
+//!   `mcp_servers.<server>.…` key is refused too: Codex aborts at startup when the override names
+//!   a server it does not define, which a launch cannot check.
 //! * Any other native file has no per-session form: the launch is refused.
 //!
 //! A file is never dropped: either it is converted or the launch is refused
@@ -62,6 +64,60 @@ fn is_vendor_default_sandbox(sandbox: &SandboxChoice) -> bool {
 }
 
 impl LaunchPermission {
+    /// The posture axis alone, with the vendor-default sandbox and auto-approval: what a launch
+    /// request with no permission preset or policy asks for (an older client).
+    pub fn axes(posture: Posture) -> Self {
+        LaunchPermission::Axes {
+            posture,
+            sandbox: SandboxChoice::VendorDefault,
+            auto_approval: None,
+        }
+    }
+
+    /// The posture this permission launches with.
+    pub fn posture(&self) -> Posture {
+        match self {
+            LaunchPermission::Axes { posture, .. } => *posture,
+            LaunchPermission::Policy(policy) => policy.posture,
+        }
+    }
+
+    /// The same permission under `posture`; the sandbox, rules and other choices stay.
+    pub fn with_posture(mut self, posture: Posture) -> Self {
+        match &mut self {
+            LaunchPermission::Axes { posture: p, .. } => *p = posture,
+            LaunchPermission::Policy(policy) => policy.posture = posture,
+        }
+        self
+    }
+
+    /// The explicit auto-approval choice, if any (`None`: the launcher's choice applies).
+    pub fn auto_approval(&self) -> Option<AutoApproval> {
+        match self {
+            LaunchPermission::Axes { auto_approval, .. } => *auto_approval,
+            LaunchPermission::Policy(policy) => policy.auto_approval,
+        }
+    }
+
+    /// The same permission with `auto_approval` filled in where it has no explicit choice. An
+    /// explicit choice stays.
+    pub fn or_auto_approval(mut self, fallback: Option<AutoApproval>) -> Self {
+        let slot = match &mut self {
+            LaunchPermission::Axes { auto_approval, .. } => auto_approval,
+            LaunchPermission::Policy(policy) => &mut policy.auto_approval,
+        };
+        if slot.is_none() {
+            *slot = fallback;
+        }
+        self
+    }
+
+    /// Whether this is exactly what a request with only a posture asks for
+    /// ([`Self::axes`] of that posture).
+    pub fn is_posture_only(&self) -> bool {
+        *self == Self::axes(self.posture())
+    }
+
     /// The launch permission of a catalog preset, compiled as the catalog compiled it
     /// (`fl-vendor-adapters` `catalog_common::compile_preset`): a preset with a rule set is a
     /// [`LaunchPermission::Policy`] of those rules under the preset's posture, sandbox and
@@ -186,14 +242,19 @@ fn refuse_codex_untrusted(plan: &CompiledPlan, posture: Posture) -> Result<(), C
 }
 
 /// A policy launch carries its rules as launch arguments, so a rule edit needs a new process:
-/// a `pending_next_start` field (a file write) becomes `respawn`, whether or not this plan had
-/// a file. A field with no per-session form keeps its class: Codex shell rules load only from an
-/// execpolicy rules file.
+/// every rule field becomes `respawn`, whether or not this plan had a file. That covers a
+/// `pending_next_start` field (a file write) and also a `hot` or `session` field (a proven hot
+/// edit): no channel edits the arguments of a running process. A field with no per-session form
+/// keeps its class: Codex shell rules load only from an execpolicy rules file. The posture and
+/// sandbox fields keep their classes.
 fn launch_change_classes(plan: &mut CompiledPlan) {
     for entry in &mut plan.change_classes {
-        let no_per_session_form = plan.vendor == Vendor::Codex
-            && entry.field == ChangeField::Rules(Capability::ShellExec);
-        if entry.class == ChangeClass::PendingNextStart && !no_per_session_form {
+        let ChangeField::Rules(capability) = entry.field else {
+            continue;
+        };
+        let no_per_session_form =
+            plan.vendor == Vendor::Codex && capability == Capability::ShellExec;
+        if !no_per_session_form {
             entry.class = ChangeClass::Respawn;
         }
     }
@@ -216,6 +277,7 @@ fn per_session(mut plan: CompiledPlan) -> Result<CompiledPlan, CompileRefusal> {
             (Vendor::Codex, ConfigTarget::CodexConfig) => {
                 let overrides = codex_overrides(vendor, file)?;
                 for (key, value) in overrides {
+                    refuse_mcp_server_override(vendor, file.target, &key)?;
                     if codex_override_keys(&plan.launch_args).any(|k| k == key) {
                         return Err(CompileRefusal::InternalInvariant(format!(
                             "`-c {key}` is set twice"
@@ -332,6 +394,30 @@ fn merge_object(
             (Some(existing), value) if *existing == value => {}
             (Some(_), _) => return Err(format!("two settings disagree on `{here}`")),
         }
+    }
+    Ok(())
+}
+
+/// Refuses a `-c mcp_servers.<server>.…` override. Codex aborts at startup when such an
+/// override names a server its configuration does not define, and a launch cannot check that
+/// (the server may be defined only in the user's or the project's file, or nowhere), so the
+/// launch fails closed rather than start a process that exits at once. Only a proven
+/// `HardDeny(McpToolCall)` makes the compiler emit the key.
+fn refuse_mcp_server_override(
+    vendor: Vendor,
+    target: ConfigTarget,
+    key: &str,
+) -> Result<(), CompileRefusal> {
+    if key.starts_with("mcp_servers.") {
+        return Err(CompileRefusal::NoPerSessionForm {
+            vendor,
+            target,
+            reason: format!(
+                "`-c {key}` aborts Codex at startup when the server is not defined in its \
+                 configuration, which a launch cannot check; deny the server in the vendor's own \
+                 configuration instead"
+            ),
+        });
     }
     Ok(())
 }
