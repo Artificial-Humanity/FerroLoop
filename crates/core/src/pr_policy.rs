@@ -450,9 +450,9 @@ pub fn evaluate_pr_policy(
     )
 }
 
-/// [`evaluate_pr_policy`] with the area tree. While `tree` is not in use
-/// ([`DirectorTree::in_use`]: the Owner has not turned the Director model on) the decision is
-/// exactly the legacy one. Otherwise an attributed, unprotected pull request goes to
+/// [`evaluate_pr_policy`] with an explicitly supplied area tree. The CLI and Hub use the
+/// legacy evaluator in slice 1. If [`DirectorTree::in_use`] is false, this evaluator makes the
+/// same legacy decision. Otherwise an attributed, unprotected pull request goes to
 /// [`RequiredTier::Director`]: the eligible levels are the common ancestors (self included) of
 /// the project and of every level a co-author directs, and every non-co-author Director from
 /// the lowest of them up to the Workspace is eligible (peers and level skips allowed; Directors

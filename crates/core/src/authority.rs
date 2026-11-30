@@ -14,18 +14,16 @@
 //! The effective Directors of an area are the Directors of the nearest level (the area itself
 //! included) that has any.
 //!
-//! **Activation.** The model governs only when the Owner has turned it on in the Director
-//! setting (`director_model: enabled`, [`DirectorSetting`]). Nothing else turns it on: not a
-//! `director` registration, not a parent link, not a nested project. Without the opt-in,
-//! [`DirectorTree::in_use`] is `false` and every caller keeps the legacy Lead / Lab Manager
-//! decision.
+//! Slice 1 keeps the CLI and Hub on the legacy Lead / Lab Manager policy. The resolver can
+//! evaluate a tree in isolation, and the Hub can stage its Workspace root. Activation needs
+//! a trusted setting, repository binding, and verified agent credentials in a later release.
 //!
 //! **The Director setting** is a workspace runtime state entry under the reserved key
 //! [`DIRECTOR_SETTING_SLUG`]. Only the Hub's Owner-only endpoint writes it; the generic state
 //! writers (`fl state`, the FerroState MCP tools, the Hub state API) refuse every key with the
 //! [`AUTHORITY_SLUG_PREFIX`], and `fl state sync` neither exports nor imports them. Each change
-//! made through the Hub also writes one audit entry ([`write_authority_audit`]). The CLI and
-//! the Hub read the setting from the workspace store; no file and no working tree is consulted.
+//! made through the Hub also writes one audit entry ([`write_authority_audit`]). The Hub reads the
+//! setting for administration. Neither CLI nor Hub PR policy reads a persisted Director setting.
 
 use crate::agent::{AgentRecord, AgentRole, AgentStatus, AreaRecord};
 use crate::at::At;
@@ -33,7 +31,7 @@ use crate::state::{
     MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
     UpsertStateArgs, validate_slug,
 };
-use crate::store::{AgentRegistry, StateStore, StoreError};
+use crate::store::{StateStore, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -102,8 +100,7 @@ pub enum ParentLinkError {
 }
 
 /// Check that `area` may take `parent` (`None` clears the link) and return the updated record.
-/// Refuses unknown areas, a cycle, and any link that would leave an area that walks cleanly
-/// today with a broken or over-deep chain.
+/// Requires a valid new chain for the edited area and preserves valid chains elsewhere.
 pub fn relink_area(
     areas: &BTreeMap<String, AreaRecord>,
     area: &str,
@@ -127,12 +124,20 @@ pub fn relink_area(
     updated.parent = Some(parent.clone());
     let mut after = areas.clone();
     after.insert(key.clone(), updated.clone());
-    // A walk that comes back to `key` reports a cycle (see `parent_chain`).
-    if matches!(parent_chain(&after, &updated), Err(AreaTreeError::Cycle(_))) {
-        return Err(ParentLinkError::Cycle { area: key, parent });
+    match parent_chain(&after, &updated) {
+        Ok(_) => {}
+        Err(AreaTreeError::Cycle(_)) => return Err(ParentLinkError::Cycle { area: key, parent }),
+        Err(source) => {
+            return Err(ParentLinkError::Broken {
+                area: key,
+                parent,
+                source,
+            });
+        }
     }
     for (other, record) in &after {
-        if parent_chain(areas, &areas[other]).is_ok()
+        if other != &key
+            && parent_chain(areas, &areas[other]).is_ok()
             && let Err(source) = parent_chain(&after, record)
         {
             return Err(ParentLinkError::Broken {
@@ -162,7 +167,7 @@ pub fn is_reserved_authority_slug(slug: &str) -> bool {
         .starts_with(AUTHORITY_SLUG_PREFIX)
 }
 
-/// Whether the Owner has turned the Director model on.
+/// Which policy to evaluate when constructing a Director tree in isolation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectorModel {
@@ -178,7 +183,7 @@ pub enum DirectorModel {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectorSetting {
-    /// The Owner opt-in. Only `enabled` turns the Director model on.
+    /// Slice 1 accepts only `disabled` in persisted settings.
     #[serde(default)]
     pub director_model: DirectorModel,
     /// The area key of the Workspace level (the approved value is `artificial-humanity`).
@@ -242,8 +247,8 @@ fn write_runtime(
     Ok(())
 }
 
-/// The stored Director setting, or the default (model off) when none is stored. A stored value
-/// that does not decode or validate is an error, never the default: callers fail closed.
+/// Read the staged setting for administration. Treat an old `enabled` value as `disabled`.
+/// Invalid state is an error here. PR operations do not read this setting.
 pub fn read_director_setting(
     store: &(impl StateStore + ?Sized),
 ) -> Result<DirectorSetting, StoreError> {
@@ -253,12 +258,16 @@ pub fn read_director_setting(
     serde_json::from_value::<DirectorSetting>(value)
         .map_err(|e| e.to_string())
         .and_then(DirectorSetting::validated)
+        .map(|mut setting| {
+            setting.director_model = DirectorModel::Disabled;
+            setting
+        })
         .map_err(|e| {
             StoreError::InvalidState(format!("the stored Director setting does not read: {e}"))
         })
 }
 
-/// Store `setting`, validated first. Only the Hub's Owner-only endpoint calls this.
+/// Store a staged setting, with activation unavailable in this release.
 pub fn write_director_setting(
     store: &(impl StateStore + ?Sized),
     setting: &DirectorSetting,
@@ -269,6 +278,11 @@ pub fn write_director_setting(
         .clone()
         .validated()
         .map_err(StoreError::InvalidState)?;
+    if setting.enabled() {
+        return Err(StoreError::InvalidState(
+            "Director review activation is unavailable in this release".into(),
+        ));
+    }
     let value =
         serde_json::to_value(&setting).map_err(|e| StoreError::InvalidState(e.to_string()))?;
     write_runtime(store, DIRECTOR_SETTING_SLUG, value, at, by)?;
@@ -355,20 +369,7 @@ impl DirectorTree {
         tree
     }
 
-    /// Read the areas and the Owner-only Director setting from the workspace `store`. A stored
-    /// setting that does not read is an error (callers fail closed).
-    pub fn from_registry(
-        store: &(impl AgentRegistry + StateStore),
-        agents: &[AgentRecord],
-    ) -> Result<Self, StoreError> {
-        let setting = read_director_setting(store)?;
-        let areas = store.list_areas()?;
-        Ok(Self::new(agents, areas, &setting))
-    }
-
-    /// Whether the Director model governs: only when the Owner's Director setting says
-    /// `director_model: enabled`. Otherwise callers keep the legacy Lead / Lab Manager
-    /// decisions, whatever the registry and the area tree hold.
+    /// Whether an evaluation of this tree uses Director policy.
     pub fn in_use(&self) -> bool {
         self.in_use
     }
@@ -625,6 +626,47 @@ mod tests {
     }
 
     #[test]
+    fn relink_requires_a_valid_new_chain_for_an_already_broken_area() {
+        let mut list = vec![
+            area("root", None),
+            area("edited", Some("gone")),
+            area("dangling", Some("other-gone")),
+        ];
+        for i in 1..=MAX_AREA_DEPTH {
+            let parent = if i == 1 {
+                "root".into()
+            } else {
+                format!("n{}", i - 1)
+            };
+            list.push(area(&format!("n{i}"), Some(&parent)));
+        }
+        let areas = map(&list);
+
+        assert!(matches!(
+            relink_area(&areas, "edited", Some("dangling")),
+            Err(ParentLinkError::Broken {
+                source: AreaTreeError::UnknownParent { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            relink_area(&areas, "edited", Some(&format!("n{MAX_AREA_DEPTH}"))),
+            Err(ParentLinkError::Broken {
+                source: AreaTreeError::TooDeep(_),
+                ..
+            })
+        ));
+        assert_eq!(relink_area(&areas, "edited", None).unwrap().parent, None);
+        assert_eq!(
+            relink_area(&areas, "edited", Some("root"))
+                .unwrap()
+                .parent
+                .as_deref(),
+            Some("root")
+        );
+    }
+
+    #[test]
     fn inheritance_reaches_children_without_their_own_director() {
         let agents = vec![
             agent(1, "jarvis", "artificial-humanity", AgentRole::LabManager),
@@ -758,56 +800,56 @@ mod tests {
     }
 
     #[test]
-    fn the_director_setting_lives_in_the_store_and_fails_closed() {
+    fn the_store_accepts_a_staged_workspace_but_refuses_activation() {
         let store = crate::MemStore::default();
         assert_eq!(
             read_director_setting(&store).unwrap(),
             DirectorSetting::default()
         );
-        let tree = DirectorTree::from_registry(&store, &[]).unwrap();
-        assert!(!tree.in_use());
+        assert!(
+            write_director_setting(
+                &store,
+                &on(Some("artificial-humanity")),
+                At::from_unix_millis(2),
+                "lmcfarlin",
+            )
+            .is_err()
+        );
         let saved = write_director_setting(
             &store,
             &DirectorSetting {
-                director_model: DirectorModel::Enabled,
+                director_model: DirectorModel::Disabled,
                 workspace_node: Some(" Artificial-Humanity ".into()),
             },
-            At::from_unix_millis(2),
+            At::from_unix_millis(3),
             "lmcfarlin",
         )
         .unwrap();
         assert_eq!(saved.workspace_node.as_deref(), Some("artificial-humanity"));
         assert_eq!(read_director_setting(&store).unwrap(), saved);
-        let tree = DirectorTree::from_registry(&store, &[]).unwrap();
-        assert!(tree.in_use());
-        assert_eq!(tree.workspace_area(), Some("artificial-humanity"));
         assert_eq!(
             serde_json::to_value(&saved).unwrap(),
-            serde_json::json!({"director_model": "enabled", "workspace_node": "artificial-humanity"})
+            serde_json::json!({"director_model": "disabled", "workspace_node": "artificial-humanity"})
         );
-        // A value that does not decode is an error, never the default.
+
+        write_runtime(
+            &store,
+            DIRECTOR_SETTING_SLUG,
+            serde_json::json!({"director_model": "enabled", "workspace_node": "artificial-humanity"}),
+            At::from_unix_millis(4),
+            "old-writer",
+        )
+        .unwrap();
+        assert_eq!(read_director_setting(&store).unwrap(), saved);
         write_runtime(
             &store,
             DIRECTOR_SETTING_SLUG,
             serde_json::json!({"director_model": "maybe"}),
-            At::from_unix_millis(3),
-            "x",
+            At::from_unix_millis(5),
+            "old-writer",
         )
         .unwrap();
         assert!(read_director_setting(&store).is_err());
-        assert!(DirectorTree::from_registry(&store, &[]).is_err());
-        assert!(
-            write_director_setting(
-                &store,
-                &DirectorSetting {
-                    director_model: DirectorModel::Enabled,
-                    workspace_node: Some("Not A Slug!".into()),
-                },
-                At::from_unix_millis(4),
-                "lmcfarlin",
-            )
-            .is_err()
-        );
     }
 
     #[test]

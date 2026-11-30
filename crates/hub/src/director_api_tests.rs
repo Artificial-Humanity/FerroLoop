@@ -156,18 +156,26 @@ fn the_owner_sets_the_setting_with_an_audit_entry() {
     assert_eq!(status, 400, "{body}");
     let (status, body) = post(&state, SETTING, OWNER, json!({ "by": "someone" }));
     assert_eq!(status, 400, "{body}");
+    let (status, body) = post(
+        &state,
+        SETTING,
+        OWNER,
+        json!({ "director_model": "enabled", "workspace_node": "artificial-humanity" }),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("unavailable"));
     assert!(audits(&state).is_empty());
 
     let (status, body) = post(
         &state,
         SETTING,
         OWNER,
-        json!({ "director_model": "enabled", "workspace_node": "Artificial-Humanity" }),
+        json!({ "workspace_node": "Artificial-Humanity" }),
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         body["setting"],
-        json!({ "director_model": "enabled", "workspace_node": "artificial-humanity" })
+        json!({ "director_model": "disabled", "workspace_node": "artificial-humanity" })
     );
     assert!(
         body["audit"]
@@ -178,7 +186,7 @@ fn the_owner_sets_the_setting_with_an_audit_entry() {
     {
         let store = state.open_store().unwrap();
         let setting = read_director_setting(&*store).unwrap();
-        assert!(setting.enabled());
+        assert!(!setting.enabled());
         let entry = store
             .get_state_by_key(
                 &StateScope::Workspace,
@@ -208,9 +216,69 @@ fn the_owner_sets_the_setting_with_an_audit_entry() {
         log[0].before,
         json!({ "director_model": "disabled", "workspace_node": null })
     );
-    assert_eq!(log[1].before["director_model"], "enabled");
+    assert_eq!(log[1].before["workspace_node"], "artificial-humanity");
     let (_, body) = call(&state, "GET", SETTING, PEER, None);
     assert_eq!(body["setting"]["director_model"], "disabled");
+}
+
+#[test]
+fn both_owner_write_paths_keep_the_workspace_a_root() {
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    seed_areas(&state, &["root", "child"]);
+    let (status, body) = post(
+        &state,
+        PARENT,
+        OWNER,
+        json!({ "area": "child", "parent": "root", "raise_format": true }),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = post(&state, SETTING, OWNER, json!({ "workspace_node": "child" }));
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("must have no parent")
+    );
+    assert_eq!(audits(&state).len(), 1);
+
+    let (status, body) = post(
+        &state,
+        PARENT,
+        OWNER,
+        json!({ "area": "child", "parent": null }),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(&state, SETTING, OWNER, json!({ "workspace_node": "child" }));
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = post(
+        &state,
+        PARENT,
+        OWNER,
+        json!({ "area": "CHILD", "parent": "root" }),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("must have no parent")
+    );
+    assert_eq!(parent_of(&state, "child"), None);
+    assert_eq!(audits(&state).len(), 3);
+
+    // A project can point to the configured Workspace.
+    let (status, body) = post(
+        &state,
+        PARENT,
+        OWNER,
+        json!({ "area": "root", "parent": "child" }),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parent_of(&state, "root").as_deref(), Some("child"));
 }
 
 #[test]

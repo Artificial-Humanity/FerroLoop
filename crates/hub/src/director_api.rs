@@ -1,21 +1,22 @@
 //! `/api/v1/director-model/*`: the Owner-only Director configuration (Director model, slice 1).
 //!
-//! PR review authority depends on what these endpoints write, so every write is Owner only and
-//! leaves an audit entry. Nothing else in FerroLoop writes either value: the generic state
-//! writers refuse the reserved `fl-authority-*` keys, and the CLI has no parent-link command.
+//! These Owner-only endpoints stage the tree and record an audit entry for each write.
+//! PR review and merge continue to use the legacy policy. Generic state writers refuse the
+//! reserved `fl-authority-*` keys.
 //!
 //! - `GET  /api/v1/director-model/setting`: `{ "setting": { "director_model", "workspace_node" } }`,
-//!   the stored [`DirectorSetting`] (the default, model `disabled` and no Workspace area, when
-//!   none is stored). Any authenticated caller.
+//!   the staged [`DirectorSetting`] (model `disabled` and no Workspace area by default).
+//!   Any authenticated caller.
 //! - `POST /api/v1/director-model/setting`: Owner only (403 otherwise). The body is a full or
-//!   partial setting, `{ "director_model"?: "enabled" | "disabled", "workspace_node"?: "<area>" |
-//!   null }`, laid over the stored one. An unknown field, an invalid value or an area the store
-//!   does not know is a 400. Answers `{ setting, audit }`, where `audit` is the key of the audit
+//!   partial setting, `{ "director_model"?: "disabled", "workspace_node"?: "<area>" | null }`.
+//!   Invalid values and unknown areas return 400. Activation or selecting an area that has a
+//!   parent returns 409. Answers `{ setting, audit }`, where `audit` is the key of the audit
 //!   entry, and broadcasts `director_model.setting_changed` on the `projects` channel.
 //! - `POST /api/v1/director-model/parent`: Owner only (403 otherwise). The body is
 //!   `{ "area": "<key>", "parent": "<key>" | null, "raise_format"?: bool }`; `parent: null` clears
-//!   the link. `404` for an unknown area; `400` for an unknown parent; `409` for a self link, a
-//!   cycle, or a link that leaves any area more than 32 links deep. The first parent link raises
+//!   the link. An unknown area returns 404 and an unknown parent returns 400. A self link, a
+//!   broken edited chain, damage to a previously valid chain, or adding a parent to the
+//!   configured Workspace returns 409. The first parent link raises
 //!   the store to format 10 (older fl builds then refuse the store), so a link on a store below
 //!   format 10 is a `409` unless `raise_format` is `true`. The record's `by` is the Owner's actor
 //!   name, never a body field. Answers `{ area, audit }` and broadcasts `area.parent_changed` on
@@ -134,8 +135,17 @@ fn handle_post_setting(
         Ok(s) => s,
         Err(e) => return error(400, e),
     };
+    if setting.enabled() {
+        return error(
+            409,
+            "Director review activation is unavailable in this release",
+        );
+    }
     if let Some(key) = setting.workspace_node.as_deref() {
         match store.get_area(key) {
+            Ok(Some(area)) if area.parent.is_some() => {
+                return error(409, format!("Workspace area `{key}` must have no parent"));
+            }
             Ok(Some(_)) => {}
             Ok(None) => return error(400, format!("`workspace_node`: unknown area `{key}`")),
             Err(e) => return store_error(e),
@@ -223,6 +233,18 @@ fn handle_post_parent(
         Ok(r) => r,
         Err(e) => return parent_link_error(&e),
     };
+    if rec.parent.is_some() {
+        let setting = match read_director_setting(&*store) {
+            Ok(s) => s,
+            Err(e) => return store_error(e),
+        };
+        if setting.workspace_node.as_deref() == Some(rec.area_key.as_str()) {
+            return error(
+                409,
+                format!("Workspace area `{}` must have no parent", rec.area_key),
+            );
+        }
+    }
     if rec.parent.is_some() && !body.raise_format {
         match store.format_version() {
             Ok(Some(v)) if v >= fl_store::FORMAT_WITH_AREA_PARENT => {}

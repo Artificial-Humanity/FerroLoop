@@ -18,10 +18,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fl_core::agent::{AgentRecord, AgentStatus};
-use fl_core::authority::DirectorTree;
 use fl_core::pr_policy::{
     FlReviewMarker, PrCommitSummary, PrReviewSummary, ReviewVerdict, authorize_agent_action,
-    authorize_agent_merge, evaluate_pr_policy_in_tree, format_review_body, verify_merge_approvals,
+    authorize_agent_merge, evaluate_pr_policy, format_review_body, verify_merge_approvals,
 };
 use fl_core::store::{AgentRegistry, StoreError};
 use fl_exec::stamp;
@@ -162,17 +161,6 @@ impl HubGithub {
             "a GitHub App or a GitHub token is needed to review",
         ))
     }
-}
-
-/// The Director tree for review routing: the areas and the Owner-only Director setting, both
-/// from the workspace store. No file and no working tree is read for this decision.
-fn director_tree(store: &AnyStore, agents: &[AgentRecord]) -> Result<DirectorTree, HttpResponse> {
-    DirectorTree::from_registry(store, agents).map_err(|e| {
-        HttpResponse::json(
-            500,
-            json!({ "error": format!("could not read the area tree or the Director setting: {e}") }),
-        )
-    })
 }
 
 fn client_failure(e: ClientError) -> HttpResponse {
@@ -337,10 +325,6 @@ pub(crate) fn handle_post_pr_merge(
         Err(resp) => return resp,
     };
     let agents = store.list_agents(None, true).unwrap_or_default();
-    let tree = match director_tree(store, &agents) {
-        Ok(tree) => tree,
-        Err(resp) => return resp,
-    };
     let caller = if authority.is_owner() {
         None
     } else {
@@ -377,13 +361,12 @@ pub(crate) fn handle_post_pr_merge(
         return resp;
     }
 
-    let eval = evaluate_pr_policy_in_tree(
+    let eval = evaluate_pr_policy(
         &project_slug,
         &facts.commits,
         &facts.files,
         &[],
         &agents,
-        &tree,
         &state.config.owner_login,
     );
     let mut approved_by = None;
@@ -482,10 +465,6 @@ pub(crate) fn handle_post_pr_review(
         Err(resp) => return resp,
     };
     let agents = store.list_agents(None, true).unwrap_or_default();
-    let tree = match director_tree(store, &agents) {
-        Ok(tree) => tree,
-        Err(resp) => return resp,
-    };
     let caller = if authority.is_owner() {
         None
     } else {
@@ -511,7 +490,6 @@ pub(crate) fn handle_post_pr_review(
             &caller_name,
             caller,
             &agents,
-            &tree,
             &payload,
         );
     };
@@ -532,13 +510,12 @@ pub(crate) fn handle_post_pr_review(
     if let Some(resp) = head_mismatch(payload.head_sha.as_deref(), &facts.pr.head_sha) {
         return resp;
     }
-    let eval = evaluate_pr_policy_in_tree(
+    let eval = evaluate_pr_policy(
         &project_slug,
         &facts.commits,
         &facts.files,
         &[],
         &agents,
-        &tree,
         &state.config.owner_login,
     );
 
@@ -645,20 +622,18 @@ fn dry_run_review(
     caller_name: &str,
     caller: Option<&AgentRecord>,
     agents: &[AgentRecord],
-    tree: &DirectorTree,
     payload: &ReviewPayload,
 ) -> HttpResponse {
     let head_sha = payload
         .head_sha
         .clone()
         .unwrap_or_else(|| "HEAD".to_string());
-    let eval = evaluate_pr_policy_in_tree(
+    let eval = evaluate_pr_policy(
         project_slug,
         &payload.commits,
         &payload.files,
         &[],
         agents,
-        tree,
         &state.config.owner_login,
     );
     let Some(caller) = caller else {
@@ -718,7 +693,12 @@ mod tests {
     use super::*;
     use crate::{HubServerConfig, HubState};
     use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_core::authority::DIRECTOR_SETTING_SLUG;
     use fl_core::pr_policy::{ReviewerApps, format_review_body};
+    use fl_core::state::{
+        MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, StateScope, UpsertStateArgs,
+    };
+    use fl_core::store::StateStore;
     use fl_github::fake::{APP_BOT_ID, FakeGithub, FakePull, LOOKALIKE_ID};
     use serde_json::Value;
     use std::process::Command;
@@ -832,6 +812,23 @@ mod tests {
                     reviews: vec![],
                 },
             );
+        }
+
+        fn seed_preexisting_director_setting(&self, value: Value) {
+            let store = self.state.open_store().unwrap();
+            store
+                .upsert_state(UpsertStateArgs {
+                    scope: StateScope::Workspace,
+                    slug: DIRECTOR_SETTING_SLUG.into(),
+                    sensitivity: SensitivityPatch::Inherit,
+                    payload: StatePayload::Runtime(RuntimeEntry {
+                        value,
+                        merge_mode: MergeMode::LastWriter,
+                    }),
+                    at: stamp::now(),
+                    by: "old-writer".into(),
+                })
+                .unwrap();
         }
 
         fn approve_as_app(&self, login: &str, id: Option<u64>) {
@@ -1094,6 +1091,8 @@ mod tests {
     #[test]
     fn review_is_submitted_by_the_app_on_the_head_github_reports() {
         let mut f = Fixture::new();
+        // A setting written before the key was reserved has no say in real broker actions.
+        f.seed_preexisting_director_setting(json!({ "director_model": "enabled" }));
         let key = f._tmp.path().join("app.pem");
         std::fs::write(&key, rsa_pem()).unwrap();
         f.state.config.github.app_id = Some(42);
@@ -1109,6 +1108,7 @@ mod tests {
         let out = json_of(&resp);
         assert_eq!(out["submitted"], true);
         assert_eq!(out["head_sha"], "sha1");
+        assert_eq!(out["policy"]["required_tier"]["tier"], "lead");
         let review = f.fake.pull(1).reviews.pop().expect("a review on GitHub");
         assert_eq!(review.state, "APPROVED");
         assert_eq!(review.author_id, Some(APP_BOT_ID));
@@ -1203,62 +1203,24 @@ mod tests {
     }
 
     #[test]
-    fn the_director_model_follows_only_the_owner_setting_in_the_store() {
+    fn dry_run_keeps_legacy_review_policy_with_preexisting_director_state() {
         let mut f = Fixture::new();
         f.state.config.github = HubGithub::default();
-        {
-            let store = f.state.open_store().unwrap();
-            store
-                .register_agent(RegisterAgentArgs {
-                    display_name: "Dina".into(),
-                    email: None,
-                    project: "ferroloop".into(),
-                    role: AgentRole::Director,
-                    extra_areas: vec![],
-                    create_area: true,
-                    replace: true,
-                    at: stamp::now(),
-                    by: "owner".into(),
-                })
-                .unwrap();
+        let approve = json!({
+            "by": "ferris", "project": "ferroloop", "approve": true, "head_sha": "abc",
+            "files": ["crates/core/src/lib.rs"], "commits": [co_authored("abc")],
+        });
+        for value in [
+            json!({ "director_model": "enabled", "workspace_node": "ferroloop" }),
+            json!({ "director_model": "invalid" }),
+        ] {
+            f.seed_preexisting_director_setting(value);
+            let resp = f.post(PEER, None, "/api/v1/prs/1/review", &approve);
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            let body = json_of(&resp);
+            assert_eq!(body["dry_run"], true);
+            assert_eq!(body["policy"]["required_tier"]["tier"], "lead");
         }
-        // A planted workspace file has no effect: the setting lives only in the store.
-        let agents_dir = f.state.config.repo_root.join(".agents");
-        std::fs::create_dir_all(&agents_dir).unwrap();
-        std::fs::write(
-            agents_dir.join("ferroloop.toml"),
-            "[directors]\nworkspace_node = \"ferroloop\"\ndirector_model = \"enabled\"\n",
-        )
-        .unwrap();
-        let approve = |who: &str| {
-            f.post(
-                PEER,
-                None,
-                "/api/v1/prs/1/review",
-                &json!({
-                    "by": who, "project": "ferroloop", "approve": true, "head_sha": "abc",
-                    "files": ["crates/core/src/lib.rs"], "commits": [co_authored("abc")],
-                }),
-            )
-        };
-        // Opt-in off: a `director` registration grants nothing; the Lead approves.
-        assert_eq!(approve("dina").status, 403);
-        let resp = approve("ferris");
-        assert_eq!(resp.status, 200);
-        assert_eq!(json_of(&resp)["policy"]["required_tier"]["tier"], "lead");
-        // A peer cannot turn the model on.
-        let on = json!({ "director_model": "enabled" });
-        let path = crate::director_api::SETTING;
-        assert_eq!(f.post(PEER, Some("dina"), path, &on).status, 403);
-        assert_eq!(approve("dina").status, 403);
-        // The Owner turns it on: the tree decides.
-        assert_eq!(f.post(OWNER, None, path, &on).status, 200);
-        let resp = approve("dina");
-        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
-        let tier = &json_of(&resp)["policy"]["required_tier"];
-        assert_eq!(tier["tier"], "director");
-        assert_eq!(tier["area"], "ferroloop");
-        assert_eq!(tier["eligible"], json!(["dina", "ferris"]));
     }
 
     #[test]
