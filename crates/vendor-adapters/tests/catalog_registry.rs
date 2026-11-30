@@ -307,15 +307,15 @@ fn tailored(id: &str, label: &str, description: &str, posture: Posture) -> Prese
 }
 
 /// Codex "Accept edits", in place of "Ask before changes": its plan emits `-a on-request` and
-/// `-s workspace-write`, both exact. The hosted server controls extra writable folders,
-/// Codex never gates MCP tool calls, and the vendor settings still govern the unpinned rules.
+/// `-s workspace-write`, both exact. The description discloses extra hosted writable folders
+/// and leaves command escalations and MCP approvals to Codex policy.
 fn codex_accept_edits() -> PresetRow {
     tailored(
         "codex-accept-edits",
         "Accept edits",
-        "Edits files and runs commands in the workspace sandbox without asking. Asks you before \
-         a command runs outside the sandbox. Hosted: server adds writable folders. Does not ask \
-         before MCP tool calls. The vendor's own settings decide the rest.",
+        "Edits files and runs commands in the workspace sandbox. Command escalations follow \
+         Codex approval and command rules. Hosted: server adds writable folders. Codex settings \
+         govern MCP approvals. The vendor's own settings decide the rest.",
         Posture::AcceptEdits,
     )
 }
@@ -485,9 +485,11 @@ fn tailored_presets_have_no_rule_set_and_claim_no_block() {
                 preset.id
             );
             let description = preset.description.unwrap_or_default();
-            // An axes-only plan records no default ask, so the fixed MCP note says what the
-            // vendor never gates, with the shared presets' sentence.
-            assert!(description.contains(MCP_UNGATED), "{vendor} {}", preset.id);
+            let mcp_note = match vendor {
+                "codex" => "Codex settings govern MCP approvals.",
+                _ => MCP_UNGATED,
+            };
+            assert!(description.contains(mcp_note), "{vendor} {}", preset.id);
             // An accept-edits preset leaves the vendor's unpinned settings in charge, and says so.
             if preset.posture == Posture::AcceptEdits {
                 assert!(

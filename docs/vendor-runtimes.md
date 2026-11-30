@@ -432,19 +432,16 @@ leave it in the chat, and that FerroLoop cannot stop writes.
 | --- | --- | --- | --- | --- | --- |
 | Antigravity | `antigravity-plan-first` | Plan first | `plan` | `--mode plan` (exact); no sandbox flag | Starts in plan mode, so the agent plans before it acts. This is a starting mode: you or the agent can leave it in the chat, and FerroLoop cannot stop writes. Does not ask before MCP tool calls. |
 | Antigravity | `antigravity-accept-edits` | Accept edits | `accept-edits` | `--mode accept-edits` (exact); no sandbox flag | Starts in accept-edits mode, so file edits run without asking. This is a starting mode: you or the agent can change it in the chat. Does not ask before MCP tool calls. The vendor's own settings decide the rest. |
-| Codex | `codex-accept-edits` | Accept edits | `accept-edits` | `-a on-request -s workspace-write` (both exact) | Edits files and runs commands in the workspace sandbox without asking. Asks you before a command runs outside the sandbox. Hosted: server adds writable folders. Does not ask before MCP tool calls. The vendor's own settings decide the rest. |
+| Codex | `codex-accept-edits` | Accept edits | `accept-edits` | `-a on-request -s workspace-write` (both exact) | Edits files and runs commands in the workspace sandbox. Command escalations follow Codex approval and command rules. Hosted: server adds writable folders. Codex settings govern MCP approvals. The vendor's own settings decide the rest. |
 
 A preset promises no more than the plan enforces. With no rule set the compiled plan has no
 canonical defaults, so it records none of the default receipt lines behind the shared presets'
-notes. A tailored preset therefore carries fixed notes, with the same sentences: Codex and
-Antigravity never gate MCP tool calls, and no setting of theirs can make them ask, so all three
-texts say "Does not ask before MCP tool calls." Codex's Accept edits also discloses that the
-hosted server adds writable folders. It pins no `network_access`, `writable_roots` or
-`prefix_rule` allow, so it says that the vendor's own settings decide the rest, as Antigravity's
-Accept edits does. With no rule
-set, the Antigravity plan sets no `allowNonWorkspaceAccess`, so neither Antigravity
-text says anything about access outside the project. Codex's Accept edits takes the place of Ask
-before changes, which Codex cannot launch.
+notes. A tailored preset therefore carries fixed notes. Both Antigravity presets say the preset
+does not ask before MCP tool calls. With no rule set, the Antigravity plan sets no
+`allowNonWorkspaceAccess`, so its descriptions leave outside-project access unspecified. Codex's
+Accept edits discloses the extra hosted writable folders and leaves command escalations and MCP
+approvals to Codex policy. Its plan pins no `network_access`, `writable_roots` or `prefix_rule`
+allow. Codex's Accept edits takes the place of Ask before changes, which Codex cannot launch.
 
 `VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
 with the `bypass` posture or the sandbox off does not need a confirm step or is the default, or
