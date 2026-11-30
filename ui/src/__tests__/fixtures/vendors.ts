@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { expect, vi } from "vitest";
 import { HubApiClient } from "../../api/client";
 import { parseVendorCatalogResponse, parseVendorsResponse } from "../../api/vendors";
@@ -124,4 +124,13 @@ export function stubGoldenVendors(catalogs: Record<string, Record<string, unknow
 export async function waitForSpinUpCatalog(): Promise<void> {
   await screen.findByTestId("spin-up-catalog-source");
   await waitFor(() => expect(screen.getByTestId("spin-up-submit-btn")).toBeEnabled());
+}
+
+/**
+ * Choose "Advanced…" in an open spin-up dialog whose vendor catalog offers presets, so the
+ * dialog shows the posture, sandbox and rule controls and sends `posture` (and a policy) instead
+ * of a `permission_preset` (#635 slice E).
+ */
+export function chooseAdvanced(): void {
+  fireEvent.click(screen.getByTestId("spin-up-preset-advanced"));
 }

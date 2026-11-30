@@ -29,7 +29,7 @@ import {
 } from "../components/SpinUpAgentModal";
 import type { RulePreset } from "../types/api";
 import { goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
-import { stubGoldenVendors, waitForSpinUpCatalog } from "./fixtures/vendors";
+import { chooseAdvanced, stubGoldenVendors, waitForSpinUpCatalog } from "./fixtures/vendors";
 import { parseVendorsResponse } from "../api/vendors";
 
 /** The compile input of a served rule set, as the dialogs build it. */
@@ -230,6 +230,8 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
     );
     render(<SpinUpAgentModal isOpen={true} onClose={() => {}} />);
     await waitForSpinUpCatalog();
+    // The controls and the compiled preview are Advanced only (#635 slice E).
+    chooseAdvanced();
 
     expect(await screen.findByTestId("spin-up-compile-receipt")).toBeTruthy();
     expect(screen.getByTestId("spin-up-permissions-section")).toBeTruthy();
@@ -450,6 +452,8 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
   it("renders canonical policy controls in SpinUpAgentModal and AgentSettingsModal and live permission approval cards in ChatPane", async () => {
     stubGoldenRuleSets();
     render(<SpinUpAgentModal isOpen={true} onClose={() => {}} />);
+    await waitForSpinUpCatalog();
+    chooseAdvanced();
     await screen.findByTestId("spin-up-compile-receipt");
 
     const spinUpFsCheckbox = screen.getByTestId(
