@@ -3533,6 +3533,38 @@ pub struct PresetOrigin {
     pub id: String,
     /// Whether the Owner confirmed the preset at spin-up because it needed confirmation.
     pub confirmed: bool,
+    /// What the Owner confirmed at spin-up: the confirmed preset's definition. `None` when the
+    /// preset needed no confirmation, and for a record written before the definition was stored
+    /// (`confirmed` then alone, which authorizes no preset that needs confirmation).
+    pub confirmed_permission: Option<ConfirmedPermission>,
+}
+
+/// The vendor-neutral definition of a catalog preset that the Owner confirmed at spin-up: the
+/// permission the confirmation authorized, independent of the preset's id, label and vendor. A
+/// remodel or balance switch to another vendor launches a target preset that needs
+/// confirmation only when its definition equals this one ([`follow_preset`]); a chained move
+/// keeps the definition of the original spin-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmedPermission {
+    pub posture: fl_core::permissions::Posture,
+    pub sandbox: fl_core::permissions::SandboxChoice,
+    /// The preset's rule set, or `None` for the vendor's default rules.
+    #[serde(default)]
+    pub rules: Option<fl_core::permissions::Preset>,
+    #[serde(default)]
+    pub unenforced_defaults: fl_core::permissions::UnenforcedDefaults,
+}
+
+impl ConfirmedPermission {
+    /// The definition of `preset`.
+    pub fn of(preset: &fl_core::vendor_adapter::PermissionPreset) -> Self {
+        Self {
+            posture: preset.posture,
+            sandbox: preset.sandbox,
+            rules: preset.rules,
+            unenforced_defaults: preset.unenforced_defaults,
+        }
+    }
 }
 
 /// `SpinUpRequest` after validation and defaulting.
@@ -3644,9 +3676,11 @@ fn resolve_permission_preset(
 /// ([`resolve_permission_preset`]: the Hub's cached catalog, else the built-in one), so the
 /// target's own tailoring applies (Codex's `workspace` acknowledges the protected-path deny it
 /// cannot enforce). Refused (400) when the target offers no preset with that id (never another
-/// preset in its place), and when the target's preset needs confirmation that the Owner did not
-/// give at spin-up. A stored confirmation was the Owner's, for this id, so a Peer's balance
-/// switch reaches no preset the Owner did not confirm.
+/// preset in its place), and when the target's preset needs confirmation and its definition
+/// is not the one the Owner confirmed at spin-up ([`ConfirmedPermission`]). The id alone
+/// authorizes nothing: the same id can mean different permissions on another vendor or in a
+/// later catalog. A stored confirmation was the Owner's, so a Peer's balance switch reaches no
+/// permission that needs confirmation the Owner did not confirm.
 fn follow_preset(
     env: &LifecycleEnv<'_>,
     origin: &PresetOrigin,
@@ -3659,13 +3693,36 @@ fn follow_preset(
              {e}; spin the agent up on `{to_vendor}` with a preset it offers instead"
         ))
     })?;
-    if preset.requires_confirmation && !origin.confirmed {
-        return Err(LifecycleError::Invalid(format!(
-            "the agent's permission preset `{id}` cannot follow it to vendor `{to_vendor}`: \
-             there it (\"{}\") needs confirmation, and the Owner did not confirm it when the \
-             agent was spun up; spin the agent up on `{to_vendor}` with confirmation instead",
-            preset.label
-        )));
+    if preset.requires_confirmation {
+        let refused = |why: &str| {
+            LifecycleError::Invalid(format!(
+                "the agent's permission preset `{id}` cannot follow it to vendor `{to_vendor}`: \
+                 there it (\"{}\") needs confirmation, and {why}; spin the agent up on \
+                 `{to_vendor}` with confirmation instead",
+                preset.label
+            ))
+        };
+        match &origin.confirmed_permission {
+            Some(confirmed) if *confirmed == ConfirmedPermission::of(&preset) => {}
+            Some(_) => {
+                return Err(refused(
+                    "its permissions differ from what the Owner confirmed when the agent was \
+                     spun up",
+                ));
+            }
+            None if origin.confirmed => {
+                return Err(refused(
+                    "the agent's record keeps the Owner's confirmation but not the permission \
+                     it confirmed (an earlier Hub wrote it), so the confirmation cannot be \
+                     compared",
+                ));
+            }
+            None => {
+                return Err(refused(
+                    "the Owner did not confirm it when the agent was spun up",
+                ));
+            }
+        }
     }
     Ok(fl_core::permissions::LaunchPermission::from_preset(
         &preset, None,
@@ -4038,10 +4095,13 @@ impl SpinUpRequest {
             v.posture = permission.posture();
             v.permission = permission;
             // Only the Owner may send the confirmation (the spin-up handler's gate), so a stored
-            // confirmation is the Owner's, for this id, where the catalog asked for it.
+            // confirmation is the Owner's, for this preset's definition, where the catalog asked
+            // for it.
+            let confirmed = self.confirm_permission_preset && preset.requires_confirmation;
             v.preset = Some(PresetOrigin {
                 id,
-                confirmed: self.confirm_permission_preset && preset.requires_confirmation,
+                confirmed,
+                confirmed_permission: confirmed.then(|| ConfirmedPermission::of(&preset)),
             });
         }
         v.permission_receipts = compile_launch_receipts(env, &v.vendor, &v.permission)?;
@@ -4176,9 +4236,17 @@ pub struct HostedSessionRecord {
     pub permission_preset: Option<String>,
     /// Whether the Owner confirmed `permission_preset` at spin-up because its catalog entry
     /// needed confirmation (full access). A remodel or balance switch resolves a target preset
-    /// that needs confirmation only with it. Absent (`false`) otherwise.
+    /// that needs confirmation only with `confirmed_permission`. Absent (`false`) otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub permission_preset_confirmed: bool,
+    /// The definition of the preset the Owner confirmed at spin-up (with
+    /// `permission_preset_confirmed`), carried unchanged through every remodel and balance
+    /// switch. A switch to another vendor launches a target preset that needs confirmation only
+    /// when its definition equals this one. Absent when nothing was confirmed, and in records
+    /// written before the field existed: a confirmation without it authorizes no target preset
+    /// that needs confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_permission: Option<ConfirmedPermission>,
     /// Whether the prompt was handed to the vendor; this is not acceptance evidence.
     pub hydration_dispatched: bool,
     #[serde(default)]
@@ -4230,6 +4298,9 @@ impl HostedSessionRecord {
         self.permission_preset.clone().map(|id| PresetOrigin {
             id,
             confirmed: self.permission_preset_confirmed,
+            confirmed_permission: self
+                .confirmed_permission
+                .filter(|_| self.permission_preset_confirmed),
         })
     }
 
@@ -4240,6 +4311,7 @@ impl HostedSessionRecord {
         if posture != self.launch_permission().posture() {
             self.permission_preset = None;
             self.permission_preset_confirmed = false;
+            self.confirmed_permission = None;
         }
         self.posture = posture;
         if let Some(permission) = self.launch_permission.take() {
@@ -7387,6 +7459,7 @@ where
         launch_permission: v.stored_permission(),
         permission_preset: v.preset.as_ref().map(|p| p.id.clone()),
         permission_preset_confirmed: v.preset.as_ref().is_some_and(|p| p.confirmed),
+        confirmed_permission: v.preset.as_ref().and_then(|p| p.confirmed_permission),
         hydration_dispatched: is_claude_resume,
         hydration_status: if is_claude_resume {
             crate::lifecycle::HydrationStatus::Confirmed
@@ -7972,6 +8045,7 @@ fn record_for_target<S: AgentRegistry>(
         launch_permission: None,
         permission_preset: None,
         permission_preset_confirmed: false,
+        confirmed_permission: None,
         hydration_dispatched: false,
         hydration_status: crate::lifecycle::HydrationStatus::Unconfirmed,
         hydration_generation: None,
@@ -17190,6 +17264,7 @@ mod tests {
             launch_permission: None,
             permission_preset: None,
             permission_preset_confirmed: false,
+            confirmed_permission: None,
             node_id: DEFAULT_NODE_ID.into(),
             hosted: true,
             status: status.into(),

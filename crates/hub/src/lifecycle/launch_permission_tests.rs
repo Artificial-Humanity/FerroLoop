@@ -1547,3 +1547,271 @@ fn the_restore_after_a_failed_preset_remodel_keeps_the_preset_id() {
         "restore",
     );
 }
+
+/// A cache whose `vendor` catalog is the built-in one with `change` applied to its
+/// `full-access` preset (which still needs confirmation).
+fn cache_with_changed_full_access(
+    vendor: &str,
+    change: impl Fn(&mut PermissionPreset),
+) -> crate::vendors_api::CatalogCache {
+    let cache = crate::vendors_api::CatalogCache::default();
+    let mut catalog = crate::vendors_api::built_in_catalog(vendor).unwrap();
+    let preset = catalog
+        .permission_presets
+        .iter_mut()
+        .find(|p| p.id == "full-access")
+        .unwrap_or_else(|| panic!("{vendor} offers no `full-access`"));
+    change(preset);
+    assert!(preset.requires_confirmation, "{vendor}");
+    cache.seed(vendor, catalog, crate::vendors_api::At::now());
+    cache
+}
+
+/// A change to a catalog preset.
+type PresetChange = fn(&mut PermissionPreset);
+
+/// Two changes to a target's `full-access` under the same id: each defines a permission the
+/// Owner did not confirm.
+fn full_access_changes() -> [(&'static str, PresetChange); 2] {
+    [
+        ("sandbox vendor-default", |p| {
+            p.sandbox = SandboxChoice::VendorDefault;
+        }),
+        ("unenforced defaults acknowledged", |p| {
+            p.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        }),
+    ]
+}
+
+/// Asserts that `persona` still runs on `vendor` and nothing new was launched.
+fn assert_source_kept(store: &MemStore, fake: &FakeRuntime, launches: usize, session: &str) {
+    assert_eq!(fake.launches.borrow().len(), launches, "{session}");
+    let kept = find_hosted_session(store, &[session]).unwrap().unwrap();
+    assert_eq!(kept.status, STATUS_RUNNING, "{session}");
+}
+
+/// REQUIRED (review of #700): the Owner's confirmation at spin-up authorizes the definition of
+/// the preset the Owner confirmed, not its id. The record stores that definition
+/// (`confirmed_permission`); a target `full-access` whose definition differs (a cached catalog
+/// that leaves the vendor's sandbox on, or acknowledges unenforced defaults) is refused before
+/// teardown, for the Owner and a Peer, and the source keeps running. The unchanged built-in
+/// `full-access` (bypass, sandbox off, no rules, refuse) follows.
+#[test]
+fn a_confirmed_preset_follows_only_with_the_definition_the_owner_confirmed() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(true);
+    let full = catalog_preset("claude", "full-access");
+    let confirmed = ConfirmedPermission::of(&full);
+    for (what, change) in full_access_changes() {
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        spin_up(
+            &store,
+            &fake.env(fx.home.path()),
+            &preset_req("ada", "claude", &full),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let old = find_hosted_session(&store, &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        assert!(old.permission_preset_confirmed, "{what}");
+        assert_eq!(old.confirmed_permission, Some(confirmed), "{what}");
+
+        let cache = cache_with_changed_full_access("codex", change);
+        let mut env = fake.env(fx.home.path());
+        env.vendor_catalogs = Some(&cache);
+        let launches = fake.launches.borrow().len();
+        for caller in [Caller::Owner, Caller::Peer] {
+            let err = remodel_to(&store, &env, "claude:ada", "codex", caller).unwrap_err();
+            assert_eq!(err.status(), 400, "{what}: {err}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("preset `full-access` cannot follow it to vendor `codex`"),
+                "{what}: {msg}"
+            );
+            assert!(
+                msg.contains("its permissions differ from what the Owner confirmed"),
+                "{what}: {msg}"
+            );
+        }
+        assert_source_kept(&store, &fake, launches, "claude:ada");
+        assert!(
+            find_hosted_session(&store, &["codex:ada"])
+                .unwrap()
+                .is_none(),
+            "{what}"
+        );
+
+        // The built-in Codex `full-access` has the confirmed definition: it follows.
+        remodel_to(
+            &store,
+            &fake.env(fx.home.path()),
+            "claude:ada",
+            "codex",
+            Caller::Peer,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let moved = find_hosted_session(&store, &["codex:ada"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.confirmed_permission, Some(confirmed), "{what}");
+    }
+}
+
+/// A chained move compares each target with what the Owner confirmed at spin-up: the
+/// definition is carried from the original record, never taken from an intermediate target.
+/// Claude -> Codex -> Muse follows the unchanged built-in `full-access`, and keeps the original
+/// definition; a Muse `full-access` with another definition is refused after the first move.
+/// A stored definition that no longer matches (here rewritten on the intermediate record)
+/// refuses the next move even though the target matches the intermediate permission.
+#[test]
+fn a_chained_move_keeps_comparing_with_the_original_confirmation() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(true);
+    let full = catalog_preset("claude", "full-access");
+    let confirmed = ConfirmedPermission::of(&full);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    spin_up(
+        &store,
+        &env,
+        &preset_req("ada", "claude", &full),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    remodel_to(&store, &env, "claude:ada", "codex", Caller::Owner).unwrap();
+
+    // Codex -> Muse with a changed Muse `full-access`: refused, Codex keeps running.
+    for (what, change) in full_access_changes() {
+        let cache = cache_with_changed_full_access("muse", change);
+        let mut cached = fake.env(fx.home.path());
+        cached.vendor_catalogs = Some(&cache);
+        let launches = fake.launches.borrow().len();
+        let err = remodel_to(&store, &cached, "codex:ada", "muse", Caller::Peer).unwrap_err();
+        assert_eq!(err.status(), 400, "{what}: {err}");
+        assert!(
+            err.to_string()
+                .contains("its permissions differ from what the Owner confirmed"),
+            "{what}: {err}"
+        );
+        assert_source_kept(&store, &fake, launches, "codex:ada");
+    }
+
+    // Codex -> Muse -> Claude with the built-in presets: each follows, with the original
+    // definition carried unchanged.
+    remodel_to(&store, &env, "codex:ada", "muse", Caller::Peer).unwrap();
+    let muse = find_hosted_session(&store, &["muse:ada"]).unwrap().unwrap();
+    assert_eq!(muse.permission_preset.as_deref(), Some("full-access"));
+    assert_eq!(muse.confirmed_permission, Some(confirmed));
+    assert_eq!(
+        muse.launch_permission,
+        Some(LaunchPermission::from_preset(
+            &catalog_preset("muse", "full-access"),
+            None
+        ))
+    );
+    remodel_to(&store, &env, "muse:ada", "claude", Caller::Peer).unwrap();
+    let back = find_hosted_session(&store, &["claude:ada"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(back.confirmed_permission, Some(confirmed));
+
+    // The stored definition decides, not the permission the agent runs with now.
+    let mut record = back;
+    record.confirmed_permission = Some(ConfirmedPermission {
+        sandbox: SandboxChoice::VendorDefault,
+        ..confirmed
+    });
+    persist_hosted_session(&store, &record, "owner").unwrap();
+    let launches = fake.launches.borrow().len();
+    let err = remodel_to(&store, &env, "claude:ada", "codex", Caller::Owner).unwrap_err();
+    assert_eq!(err.status(), 400, "{err}");
+    assert!(
+        err.to_string()
+            .contains("its permissions differ from what the Owner confirmed"),
+        "{err}"
+    );
+    assert_source_kept(&store, &fake, launches, "claude:ada");
+}
+
+/// A record written by the Hub of #695 before this field stores the Owner's confirmation as a
+/// flag without the confirmed definition. Such a confirmation cannot be compared, so it
+/// authorizes no target preset that needs confirmation: the remodel is refused before teardown
+/// and says why. A preset that needs no confirmation still follows. The definition serializes
+/// as its four fields and is absent when nothing was confirmed.
+#[test]
+fn a_record_with_only_the_confirmation_flag_does_not_follow_to_full_access() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(true);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    let full = catalog_preset("claude", "full-access");
+    spin_up(
+        &store,
+        &env,
+        &preset_req("ada", "claude", &full),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let record = find_hosted_session(&store, &["claude:ada"])
+        .unwrap()
+        .unwrap();
+    let mut json = serde_json::to_value(&record).unwrap();
+    assert_eq!(
+        json["confirmed_permission"],
+        serde_json::json!({
+            "posture": "bypass",
+            "sandbox": "off",
+            "rules": null,
+            "unenforced_defaults": "refuse",
+        }),
+        "{json}"
+    );
+    assert_eq!(json["permission_preset_confirmed"], true, "{json}");
+    json.as_object_mut().unwrap().remove("confirmed_permission");
+    let older: HostedSessionRecord = serde_json::from_value(json).unwrap();
+    assert!(older.permission_preset_confirmed);
+    assert_eq!(older.confirmed_permission, None);
+    persist_hosted_session(&store, &older, "owner").unwrap();
+
+    let launches = fake.launches.borrow().len();
+    for caller in [Caller::Owner, Caller::Peer] {
+        let err = remodel_to(&store, &env, "claude:ada", "codex", caller).unwrap_err();
+        assert_eq!(err.status(), 400, "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("needs confirmation"), "{msg}");
+        assert!(
+            msg.contains("keeps the Owner's confirmation but not the permission it confirmed"),
+            "{msg}"
+        );
+    }
+    assert_source_kept(&store, &fake, launches, "claude:ada");
+
+    // A preset that needs no confirmation follows without a stored definition.
+    spin_up(
+        &store,
+        &env,
+        &preset_req("bea", "claude", &catalog_preset("claude", "workspace")),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let bea = find_hosted_session(&store, &["claude:bea"])
+        .unwrap()
+        .unwrap();
+    assert!(!bea.permission_preset_confirmed);
+    assert_eq!(bea.confirmed_permission, None);
+    assert!(
+        serde_json::to_value(&bea)
+            .unwrap()
+            .get("confirmed_permission")
+            .is_none()
+    );
+    remodel_to(&store, &env, "claude:bea", "codex", Caller::Peer).unwrap();
+}

@@ -624,22 +624,53 @@ fn muse_preset(id: &str) -> fl_core::vendor_adapter::PermissionPreset {
         .unwrap_or_else(|| panic!("muse offers no `{id}`"))
 }
 
+/// How the stored confirmation or the target catalog differs in a balance switch case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Case {
+    /// The record as spin-up wrote it, and the built-in target catalog.
+    AsSpunUp,
+    /// The record without the Owner's confirmation.
+    Unconfirmed,
+    /// The record with the confirmation flag but without the confirmed definition, as the Hub
+    /// of #695 wrote it before `confirmed_permission`.
+    FlagOnly,
+    /// The Hub's cached Muse catalog defines `full-access` differently (the vendor's sandbox).
+    ChangedTarget,
+}
+
 /// A balance switch by a Peer holding an Owner warrant moves an agent spun up with a catalog
 /// preset onto the target vendor's preset of the same id (review of #695): the default
 /// `workspace`, which Muse cannot launch as Claude's catalog resolves it, and `full-access`,
-/// which the Owner confirmed at spin-up. A stored full-access preset without that confirmation
-/// is not switched: the precheck refuses it (400), so the Peer reaches no preset that needs
-/// confirmation the Owner did not give.
+/// which the Owner confirmed at spin-up and whose built-in definition is the same on Muse.
+/// A `full-access` agent is not switched (the precheck refuses it, 400, before teardown) when
+/// the record has no confirmation, when it has only the older confirmation flag without the
+/// confirmed definition, or when the target's `full-access` defines another permission than
+/// the one the Owner confirmed (review of #700): the Peer reaches no permission that needs
+/// confirmation the Owner did not confirm.
 #[test]
 fn a_warrant_holding_peer_switches_a_preset_agent_by_preset_id() {
     use fl_core::permissions::LaunchPermission;
     let _catalogs = Catalogs::install();
-    for (id, confirmed, moves) in [
-        ("workspace", false, true),
-        ("full-access", true, true),
-        ("full-access", false, false),
+    for (id, case, refusal) in [
+        ("workspace", Case::AsSpunUp, None),
+        ("full-access", Case::AsSpunUp, None),
+        (
+            "full-access",
+            Case::Unconfirmed,
+            Some("the Owner did not confirm it"),
+        ),
+        (
+            "full-access",
+            Case::FlagOnly,
+            Some("keeps the Owner's confirmation but not the permission it confirmed"),
+        ),
+        (
+            "full-access",
+            Case::ChangedTarget,
+            Some("its permissions differ from what the Owner confirmed"),
+        ),
     ] {
-        let what = format!("{id} (confirmed {confirmed})");
+        let what = format!("{id} ({case:?})");
         let tmp = TempDir::new().unwrap();
         let state = hub(&tmp);
         let (status, v) = post(
@@ -661,27 +692,55 @@ fn a_warrant_holding_peer_switches_a_preset_agent_by_preset_id() {
             .into_iter()
             .find(|r| r.persona == "ada")
             .unwrap();
+        let confirmed = (id == "full-access").then(|| {
+            lifecycle::ConfirmedPermission::of(
+                &crate::vendors_api::built_in_catalog("claude")
+                    .unwrap()
+                    .permission_presets
+                    .into_iter()
+                    .find(|p| p.id == id)
+                    .unwrap(),
+            )
+        });
         assert_eq!(ada.permission_preset.as_deref(), Some(id), "{what}");
         assert_eq!(
             ada.permission_preset_confirmed,
-            id == "full-access",
+            confirmed.is_some(),
             "{what}"
         );
-        if !confirmed {
-            ada.permission_preset_confirmed = false;
-            lifecycle::persist_hosted_session(&*state.open_store().unwrap(), &ada, "test").unwrap();
+        assert_eq!(ada.confirmed_permission, confirmed, "{what}");
+        match case {
+            Case::AsSpunUp => {}
+            Case::Unconfirmed => {
+                ada.permission_preset_confirmed = false;
+                ada.confirmed_permission = None;
+            }
+            Case::FlagOnly => ada.confirmed_permission = None,
+            Case::ChangedTarget => {
+                let mut muse = crate::vendors_api::built_in_catalog("muse").unwrap();
+                for preset in &mut muse.permission_presets {
+                    if preset.id == id {
+                        preset.sandbox = fl_core::permissions::SandboxChoice::VendorDefault;
+                    }
+                }
+                state
+                    .vendor_catalogs
+                    .seed("muse", muse, crate::vendors_api::At::now());
+            }
         }
+        lifecycle::persist_hosted_session(&*state.open_store().unwrap(), &ada, "test").unwrap();
 
         let grant = issue(&state, "felicity", "watch.balance.apply", false);
         let body = json!({ "warrant": grant["grant_id"] });
         let (status, out) = call(&state, "POST", APPLY, PEER, Some("felicity"), Some(&body));
         assert_eq!(status, 200, "{what}: {out}");
-        if !moves {
+        if let Some(refusal) = refusal {
             assert_eq!(out["results"], json!([]), "{what}: {out}");
             let skip = skipped(&out["plan"], "claude:ada");
             assert_eq!(skip["reason"], "not_remodelable", "{what}: {skip}");
             let detail = skip["detail"].as_str().unwrap();
             assert!(detail.contains("needs confirmation"), "{what}: {detail}");
+            assert!(detail.contains(refusal), "{what}: {detail}");
             assert!(detail.contains("(400)"), "{what}: {detail}");
             assert_eq!(live(&state), vec!["claude:ada", "codex:bo"], "{what}");
             continue;
@@ -700,7 +759,12 @@ fn a_warrant_holding_peer_switches_a_preset_agent_by_preset_id() {
             "{what}"
         );
         assert_eq!(moved.permission_preset.as_deref(), Some(id), "{what}");
-        assert_eq!(moved.permission_preset_confirmed, confirmed, "{what}");
+        assert_eq!(
+            moved.permission_preset_confirmed,
+            confirmed.is_some(),
+            "{what}"
+        );
+        assert_eq!(moved.confirmed_permission, confirmed, "{what}");
     }
 }
 

@@ -2192,6 +2192,7 @@ fn a_failed_remodel_refreshes_tombstones_when_it_undoes_the_new_record() {
         launch_permission: None,
         permission_preset: None,
         permission_preset_confirmed: false,
+        confirmed_permission: None,
         node_id: DEFAULT_NODE_ID.into(),
         hosted: true,
         status: STATUS_DECOMMISSIONED.into(),

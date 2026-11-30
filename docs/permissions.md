@@ -356,12 +356,27 @@ remodel is refused (400) with an error that names the id and the target vendor, 
 session stops. The Hub never selects a different preset. A balance plan skips that switch
 (`not_remodelable`).
 
-A preset that needs confirmation on the target (`full-access`) follows only when the Owner
-confirmed it at spin-up. The record then has `permission_preset_confirmed: true`. Only the Owner
-can send `confirm_permission_preset`, so a balance switch by a Peer with a warrant cannot get a
-preset that needs confirmation unless the Owner confirmed it for that agent. When the target
-preset needs confirmation and the spin-up did not confirm it, the remodel is refused (400) for
-every caller, also the Owner. Following a preset never confirms it.
+A preset that needs confirmation on the target (`full-access`) follows only when the target
+preset defines the permission that the Owner confirmed at spin-up. When the Owner confirms a
+preset that needs confirmation, the record stores `permission_preset_confirmed: true` and the
+confirmed preset's definition (`confirmed_permission`: its `posture`, `sandbox`, `rules` and
+`unenforced_defaults`). The id alone authorizes nothing, because the same id can define a
+different permission on another vendor or in a later catalog. When the target preset's
+definition is not equal to the stored one, the remodel is refused (400) before the old session
+stops, with an error that names the id and the target vendor and says that its permissions
+differ from what the Owner confirmed. The built-in `full-access` (posture `bypass`, sandbox off,
+the vendor's default rules, unenforced defaults refused) is the same on every vendor, so it
+follows. Every move carries the definition from the original spin-up unchanged, so each move of
+a chain is compared with what the Owner confirmed, not with the previous vendor's preset.
+
+Only the Owner can send `confirm_permission_preset`, so a balance switch by a Peer with a
+warrant cannot get a permission that needs confirmation unless the Owner confirmed it for that
+agent. When the target preset needs confirmation and the spin-up did not confirm it, the
+remodel is refused (400) for every caller, also the Owner. A record that has
+`permission_preset_confirmed: true` but no `confirmed_permission` (written before that field)
+is refused in the same way, and the error says that the confirmation cannot be compared. A
+target preset that needs no confirmation follows without a stored confirmation. Following a
+preset never confirms it.
 
 A record without a preset id keeps the earlier behaviour: the remodel compiles the stored
 permission for the new vendor, and fails before the old session stops when that vendor refuses
@@ -378,10 +393,13 @@ workspace preset relaunches with the legacy `--disable-sandbox` of posture `auto
 roll the Hub back, stop or respawn with a posture alone every agent that was spun up with a
 `permission_preset` or `permission_policy` (its record shows `launch_permission`).
 
-A Hub older than the preset id ignores `permission_preset` and `permission_preset_confirmed`. It
-compiles the stored permission on a remodel to another vendor, so a remodel of a `workspace`
-agent to Codex, Muse or Antigravity is refused again. It keeps the id on a posture change. A
-newer Hub then follows the preset by id and does not keep that posture change.
+A Hub older than the preset id ignores `permission_preset`, `permission_preset_confirmed` and
+`confirmed_permission`. It compiles the stored permission on a remodel to another vendor, so a
+remodel of a `workspace` agent to Codex, Muse or Antigravity is refused again. When it writes a
+session record again (for example on a restart, a respawn or a posture change), it drops the
+preset id and the confirmation from that record. After you upgrade the Hub again, those records
+have no preset id, so a remodel uses the earlier behaviour with the stored resolved permission
+(see above). Records that the older Hub did not write again keep the preset id.
 
 ## What this does not do
 

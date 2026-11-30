@@ -696,6 +696,7 @@ fn stored_record(session_id: &str) -> HostedSessionRecord {
         launch_permission: None,
         permission_preset: None,
         permission_preset_confirmed: false,
+        confirmed_permission: None,
         node_id: DEFAULT_NODE_ID.into(),
         hosted: true,
         status: STATUS_RUNNING.into(),
