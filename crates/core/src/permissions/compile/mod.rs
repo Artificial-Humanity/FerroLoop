@@ -16,6 +16,7 @@
 mod antigravity;
 mod claude;
 mod codex;
+pub use codex::CODEX_HOSTED_WRITABLE_ROOTS_NOTE;
 mod grok;
 mod muse;
 

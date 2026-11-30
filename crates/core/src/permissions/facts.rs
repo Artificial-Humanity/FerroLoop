@@ -191,6 +191,14 @@ pub struct VendorFacts {
     /// Grok only: a verified `--sandbox` profile id used for `SandboxChoice::VendorDefault`.
     #[serde(default)]
     pub sandbox_profile: Option<String>,
+    /// Codex only: the launch is a `codex --remote` client of a shared `codex app-server`
+    /// (hosted Codex), not a process with its own sandbox configuration. The server owns the
+    /// settings it refuses to take from a client: Codex 0.172.0 refuses a
+    /// `sandbox_workspace_write.writable_roots` override with `--remote`, so
+    /// [`super::compile_launch`] refuses a launch that needs explicit writable roots. Set by the
+    /// launcher that adds `--remote`; `false` (absent in JSON) is a local process.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_app_server: bool,
 }
 
 pub(crate) const MAX_EXACT_COMMANDS: usize = 1024;
@@ -214,12 +222,19 @@ impl VendorFacts {
             exact_commands: Vec::new(),
             muse_profiles: Vec::new(),
             sandbox_profile: None,
+            remote_app_server: false,
         }
     }
 
     /// Adds one proven fact.
     pub fn with(mut self, fact: ProvenFact) -> Self {
         self.capabilities_proven.insert(fact);
+        self
+    }
+
+    /// The same facts with [`Self::remote_app_server`] set to `remote`.
+    pub fn with_remote_app_server(mut self, remote: bool) -> Self {
+        self.remote_app_server = remote;
         self
     }
 

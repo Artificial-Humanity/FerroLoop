@@ -27,9 +27,10 @@ mod session;
 pub use adapter::Adapter;
 pub use catalog::{
     AdapterDescriptor, Catalog, CatalogContext, CatalogError, CatalogRegistry, CatalogSource,
-    ColourToken, EffortOption, MAX_EFFORTS_PER_MODEL, MAX_ID_BYTES, MAX_JSON_SAFE_INTEGER,
-    MAX_LABEL_BYTES, MAX_MODELS, MAX_PERMISSION_PRESETS, MAX_SELECTABLE_WINDOWS, ModelOption,
-    PermissionModeOption, PermissionPreset, Provenance, VendorCatalog,
+    ColourToken, EffortOption, MAX_DESCRIPTION_BYTES, MAX_EFFORTS_PER_MODEL, MAX_ID_BYTES,
+    MAX_JSON_SAFE_INTEGER, MAX_LABEL_BYTES, MAX_MODELS, MAX_PERMISSION_PRESETS,
+    MAX_SELECTABLE_WINDOWS, ModelOption, PermissionModeOption, PermissionPreset, Provenance,
+    VendorCatalog,
 };
 pub use doctor::{
     Doctor, VendorCliVersionProbe, VendorDoctorContext, VendorDoctorFacts, VendorInstalledVersion,
