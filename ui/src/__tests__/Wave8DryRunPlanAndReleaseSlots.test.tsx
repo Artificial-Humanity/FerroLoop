@@ -3,10 +3,9 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AgentSettingsModal,
-  UNIVERSAL_PERMISSION_CAPABILITIES as ReExportedCapabilities,
   buildCanonicalPermissionPolicy as ReExportedBuildPolicy,
-  canonicalDefaultEffect as ReExportedDefaultEffect,
   compileUniversalPermissions as ReExportedCompile,
+  permissionModeRules as ReExportedModeRules,
   resolvePermissionChangeClass as ReExportedChangeClass,
   resolveVendorPermissionPreview as ReExportedVendorPreview,
 } from "../components/AgentSettingsModal";
@@ -20,15 +19,25 @@ import {
   computeDryRunInstallPlan,
 } from "../components/SettingsModal";
 import {
-  DEFAULT_RULE_PRESET_MATRICES,
   SpinUpAgentModal,
-  UNIVERSAL_PERMISSION_CAPABILITIES,
   buildCanonicalPermissionPolicy,
-  canonicalDefaultEffect,
   compileUniversalPermissions,
+  permissionModeRules,
   resolvePermissionChangeClass,
   resolveVendorPermissionPreview,
+  ruleSetFor,
 } from "../components/SpinUpAgentModal";
+import type { RulePreset } from "../types/api";
+import { goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
+
+/** The compile input of a served rule set, as the dialogs build it. */
+function served(preset: RulePreset) {
+  const ruleSets = goldenRuleSets();
+  return {
+    capabilities: ruleSets.capabilities,
+    matrix: ruleSetFor(ruleSets, preset)!.effects,
+  };
+}
 import {
   DEFAULT_PENDING_PERMISSION_PROMPTS,
   TriageQueuePane,
@@ -134,29 +143,19 @@ describe("Wave 8 Item 2 (Issue #205 Phase C): Versioned releases/<ver>+<sha12>/ 
 });
 
 describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Model, Compile Receipt & Channel-Honest Remote Resolution", () => {
-  it("renders separated Posture, Sandbox, and Rule Preset controls, Compile Receipt, and keyed Change Classes in SpinUpAgentModal and AgentSettingsModal", () => {
-    expect(ReExportedCapabilities).toEqual(UNIVERSAL_PERMISSION_CAPABILITIES);
+  it("renders separated Posture, Sandbox, and Rule Preset controls, Compile Receipt, and keyed Change Classes in SpinUpAgentModal and AgentSettingsModal", async () => {
+    stubGoldenRuleSets();
+    expect(ReExportedModeRules).toBe(permissionModeRules);
     expect(ReExportedVendorPreview).toBe(resolveVendorPermissionPreview);
     expect(ReExportedCompile).toBe(compileUniversalPermissions);
     expect(ReExportedChangeClass).toBe(resolvePermissionChangeClass);
-    expect(UNIVERSAL_PERMISSION_CAPABILITIES).toEqual([
-      "fs_read_workspace",
-      "fs_read_external",
-      "fs_write_workspace",
-      "fs_write_external",
-      "fs_write_protected",
-      "shell_exec",
-      "network_web",
-      "mcp_tool_call",
-    ]);
 
     // 1. Verify 5-vendor compile receipts & separation of posture vs sandbox
-    const codexBypassKeepSandbox = compileUniversalPermissions(
-      "codex",
-      "bypass",
-      "vendor-default",
-      DEFAULT_RULE_PRESET_MATRICES.workspace,
-    );
+    const codexBypassKeepSandbox = compileUniversalPermissions("codex", {
+      posture: "bypass",
+      sandbox: "vendor-default",
+      ...served("workspace"),
+    });
     expect(codexBypassKeepSandbox.nativeFlagsOrConfig).toContain(
       "--ask-for-approval never --sandbox workspace-write",
     );
@@ -164,12 +163,12 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
       "posture=bypass skips rule evaluation",
     );
 
-    const agyReceipt = compileUniversalPermissions(
-      "antigravity",
-      "ask",
-      "vendor-default",
-      DEFAULT_RULE_PRESET_MATRICES["workspace-web"],
-    );
+    const agyReceipt = compileUniversalPermissions("antigravity", {
+      posture: "ask",
+      sandbox: "vendor-default",
+      ...served("workspace-web"),
+      matrix: { ...served("workspace-web").matrix, fs_read_external: "allow" },
+    });
     expect(agyReceipt.downgrades.join(" ")).toContain(
       "exact-string command(...)",
     );
@@ -177,12 +176,11 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
       "allowNonWorkspaceAccess",
     );
 
-    const museReceipt = compileUniversalPermissions(
-      "muse",
-      "ask",
-      "vendor-default",
-      DEFAULT_RULE_PRESET_MATRICES["read-only"],
-    );
+    const museReceipt = compileUniversalPermissions("muse", {
+      posture: "ask",
+      sandbox: "vendor-default",
+      ...served("read-only"),
+    });
     expect(museReceipt.downgrades.join(" ")).toContain(
       "Muse proxy-only sandbox network mode",
     );
@@ -223,6 +221,7 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
 
     render(<SpinUpAgentModal isOpen={true} onClose={() => {}} />);
 
+    expect(await screen.findByTestId("spin-up-compile-receipt")).toBeTruthy();
     expect(screen.getByTestId("spin-up-permissions-section")).toBeTruthy();
     expect(
       (screen.getByTestId("spin-up-posture-select") as HTMLSelectElement).value,
@@ -239,7 +238,7 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
       screen.getByTestId("spin-up-compile-emulation").textContent,
     ).toContain("Edit(.claude/**)");
 
-    for (const cap of UNIVERSAL_PERMISSION_CAPABILITIES) {
+    for (const { id: cap } of goldenRuleSets().capabilities) {
       expect(screen.getByTestId(`spin-up-perm-cap-${cap}`)).toBeTruthy();
       expect(screen.getByTestId(`spin-up-perm-select-${cap}`)).toBeTruthy();
     }
@@ -284,6 +283,7 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
       />,
     );
 
+    expect(await screen.findByTestId("agent-compile-receipt")).toBeTruthy();
     expect(screen.getByTestId("agent-permissions-section")).toBeTruthy();
     expect(
       screen.getByTestId("agent-change-class-posture").textContent,
@@ -358,33 +358,27 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
 
   it("builds canonical PermissionPolicy v1 wire objects matching crates/core/src/permissions/{policy,plan}.rs", () => {
     expect(ReExportedBuildPolicy).toBe(buildCanonicalPermissionPolicy);
-    expect(ReExportedDefaultEffect).toBe(canonicalDefaultEffect);
     expect(ReExportedChatPrompts).toBe(DEFAULT_PENDING_PERMISSION_PROMPTS);
 
-    expect(canonicalDefaultEffect("fs_write_protected")).toBe("deny");
-    expect(canonicalDefaultEffect("shell_exec")).toBe("ask");
-
-    const policy = buildCanonicalPermissionPolicy(
-      "ask",
-      "vendor-default",
-      DEFAULT_RULE_PRESET_MATRICES.workspace,
-      {
-        requireFsEnforcement: true,
-        unenforcedDefaults: "acknowledge",
-        patternRules: [
-          {
-            capability: "shell_exec",
-            effect: "allow",
-            pattern: { kind: "argv_prefix", argv: ["git", "status"] },
-          },
-          {
-            capability: "fs_write_protected",
-            effect: "deny",
-            pattern: { kind: "path_class", class: "git" },
-          },
-        ],
-      },
-    );
+    const policy = buildCanonicalPermissionPolicy({
+      posture: "ask",
+      sandbox: "vendor-default",
+      ...served("workspace"),
+      requireFsEnforcement: true,
+      unenforcedDefaults: "acknowledge",
+      patternRules: [
+        {
+          capability: "shell_exec",
+          effect: "allow",
+          pattern: { kind: "argv_prefix", argv: ["git", "status"] },
+        },
+        {
+          capability: "fs_write_protected",
+          effect: "deny",
+          pattern: { kind: "path_class", class: "git" },
+        },
+      ],
+    });
 
     expect(Object.keys(policy).sort()).toEqual([
       "posture",
@@ -412,35 +406,36 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
         effect: "allow",
         pattern: { kind: "argv_prefix", argv: ["git", "status"] },
       },
-      { capability: "mcp_tool_call", effect: "allow" },
+      { capability: "network_web", effect: "deny" },
     ]);
 
     // Under bypass, deny/ask rules and require_fs_enforcement are normalized out to satisfy policy.rs validation
-    const bypassPolicy = buildCanonicalPermissionPolicy(
-      "bypass",
-      "vendor-default",
-      DEFAULT_RULE_PRESET_MATRICES["read-only"],
-      { requireFsEnforcement: true },
-    );
+    const bypassPolicy = buildCanonicalPermissionPolicy({
+      posture: "bypass",
+      sandbox: "vendor-default",
+      ...served("read-only"),
+      requireFsEnforcement: true,
+    });
     expect(bypassPolicy.require_fs_enforcement).toBe(false);
     expect(bypassPolicy.rules.every((r) => r.effect === "allow")).toBe(true);
 
     // Under sandbox=off, require_fs_enforcement is false and compileReceipt reports refusal if requested
-    const sandboxOffReceipt = compileUniversalPermissions(
-      "claude",
-      "ask",
-      "off",
-      DEFAULT_RULE_PRESET_MATRICES.workspace,
-      { requireFsEnforcement: true },
-    );
+    const sandboxOffReceipt = compileUniversalPermissions("claude", {
+      posture: "ask",
+      sandbox: "off",
+      ...served("workspace"),
+      requireFsEnforcement: true,
+    });
     expect(sandboxOffReceipt.policy.require_fs_enforcement).toBe(false);
     expect(sandboxOffReceipt.refused.join(" ")).toContain(
       "require_fs_enforcement=true requires sandbox=vendor-default",
     );
   });
 
-  it("renders canonical policy controls in SpinUpAgentModal and AgentSettingsModal and live permission approval cards in ChatPane", () => {
+  it("renders canonical policy controls in SpinUpAgentModal and AgentSettingsModal and live permission approval cards in ChatPane", async () => {
+    stubGoldenRuleSets();
     render(<SpinUpAgentModal isOpen={true} onClose={() => {}} />);
+    await screen.findByTestId("spin-up-compile-receipt");
 
     const spinUpFsCheckbox = screen.getByTestId(
       "spin-up-require-fs-enforcement-checkbox",
@@ -488,6 +483,7 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
       />,
     );
     fireEvent.click(screen.getByTestId("agent-settings-tab-permissions"));
+    await screen.findByTestId("agent-compile-receipt");
 
     const agentFsCheckbox = screen.getByTestId(
       "agent-require-fs-enforcement-checkbox",

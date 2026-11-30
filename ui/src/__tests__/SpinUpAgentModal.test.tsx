@@ -20,6 +20,7 @@ import type {
   SpinUpSessionResponse,
 } from "../types/api";
 import { TEST_PROJECTS } from "./fixtures/testAgents";
+import { stubGoldenRuleSets } from "./fixtures/ruleSets";
 
 describe("SpinUpAgentModal", () => {
   it("renders all required inputs with defaults and submits spinUpSession payload", async () => {
@@ -771,6 +772,8 @@ describe("SpinUpAgentModal", () => {
       },
     );
     const onClose = vi.fn();
+    // Bypass is offered only with the Hub's rule sets, so that it is sent as a policy.
+    const ruleSetsStub = stubGoldenRuleSets();
 
     const { rerender, unmount } = render(
       <SpinUpAgentModal
@@ -795,6 +798,7 @@ describe("SpinUpAgentModal", () => {
     ]);
 
     // Explicitly choose bypass and verify reopening resets back to auto
+    await screen.findByTestId("spin-up-compile-receipt");
     fireEvent.change(postureSelect, { target: { value: "bypass" } });
     expect(postureSelect.value).toBe("bypass");
 
@@ -839,7 +843,8 @@ describe("SpinUpAgentModal", () => {
     );
     expect(onClose).not.toHaveBeenCalled();
 
-    // Explicit bypass selection submits posture: "bypass"
+    // Explicit bypass selection submits posture: "bypass", as a policy the Hub gates
+    await screen.findByTestId("spin-up-compile-receipt");
     fireEvent.change(reopenedPostureSelect, {
       target: { value: "bypass" },
     });
@@ -851,11 +856,13 @@ describe("SpinUpAgentModal", () => {
           persona: "felix",
           vendor: "antigravity",
           posture: "bypass",
+          permission_policy: expect.objectContaining({ posture: "bypass" }),
         }),
       );
     });
     expect(onClose).toHaveBeenCalledTimes(1);
 
+    ruleSetsStub.mockRestore();
     unmount();
   });
 

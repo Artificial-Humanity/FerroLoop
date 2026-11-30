@@ -107,7 +107,56 @@ and Muse when the plan needs a writable sandbox or profile, until the policy ack
 | `workspace-web` | `ask` | allow workspace reads and writes; allow the web |
 | `custom` | `ask` | none |
 
-Every preset uses `sandbox: vendor-default`. `Preset::policy()` builds each one.
+Every preset uses `sandbox: vendor-default`. `Preset::policy()` builds each one, and it is the
+only definition of the rule sets: FerroDeck keeps no copy.
+
+`GET /api/v1/permissions/rule-sets` serves them, derived from `Preset::policy()`. Any
+authenticated caller may read it, as for `GET /api/v1/vendors`.
+
+```json
+{"capabilities":[{"default":"ask","id":"fs_read_workspace"}, ...,
+                 {"default":"deny","id":"fs_write_protected"}, ...],
+ "rule_sets":[{"effects":{"fs_read_external":"ask","fs_read_workspace":"allow",
+                          "fs_write_workspace":"deny","network_web":"deny", ...},
+               "id":"read-only","pattern_rules":[]}, ...]}
+```
+
+* `capabilities`: every capability in wire order, with its canonical default.
+* `rule_sets`: the presets in display order. `effects` holds every capability's effect: the
+  preset's whole-capability rule, or the canonical default. `pattern_rules` holds the rules
+  with a pattern, as a policy serializes them (no preset has one today). The preset's policy is
+  the `effects` that differ from the default, as whole-capability rules, then `pattern_rules`.
+  The posture and sandbox are not served: a launch takes them from the catalog preset or the
+  request.
+
+FerroDeck's spin-up and agent settings rule controls read this endpoint. While it loads, after
+it fails, when its answer is malformed, or when it does not serve the selected preset,
+FerroDeck has no rule sets: the controls are disabled and a spin-up sends the posture alone,
+never a policy. Neither the spin-up nor the agent settings then offer the `bypass` posture: the
+Hub checks Owner authority on a bypass policy, not on the plain posture (#684).
+
+FerroDeck reads the answer as untrusted input (`ui/src/api/ruleSets.ts`). It rejects the whole
+answer, and so has no rule sets, when:
+
+* a value has the wrong type;
+* `capabilities` is empty, does not list every capability FerroDeck knows, lists an id twice, or
+  has an id that is not a capability wire id (`[a-z][a-z0-9_]*`; never `constructor` or
+  `prototype`), or no capability has a default FerroDeck can read;
+* `rule_sets` is empty, lists an id twice, or has a rule set without an effect for every listed
+  capability, or no rule set is one FerroDeck can use;
+* a list or a string is over its limit: 64 capabilities, 32 rule sets, 256 pattern rules in a
+  rule set (`MAX_RULES`), 128 bytes for an id, a default or an effect (`MAX_ID_BYTES`, as for the
+  vendor catalog), 512 bytes for a glob, domain, or MCP server or tool name
+  (`MAX_PATTERN_BYTES`), and 32 argv tokens of at most 256 bytes each (`MAX_ARGV_TOKENS`,
+  `MAX_TOKEN_BYTES`).
+
+What a newer Hub can add is not fatal. FerroDeck keeps a capability it does not know as a plain
+id and sends its served effect back. It leaves out a capability whose default it cannot read,
+and every rule set that changes that capability. It leaves out a rule set with an id it does not
+know, with an effect it does not know, or with a pattern rule it cannot read: it never shows or
+sends part of a rule set. The number of rule sets is not fixed. Before
+#667 FerroDeck had its own matrices, which differed in nine places (for example, `workspace`
+asked for the web and allowed MCP tools); the served values are the Rust ones.
 
 ## The compile contract
 

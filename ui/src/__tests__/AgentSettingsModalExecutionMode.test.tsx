@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, onTestFinished, vi } from "vitest";
 import { render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import {
@@ -6,6 +6,7 @@ import {
   formatExecutionMode,
   type AgentSettingsModalProps,
 } from "../components/AgentSettingsModal";
+import { goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
 import type { HubApiClient } from "../api/client";
 
 function modalProps(overrides: Partial<AgentSettingsModalProps> = {}): AgentSettingsModalProps {
@@ -244,8 +245,11 @@ describe("AgentSettingsModal 3-tab layout, pinned header, scrollable body, and p
     expect(screen.getByTestId("agent-settings-panel-overview").style.display).toBe("none");
   });
 
-  it("Record #119: reflows AgentSettingsModal cleanly on narrow phone viewports without horizontal overflow or clipped selects", () => {
+  it("Record #119: reflows AgentSettingsModal cleanly on narrow phone viewports without horizontal overflow or clipped selects", async () => {
+    onTestFinished(() => ruleSets.mockRestore());
+    const ruleSets = stubGoldenRuleSets();
     render(<AgentSettingsModal {...modalProps({ initialTab: "permissions" })} />);
+    await screen.findByTestId("agent-compile-receipt");
 
     const modal = screen.getByTestId("agent-settings-modal");
     expect(modal.style.minWidth).toBe("0");
@@ -281,5 +285,77 @@ describe("AgentSettingsModal 3-tab layout, pinned header, scrollable body, and p
     expect(postureTiers.style.gridTemplateColumns).toBe(
       "repeat(auto-fit, minmax(140px, 1fr))",
     );
+  });
+});
+
+describe("AgentSettingsModal rule sets (#667)", () => {
+  it("reports a served answer without the selected rule set as an error, not as loading", async () => {
+    const served = goldenRuleSets();
+    const getRuleSets = vi.fn(async () => ({
+      ...served,
+      rule_sets: served.rule_sets.filter((set) => set.id !== "workspace"),
+    }));
+    render(
+      <AgentSettingsModal
+        {...modalProps({
+          initialTab: "permissions",
+          apiClient: { getRuleSets } as unknown as HubApiClient,
+        })}
+      />,
+    );
+    const status = await screen.findByText(/the Hub does not offer the workspace rule set/);
+    expect(status).toHaveTextContent(
+      "Rule sets unavailable (the Hub does not offer the workspace rule set).",
+    );
+    expect(screen.getByTestId("agent-rule-sets-status")).not.toHaveTextContent("Loading");
+    expect(screen.queryByTestId("agent-compile-receipt")).toBeNull();
+    expect(screen.getByTestId("agent-rule-preset-select")).toBeDisabled();
+    expect(screen.getByTestId("agent-save-permissions-btn")).toBeDisabled();
+  });
+});
+
+describe("AgentSettingsModal bypass needs the rule sets, as in spin-up (#687)", () => {
+  /** The posture options by value. */
+  function postureOptions(): Record<string, HTMLOptionElement> {
+    const select = screen.getByTestId("agent-posture-select") as HTMLSelectElement;
+    return Object.fromEntries(Array.from(select.options).map((o) => [o.value, o]));
+  }
+
+  it("does not offer bypass while the rule sets load or after they fail", async () => {
+    let fail!: (err: Error) => void;
+    const getRuleSets = vi.fn(() => new Promise((_res, rej) => (fail = rej)));
+    render(
+      <AgentSettingsModal
+        {...modalProps({
+          initialTab: "permissions",
+          apiClient: { getRuleSets } as unknown as HubApiClient,
+        })}
+      />,
+    );
+    expect(postureOptions().bypass.disabled).toBe(true);
+    await waitFor(() => expect(getRuleSets).toHaveBeenCalledTimes(1));
+    expect(postureOptions().bypass.disabled).toBe(true);
+    fail(new Error("Hub is down"));
+    expect(await screen.findByText(/Rule sets unavailable \(Hub is down\)/)).toBeInTheDocument();
+    const options = postureOptions();
+    expect(options.bypass.disabled).toBe(true);
+    for (const value of ["ask", "accept-edits", "auto", "plan"]) {
+      expect(options[value].disabled, value).toBe(false);
+    }
+    expect(screen.getByTestId("agent-save-permissions-btn")).toBeDisabled();
+  });
+
+  it("offers bypass once the rule sets load", async () => {
+    const getRuleSets = vi.fn(async () => goldenRuleSets());
+    render(
+      <AgentSettingsModal
+        {...modalProps({
+          initialTab: "permissions",
+          apiClient: { getRuleSets } as unknown as HubApiClient,
+        })}
+      />,
+    );
+    await screen.findByTestId("agent-compile-receipt");
+    expect(postureOptions().bypass.disabled).toBe(false);
   });
 });

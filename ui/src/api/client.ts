@@ -75,6 +75,7 @@ import {
   type StateSearchResponse,
   type UpsertStateEntryInput,
   type VendorCatalogResponse,
+  type RuleSetsResponse,
   type VendorSummary,
   type WireAckRequest,
   type WireAckResponse,
@@ -119,6 +120,7 @@ import {
 } from "../types/api";
 import { canAttachTokenTo, isSafeLinkUrl } from "../lib/safeUrl";
 import { canonicalVendorId, parseVendorCatalogResponse, parseVendorsResponse } from "./vendors";
+import { parseRuleSetsResponse } from "./ruleSets";
 import { getActiveTimeZone, normalizeTimeZone } from "../lib/datetime";
 
 function isAutoApproval(val: unknown): val is AutoApproval {
@@ -1120,6 +1122,15 @@ export class HubApiClient {
    */
   public async getVendors(): Promise<VendorSummary[]> {
     return parseVendorsResponse(await this.request<unknown>("/api/v1/vendors")).vendors;
+  }
+
+  /**
+   * The rule presets (`GET /api/v1/permissions/rule-sets`, #667): every capability with its
+   * canonical default, and each preset's effect per capability and pattern rules. The Hub
+   * derives them from `Preset::policy()`; FerroDeck keeps no copy.
+   */
+  public async getRuleSets(): Promise<RuleSetsResponse> {
+    return parseRuleSetsResponse(await this.request<unknown>("/api/v1/permissions/rule-sets"));
   }
 
   /**
