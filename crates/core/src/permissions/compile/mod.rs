@@ -455,20 +455,7 @@ impl Cx<'_> {
         unenforced.sort();
         unenforced.dedup();
         let change_classes = self.change_classes();
-        // Respawn matters only for a field this plan actually sets.
-        let carried = |s: ReceiptSubject| {
-            self.receipts
-                .iter()
-                .any(|l| l.subject == s && !l.native.is_empty())
-        };
-        let requires_respawn = change_classes.iter().any(|c| {
-            c.class == ChangeClass::Respawn
-                && carried(match &c.field {
-                    ChangeField::Posture => ReceiptSubject::Posture,
-                    ChangeField::Sandbox => ReceiptSubject::Sandbox,
-                    ChangeField::Rules(cap) => ReceiptSubject::Capability(*cap),
-                })
-        });
+        let requires_respawn = requires_respawn(&change_classes, &self.receipts);
         let plan = CompiledPlan {
             vendor: self.vendor,
             key: ChangeKey {
@@ -515,6 +502,27 @@ impl Cx<'_> {
         }
         v
     }
+}
+
+/// Whether a field the plan actually sets (a receipt line of it carries a native form) has the
+/// `respawn` change class. Respawn matters only for a field the plan sets.
+pub(crate) fn requires_respawn(
+    change_classes: &[ChangeClassEntry],
+    receipts: &[ReceiptLine],
+) -> bool {
+    let carried = |s: ReceiptSubject| {
+        receipts
+            .iter()
+            .any(|l| l.subject == s && !l.native.is_empty())
+    };
+    change_classes.iter().any(|c| {
+        c.class == ChangeClass::Respawn
+            && carried(match &c.field {
+                ChangeField::Posture => ReceiptSubject::Posture,
+                ChangeField::Sandbox => ReceiptSubject::Sandbox,
+                ChangeField::Rules(cap) => ReceiptSubject::Capability(*cap),
+            })
+    })
 }
 
 /// How a capability's rules reach the vendor, as a default change class: a file the vendor

@@ -1941,6 +1941,51 @@ mod tests {
         }
     }
 
+    /// Every preset the catalog offers launches with per-session arguments only
+    /// (`compile_launch` of `LaunchPermission::from_preset`): the launch compiles the same
+    /// rules and receipts the catalog compiled ([`compile_preset`]), and no native file is left
+    /// for anyone to write.
+    #[test]
+    fn offered_presets_launch_with_per_session_arguments() {
+        use fl_core::permissions::{LaunchPermission, compile_launch};
+        let facts = VendorFacts::new(Transport::Pty);
+        for vendor in Vendor::ALL {
+            for preset in default_presets(vendor) {
+                let (catalog, _) =
+                    compile_preset(vendor, preset.posture, preset.sandbox, preset.rules)
+                        .unwrap_or_else(|e| panic!("{vendor:?} {}: {e}", preset.id));
+                let permission =
+                    LaunchPermission::from_preset(&preset, Some(vendor.default_auto_approval()));
+                let launch = compile_launch(vendor, &facts, &permission)
+                    .unwrap_or_else(|e| panic!("{vendor:?} {}: {e}", preset.id));
+                assert!(
+                    launch.plan.config_files.is_empty(),
+                    "{vendor:?} {}",
+                    preset.id
+                );
+                assert_eq!(
+                    launch.plan.receipts, catalog.receipts,
+                    "{vendor:?} {}",
+                    preset.id
+                );
+                assert_eq!(launch.plan.unenforced, catalog.unenforced);
+                // The axes arguments come first and are kept; only converted files are added.
+                assert!(
+                    launch.args().starts_with(&catalog.launch_args),
+                    "{vendor:?} {}: {:?}",
+                    preset.id,
+                    launch.args()
+                );
+                assert_eq!(
+                    launch.args().len() > catalog.launch_args.len(),
+                    !catalog.config_files.is_empty(),
+                    "{vendor:?} {}",
+                    preset.id
+                );
+            }
+        }
+    }
+
     /// A preset whose rule set the compiler refuses is left out, not offered without its rules:
     /// every owner preset that `default_presets` drops fails [`compile_preset`] or falls to the
     /// advanced-only rule, and every one it keeps carries the spec's rule set and the

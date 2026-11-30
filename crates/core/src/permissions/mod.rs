@@ -11,6 +11,7 @@
 
 mod compile;
 mod facts;
+mod launch;
 mod plan;
 mod policy;
 
@@ -22,6 +23,7 @@ pub use facts::{
     ChangeField, MuseProfileFact, ProfileCeiling, ProvenFact, Surface, Transport, Vendor,
     VendorFacts,
 };
+pub use launch::{LaunchCompile, LaunchPermission, compile_launch};
 pub use plan::{
     ChangeClass, ChangeClassEntry, ChangeKey, CompileRefusal, CompiledPlan, ConfigBase,
     ConfigTarget, EvidenceClass, NativeFile, NativeFormat, Origin, ReceiptClass, ReceiptLine,

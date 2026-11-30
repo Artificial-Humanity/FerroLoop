@@ -17617,6 +17617,7 @@ mod tests {
                     env: vec![("AGENT_PERSONA".into(), req.persona.clone())],
                     cwd: req.cwd.clone(),
                     remote_control: req.remote_control,
+                    permission_args: Vec::new(),
                 })
             }
             fn prepare_resume(
@@ -17641,6 +17642,7 @@ mod tests {
                     env: vec![("AGENT_PERSONA".into(), persona)],
                     cwd: req.cwd.clone(),
                     remote_control: req.remote_control,
+                    permission_args: Vec::new(),
                 })
             }
         }
@@ -18031,6 +18033,7 @@ mod tests {
                         env: vec![("CODEX_HOME".into(), "/wrong-adapter-default".into())],
                         cwd: _req.cwd.clone(),
                         remote_control: false,
+                        permission_args: Vec::new(),
                     }),
                 }
             }

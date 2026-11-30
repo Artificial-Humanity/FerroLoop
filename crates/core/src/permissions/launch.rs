@@ -1,0 +1,436 @@
+//! Launch permissions: what a launch asks the compiler for, and the compiled plan in a form a
+//! launch can carry.
+//!
+//! A launch never writes the user's or the project's files: several agents of different roles
+//! share one project directory (design: `docs/superpowers/specs/2026-11-13-role-based-permissions-design.md`
+//! §3.2). [`compile_launch`] compiles the permission and then turns every native file of the
+//! plan into per-session launch arguments:
+//!
+//! * Claude: the settings content becomes one `--settings <json>` argument, merged with any
+//!   `--settings` argument the axes already emit, so the argv holds exactly one.
+//! * Codex: each `config.toml` key becomes a `-c key=value` override, the value in TOML
+//!   spelling. An execpolicy rules file has no per-session form, so the launch is refused.
+//! * Any other native file has no per-session form: the launch is refused.
+//!
+//! A file is never dropped: either it is converted or the launch is refused
+//! ([`CompileRefusal::NoPerSessionForm`]). The returned plan carries no native file.
+//!
+//! Pure, like the compiler: no I/O, and the same inputs give the same bytes.
+
+use super::compile::{compile, compile_axes, requires_respawn};
+use super::facts::{ChangeField, Vendor, VendorFacts};
+use super::plan::{
+    ChangeClass, CompileRefusal, CompiledPlan, ConfigTarget, NativeFile, ReceiptSubject,
+};
+use super::policy::{AutoApproval, Capability, Effect, PermissionPolicy, Posture, SandboxChoice};
+use ferrohost_contracts::PermissionPreset;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// What a launch asks the permission compiler for.
+///
+/// JSON: `{"kind":"axes","posture":"auto"}` (with optional `sandbox` and `auto_approval`), or
+/// `{"kind":"policy", …}` with the fields of a [`PermissionPolicy`] beside the tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LaunchPermission {
+    /// Only the posture and sandbox axes; the vendor's own default rules stand. A request
+    /// with no permission policy (an older client) gets this, with the vendor-default sandbox:
+    /// exactly what [`super::compile_posture`] gives.
+    Axes {
+        posture: Posture,
+        /// Absent in JSON: [`SandboxChoice::VendorDefault`].
+        #[serde(
+            default = "vendor_default_sandbox",
+            skip_serializing_if = "is_vendor_default_sandbox"
+        )]
+        sandbox: SandboxChoice,
+        /// `None`: the vendor's default ([`Vendor::default_auto_approval`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_approval: Option<AutoApproval>,
+    },
+    /// A full permission policy: posture, sandbox, rules and the unenforced-defaults choice.
+    Policy(PermissionPolicy),
+}
+
+fn vendor_default_sandbox() -> SandboxChoice {
+    SandboxChoice::VendorDefault
+}
+
+fn is_vendor_default_sandbox(sandbox: &SandboxChoice) -> bool {
+    *sandbox == SandboxChoice::VendorDefault
+}
+
+impl LaunchPermission {
+    /// The launch permission of a catalog preset, compiled as the catalog compiled it
+    /// (`fl-vendor-adapters` `catalog_common::compile_preset`): a preset with a rule set is a
+    /// [`LaunchPermission::Policy`] of those rules under the preset's posture, sandbox and
+    /// unenforced-defaults choice; a preset with none is [`LaunchPermission::Axes`] with the
+    /// preset's posture and sandbox, so the vendor's default rules stand.
+    pub fn from_preset(preset: &PermissionPreset, auto_approval: Option<AutoApproval>) -> Self {
+        use super::policy::PresetPolicy;
+        match preset.rules {
+            None => LaunchPermission::Axes {
+                posture: preset.posture,
+                sandbox: preset.sandbox,
+                auto_approval,
+            },
+            Some(rules) => {
+                let mut policy = rules.policy();
+                policy.posture = preset.posture;
+                policy.sandbox = preset.sandbox;
+                policy.auto_approval = auto_approval;
+                policy.unenforced_defaults = preset.unenforced_defaults;
+                LaunchPermission::Policy(policy)
+            }
+        }
+    }
+}
+
+/// A compiled launch permission. [`Self::plan`] holds the final per-session arguments in
+/// `launch_args` and never a native file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchCompile {
+    pub plan: CompiledPlan,
+}
+
+impl LaunchCompile {
+    /// The per-session arguments the launch adds to the vendor's argv, in order.
+    pub fn args(&self) -> &[String] {
+        &self.plan.launch_args
+    }
+}
+
+/// Compiles `permission` for a launch of `vendor`, and turns every native file of the plan
+/// into per-session arguments (see the module docs), or refuses.
+///
+/// [`LaunchPermission::Axes`] runs [`compile_axes`]; with the vendor-default sandbox that is
+/// [`super::compile_posture`], the compile every launch runs today. [`LaunchPermission::Policy`]
+/// runs the full [`compile`], after the same axes compile as a gate: a posture that a launch
+/// cannot start (for example Codex `ask`, which the interactive CLI no longer accepts) is
+/// refused here as it is for an axes launch, although the full compiler accepts it. The gate
+/// does not see rules, so a Codex policy whose shell `ask` rule tightens the approval policy to
+/// `untrusted` is refused after the full compile. A policy launch's rule fields change by
+/// respawn, except Codex shell rules, which have no per-session form.
+pub fn compile_launch(
+    vendor: Vendor,
+    facts: &VendorFacts,
+    permission: &LaunchPermission,
+) -> Result<LaunchCompile, CompileRefusal> {
+    let plan = match permission {
+        LaunchPermission::Axes {
+            posture,
+            sandbox,
+            auto_approval,
+        } => {
+            let auto_approval = auto_approval.unwrap_or_else(|| vendor.default_auto_approval());
+            per_session(compile_axes(
+                vendor,
+                facts,
+                *posture,
+                *sandbox,
+                auto_approval,
+            )?)?
+        }
+        LaunchPermission::Policy(policy) => {
+            let auto_approval = policy
+                .auto_approval
+                .unwrap_or_else(|| vendor.default_auto_approval());
+            compile_axes(vendor, facts, policy.posture, policy.sandbox, auto_approval)?;
+            let plan = compile(vendor, facts, policy)?;
+            refuse_codex_untrusted(&plan, policy.posture)?;
+            let mut plan = per_session(plan)?;
+            launch_change_classes(&mut plan);
+            plan
+        }
+    };
+    Ok(LaunchCompile { plan })
+}
+
+/// The reason a Codex launch with approval `untrusted` is refused; the same words as the
+/// compiler's refusal of Codex posture `ask`.
+const CODEX_UNTRUSTED: &str = "the interactive CLI no longer accepts approval untrusted";
+
+/// Refuses a Codex plan that would launch with approval `untrusted`. Only posture `ask` sets it
+/// on the axes, and the gate refuses that; a policy also sets it when a shell `ask` rule has no
+/// prefix-rule form (no pattern, or a pure glob), which the gate does not see. The refusal names
+/// that rule when the receipts show it.
+fn refuse_codex_untrusted(plan: &CompiledPlan, posture: Posture) -> Result<(), CompileRefusal> {
+    let untrusted = plan
+        .launch_args
+        .windows(2)
+        .any(|w| (w[0] == "-a" || w[0] == "--ask-for-approval") && w[1] == "untrusted");
+    if plan.vendor != Vendor::Codex || !untrusted {
+        return Ok(());
+    }
+    let ask = plan.receipts.iter().find(|l| {
+        l.effect == Some(Effect::Ask)
+            && matches!(l.subject, ReceiptSubject::Capability(_))
+            && l.native.iter().any(|n| n == "-a untrusted")
+    });
+    Err(match ask {
+        Some(line) => CompileRefusal::UnenforceableAsk {
+            vendor: plan.vendor,
+            rule: line.requested.clone(),
+            reason: format!(
+                "{CODEX_UNTRUSTED}, and this ask has no prefix-rule form, so it would need it; \
+                 give the rule an argv prefix or drop it"
+            ),
+        },
+        None => CompileRefusal::PostureNotEnforceable {
+            vendor: plan.vendor,
+            posture,
+            reason: format!("{CODEX_UNTRUSTED}; choose accept-edits, auto or plan"),
+        },
+    })
+}
+
+/// A policy launch carries its rules as launch arguments, so a rule edit needs a new process:
+/// a `pending_next_start` field (a file write) becomes `respawn`, whether or not this plan had
+/// a file. A field with no per-session form keeps its class: Codex shell rules load only from an
+/// execpolicy rules file.
+fn launch_change_classes(plan: &mut CompiledPlan) {
+    for entry in &mut plan.change_classes {
+        let no_per_session_form = plan.vendor == Vendor::Codex
+            && entry.field == ChangeField::Rules(Capability::ShellExec);
+        if entry.class == ChangeClass::PendingNextStart && !no_per_session_form {
+            entry.class = ChangeClass::Respawn;
+        }
+    }
+    plan.requires_respawn = requires_respawn(&plan.change_classes, &plan.receipts);
+}
+
+/// Moves every native file of `plan` into its launch arguments, or refuses. A plan with no
+/// native file is returned unchanged. The change classes are not touched here: a policy launch
+/// sets them in [`launch_change_classes`].
+fn per_session(mut plan: CompiledPlan) -> Result<CompiledPlan, CompileRefusal> {
+    if plan.config_files.is_empty() {
+        return Ok(plan);
+    }
+    let vendor = plan.vendor;
+    let files = std::mem::take(&mut plan.config_files);
+    let mut settings: Vec<&NativeFile> = Vec::new();
+    for file in &files {
+        match (vendor, file.target) {
+            (Vendor::Claude, ConfigTarget::ClaudeSettings) => settings.push(file),
+            (Vendor::Codex, ConfigTarget::CodexConfig) => {
+                let overrides = codex_overrides(vendor, file)?;
+                for (key, value) in overrides {
+                    if codex_override_keys(&plan.launch_args).any(|k| k == key) {
+                        return Err(CompileRefusal::InternalInvariant(format!(
+                            "`-c {key}` is set twice"
+                        )));
+                    }
+                    plan.launch_args
+                        .extend(["-c".to_owned(), format!("{key}={value}")]);
+                }
+            }
+            (Vendor::Codex, ConfigTarget::CodexRules) => {
+                return Err(CompileRefusal::NoPerSessionForm {
+                    vendor,
+                    target: file.target,
+                    reason: "execpolicy rules load only from a rules file under the vendor home; \
+                             no launch argument carries them, and a launch writes no file"
+                        .to_owned(),
+                });
+            }
+            (_, target) => {
+                return Err(CompileRefusal::NoPerSessionForm {
+                    vendor,
+                    target,
+                    reason: format!("no per-session form of this file is known for {vendor}"),
+                });
+            }
+        }
+    }
+    if !settings.is_empty() {
+        claude_settings(&mut plan.launch_args, &settings)?;
+    }
+    Ok(plan)
+}
+
+/// Merges every Claude settings file and any `--settings` argument already in `args` into one
+/// `--settings <json>` argument, at the place of the existing one or at the end.
+fn claude_settings(args: &mut Vec<String>, files: &[&NativeFile]) -> Result<(), CompileRefusal> {
+    let bad = |what: String| CompileRefusal::InternalInvariant(what);
+    let mut merged = Map::new();
+    let mut at: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let inline = if args[i] == "--settings" {
+            let Some(value) = args.get(i + 1).cloned() else {
+                return Err(bad("`--settings` without a value".to_owned()));
+            };
+            args.drain(i..i + 2);
+            Some(value)
+        } else if let Some(value) = args[i].strip_prefix("--settings=") {
+            let value = value.to_owned();
+            args.remove(i);
+            Some(value)
+        } else {
+            None
+        };
+        match inline {
+            Some(value) => {
+                let object = settings_object(&value).map_err(|e| {
+                    bad(format!(
+                        "an existing `--settings` argument is not inline JSON settings: {e}"
+                    ))
+                })?;
+                merge_object(&mut merged, object, "").map_err(bad)?;
+                at.get_or_insert(i);
+            }
+            None => i += 1,
+        }
+    }
+    for file in files {
+        let object = settings_object(&file.content).map_err(|e| {
+            bad(format!(
+                "the compiled Claude settings are not a JSON object: {e}"
+            ))
+        })?;
+        merge_object(&mut merged, object, "").map_err(bad)?;
+    }
+    let json = serde_json::to_string(&Value::Object(merged)).map_err(|e| bad(e.to_string()))?;
+    let at = at.unwrap_or(args.len());
+    args.splice(at..at, ["--settings".to_owned(), json]);
+    Ok(())
+}
+
+fn settings_object(text: &str) -> Result<Map<String, Value>, String> {
+    match serde_json::from_str::<Value>(text).map_err(|e| e.to_string())? {
+        Value::Object(object) => Ok(object),
+        _ => Err("not a JSON object".to_owned()),
+    }
+}
+
+/// Deep-merges `from` into `into`: objects merge by key, arrays gain the items they lack, and
+/// two different scalars under one key are an error (neither may be dropped).
+fn merge_object(
+    into: &mut Map<String, Value>,
+    from: Map<String, Value>,
+    path: &str,
+) -> Result<(), String> {
+    for (key, value) in from {
+        let here = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        match (into.get_mut(&key), value) {
+            (None, value) => {
+                into.insert(key, value);
+            }
+            (Some(Value::Object(a)), Value::Object(b)) => merge_object(a, b, &here)?,
+            (Some(Value::Array(a)), Value::Array(b)) => {
+                for item in b {
+                    if !a.contains(&item) {
+                        a.push(item);
+                    }
+                }
+            }
+            (Some(existing), value) if *existing == value => {}
+            (Some(_), _) => return Err(format!("two settings disagree on `{here}`")),
+        }
+    }
+    Ok(())
+}
+
+/// The keys of the `-c key=value` overrides already in `args`.
+fn codex_override_keys(args: &[String]) -> impl Iterator<Item = &str> {
+    args.windows(2)
+        .filter(|w| w[0] == "-c" || w[0] == "--config")
+        .filter_map(|w| w[1].split_once('=').map(|(k, _)| k.trim()))
+}
+
+/// The `config.toml` file as `(dotted key, TOML value)` overrides, in key order.
+fn codex_overrides(
+    vendor: Vendor,
+    file: &NativeFile,
+) -> Result<Vec<(String, String)>, CompileRefusal> {
+    let table: toml::Table = toml::from_str(&file.content).map_err(|e| {
+        CompileRefusal::InternalInvariant(format!("the compiled Codex config is not TOML: {e}"))
+    })?;
+    let mut out = Vec::new();
+    flatten(&table, &mut Vec::new(), &mut out).map_err(|reason| {
+        CompileRefusal::NoPerSessionForm {
+            vendor,
+            target: file.target,
+            reason,
+        }
+    })?;
+    Ok(out)
+}
+
+fn flatten<'a>(
+    table: &'a toml::Table,
+    path: &mut Vec<&'a str>,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    for (key, value) in table {
+        // Codex splits an override key on `.`, so each segment must be a plain bare key.
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!(
+                "the key `{key}` cannot be one segment of a dotted `-c` key"
+            ));
+        }
+        path.push(key);
+        match value {
+            toml::Value::Table(inner) => flatten(inner, path, out)?,
+            leaf => out.push((path.join("."), toml_value(leaf)?)),
+        }
+        path.pop();
+    }
+    Ok(())
+}
+
+/// A leaf value in TOML spelling: a boolean, an integer, a basic string or an array of those.
+fn toml_value(value: &toml::Value) -> Result<String, String> {
+    Ok(match value {
+        toml::Value::Boolean(b) => b.to_string(),
+        toml::Value::Integer(i) => i.to_string(),
+        toml::Value::String(s) => toml_string(s),
+        toml::Value::Array(items) => {
+            let items: Result<Vec<String>, String> = items
+                .iter()
+                .map(|item| match item {
+                    toml::Value::Array(_) | toml::Value::Table(_) => {
+                        Err("a nested array or table has no `-c` spelling here".to_owned())
+                    }
+                    item => toml_value(item),
+                })
+                .collect();
+            format!("[{}]", items?.join(", "))
+        }
+        other => {
+            return Err(format!(
+                "a {} value has no `-c` spelling here",
+                other.type_str()
+            ));
+        }
+    })
+}
+
+/// A TOML basic string: `"` and `\` escaped, control characters as `\uXXXX`.
+fn toml_string(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if c.is_control() => o.push_str(&format!("\\u{:04X}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+#[cfg(test)]
+#[path = "launch_tests.rs"]
+mod tests;

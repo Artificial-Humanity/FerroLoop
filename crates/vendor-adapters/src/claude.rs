@@ -596,6 +596,7 @@ impl Launch for ClaudeHostAdapter {
             env: build_claude_launch_env(&request.persona, request.home_dir.as_deref()),
             cwd: request.cwd.clone(),
             remote_control: request.remote_control,
+            permission_args: Vec::new(),
         })
     }
 
@@ -648,6 +649,7 @@ impl Launch for ClaudeHostAdapter {
             env: build_claude_launch_env(persona, request.home_dir.as_deref()),
             cwd: request.cwd.clone(),
             remote_control: request.remote_control,
+            permission_args: Vec::new(),
         })
     }
 }
