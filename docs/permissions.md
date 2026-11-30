@@ -129,11 +129,12 @@ authenticated caller may read it, as for `GET /api/v1/vendors`.
   The posture and sandbox are not served: a launch takes them from the catalog preset or the
   request.
 
-FerroDeck's spin-up and agent settings rule controls read this endpoint. While it loads, after
-it fails, when its answer is malformed, or when it does not serve the selected preset,
-FerroDeck has no rule sets: the controls are disabled and a spin-up sends the posture alone,
-never a policy. Neither the spin-up nor the agent settings then offer the `bypass` posture: the
-Hub checks Owner authority on a bypass policy, not on the plain posture (#684).
+FerroDeck's spin-up Advanced controls and agent settings rule controls read this endpoint.
+While it loads, after it fails, when its answer is malformed, or when it does not serve the
+selected preset, FerroDeck has no rule sets: the controls are disabled and a spin-up sends the
+posture alone, never a policy. Neither the spin-up nor the agent settings then offer the
+`bypass` posture: the Hub checks Owner authority on a bypass policy, not on the plain posture
+(#684).
 
 FerroDeck reads the answer as untrusted input (`ui/src/api/ruleSets.ts`). It rejects the whole
 answer, and so has no rule sets, when:
@@ -314,6 +315,32 @@ Both a preset and a policy is a 400, and so is a `posture` other than `auto` tha
 the preset's or policy's posture. An unknown field is a 400, so a misspelled
 `permision_preset` does not launch with the posture alone. FerroDeck's `worktree_policy`,
 `allocated_port` and `allocated_vite_port` are accepted and not applied yet (#682).
+
+### The spin-up dialog
+
+FerroDeck's spin-up dialog shows the chosen vendor's catalog presets (`permission_presets` of
+`GET /api/v1/vendors/{id}/catalog`) as a radio group, in catalog order, with each preset's
+label and description, and an "Advanced…" choice after them. The dialog does not know preset
+ids; it shows what the catalog lists.
+
+* The catalog's default preset is chosen when the dialog opens and when the vendor changes;
+  without a default, the first preset. A preset that needs confirmation is never chosen by
+  default. The dialog does not remember a preset between opens.
+* A preset sends `permission_preset: <id>` and no `posture` and no `permission_policy`: the Hub
+  uses the preset's posture. Its receipt is the catalog description, which the adapter derives
+  from the compiled plan; the dialog compiles no preview for a preset.
+* A preset with `requires_confirmation` (full access) shows a confirm step ("Full access: no
+  limits. The agent can change any file and run any command."). Until the user ticks it, the
+  dialog cannot spin up. Then it also sends `confirm_permission_preset: true`, which only the
+  Owner may send.
+* "Advanced…" shows the posture, sandbox, rule set and capability controls and the compiled
+  preview. It sends `posture`, and `permission_policy` once the user changes a control, as
+  before presets, and no `permission_preset`. A return to a preset drops them from the request.
+* Advanced only: when the catalog has no preset, or every preset needs confirmation, the dialog
+  shows only the Advanced controls. The Hub should not serve such a list; the dialog applies the
+  rule in case one does.
+* While the catalog loads, or after it fails, the presets area shows that state, no preset is
+  chosen, and the dialog cannot spin up.
 
 Only the Owner may choose a permission past the catalog's unconfirmed presets. Any other caller
 gets a 403, as for a chosen `context_window`, when the request has

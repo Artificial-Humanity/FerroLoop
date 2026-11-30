@@ -837,6 +837,13 @@ export interface SpinUpSessionRequest {
   worktree_policy?: "create" | "reuse" | "shared";
   allocated_port?: number;
   allocated_vite_port?: number;
+  /** The id of a preset in the vendor catalog's `permission_presets`. The Hub resolves it from
+   * its own catalog. Not with `permission_policy`; `posture` must then be absent, `auto` or the
+   * preset's posture. */
+  permission_preset?: string;
+  /** `true` confirms a preset with `requires_confirmation` (Owner only). Only with
+   * `permission_preset`. */
+  confirm_permission_preset?: boolean;
   permission_policy?: unknown;
   /** Context window in tokens, one of the model's `selectable_windows` in the vendor catalog.
    * The Hub validates it against the vendor and model and records it. */
