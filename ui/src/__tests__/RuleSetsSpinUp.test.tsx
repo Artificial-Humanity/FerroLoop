@@ -17,6 +17,7 @@ import { TEST_PROJECTS } from "./fixtures/testAgents";
 import { parseRuleSetsResponse } from "../api/ruleSets";
 import { GOLDEN_RULE_SETS, goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
 import {
+  chooseAdvanced,
   previewedLaunchVendors,
   stubGoldenVendors,
   waitForSpinUpCatalog,
@@ -33,7 +34,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function renderDialog() {
+/**
+ * Open the dialog with a persona, wait for the vendor catalog, and choose "Advanced…": the rule
+ * controls are the Advanced controls (#635 slice E).
+ */
+async function renderDialog() {
   const onSpinUp = vi.fn(
     async (req: SpinUpSessionRequest): Promise<SpinUpSessionResponse> => ({
       session_id: "fixture",
@@ -60,6 +65,8 @@ function renderDialog() {
   fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
     target: { value: "fixture-persona" },
   });
+  await waitForSpinUpCatalog();
+  chooseAdvanced();
   return onSpinUp;
 }
 
@@ -72,9 +79,9 @@ const RULE_CONTROLS = [
 ];
 
 describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
-  it("disables the rule controls while the rule sets load", () => {
+  it("disables the rule controls while the rule sets load", async () => {
     vi.spyOn(HubApiClient.prototype, "getRuleSets").mockReturnValue(new Promise(() => {}));
-    renderDialog();
+    await renderDialog();
     expect(screen.getByTestId("spin-up-rule-sets-status")).toHaveTextContent("Loading rule sets");
     for (const id of RULE_CONTROLS) expect(screen.getByTestId(id)).toBeDisabled();
     expect(screen.queryByTestId("spin-up-compile-receipt")).toBeNull();
@@ -83,7 +90,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
 
   it("spins up with the posture alone, never a policy, when the rule sets fail", async () => {
     vi.spyOn(HubApiClient.prototype, "getRuleSets").mockRejectedValue(new Error("Hub is down"));
-    const onSpinUp = renderDialog();
+    const onSpinUp = await renderDialog();
     expect(await screen.findByTestId("spin-up-rule-sets-status")).toHaveTextContent(
       "Rule sets unavailable (Hub is down). Spin-up sends the posture only.",
     );
@@ -99,7 +106,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
 
   it("sends the policy of the served rule set the user picks", async () => {
     stubGoldenRuleSets();
-    const onSpinUp = renderDialog();
+    const onSpinUp = await renderDialog();
     await screen.findByTestId("spin-up-compile-receipt");
     const preset = screen.getByTestId("spin-up-rule-preset-select") as HTMLSelectElement;
     expect(preset).toBeEnabled();
@@ -135,9 +142,9 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     });
   });
 
-  it("does not offer bypass while the rule sets load: it would be sent without a policy", () => {
+  it("does not offer bypass while the rule sets load: it would be sent without a policy", async () => {
     vi.spyOn(HubApiClient.prototype, "getRuleSets").mockReturnValue(new Promise(() => {}));
-    renderDialog();
+    await renderDialog();
     const options = postureOptions();
     expect(options.bypass.disabled).toBe(true);
     for (const value of ["ask", "accept-edits", "auto", "plan"]) {
@@ -147,7 +154,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
 
   it("does not offer or send bypass after the rule sets fail", async () => {
     vi.spyOn(HubApiClient.prototype, "getRuleSets").mockRejectedValue(new Error("Hub is down"));
-    const onSpinUp = renderDialog();
+    const onSpinUp = await renderDialog();
     await screen.findByText(/Rule sets unavailable \(Hub is down\)/);
     expect(postureOptions().bypass.disabled).toBe(true);
     // Even a forced selection is refused before the request.
@@ -160,7 +167,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
 
   it("offers bypass once the rule sets load, and sends it as a policy", async () => {
     stubGoldenRuleSets();
-    const onSpinUp = renderDialog();
+    const onSpinUp = await renderDialog();
     await screen.findByTestId("spin-up-compile-receipt");
     expect(postureOptions().bypass.disabled).toBe(false);
     fireEvent.change(screen.getByTestId("spin-up-posture-select"), { target: { value: "bypass" } });
@@ -178,7 +185,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
       rule_sets: served.rule_sets.filter((set) => set.id !== "workspace"),
     };
     vi.spyOn(HubApiClient.prototype, "getRuleSets").mockResolvedValue(withoutWorkspace);
-    const onSpinUp = renderDialog();
+    const onSpinUp = await renderDialog();
     expect(
       await screen.findByText(/the Hub does not offer the workspace rule set/),
     ).toHaveTextContent(
@@ -196,7 +203,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
 
   it("shows every capability allowed and locked under bypass, as the policy holds it", async () => {
     stubGoldenRuleSets();
-    const onSpinUp = renderDialog();
+    const onSpinUp = await renderDialog();
     await screen.findByTestId("spin-up-compile-receipt");
     const mode = screen.getByTestId("spin-up-permission-mode-select");
     fireEvent.change(mode, { target: { value: "granular" } });
@@ -219,7 +226,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     stubGoldenRuleSets();
     // The compile receipt preview below is FerroDeck's Claude text (vendor-specific until P7):
     // the beforeEach serves `claude` first.
-    const onSpinUp = renderDialog();
+    const onSpinUp = await renderDialog();
     await screen.findByTestId("spin-up-compile-receipt");
     fireEvent.change(screen.getByTestId("spin-up-permission-mode-select"), {
       target: { value: "granular" },
@@ -247,7 +254,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
 
   it("restores the served preset's effects when auto-accept is left for another posture", async () => {
     stubGoldenRuleSets();
-    renderDialog();
+    await renderDialog();
     await screen.findByTestId("spin-up-compile-receipt");
     fireEvent.change(screen.getByTestId("spin-up-permission-mode-select"), {
       target: { value: "auto-accept" },
@@ -283,7 +290,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
       vi.spyOn(HubApiClient.prototype, "getRuleSets").mockResolvedValue(
         parseRuleSetsResponse(body),
       );
-      const onSpinUp = renderDialog();
+      const onSpinUp = await renderDialog();
       await screen.findByTestId("spin-up-compile-receipt");
       fireEvent.change(screen.getByTestId("spin-up-posture-select"), {
         target: { value: posture },

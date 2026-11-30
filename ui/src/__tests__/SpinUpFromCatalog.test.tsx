@@ -25,6 +25,7 @@ import {
   goldenCatalogJson,
   goldenLaunchVendors,
   goldenModelCatalogJson,
+  chooseAdvanced,
   launchVendors,
   stubGoldenVendors,
 } from "./fixtures/vendors";
@@ -108,9 +109,9 @@ describe("spin-up dialog from the Hub's vendor catalog (#635)", () => {
       ["zephyrine", "Zephyrine CLI"],
     ]);
     expect(vendorSelect().value).toBe(FIRST_LAUNCH_VENDOR);
-    // The #72 provider selector is gone; no permission preset is shown yet (slice E).
+    // The #72 provider selector is gone; the catalog's permission presets are offered (slice E).
     expect(screen.queryByTestId("spin-up-local-provider-select")).toBeNull();
-    expect(screen.queryByText(/Ask before changes/)).toBeNull();
+    expect(screen.getByTestId("spin-up-preset-option-ask")).toBeChecked();
   });
 
   it("offers the catalog's models with the default marked, and its efforts with labels and default", async () => {
@@ -168,7 +169,7 @@ describe("spin-up dialog from the Hub's vendor catalog (#635)", () => {
       project: "ai-lab-amd",
       role: "assistant",
       vendor: FIRST_LAUNCH_VENDOR,
-      posture: "auto",
+      permission_preset: "ask",
       hosted: true,
     });
   });
@@ -258,7 +259,7 @@ describe("spin-up dialog from the Hub's vendor catalog (#635)", () => {
       model: "lumen-large",
       thinking_level: "low",
       context_window: 1000000,
-      posture: "auto",
+      permission_preset: "ask",
       hosted: true,
     });
   });
@@ -281,7 +282,7 @@ describe("spin-up dialog from the Hub's vendor catalog (#635)", () => {
       role: "assistant",
       vendor: "zephyrine",
       thinking_level: "high",
-      posture: "auto",
+      permission_preset: "ask",
       hosted: true,
     });
   });
@@ -631,6 +632,7 @@ describe("spin-up permission preview for a vendor it does not know (#635)", () =
     stubGoldenVendors();
     const onSpinUp = renderDialog();
     await catalogLoaded();
+    chooseAdvanced();
     expect(await screen.findByTestId("spin-up-no-permission-preview")).toHaveTextContent(
       `${NO_PERMISSION_PREVIEW} Spin-up sends the posture only.`,
     );
@@ -652,6 +654,7 @@ describe("spin-up permission preview for a vendor it does not know (#635)", () =
     stubGoldenVendors();
     const onSpinUp = renderDialog();
     await catalogLoaded();
+    chooseAdvanced();
     await screen.findByTestId("spin-up-no-permission-preview");
     const posture = screen.getByTestId("spin-up-posture-select") as HTMLSelectElement;
     expect(Array.from(posture.options).find((o) => o.value === "bypass")).toBeEnabled();
@@ -737,6 +740,7 @@ describe("spin-up sends a permission policy for every launchable vendor (#635)",
       fireEvent.change(vendorSelect(), { target: { value: vendorId } });
       await catalogLoaded();
       expect(vendorSelect().value).toBe(vendorId);
+      chooseAdvanced();
       await screen.findByTestId("spin-up-compile-receipt");
       expect(screen.queryByTestId("spin-up-no-permission-preview")).toBeNull();
       fireEvent.change(screen.getByTestId("spin-up-posture-select"), { target: { value: "ask" } });

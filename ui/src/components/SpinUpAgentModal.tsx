@@ -17,6 +17,7 @@ import {
   type PermissionCapability,
   type PermissionEffect,
   type PermissionPosture,
+  type PermissionPreset,
   type PermissionRule,
   type PermissionRulePattern,
   type ProjectSummary,
@@ -174,6 +175,55 @@ export function catalogSourceNote(catalog: VendorCatalogResponse): string {
   if (catalog.stale) parts.push("may be out of date");
   if (catalog.error) parts.push(`last read failed: ${catalog.error.message}`);
   return parts.join(" · ");
+}
+
+/**
+ * The permission the dialog launches with: a preset of the vendor's catalog (sent as
+ * `permission_preset`), or the Advanced controls (sent as `posture` and maybe
+ * `permission_policy`).
+ */
+export type SpinUpPermissionChoice = { kind: "preset"; id: string } | { kind: "advanced" };
+
+/**
+ * Whether the dialog asks the user to confirm this preset before it spins up with it, and then
+ * sends `confirm_permission_preset: true` (which only the Owner may send). That is a preset with
+ * `requires_confirmation`, and also, whatever that flag says, a preset with posture `bypass` or
+ * with the sandbox off: the dialog does not trust a catalog that leaves the flag off them.
+ */
+export function spinUpPresetNeedsConfirmation(preset: PermissionPreset): boolean {
+  return preset.requires_confirmation || preset.posture === "bypass" || preset.sandbox === "off";
+}
+
+/**
+ * Whether the dialog offers only the Advanced controls for these catalog presets: when there is
+ * no preset, or every preset needs confirmation (owner decision "Advanced only"). For the second
+ * case the Hub serves an empty list; the dialog applies the rule in case a list where every
+ * preset needs confirmation reaches it.
+ */
+export function spinUpPresetsAdvancedOnly(presets: readonly PermissionPreset[]): boolean {
+  return presets.every(spinUpPresetNeedsConfirmation);
+}
+
+/**
+ * The preset the dialog starts at: the catalog's default, else the first preset. Never a preset
+ * that needs confirmation (`spinUpPresetNeedsConfirmation`): when the default needs it, the
+ * first preset that does not. `null` when every preset needs confirmation (or there is none).
+ */
+export function spinUpDefaultPreset(
+  presets: readonly PermissionPreset[],
+): PermissionPreset | null {
+  const open = presets.filter((p) => !spinUpPresetNeedsConfirmation(p));
+  return open.find((p) => p.is_default) ?? open[0] ?? null;
+}
+
+/**
+ * The text of the confirm step of a preset that needs confirmation. Only a `bypass` preset with
+ * the sandbox off is full access; another preset that needs confirmation is named only.
+ */
+export function spinUpPresetConfirmText(preset: PermissionPreset): string {
+  return preset.posture === "bypass" && preset.sandbox === "off"
+    ? `${preset.label}: no limits. The agent can change any file and run any command.`
+    : `${preset.label} needs your confirmation.`;
 }
 
 /** The style of the dialog's small uppercase field labels. */
@@ -1000,6 +1050,55 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     !vendorList.loading && !vendorList.error && vendorOptions.length > 0;
   const catalogReady =
     vendor !== "" && modelCatalog !== null && !vendorCatalog.loading && !vendorCatalog.error;
+  // The permission comes from the vendor catalog's presets (#635 slice E): the catalog's default
+  // preset until the user picks another one or Advanced. A choice belongs to one vendor; another
+  // vendor starts at its own default. A vendor with no preset the user can pick without
+  // confirmation offers only Advanced. Until the catalog loads there is no choice and no preset.
+  const [permissionChoice, setPermissionChoice] = useState<{
+    vendor: string;
+    choice: SpinUpPermissionChoice;
+  } | null>(null);
+  const [presetConfirmed, setPresetConfirmed] = useState<{
+    catalog: VendorCatalogResponse;
+    preset: PermissionPreset;
+  } | null>(null);
+  const presets = catalogReady && modelCatalog ? modelCatalog.permission_presets : [];
+  const advancedOnly = catalogReady && spinUpPresetsAdvancedOnly(presets);
+  const userChoice = permissionChoice?.vendor === vendor ? permissionChoice.choice : null;
+  const userChoiceOffered =
+    userChoice !== null &&
+    (userChoice.kind === "advanced" || presets.some((p) => p.id === userChoice.id));
+  const defaultPreset = spinUpDefaultPreset(presets);
+  const chosenPermission: SpinUpPermissionChoice | null = !catalogReady
+    ? null
+    : advancedOnly
+      ? { kind: "advanced" }
+      : userChoiceOffered && userChoice
+        ? userChoice
+        : defaultPreset
+          ? { kind: "preset", id: defaultPreset.id }
+          : { kind: "advanced" };
+  const advanced = chosenPermission?.kind === "advanced";
+  const selectedPreset =
+    chosenPermission?.kind === "preset"
+      ? (presets.find((p) => p.id === chosenPermission.id) ?? null)
+      : null;
+  const selectedPresetAsksConfirmation =
+    selectedPreset !== null && spinUpPresetNeedsConfirmation(selectedPreset);
+  const presetIsConfirmed =
+    presetConfirmed !== null &&
+    presetConfirmed.catalog === modelCatalog &&
+    presetConfirmed.preset === selectedPreset;
+  // A refresh can reuse the ID with different permissions. Discard consent when its snapshot
+  // stops being current so returning to a cached snapshot cannot restore it.
+  if (presetConfirmed && !presetIsConfirmed) {
+    setPresetConfirmed(null);
+  }
+  const presetNeedsConfirmation = selectedPresetAsksConfirmation && !presetIsConfirmed;
+  const choosePermission = (choice: SpinUpPermissionChoice) => {
+    setPermissionChoice({ vendor, choice });
+    setPresetConfirmed(null);
+  };
   // Never a spin-up with a guessed vendor: the vendor list and its catalog must be loaded.
   const launchBlockedReason = vendorList.loading
     ? "The vendor list is still loading."
@@ -1013,7 +1112,9 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
             ? `The vendor's models could not be loaded: ${vendorCatalog.error}`
             : !catalogReady
               ? "The vendor's models are not loaded."
-              : null;
+              : presetNeedsConfirmation && selectedPreset
+                ? `Confirm the ${selectedPreset.label} preset to spin up with it.`
+                : null;
   const [nodeId, setNodeId] = useState<string>(() =>
     resolveSpinUpNodeId(defaultNodeId, nodes),
   );
@@ -1081,6 +1182,9 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       setModel("");
       setEffortChoice(null);
       setWindowChoice(null);
+      // No remembered permission: the catalog's default preset, unconfirmed.
+      setPermissionChoice(null);
+      setPresetConfirmed(null);
       setPosture("auto");
       setWorktreePolicyTouched(false);
       setPermissionsTouched(false);
@@ -1168,7 +1272,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       return;
     }
 
-    if (posture === "bypass" && !rulesReady) {
+    if (advanced && posture === "bypass" && !rulesReady) {
       setError("Posture bypass needs the Hub's rule sets; they are not available.");
       return;
     }
@@ -1191,7 +1295,8 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       ...(chosenModel ? { model: chosenModel } : {}),
       ...(effort ? { thinking_level: effort } : {}),
       ...(contextWindow !== null ? { context_window: contextWindow } : {}),
-      posture,
+      // A preset carries its own posture: the posture is left out, so it cannot disagree.
+      ...(selectedPreset ? {} : { posture }),
       ...(trimmedNodeId ? { node_id: trimmedNodeId } : {}),
       hosted,
       ...(worktreePolicyTouched
@@ -1201,8 +1306,15 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
             allocated_vite_port: worktreePreview.allocatedVitePort,
           }
         : {}),
-      // Never a policy built from missing rule sets: without them, the posture alone.
-      ...(permissionsTouched && permissionPreviewKnown && ruleSets && effectiveMatrix
+      // A preset is sent by id, never with a policy; the Hub resolves it from its catalog.
+      ...(selectedPreset
+        ? {
+            permission_preset: selectedPreset.id,
+            ...(selectedPresetAsksConfirmation ? { confirm_permission_preset: true } : {}),
+          }
+        : {}),
+      // Advanced: never a policy built from missing rule sets: without them, the posture alone.
+      ...(advanced && permissionsTouched && permissionPreviewKnown && ruleSets && effectiveMatrix
         ? {
             permission_policy: buildCanonicalPermissionPolicy({
               posture,
@@ -1445,6 +1557,8 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                 onChange={(e) => {
                   setVendorChoice(e.target.value);
                   setModel("");
+                  setPermissionChoice(null);
+                  setPresetConfirmed(null);
                 }}
                 disabled={submitting || !vendorsReady}
                 style={{ width: "100%" }}
@@ -1748,8 +1862,187 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
             );
           })()}
 
-          {/* Record #103: Universal Agent Permission & Auto-Accept Management (3-Layer Model) */}
-          {(() => {
+          {/* #635 slice E: the vendor catalog's permission presets, or Advanced. */}
+          <div
+            data-testid="spin-up-presets-section"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: "6px",
+              padding: "8px 10px",
+              borderRadius: "6px",
+              backgroundColor: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+              fontSize: "11.5px",
+            }}
+          >
+            <span
+              id="fd-spin-up-permissions-label"
+              style={{ ...FIELD_LABEL_STYLE, marginBottom: 0 }}
+            >
+              Permissions
+            </span>
+            {!catalogReady ? (
+              <div
+                data-testid="spin-up-presets-status"
+                role="status"
+                style={{ fontSize: "10.5px", color: "var(--text-muted)" }}
+              >
+                {vendorList.error || vendorCatalog.error
+                  ? "Permission presets unavailable: the vendor's catalog could not be loaded."
+                  : vendorList.loading || vendorCatalog.loading || (vendor !== "" && !modelCatalog)
+                    ? "Loading permission presets…"
+                    : "No vendor's permission presets to show."}
+              </div>
+            ) : advancedOnly ? (
+              <div
+                role="note"
+                data-testid="spin-up-presets-advanced-only"
+                style={{ fontSize: "10.5px", color: "var(--text-muted)" }}
+              >
+                {presets.length === 0
+                  ? "This vendor's catalog offers no permission presets. " +
+                    "Set the permission in Advanced."
+                  : "Every permission preset of this vendor needs confirmation. " +
+                    "Set the permission in Advanced."}
+              </div>
+            ) : (
+              <div
+                role="radiogroup"
+                aria-labelledby="fd-spin-up-permissions-label"
+                data-testid="spin-up-preset-group"
+                style={{ display: "flex", flexDirection: "column", gap: "4px" }}
+              >
+                {[
+                  ...presets.map((p) => ({
+                    key: `preset:${p.id}`,
+                    testId: `spin-up-preset-option-${p.id}`,
+                    label: p.label,
+                    description: p.description,
+                    choice: { kind: "preset", id: p.id } as SpinUpPermissionChoice,
+                    checked: selectedPreset?.id === p.id,
+                  })),
+                  {
+                    key: "advanced",
+                    testId: "spin-up-preset-advanced",
+                    label: "Advanced…",
+                    description: "Choose the posture, sandbox and rules yourself.",
+                    choice: { kind: "advanced" } as SpinUpPermissionChoice,
+                    checked: advanced,
+                  },
+                ].map((option) => (
+                  <label
+                    key={option.key}
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: "6px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="radio"
+                      name="fd-spin-up-permission-preset"
+                      data-testid={option.testId}
+                      value={option.key}
+                      checked={option.checked}
+                      disabled={submitting}
+                      onChange={() => choosePermission(option.choice)}
+                      style={{ marginTop: "2px" }}
+                    />
+                    <span style={{ display: "flex", flexDirection: "column" }}>
+                      <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                        {option.label}
+                      </span>
+                      {option.description && (
+                        <span style={{ fontSize: "10.5px", color: "var(--text-muted)" }}>
+                          {option.description}
+                        </span>
+                      )}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+
+            {selectedPreset && selectedPresetAsksConfirmation && (
+              <label
+                data-testid="spin-up-preset-confirm"
+                style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: "6px",
+                  padding: "6px 8px",
+                  borderRadius: "4px",
+                  border: "1px solid rgba(239, 68, 68, 0.45)",
+                  backgroundColor: "rgba(239, 68, 68, 0.14)",
+                  color: "#FCA5A5",
+                  fontSize: "11px",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  data-testid="spin-up-preset-confirm-checkbox"
+                  checked={presetIsConfirmed}
+                  disabled={submitting}
+                  onChange={(e) =>
+                    setPresetConfirmed(
+                      e.target.checked && modelCatalog
+                        ? { catalog: modelCatalog, preset: selectedPreset }
+                        : null,
+                    )
+                  }
+                  style={{ marginTop: "2px" }}
+                />
+                <span>
+                  <strong>{spinUpPresetConfirmText(selectedPreset)}</strong> I confirm this
+                  preset. Only the Owner can spin up with it.
+                </span>
+              </label>
+            )}
+
+            {/* The preset's receipt is its catalog description: the adapter's text for the
+                preset, which it derives from the compiled plan for the `auto` preset and adds
+                plan notes to for the others. FerroDeck compiles nothing for a preset. */}
+            {selectedPreset && (
+              <div
+                data-testid="spin-up-preset-receipt"
+                style={{
+                  padding: "6px 8px",
+                  borderRadius: "4px",
+                  backgroundColor: "var(--bg-surface)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "4px",
+                  fontSize: "10.5px",
+                }}
+              >
+                <div
+                  data-testid="spin-up-preset-description"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {selectedPreset.description ??
+                    "The vendor catalog gives no description of this preset."}
+                </div>
+                <div
+                  className="fd-mono"
+                  data-testid="spin-up-preset-summary"
+                  style={{ color: "var(--text-muted)", fontSize: "10px" }}
+                >
+                  posture={selectedPreset.posture} · sandbox={selectedPreset.sandbox} · rules=
+                  {selectedPreset.rules ?? "vendor default"}
+                  {selectedPreset.unenforced_defaults === "acknowledge" &&
+                    " · unenforced defaults acknowledged"}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Record #103: Universal Agent Permission & Auto-Accept Management (3-Layer Model).
+              Advanced only: a preset sends no policy and shows no compiled preview. */}
+          {advanced && (() => {
             const compileReceipt =
               ruleSets && effectiveMatrix
                 ? compileUniversalPermissions(vendor, {
