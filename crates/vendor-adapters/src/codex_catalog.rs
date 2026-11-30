@@ -39,7 +39,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fl_core::permissions::{Posture, ReceiptSubject, SandboxChoice, Vendor};
+use fl_core::permissions::{AutoApproval, Posture, ReceiptSubject, SandboxChoice, Vendor};
 use fl_core::vendor_adapter::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, ColourToken, MAX_JSON_SAFE_INTEGER,
     ModelOption, Provenance, VendorAdapterError, VendorCatalog,
@@ -154,29 +154,61 @@ impl Catalog for CodexCatalogAdapter {
     }
 }
 
-/// The preset Codex adds to the owner's presets (owner decision 2026-11-30): "Accept edits", in
-/// place of "Ask before changes", which Codex cannot launch (no `ask` posture). With no rule set
-/// the plan emits `-a on-request` and `-s workspace-write`, both exact. Codex approval and
-/// command rules govern escalations, and Codex settings govern MCP approvals. The hosted server
-/// adds writable folders. The plan pins no `network_access`, `writable_roots` or `prefix_rule`
-/// allows.
-pub(crate) const CODEX_TAILORED_PRESETS: [TailoredPreset; 1] = [TailoredPreset {
-    id: "codex-accept-edits",
-    label: "Accept edits",
-    description: "Edits files and runs commands in the workspace sandbox. Command escalations \
-                  follow Codex approval and command rules.",
-    notes: &[
-        HOSTED_CODEX_ROOTS_SENTENCE,
-        "Codex settings govern MCP approvals.",
-        VENDOR_DECIDES_REST_NOTE,
-    ],
-    posture: Posture::AcceptEdits,
-    sandbox: SandboxChoice::VendorDefault,
-    describes: &[
-        (ReceiptSubject::Posture, &["-a", "on-request"]),
-        (ReceiptSubject::Sandbox, &["-s", "workspace-write"]),
-    ],
-}];
+const CODEX_APPROVAL_NOTES: &[&str] = &[
+    HOSTED_CODEX_ROOTS_SENTENCE,
+    "Codex settings govern MCP approvals.",
+    VENDOR_DECIDES_REST_NOTE,
+];
+
+/// Codex's workspace approval modes, including the original reviewer-inheriting preset. The
+/// pinned choices share a workspace sandbox and differ in who reviews eligible requests.
+/// None pins network access, writable roots or command rules.
+pub(crate) const CODEX_TAILORED_PRESETS: [TailoredPreset; 3] = [
+    TailoredPreset {
+        id: "codex-accept-edits",
+        label: "Use Codex approval settings",
+        description: "Edits files and runs commands in the workspace sandbox. The reviewer follows \
+                      Codex settings.",
+        notes: CODEX_APPROVAL_NOTES,
+        posture: Posture::AcceptEdits,
+        sandbox: SandboxChoice::VendorDefault,
+        auto_approval: None,
+        describes: &[
+            (ReceiptSubject::Posture, &["-a", "on-request"]),
+            (ReceiptSubject::Sandbox, &["-s", "workspace-write"]),
+        ],
+    },
+    TailoredPreset {
+        id: "codex-ask-for-approval",
+        label: "Ask for approval",
+        description: "Uses the workspace sandbox and asks you to review eligible approval requests.",
+        notes: CODEX_APPROVAL_NOTES,
+        posture: Posture::Auto,
+        sandbox: SandboxChoice::VendorDefault,
+        auto_approval: Some(AutoApproval::AskHuman),
+        describes: &[
+            (
+                ReceiptSubject::ApprovalReviewer,
+                &["-c", r#"approvals_reviewer="user""#],
+            ),
+            (ReceiptSubject::Sandbox, &["-s", "workspace-write"]),
+        ],
+    },
+    TailoredPreset {
+        id: "codex-approve-for-me",
+        label: "Approve for me",
+        description: "Uses the workspace sandbox and sends eligible approval requests to Codex's \
+                      automatic reviewer.",
+        notes: CODEX_APPROVAL_NOTES,
+        posture: Posture::Auto,
+        sandbox: SandboxChoice::VendorDefault,
+        auto_approval: Some(AutoApproval::VendorReviewer),
+        describes: &[
+            (ReceiptSubject::Posture, &["--approve-for-me"]),
+            (ReceiptSubject::Sandbox, &["--approve-for-me"]),
+        ],
+    },
+];
 
 fn codex_catalog(models: Vec<ModelOption>, models_source: Provenance) -> VendorCatalog {
     VendorCatalog {

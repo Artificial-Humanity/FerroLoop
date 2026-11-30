@@ -80,6 +80,7 @@ pub(crate) const AGY_TAILORED_PRESETS: [TailoredPreset; 2] = [
         notes: &[MCP_UNGATED_NOTE],
         posture: Posture::Plan,
         sandbox: SandboxChoice::VendorDefault,
+        auto_approval: None,
         describes: &[(ReceiptSubject::Posture, &["--mode", "plan"])],
     },
     TailoredPreset {
@@ -90,6 +91,7 @@ pub(crate) const AGY_TAILORED_PRESETS: [TailoredPreset; 2] = [
         notes: &[MCP_UNGATED_NOTE, VENDOR_DECIDES_REST_NOTE],
         posture: Posture::AcceptEdits,
         sandbox: SandboxChoice::VendorDefault,
+        auto_approval: None,
         describes: &[(ReceiptSubject::Posture, &["--mode", "accept-edits"])],
     },
 ];

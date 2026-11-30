@@ -4113,12 +4113,19 @@ fn compile_posture_compiles_axes_only_and_refuses_unenforceable_launch_postures(
             .contains("vendor-reviewer")
     );
 
-    // Codex ask-human: emits `-a on-request -s workspace-write` and records StricterDowngrade.
+    // Codex ask-human pins the user reviewer and records the stricter posture.
     let codex_human =
         compile_posture(Vendor::Codex, &pty, Posture::Auto, AutoApproval::AskHuman).unwrap();
     assert_eq!(
         codex_human.launch_args,
-        vec!["-a", "on-request", "-s", "workspace-write"]
+        vec![
+            "-a",
+            "on-request",
+            "-s",
+            "workspace-write",
+            "-c",
+            r#"approvals_reviewer="user""#,
+        ]
     );
     assert_eq!(
         line_for(&codex_human, "posture").class,
@@ -4129,6 +4136,9 @@ fn compile_posture_compiles_axes_only_and_refuses_unenforceable_launch_postures(
             .requested
             .contains("ask-human")
     );
+    let reviewer = line_for(&codex_human, "approval reviewer");
+    assert_eq!(reviewer.subject, ReceiptSubject::ApprovalReviewer);
+    assert_eq!(reviewer.class, ReceiptClass::Exact);
 
     // Muse vendor-reviewer vs ask-human.
     let muse_reviewer = compile_posture(

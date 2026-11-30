@@ -106,6 +106,7 @@ pub enum EvidenceClass {
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptSubject {
     Posture,
+    ApprovalReviewer,
     Sandbox,
     Capability(Capability),
 }

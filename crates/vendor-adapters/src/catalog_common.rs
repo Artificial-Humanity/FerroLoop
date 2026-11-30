@@ -339,6 +339,7 @@ fn shared_presets(
                 description: Some(with_notes(&description, notes)),
                 posture: spec.posture,
                 sandbox: spec.sandbox,
+                auto_approval: None,
                 rules: spec.rules,
                 unenforced_defaults,
                 requires_confirmation: spec.requires_confirmation,
@@ -410,9 +411,9 @@ pub(crate) const SHARED_PRESET_IDS: [&str; 4] = ["read-only", "ask", "workspace"
 
 /// A permission preset that one adapter adds to the owner's presets (owner decision
 /// 2026-11-30, P6 slice E): a vendor working mode under a plain name, such as Antigravity's
-/// plan mode. It sets only the posture and sandbox: it has no rule set, so the vendor's own
-/// default rules apply and a launch compiles only the axes (`LaunchPermission::Axes`). It is
-/// never the default and never acknowledges unenforced defaults.
+/// plan mode. It sets the posture and sandbox and can pin the reviewer for auto. The vendor's
+/// default rules apply and a launch compiles only the axes (`LaunchPermission::Axes`). It is never
+/// the default and never acknowledges unenforced defaults.
 ///
 /// A working mode is not a permission boundary: the user or the agent can leave it in the chat.
 /// The description says what the compiled plan emits and never claims that something is
@@ -437,6 +438,7 @@ pub(crate) struct TailoredPreset {
     pub(crate) notes: &'static [&'static str],
     pub(crate) posture: Posture,
     pub(crate) sandbox: SandboxChoice,
+    pub(crate) auto_approval: Option<AutoApproval>,
     /// The receipt lines that the description describes: for each, the subject and the native
     /// forms of a line that must be in the compiled plan and exact.
     pub(crate) describes: &'static [(ReceiptSubject, &'static [&'static str])],
@@ -470,7 +472,8 @@ fn tailored_preset(
     {
         return None;
     }
-    let compiled = compile_preset(vendor, spec.posture, spec.sandbox, None).ok()?;
+    let compiled =
+        compile_preset(vendor, spec.posture, spec.sandbox, None, spec.auto_approval).ok()?;
     if !spec
         .describes
         .iter()
@@ -499,6 +502,7 @@ fn tailored_preset(
         )),
         posture: spec.posture,
         sandbox: spec.sandbox,
+        auto_approval: spec.auto_approval,
         rules: None,
         unenforced_defaults,
         requires_confirmation: spec.posture == Posture::Bypass
@@ -508,8 +512,8 @@ fn tailored_preset(
 }
 
 /// The plan a launch of `posture`, `sandbox` and `rules` would compile for `vendor`, with the
-/// catalog facts ([`catalog_facts`]) and the vendor's default automatic approval, and the
-/// unenforced-defaults choice that the plan needs.
+/// catalog facts ([`catalog_facts`]) and either the chosen reviewer or the vendor's default
+/// automatic approval, plus the unenforced-defaults choice that the plan needs.
 ///
 /// With a rule set the full permission compiler ([`compile`]) runs on the rule set's rules under
 /// the preset's posture and sandbox, first with [`UnenforcedDefaults::Refuse`]. Only when that
@@ -523,9 +527,10 @@ fn compile_preset(
     posture: Posture,
     sandbox: SandboxChoice,
     rules: Option<RulePreset>,
+    auto_approval: Option<AutoApproval>,
 ) -> Result<(CompiledPlan, UnenforcedDefaults), CompileRefusal> {
     let facts = catalog_facts(vendor);
-    let auto_approval = vendor.default_auto_approval();
+    let auto_approval = auto_approval.unwrap_or_else(|| vendor.default_auto_approval());
     let Some(rules) = rules else {
         return compile_axes(vendor, &facts, posture, sandbox, auto_approval)
             .map(|plan| (plan, UnenforcedDefaults::Refuse));
@@ -766,7 +771,7 @@ fn compiler_fit(
     rules: Option<RulePreset>,
 ) -> PresetFit {
     fit_from(
-        compile_preset(vendor, posture, sandbox, rules),
+        compile_preset(vendor, posture, sandbox, rules, None),
         posture,
         sandbox,
     )
@@ -1978,8 +1983,14 @@ mod tests {
                 .into_iter()
                 .find(|p| p.posture == Posture::Auto)
             {
-                let (plan, _) =
-                    compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
+                let (plan, _) = compile_preset(
+                    vendor,
+                    preset.posture,
+                    preset.sandbox,
+                    preset.rules,
+                    preset.auto_approval,
+                )
+                .unwrap();
                 let description = preset.description.unwrap();
                 assert!(
                     description.starts_with(&auto_description(
@@ -2021,8 +2032,14 @@ mod tests {
                 continue;
             };
             assert_eq!(preset.rules, Some(RulePreset::WorkspaceWeb), "{vendor:?}");
-            let (plan, _) =
-                compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
+            let (plan, _) = compile_preset(
+                vendor,
+                preset.posture,
+                preset.sandbox,
+                preset.rules,
+                preset.auto_approval,
+            )
+            .unwrap();
             let description = preset.description.unwrap();
             let ungranted = ungranted_allows(&plan);
             // A web grant that opens the sandbox network says that commands can reach any
@@ -2110,8 +2127,14 @@ mod tests {
                 UnenforcedDefaults::Refuse,
                 "{vendor:?}"
             );
-            let (plan, _) =
-                compile_preset(vendor, preset.posture, preset.sandbox, preset.rules).unwrap();
+            let (plan, _) = compile_preset(
+                vendor,
+                preset.posture,
+                preset.sandbox,
+                preset.rules,
+                preset.auto_approval,
+            )
+            .unwrap();
             assert!(
                 !plan
                     .receipts
@@ -2161,11 +2184,12 @@ mod tests {
             // Both launch forms: the catalog's (hosted for Codex) and a local process.
             for facts in [catalog_facts(vendor), VendorFacts::new(Transport::Pty)] {
                 for preset in &catalog.permission_presets {
+                    let auto_approval = preset
+                        .auto_approval
+                        .unwrap_or_else(|| vendor.default_auto_approval());
                     let compiled = match preset.rules {
                         Some(rules) => {
-                            let mut policy = rules
-                                .policy()
-                                .with_auto_approval(vendor.default_auto_approval());
+                            let mut policy = rules.policy().with_auto_approval(auto_approval);
                             policy.posture = preset.posture;
                             policy.sandbox = preset.sandbox;
                             policy.unenforced_defaults = preset.unenforced_defaults;
@@ -2176,7 +2200,7 @@ mod tests {
                             &facts,
                             preset.posture,
                             preset.sandbox,
-                            vendor.default_auto_approval(),
+                            auto_approval,
                         ),
                     };
                     assert!(compiled.is_ok(), "{vendor:?} {}: {compiled:?}", preset.id);
@@ -2195,9 +2219,14 @@ mod tests {
         for vendor in Vendor::ALL {
             let facts = catalog_facts(vendor);
             for preset in offered_presets(vendor) {
-                let (catalog, _) =
-                    compile_preset(vendor, preset.posture, preset.sandbox, preset.rules)
-                        .unwrap_or_else(|e| panic!("{vendor:?} {}: {e}", preset.id));
+                let (catalog, _) = compile_preset(
+                    vendor,
+                    preset.posture,
+                    preset.sandbox,
+                    preset.rules,
+                    preset.auto_approval,
+                )
+                .unwrap_or_else(|e| panic!("{vendor:?} {}: {e}", preset.id));
                 let permission =
                     LaunchPermission::from_preset(&preset, Some(vendor.default_auto_approval()));
                 let launch = compile_launch(vendor, &facts, &permission)
@@ -2243,7 +2272,7 @@ mod tests {
                 .iter()
                 .filter(|spec| modes.iter().any(|m| m.posture == spec.posture))
                 .filter(|spec| {
-                    compile_preset(vendor, spec.posture, spec.sandbox, spec.rules).is_ok()
+                    compile_preset(vendor, spec.posture, spec.sandbox, spec.rules, None).is_ok()
                 })
                 .collect();
             let advanced_only = compiling.iter().all(|spec| spec.requires_confirmation);
@@ -2260,7 +2289,8 @@ mod tests {
                     assert_eq!(kept.rules, spec.rules, "{vendor:?} {}", spec.id);
                     assert_eq!(kept.sandbox, spec.sandbox, "{vendor:?} {}", spec.id);
                     let (_, needed) =
-                        compile_preset(vendor, spec.posture, spec.sandbox, spec.rules).unwrap();
+                        compile_preset(vendor, spec.posture, spec.sandbox, spec.rules, None)
+                            .unwrap();
                     assert_eq!(kept.unenforced_defaults, needed, "{vendor:?} {}", spec.id);
                 }
             }
@@ -2276,7 +2306,7 @@ mod tests {
             let facts = catalog_facts(vendor);
             for spec in &PRESETS {
                 let Ok((plan, choice)) =
-                    compile_preset(vendor, spec.posture, spec.sandbox, spec.rules)
+                    compile_preset(vendor, spec.posture, spec.sandbox, spec.rules, None)
                 else {
                     continue;
                 };
@@ -2313,8 +2343,14 @@ mod tests {
         // denies (the web deny of the `Workspace` rule set, the write deny of `ReadOnly`) and
         // Muse's `plan` posture stay refused even with the acknowledgement.
         let compiled = |vendor, posture, rules| {
-            compile_preset(vendor, posture, SandboxChoice::VendorDefault, Some(rules))
-                .map(|(plan, choice)| (acknowledged_denies(&plan).collect::<Vec<_>>(), choice))
+            compile_preset(
+                vendor,
+                posture,
+                SandboxChoice::VendorDefault,
+                Some(rules),
+                None,
+            )
+            .map(|(plan, choice)| (acknowledged_denies(&plan).collect::<Vec<_>>(), choice))
         };
         let workspace = |vendor| compiled(vendor, Posture::Auto, RulePreset::WorkspaceWeb);
         assert_eq!(
@@ -2338,7 +2374,8 @@ mod tests {
                 Vendor::Muse,
                 Posture::Plan,
                 SandboxChoice::VendorDefault,
-                Some(RulePreset::ReadOnly)
+                Some(RulePreset::ReadOnly),
+                None,
             )
             .is_err()
         );
@@ -2358,6 +2395,7 @@ mod tests {
             Posture::Auto,
             SandboxChoice::VendorDefault,
             Some(RulePreset::Workspace),
+            None,
         )
         .unwrap();
         assert_eq!(choice, UnenforcedDefaults::Acknowledge);
@@ -2404,6 +2442,7 @@ mod tests {
             Posture::Auto,
             SandboxChoice::VendorDefault,
             Some(RulePreset::Workspace),
+            None,
         )
         .unwrap();
         assert_eq!(choice, UnenforcedDefaults::Acknowledge);
@@ -2542,6 +2581,7 @@ mod tests {
             Posture::Auto,
             SandboxChoice::VendorDefault,
             Some(RulePreset::WorkspaceWeb),
+            None,
         )
         .unwrap();
         assert!(grants_exactly(&plan, Capability::NetworkWeb));
@@ -2610,6 +2650,7 @@ mod tests {
             Posture::Auto,
             SandboxChoice::VendorDefault,
             Some(RulePreset::WorkspaceWeb),
+            None,
         )
         .unwrap();
         assert!(grants_exactly(&plan, Capability::NetworkWeb));
@@ -2686,7 +2727,8 @@ mod tests {
     /// A tailored preset is listed by its posture between the owner's presets (after an owner
     /// preset with the same posture), is never the default and has no rule set: Antigravity
     /// lists Plan first, Accept edits, Work in the project (default), Full access; Codex lists
-    /// Read only, Accept edits, Work in the project (default), Full access.
+    /// Read only, Use Codex approval settings, Work in the project (default), the two native
+    /// reviewer choices, and Full access.
     #[test]
     fn tailored_presets_are_listed_by_posture_and_never_the_default() {
         assert_eq!(
@@ -2704,6 +2746,8 @@ mod tests {
                 ("read-only", false),
                 ("codex-accept-edits", false),
                 ("workspace", true),
+                ("codex-ask-for-approval", false),
+                ("codex-approve-for-me", false),
                 ("full-access", false)
             ]
         );
@@ -2725,6 +2769,7 @@ mod tests {
                     .find(|p| p.id == spec.id)
                     .unwrap_or_else(|| panic!("{vendor:?} {} is not offered", spec.id));
                 assert_eq!(preset.rules, None);
+                assert_eq!(preset.auto_approval, spec.auto_approval);
                 assert!(!preset.is_default);
                 // The fixed text and notes are the whole description: the axes plan adds no note.
                 assert!(!spec.notes.is_empty(), "{}", spec.id);
@@ -2743,6 +2788,7 @@ mod tests {
             description: None,
             posture,
             sandbox: SandboxChoice::VendorDefault,
+            auto_approval: None,
             rules: None,
             unenforced_defaults: UnenforcedDefaults::Refuse,
             requires_confirmation: false,
@@ -2799,7 +2845,7 @@ mod tests {
                 .iter()
                 .map(|&v| tailored_of(v).len())
                 .sum::<usize>(),
-            3
+            5
         );
     }
 
@@ -2816,6 +2862,7 @@ mod tests {
             notes: &[],
             posture: Posture::Plan,
             sandbox: SandboxChoice::VendorDefault,
+            auto_approval: None,
             describes: &[(ReceiptSubject::Posture, &["--mode", "plan"])],
         };
         let modes = permission_modes_for(Vendor::Antigravity);
