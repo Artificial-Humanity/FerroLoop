@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, onTestFinished, vi } from "vitest";
 import { render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import {
@@ -6,6 +6,7 @@ import {
   formatExecutionMode,
   type AgentSettingsModalProps,
 } from "../components/AgentSettingsModal";
+import { stubGoldenRuleSets } from "./fixtures/ruleSets";
 import type { HubApiClient } from "../api/client";
 
 function modalProps(overrides: Partial<AgentSettingsModalProps> = {}): AgentSettingsModalProps {
@@ -244,8 +245,11 @@ describe("AgentSettingsModal 3-tab layout, pinned header, scrollable body, and p
     expect(screen.getByTestId("agent-settings-panel-overview").style.display).toBe("none");
   });
 
-  it("Record #119: reflows AgentSettingsModal cleanly on narrow phone viewports without horizontal overflow or clipped selects", () => {
+  it("Record #119: reflows AgentSettingsModal cleanly on narrow phone viewports without horizontal overflow or clipped selects", async () => {
+    onTestFinished(() => ruleSets.mockRestore());
+    const ruleSets = stubGoldenRuleSets();
     render(<AgentSettingsModal {...modalProps({ initialTab: "permissions" })} />);
+    await screen.findByTestId("agent-compile-receipt");
 
     const modal = screen.getByTestId("agent-settings-modal");
     expect(modal.style.minWidth).toBe("0");

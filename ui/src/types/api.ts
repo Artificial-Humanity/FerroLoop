@@ -2637,3 +2637,69 @@ export interface VendorCatalogResponse extends VendorCatalog {
   stale: boolean;
   error: VendorCatalogError | null;
 }
+
+// Rule sets (#667): `GET /api/v1/permissions/rule-sets`. The Hub derives the answer from
+// `Preset::policy()` (crates/core/src/permissions/policy.rs), the only definition of the rule
+// presets; `crates/hub/src/permissions_api_tests.rs` pins the JSON. `parseRuleSetsResponse`
+// (src/api/ruleSets.ts) builds these values from untrusted JSON.
+
+/** A capability a rule can address (`Capability` in crates/core/src/permissions/policy.rs). */
+export type PermissionCapability =
+  | "fs_read_workspace"
+  | "fs_read_external"
+  | "fs_write_workspace"
+  | "fs_write_external"
+  | "fs_write_protected"
+  | "shell_exec"
+  | "network_web"
+  | "mcp_tool_call";
+
+/** What a rule decides (`Effect`). */
+export type PermissionEffect = "allow" | "ask" | "deny";
+
+/** A protected path class (`PathClass`). */
+export type ProtectedPathClass = "settings" | "git" | "tool-config";
+
+/** A typed rule pattern (`Pattern`). */
+export type PermissionRulePattern =
+  | { kind: "path_glob"; glob: string }
+  | { kind: "abs_path_glob"; glob: string }
+  | { kind: "path_class"; class: ProtectedPathClass }
+  | { kind: "argv_prefix"; argv: string[] }
+  | { kind: "shell_glob"; glob: string }
+  | { kind: "domain"; domain: string }
+  | { kind: "mcp"; server: string; tool?: string };
+
+/** One canonical rule (`Rule`). Without `pattern`, it addresses the whole capability. */
+export interface PermissionRule {
+  capability: PermissionCapability;
+  effect: PermissionEffect;
+  pattern?: PermissionRulePattern;
+}
+
+/** A capability and its canonical default: its effect when no rule names it. */
+export interface CapabilityDefault {
+  id: PermissionCapability;
+  default: PermissionEffect;
+}
+
+/** The effect of every capability, as a rule set or the user's edits decide it. */
+export type CapabilityEffects = Record<PermissionCapability, PermissionEffect>;
+
+/**
+ * One rule preset. Its policy is the `effects` that differ from the capability's default, as
+ * whole-capability rules, then `pattern_rules`.
+ */
+export interface RuleSet {
+  id: RulePreset;
+  /** One effect for every capability in `RuleSetsResponse.capabilities`. */
+  effects: CapabilityEffects;
+  pattern_rules: PermissionRule[];
+}
+
+export interface RuleSetsResponse {
+  /** Every capability, in wire order, with its canonical default. */
+  capabilities: CapabilityDefault[];
+  /** The rule presets in display order. */
+  rule_sets: RuleSet[];
+}

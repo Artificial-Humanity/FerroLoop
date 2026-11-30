@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { HubApiClient } from "../api/client";
 import { roleOptions, selectedRoleOptions, useRoles } from "../hooks/useRoles";
+import { useRuleSets } from "../hooks/useRuleSets";
 import {
   formatModelOptionLabel,
   getVendorModelOptions,
@@ -10,9 +11,19 @@ import { projectLabel } from "../hooks/useProjects";
 import {
   normalizeHydrationStatus,
   normalizeHydrationWarnings,
+  type CapabilityDefault,
+  type CapabilityEffects,
   type EnrolledNode,
+  type PermissionCapability,
+  type PermissionEffect,
   type PermissionPosture,
+  type PermissionRule,
+  type PermissionRulePattern,
   type ProjectSummary,
+  type ProtectedPathClass as ApiProtectedPathClass,
+  type RulePreset,
+  type RuleSet,
+  type RuleSetsResponse,
   type SpinUpSessionRequest,
   type SpinUpSessionResponse,
 } from "../types/api";
@@ -159,11 +170,7 @@ export type UniversalPermissionPosture = PermissionPosture;
 
 export type UniversalSandboxMode = "vendor-default" | "off";
 
-export type UniversalRulePreset =
-  | "read-only"
-  | "workspace"
-  | "workspace-web"
-  | "custom";
+export type UniversalRulePreset = RulePreset;
 
 export type PermissionChangeClass =
   | "hot"
@@ -176,9 +183,9 @@ export type UniversalPermissionMode =
   | "workspace-write"
   | "granular";
 
-export type PermissionRuleAction = "allow" | "ask" | "deny";
+export type PermissionRuleAction = PermissionEffect;
 
-export type ProtectedPathClass = "settings" | "git" | "tool-config";
+export type ProtectedPathClass = ApiProtectedPathClass;
 
 export type UnenforcedDefaultsMode = "refuse" | "acknowledge";
 
@@ -201,20 +208,9 @@ export type EvidenceClass =
   | "docs-verified"
   | "source-verified";
 
-export type CanonicalRulePattern =
-  | { kind: "path_glob"; glob: string }
-  | { kind: "abs_path_glob"; glob: string }
-  | { kind: "path_class"; class: ProtectedPathClass }
-  | { kind: "argv_prefix"; argv: string[] }
-  | { kind: "shell_glob"; glob: string }
-  | { kind: "domain"; domain: string }
-  | { kind: "mcp"; server: string; tool?: string };
+export type CanonicalRulePattern = PermissionRulePattern;
 
-export interface CanonicalPermissionRule {
-  capability: UniversalPermissionCapability;
-  effect: PermissionRuleAction;
-  pattern?: CanonicalRulePattern;
-}
+export type CanonicalPermissionRule = PermissionRule;
 
 /**
  * Canonical `PermissionPolicy` v1 (`crates/core/src/permissions/policy.rs`, PR #271).
@@ -247,33 +243,7 @@ export interface CanonicalReceiptLine {
   summary?: string;
 }
 
-export type UniversalPermissionCapability =
-  | "fs_read_workspace"
-  | "fs_read_external"
-  | "fs_write_workspace"
-  | "fs_write_external"
-  | "fs_write_protected"
-  | "shell_exec"
-  | "network_web"
-  | "mcp_tool_call";
-
-export const UNIVERSAL_PERMISSION_CAPABILITIES: readonly UniversalPermissionCapability[] =
-  [
-    "fs_read_workspace",
-    "fs_read_external",
-    "fs_write_workspace",
-    "fs_write_external",
-    "fs_write_protected",
-    "shell_exec",
-    "network_web",
-    "mcp_tool_call",
-  ] as const;
-
-export function canonicalDefaultEffect(
-  capability: UniversalPermissionCapability,
-): PermissionRuleAction {
-  return capability === "fs_write_protected" ? "deny" : "ask";
-}
+export type UniversalPermissionCapability = PermissionCapability;
 
 const EFFECT_RANK: Record<PermissionRuleAction, number> = {
   deny: 0,
@@ -284,41 +254,37 @@ const EFFECT_RANK: Record<PermissionRuleAction, number> = {
 export interface BuildCanonicalPolicyInput {
   posture: UniversalPermissionPosture;
   sandbox: UniversalSandboxMode;
-  matrix?: UniversalPermissionMatrix;
+  /**
+   * Every capability in wire order with its canonical default, as the Hub serves them
+   * (`RuleSetsResponse.capabilities`). FerroDeck keeps no copy.
+   */
+  capabilities: readonly CapabilityDefault[];
+  /** The effect of each capability: a served rule set's `effects`, maybe edited. */
+  matrix: UniversalPermissionMatrix;
   requireFsEnforcement?: boolean;
   unenforcedDefaults?: UnenforcedDefaultsMode;
+  /** Pattern rules: a served rule set's `pattern_rules`, or the user's. */
   patternRules?: CanonicalPermissionRule[];
 }
 
+/**
+ * The canonical policy of a capability matrix: one whole-capability rule for each capability
+ * whose effect differs from its canonical default, then the pattern rules, less the rules the
+ * posture disables.
+ */
 export function buildCanonicalPermissionPolicy(
-  postureOrInput: UniversalPermissionPosture | BuildCanonicalPolicyInput,
-  sandboxArg: UniversalSandboxMode = "vendor-default",
-  matrixArg: UniversalPermissionMatrix = DEFAULT_RULE_PRESET_MATRICES.workspace,
-  options?: {
-    requireFsEnforcement?: boolean;
-    unenforcedDefaults?: UnenforcedDefaultsMode;
-    patternRules?: CanonicalPermissionRule[];
-  },
+  input: BuildCanonicalPolicyInput,
 ): CanonicalPermissionPolicy {
-  const resolved: BuildCanonicalPolicyInput =
-    typeof postureOrInput === "object" && postureOrInput !== null
-      ? postureOrInput
-      : {
-          posture: postureOrInput,
-          sandbox: sandboxArg,
-          matrix: matrixArg,
-          requireFsEnforcement: options?.requireFsEnforcement,
-          unenforcedDefaults: options?.unenforcedDefaults,
-          patternRules: options?.patternRules,
-        };
   const {
     posture,
     sandbox,
-    matrix = DEFAULT_RULE_PRESET_MATRICES.workspace,
+    capabilities,
+    matrix,
     requireFsEnforcement = false,
     unenforcedDefaults = "refuse",
     patternRules = [],
-  } = resolved;
+  } = input;
+  const order = capabilities.map((c) => c.id);
 
   const isWriteCap = (cap: UniversalPermissionCapability): boolean =>
     cap === "fs_write_workspace" ||
@@ -326,9 +292,9 @@ export function buildCanonicalPermissionPolicy(
     cap === "fs_write_protected";
 
   const candidateRules: CanonicalPermissionRule[] = [];
-  for (const cap of UNIVERSAL_PERMISSION_CAPABILITIES) {
+  for (const { id: cap, default: canonicalDefault } of capabilities) {
     const effect = matrix[cap];
-    if (effect === canonicalDefaultEffect(cap)) {
+    if (effect === canonicalDefault) {
       continue;
     }
     if (posture === "bypass" && effect !== "allow") {
@@ -365,9 +331,7 @@ export function buildCanonicalPermissionPolicy(
   }
 
   candidateRules.sort((a, b) => {
-    const capDiff =
-      UNIVERSAL_PERMISSION_CAPABILITIES.indexOf(a.capability) -
-      UNIVERSAL_PERMISSION_CAPABILITIES.indexOf(b.capability);
+    const capDiff = order.indexOf(a.capability) - order.indexOf(b.capability);
     if (capDiff !== 0) return capDiff;
     return EFFECT_RANK[a.effect] - EFFECT_RANK[b.effect];
   });
@@ -385,74 +349,35 @@ export function buildCanonicalPermissionPolicy(
   };
 }
 
-export type UniversalPermissionMatrix = Record<
-  UniversalPermissionCapability,
-  PermissionRuleAction
->;
+export type UniversalPermissionMatrix = CapabilityEffects;
 
-export const DEFAULT_RULE_PRESET_MATRICES: Record<
-  UniversalRulePreset,
-  UniversalPermissionMatrix
-> = {
-  "read-only": {
-    fs_read_workspace: "allow",
-    fs_read_external: "ask",
-    fs_write_workspace: "deny",
-    fs_write_external: "deny",
-    fs_write_protected: "deny",
-    shell_exec: "deny",
-    network_web: "deny",
-    mcp_tool_call: "ask",
-  },
-  workspace: {
-    fs_read_workspace: "allow",
-    fs_read_external: "ask",
-    fs_write_workspace: "allow",
-    fs_write_external: "ask",
-    fs_write_protected: "deny",
-    shell_exec: "ask",
-    network_web: "ask",
-    mcp_tool_call: "allow",
-  },
-  "workspace-web": {
-    fs_read_workspace: "allow",
-    fs_read_external: "allow",
-    fs_write_workspace: "allow",
-    fs_write_external: "ask",
-    fs_write_protected: "deny",
-    shell_exec: "ask",
-    network_web: "allow",
-    mcp_tool_call: "allow",
-  },
-  custom: {
-    fs_read_workspace: "allow",
-    fs_read_external: "ask",
-    fs_write_workspace: "allow",
-    fs_write_external: "ask",
-    fs_write_protected: "deny",
-    shell_exec: "ask",
-    network_web: "ask",
-    mcp_tool_call: "allow",
-  },
-};
+/** The served rule set `id`, or `undefined` when the Hub does not offer it. */
+export function ruleSetFor(
+  ruleSets: RuleSetsResponse,
+  id: UniversalRulePreset,
+): RuleSet | undefined {
+  return ruleSets.rule_sets.find((set) => set.id === id);
+}
 
-export const DEFAULT_UNIVERSAL_PERMISSION_MATRICES: Record<
-  UniversalPermissionMode,
-  UniversalPermissionMatrix
-> = {
-  "auto-accept": {
-    fs_read_workspace: "allow",
-    fs_read_external: "allow",
-    fs_write_workspace: "allow",
-    fs_write_external: "allow",
-    fs_write_protected: "ask",
-    shell_exec: "allow",
-    network_web: "allow",
-    mcp_tool_call: "allow",
-  },
-  "workspace-write": DEFAULT_RULE_PRESET_MATRICES.workspace,
-  granular: DEFAULT_RULE_PRESET_MATRICES["workspace-web"],
-};
+/**
+ * The matrix and pattern rules a permission mode selects: `workspace-write` is the `workspace`
+ * rule set, `granular` the `workspace-web` rule set, and `auto-accept` allows every capability
+ * but protected paths (it runs under the `bypass` posture, which keeps only allow rules).
+ * `null` when the Hub does not offer the rule set.
+ */
+export function permissionModeRules(
+  mode: UniversalPermissionMode,
+  ruleSets: RuleSetsResponse,
+): Pick<RuleSet, "effects" | "pattern_rules"> | null {
+  if (mode === "auto-accept") {
+    const effects = {} as UniversalPermissionMatrix;
+    for (const { id } of ruleSets.capabilities) {
+      effects[id] = id === "fs_write_protected" ? "ask" : "allow";
+    }
+    return { effects, pattern_rules: [] };
+  }
+  return ruleSetFor(ruleSets, mode === "workspace-write" ? "workspace" : "workspace-web") ?? null;
+}
 
 export interface PermissionCompileReceipt {
   vendor: string;
@@ -470,33 +395,25 @@ export interface PermissionCompileReceipt {
 }
 
 export function compileUniversalPermissions(
-  vendor?: string | null,
-  posture: UniversalPermissionPosture = "ask",
-  sandbox: UniversalSandboxMode = "vendor-default",
-  matrix: UniversalPermissionMatrix = DEFAULT_RULE_PRESET_MATRICES.workspace,
-  options?: {
-    requireFsEnforcement?: boolean;
-    unenforcedDefaults?: UnenforcedDefaultsMode;
-    patternRules?: CanonicalPermissionRule[];
-  },
+  vendor: string | null | undefined,
+  input: BuildCanonicalPolicyInput,
 ): PermissionCompileReceipt {
+  const { posture, sandbox, capabilities, matrix } = input;
   const v = (vendor ?? "claude").trim().toLowerCase();
-  const policy = buildCanonicalPermissionPolicy(posture, sandbox, matrix, options);
+  const policy = buildCanonicalPermissionPolicy(input);
   const downgrades: string[] = [];
   const emulationNotices: string[] = [];
   const refused: string[] = [];
   const unenforced: CanonicalUnenforcedItem[] = [];
   const receiptLines: CanonicalReceiptLine[] = [];
 
-  const hasExplicitDeny = UNIVERSAL_PERMISSION_CAPABILITIES.some(
-    (cap) => matrix[cap] === "deny",
-  );
+  const hasExplicitDeny = capabilities.some(({ id }) => matrix[id] === "deny");
   if (posture === "bypass" && hasExplicitDeny) {
     refused.push(
       "posture=bypass skips rule evaluation and cannot enforce explicit deny rules.",
     );
   }
-  if (options?.requireFsEnforcement && sandbox === "off") {
+  if (input.requireFsEnforcement && sandbox === "off") {
     refused.push(
       "require_fs_enforcement=true requires sandbox=vendor-default (cannot enforce without OS sandbox boundary).",
     );
@@ -873,10 +790,12 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     useState<UniversalRulePreset>("workspace");
   const [permissionMode, setPermissionMode] =
     useState<UniversalPermissionMode>("auto-accept");
+  // The rule presets come from the Hub (#667). Until they load, there is no matrix: the rule
+  // controls are disabled and the spin-up sends the posture alone.
+  const { ruleSets, error: ruleSetsError } = useRuleSets(isOpen, apiClient);
   const [permissionMatrix, setPermissionMatrix] =
-    useState<UniversalPermissionMatrix>(
-      () => DEFAULT_RULE_PRESET_MATRICES.workspace,
-    );
+    useState<UniversalPermissionMatrix | null>(null);
+  const [patternRules, setPatternRules] = useState<CanonicalPermissionRule[]>([]);
   const [requireFsEnforcement, setRequireFsEnforcement] = useState(false);
   const [unenforcedDefaults, setUnenforcedDefaults] =
     useState<UnenforcedDefaultsMode>("refuse");
@@ -885,6 +804,16 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [lastSpinUpResult, setLastSpinUpResult] =
     useState<SpinUpSessionResponse | null>(null);
+
+  useEffect(() => {
+    if (!ruleSets || permissionMatrix) return;
+    const set = ruleSetFor(ruleSets, rulePreset);
+    if (set) {
+      setPermissionMatrix({ ...set.effects });
+      setPatternRules(set.pattern_rules);
+    }
+  }, [ruleSets, permissionMatrix, rulePreset]);
+  const rulesReady = ruleSets !== null && permissionMatrix !== null;
 
   useEffect(() => {
     if (isOpen) {
@@ -999,17 +928,18 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
             allocated_vite_port: worktreePreview.allocatedVitePort,
           }
         : {}),
-      ...(permissionsTouched
+      // Never a policy built from missing rule sets: without them, the posture alone.
+      ...(permissionsTouched && ruleSets && permissionMatrix
         ? {
-            permission_policy: buildCanonicalPermissionPolicy(
+            permission_policy: buildCanonicalPermissionPolicy({
               posture,
               sandbox,
-              permissionMatrix,
-              {
-                requireFsEnforcement,
-                unenforcedDefaults,
-              },
-            ),
+              capabilities: ruleSets.capabilities,
+              matrix: permissionMatrix,
+              requireFsEnforcement,
+              unenforcedDefaults,
+              patternRules,
+            }),
           }
         : {}),
     };
@@ -1484,16 +1414,19 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
 
           {/* Record #103: Universal Agent Permission & Auto-Accept Management (3-Layer Model) */}
           {(() => {
-            const compileReceipt = compileUniversalPermissions(
-              vendor,
-              posture,
-              sandbox,
-              permissionMatrix,
-              {
-                requireFsEnforcement,
-                unenforcedDefaults,
-              },
-            );
+            const compileReceipt =
+              ruleSets && permissionMatrix
+                ? compileUniversalPermissions(vendor, {
+                    posture,
+                    sandbox,
+                    capabilities: ruleSets.capabilities,
+                    matrix: permissionMatrix,
+                    requireFsEnforcement,
+                    unenforcedDefaults,
+                    patternRules,
+                  })
+                : null;
+            const rulesDisabled = submitting || !rulesReady;
             return (
               <div
                 data-testid="spin-up-permissions-section"
@@ -1608,7 +1541,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                       data-testid="spin-up-sandbox-select"
                       className="fd-select fd-mono"
                       value={sandbox}
-                      disabled={submitting}
+                      disabled={rulesDisabled}
                       onChange={(e) => {
                         const nextSandbox = e.target
                           .value as UniversalSandboxMode;
@@ -1645,22 +1578,24 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                       data-testid="spin-up-rule-preset-select"
                       className="fd-select fd-mono"
                       value={rulePreset}
-                      disabled={submitting}
+                      disabled={rulesDisabled}
                       onChange={(e) => {
                         const nextPreset = e.target
                           .value as UniversalRulePreset;
+                        const set = ruleSets && ruleSetFor(ruleSets, nextPreset);
+                        if (!set) return;
                         setPermissionsTouched(true);
                         setRulePreset(nextPreset);
-                        setPermissionMatrix({
-                          ...DEFAULT_RULE_PRESET_MATRICES[nextPreset],
-                        });
+                        setPermissionMatrix({ ...set.effects });
+                        setPatternRules(set.pattern_rules);
                       }}
                       style={{ width: "100%", fontSize: "10.5px" }}
                     >
-                      <option value="read-only">read-only</option>
-                      <option value="workspace">workspace</option>
-                      <option value="workspace-web">workspace-web</option>
-                      <option value="custom">custom</option>
+                      {(ruleSets?.rule_sets ?? []).map((set) => (
+                        <option key={set.id} value={set.id}>
+                          {set.id}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 </div>
@@ -1690,7 +1625,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                       data-testid="spin-up-require-fs-enforcement-checkbox"
                       checked={requireFsEnforcement}
                       disabled={
-                        submitting || sandbox === "off" || posture === "bypass"
+                        rulesDisabled || sandbox === "off" || posture === "bypass"
                       }
                       onChange={(e) => {
                         setPermissionsTouched(true);
@@ -1724,7 +1659,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                       data-testid="spin-up-unenforced-defaults-select"
                       className="fd-select fd-mono"
                       value={unenforcedDefaults}
-                      disabled={submitting}
+                      disabled={rulesDisabled}
                       onChange={(e) => {
                         setPermissionsTouched(true);
                         setUnenforcedDefaults(
@@ -1745,14 +1680,15 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                   data-testid="spin-up-permission-mode-select"
                   className="fd-select fd-mono"
                   value={permissionMode}
-                  disabled={submitting}
+                  disabled={rulesDisabled}
                   onChange={(e) => {
                     const nextMode = e.target.value as UniversalPermissionMode;
+                    const rules = ruleSets && permissionModeRules(nextMode, ruleSets);
+                    if (!rules) return;
                     setPermissionsTouched(true);
                     setPermissionMode(nextMode);
-                    setPermissionMatrix({
-                      ...DEFAULT_UNIVERSAL_PERMISSION_MATRICES[nextMode],
-                    });
+                    setPermissionMatrix({ ...rules.effects });
+                    setPatternRules(rules.pattern_rules);
                     if (nextMode === "auto-accept") {
                       setPosture("bypass");
                       setRequireFsEnforcement(false);
@@ -1785,7 +1721,8 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                     marginTop: "2px",
                   }}
                 >
-                  {UNIVERSAL_PERMISSION_CAPABILITIES.map((cap) => (
+                  {permissionMatrix &&
+                    (ruleSets?.capabilities ?? []).map(({ id: cap }) => (
                     <div
                       key={cap}
                       data-testid={`spin-up-perm-cap-${cap}`}
@@ -1807,16 +1744,16 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                         className="fd-select fd-mono"
                         style={{ fontSize: "10px", padding: "1px 4px" }}
                         value={permissionMatrix[cap]}
+                        disabled={rulesDisabled}
                         onChange={(e) => {
                           const nextAction = e.target
                             .value as PermissionRuleAction;
                           setPermissionsTouched(true);
                           setPermissionMode("granular");
                           setRulePreset("custom");
-                          setPermissionMatrix((prev) => ({
-                            ...prev,
-                            [cap]: nextAction,
-                          }));
+                          setPermissionMatrix(
+                            (prev) => prev && { ...prev, [cap]: nextAction },
+                          );
                         }}
                       >
                         <option value="allow">allow</option>
@@ -1827,72 +1764,86 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                   ))}
                 </div>
 
+                {!compileReceipt && (
+                  <div
+                    role="status"
+                    data-testid="spin-up-rule-sets-status"
+                    style={{ fontSize: "10.5px", color: "var(--text-muted)" }}
+                  >
+                    {ruleSetsError
+                      ? `Rule sets unavailable (${ruleSetsError}). Spin-up sends the posture only.`
+                      : "Loading rule sets…"}
+                  </div>
+                )}
+
                 {/* Compile Receipt & Downgrade Preview */}
-                <div
-                  data-testid="spin-up-compile-receipt"
-                  style={{
-                    padding: "6px 8px",
-                    borderRadius: "4px",
-                    backgroundColor: "var(--bg-surface)",
-                    border: "1px solid var(--border-subtle)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "4px",
-                    fontSize: "10.5px",
-                  }}
-                >
+                {compileReceipt && (
                   <div
-                    className="fd-mono"
-                    data-testid="spin-up-compile-native-flags"
-                    style={{ color: "var(--accent-primary)" }}
+                    data-testid="spin-up-compile-receipt"
+                    style={{
+                      padding: "6px 8px",
+                      borderRadius: "4px",
+                      backgroundColor: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "4px",
+                      fontSize: "10.5px",
+                    }}
                   >
-                    Compiled ({compileReceipt.vendor}):{" "}
-                    {compileReceipt.nativeFlagsOrConfig}
-                  </div>
-                  <div
-                    className="fd-mono"
-                    data-testid="spin-up-canonical-policy-preview"
-                    style={{ color: "var(--text-secondary)", fontSize: "10px" }}
-                  >
-                    Policy v{compileReceipt.policy.schema_version}: posture=
-                    {compileReceipt.policy.posture} · sandbox=
-                    {compileReceipt.policy.sandbox} · rules=
-                    {compileReceipt.policy.rules.length} · unenforced_defaults=
-                    {compileReceipt.policy.unenforced_defaults ?? "refuse"}
-                  </div>
-                  {compileReceipt.downgrades.length > 0 && (
                     <div
-                      data-testid="spin-up-compile-downgrades"
-                      style={{ color: "#FBBF24" }}
+                      className="fd-mono"
+                      data-testid="spin-up-compile-native-flags"
+                      style={{ color: "var(--accent-primary)" }}
                     >
-                      Downgrade: {compileReceipt.downgrades.join(" ")}
+                      Compiled ({compileReceipt.vendor}):{" "}
+                      {compileReceipt.nativeFlagsOrConfig}
                     </div>
-                  )}
-                  {compileReceipt.emulationNotices.length > 0 && (
                     <div
-                      data-testid="spin-up-compile-emulation"
-                      style={{ color: "var(--text-secondary)" }}
+                      className="fd-mono"
+                      data-testid="spin-up-canonical-policy-preview"
+                      style={{ color: "var(--text-secondary)", fontSize: "10px" }}
                     >
-                      Emulated: {compileReceipt.emulationNotices.join(" ")}
+                      Policy v{compileReceipt.policy.schema_version}: posture=
+                      {compileReceipt.policy.posture} · sandbox=
+                      {compileReceipt.policy.sandbox} · rules=
+                      {compileReceipt.policy.rules.length} · unenforced_defaults=
+                      {compileReceipt.policy.unenforced_defaults ?? "refuse"}
                     </div>
-                  )}
-                  {compileReceipt.refused.length > 0 && (
+                    {compileReceipt.downgrades.length > 0 && (
+                      <div
+                        data-testid="spin-up-compile-downgrades"
+                        style={{ color: "#FBBF24" }}
+                      >
+                        Downgrade: {compileReceipt.downgrades.join(" ")}
+                      </div>
+                    )}
+                    {compileReceipt.emulationNotices.length > 0 && (
+                      <div
+                        data-testid="spin-up-compile-emulation"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        Emulated: {compileReceipt.emulationNotices.join(" ")}
+                      </div>
+                    )}
+                    {compileReceipt.refused.length > 0 && (
+                      <div
+                        data-testid="spin-up-compile-refused"
+                        style={{ color: "#F87171", fontWeight: 600 }}
+                      >
+                        Refused: {compileReceipt.refused.join(" ")}
+                      </div>
+                    )}
                     <div
-                      data-testid="spin-up-compile-refused"
-                      style={{ color: "#F87171", fontWeight: 600 }}
+                      className="fd-mono"
+                      data-testid="spin-up-compile-respawn-notice"
+                      style={{ color: "var(--text-muted)", fontSize: "10px" }}
                     >
-                      Refused: {compileReceipt.refused.join(" ")}
+                      Requires Respawn if Changed Later:{" "}
+                      {compileReceipt.respawnOnLaterChange.join(", ")}
                     </div>
-                  )}
-                  <div
-                    className="fd-mono"
-                    data-testid="spin-up-compile-respawn-notice"
-                    style={{ color: "var(--text-muted)", fontSize: "10px" }}
-                  >
-                    Requires Respawn if Changed Later:{" "}
-                    {compileReceipt.respawnOnLaterChange.join(", ")}
                   </div>
-                </div>
+                )}
               </div>
             );
           })()}

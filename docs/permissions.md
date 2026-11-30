@@ -107,7 +107,32 @@ and Muse when the plan needs a writable sandbox or profile, until the policy ack
 | `workspace-web` | `ask` | allow workspace reads and writes; allow the web |
 | `custom` | `ask` | none |
 
-Every preset uses `sandbox: vendor-default`. `Preset::policy()` builds each one.
+Every preset uses `sandbox: vendor-default`. `Preset::policy()` builds each one, and it is the
+only definition of the rule sets: FerroDeck keeps no copy.
+
+`GET /api/v1/permissions/rule-sets` serves them, derived from `Preset::policy()`. Any
+authenticated caller may read it, as for `GET /api/v1/vendors`.
+
+```json
+{"capabilities":[{"default":"ask","id":"fs_read_workspace"}, ...,
+                 {"default":"deny","id":"fs_write_protected"}, ...],
+ "rule_sets":[{"effects":{"fs_read_external":"ask","fs_read_workspace":"allow",
+                          "fs_write_workspace":"deny","network_web":"deny", ...},
+               "id":"read-only","pattern_rules":[]}, ...]}
+```
+
+* `capabilities`: every capability in wire order, with its canonical default.
+* `rule_sets`: the presets in display order. `effects` holds every capability's effect: the
+  preset's whole-capability rule, or the canonical default. `pattern_rules` holds the rules
+  with a pattern, as a policy serializes them (no preset has one today). The preset's policy is
+  the `effects` that differ from the default, as whole-capability rules, then `pattern_rules`.
+  The posture and sandbox are not served: a launch takes them from the catalog preset or the
+  request.
+
+FerroDeck's spin-up and agent settings rule controls read this endpoint. While it loads or after
+it fails, the controls are disabled and a spin-up sends the posture alone, never a policy. Before
+#667 FerroDeck had its own matrices, which differed in nine places (for example, `workspace`
+asked for the web and allowed MCP tools); the served values are the Rust ones.
 
 ## The compile contract
 

@@ -25,6 +25,7 @@ pub mod lifecycle;
 mod mcp_api;
 pub mod nodes;
 mod operators;
+mod permissions_api;
 mod pr_feedback;
 mod project_config_lock;
 pub mod project_delete;

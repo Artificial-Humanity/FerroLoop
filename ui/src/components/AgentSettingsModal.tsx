@@ -2,6 +2,7 @@ import { AreaBadge, areaReferenceIndex, CoverageChips } from "./AreaCoverage";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { HubApiClient, HubApiError } from "../api/client";
 import { roleLabel, roleOptions, selectedRoleOptions, useRoles } from "../hooks/useRoles";
+import { useRuleSets } from "../hooks/useRuleSets";
 import type { AreaRecord, HubAuthority, ProjectSummary, SessionQuotaUsage } from "../types/api";
 import { projectChoices } from "../hooks/useProjects";
 import {
@@ -33,15 +34,13 @@ import {
   type EstimatedContextUsage,
 } from "./ChatPane";
 import {
-  DEFAULT_RULE_PRESET_MATRICES,
-  DEFAULT_UNIVERSAL_PERMISSION_MATRICES,
-  UNIVERSAL_PERMISSION_CAPABILITIES,
   buildCanonicalPermissionPolicy,
-  canonicalDefaultEffect,
   compileUniversalPermissions,
   computeWorktreeBootstrapPreview,
+  permissionModeRules,
   resolvePermissionChangeClass,
   resolveVendorPermissionPreview,
+  ruleSetFor,
   type CanonicalPermissionPolicy,
   type CanonicalPermissionRule,
   type CanonicalRulePattern,
@@ -60,14 +59,12 @@ import {
 } from "./SpinUpAgentModal";
 
 export {
-  DEFAULT_RULE_PRESET_MATRICES,
-  DEFAULT_UNIVERSAL_PERMISSION_MATRICES,
-  UNIVERSAL_PERMISSION_CAPABILITIES,
   buildCanonicalPermissionPolicy,
-  canonicalDefaultEffect,
   compileUniversalPermissions,
+  permissionModeRules,
   resolvePermissionChangeClass,
   resolveVendorPermissionPreview,
+  ruleSetFor,
   type CanonicalPermissionPolicy,
   type CanonicalPermissionRule,
   type CanonicalRulePattern,
@@ -540,10 +537,19 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
     useState<UniversalRulePreset>("workspace");
   const [agentPermissionMode, setAgentPermissionMode] =
     useState<UniversalPermissionMode>("auto-accept");
+  // The rule presets come from the Hub (#667); until they load there is no matrix.
+  const { ruleSets, error: ruleSetsError } = useRuleSets(isOpen, apiClient);
   const [agentPermissionMatrix, setAgentPermissionMatrix] =
-    useState<UniversalPermissionMatrix>(
-      () => DEFAULT_RULE_PRESET_MATRICES.workspace,
-    );
+    useState<UniversalPermissionMatrix | null>(null);
+  const [agentPatternRules, setAgentPatternRules] = useState<CanonicalPermissionRule[]>([]);
+  useEffect(() => {
+    if (!ruleSets || agentPermissionMatrix) return;
+    const set = ruleSetFor(ruleSets, agentRulePreset);
+    if (set) {
+      setAgentPermissionMatrix({ ...set.effects });
+      setAgentPatternRules(set.pattern_rules);
+    }
+  }, [ruleSets, agentPermissionMatrix, agentRulePreset]);
   const [agentRequireFsEnforcement, setAgentRequireFsEnforcement] =
     useState(false);
   const [agentUnenforcedDefaults, setAgentUnenforcedDefaults] =
@@ -1986,16 +1992,19 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                 hostTelemetryForPerms.transportMode,
                 "sandbox",
               );
-              const compileReceipt = compileUniversalPermissions(
-                effectiveAdapter,
-                agentPosture,
-                agentSandbox,
-                agentPermissionMatrix,
-                {
-                  requireFsEnforcement: agentRequireFsEnforcement,
-                  unenforcedDefaults: agentUnenforcedDefaults,
-                },
-              );
+              const compileReceipt =
+                ruleSets && agentPermissionMatrix
+                  ? compileUniversalPermissions(effectiveAdapter, {
+                      posture: agentPosture,
+                      sandbox: agentSandbox,
+                      capabilities: ruleSets.capabilities,
+                      matrix: agentPermissionMatrix,
+                      requireFsEnforcement: agentRequireFsEnforcement,
+                      unenforcedDefaults: agentUnenforcedDefaults,
+                      patternRules: agentPatternRules,
+                    })
+                  : null;
+              const rulesDisabled = !compileReceipt;
               return (
                 <div
                   data-testid="agent-permissions-section"
@@ -2143,6 +2152,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                         data-testid="agent-sandbox-select"
                         className="fd-select fd-mono"
                         value={agentSandbox}
+                        disabled={rulesDisabled}
                         onChange={(e) => {
                           const nextSandbox = e.target
                             .value as UniversalSandboxMode;
@@ -2191,13 +2201,15 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                         data-testid="agent-rule-preset-select"
                         className="fd-select fd-mono"
                         value={agentRulePreset}
+                        disabled={rulesDisabled}
                         onChange={(e) => {
                           const nextPreset = e.target
                             .value as UniversalRulePreset;
+                          const set = ruleSets && ruleSetFor(ruleSets, nextPreset);
+                          if (!set) return;
                           setAgentRulePreset(nextPreset);
-                          setAgentPermissionMatrix({
-                            ...DEFAULT_RULE_PRESET_MATRICES[nextPreset],
-                          });
+                          setAgentPermissionMatrix({ ...set.effects });
+                          setAgentPatternRules(set.pattern_rules);
                         }}
                         style={{
                           width: "100%",
@@ -2207,10 +2219,11 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                           fontSize: "10.5px",
                         }}
                       >
-                        <option value="read-only">read-only</option>
-                        <option value="workspace">workspace</option>
-                        <option value="workspace-web">workspace-web</option>
-                        <option value="custom">custom</option>
+                        {(ruleSets?.rule_sets ?? []).map((set) => (
+                          <option key={set.id} value={set.id}>
+                            {set.id}
+                          </option>
+                        ))}
                       </select>
                     </div>
                   </div>
@@ -2243,7 +2256,9 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                         data-testid="agent-require-fs-enforcement-checkbox"
                         checked={agentRequireFsEnforcement}
                         disabled={
-                          agentSandbox === "off" || agentPosture === "bypass"
+                          rulesDisabled ||
+                          agentSandbox === "off" ||
+                          agentPosture === "bypass"
                         }
                         onChange={(e) =>
                           setAgentRequireFsEnforcement(e.target.checked)
@@ -2281,6 +2296,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                         data-testid="agent-unenforced-defaults-select"
                         className="fd-select fd-mono"
                         value={agentUnenforcedDefaults}
+                        disabled={rulesDisabled}
                         onChange={(e) =>
                           setAgentUnenforcedDefaults(
                             e.target.value as UnenforcedDefaultsMode,
@@ -2306,12 +2322,14 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                     data-testid="agent-permission-mode-select"
                     className="fd-select fd-mono"
                     value={agentPermissionMode}
+                    disabled={rulesDisabled}
                     onChange={(e) => {
                       const nextMode = e.target.value as UniversalPermissionMode;
+                      const rules = ruleSets && permissionModeRules(nextMode, ruleSets);
+                      if (!rules) return;
                       setAgentPermissionMode(nextMode);
-                      setAgentPermissionMatrix({
-                        ...DEFAULT_UNIVERSAL_PERMISSION_MATRICES[nextMode],
-                      });
+                      setAgentPermissionMatrix({ ...rules.effects });
+                      setAgentPatternRules(rules.pattern_rules);
                       if (nextMode === "auto-accept") {
                         setAgentPosture("bypass");
                         setAgentRequireFsEnforcement(false);
@@ -2349,7 +2367,7 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                       gap: "4px",
                     }}
                   >
-                    {UNIVERSAL_PERMISSION_CAPABILITIES.map((cap) => {
+                    {(agentPermissionMatrix ? (ruleSets?.capabilities ?? []) : []).map(({ id: cap }) => {
                       const capChangeClass = resolvePermissionChangeClass(
                         effectiveAdapter,
                         hostTelemetryForPerms.transportMode,
@@ -2399,16 +2417,16 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                               minWidth: 0,
                               maxWidth: "100%",
                             }}
-                            value={agentPermissionMatrix[cap]}
+                            value={agentPermissionMatrix?.[cap]}
+                            disabled={rulesDisabled}
                             onChange={(e) => {
                               const nextAction = e.target
                                 .value as PermissionRuleAction;
                               setAgentPermissionMode("granular");
                               setAgentRulePreset("custom");
-                              setAgentPermissionMatrix((prev) => ({
-                                ...prev,
-                                [cap]: nextAction,
-                              }));
+                              setAgentPermissionMatrix(
+                                (prev) => prev && { ...prev, [cap]: nextAction },
+                              );
                             }}
                           >
                             <option value="allow">allow</option>
@@ -2420,67 +2438,81 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                     })}
                   </div>
 
+                  {!compileReceipt && (
+                    <div
+                      role="status"
+                      data-testid="agent-rule-sets-status"
+                      style={{ fontSize: "10.5px", color: "var(--text-muted)" }}
+                    >
+                      {ruleSetsError
+                        ? `Rule sets unavailable (${ruleSetsError}).`
+                        : "Loading rule sets…"}
+                    </div>
+                  )}
+
                   {/* Compile Receipt & Downgrade Preview */}
-                  <div
-                    data-testid="agent-compile-receipt"
-                    style={{
-                      padding: "6px 8px",
-                      borderRadius: "4px",
-                      backgroundColor: "var(--bg-surface)",
-                      border: "1px solid var(--border-subtle)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "4px",
-                      fontSize: "10.5px",
-                      minWidth: 0,
-                      overflowWrap: "anywhere",
-                      wordBreak: "break-word",
-                    }}
-                  >
+                  {compileReceipt && (
                     <div
-                      className="fd-mono"
-                      data-testid="agent-compile-native-flags"
-                      style={{ color: "var(--accent-primary)" }}
+                      data-testid="agent-compile-receipt"
+                      style={{
+                        padding: "6px 8px",
+                        borderRadius: "4px",
+                        backgroundColor: "var(--bg-surface)",
+                        border: "1px solid var(--border-subtle)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "4px",
+                        fontSize: "10.5px",
+                        minWidth: 0,
+                        overflowWrap: "anywhere",
+                        wordBreak: "break-word",
+                      }}
                     >
-                      Compiled ({compileReceipt.vendor}):{" "}
-                      {compileReceipt.nativeFlagsOrConfig}
+                      <div
+                        className="fd-mono"
+                        data-testid="agent-compile-native-flags"
+                        style={{ color: "var(--accent-primary)" }}
+                      >
+                        Compiled ({compileReceipt.vendor}):{" "}
+                        {compileReceipt.nativeFlagsOrConfig}
+                      </div>
+                      <div
+                        className="fd-mono"
+                        data-testid="agent-canonical-policy-preview"
+                        style={{ color: "var(--text-secondary)", fontSize: "10px" }}
+                      >
+                        Policy v{compileReceipt.policy.schema_version}: posture=
+                        {compileReceipt.policy.posture} · sandbox=
+                        {compileReceipt.policy.sandbox} · rules=
+                        {compileReceipt.policy.rules.length} · unenforced_defaults=
+                        {compileReceipt.policy.unenforced_defaults ?? "refuse"}
+                      </div>
+                      {compileReceipt.downgrades.length > 0 && (
+                        <div
+                          data-testid="agent-compile-downgrades"
+                          style={{ color: "#FBBF24" }}
+                        >
+                          Downgrade: {compileReceipt.downgrades.join(" ")}
+                        </div>
+                      )}
+                      {compileReceipt.emulationNotices.length > 0 && (
+                        <div
+                          data-testid="agent-compile-emulation"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          Emulated: {compileReceipt.emulationNotices.join(" ")}
+                        </div>
+                      )}
+                      {compileReceipt.refused.length > 0 && (
+                        <div
+                          data-testid="agent-compile-refused"
+                          style={{ color: "#F87171", fontWeight: 600 }}
+                        >
+                          Refused: {compileReceipt.refused.join(" ")}
+                        </div>
+                      )}
                     </div>
-                    <div
-                      className="fd-mono"
-                      data-testid="agent-canonical-policy-preview"
-                      style={{ color: "var(--text-secondary)", fontSize: "10px" }}
-                    >
-                      Policy v{compileReceipt.policy.schema_version}: posture=
-                      {compileReceipt.policy.posture} · sandbox=
-                      {compileReceipt.policy.sandbox} · rules=
-                      {compileReceipt.policy.rules.length} · unenforced_defaults=
-                      {compileReceipt.policy.unenforced_defaults ?? "refuse"}
-                    </div>
-                    {compileReceipt.downgrades.length > 0 && (
-                      <div
-                        data-testid="agent-compile-downgrades"
-                        style={{ color: "#FBBF24" }}
-                      >
-                        Downgrade: {compileReceipt.downgrades.join(" ")}
-                      </div>
-                    )}
-                    {compileReceipt.emulationNotices.length > 0 && (
-                      <div
-                        data-testid="agent-compile-emulation"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        Emulated: {compileReceipt.emulationNotices.join(" ")}
-                      </div>
-                    )}
-                    {compileReceipt.refused.length > 0 && (
-                      <div
-                        data-testid="agent-compile-refused"
-                        style={{ color: "#F87171", fontWeight: 600 }}
-                      >
-                        Refused: {compileReceipt.refused.join(" ")}
-                      </div>
-                    )}
-                  </div>
+                  )}
 
                   <div
                     style={{
@@ -2496,8 +2528,9 @@ export const AgentSettingsModal: React.FC<AgentSettingsModalProps> = ({
                       className="fd-btn fd-btn-primary"
                       data-testid="agent-save-permissions-btn"
                       style={{ fontSize: "11px", padding: "4px 8px" }}
-                      disabled={compileReceipt.refused.length > 0}
+                      disabled={!compileReceipt || compileReceipt.refused.length > 0}
                       onClick={() => {
+                        if (!compileReceipt) return;
                         setAgentPermissionSavedStatus(
                           `Saved PermissionPolicy v${compileReceipt.policy.schema_version} (posture=${compileReceipt.policy.posture}, sandbox=${compileReceipt.policy.sandbox}, rules=${compileReceipt.policy.rules.length}) for ${displayTarget}.`,
                         );
