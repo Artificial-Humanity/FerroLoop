@@ -5,13 +5,13 @@
 //! review markers to enforce the tiered agent rights hierarchy:
 //! `assistant` / other non-lead roles / `custom:<slug>` -> `lead(<project>)` -> `lab_manager` -> `owner`.
 //!
-//! Once the Director model is in use ([`DirectorTree::in_use`]), the chain comes from the area
-//! tree instead: the Directors of the author's level and of every level above it, then `owner`
-//! (see [`evaluate_pr_policy_in_tree`]).
+//! Once the Owner turns the Director model on ([`DirectorTree::in_use`]), the chain comes from
+//! the area tree instead: the Directors of the levels common to the project and to every
+//! co-authoring Director, up to the Workspace, then `owner` (see [`evaluate_pr_policy_in_tree`]).
 
 use crate::agent::{AgentRecord, AgentRole, AgentStatus};
 use crate::at::At;
-use crate::authority::{DirectorTree, Directs};
+use crate::authority::{AreaTreeError, DirectorTree, Directs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -451,11 +451,13 @@ pub fn evaluate_pr_policy(
 }
 
 /// [`evaluate_pr_policy`] with the area tree. While `tree` is not in use
-/// ([`DirectorTree::in_use`]) the decision is exactly the legacy one. Otherwise an attributed,
-/// unprotected pull request goes to [`RequiredTier::Director`]: the chain starts at the
-/// project's level, or higher when a co-author directs a level above it, and every non-co-author
-/// Director from there up to the Workspace is eligible (peers and level skips allowed; the
-/// Directors of lower levels never). No eligible Director, or a broken tree, means Owner.
+/// ([`DirectorTree::in_use`]: the Owner has not turned the Director model on) the decision is
+/// exactly the legacy one. Otherwise an attributed, unprotected pull request goes to
+/// [`RequiredTier::Director`]: the eligible levels are the common ancestors (self included) of
+/// the project and of every level a co-author directs, and every non-co-author Director from
+/// the lowest of them up to the Workspace is eligible (peers and level skips allowed; Directors
+/// of lower levels or of other branches never). No eligible Director, or a broken tree, means
+/// Owner.
 pub fn evaluate_pr_policy_in_tree(
     project: &str,
     commits: &[PrCommitSummary],
@@ -670,6 +672,11 @@ pub fn evaluate_pr_policy_in_tree(
 
 /// The Director review chain for an attributed, unprotected pull request in `project`: the
 /// required tier and its first eligible Director, or `None` (Owner) with the reason pushed.
+///
+/// The eligible levels are the common ancestors (self included) of the PR's project and of
+/// every level a co-author directs: a Director of a lower level, or of a level on another
+/// branch, never reviews a request a Director above or beside it co-authored. When the only
+/// common level is the Workspace, its Directors are eligible, then the Owner.
 fn director_review(
     tree: &DirectorTree,
     project: &str,
@@ -677,20 +684,32 @@ fn director_review(
     co_author_levels: &[Directs],
     escalation_reasons: &mut Vec<String>,
 ) -> Option<(RequiredTier, String)> {
+    let broken = |reasons: &mut Vec<String>, e: AreaTreeError| {
+        reasons.push(format!("area tree is broken ({e}); escalating to owner"));
+    };
     let levels = match tree.levels(project) {
         Ok(levels) => levels,
         Err(e) => {
-            escalation_reasons.push(format!("area tree is broken ({e}); escalating to owner"));
+            broken(escalation_reasons, e);
             return None;
         }
     };
-    // A co-author who directs a level on the chain lifts its start there: a Director of a
-    // lower level never reviews a request from a Director above it.
-    let start = co_author_levels
+    let mut co_author_chains = Vec::new();
+    for level in co_author_levels {
+        match tree.levels_of(level) {
+            Ok(chain) => co_author_chains.push(chain),
+            Err(e) => {
+                broken(escalation_reasons, e);
+                return None;
+            }
+        }
+    }
+    // Both walks end at the Workspace, so the common levels are a tail of `levels` and the
+    // Workspace is always among them.
+    let start = levels
         .iter()
-        .filter_map(|level| levels.iter().position(|l| l == level))
-        .max()
-        .unwrap_or(0);
+        .position(|level| co_author_chains.iter().all(|chain| chain.contains(level)))
+        .unwrap_or(levels.len() - 1);
     let mut eligible = Vec::new();
     let mut first_level = None;
     for level in &levels[start..] {
@@ -1066,6 +1085,7 @@ pub fn verify_merge_approvals(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authority::{DirectorModel, DirectorSetting};
     use crate::ids::{AgentId, seq_iri};
 
     /// The Reviewer App's login and user id; the default set allows the id, not the login.
@@ -2858,6 +2878,22 @@ Signed-off-by: Someone <someone@example.com>
 
     const WS: &str = "artificial-humanity";
 
+    /// The Owner's Director setting with the model on.
+    fn opt_in(ws: Option<&str>) -> DirectorSetting {
+        DirectorSetting {
+            director_model: DirectorModel::Enabled,
+            workspace_node: ws.map(str::to_string),
+        }
+    }
+
+    /// The setting with the model off (the stored default, or an explicit `disabled`).
+    fn opt_out(ws: Option<&str>) -> DirectorSetting {
+        DirectorSetting {
+            director_model: DirectorModel::Disabled,
+            workspace_node: ws.map(str::to_string),
+        }
+    }
+
     /// Workspace (Jarvis, WsDir) > a (ADir1, ADir2) > b (BDir), c; members in a and b.
     fn director_roster() -> Vec<AgentRecord> {
         vec![
@@ -2880,7 +2916,7 @@ Signed-off-by: Someone <someone@example.com>
                 area("b", Some("a")),
                 area("c", Some("a")),
             ],
-            Some(WS.into()),
+            &opt_in(Some(WS)),
         )
     }
 
@@ -2998,7 +3034,7 @@ Signed-off-by: Someone <someone@example.com>
         let eval = eval_in(WS, &["WsDir"], &["src/x.rs"]);
         assert_eq!(eval.required_tier, director_tier(WS, &["jarvis"]));
         // Protected paths still need the Owner.
-        let eval = eval_in("b", &["EngB"], &[".agents/ferroloop.toml"]);
+        let eval = eval_in("b", &["EngB"], &[".agents/AGENTS.md"]);
         assert_eq!(eval.required_tier, RequiredTier::Owner);
         assert!(!can_approve(&eval, "jarvis"));
     }
@@ -3009,7 +3045,7 @@ Signed-off-by: Someone <someone@example.com>
         let tree = DirectorTree::new(
             &agents,
             vec![area("a", Some("b")), area("b", Some("a"))],
-            Some(WS.into()),
+            &opt_in(Some(WS)),
         );
         let eval = evaluate_pr_policy_in_tree(
             "b",
@@ -3026,7 +3062,7 @@ Signed-off-by: Someone <someone@example.com>
 
     #[test]
     fn legacy_roles_join_the_tree_once_it_is_in_use() {
-        // A parent link turns the model on with no `director` agent: Ferris (lead) directs
+        // The Owner opt-in turns the model on with no `director` agent: Ferris (lead) directs
         // ferroloop, Jarvis (lab_manager) the Workspace.
         let agents = sample_roster();
         let tree = DirectorTree::new(
@@ -3036,7 +3072,7 @@ Signed-off-by: Someone <someone@example.com>
                 area("ferroloop", None),
                 area("sub", Some("ferroloop")),
             ],
-            None,
+            &opt_in(None),
         );
         let eval = evaluate_pr_policy_in_tree(
             "sub",
@@ -3131,39 +3167,362 @@ Signed-off-by: Someone <someone@example.com>
         out
     }
 
+    /// Areas for the legacy scenarios, with parent links: links alone never turn the model on.
+    fn linked_legacy_areas() -> Vec<crate::agent::AreaRecord> {
+        vec![
+            area(WS, None),
+            area("ai-lab-amd", None),
+            area("ferroloop", None),
+            area("prosodia", Some("ferroloop")),
+            area("sonora", Some("prosodia")),
+            area("website", Some("ai-lab-amd")),
+        ]
+    }
+
+    /// The gate, not the legacy rule: with the opt-in off, a `director` registration and parent
+    /// links change nothing, so the tree-aware evaluation equals the legacy one for every legacy
+    /// scenario. `legacy_tiers_hold_with_the_opt_in_off` pins the legacy tiers themselves.
     #[test]
-    fn legacy_decisions_are_unchanged_without_directors_or_parent_links() {
-        for workspace in [None, Some(WS.to_string()), Some("ai-lab-amd".to_string())] {
-            for (agents, project, commits, files) in legacy_scenarios() {
-                let areas = ["ferroloop", "prosodia", "website", "ai-lab-amd", WS]
-                    .into_iter()
-                    .map(|k| area(k, None));
-                let tree = DirectorTree::new(&agents, areas, workspace.clone());
-                assert!(!tree.in_use());
-                let legacy =
-                    evaluate_pr_policy(project, &commits, &files, &[], &agents, "lmcfarlin");
-                let in_tree = evaluate_pr_policy_in_tree(
-                    project,
-                    &commits,
-                    &files,
+    fn with_the_opt_in_off_the_tree_is_ignored() {
+        let settings = [
+            DirectorSetting::default(),
+            opt_out(Some(WS)),
+            opt_out(Some("ai-lab-amd")),
+        ];
+        for setting in &settings {
+            for (mut agents, project, commits, files) in legacy_scenarios() {
+                agents.push(make_agent(
+                    20,
+                    "Dina",
+                    "ferroloop",
+                    AgentRole::Director,
                     &[],
-                    &agents,
-                    &tree,
-                    "lmcfarlin",
-                );
-                assert_eq!(legacy, in_tree, "{project} {commits:?}");
-                for caller in &agents {
-                    assert_eq!(
-                        authorize_agent_action(&legacy, caller),
-                        authorize_agent_action(&in_tree, caller)
+                ));
+                let tree = DirectorTree::new(&agents, linked_legacy_areas(), setting);
+                assert!(!tree.in_use());
+                for commits in [commits, by(&["Dina"])] {
+                    let legacy =
+                        evaluate_pr_policy(project, &commits, &files, &[], &agents, "lmcfarlin");
+                    let in_tree = evaluate_pr_policy_in_tree(
+                        project,
+                        &commits,
+                        &files,
+                        &[],
+                        &agents,
+                        &tree,
+                        "lmcfarlin",
                     );
-                    assert_eq!(
-                        authorize_agent_merge(&legacy, caller),
-                        authorize_agent_merge(&in_tree, caller)
-                    );
+                    assert_eq!(legacy, in_tree, "{project} {commits:?}");
+                    for caller in &agents {
+                        assert_eq!(
+                            authorize_agent_action(&legacy, caller),
+                            authorize_agent_action(&in_tree, caller)
+                        );
+                        assert_eq!(
+                            authorize_agent_merge(&legacy, caller),
+                            authorize_agent_merge(&in_tree, caller)
+                        );
+                    }
                 }
             }
         }
+    }
+
+    /// The expected legacy tiers, asserted directly, through the tree-aware entry point with a
+    /// `director` registration and parent links but the opt-in off.
+    #[test]
+    fn legacy_tiers_hold_with_the_opt_in_off() {
+        let lead = |p: &str| RequiredTier::Lead { project: p.into() };
+        let mut roster = sample_roster();
+        roster.push(make_agent(
+            20,
+            "Dina",
+            "ferroloop",
+            AgentRole::Director,
+            &[],
+        ));
+        let mut retired_lm = roster.clone();
+        retired_lm[0].status = AgentStatus::Retired;
+        let src = "src/a.rs";
+        let ci = ".github/workflows/ci.yml";
+        /// Roster, project, commits, changed file, expected tier, expected target reviewer.
+        type Case<'a> = (
+            &'a Vec<AgentRecord>,
+            &'a str,
+            Vec<PrCommitSummary>,
+            &'a str,
+            RequiredTier,
+            &'a str,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                &roster,
+                "ferroloop",
+                by(&["Felicia"]),
+                src,
+                lead("ferroloop"),
+                "ferris",
+            ),
+            (
+                &roster,
+                "ferroloop",
+                by(&["Felicia", "Ferris"]),
+                src,
+                RequiredTier::LabManager,
+                "jarvis",
+            ),
+            (
+                &roster,
+                "ferroloop",
+                by(&["Ferris"]),
+                src,
+                RequiredTier::LabManager,
+                "jarvis",
+            ),
+            (
+                &roster,
+                "ferroloop",
+                by(&["Jarvis"]),
+                src,
+                RequiredTier::Owner,
+                DEFAULT_OWNER_LOGIN,
+            ),
+            (
+                &roster,
+                "sonora",
+                by(&["Felicia"]),
+                src,
+                lead("sonora"),
+                "sonya",
+            ),
+            (
+                &roster,
+                "prosodia",
+                by(&["Felicia"]),
+                src,
+                RequiredTier::LabManager,
+                "jarvis",
+            ),
+            (
+                &roster,
+                "ferroloop",
+                by(&["Felicia"]),
+                ci,
+                RequiredTier::Owner,
+                DEFAULT_OWNER_LOGIN,
+            ),
+            (
+                &roster,
+                "ferroloop",
+                by(&["Nobody"]),
+                src,
+                RequiredTier::Owner,
+                DEFAULT_OWNER_LOGIN,
+            ),
+            (
+                &roster,
+                "ferroloop",
+                Vec::new(),
+                src,
+                RequiredTier::Owner,
+                DEFAULT_OWNER_LOGIN,
+            ),
+            // A `director` is a plain member while the opt-in is off.
+            (
+                &roster,
+                "ferroloop",
+                by(&["Dina"]),
+                src,
+                lead("ferroloop"),
+                "ferris",
+            ),
+            (
+                &retired_lm,
+                "ferroloop",
+                by(&["Ferris"]),
+                src,
+                RequiredTier::Owner,
+                DEFAULT_OWNER_LOGIN,
+            ),
+            (
+                &retired_lm,
+                "prosodia",
+                by(&["Felicia"]),
+                src,
+                RequiredTier::Owner,
+                DEFAULT_OWNER_LOGIN,
+            ),
+        ];
+        for (agents, project, commits, file, tier, target) in cases {
+            let tree = DirectorTree::new(agents, linked_legacy_areas(), &opt_out(Some(WS)));
+            let eval = evaluate_pr_policy_in_tree(
+                project,
+                &commits,
+                &[file.to_string()],
+                &[],
+                agents,
+                &tree,
+                DEFAULT_OWNER_LOGIN,
+            );
+            assert_eq!(eval.required_tier, tier, "{project} {commits:?} {file}");
+            assert_eq!(eval.target_reviewer, target, "{project} {commits:?} {file}");
+        }
+        // With the opt-in off, Dina's `director` role grants nothing.
+        let tree = DirectorTree::new(&roster, linked_legacy_areas(), &opt_out(Some(WS)));
+        let eval = evaluate_pr_policy_in_tree(
+            "ferroloop",
+            &by(&["Felicia"]),
+            &[src.to_string()],
+            &[],
+            &roster,
+            &tree,
+            DEFAULT_OWNER_LOGIN,
+        );
+        assert!(matches!(
+            authorize_agent_action(&eval, &roster[5]),
+            Err(PolicyRefusal::InsufficientRole { .. })
+        ));
+        assert!(authorize_agent_action(&eval, &roster[1]).is_ok());
+    }
+
+    #[test]
+    fn the_opt_in_switches_the_same_registry_to_tree_decisions() {
+        let mut roster = sample_roster();
+        roster.push(make_agent(
+            20,
+            "Dina",
+            "ferroloop",
+            AgentRole::Director,
+            &[],
+        ));
+        let eval = |setting: &DirectorSetting, project: &str, authors: &[&str]| {
+            let tree = DirectorTree::new(&roster, linked_legacy_areas(), setting);
+            evaluate_pr_policy_in_tree(
+                project,
+                &by(authors),
+                &["src/a.rs".to_string()],
+                &[],
+                &roster,
+                &tree,
+                DEFAULT_OWNER_LOGIN,
+            )
+        };
+        // Off: legacy. On: Directors of the area tree (prosodia sits under ferroloop).
+        let off = eval(&opt_out(Some(WS)), "prosodia", &["Felicia"]);
+        assert_eq!(off.required_tier, RequiredTier::LabManager);
+        let on = eval(&opt_in(Some(WS)), "prosodia", &["Felicia"]);
+        assert_eq!(
+            on.required_tier,
+            director_tier("ferroloop", &["dina", "ferris", "jarvis"])
+        );
+        assert!(authorize_agent_action(&on, &roster[5]).is_ok());
+        let off = eval(&opt_out(Some(WS)), "ferroloop", &["Dina"]);
+        assert_eq!(
+            off.required_tier,
+            RequiredTier::Lead {
+                project: "ferroloop".into()
+            }
+        );
+        let on = eval(&opt_in(Some(WS)), "ferroloop", &["Dina"]);
+        assert_eq!(
+            on.required_tier,
+            director_tier("ferroloop", &["ferris", "jarvis"])
+        );
+    }
+
+    /// Workspace (Jarvis, WsDir) > a (ADir1) ; Workspace > x (XDir) > y (YDir) > z (ZDir), and
+    /// x > w (WDir).
+    fn two_branches() -> (Vec<AgentRecord>, DirectorTree) {
+        let agents = vec![
+            make_agent(1, "Jarvis", WS, AgentRole::LabManager, &[]),
+            make_agent(2, "WsDir", WS, AgentRole::Director, &[]),
+            make_agent(3, "ADir1", "a", AgentRole::Director, &[]),
+            make_agent(4, "XDir", "x", AgentRole::Director, &[]),
+            make_agent(5, "YDir", "y", AgentRole::Director, &[]),
+            make_agent(6, "ZDir", "z", AgentRole::Director, &[]),
+            make_agent(7, "WDir", "w", AgentRole::Director, &[]),
+            make_agent(8, "EngZ", "z", AgentRole::Tester, &[]),
+        ];
+        let tree = DirectorTree::new(
+            &agents,
+            vec![
+                area(WS, None),
+                area("a", None),
+                area("x", None),
+                area("y", Some("x")),
+                area("z", Some("y")),
+                area("w", Some("x")),
+            ],
+            &opt_in(Some(WS)),
+        );
+        (agents, tree)
+    }
+
+    fn eval_branches(project: &str, authors: &[&str]) -> (Vec<AgentRecord>, PrPolicyEvaluation) {
+        let (agents, tree) = two_branches();
+        let eval = evaluate_pr_policy_in_tree(
+            project,
+            &by(authors),
+            &["src/x.rs".to_string()],
+            &[],
+            &agents,
+            &tree,
+            DEFAULT_OWNER_LOGIN,
+        );
+        (agents, eval)
+    }
+
+    #[test]
+    fn a_director_filing_under_another_branch_gets_only_common_ancestors() {
+        // ADir1 directs `a`; the PR names `z`, deep in the `x` branch. Only the Workspace is
+        // common, so z's, y's and x's Directors are not eligible.
+        let (agents, eval) = eval_branches("z", &["ADir1"]);
+        assert_eq!(eval.required_tier, director_tier(WS, &["jarvis", "wsdir"]));
+        for name in ["zdir", "ydir", "xdir"] {
+            let caller = agents.iter().find(|a| a.name_key == name).unwrap();
+            assert!(
+                matches!(
+                    authorize_agent_action(&eval, caller),
+                    Err(PolicyRefusal::InsufficientRole { .. })
+                ),
+                "{name}"
+            );
+        }
+        // A member of z with ADir1 as co-author: the same.
+        let (_, eval) = eval_branches("z", &["EngZ", "ADir1"]);
+        assert_eq!(eval.required_tier, director_tier(WS, &["jarvis", "wsdir"]));
+        // Workspace Directors are co-authors too: the Owner.
+        let (_, eval) = eval_branches("z", &["ADir1", "Jarvis", "WsDir"]);
+        assert_eq!(eval.required_tier, RequiredTier::Owner);
+        assert!(
+            eval.escalation_reasons
+                .iter()
+                .any(|r| r.contains("escalating to owner")),
+            "{eval:?}"
+        );
+    }
+
+    #[test]
+    fn sibling_directors_meet_at_their_common_parent() {
+        // WDir (w, under x) files under z (x > y > z): the common levels are x and the
+        // Workspace, so y's and z's Directors are not eligible.
+        let (_, eval) = eval_branches("z", &["WDir"]);
+        assert_eq!(
+            eval.required_tier,
+            director_tier("x", &["xdir", "jarvis", "wsdir"])
+        );
+        // Two co-authoring Directors on one branch: the higher one sets the start.
+        let (_, eval) = eval_branches("z", &["ZDir", "YDir"]);
+        assert_eq!(
+            eval.required_tier,
+            director_tier("x", &["xdir", "jarvis", "wsdir"])
+        );
+        // A member PR in z still starts at z.
+        let (_, eval) = eval_branches("z", &["EngZ"]);
+        assert_eq!(
+            eval.required_tier,
+            director_tier("z", &["zdir", "ydir", "xdir", "jarvis", "wsdir"])
+        );
     }
 
     #[test]

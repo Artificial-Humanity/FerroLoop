@@ -304,14 +304,11 @@ fn send_wire_notification(
     Ok(())
 }
 
-/// The Director tree for review routing: areas from the workspace store, the Workspace area
-/// from the workspace configuration on disk (never from a pull request head).
+/// The Director tree for review routing: the areas and the Owner-only Director setting, both
+/// from the workspace store. No file and no working tree is read for this decision.
 fn director_tree(ws_store: &AnyStore, agents: &[AgentRecord]) -> Result<DirectorTree> {
-    let root = std::env::current_dir()
-        .ok()
-        .and_then(|dir| fl_core::find_workspace_root(&dir));
-    DirectorTree::from_registry(ws_store, agents, root.as_deref())
-        .context("could not read the area tree from the workspace store")
+    DirectorTree::from_registry(ws_store, agents)
+        .context("could not read the area tree or the Director setting from the workspace store")
 }
 
 pub fn run(

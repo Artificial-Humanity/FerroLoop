@@ -234,26 +234,6 @@ pub enum AreaCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Set or clear an area's parent link in the area tree (Director review chain).
-    ///
-    /// Refuses an unknown area or parent, a cycle, and a link that would leave any area more
-    /// than 32 links deep. The first parent link raises the store to format 10; older fl
-    /// builds then refuse the store.
-    #[command(group(clap::ArgGroup::new("target").required(true).args(["parent", "none"])))]
-    SetParent {
-        /// The area to link (its `area_key`).
-        area: String,
-        /// The parent area's `area_key`.
-        parent: Option<String>,
-        /// Clear the parent link: the area becomes top-level, under the Workspace.
-        #[arg(long)]
-        none: bool,
-        /// Author recording this update.
-        #[arg(long)]
-        by: String,
-        #[arg(long)]
-        json: bool,
-    },
     /// List all registered coverage areas.
     List {
         #[arg(long)]
@@ -804,35 +784,6 @@ pub fn run_with_store_file<
                         saved.name,
                         saved.path.as_deref().unwrap_or("-"),
                         saved.purpose
-                    );
-                }
-                Ok(())
-            }
-            AreaCmd::SetParent {
-                area,
-                parent,
-                none: _,
-                by,
-                json,
-            } => {
-                let areas = store
-                    .list_areas()
-                    .map_err(|e| (1, e.to_string()))?
-                    .into_iter()
-                    .map(|a| (a.area_key.clone(), a))
-                    .collect();
-                let mut rec = fl_core::authority::relink_area(&areas, &area, parent.as_deref())
-                    .map_err(|e| (1, e.to_string()))?;
-                rec.updated_at = now_at();
-                rec.by = by.trim().to_string();
-                let saved = store.upsert_area(rec).map_err(|e| (1, e.to_string()))?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&saved).unwrap());
-                } else {
-                    println!(
-                        "{}\tparent={}",
-                        saved.area_key,
-                        saved.parent.as_deref().unwrap_or("-")
                     );
                 }
                 Ok(())

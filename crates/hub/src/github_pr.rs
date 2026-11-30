@@ -164,18 +164,13 @@ impl HubGithub {
     }
 }
 
-/// The Director tree for review routing: areas from the store, the Workspace area from the
-/// workspace configuration on disk (never from a pull request head).
-fn director_tree(
-    state: &HubState,
-    store: &AnyStore,
-    agents: &[AgentRecord],
-) -> Result<DirectorTree, HttpResponse> {
-    let root = fl_core::find_workspace_root(&state.config.repo_root);
-    DirectorTree::from_registry(store, agents, root.as_deref()).map_err(|e| {
+/// The Director tree for review routing: the areas and the Owner-only Director setting, both
+/// from the workspace store. No file and no working tree is read for this decision.
+fn director_tree(store: &AnyStore, agents: &[AgentRecord]) -> Result<DirectorTree, HttpResponse> {
+    DirectorTree::from_registry(store, agents).map_err(|e| {
         HttpResponse::json(
             500,
-            json!({ "error": format!("could not read the area tree: {e}") }),
+            json!({ "error": format!("could not read the area tree or the Director setting: {e}") }),
         )
     })
 }
@@ -342,7 +337,7 @@ pub(crate) fn handle_post_pr_merge(
         Err(resp) => return resp,
     };
     let agents = store.list_agents(None, true).unwrap_or_default();
-    let tree = match director_tree(state, store, &agents) {
+    let tree = match director_tree(store, &agents) {
         Ok(tree) => tree,
         Err(resp) => return resp,
     };
@@ -487,7 +482,7 @@ pub(crate) fn handle_post_pr_review(
         Err(resp) => return resp,
     };
     let agents = store.list_agents(None, true).unwrap_or_default();
-    let tree = match director_tree(state, store, &agents) {
+    let tree = match director_tree(store, &agents) {
         Ok(tree) => tree,
         Err(resp) => return resp,
     };
@@ -1205,6 +1200,65 @@ mod tests {
                 .unwrap()
                 .contains("nothing was posted")
         );
+    }
+
+    #[test]
+    fn the_director_model_follows_only_the_owner_setting_in_the_store() {
+        let mut f = Fixture::new();
+        f.state.config.github = HubGithub::default();
+        {
+            let store = f.state.open_store().unwrap();
+            store
+                .register_agent(RegisterAgentArgs {
+                    display_name: "Dina".into(),
+                    email: None,
+                    project: "ferroloop".into(),
+                    role: AgentRole::Director,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace: true,
+                    at: stamp::now(),
+                    by: "owner".into(),
+                })
+                .unwrap();
+        }
+        // A planted workspace file has no effect: the setting lives only in the store.
+        let agents_dir = f.state.config.repo_root.join(".agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("ferroloop.toml"),
+            "[directors]\nworkspace_node = \"ferroloop\"\ndirector_model = \"enabled\"\n",
+        )
+        .unwrap();
+        let approve = |who: &str| {
+            f.post(
+                PEER,
+                None,
+                "/api/v1/prs/1/review",
+                &json!({
+                    "by": who, "project": "ferroloop", "approve": true, "head_sha": "abc",
+                    "files": ["crates/core/src/lib.rs"], "commits": [co_authored("abc")],
+                }),
+            )
+        };
+        // Opt-in off: a `director` registration grants nothing; the Lead approves.
+        assert_eq!(approve("dina").status, 403);
+        let resp = approve("ferris");
+        assert_eq!(resp.status, 200);
+        assert_eq!(json_of(&resp)["policy"]["required_tier"]["tier"], "lead");
+        // A peer cannot turn the model on.
+        let on = json!({ "director_model": "enabled" });
+        let path = crate::director_api::SETTING;
+        assert_eq!(f.post(PEER, Some("dina"), path, &on).status, 403);
+        assert_eq!(approve("dina").status, 403);
+        // The Owner turns it on: the tree decides.
+        assert_eq!(f.post(OWNER, None, path, &on).status, 200);
+        let resp = approve("dina");
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let tier = &json_of(&resp)["policy"]["required_tier"];
+        assert_eq!(tier["tier"], "director");
+        assert_eq!(tier["area"], "ferroloop");
+        assert_eq!(tier["eligible"], json!(["dina", "ferris"]));
     }
 
     #[test]

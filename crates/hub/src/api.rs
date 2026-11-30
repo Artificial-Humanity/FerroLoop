@@ -431,6 +431,9 @@ fn route_http_request(state: &HubState, req: &HttpRequest) -> HttpResponse {
     if let Some(resp) = crate::balance_api::route(state, &authority, req) {
         return resp;
     }
+    if let Some(resp) = crate::director_api::route(state, &authority, req) {
+        return resp;
+    }
     if let Some(resp) = crate::mcp_api::route(state, &authority, req) {
         return resp;
     }
@@ -2826,6 +2829,7 @@ fn is_reserved_hub_slug(slug: &str) -> bool {
         || slug.starts_with(crate::lifecycle::HOSTED_RESPAWN_STATE_SLUG_PREFIX)
         || slug.starts_with(NOTICE_STATE_SLUG_PREFIX)
         || is_hosted_version_state_slug(slug)
+        || fl_core::authority::is_reserved_authority_slug(slug)
 }
 
 fn is_internal_hub_entry(entry: &StateEntry) -> bool {

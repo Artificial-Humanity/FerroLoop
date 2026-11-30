@@ -1,34 +1,45 @@
 //! Director authority from the area tree (Director model, slice 1).
 //!
 //! The tree is the store's area parent links, not the directory layout. Its top is the
-//! Workspace: a configured area key (`[directors] workspace_node` in the Owner-protected
-//! `.agents/ferroloop.toml`), or, with no configuration, an unnamed level above every
-//! top-level area. An agent directs one level:
+//! Workspace: the area named by the Owner-only Director setting (`workspace_node`), or, with
+//! none, an unnamed level above every top-level area. An agent directs one level:
 //!
 //! - `director` and the legacy `lead` direct the agent's primary project (`project`), or the
-//!   Workspace when that project is the configured Workspace area;
+//!   Workspace when that project is the Workspace area;
 //! - the legacy `lab_manager` directs the Workspace.
 //!
 //! Stored role values never change here: the resolver maps them at the use site, because role
 //! strings sit inside wire message digests and review markers.
 //!
 //! The effective Directors of an area are the Directors of the nearest level (the area itself
-//! included) that has any. While no active `director` agent exists and no area has a parent
-//! link, [`DirectorTree::in_use`] is `false` and callers keep the legacy Lead / Lab Manager
-//! behaviour unchanged.
+//! included) that has any.
+//!
+//! **Activation.** The model governs only when the Owner has turned it on in the Director
+//! setting (`director_model: enabled`, [`DirectorSetting`]). Nothing else turns it on: not a
+//! `director` registration, not a parent link, not a nested project. Without the opt-in,
+//! [`DirectorTree::in_use`] is `false` and every caller keeps the legacy Lead / Lab Manager
+//! decision.
+//!
+//! **The Director setting** is a workspace runtime state entry under the reserved key
+//! [`DIRECTOR_SETTING_SLUG`]. Only the Hub's Owner-only endpoint writes it; the generic state
+//! writers (`fl state`, the FerroState MCP tools, the Hub state API) refuse every key with the
+//! [`AUTHORITY_SLUG_PREFIX`], and `fl state sync` neither exports nor imports them. Each change
+//! made through the Hub also writes one audit entry ([`write_authority_audit`]). The CLI and
+//! the Hub read the setting from the workspace store; no file and no working tree is consulted.
 
 use crate::agent::{AgentRecord, AgentRole, AgentStatus, AreaRecord};
-use crate::state::validate_slug;
-use crate::store::{AgentRegistry, StoreError};
-use serde::Deserialize;
+use crate::at::At;
+use crate::state::{
+    MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
+    UpsertStateArgs, validate_slug,
+};
+use crate::store::{AgentRegistry, StateStore, StoreError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
 
 /// The most parent links an ancestry walk follows before it reports [`AreaTreeError::TooDeep`].
 pub const MAX_AREA_DEPTH: usize = 32;
-
-/// The Owner-protected workspace configuration file, relative to the workspace root.
-pub const WORKSPACE_CONFIG: &str = ".agents/ferroloop.toml";
 
 /// The label of the Workspace level when no Workspace area is configured.
 pub const UNNAMED_WORKSPACE: &str = "workspace";
@@ -134,25 +145,168 @@ pub fn relink_area(
     Ok(updated)
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct WorkspaceConfigFile {
+/// The prefix of every reserved authority key: workspace runtime entries that only the Hub's
+/// Owner-only endpoints write.
+pub const AUTHORITY_SLUG_PREFIX: &str = "fl-authority-";
+
+/// Workspace runtime key of the Owner-only [`DirectorSetting`].
+pub const DIRECTOR_SETTING_SLUG: &str = "fl-authority-director-setting";
+
+/// Key prefix of the audit entries the Hub writes for each authority change.
+pub const AUTHORITY_AUDIT_PREFIX: &str = "fl-authority-audit-";
+
+/// Whether `slug` is a reserved authority key, which the generic state writers refuse.
+pub fn is_reserved_authority_slug(slug: &str) -> bool {
+    slug.trim()
+        .to_ascii_lowercase()
+        .starts_with(AUTHORITY_SLUG_PREFIX)
+}
+
+/// Whether the Owner has turned the Director model on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectorModel {
+    /// Legacy Lead / Lab Manager decisions (the default).
+    #[default]
+    Disabled,
+    /// Review decisions come from the area tree.
+    Enabled,
+}
+
+/// The Owner-only Director configuration, kept in the workspace store under
+/// [`DIRECTOR_SETTING_SLUG`]. Absent means the default: model off, no Workspace area.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectorSetting {
+    /// The Owner opt-in. Only `enabled` turns the Director model on.
     #[serde(default)]
-    directors: DirectorsSection,
+    pub director_model: DirectorModel,
+    /// The area key of the Workspace level (the approved value is `artificial-humanity`).
+    /// `None`: the Workspace level is unnamed and directed by `lab_manager` agents only.
+    #[serde(default)]
+    pub workspace_node: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct DirectorsSection {
-    workspace_node: Option<String>,
+impl DirectorSetting {
+    /// Whether the Director model governs.
+    pub fn enabled(&self) -> bool {
+        self.director_model == DirectorModel::Enabled
+    }
+
+    /// Check the Workspace area key and store it normalized.
+    pub fn validated(mut self) -> Result<Self, String> {
+        if let Some(raw) = self.workspace_node.take() {
+            let key = validate_slug(raw.trim().to_ascii_lowercase().as_str())
+                .map_err(|e| format!("invalid `workspace_node`: {e}"))?;
+            self.workspace_node = Some(key);
+        }
+        Ok(self)
+    }
 }
 
-/// The configured Workspace area key from `<workspace_root>/.agents/ferroloop.toml`
-/// (`[directors] workspace_node`). Read from the workspace on disk, never from a pull request
-/// head. A missing, unreadable or invalid file, or an invalid key, gives `None`: the Workspace
-/// level is then unnamed and directed by `lab_manager` agents only.
-pub fn workspace_area_from(workspace_root: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(workspace_root.join(WORKSPACE_CONFIG)).ok()?;
-    let file: WorkspaceConfigFile = toml::from_str(&raw).ok()?;
-    validate_slug(file.directors.workspace_node?.trim()).ok()
+fn runtime_value(
+    store: &(impl StateStore + ?Sized),
+    slug: &str,
+) -> Result<Option<Value>, StoreError> {
+    let Some(entry) =
+        store.get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, slug)?
+    else {
+        return Ok(None);
+    };
+    match entry.payload {
+        StatePayload::Runtime(rt) => Ok(Some(rt.value)),
+        _ => Err(StoreError::InvalidState(format!(
+            "`{slug}` is not a runtime entry"
+        ))),
+    }
+}
+
+fn write_runtime(
+    store: &(impl StateStore + ?Sized),
+    slug: &str,
+    value: Value,
+    at: At,
+    by: &str,
+) -> Result<(), StoreError> {
+    store.upsert_state(UpsertStateArgs {
+        scope: StateScope::Workspace,
+        slug: slug.to_string(),
+        sensitivity: SensitivityPatch::Inherit,
+        payload: StatePayload::Runtime(RuntimeEntry {
+            value,
+            merge_mode: MergeMode::LastWriter,
+        }),
+        at,
+        by: by.to_string(),
+    })?;
+    Ok(())
+}
+
+/// The stored Director setting, or the default (model off) when none is stored. A stored value
+/// that does not decode or validate is an error, never the default: callers fail closed.
+pub fn read_director_setting(
+    store: &(impl StateStore + ?Sized),
+) -> Result<DirectorSetting, StoreError> {
+    let Some(value) = runtime_value(store, DIRECTOR_SETTING_SLUG)? else {
+        return Ok(DirectorSetting::default());
+    };
+    serde_json::from_value::<DirectorSetting>(value)
+        .map_err(|e| e.to_string())
+        .and_then(DirectorSetting::validated)
+        .map_err(|e| {
+            StoreError::InvalidState(format!("the stored Director setting does not read: {e}"))
+        })
+}
+
+/// Store `setting`, validated first. Only the Hub's Owner-only endpoint calls this.
+pub fn write_director_setting(
+    store: &(impl StateStore + ?Sized),
+    setting: &DirectorSetting,
+    at: At,
+    by: &str,
+) -> Result<DirectorSetting, StoreError> {
+    let setting = setting
+        .clone()
+        .validated()
+        .map_err(StoreError::InvalidState)?;
+    let value =
+        serde_json::to_value(&setting).map_err(|e| StoreError::InvalidState(e.to_string()))?;
+    write_runtime(store, DIRECTOR_SETTING_SLUG, value, at, by)?;
+    Ok(setting)
+}
+
+/// One authority change, as its audit entry records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityAudit {
+    /// `director_setting` or `area_parent`.
+    pub change: String,
+    /// The authority the change was made with (the Owner's actor name).
+    pub by: String,
+    pub at_ms: u64,
+    /// The changed area, for `area_parent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    pub before: Value,
+    pub after: Value,
+}
+
+/// Write `audit` under the first free `fl-authority-audit-<at_ms>-<n>` and return that key.
+pub fn write_authority_audit(
+    store: &(impl StateStore + ?Sized),
+    audit: &AuthorityAudit,
+    at: At,
+) -> Result<String, StoreError> {
+    let value = serde_json::to_value(audit).map_err(|e| StoreError::InvalidState(e.to_string()))?;
+    let mut n = 0u32;
+    let slug = loop {
+        let slug = format!("{AUTHORITY_AUDIT_PREFIX}{}-{n}", audit.at_ms);
+        if runtime_value(store, &slug)?.is_none() {
+            break slug;
+        }
+        n += 1;
+    };
+    write_runtime(store, &slug, value, at, &audit.by)?;
+    Ok(slug)
 }
 
 /// One level of the authority tree: a project area, or the Workspace at the top.
@@ -172,23 +326,21 @@ pub struct DirectorTree {
 }
 
 impl DirectorTree {
-    /// Build the tree from registry records. Only active agents direct anything.
+    /// Build the tree from registry records and the Director setting. Only active agents
+    /// direct anything; the tree is in use only when `setting` turns the model on.
     pub fn new(
         agents: &[AgentRecord],
         areas: impl IntoIterator<Item = AreaRecord>,
-        workspace_area: Option<String>,
+        setting: &DirectorSetting,
     ) -> Self {
         let areas: BTreeMap<String, AreaRecord> = areas
             .into_iter()
             .map(|area| (area.area_key.clone(), area))
             .collect();
         let mut tree = Self {
-            in_use: areas.values().any(|area| area.parent.is_some())
-                || agents
-                    .iter()
-                    .any(|a| a.status == AgentStatus::Active && a.role == AgentRole::Director),
+            in_use: setting.enabled(),
             areas,
-            workspace_area,
+            workspace_area: setting.workspace_node.clone(),
             assignments: BTreeMap::new(),
         };
         for agent in agents {
@@ -203,22 +355,20 @@ impl DirectorTree {
         tree
     }
 
-    /// Read areas from `store` and the Workspace area from the workspace configuration.
+    /// Read the areas and the Owner-only Director setting from the workspace `store`. A stored
+    /// setting that does not read is an error (callers fail closed).
     pub fn from_registry(
-        store: &impl AgentRegistry,
+        store: &(impl AgentRegistry + StateStore),
         agents: &[AgentRecord],
-        workspace_root: Option<&Path>,
     ) -> Result<Self, StoreError> {
+        let setting = read_director_setting(store)?;
         let areas = store.list_areas()?;
-        Ok(Self::new(
-            agents,
-            areas,
-            workspace_root.and_then(workspace_area_from),
-        ))
+        Ok(Self::new(agents, areas, &setting))
     }
 
-    /// Whether the Director model governs: an active `director` agent exists or an area has a
-    /// parent link. Otherwise callers keep the legacy Lead / Lab Manager decisions.
+    /// Whether the Director model governs: only when the Owner's Director setting says
+    /// `director_model: enabled`. Otherwise callers keep the legacy Lead / Lab Manager
+    /// decisions, whatever the registry and the area tree hold.
     pub fn in_use(&self) -> bool {
         self.in_use
     }
@@ -274,8 +424,12 @@ impl DirectorTree {
     /// The levels from `area` up to the Workspace, `area` first. An area the store does not
     /// know is a top-level area. The walk stops at the configured Workspace area.
     pub fn levels(&self, area: &str) -> Result<Vec<Directs>, AreaTreeError> {
-        let start = self.level_of(area);
-        let Directs::Area(key) = &start else {
+        self.levels_of(&self.level_of(area))
+    }
+
+    /// [`Self::levels`] from a level: the level itself, then each level above it.
+    pub fn levels_of(&self, start: &Directs) -> Result<Vec<Directs>, AreaTreeError> {
+        let Directs::Area(key) = start else {
             return Ok(vec![Directs::Workspace]);
         };
         let chain = match self.areas.get(key) {
@@ -344,6 +498,14 @@ mod tests {
             .iter()
             .map(|a| (a.area_key.clone(), a.clone()))
             .collect()
+    }
+
+    /// The Director setting with the model on and `ws` as the Workspace area.
+    fn on(ws: Option<&str>) -> DirectorSetting {
+        DirectorSetting {
+            director_model: DirectorModel::Enabled,
+            workspace_node: ws.map(str::to_string),
+        }
     }
 
     fn abcd() -> Vec<AreaRecord> {
@@ -469,7 +631,7 @@ mod tests {
             agent(2, "adir", "a", AgentRole::Director),
             agent(3, "eng", "b", AgentRole::Tester),
         ];
-        let tree = DirectorTree::new(&agents, abcd(), Some("artificial-humanity".into()));
+        let tree = DirectorTree::new(&agents, abcd(), &on(Some("artificial-humanity")));
         assert!(tree.in_use());
         for child in ["b", "c", "d"] {
             assert!(tree.director_of(child).is_empty());
@@ -494,7 +656,7 @@ mod tests {
             agent(2, "adir", "a", AgentRole::Director),
             agent(3, "bdir", "b", AgentRole::Director),
         ];
-        let tree = DirectorTree::new(&agents, abcd(), Some("artificial-humanity".into()));
+        let tree = DirectorTree::new(&agents, abcd(), &on(Some("artificial-humanity")));
         assert_eq!(
             tree.effective_directors("b").unwrap(),
             Some((Directs::Area("b".into()), vec!["bdir".to_string()]))
@@ -514,7 +676,7 @@ mod tests {
             agent(2, "amy", "a", AgentRole::Director),
             retired,
         ];
-        let tree = DirectorTree::new(&agents, abcd(), None);
+        let tree = DirectorTree::new(&agents, abcd(), &on(None));
         assert_eq!(
             tree.director_of("a"),
             ["amy".to_string(), "zed".to_string()]
@@ -531,11 +693,7 @@ mod tests {
         let tree = DirectorTree::new(
             &agents,
             vec![area("artificial-humanity", None), area("ferroloop", None)],
-            None,
-        );
-        assert!(
-            !tree.in_use(),
-            "no director and no parent link keeps legacy"
+            &on(None),
         );
         assert_eq!(tree.director_of("ferroloop"), ["ferris".to_string()]);
         assert_eq!(tree.directs(&agents[0]), Some(Directs::Workspace));
@@ -561,7 +719,7 @@ mod tests {
         let mut areas = abcd();
         // A parent link above the Workspace is ignored: the walk stops at the Workspace.
         areas[1].parent = Some("artificial-humanity".into());
-        let tree = DirectorTree::new(&agents, areas, Some("artificial-humanity".into()));
+        let tree = DirectorTree::new(&agents, areas, &on(Some("artificial-humanity")));
         assert_eq!(tree.label(&Directs::Workspace), "artificial-humanity");
         assert_eq!(
             tree.director_of("artificial-humanity"),
@@ -582,25 +740,93 @@ mod tests {
     }
 
     #[test]
-    fn workspace_area_is_read_from_the_config_file_with_a_safe_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(workspace_area_from(dir.path()), None);
-        std::fs::create_dir_all(dir.path().join(".agents")).unwrap();
-        let file = dir.path().join(WORKSPACE_CONFIG);
-        std::fs::write(
-            &file,
-            "[directors]\nworkspace_node = \"artificial-humanity\"\n",
+    fn only_the_owner_opt_in_turns_the_model_on() {
+        // A `director` registration and parent links, but no opt-in: not in use.
+        let agents = vec![
+            agent(1, "jarvis", "artificial-humanity", AgentRole::LabManager),
+            agent(2, "adir", "a", AgentRole::Director),
+        ];
+        let off = DirectorSetting {
+            director_model: DirectorModel::Disabled,
+            workspace_node: Some("artificial-humanity".into()),
+        };
+        assert!(!DirectorTree::new(&agents, abcd(), &off).in_use());
+        assert!(!DirectorTree::new(&agents, abcd(), &DirectorSetting::default()).in_use());
+        assert!(DirectorTree::new(&agents, abcd(), &on(None)).in_use());
+        // The opt-in alone turns it on, with no director and no link.
+        assert!(DirectorTree::new(&[], vec![area("a", None)], &on(None)).in_use());
+    }
+
+    #[test]
+    fn the_director_setting_lives_in_the_store_and_fails_closed() {
+        let store = crate::MemStore::default();
+        assert_eq!(
+            read_director_setting(&store).unwrap(),
+            DirectorSetting::default()
+        );
+        let tree = DirectorTree::from_registry(&store, &[]).unwrap();
+        assert!(!tree.in_use());
+        let saved = write_director_setting(
+            &store,
+            &DirectorSetting {
+                director_model: DirectorModel::Enabled,
+                workspace_node: Some(" Artificial-Humanity ".into()),
+            },
+            At::from_unix_millis(2),
+            "lmcfarlin",
         )
         .unwrap();
+        assert_eq!(saved.workspace_node.as_deref(), Some("artificial-humanity"));
+        assert_eq!(read_director_setting(&store).unwrap(), saved);
+        let tree = DirectorTree::from_registry(&store, &[]).unwrap();
+        assert!(tree.in_use());
+        assert_eq!(tree.workspace_area(), Some("artificial-humanity"));
         assert_eq!(
-            workspace_area_from(dir.path()).as_deref(),
-            Some("artificial-humanity")
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::json!({"director_model": "enabled", "workspace_node": "artificial-humanity"})
         );
-        std::fs::write(&file, "[directors]\nworkspace_node = \"Not A Slug!\"\n").unwrap();
-        assert_eq!(workspace_area_from(dir.path()), None);
-        std::fs::write(&file, "not toml [").unwrap();
-        assert_eq!(workspace_area_from(dir.path()), None);
-        std::fs::write(&file, "[other]\nkey = 1\n").unwrap();
-        assert_eq!(workspace_area_from(dir.path()), None);
+        // A value that does not decode is an error, never the default.
+        write_runtime(
+            &store,
+            DIRECTOR_SETTING_SLUG,
+            serde_json::json!({"director_model": "maybe"}),
+            At::from_unix_millis(3),
+            "x",
+        )
+        .unwrap();
+        assert!(read_director_setting(&store).is_err());
+        assert!(DirectorTree::from_registry(&store, &[]).is_err());
+        assert!(
+            write_director_setting(
+                &store,
+                &DirectorSetting {
+                    director_model: DirectorModel::Enabled,
+                    workspace_node: Some("Not A Slug!".into()),
+                },
+                At::from_unix_millis(4),
+                "lmcfarlin",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn authority_keys_are_reserved_and_audits_do_not_collide() {
+        assert!(is_reserved_authority_slug(DIRECTOR_SETTING_SLUG));
+        assert!(is_reserved_authority_slug(" FL-Authority-Audit-1-0"));
+        assert!(!is_reserved_authority_slug("director-notes"));
+        let store = crate::MemStore::default();
+        let audit = AuthorityAudit {
+            change: "area_parent".into(),
+            by: "lmcfarlin".into(),
+            at_ms: 7,
+            area: Some("b".into()),
+            before: Value::Null,
+            after: serde_json::json!("a"),
+        };
+        let first = write_authority_audit(&store, &audit, At::from_unix_millis(7)).unwrap();
+        let second = write_authority_audit(&store, &audit, At::from_unix_millis(7)).unwrap();
+        assert_eq!(first, "fl-authority-audit-7-0");
+        assert_eq!(second, "fl-authority-audit-7-1");
     }
 }
