@@ -662,6 +662,14 @@ fn bad_permission_requests_are_refused_before_any_side_effect() {
             "needs confirmation",
         ),
         (
+            "preset id not single-line",
+            SpinUpRequest {
+                permission_preset: Some("work\nspace".into()),
+                ..req("ada", "claude")
+            },
+            "permission_preset must be single-line text",
+        ),
+        (
             "confirmation alone",
             SpinUpRequest {
                 confirm_permission_preset: true,
@@ -772,18 +780,27 @@ fn policy_spin_up_spawns_the_rules_once() {
 }
 
 /// The JSON form: both fields deserialize, and the Hub-internal resolved permission cannot be
-/// set from JSON.
+/// set from JSON: `launch_permission` is an unknown field there, so the request is refused.
 #[test]
 fn spin_up_request_json_carries_preset_and_policy() {
     let request: SpinUpRequest = serde_json::from_value(serde_json::json!({
         "persona": "ada", "vendor": "claude", "permission_preset": "workspace",
-        "confirm_permission_preset": true,
-        "launch_permission": {"kind": "axes", "posture": "bypass"}
+        "confirm_permission_preset": true
     }))
     .unwrap();
     assert_eq!(request.permission_preset.as_deref(), Some("workspace"));
     assert!(request.confirm_permission_preset);
     assert_eq!(request.launch_permission, None);
+    let err = serde_json::from_value::<SpinUpRequest>(serde_json::json!({
+        "persona": "ada", "vendor": "claude", "permission_preset": "workspace",
+        "launch_permission": {"kind": "axes", "posture": "bypass"}
+    }))
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unknown field `launch_permission`"),
+        "{err}"
+    );
     let request: SpinUpRequest = serde_json::from_value(serde_json::json!({
         "persona": "ada", "vendor": "claude",
         "permission_policy": {"schema_version": 1, "posture": "auto", "sandbox": "vendor-default"}
@@ -803,4 +820,258 @@ fn spin_up_request_json_carries_preset_and_policy() {
         }))
         .is_err()
     );
+}
+
+/// A Claude policy every vendor's per-session compile accepts: web fetch denied, so Claude's
+/// `--settings` carries `WebFetch` and a launch that loses the policy carries no `--settings`.
+fn web_deny_policy() -> PermissionPolicy {
+    let mut policy = PermissionPolicy::new(Posture::AcceptEdits, SandboxChoice::VendorDefault)
+        .rule(Capability::NetworkWeb, Effect::Deny, None::<Pattern>);
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    policy
+}
+
+fn policy_req(persona: &str, vendor: &str) -> SpinUpRequest {
+    SpinUpRequest {
+        permission_policy: Some(web_deny_policy()),
+        ..req(persona, vendor)
+    }
+}
+
+/// The per-session arguments of `vendor` for the web-deny policy, as the Hub compiles them.
+fn web_deny_args(env: &LifecycleEnv<'_>, vendor: &str) -> Vec<String> {
+    fl_wire::vendor_adapter::compile_launch_permission(
+        vendor,
+        &LaunchPermission::Policy(web_deny_policy()),
+        env.auto_approval_for(vendor),
+    )
+    .unwrap()
+    .args
+}
+
+fn launch_argvs(fake: &FakeRuntime) -> Vec<Vec<String>> {
+    fake.launches
+        .borrow()
+        .iter()
+        .map(|l| l.1.clone().expect("a launch spec").argv)
+        .collect()
+}
+
+/// A Claude session with the web-deny policy whose hydration was accepted and whose transcript
+/// exists, so its next restart or re-spin resumes it. Returns its vendor session id.
+fn resumable_claude(store: &MemStore, env: &LifecycleEnv<'_>, home: &Path) -> String {
+    let spun = spin_up(
+        store,
+        env,
+        &policy_req("ada", "claude"),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let generation = spun.hydration_generation.unwrap();
+    assert!(
+        record_hydration_ack(store, "ada", true, Some(&generation), Some("claude:ada")).unwrap()
+    );
+    let sid = find_hosted_session(store, &["claude:ada"])
+        .unwrap()
+        .unwrap()
+        .vendor_session_id
+        .unwrap();
+    super::tests::write_claude_transcript(home, false, &sid, "claude-opus-5-5", 10_000, false);
+    sid
+}
+
+/// Claude `--resume` carries the stored permission through BOTH launch tiers: the host adapter's
+/// `prepare_resume` (production Claude) and the CLI tier's resume spec.
+#[test]
+fn claude_resume_carries_the_stored_permission_on_both_tiers() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(fx.home.path());
+        let sid = resumable_claude(&store, &env, fx.home.path());
+        fake.clear();
+        fake.launches.borrow_mut().clear();
+        restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
+        let argv = only_argv(&fake);
+        assert!(
+            argv.windows(2).any(|w| w == ["--resume", &sid]),
+            "host tier {host_tier}: expected a resume: {argv:?}"
+        );
+        assert_carries_once(
+            &argv,
+            &web_deny_args(&env, "claude"),
+            &format!("resume (host tier {host_tier})"),
+        );
+    }
+}
+
+/// A `--resume` that does not survive startup falls back to a fresh launch, in a restart and in
+/// a re-spin of a stopped session; both launches carry the stored permission.
+#[test]
+fn the_fresh_launch_after_a_failed_resume_carries_the_stored_permission() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        for use_spin_up in [false, true] {
+            let what = format!("host tier {host_tier}, spin-up {use_spin_up}");
+            let store = MemStore::default();
+            let fake = FakeRuntime::default();
+            let env = fake.env(fx.home.path());
+            let sid = resumable_claude(&store, &env, fx.home.path());
+            fake.clear();
+            fake.launches.borrow_mut().clear();
+            // Alive at the first check, gone at the second.
+            fake.vanish_unit_after_owns_checks("Ada", 1);
+            let warnings = if use_spin_up {
+                let mut stopped = find_hosted_session(&store, &["claude:ada"])
+                    .unwrap()
+                    .unwrap();
+                stopped.status = STATUS_STOPPED.to_string();
+                persist_hosted_session(&store, &stopped, "owner").unwrap();
+                spin_up(
+                    &store,
+                    &env,
+                    &policy_req("ada", "claude"),
+                    "owner",
+                    Caller::Owner,
+                )
+                .unwrap()
+                .warnings
+            } else {
+                restart_hosted_session(&store, &env, "claude:ada", "owner")
+                    .unwrap()
+                    .warnings
+            };
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("resume_launch_did_not_survive")),
+                "{what}: {warnings:?}"
+            );
+            let argvs = launch_argvs(&fake);
+            assert_eq!(argvs.len(), 2, "{what}: {argvs:?}");
+            assert!(
+                argvs[0].windows(2).any(|w| w == ["--resume", &sid]),
+                "{what}"
+            );
+            assert!(!argvs[1].iter().any(|a| a == "--resume"), "{what}");
+            let expected = web_deny_args(&env, "claude");
+            assert_carries_once(&argvs[0], &expected, &format!("{what}: resume"));
+            assert_carries_once(&argvs[1], &expected, &format!("{what}: fresh fallback"));
+        }
+    }
+}
+
+/// A re-spin of a stopped Claude session that may not resume (its hydration was never
+/// accepted) launches fresh with the permission.
+#[test]
+fn the_fresh_launch_of_an_ineligible_resume_carries_the_permission() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(fx.home.path());
+        spin_up(
+            &store,
+            &env,
+            &policy_req("ada", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let mut stopped = find_hosted_session(&store, &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        super::tests::write_claude_transcript(
+            fx.home.path(),
+            false,
+            stopped.vendor_session_id.as_deref().unwrap(),
+            "claude-opus-5-5",
+            10_000,
+            false,
+        );
+        stopped.status = STATUS_STOPPED.to_string();
+        persist_hosted_session(&store, &stopped, "owner").unwrap();
+        fake.clear();
+        fake.launches.borrow_mut().clear();
+        let out = spin_up(
+            &store,
+            &env,
+            &policy_req("ada", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("unconfirmed_hydration")),
+            "host tier {host_tier}: {:?}",
+            out.warnings
+        );
+        assert_carries_once(
+            &only_argv(&fake),
+            &web_deny_args(&env, "claude"),
+            &format!("ineligible resume (host tier {host_tier})"),
+        );
+    }
+}
+
+/// A remodel whose new runtime does not start restores the old session with ITS stored
+/// permission, not with its posture alone.
+#[test]
+fn the_restore_after_a_failed_remodel_carries_the_old_permission() {
+    let fx = Fixture::new();
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(fx.home.path());
+        spin_up(
+            &store,
+            &env,
+            &policy_req("ada", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        fake.fail_windows.borrow_mut().push("codex".into());
+        let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+        let err = remodel_session(
+            &store,
+            &env,
+            &target,
+            &RemodelRequest {
+                vendor: "codex".into(),
+                ..RemodelRequest::default()
+            },
+            "owner",
+            Caller::Owner,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.status(), 502, "host tier {host_tier}: {err}");
+        assert!(
+            err.to_string().contains("restored on claude"),
+            "host tier {host_tier}: {err}"
+        );
+        let restored = find_hosted_session(&store, &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.status, STATUS_RUNNING);
+        assert_eq!(
+            restored.launch_permission,
+            Some(LaunchPermission::Policy(web_deny_policy()))
+        );
+        let argv = last_argv(&fake);
+        assert_carries_once(
+            &argv,
+            &web_deny_args(&env, "claude"),
+            &format!("restore (host tier {host_tier})"),
+        );
+    }
 }

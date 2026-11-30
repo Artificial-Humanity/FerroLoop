@@ -262,7 +262,17 @@ process's arguments), except the Codex shell rules.
 * `permission_policy`: a full canonical policy.
 
 Both a preset and a policy is a 400, and so is a `posture` other than `auto` that disagrees with
-the preset's or policy's posture. The Hub compiles the permission with its auto-approval setting
+the preset's or policy's posture. An unknown field is a 400, so a misspelled
+`permision_preset` does not launch with the posture alone. FerroDeck's `worktree_policy`,
+`allocated_port` and `allocated_vite_port` are accepted and not applied yet (#682).
+
+Only the Owner may choose a permission past the catalog's unconfirmed presets. Any other caller
+gets a 403, as for a chosen `context_window`, when the request has
+`confirm_permission_preset: true`, a preset whose catalog entry has `requires_confirmation`, or a
+`permission_policy` with posture `bypass`, sandbox `off` or `unenforced_defaults: acknowledge`.
+A Peer keeps every other catalog preset (including a Codex or Muse workspace preset that
+acknowledges unenforced defaults in its catalog entry) and any other policy. A remodel or balance
+switch takes no permission from its request: it compiles the stored one. The Hub compiles the permission with its auto-approval setting
 for the vendor; a refusal is a 400 with the compiler's reason, before anything starts. The hosted
 record stores the resolved permission (`launch_permission`) whenever the request named a preset
 or policy, even one that resolves to a posture alone (the `ask` preset), so a remodel or balance
@@ -278,6 +288,15 @@ them where its permission flags go and adds none of its own: no posture flag, an
 compiles that posture as before (Muse `auto` still turns its sandbox off). For Claude, the hosted
 update settings (`env.DISABLE_AUTOUPDATER`) merge into the permission's one `--settings`; a value
 that disagrees with them is a 400.
+
+### Rolling the Hub back
+
+A Hub older than this launch support ignores the hosted record's `launch_permission` field. It
+relaunches each agent (restart, crash respawn, Claude `--resume`, remodel) from the record's
+`posture` alone: the preset's or policy's rules and sandbox choice are dropped, and a Muse
+workspace preset relaunches with the legacy `--disable-sandbox` of posture `auto`. Before you
+roll the Hub back, stop or respawn with a posture alone every agent that was spun up with a
+`permission_preset` or `permission_policy` (its record shows `launch_permission`).
 
 ## What this does not do
 

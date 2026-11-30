@@ -3359,8 +3359,11 @@ impl SessionRuntime for FakeRuntime {
     }
 }
 
-/// `POST /api/v1/sessions/spin-up` body; the field names are the FerroDeck contract.
+/// `POST /api/v1/sessions/spin-up` body; the field names are the FerroDeck contract. An unknown
+/// field is refused (400), so a misspelled permission field (`permision_preset`) cannot launch
+/// with the posture alone.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpinUpRequest {
     #[serde(default)]
     pub persona: String,
@@ -3419,6 +3422,17 @@ pub struct SpinUpRequest {
     /// with the two fields above.
     #[serde(skip)]
     pub launch_permission: Option<fl_core::permissions::LaunchPermission>,
+    /// FerroDeck's worktree choice (`create`, `reuse` or `shared`). Accepted and not applied
+    /// yet; see #682.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_policy: Option<serde_json::Value>,
+    /// FerroDeck's preview of the worktree's dev-server port. Accepted and not applied yet; see
+    /// #682.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocated_port: Option<serde_json::Value>,
+    /// FerroDeck's preview of the worktree's Vite port. Accepted and not applied yet; see #682.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocated_vite_port: Option<serde_json::Value>,
 }
 
 /// `posture` from JSON: absent or `null` is `auto`; any other value must name one of the five
@@ -3724,6 +3738,46 @@ fn check_slug_free<S: StateStore>(store: &S, session_id: &str) -> Result<(), Lif
 }
 
 impl SpinUpRequest {
+    /// What in this request's permission only the Owner may choose, or `None`. The Hub refuses
+    /// it (403) for any other caller, as it does a chosen context window:
+    ///
+    /// * `confirm_permission_preset`, or a `permission_preset` whose catalog entry (the same
+    ///   catalog the launch resolves it from) has `requires_confirmation` (full access);
+    /// * a `permission_policy` with posture `bypass`, sandbox `off` or
+    ///   `unenforced_defaults: acknowledge`.
+    ///
+    /// Every other catalog preset (a Codex or Muse workspace preset that acknowledges
+    /// unenforced defaults through its catalog entry too) and any other policy stay open to a
+    /// Peer. The plain `posture` field is not checked here. An unknown preset is not this
+    /// check's concern: the launch refuses it (400).
+    pub(crate) fn permission_only_the_owner_may_choose(
+        &self,
+        env: &LifecycleEnv<'_>,
+    ) -> Option<&'static str> {
+        use fl_core::permissions::{Posture, SandboxChoice, UnenforcedDefaults};
+        if self.confirm_permission_preset {
+            return Some("a permission preset that needs confirmation");
+        }
+        if let Some(id) = trimmed_opt(&self.permission_preset) {
+            let vendor = self.vendor.trim().to_ascii_lowercase();
+            if resolve_permission_preset(env, &vendor, &id, true)
+                .is_ok_and(|preset| preset.requires_confirmation)
+            {
+                return Some("a permission preset that needs confirmation");
+            }
+        }
+        let policy = self.permission_policy.as_ref()?;
+        if policy.posture == Posture::Bypass {
+            Some("a permission policy with posture `bypass`")
+        } else if policy.sandbox == SandboxChoice::Off {
+            Some("a permission policy with the sandbox off")
+        } else if policy.unenforced_defaults == UnenforcedDefaults::Acknowledge {
+            Some("a permission policy that acknowledges unenforced defaults")
+        } else {
+            None
+        }
+    }
+
     /// Check the ordinary request contract before acquiring lifecycle ownership. Execution
     /// repeats the full validation under the fence before using the normalized fields.
     pub(crate) fn validate_request(&self) -> Result<(), LifecycleError> {
@@ -19994,7 +20048,7 @@ mod tests {
         );
     }
 
-    fn write_claude_transcript(
+    pub(super) fn write_claude_transcript(
         home: &Path,
         archived: bool,
         sid: &str,
