@@ -463,6 +463,88 @@ describe("spin-up dialog remembers the last vendor used (#635)", () => {
   });
 });
 
+describe("spin-up error stays until the user acts (#635)", () => {
+  /** Let React flush the effects that follow the failed spin-up's render. */
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+  it("keeps a refused spin-up's error until the user changes the vendor", async () => {
+    stubGoldenVendors();
+    renderDialog(true);
+    await catalogLoaded();
+    fireEvent.click(submit());
+    expect(await screen.findByRole("alert")).toHaveTextContent("spin-up refused");
+    await settle();
+    expect(screen.getByRole("alert")).toHaveTextContent("spin-up refused");
+    expect(submit()).toBeEnabled();
+
+    fireEvent.change(vendorSelect(), { target: { value: "zephyrine" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("clears the error on a retry and on reopening the dialog", async () => {
+    stubGoldenVendors();
+    let finishRetry: (res: SpinUpSessionResponse) => void = () => {};
+    const onSpinUp = vi
+      .fn<(req: SpinUpSessionRequest) => Promise<SpinUpSessionResponse>>()
+      .mockRejectedValueOnce(new Error("spin-up refused"))
+      .mockImplementationOnce(
+        () => new Promise<SpinUpSessionResponse>((resolve) => (finishRetry = resolve)),
+      )
+      .mockRejectedValueOnce(new Error("spin-up refused again"));
+    const onClose = vi.fn();
+    const dialog = (isOpen: boolean) => (
+      <SpinUpAgentModal
+        isOpen={isOpen}
+        onClose={onClose}
+        initialProject="ai-lab-amd"
+        projects={TEST_PROJECTS}
+        onSpinUp={onSpinUp}
+      />
+    );
+    const { rerender } = render(dialog(true));
+    const typePersona = () =>
+      fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
+        target: { value: "fixture-persona" },
+      });
+    typePersona();
+    await catalogLoaded();
+
+    fireEvent.click(submit());
+    expect(await screen.findByRole("alert")).toHaveTextContent("spin-up refused");
+    await settle();
+    expect(screen.getByRole("alert")).toHaveTextContent("spin-up refused");
+
+    // Retry: the old error goes as the new spin-up starts.
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("alert")).toBeNull();
+    finishRetry({
+      session_id: "fixture",
+      persona: "fixture-persona",
+      project: "ai-lab-amd",
+      role: "engineer",
+      vendor: FIRST_LAUNCH_VENDOR,
+      model: null,
+      node_id: "",
+      hosted: true,
+      status: "running",
+      hydration_dispatched: true,
+    });
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+
+    // A third, refused spin-up; closing and reopening the dialog clears its error.
+    typePersona();
+    await catalogLoaded();
+    fireEvent.click(submit());
+    expect(await screen.findByRole("alert")).toHaveTextContent("spin-up refused again");
+    await settle();
+    expect(screen.getByRole("alert")).toHaveTextContent("spin-up refused again");
+    rerender(dialog(false));
+    rerender(dialog(true));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
 describe("spin-up effort sends nothing unless chosen or required (#635)", () => {
   // A model like Codex's: a catalog default effort, but the vendor does not require one.
   const optional = () =>

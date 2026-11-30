@@ -1109,8 +1109,14 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     }
   }, [isOpen, nodeIdTouched, nodeId, resolvedDefaultNodeId, selectedNodeIsKnown]);
 
+  // A submit error lasts until the user changes an input (the form's onChange), retries
+  // (handleSubmit), or the dialog closes or reopens. It must not depend on `submitting`: a
+  // failed spin-up sets the error and ends `submitting` in one render.
   useEffect(() => {
     setError(null);
+  }, [isOpen]);
+
+  useEffect(() => {
     if (!isOpen) return;
     const handleKeyDownEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !submitting) {
@@ -1301,6 +1307,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
 
         <form
           onSubmit={(e) => void handleSubmit(e)}
+          onChange={() => setError(null)}
           style={{ display: "flex", flexDirection: "column", gap: "12px" }}
         >
           <div>
