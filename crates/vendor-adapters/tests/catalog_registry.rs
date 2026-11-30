@@ -178,8 +178,8 @@ fn presets(vendor: &str) -> Vec<PresetRow> {
         .collect()
 }
 
-const PROTECTED_GAP: &str = "This vendor cannot block writes to protected paths, such as .git.";
-const MCP_UNGATED: &str = "This vendor does not ask before MCP tool calls.";
+const PROTECTED_GAP: &str = "Cannot block writes to protected paths like .git.";
+const MCP_UNGATED: &str = "Does not ask before MCP tool calls.";
 const VENDOR_DECIDES_REST: &str = "The vendor's own settings decide the rest.";
 const ASK_NOT_EXACT: &str = "The vendor's own settings may let some actions run without asking.";
 const WEB_NOT_GRANTED: &str =
@@ -217,7 +217,7 @@ fn workspace() -> PresetRow {
     PresetRow {
         id: "workspace".into(),
         label: "Work in the project".into(),
-        description: "Makes changes in the project and can use the web without asking.".into(),
+        description: "Edits the project and uses the web without asking.".into(),
         posture: Posture::Auto,
         sandbox: SandboxChoice::VendorDefault,
         rules: Some(RulePreset::WorkspaceWeb),
@@ -227,12 +227,15 @@ fn workspace() -> PresetRow {
     }
 }
 
-/// The `workspace` preset of a vendor whose automatic reviewer approves each action at `auto`
-/// and whose web allow opens the sandbox network.
-fn reviewed_workspace() -> PresetRow {
+/// The `workspace` preset of Codex: its automatic reviewer approves each action at `auto`, and
+/// its web allow opens the sandbox network with `network_access=true`. A hosted Codex seat
+/// passes that key to the shared app-server, which runs the sandbox and is not yet proven to
+/// apply it (#697), so the text still says that commands can reach any host and marks only the
+/// hosted case unproven.
+fn codex_workspace() -> PresetRow {
     PresetRow {
-        description: "Makes changes in the project and can use the web; an automatic reviewer \
-                      approves each action. Commands can reach any host on the network."
+        description: "Edits the project and uses the web; an automatic reviewer approves \
+                      each action. Commands can reach any host (unproven if hosted)."
             .into(),
         ..workspace()
     }
@@ -252,9 +255,7 @@ fn with_protected_gap(row: PresetRow) -> PresetRow {
 /// in order (acknowledged deny, then the allow not granted).
 fn acknowledged_workspace_without_web() -> PresetRow {
     PresetRow {
-        description: format!(
-            "Makes changes in the project without asking. {PROTECTED_GAP} {WEB_NOT_GRANTED}"
-        ),
+        description: format!("Edits the project without asking. {PROTECTED_GAP} {WEB_NOT_GRANTED}"),
         unenforced_defaults: UnenforcedDefaults::Acknowledge,
         ..workspace()
     }
@@ -306,15 +307,15 @@ fn tailored(id: &str, label: &str, description: &str, posture: Posture) -> Prese
 }
 
 /// Codex "Accept edits", in place of "Ask before changes": its plan emits `-a on-request` and
-/// `-s workspace-write`, both exact. Codex never gates MCP tool calls, and its `~/.codex`
-/// network, writable-root and command-rule allows are not pinned, so the text says both.
+/// `-s workspace-write`, both exact. The hosted server controls extra writable folders,
+/// Codex never gates MCP tool calls, and the vendor settings still govern the unpinned rules.
 fn codex_accept_edits() -> PresetRow {
     tailored(
         "codex-accept-edits",
         "Accept edits",
         "Edits files and runs commands in the workspace sandbox without asking. Asks you before \
-         a command runs outside the sandbox. This vendor does not ask before MCP tool calls. The \
-         vendor's own settings decide the rest.",
+         a command runs outside the sandbox. Hosted: server adds writable folders. Does not ask \
+         before MCP tool calls. The vendor's own settings decide the rest.",
         Posture::AcceptEdits,
     )
 }
@@ -327,8 +328,8 @@ fn antigravity_plan_first() -> PresetRow {
         "antigravity-plan-first",
         "Plan first",
         "Starts in plan mode, so the agent plans before it acts. This is a starting mode: you or \
-         the agent can leave it in the chat, and FerroLoop cannot stop writes. This vendor does \
-         not ask before MCP tool calls.",
+         the agent can leave it in the chat, and FerroLoop cannot stop writes. Does not ask \
+         before MCP tool calls.",
         Posture::Plan,
     )
 }
@@ -341,8 +342,8 @@ fn antigravity_accept_edits() -> PresetRow {
         "antigravity-accept-edits",
         "Accept edits",
         "Starts in accept-edits mode, so file edits run without asking. This is a starting mode: \
-         you or the agent can change it in the chat. This vendor does not ask before MCP tool \
-         calls. The vendor's own settings decide the rest.",
+         you or the agent can change it in the chat. Does not ask before MCP tool calls. The \
+         vendor's own settings decide the rest.",
         Posture::AcceptEdits,
     )
 }
@@ -359,18 +360,47 @@ fn permission_presets_are_the_owner_presets_that_compile() {
     assert_eq!(presets("claude"), all);
     assert_eq!(presets("grok"), all);
     // No `ask` posture. `workspace` leaves protected paths writable, which Codex cannot block.
-    // Its web allow opens the sandbox network (`network_access=true`), so the text says that
-    // commands can reach any host ("Open the network", owner decision 2026-11-29). Codex does
-    // not gate MCP tool calls, so every rule-set preset says so.
+    // Its web allow opens the sandbox network (`network_access=true`), so the text discloses
+    // that commands can reach any host ("Open the network", owner decision 2026-11-29), unproven
+    // on a hosted seat, where the shared app-server runs the sandbox (#697).
+    // The catalog compiles Codex as a hosted launch: the shared app-server sets the extra
+    // writable roots of the workspace-write sandbox, so `workspace` says so (#697); the
+    // read-only sandbox writes nowhere and full access has no sandbox, so neither does. Codex
+    // does not gate MCP tool calls, so every rule-set preset says so. The whole `workspace`
+    // text is pinned verbatim below, with its size within the 256 bytes that deployed
+    // FerroDeck clients accept (#699).
+    let hosted_workspace = with_protected_gap(codex_workspace());
+    let hosted_workspace = PresetRow {
+        description: format!(
+            "{} Hosted: server adds writable folders.",
+            hosted_workspace.description
+        ),
+        ..hosted_workspace
+    };
     assert_eq!(
         presets("codex"),
         [
             with_mcp_ungated(read_only()),
             codex_accept_edits(),
-            with_mcp_ungated(with_protected_gap(reviewed_workspace())),
+            with_mcp_ungated(hosted_workspace),
             full_access(false)
         ]
     );
+    let codex = presets("codex");
+    let codex_workspace = &codex
+        .iter()
+        .find(|p| p.id == "workspace")
+        .unwrap()
+        .description;
+    assert_eq!(
+        codex_workspace,
+        "Edits the project and uses the web; an automatic reviewer approves each action. \
+         Commands can reach any host (unproven if hosted). Cannot block writes to protected \
+         paths like .git. Hosted: server adds writable folders. Does not ask before MCP tool calls."
+    );
+    // The longest built-in description: within the old 256-byte client limit
+    // (`every_built_in_preset_description_fits_the_deployed_client_limit`).
+    assert_eq!(codex_workspace.len(), 253);
     // No `plan` posture. The `workspace` rule set has the same gap as on Codex. Without a
     // verified workspace profile Muse does not grant the workspace-write allow, so `workspace`
     // does not claim changes; its base text says the vendor's settings decide. Its web allow
@@ -384,7 +414,7 @@ fn permission_presets_are_the_owner_presets_that_compile() {
                 ..ask()
             },
             with_protected_gap(PresetRow {
-                description: "Works in the project and can use the web; an automatic reviewer \
+                description: "Works in the project and uses the web; an automatic reviewer \
                               approves each action. Commands can reach any host on the network. \
                               The vendor's own settings decide which changes it can make."
                     .into(),
@@ -458,11 +488,6 @@ fn tailored_presets_have_no_rule_set_and_claim_no_block() {
             // An axes-only plan records no default ask, so the fixed MCP note says what the
             // vendor never gates, with the shared presets' sentence.
             assert!(description.contains(MCP_UNGATED), "{vendor} {}", preset.id);
-            assert!(
-                description.len() <= fl_core::vendor_adapter::MAX_LABEL_BYTES,
-                "{vendor} {}",
-                preset.id
-            );
             // An accept-edits preset leaves the vendor's unpinned settings in charge, and says so.
             if preset.posture == Posture::AcceptEdits {
                 assert!(
@@ -491,6 +516,35 @@ fn tailored_presets_have_no_rule_set_and_claim_no_block() {
         }
     }
     assert_eq!(seen, 3, "the tailored presets of Antigravity and Codex");
+}
+
+/// Readers accept a preset description up to `MAX_DESCRIPTION_BYTES` (512), but FerroDeck
+/// clients already deployed before #699 cap it at the old 256-byte limit (`MAX_LABEL_BYTES`)
+/// and reject the whole catalog response when one description is longer, which blocks spin-up
+/// for that vendor until the page reloads. So every built-in preset description, for every
+/// vendor, stays at or under 256 bytes; the larger reader limit is headroom only.
+#[test]
+fn every_built_in_preset_description_fits_the_deployed_client_limit() {
+    let old_client_limit = fl_core::vendor_adapter::MAX_LABEL_BYTES;
+    assert_eq!(old_client_limit, 256);
+    assert!(old_client_limit < fl_core::vendor_adapter::MAX_DESCRIPTION_BYTES);
+    let mut described = 0;
+    for adapter in default_catalog_registry().iter() {
+        for preset in adapter.built_in().permission_presets {
+            let Some(description) = preset.description else {
+                continue;
+            };
+            described += 1;
+            assert!(
+                description.len() <= old_client_limit,
+                "{} `{}`: {} bytes: {description}",
+                adapter.vendor_id(),
+                preset.id,
+                description.len()
+            );
+        }
+    }
+    assert!(described > 0);
 }
 
 #[test]

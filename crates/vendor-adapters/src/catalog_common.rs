@@ -12,9 +12,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fl_core::permissions::{
-    AutoApproval, Capability, CompileRefusal, CompiledPlan, Effect, Origin, PermissionPolicy,
-    Posture, Preset as RulePreset, PresetPolicy, ReceiptClass, ReceiptSubject, SandboxChoice,
-    Transport, UnenforcedDefaults, Vendor, VendorFacts, compile, compile_axes, compile_posture,
+    AutoApproval, CODEX_HOSTED_WRITABLE_ROOTS_NOTE, Capability, CompileRefusal, CompiledPlan,
+    Effect, Origin, PermissionPolicy, Posture, Preset as RulePreset, PresetPolicy, ReceiptClass,
+    ReceiptSubject, SandboxChoice, Transport, UnenforcedDefaults, Vendor, VendorFacts, compile,
+    compile_axes, compile_posture,
 };
 use fl_core::vendor_adapter::{
     CatalogContext, CatalogSource, EffortOption, MAX_JSON_SAFE_INTEGER, PermissionModeOption,
@@ -45,7 +46,7 @@ const POSTURES_IN_DISPLAY_ORDER: [Posture; 5] = [
 /// proven facts and the vendor's default automatic approval), so the list never offers a posture
 /// that a launch then refuses. Pure: no I/O.
 pub(crate) fn permission_modes_for(vendor: Vendor) -> Vec<PermissionModeOption> {
-    let facts = VendorFacts::new(Transport::Pty);
+    let facts = catalog_facts(vendor);
     POSTURES_IN_DISPLAY_ORDER
         .into_iter()
         .filter(|&posture| {
@@ -56,6 +57,17 @@ pub(crate) fn permission_modes_for(vendor: Vendor) -> Vec<PermissionModeOption> 
             is_default: posture == Posture::default(),
         })
         .collect()
+}
+
+/// The facts every catalog compile uses: a PTY transport and nothing proven, and for Codex a
+/// hosted launch ([`VendorFacts::remote_app_server`]): a `codex --remote unix://` client of the
+/// shared app-server, the Hub's normal launch form (remote control is on unless
+/// `FL_WIRE_REMOTE_CONTROL` turns it off). The catalog has no view of that switch, so the Codex
+/// texts describe the hosted launch, and its hosted-only sentences say "hosted" (#697). The
+/// launch argv differs between the two forms only by the empty `writable_roots` list; the
+/// posture list and the unenforced-defaults choice are the same.
+pub(crate) fn catalog_facts(vendor: Vendor) -> VendorFacts {
+    VendorFacts::new(Transport::Pty).with_remote_app_server(vendor == Vendor::Codex)
 }
 
 /// Display labels for the effort ids that vendors share (owner choice A, 2026-11-29). An id not
@@ -167,15 +179,11 @@ const PRESETS: [PresetSpec; 4] = [
 /// grants the web allow.
 fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
     let subject = if grants.writes {
-        "Makes changes in the project"
+        "Edits the project"
     } else {
         "Works in the project"
     };
-    let web = if grants.web {
-        " and can use the web"
-    } else {
-        ""
-    };
+    let web = if grants.web { " and uses the web" } else { "" };
     let approval = match auto_approval {
         AutoApproval::Native if grants.writes => " without asking.",
         AutoApproval::Native => ".",
@@ -184,10 +192,10 @@ fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
     };
     // Fail-safe: an open sandbox network is disclosed even when the web allow is not granted
     // exactly (another of its lines is downgraded).
-    let network = if grants.open_network {
-        OPEN_NETWORK_SENTENCE
-    } else {
-        ""
+    let network = match (grants.open_network, grants.server_network) {
+        (true, true) => SERVER_NETWORK_SENTENCE,
+        (true, false) => OPEN_NETWORK_SENTENCE,
+        (false, _) => "",
     };
     let settings = match (grants.writes, auto_approval) {
         (true, _) => "",
@@ -204,6 +212,19 @@ fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
 /// owner decision 2026-11-29), whether or not the whole web allow is granted exactly.
 const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network.";
 
+/// [`OPEN_NETWORK_SENTENCE`] when the open network is Codex's `network_access=true`
+/// ([`SERVER_NETWORK_FORM`]). A hosted Codex seat is a `--remote` client of the shared
+/// app-server, which runs the sandbox, and it is not yet runtime-proven that the server applies
+/// the key (#697). The sentence still says that commands can reach any host (the safe side) and
+/// marks only the hosted case unproven; it never reads as a closed network. It is terse so that
+/// the hosted Codex `workspace` text stays within the 256 bytes that deployed FerroDeck clients
+/// accept (#699).
+const SERVER_NETWORK_SENTENCE: &str = " Commands can reach any host (unproven if hosted).";
+
+/// The native form of a web allow that a hosted Codex seat passes to the shared app-server
+/// rather than to a sandbox of its own ([`SERVER_NETWORK_SENTENCE`]).
+const SERVER_NETWORK_FORM: &str = "network_access=true";
+
 /// The native forms of a web allow that open the sandbox network to every host for commands,
 /// as the compiler records them on the allow's receipt lines: Codex's workspace-write sandbox
 /// setting and Muse's network mode. The plan has no typed field for this (a receipt line
@@ -215,15 +236,18 @@ const SANDBOX_NETWORK_FORMS: [&str; 2] = ["network_access=true", "--sandbox-netw
 /// network: its native form is one of [`SANDBOX_NETWORK_FORMS`]. Other lines of the same allow
 /// may be downgraded; the network is still open.
 fn opens_sandbox_network(plan: &CompiledPlan) -> bool {
+    web_allow_has_exact_form(plan, |form| SANDBOX_NETWORK_FORMS.contains(&form))
+}
+
+/// Whether any exact receipt line of a rule allow of `network_web` in `plan` has a native form
+/// that `matches`.
+fn web_allow_has_exact_form(plan: &CompiledPlan, matches: impl Fn(&str) -> bool) -> bool {
     plan.receipts.iter().any(|line| {
         line.subject == ReceiptSubject::Capability(Capability::NetworkWeb)
             && line.origin == Origin::Rule
             && line.effect == Some(Effect::Allow)
             && line.class == ReceiptClass::Exact
-            && line
-                .native
-                .iter()
-                .any(|form| SANDBOX_NETWORK_FORMS.contains(&form.as_str()))
+            && line.native.iter().any(|form| matches(form))
     })
 }
 
@@ -238,6 +262,9 @@ struct Grants {
     /// An exact line of the web allow opens the sandbox network for commands
     /// ([`opens_sandbox_network`]), even when the whole allow is not granted exactly.
     open_network: bool,
+    /// That open network is Codex's `network_access=true` ([`SERVER_NETWORK_FORM`]), which a
+    /// hosted seat passes to the shared app-server, unproven to apply there.
+    server_network: bool,
 }
 
 /// Whether a vendor can launch a preset's posture, sandbox and rule set, and what the preset's
@@ -480,8 +507,8 @@ fn tailored_preset(
     })
 }
 
-/// The plan a launch of `posture`, `sandbox` and `rules` would compile for `vendor`, with a PTY
-/// transport, no proven facts and the vendor's default automatic approval, and the
+/// The plan a launch of `posture`, `sandbox` and `rules` would compile for `vendor`, with the
+/// catalog facts ([`catalog_facts`]) and the vendor's default automatic approval, and the
 /// unenforced-defaults choice that the plan needs.
 ///
 /// With a rule set the full permission compiler ([`compile`]) runs on the rule set's rules under
@@ -497,7 +524,7 @@ fn compile_preset(
     sandbox: SandboxChoice,
     rules: Option<RulePreset>,
 ) -> Result<(CompiledPlan, UnenforcedDefaults), CompileRefusal> {
-    let facts = VendorFacts::new(Transport::Pty);
+    let facts = catalog_facts(vendor);
     let auto_approval = vendor.default_auto_approval();
     let Some(rules) = rules else {
         return compile_axes(vendor, &facts, posture, sandbox, auto_approval)
@@ -567,7 +594,7 @@ fn ungated_asks(plan: &CompiledPlan) -> impl Iterator<Item = Capability> + '_ {
 /// The note for MCP tool calls that the vendor does not gate ([`ungated_ask_note`]). A tailored
 /// preset whose vendor never gates MCP tool calls carries it as a fixed note
 /// ([`TailoredPreset::notes`]), as its axes-only plan records no ask to leave ungated.
-pub(crate) const MCP_UNGATED_NOTE: &str = "This vendor does not ask before MCP tool calls.";
+pub(crate) const MCP_UNGATED_NOTE: &str = "Does not ask before MCP tool calls.";
 
 /// The note of a tailored preset whose vendor settings that FerroLoop does not pin (such as
 /// Codex's `~/.codex` sandbox and command rules) still decide what the text does not describe.
@@ -577,21 +604,42 @@ pub(crate) const VENDOR_DECIDES_REST_NOTE: &str = "The vendor's own settings dec
 /// does not gate.
 fn ungated_ask_note(capability: Capability) -> &'static str {
     match capability {
-        Capability::FsReadWorkspace => "This vendor does not ask before reading project files.",
-        Capability::FsReadExternal => {
-            "This vendor does not ask before reading files outside the project."
-        }
-        Capability::FsWriteWorkspace => "This vendor does not ask before changing project files.",
-        Capability::FsWriteExternal => {
-            "This vendor does not ask before changing files outside the project."
-        }
+        Capability::FsReadWorkspace => "Does not ask before reading project files.",
+        Capability::FsReadExternal => "Does not ask before reading files outside the project.",
+        Capability::FsWriteWorkspace => "Does not ask before changing project files.",
+        Capability::FsWriteExternal => "Does not ask before changing files outside the project.",
         Capability::FsWriteProtected => {
-            "This vendor does not ask before changing protected paths, such as .git."
+            "Does not ask before changing protected paths such as .git."
         }
-        Capability::ShellExec => "This vendor does not ask before shell commands.",
-        Capability::NetworkWeb => "This vendor does not ask before web access.",
+        Capability::ShellExec => "Does not ask before shell commands.",
+        Capability::NetworkWeb => "Does not ask before web access.",
         Capability::McpToolCall => MCP_UNGATED_NOTE,
     }
+}
+
+/// The sentence a preset's description gains, instead of [`ungated_ask_note`], for an
+/// external-write ask that a hosted Codex plan leaves ungated because the shared app-server sets
+/// the extra writable roots ([`CODEX_HOSTED_WRITABLE_ROOTS_NOTE`], #697). Codex still asks before
+/// writes outside the workspace and those roots, so the generic sentence would overstate it.
+/// Terse, as [`SERVER_NETWORK_SENTENCE`], for the 256-byte limit of deployed clients (#699).
+pub(crate) const HOSTED_CODEX_ROOTS_SENTENCE: &str = "Hosted: server adds writable folders.";
+
+/// The sentence for each ask that `plan` leaves ungated ([`ungated_asks`]): the
+/// [`HOSTED_CODEX_ROOTS_SENTENCE`] for an external-write default whose receipt line carries
+/// [`CODEX_HOSTED_WRITABLE_ROOTS_NOTE`], else [`ungated_ask_note`].
+fn ungated_ask_notes(plan: &CompiledPlan) -> impl Iterator<Item = &'static str> + '_ {
+    let hosted_roots = plan.receipts.iter().any(|line| {
+        line.subject == ReceiptSubject::Capability(Capability::FsWriteExternal)
+            && line.class == ReceiptClass::Unsupported
+            && line.note == CODEX_HOSTED_WRITABLE_ROOTS_NOTE
+    });
+    ungated_asks(plan).map(move |capability| {
+        if hosted_roots && capability == Capability::FsWriteExternal {
+            HOSTED_CODEX_ROOTS_SENTENCE
+        } else {
+            ungated_ask_note(capability)
+        }
+    })
 }
 
 /// The capabilities whose rule allow `plan` does not grant (a receipt line for the allow is a
@@ -638,6 +686,7 @@ fn grants_of(plan: &CompiledPlan) -> Grants {
         writes: grants_exactly(plan, Capability::FsWriteWorkspace),
         web: grants_exactly(plan, Capability::NetworkWeb),
         open_network: opens_sandbox_network(plan),
+        server_network: web_allow_has_exact_form(plan, |form| form == SERVER_NETWORK_FORM),
     }
 }
 
@@ -683,16 +732,14 @@ fn ungranted_allow_note(capability: Capability) -> &'static str {
 /// that the vendor cannot enforce.
 fn unenforced_note(capability: Capability) -> &'static str {
     match capability {
-        Capability::FsWriteProtected => {
-            "This vendor cannot block writes to protected paths, such as .git."
-        }
-        Capability::FsReadWorkspace => "This vendor cannot block reads in the project.",
-        Capability::FsReadExternal => "This vendor cannot block reads outside the project.",
-        Capability::FsWriteWorkspace => "This vendor cannot block writes in the project.",
-        Capability::FsWriteExternal => "This vendor cannot block writes outside the project.",
-        Capability::ShellExec => "This vendor cannot block shell commands.",
-        Capability::NetworkWeb => "This vendor cannot block web access.",
-        Capability::McpToolCall => "This vendor cannot block MCP tool calls.",
+        Capability::FsWriteProtected => "Cannot block writes to protected paths like .git.",
+        Capability::FsReadWorkspace => "Cannot block reads in the project.",
+        Capability::FsReadExternal => "Cannot block reads outside the project.",
+        Capability::FsWriteWorkspace => "Cannot block writes in the project.",
+        Capability::FsWriteExternal => "Cannot block writes outside the project.",
+        Capability::ShellExec => "Cannot block shell commands.",
+        Capability::NetworkWeb => "Cannot block web access.",
+        Capability::McpToolCall => "Cannot block MCP tool calls.",
     }
 }
 
@@ -728,7 +775,7 @@ fn compiler_fit(
 /// The [`PresetFit`] of a preset compile: [`PresetFit::Refused`] when it was refused. Otherwise
 /// the description gains, in order, a fixed sentence for each acknowledged deny
 /// ([`unenforced_note`]), one for each rule allow the plan does not grant
-/// ([`ungranted_allow_note`]), one for each ask the vendor does not gate ([`ungated_ask_note`],
+/// ([`ungranted_allow_note`]), one for each ask the vendor does not gate ([`ungated_ask_notes`],
 /// whatever the acknowledgement), for an `ask` preset whose posture receipts are not all exact,
 /// that the vendor's own settings may let some actions run without asking, and, for a
 /// sandbox-off preset whose sandbox receipt is not exact, that the vendor's own sandbox can stay
@@ -752,7 +799,7 @@ fn fit_from(
             .into_iter()
             .map(ungranted_allow_note),
     );
-    notes.extend(ungated_asks(&plan).map(ungated_ask_note));
+    notes.extend(ungated_ask_notes(&plan));
     if posture == Posture::Ask && !axis_exact(&plan, ReceiptSubject::Posture) {
         notes.push(ASK_NOT_EXACT_NOTE);
     }
@@ -1609,6 +1656,7 @@ mod tests {
         writes: true,
         web: true,
         open_network: false,
+        server_network: false,
     };
 
     /// A kept preset with at most one note, no acknowledgement and every claimed allow granted.
@@ -1794,7 +1842,7 @@ mod tests {
         assert_eq!(
             descriptions,
             [
-                "Makes changes in the project and can use the web without asking. Note A.",
+                "Edits the project and uses the web without asking. Note A.",
                 "No limits. Can change any file and run any command. Note B."
             ]
         );
@@ -1812,6 +1860,7 @@ mod tests {
                     writes,
                     web,
                     open_network: false,
+                    server_network: false,
                 },
             };
             presets_from(&modes, auto_approval, fit)[0]
@@ -1822,52 +1871,48 @@ mod tests {
         let write_note = ungranted_allow_note(Capability::FsWriteWorkspace);
         assert_eq!(
             describe(AutoApproval::Native, true, true),
-            format!(
-                "Makes changes in the project and can use the web without asking. {write_note}"
-            )
+            format!("Edits the project and uses the web without asking. {write_note}")
         );
         assert_eq!(
             describe(AutoApproval::VendorReviewer, true, true),
             format!(
-                "Makes changes in the project and can use the web; an automatic reviewer \
+                "Edits the project and uses the web; an automatic reviewer \
                  approves each action. {write_note}"
             )
         );
         assert_eq!(
             describe(AutoApproval::AskHuman, true, true),
             format!(
-                "Makes changes in the project and can use the web; asks you when the vendor \
+                "Edits the project and uses the web; asks you when the vendor \
                  wants approval. {write_note}"
             )
         );
         // A plan that does not grant the web: the description does not claim it.
         assert_eq!(
             describe(AutoApproval::Native, true, false),
-            format!("Makes changes in the project without asking. {write_note}")
+            format!("Edits the project without asking. {write_note}")
         );
         assert_eq!(
             describe(AutoApproval::VendorReviewer, true, false),
             format!(
-                "Makes changes in the project; an automatic reviewer approves each action. \
+                "Edits the project; an automatic reviewer approves each action. \
                  {write_note}"
             )
         );
         assert_eq!(
             describe(AutoApproval::AskHuman, true, false),
-            format!(
-                "Makes changes in the project; asks you when the vendor wants approval. {write_note}"
-            )
+            format!("Edits the project; asks you when the vendor wants approval. {write_note}")
         );
         // A plan that does not grant workspace writes: no claim of changes, the vendor's
         // settings decide, and the workspace-write note, which would repeat that, is left out.
         assert_eq!(
             describe(AutoApproval::Native, false, true),
-            "Works in the project and can use the web. The vendor's own settings decide which \
+            "Works in the project and uses the web. The vendor's own settings decide which \
              changes it can make without asking."
         );
         assert_eq!(
             describe(AutoApproval::VendorReviewer, false, true),
-            "Works in the project and can use the web; an automatic reviewer approves each \
+            "Works in the project and uses the web; an automatic reviewer approves each \
              action. The vendor's own settings decide which changes it can make."
         );
         assert_eq!(
@@ -1877,7 +1922,7 @@ mod tests {
         );
         // A web allow that opens the sandbox network: commands can reach any host. Without the
         // web grant the sentence is never added.
-        let describe_open = |auto_approval, writes, web| {
+        let describe_network = |auto_approval, writes, web, server_network| {
             let fit = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered {
                 notes: Vec::new(),
                 unenforced_defaults: UnenforcedDefaults::Refuse,
@@ -1885,6 +1930,7 @@ mod tests {
                     writes,
                     web,
                     open_network: true,
+                    server_network,
                 },
             };
             presets_from(&modes, auto_approval, fit)[0]
@@ -1892,23 +1938,39 @@ mod tests {
                 .clone()
                 .unwrap()
         };
+        let describe_open =
+            |auto_approval, writes, web| describe_network(auto_approval, writes, web, false);
         assert_eq!(
             describe_open(AutoApproval::Native, true, true),
-            "Makes changes in the project and can use the web without asking. Commands can reach \
+            "Edits the project and uses the web without asking. Commands can reach \
              any host on the network."
         );
         assert_eq!(
             describe_open(AutoApproval::VendorReviewer, false, true),
-            "Works in the project and can use the web; an automatic reviewer approves each \
+            "Works in the project and uses the web; an automatic reviewer approves each \
              action. Commands can reach any host on the network. The vendor's own settings \
              decide which changes it can make."
         );
         // Fail-safe: an open network is disclosed even without the web claim.
         assert_eq!(
             describe_open(AutoApproval::AskHuman, true, false),
-            "Makes changes in the project; asks you when the vendor wants approval. Commands can \
+            "Edits the project; asks you when the vendor wants approval. Commands can \
              reach any host on the network."
         );
+        // Codex's `network_access=true` reaches the shared app-server on a hosted seat, unproven
+        // to apply there (#697): the open network is still disclosed, marked unproven when hosted.
+        assert_eq!(
+            describe_network(AutoApproval::VendorReviewer, true, true, true),
+            "Edits the project and uses the web; an automatic reviewer approves each action. \
+             Commands can reach any host (unproven if hosted)."
+        );
+        // Both network sentences state the open network; the hosted one never reads as closed.
+        for sentence in [OPEN_NETWORK_SENTENCE, SERVER_NETWORK_SENTENCE] {
+            assert!(
+                sentence.starts_with(" Commands can reach any host"),
+                "{sentence}"
+            );
+        }
         // Each vendor's `auto` preset, when offered, starts with its default auto-approval's
         // text for what its plan grants (notes follow it).
         for vendor in Vendor::ALL {
@@ -1936,11 +1998,20 @@ mod tests {
     /// the base text, with no repeated note. Derived from each vendor's plan, not a vendor list.
     #[test]
     fn the_workspace_preset_claims_only_what_the_plan_grants() {
-        let web_claim = "can use the web";
+        let web_claim = "uses the web";
         let web_note = ungranted_allow_note(Capability::NetworkWeb);
-        let write_claim = "Makes changes in the project";
+        let write_claim = "Edits the project";
         let write_note = ungranted_allow_note(Capability::FsWriteWorkspace);
-        let network_claim = "Commands can reach any host on the network.";
+        // Either network sentence: the open one, or Codex's server-side one on a hosted seat.
+        let network_claims = [
+            OPEN_NETWORK_SENTENCE.trim_start(),
+            SERVER_NETWORK_SENTENCE.trim_start(),
+        ];
+        let network_claim = |description: &str| {
+            network_claims
+                .iter()
+                .any(|claim| description.contains(claim))
+        };
         let (mut web, mut writes, mut network) = ((0, 0), (0, 0), (0, 0));
         for vendor in Vendor::ALL {
             let Some(preset) = default_presets(vendor)
@@ -1959,22 +2030,13 @@ mod tests {
             if grants_exactly(&plan, Capability::NetworkWeb) {
                 if opens_sandbox_network(&plan) {
                     network.0 += 1;
-                    assert!(
-                        description.contains(network_claim),
-                        "{vendor:?}: {description}"
-                    );
+                    assert!(network_claim(&description), "{vendor:?}: {description}");
                 } else {
                     network.1 += 1;
-                    assert!(
-                        !description.contains(network_claim),
-                        "{vendor:?}: {description}"
-                    );
+                    assert!(!network_claim(&description), "{vendor:?}: {description}");
                 }
             } else {
-                assert!(
-                    !description.contains(network_claim),
-                    "{vendor:?}: {description}"
-                );
+                assert!(!network_claim(&description), "{vendor:?}: {description}");
             }
             if grants_exactly(&plan, Capability::NetworkWeb) {
                 web.0 += 1;
@@ -2096,27 +2158,29 @@ mod tests {
             catalog
                 .validate()
                 .unwrap_or_else(|e| panic!("{vendor:?}: {e}"));
-            let facts = VendorFacts::new(Transport::Pty);
-            for preset in &catalog.permission_presets {
-                let compiled = match preset.rules {
-                    Some(rules) => {
-                        let mut policy = rules
-                            .policy()
-                            .with_auto_approval(vendor.default_auto_approval());
-                        policy.posture = preset.posture;
-                        policy.sandbox = preset.sandbox;
-                        policy.unenforced_defaults = preset.unenforced_defaults;
-                        compile(vendor, &facts, &policy)
-                    }
-                    None => compile_axes(
-                        vendor,
-                        &facts,
-                        preset.posture,
-                        preset.sandbox,
-                        vendor.default_auto_approval(),
-                    ),
-                };
-                assert!(compiled.is_ok(), "{vendor:?} {}: {compiled:?}", preset.id);
+            // Both launch forms: the catalog's (hosted for Codex) and a local process.
+            for facts in [catalog_facts(vendor), VendorFacts::new(Transport::Pty)] {
+                for preset in &catalog.permission_presets {
+                    let compiled = match preset.rules {
+                        Some(rules) => {
+                            let mut policy = rules
+                                .policy()
+                                .with_auto_approval(vendor.default_auto_approval());
+                            policy.posture = preset.posture;
+                            policy.sandbox = preset.sandbox;
+                            policy.unenforced_defaults = preset.unenforced_defaults;
+                            compile(vendor, &facts, &policy)
+                        }
+                        None => compile_axes(
+                            vendor,
+                            &facts,
+                            preset.posture,
+                            preset.sandbox,
+                            vendor.default_auto_approval(),
+                        ),
+                    };
+                    assert!(compiled.is_ok(), "{vendor:?} {}: {compiled:?}", preset.id);
+                }
             }
         }
     }
@@ -2128,8 +2192,8 @@ mod tests {
     #[test]
     fn offered_presets_launch_with_per_session_arguments() {
         use fl_core::permissions::{LaunchPermission, compile_launch};
-        let facts = VendorFacts::new(Transport::Pty);
         for vendor in Vendor::ALL {
+            let facts = catalog_facts(vendor);
             for preset in offered_presets(vendor) {
                 let (catalog, _) =
                     compile_preset(vendor, preset.posture, preset.sandbox, preset.rules)
@@ -2208,8 +2272,8 @@ mod tests {
     /// preset's only unenforced denies are canonical defaults, named in its description.
     #[test]
     fn compile_preset_acknowledges_only_when_refuse_is_refused() {
-        let facts = VendorFacts::new(Transport::Pty);
         for vendor in Vendor::ALL {
+            let facts = catalog_facts(vendor);
             for spec in &PRESETS {
                 let Ok((plan, choice)) =
                     compile_preset(vendor, spec.posture, spec.sandbox, spec.rules)
@@ -2280,7 +2344,7 @@ mod tests {
         );
         assert_eq!(
             unenforced_note(Capability::FsWriteProtected),
-            "This vendor cannot block writes to protected paths, such as .git."
+            "Cannot block writes to protected paths like .git."
         );
     }
 
@@ -2401,7 +2465,9 @@ mod tests {
     }
 
     /// Every ask the vendor does not gate adds a fixed note, with or without the
-    /// acknowledgement, after the acknowledged-deny notes.
+    /// acknowledgement, after the acknowledged-deny notes. The catalog compiles Codex as a
+    /// hosted launch, so its external-write default is ungated and gets the hosted sentence
+    /// ([`HOSTED_CODEX_ROOTS_SENTENCE`], #697), not the generic one.
     #[test]
     fn ungated_asks_add_a_note_whatever_the_acknowledgement() {
         let (canonical, _, _) = plan_with_a_named_unenforced_deny();
@@ -2416,13 +2482,44 @@ mod tests {
         assert_eq!(
             notes(UnenforcedDefaults::Acknowledge),
             [
-                "This vendor cannot block writes to protected paths, such as .git.",
-                "This vendor does not ask before MCP tool calls."
+                "Cannot block writes to protected paths like .git.",
+                HOSTED_CODEX_ROOTS_SENTENCE,
+                "Does not ask before MCP tool calls."
             ]
         );
         assert_eq!(
             notes(UnenforcedDefaults::Refuse),
-            ["This vendor does not ask before MCP tool calls."]
+            [
+                HOSTED_CODEX_ROOTS_SENTENCE,
+                "Does not ask before MCP tool calls."
+            ]
+        );
+        // A local Codex plan enforces the external-write default: no sentence for it.
+        let mut local = canonical.clone();
+        local
+            .unenforced
+            .retain(|item| item.capability != Capability::FsWriteExternal);
+        for line in &mut local.receipts {
+            if line.note == CODEX_HOSTED_WRITABLE_ROOTS_NOTE {
+                line.class = ReceiptClass::Exact;
+            }
+        }
+        assert_eq!(
+            ungated_ask_notes(&local).collect::<Vec<_>>(),
+            ["Does not ask before MCP tool calls."]
+        );
+        // The hosted sentence needs the hosted receipt line: an ungated external-write ask
+        // without it keeps the generic sentence.
+        let mut generic = canonical.clone();
+        generic
+            .receipts
+            .retain(|line| line.note != CODEX_HOSTED_WRITABLE_ROOTS_NOTE);
+        assert_eq!(
+            ungated_ask_notes(&generic).collect::<Vec<_>>(),
+            [
+                ungated_ask_note(Capability::FsWriteExternal),
+                "Does not ask before MCP tool calls."
+            ]
         );
         assert_eq!(
             fit_from(
@@ -2485,7 +2582,8 @@ mod tests {
                     Grants {
                         writes: true,
                         web: false,
-                        open_network: false
+                        open_network: false,
+                        server_network: false,
                     }
                 ),
                 "{class:?}"
@@ -2541,9 +2639,9 @@ mod tests {
             .description
             .clone()
             .unwrap();
-        assert!(!description.contains("can use the web"), "{description}");
+        assert!(!description.contains("uses the web"), "{description}");
         assert!(
-            description.contains("Commands can reach any host on the network."),
+            description.contains(SERVER_NETWORK_SENTENCE.trim_start()),
             "{description}"
         );
         assert!(
@@ -2828,8 +2926,8 @@ mod tests {
         assert_eq!(
             presets[0].description.as_deref(),
             Some(
-                "Makes changes in the project and can use the web; an automatic reviewer approves \
-                 each action. This vendor cannot block writes to protected paths, such as .git."
+                "Edits the project and uses the web; an automatic reviewer approves \
+                 each action. Cannot block writes to protected paths like .git."
             )
         );
     }

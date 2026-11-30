@@ -255,7 +255,7 @@ fn claude_preset_rules_are_in_the_settings_argument() {
 /// read-only preset its web-search key.
 #[test]
 fn codex_preset_keys_are_config_overrides() {
-    let (_, workspace) = launch_preset(
+    let (policy, workspace) = launch_preset(
         Vendor::Codex,
         Posture::Auto,
         SandboxChoice::VendorDefault,
@@ -267,11 +267,45 @@ fn codex_preset_keys_are_config_overrides() {
         o.contains(&"sandbox_workspace_write.network_access=true"),
         "{o:?}"
     );
+    // No explicit root: a local launch still passes the empty list, which clears any root the
+    // user's config file sets (an omitted key would keep them).
     assert!(
         o.contains(&"sandbox_workspace_write.writable_roots=[]"),
         "{o:?}"
     );
     assert!(workspace.args().contains(&"--search".to_owned()));
+    // #697: the same launch as a `--remote` client of the shared app-server has no
+    // `writable_roots` key at all (Codex refuses it there; the server sets the roots), and
+    // otherwise the same arguments.
+    let remote = compile_launch(
+        Vendor::Codex,
+        &pty().with_remote_app_server(true),
+        &LaunchPermission::Policy(policy),
+    )
+    .unwrap();
+    assert!(
+        !remote.args().iter().any(|a| a.contains("writable_roots")),
+        "{:?}",
+        remote.args()
+    );
+    let strip = |args: &[String]| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "-c"
+                && args
+                    .get(i + 1)
+                    .is_some_and(|kv| kv.starts_with("sandbox_workspace_write.writable_roots="))
+            {
+                i += 2;
+                continue;
+            }
+            out.push(args[i].clone());
+            i += 1;
+        }
+        out
+    };
+    assert_eq!(remote.args(), strip(workspace.args()).as_slice());
 
     let (_, read_only) = launch_preset(
         Vendor::Codex,
@@ -305,7 +339,7 @@ fn claude_settings_merge_into_one_argument() {
             r#"{"env":{"A":"1"},"permissions":{"allow":["Bash(ls)"]}}"#.to_owned(),
         ],
     );
-    let plan = per_session(plan).unwrap();
+    let plan = per_session(plan, &pty()).unwrap();
     assert!(plan.config_files.is_empty());
     assert_eq!(plan.launch_args[0], "--settings");
     let s = settings_arg(&plan.launch_args);
@@ -329,7 +363,7 @@ fn claude_settings_conflict_is_refused() {
         content: r#"{"model":"b"}"#.to_owned(),
     });
     assert!(matches!(
-        per_session(plan),
+        per_session(plan, &pty()),
         Err(CompileRefusal::InternalInvariant(m)) if m.contains("`model`")
     ));
 }
@@ -647,6 +681,276 @@ fn codex_config_flattens_to_dotted_overrides() {
     }
 }
 
+/// #697: a hosted Codex launch is a `codex --remote` client of the shared app-server, and Codex
+/// refuses a `writable_roots` override there. A policy that needs explicit roots is refused with
+/// a typed refusal that names the server-side setting; a local launch keeps the override. The
+/// `network_access` and `/tmp` keys are not refused under `--remote`.
+#[test]
+fn codex_remote_launch_refuses_explicit_writable_roots() {
+    let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault).rule(
+        Capability::FsWriteExternal,
+        Effect::Allow,
+        Some(Pattern::AbsPathGlob {
+            glob: "/data/out/**".into(),
+        }),
+    );
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let permission = LaunchPermission::Policy(policy);
+    let remote = pty().with_remote_app_server(true);
+    match compile_launch(Vendor::Codex, &remote, &permission) {
+        Err(CompileRefusal::NoPerSessionForm {
+            vendor: Vendor::Codex,
+            target: ConfigTarget::CodexConfig,
+            reason,
+        }) => {
+            assert!(reason.contains("--remote"), "{reason}");
+            assert!(
+                reason.contains("Configure additional workspace roots on the server"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let local = compile_launch(Vendor::Codex, &pty(), &permission).unwrap();
+    assert!(
+        overrides(local.args())
+            .contains(&r#"sandbox_workspace_write.writable_roots=["/data/out"]"#),
+        "{:?}",
+        local.args()
+    );
+
+    // The other `[sandbox_workspace_write]` keys pass under `--remote`.
+    let plan = per_session(
+        codex_plan_with_config(
+            "[sandbox_workspace_write]\nnetwork_access = true\nexclude_slash_tmp = true\nexclude_tmpdir_env_var = true\n",
+        ),
+        &remote,
+    )
+    .unwrap();
+    let o = overrides(&plan.launch_args);
+    for key in [
+        "sandbox_workspace_write.network_access=true",
+        "sandbox_workspace_write.exclude_slash_tmp=true",
+        "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+    ] {
+        assert!(o.contains(&key), "{o:?}");
+    }
+
+    // The fact is Codex's: it changes no other vendor's launch, posture-only or with rules (the
+    // "Work in the project" rule set, and an external write allow like the one refused above).
+    let mut workspace_web = Preset::WorkspaceWeb.policy();
+    workspace_web.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let mut permissions = vec![LaunchPermission::Policy(workspace_web), permission.clone()];
+    for posture in [Posture::Auto, Posture::Plan] {
+        permissions.push(LaunchPermission::axes(posture));
+    }
+    for vendor in Vendor::ALL.into_iter().filter(|v| *v != Vendor::Codex) {
+        for permission in &permissions {
+            assert_eq!(
+                compile_launch(vendor, &remote, permission),
+                compile_launch(vendor, &pty(), permission),
+                "{vendor} {permission:?}"
+            );
+        }
+    }
+}
+
+/// #697: on a hosted Codex launch the `network_access=true` line stays Exact, so the open
+/// network is still disclosed, but its note says the key only reaches the shared app-server and
+/// is not runtime-proven to apply there. A local launch keeps the plain note.
+#[test]
+fn codex_remote_network_receipt_does_not_claim_the_server_applies_it() {
+    let mut policy = Preset::WorkspaceWeb.policy();
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let network_line = |facts: &VendorFacts| {
+        let plan = compile(Vendor::Codex, facts, &policy).unwrap();
+        plan.receipts
+            .into_iter()
+            .find(|l| l.native == ["network_access=true"])
+            .expect("a network_access=true line")
+    };
+    let remote = network_line(&pty().with_remote_app_server(true));
+    assert_eq!(remote.class, crate::permissions::ReceiptClass::Exact);
+    assert_eq!(
+        remote.note,
+        "sandbox network on: passed to the shared app-server with --remote; not runtime-proven \
+         that the server applies it"
+    );
+    let local = network_line(&pty());
+    assert_eq!(local.class, crate::permissions::ReceiptClass::Exact);
+    assert_eq!(local.note, "sandbox network on");
+}
+
+/// #697: on a hosted Codex launch in the workspace-write sandbox the shared app-server sets the
+/// extra writable roots, which FerroLoop does not know. The canonical external-write default is
+/// then not enforced: its receipt line is `Unsupported` with the hosted note, and the plan lists
+/// it as an ungated ask (disclosed, never refused). A local launch keeps the exact line.
+#[test]
+fn codex_hosted_external_write_default_is_disclosed_not_enforced() {
+    use crate::permissions::{ReceiptClass, ReceiptSubject, UnenforcedItem};
+    let mut policy = Preset::WorkspaceWeb.policy();
+    policy.posture = Posture::Auto;
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let permission = LaunchPermission::Policy(policy);
+    let external_write = |facts: &VendorFacts| {
+        let launch = compile_launch(Vendor::Codex, facts, &permission).unwrap();
+        let line = launch
+            .plan
+            .receipts
+            .iter()
+            .find(|l| l.subject == ReceiptSubject::Capability(Capability::FsWriteExternal))
+            .cloned()
+            .expect("an external-write line");
+        (line, launch.plan.unenforced)
+    };
+    let ungated = UnenforcedItem {
+        capability: Capability::FsWriteExternal,
+        vendor: Vendor::Codex,
+        kind: Effect::Ask,
+    };
+    let (hosted, unenforced) = external_write(&pty().with_remote_app_server(true));
+    assert_eq!(hosted.origin, crate::permissions::Origin::Default);
+    assert_eq!(hosted.class, ReceiptClass::Unsupported);
+    assert_eq!(
+        hosted.note,
+        crate::permissions::CODEX_HOSTED_WRITABLE_ROOTS_NOTE
+    );
+    assert!(unenforced.contains(&ungated), "{unenforced:?}");
+    let (local, unenforced) = external_write(&pty());
+    assert_eq!(local.class, ReceiptClass::Exact);
+    assert!(!unenforced.contains(&ungated), "{unenforced:?}");
+
+    // A policy that names only an external-write allow (here one with no writable-root form,
+    // so it is not granted) leaves the rest to the canonical ask: disclosed the same way.
+    let mut allow_only = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault).rule(
+        Capability::FsWriteExternal,
+        Effect::Allow,
+        Some(Pattern::AbsPathGlob {
+            glob: "/data/*.log".into(),
+        }),
+    );
+    allow_only.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let allow_only = LaunchPermission::Policy(allow_only);
+    let hosted = compile_launch(
+        Vendor::Codex,
+        &pty().with_remote_app_server(true),
+        &allow_only,
+    )
+    .unwrap();
+    assert!(
+        hosted
+            .plan
+            .receipts
+            .iter()
+            .any(|l| l.origin == crate::permissions::Origin::Default
+                && l.subject == ReceiptSubject::Capability(Capability::FsWriteExternal)
+                && l.class == ReceiptClass::Unsupported
+                && l.note == crate::permissions::CODEX_HOSTED_WRITABLE_ROOTS_NOTE),
+        "{:?}",
+        hosted.plan.receipts
+    );
+    assert!(hosted.plan.unenforced.contains(&ungated));
+    let local = compile_launch(Vendor::Codex, &pty(), &allow_only).unwrap();
+    assert!(!local.plan.unenforced.contains(&ungated));
+    assert!(
+        !local
+            .plan
+            .receipts
+            .iter()
+            .any(|l| l.origin == crate::permissions::Origin::Default
+                && l.subject == ReceiptSubject::Capability(Capability::FsWriteExternal))
+    );
+}
+
+/// #697: an explicit external-write deny or ask has no enforcement on a hosted Codex launch in
+/// the workspace-write sandbox (the server's extra writable roots are unknown), so the compile
+/// refuses it before spawn with a typed refusal that names the server-set roots. A local launch
+/// compiles it, and so does a hosted launch in the read-only sandbox, which writes nowhere. A
+/// deny is checked at `accept-edits`; an ask needs the `ask` posture (no other workspace-write
+/// posture takes a write ask), with a workspace write allow so the sandbox stays
+/// workspace-write. Codex launches no `ask` posture, so the ask case is the compile itself.
+#[test]
+fn codex_hosted_external_write_deny_or_ask_is_refused() {
+    let hosted = pty().with_remote_app_server(true);
+    let with_rule = |posture, effect, pattern: Option<Pattern>| {
+        let mut p = PermissionPolicy::new(posture, SandboxChoice::VendorDefault)
+            .rule(Capability::FsWriteWorkspace, Effect::Allow, None)
+            .rule(Capability::FsWriteExternal, effect, pattern);
+        p.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        p
+    };
+    let etc = || {
+        Some(Pattern::AbsPathGlob {
+            glob: "/etc/**".into(),
+        })
+    };
+    for pattern in [None, etc()] {
+        let deny = LaunchPermission::Policy(with_rule(
+            Posture::AcceptEdits,
+            Effect::Deny,
+            pattern.clone(),
+        ));
+        match compile_launch(Vendor::Codex, &hosted, &deny) {
+            Err(CompileRefusal::UnenforceableDeny {
+                vendor: Vendor::Codex,
+                reason,
+                ..
+            }) => assert!(reason.contains("sets the extra writable roots"), "{reason}"),
+            other => panic!("deny {pattern:?}: {other:?}"),
+        }
+        let local = compile_launch(Vendor::Codex, &pty(), &deny)
+            .unwrap_or_else(|e| panic!("deny {pattern:?} local: {e}"));
+        assert!(
+            local
+                .args()
+                .windows(2)
+                .any(|w| w == ["-s", "workspace-write"]),
+            "{:?}",
+            local.args()
+        );
+    }
+    for pattern in [None, etc()] {
+        let ask = with_rule(Posture::Ask, Effect::Ask, pattern.clone());
+        match compile(Vendor::Codex, &hosted, &ask) {
+            Err(CompileRefusal::UnenforceableAsk {
+                vendor: Vendor::Codex,
+                reason,
+                ..
+            }) => assert!(reason.contains("sets the extra writable roots"), "{reason}"),
+            other => panic!("ask {pattern:?}: {other:?}"),
+        }
+        let local = compile(Vendor::Codex, &pty(), &ask)
+            .unwrap_or_else(|e| panic!("ask {pattern:?} local: {e}"));
+        assert!(
+            local
+                .launch_args
+                .windows(2)
+                .any(|w| w == ["-s", "workspace-write"]),
+            "{:?}",
+            local.launch_args
+        );
+    }
+    // The read-only sandbox (`plan`) writes nowhere: the server's roots do not apply.
+    for effect in [Effect::Deny, Effect::Ask] {
+        let mut p = PermissionPolicy::new(Posture::Plan, SandboxChoice::VendorDefault).rule(
+            Capability::FsWriteExternal,
+            effect,
+            None,
+        );
+        p.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        let read_only = compile_launch(Vendor::Codex, &hosted, &LaunchPermission::Policy(p))
+            .unwrap_or_else(|e| panic!("{effect:?} hosted read-only: {e}"));
+        assert!(
+            read_only
+                .args()
+                .windows(2)
+                .any(|w| w == ["-s", "read-only"]),
+            "{:?}",
+            read_only.args()
+        );
+    }
+}
+
 /// A disabled MCP server compiles to `[mcp_servers.<s>] enabled = false` (only with
 /// `HardDeny(McpToolCall)` proven). As `-c mcp_servers.<s>.enabled=false` it aborts Codex at
 /// startup when the server is not defined, which a launch cannot check: the launch is refused,
@@ -686,7 +990,10 @@ fn codex_mcp_server_override_refuses_the_launch() {
     );
     // The same key added by hand to an axes plan is refused the same way.
     assert!(matches!(
-        per_session(codex_plan_with_config("[mcp_servers.x]\nenabled = false\n")),
+        per_session(
+            codex_plan_with_config("[mcp_servers.x]\nenabled = false\n"),
+            &pty()
+        ),
         Err(CompileRefusal::NoPerSessionForm { .. })
     ));
 }
@@ -811,7 +1118,7 @@ fn codex_config_without_override_form_is_refused() {
     ] {
         assert!(
             matches!(
-                per_session(plan(content)),
+                per_session(plan(content), &pty()),
                 Err(CompileRefusal::NoPerSessionForm {
                     target: ConfigTarget::CodexConfig,
                     ..
@@ -918,7 +1225,11 @@ fn codex_writable_roots_with_hostile_characters_parse_back() {
         "sandbox_workspace_write".into(),
         toml::Value::Table(section),
     );
-    let plan = per_session(codex_plan_with_config(&toml::to_string(&config).unwrap())).unwrap();
+    let plan = per_session(
+        codex_plan_with_config(&toml::to_string(&config).unwrap()),
+        &pty(),
+    )
+    .unwrap();
     assert_eq!(writable_roots(&plan.launch_args), roots);
 }
 
@@ -926,12 +1237,12 @@ fn codex_writable_roots_with_hostile_characters_parse_back() {
 /// lets a later duplicate key win silently. The same config converts without the clash.
 fn assert_override_clash_refused(existing: [&str; 2]) {
     let content = "web_search = \"disabled\"\n";
-    per_session(codex_plan_with_config(content)).unwrap();
+    per_session(codex_plan_with_config(content), &pty()).unwrap();
     let mut plan = codex_plan_with_config(content);
     plan.launch_args.extend(existing.map(str::to_owned));
     assert!(
         matches!(
-            per_session(plan),
+            per_session(plan, &pty()),
             Err(CompileRefusal::InternalInvariant(m)) if m == "`-c web_search` is set twice"
         ),
         "{existing:?}"
@@ -964,7 +1275,7 @@ fn codex_config_datetime_is_refused() {
     ] {
         assert!(
             matches!(
-                per_session(codex_plan_with_config(content)),
+                per_session(codex_plan_with_config(content), &pty()),
                 Err(CompileRefusal::NoPerSessionForm {
                     vendor: Vendor::Codex,
                     target: ConfigTarget::CodexConfig,
@@ -979,9 +1290,12 @@ fn codex_config_datetime_is_refused() {
 /// Integers and booleans are written bare, never as strings, also in arrays.
 #[test]
 fn codex_config_integers_and_booleans_are_bare() {
-    let plan = per_session(codex_plan_with_config(
-        "n = 5\nneg = -3\nyes = true\nno = false\nlist = [1, 2]\nflags = [true, false]\n",
-    ))
+    let plan = per_session(
+        codex_plan_with_config(
+            "n = 5\nneg = -3\nyes = true\nno = false\nlist = [1, 2]\nflags = [true, false]\n",
+        ),
+        &pty(),
+    )
     .unwrap();
     let o = overrides(&plan.launch_args);
     for kv in [
@@ -1042,7 +1356,7 @@ fn foreign_native_file_is_refused() {
         });
         assert!(
             matches!(
-                per_session(plan),
+                per_session(plan, &pty()),
                 Err(CompileRefusal::NoPerSessionForm {
                     target: ConfigTarget::ClaudeSettings,
                     ..

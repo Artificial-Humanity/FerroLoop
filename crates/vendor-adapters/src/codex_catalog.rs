@@ -47,8 +47,9 @@ use fl_core::vendor_adapter::{
 use serde_json::Value;
 
 use crate::catalog_common::{
-    MCP_UNGATED_NOTE, ReportSource, TailoredPreset, VENDOR_DECIDES_REST_NOTE, cache_provenance,
-    log_parse_report, permission_modes_for, presets_for, read_cache_file,
+    HOSTED_CODEX_ROOTS_SENTENCE, MCP_UNGATED_NOTE, ReportSource, TailoredPreset,
+    VENDOR_DECIDES_REST_NOTE, cache_provenance, log_parse_report, permission_modes_for,
+    presets_for, read_cache_file,
 };
 use crate::catalog_parse::{
     ModelList, ParseError, ParseReport, ParsedCatalog, SkipReason, SkippedRow, context_window,
@@ -158,15 +159,20 @@ impl Catalog for CodexCatalogAdapter {
 /// place of "Ask before changes", which Codex cannot launch (no `ask` posture). With no rule set
 /// the plan emits `-a on-request` and `-s workspace-write`, both exact: work in the workspace
 /// sandbox runs without asking, and the model asks to go outside it. The text claims no block.
-/// Codex never gates MCP tool calls, and an axes-only plan records no default ask to leave
-/// ungated, so the shared MCP note follows. The plan pins no `~/.codex` `network_access`,
-/// `writable_roots` or `prefix_rule` allows, so the vendor's settings decide the rest.
+/// An axes-only plan records no canonical defaults, so it discloses explicitly that the hosted
+/// server adds writable folders and that Codex never gates MCP tool calls. The plan pins no
+/// `network_access`, `writable_roots` or `prefix_rule` allows, so the vendor's settings decide
+/// the rest.
 pub(crate) const CODEX_TAILORED_PRESETS: [TailoredPreset; 1] = [TailoredPreset {
     id: "codex-accept-edits",
     label: "Accept edits",
     description: "Edits files and runs commands in the workspace sandbox without asking. Asks \
                   you before a command runs outside the sandbox.",
-    notes: &[MCP_UNGATED_NOTE, VENDOR_DECIDES_REST_NOTE],
+    notes: &[
+        HOSTED_CODEX_ROOTS_SENTENCE,
+        MCP_UNGATED_NOTE,
+        VENDOR_DECIDES_REST_NOTE,
+    ],
     posture: Posture::AcceptEdits,
     sandbox: SandboxChoice::VendorDefault,
     describes: &[

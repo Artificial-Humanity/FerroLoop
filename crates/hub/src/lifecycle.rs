@@ -328,10 +328,8 @@ impl<'a> LifecycleEnv<'a> {
         &self,
         posture: fl_core::permissions::Posture,
     ) -> fl_wire::vendor_adapter::VendorLaunchOptions {
-        let remote_control =
-            parse_remote_control_env(std::env::var("FL_WIRE_REMOTE_CONTROL").ok().as_deref());
         fl_wire::vendor_adapter::VendorLaunchOptions {
-            remote_control,
+            remote_control: remote_control_enabled(),
             posture,
             auto_approval: None,
             permission_args: None,
@@ -365,6 +363,43 @@ impl<'a> LifecycleEnv<'a> {
         let mut opts = self.vendor_launch_options_for(posture);
         opts.auto_approval = self.auto_approval_for(vendor);
         opts
+    }
+}
+
+/// Whether launches run under remote control ([`fl_wire::vendor_adapter::VendorLaunchOptions::remote_control`]):
+/// on unless `FL_WIRE_REMOTE_CONTROL` is `0`, `false`, `off` or `no`. A Codex launch under remote
+/// control is a `codex --remote unix://` client of the shared app-server, and the permission
+/// compile must know it (#697), so every launch compile reads the same switch.
+pub(crate) fn remote_control_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REMOTE_CONTROL.with(std::cell::Cell::get) {
+        return on;
+    }
+    parse_remote_control_env(std::env::var("FL_WIRE_REMOTE_CONTROL").ok().as_deref())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's [`remote_control_enabled`] answer on this thread, so a test does not depend on
+    /// the host's `FL_WIRE_REMOTE_CONTROL` ([`TestRemoteControl`]).
+    static TEST_REMOTE_CONTROL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets [`remote_control_enabled`] on this thread until dropped (tests only).
+#[cfg(test)]
+pub(crate) struct TestRemoteControl(Option<bool>);
+
+#[cfg(test)]
+impl TestRemoteControl {
+    pub(crate) fn set(on: bool) -> Self {
+        Self(TEST_REMOTE_CONTROL.with(|slot| slot.replace(Some(on))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRemoteControl {
+    fn drop(&mut self) {
+        TEST_REMOTE_CONTROL.with(|slot| slot.set(self.0));
     }
 }
 
@@ -1401,10 +1436,13 @@ fn compile_launch_for(
     vendor: &str,
     permission: &fl_core::permissions::LaunchPermission,
 ) -> Result<fl_wire::vendor_adapter::LaunchPermissions, String> {
+    // The launch form is part of the compile: a hosted Codex launch is a `--remote` client of
+    // the shared app-server, which takes no `writable_roots` override (#697).
     let compiled = fl_wire::vendor_adapter::compile_launch_permission(
         vendor,
         permission,
         env.auto_approval_for(vendor),
+        remote_control_enabled(),
     )?;
     if let Some(adapter) =
         launch_versions::vendor_version_adapters().and_then(|adapters| adapters.lookup(vendor))
@@ -3893,11 +3931,16 @@ impl SpinUpRequest {
         let permission_receipts = if permission_preset.is_some() {
             Vec::new()
         } else {
-            fl_wire::vendor_adapter::compile_launch_permission(&vendor, &permission, None)
-                .map_err(|msg| {
-                    LifecycleError::Invalid(format!("{}: {msg}", permission_field(&permission)))
-                })?
-                .receipts
+            fl_wire::vendor_adapter::compile_launch_permission(
+                &vendor,
+                &permission,
+                None,
+                remote_control_enabled(),
+            )
+            .map_err(|msg| {
+                LifecycleError::Invalid(format!("{}: {msg}", permission_field(&permission)))
+            })?
+            .receipts
         };
         Ok(ValidSpinUp {
             persona,
