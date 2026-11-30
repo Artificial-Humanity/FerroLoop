@@ -13,7 +13,7 @@
     {
       "target": "claude_settings",
       "format": "json",
-      "content": "{\n  \"permissions\": {\n    \"allow\": [\n      \"Edit(./**)\",\n      \"Read(./**)\",\n      \"Write(./**)\"\n    ],\n    \"deny\": [\n      \"Edit(.claude/**)\",\n      \"Edit(.claude/settings.json)\",\n      \"Edit(.claude/settings.local.json)\",\n      \"Edit(.git/**)\",\n      \"Edit(.mcp.json)\",\n      \"WebFetch\",\n      \"WebSearch\",\n      \"Write(.claude/**)\",\n      \"Write(.claude/settings.json)\",\n      \"Write(.claude/settings.local.json)\",\n      \"Write(.git/**)\",\n      \"Write(.mcp.json)\"\n    ]\n  }\n}\n"
+      "content": "{\n  \"permissions\": {\n    \"allow\": [\n      \"Edit(./**)\",\n      \"Read(./**)\"\n    ],\n    \"deny\": [\n      \"Edit(.claude/**)\",\n      \"Edit(.claude/settings.json)\",\n      \"Edit(.claude/settings.local.json)\",\n      \"Edit(.git/**)\",\n      \"Edit(.mcp.json)\",\n      \"WebFetch\",\n      \"WebSearch\"\n    ]\n  }\n}\n"
     }
   ],
   "env": [],
@@ -63,8 +63,7 @@
       "effect": "allow",
       "requested": "allow fs_write_workspace",
       "native": [
-        "Edit(./**)",
-        "Write(./**)"
+        "Edit(./**)"
       ],
       "class": "exact",
       "evidence": "documented",
@@ -94,13 +93,11 @@
       "requested": "deny fs_write_protected class:settings (canonical default)",
       "native": [
         "Edit(.claude/settings.json)",
-        "Write(.claude/settings.json)",
-        "Edit(.claude/settings.local.json)",
-        "Write(.claude/settings.local.json)"
+        "Edit(.claude/settings.local.json)"
       ],
       "class": "tool_scoped_emulation",
       "evidence": "documented",
-      "note": "emulation: the vendor has no protected-path rule; Edit/Write rules bind those tools only"
+      "note": "emulation: the vendor has no protected-path rule; Edit rules bind the file-editing tools only"
     },
     {
       "subject": {
@@ -110,12 +107,11 @@
       "effect": "deny",
       "requested": "deny fs_write_protected class:git (canonical default)",
       "native": [
-        "Edit(.git/**)",
-        "Write(.git/**)"
+        "Edit(.git/**)"
       ],
       "class": "tool_scoped_emulation",
       "evidence": "documented",
-      "note": "emulation: the vendor has no protected-path rule; Edit/Write rules bind those tools only"
+      "note": "emulation: the vendor has no protected-path rule; Edit rules bind the file-editing tools only"
     },
     {
       "subject": {
@@ -126,13 +122,11 @@
       "requested": "deny fs_write_protected class:tool-config (canonical default)",
       "native": [
         "Edit(.claude/**)",
-        "Write(.claude/**)",
-        "Edit(.mcp.json)",
-        "Write(.mcp.json)"
+        "Edit(.mcp.json)"
       ],
       "class": "tool_scoped_emulation",
       "evidence": "documented",
-      "note": "emulation: the vendor has no protected-path rule; Edit/Write rules bind those tools only"
+      "note": "emulation: the vendor has no protected-path rule; Edit rules bind the file-editing tools only"
     },
     {
       "subject": {

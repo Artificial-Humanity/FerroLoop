@@ -782,6 +782,88 @@ fn presets_match_their_goldens() {
     }
 }
 
+/// Claude matches only `Edit(path)` in its file permission checks and ignores `Write(path)`
+/// (#691), so no Claude plan may carry a `Write(` rule, every file-write receipt entry must be
+/// an `Edit(` rule that the plan's list for that effect holds, and every protected path keeps
+/// its `Edit(...)` deny.
+#[test]
+fn claude_plans_state_file_writes_only_as_edit_rules() {
+    let protected = [
+        "Edit(.claude/**)",
+        "Edit(.claude/settings.json)",
+        "Edit(.claude/settings.local.json)",
+        "Edit(.git/**)",
+        "Edit(.mcp.json)",
+    ];
+    let mut policies: Vec<PermissionPolicy> = Preset::ALL
+        .iter()
+        .flat_map(|p| [p.policy(), ack(*p)])
+        .collect();
+    for posture in [
+        Posture::Ask,
+        Posture::AcceptEdits,
+        Posture::Auto,
+        Posture::Plan,
+        Posture::Bypass,
+    ] {
+        policies.push(pol(posture, &[]));
+        for rule in all_rules() {
+            policies.push(pol(posture, &[rule]));
+        }
+    }
+    let mut checked = 0;
+    for policy in &policies {
+        let Ok(plan) = compile(Vendor::Claude, &facts(Vendor::Claude), policy) else {
+            continue;
+        };
+        checked += 1;
+        for list in ["allow", "ask", "deny"] {
+            let entries = claude_raw(&plan, list);
+            assert!(
+                !entries.iter().any(|e| e.starts_with("Write")),
+                "{list} {entries:?} for {policy:?}"
+            );
+        }
+        for l in &plan.receipts {
+            assert!(
+                !l.native.iter().any(|n| n.contains("Write(")) && !l.note.contains("Write"),
+                "{l:?}"
+            );
+            let ReceiptSubject::Capability(cap) = l.subject else {
+                continue;
+            };
+            let write_cap = matches!(
+                cap,
+                Capability::FsWriteWorkspace
+                    | Capability::FsWriteExternal
+                    | Capability::FsWriteProtected
+            );
+            let (Some(effect), true) = (l.effect, write_cap) else {
+                continue;
+            };
+            let list = claude_raw(&plan, effect.as_str());
+            for n in &l.native {
+                assert!(n.starts_with("Edit("), "{l:?}");
+                assert!(list.contains(n), "{n} missing from {effect:?} {list:?}");
+            }
+        }
+        let only_denies = policy
+            .rules
+            .iter()
+            .all(|r| r.capability != Capability::FsWriteProtected || r.effect == Effect::Deny);
+        if policy.posture != Posture::Bypass && only_denies {
+            let deny = claude_raw(&plan, "deny");
+            for g in protected {
+                assert!(deny.iter().any(|d| d == g), "{g} not denied: {deny:?}");
+            }
+        }
+    }
+    assert!(
+        checked > 200,
+        "the matrix must compile real plans ({checked})"
+    );
+}
+
 /// `cargo test -p fl-core bless_goldens -- --ignored` rewrites the golden files.
 #[test]
 #[ignore = "rewrites the golden files"]
@@ -1802,10 +1884,7 @@ fn fixture_mixed_external_read_and_write() {
         ),
     );
     assert_eq!(claude_list(&c, "allow"), ["Read(//opt/data/**)"]);
-    assert_eq!(
-        claude_list(&c, "deny"),
-        ["Edit(//etc/**)", "Write(//etc/**)"]
-    );
+    assert_eq!(claude_list(&c, "deny"), ["Edit(//etc/**)"]);
     let c = ok(
         Vendor::Claude,
         &pol(Posture::Ask, &[r(FsReadExternal, Effect::Allow, None)]),
@@ -1835,7 +1914,7 @@ fn fixture_mixed_external_read_and_write() {
 
 #[test]
 fn fixture_shell_writes_around_tool_rules() {
-    // A protected-path deny on Claude is an Edit/Write emulation, and says so.
+    // A protected-path deny on Claude is an Edit emulation, and says so.
     let p = pol(
         Posture::Ask,
         &[r(
@@ -1850,7 +1929,7 @@ fn fixture_shell_writes_around_tool_rules() {
             .iter()
             .filter(|e| e.contains(".git/**"))
             .count(),
-        2
+        1
     );
     assert_eq!(
         line_for(&c, "deny fs_write_protected").class,
@@ -2095,15 +2174,17 @@ fn fixture_grok_reuses_the_claude_rules() {
     let p = pol(Posture::Ask, &rules);
     let c = ok(Vendor::Claude, &p);
     let g = ok(Vendor::Grok, &p);
+    // Grok keeps a `Write(path)` beside each `Edit(path)`; Claude states only the `Edit` (#691).
     let from_args = |flag: &str| -> Vec<String> {
         user_only(
             g.launch_args
                 .windows(2)
-                .filter(|w| w[0] == flag)
+                .filter(|w| w[0] == flag && !w[1].starts_with("Write("))
                 .map(|w| w[1].clone())
                 .collect(),
         )
     };
+    assert!(pair(&g, "--deny", "Write(./secrets/**)"));
     let mut d = claude_list(&c, "deny");
     d.sort();
     let mut gd = from_args("--deny");
@@ -2359,7 +2440,6 @@ fn claude_path_and_domain_entries_are_exact() {
             "Edit(./**)",
             "Read(./src/**)",
             "WebFetch(domain:example.com)",
-            "Write(./**)",
             "mcp__git_hub__create_issue"
         ]
     );
@@ -2622,7 +2702,7 @@ fn grok_ask_never_leaves_a_covering_allow_across_capabilities() {
     );
     // Claude states the ask natively and keeps the allow.
     let c = ok(Vendor::Claude, &p);
-    assert_eq!(claude_list(&c, "allow"), ["Edit(./**)", "Write(./**)"]);
+    assert_eq!(claude_list(&c, "allow"), ["Edit(./**)"]);
     assert!(claude_raw(&c, "ask").contains(&"Edit(.git/**)".to_owned()));
     assert!(
         !claude_raw(&c, "deny").contains(&"Edit(.git/**)".to_owned()),
@@ -3172,7 +3252,7 @@ fn minor_review_fixes() {
     );
     assert_eq!(
         claude_list(&c, "allow"),
-        ["Edit(./Makefile)", "Read(./*.rs)", "Write(./Makefile)"]
+        ["Edit(./Makefile)", "Read(./*.rs)"]
     );
     // Parentheses cannot enter a path glob.
     for g in ["a(b)", "a)", "(a"] {
@@ -3416,10 +3496,7 @@ fn grok_ask_withdraws_external_allows_that_could_cover_it() {
     ));
     // Claude states the ask natively and keeps the allow.
     let c = ok(Vendor::Claude, &p);
-    assert_eq!(
-        claude_list(&c, "allow"),
-        ["Edit(//home/u/**)", "Write(//home/u/**)"]
-    );
+    assert_eq!(claude_list(&c, "allow"), ["Edit(//home/u/**)"]);
 }
 
 #[test]
