@@ -283,7 +283,8 @@ marks the default effort; `default_effort` does that.
 
 A permission preset is a simple permission choice: one posture, sandbox choice and rule set
 under a plain name. The adapter gives the presets, not the Hub or FerroDeck. Each adapter
-starts from the same four presets, in this order (owner decisions on #668 and of 2026-11-29):
+starts from the same four presets, in this order (owner decisions on #668 and of 2026-11-29),
+and an adapter can add tailored presets for its own working modes (see Tailored presets below):
 
 | Preset | Posture | Sandbox | Rule set |
 | --- | --- | --- | --- |
@@ -371,9 +372,9 @@ Today the presets are:
 | --- | --- | --- |
 | Claude | all four (default: Work in the project) | |
 | Grok | all four (default: Work in the project) | |
-| Codex | Read only (notes ungated MCP tool calls); Work in the project (default, acknowledged; says commands can reach any host on the network; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
+| Codex | Read only (notes ungated MCP tool calls); Accept edits (tailored); Work in the project (default, acknowledged; says commands can reach any host on the network; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
 | Muse | Ask before changes (notes that the vendor's own settings may let some actions run without asking: the vendor default profile governs, which the plan does not pin); Work in the project (default, acknowledged; says commands can reach any host on the network; workspace writes not granted, so the base text says "Works in the project" and that the vendor's settings decide the changes); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
-| Antigravity | Work in the project (default, acknowledged; no web claim: Antigravity has no web grammar, so the web allow is not granted and the note says so; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture. Read only: the `read-only` rules deny workspace writes, which Antigravity has no native deny for; the compiler refuses it outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so it never reaches the acknowledgement |
+| Antigravity | Plan first (tailored); Accept edits (tailored); Work in the project (default, acknowledged; no web claim: Antigravity has no web grammar, so the web allow is not granted and the note says so; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture. Read only: the `read-only` rules deny workspace writes, which Antigravity has no native deny for; the compiler refuses it outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so it never reaches the acknowledgement |
 | `local` | none | no permission compiler, so no rule set can apply |
 
 On Codex, Muse and Antigravity, the acknowledged presets accept one gap: the `workspace-web`
@@ -389,6 +390,44 @@ project reads "Makes changes in the project and can use the web; an automatic re
 each action. Commands can reach any host on the network." with the protected-path and MCP notes.
 Muse's Ask before changes reads "Asks before each change or command. The vendor's own settings
 may let some actions run without asking."
+
+**Tailored presets.** An adapter can add presets for its own working modes to the four shared presets (owner decision
+of 2026-11-30). The shared ids `read-only`, `ask`, `workspace` and `full-access` keep the same
+meaning on every vendor, so a tailored preset never uses one. Its id starts with the vendor id
+(`antigravity-plan-first`), so a shared preset added later cannot collide with it. A tailored
+preset:
+
+- sets only the posture and the sandbox: it has no rule set (`"rules": null`), so the vendor's
+  default rules apply and a launch compiles only the axes (`LaunchPermission::Axes`), with
+  `"unenforced_defaults": "refuse"`;
+- compiles through the same pipeline as the shared presets (PTY transport, no proven facts, the
+  vendor's default automatic approval), and gets the same notes;
+- is offered only when its posture is in `permission_modes`, its axes compile, and the compiled
+  plan has an exact receipt line for each native form that its description describes; the
+  description therefore always matches what a launch emits;
+- is never the default.
+
+The presets are listed by posture, from the one that changes least on its own to the one that
+changes most: `plan`, `ask`, `accept-edits`, `auto`, `bypass`. The shared presets are already in
+this order. A tailored preset comes after a shared preset with the same posture.
+
+**Working modes are not blocks.** A permission boundary is an enforced deny or a sandbox. A
+working mode (plan, accept-edits, auto) is only the mode the session starts in: the user or the
+agent can change it in the chat. A tailored preset's description never claims that something is
+blocked. A tailored `plan` preset says that it is a starting mode, that the user or the agent can
+leave it in the chat, and that FerroLoop cannot stop writes.
+
+| Vendor | Id | Label | Posture | Compiled plan | Description |
+| --- | --- | --- | --- | --- | --- |
+| Antigravity | `antigravity-plan-first` | Plan first | `plan` | `--mode plan` (exact); no sandbox flag | Starts in plan mode, so the agent plans before it acts. This is a starting mode: you or the agent can leave it in the chat, and FerroLoop cannot stop writes. |
+| Antigravity | `antigravity-accept-edits` | Accept edits | `accept-edits` | `--mode accept-edits` (exact); no sandbox flag | Starts in accept-edits mode, so file edits run without asking. This is a starting mode: you or the agent can change it in the chat. The vendor's own settings decide the rest. |
+| Codex | `codex-accept-edits` | Accept edits | `accept-edits` | `-a on-request -s workspace-write` (both exact) | Edits files and runs commands in the workspace sandbox without asking. Asks you before a command runs outside the sandbox. |
+
+With no rule set the compiled plan has no canonical defaults, so a tailored preset gets no note
+about ungated asks (such as MCP tool calls); the vendor's own settings decide them. With no rule
+set, the Antigravity plan sets no `allowNonWorkspaceAccess`, so neither Antigravity
+text says anything about access outside the project. Codex's Accept edits takes the place of Ask
+before changes, which Codex cannot launch.
 
 `VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
 with the `bypass` posture or the sandbox off does not need a confirm step or is the default, or

@@ -39,7 +39,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fl_core::permissions::Vendor;
+use fl_core::permissions::{Posture, ReceiptSubject, SandboxChoice, Vendor};
 use fl_core::vendor_adapter::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, ColourToken, MAX_JSON_SAFE_INTEGER,
     ModelOption, Provenance, VendorAdapterError, VendorCatalog,
@@ -47,7 +47,8 @@ use fl_core::vendor_adapter::{
 use serde_json::Value;
 
 use crate::catalog_common::{
-    ReportSource, cache_provenance, log_parse_report, permission_modes_for, read_cache_file,
+    ReportSource, TailoredPreset, cache_provenance, log_parse_report, permission_modes_for,
+    presets_for, read_cache_file,
 };
 use crate::catalog_parse::{
     ModelList, ParseError, ParseReport, ParsedCatalog, SkipReason, SkippedRow, context_window,
@@ -75,7 +76,7 @@ const CODEX_BUILT_IN_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 /// The Codex [`Catalog`]: models and efforts from the CLI's model cache, else built in.
 ///
 /// Permission postures and presets are always built in ([`permission_modes_for`]: Codex has no
-/// `ask`; `crate::catalog_common::default_presets`). The
+/// `ask`; [`presets_for`] with [`CODEX_TAILORED_PRESETS`]). The
 /// cache answer has no maximum age, as for Grok: the CLI rewrites the file when it refreshes its
 /// list, so the file's age says nothing about whether the list is current.
 /// [`Catalog::reads_vendor_files`] is `true`, so the Hub reads the cache again about every 30 s.
@@ -153,12 +154,29 @@ impl Catalog for CodexCatalogAdapter {
     }
 }
 
+/// The preset Codex adds to the owner's presets (owner decision 2026-11-30): "Accept edits", in
+/// place of "Ask before changes", which Codex cannot launch (no `ask` posture). With no rule set
+/// the plan emits `-a on-request` and `-s workspace-write`, both exact: work in the workspace
+/// sandbox runs without asking, and the model asks to go outside it. The text claims no block.
+pub(crate) const CODEX_TAILORED_PRESETS: [TailoredPreset; 1] = [TailoredPreset {
+    id: "codex-accept-edits",
+    label: "Accept edits",
+    description: "Edits files and runs commands in the workspace sandbox without asking. Asks \
+                  you before a command runs outside the sandbox.",
+    posture: Posture::AcceptEdits,
+    sandbox: SandboxChoice::VendorDefault,
+    describes: &[
+        (ReceiptSubject::Posture, &["-a", "on-request"]),
+        (ReceiptSubject::Sandbox, &["-s", "workspace-write"]),
+    ],
+}];
+
 fn codex_catalog(models: Vec<ModelOption>, models_source: Provenance) -> VendorCatalog {
     VendorCatalog {
         models,
         models_source,
         permission_modes: permission_modes_for(Vendor::Codex),
-        permission_presets: crate::catalog_common::default_presets(Vendor::Codex),
+        permission_presets: presets_for(Vendor::Codex, &CODEX_TAILORED_PRESETS),
         permission_source: Provenance::built_in(),
     }
 }

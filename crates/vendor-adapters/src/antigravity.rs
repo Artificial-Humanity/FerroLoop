@@ -1,13 +1,13 @@
 use std::path::Path;
 
 use fl_core::VendorVersionAdapter;
-use fl_core::permissions::Vendor;
+use fl_core::permissions::{Posture, ReceiptSubject, SandboxChoice, Vendor};
 use fl_core::vendor_adapter::{
     Adapter, AdapterDescriptor, Catalog, ColourToken, ModelOption, Provenance, VendorCatalog,
     VendorCliVersionProbe,
 };
 
-use crate::catalog_common::{efforts, permission_modes_for};
+use crate::catalog_common::{TailoredPreset, efforts, permission_modes_for, presets_for};
 
 const AUTO_UPDATE_DISABLED: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 
@@ -59,6 +59,34 @@ const AGY_DEFAULT_EFFORT: &str = "medium";
 /// The model that runs only at [`AGY_DEFAULT_EFFORT`].
 const AGY_MEDIUM_ONLY_MODEL: &str = "gpt-oss-120b";
 
+/// The presets Antigravity adds to the owner's presets (owner decision 2026-11-30): its plan
+/// and accept-edits modes. A mode is where a session starts, not a permission boundary: the user
+/// or the agent can change it in the chat, so neither text claims that anything is blocked.
+/// With no rule set the plan emits only `--mode <mode>` (exact) and no sandbox flag; it sets no
+/// `allowNonWorkspaceAccess`, so the text says nothing about access outside the project.
+pub(crate) const AGY_TAILORED_PRESETS: [TailoredPreset; 2] = [
+    TailoredPreset {
+        id: "antigravity-plan-first",
+        label: "Plan first",
+        description: "Starts in plan mode, so the agent plans before it acts. This is a starting \
+                      mode: you or the agent can leave it in the chat, and FerroLoop cannot stop \
+                      writes.",
+        posture: Posture::Plan,
+        sandbox: SandboxChoice::VendorDefault,
+        describes: &[(ReceiptSubject::Posture, &["--mode", "plan"])],
+    },
+    TailoredPreset {
+        id: "antigravity-accept-edits",
+        label: "Accept edits",
+        description: "Starts in accept-edits mode, so file edits run without asking. This is a \
+                      starting mode: you or the agent can change it in the chat. The vendor's \
+                      own settings decide the rest.",
+        posture: Posture::AcceptEdits,
+        sandbox: SandboxChoice::VendorDefault,
+        describes: &[(ReceiptSubject::Posture, &["--mode", "accept-edits"])],
+    },
+];
+
 /// The Antigravity [`Catalog`]. Built in only in phase 2: the live model list needs a running
 /// language server, so [`Catalog::catalog`] keeps its default and returns [`Catalog::built_in`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -106,7 +134,7 @@ impl Catalog for AntigravityCatalogAdapter {
                 .collect(),
             models_source: Provenance::built_in(),
             permission_modes: permission_modes_for(Vendor::Antigravity),
-            permission_presets: crate::catalog_common::default_presets(Vendor::Antigravity),
+            permission_presets: presets_for(Vendor::Antigravity, &AGY_TAILORED_PRESETS),
             permission_source: Provenance::built_in(),
         }
     }

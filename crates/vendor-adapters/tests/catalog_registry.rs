@@ -287,6 +287,60 @@ fn full_access(sandbox_stays: bool) -> PresetRow {
     }
 }
 
+/// A tailored preset (owner decision 2026-11-30, P6 slice E): an adapter's working mode with
+/// no rule set, so it launches the posture and sandbox axes only. It is never the default, needs
+/// no confirm step and never acknowledges unenforced defaults.
+fn tailored(id: &str, label: &str, description: &str, posture: Posture) -> PresetRow {
+    PresetRow {
+        id: id.into(),
+        label: label.into(),
+        description: description.into(),
+        posture,
+        sandbox: SandboxChoice::VendorDefault,
+        rules: None,
+        requires_confirmation: false,
+        unenforced_defaults: UnenforcedDefaults::Refuse,
+        is_default: false,
+    }
+}
+
+/// Codex "Accept edits", in place of "Ask before changes": its plan emits `-a on-request` and
+/// `-s workspace-write`, both exact.
+fn codex_accept_edits() -> PresetRow {
+    tailored(
+        "codex-accept-edits",
+        "Accept edits",
+        "Edits files and runs commands in the workspace sandbox without asking. Asks you before \
+         a command runs outside the sandbox.",
+        Posture::AcceptEdits,
+    )
+}
+
+/// Antigravity "Plan first": its plan emits `--mode plan` (exact) and nothing else. Plan is a
+/// starting mode the user or the agent can leave in the chat, so the text says so and that
+/// FerroLoop cannot stop writes.
+fn antigravity_plan_first() -> PresetRow {
+    tailored(
+        "antigravity-plan-first",
+        "Plan first",
+        "Starts in plan mode, so the agent plans before it acts. This is a starting mode: you or \
+         the agent can leave it in the chat, and FerroLoop cannot stop writes.",
+        Posture::Plan,
+    )
+}
+
+/// Antigravity "Accept edits": its plan emits `--mode accept-edits` (exact) and no
+/// `allowNonWorkspaceAccess`, so the text says nothing about access outside the project.
+fn antigravity_accept_edits() -> PresetRow {
+    tailored(
+        "antigravity-accept-edits",
+        "Accept edits",
+        "Starts in accept-edits mode, so file edits run without asking. This is a starting mode: \
+         you or the agent can change it in the chat. The vendor's own settings decide the rest.",
+        Posture::AcceptEdits,
+    )
+}
+
 /// Each vendor offers the owner's presets (every field pinned here) whose posture, sandbox and
 /// rule set its permission compiler accepts at launch (owner decisions on #668). A rule set
 /// that fails only on canonical defaults the vendor cannot enforce is offered with the
@@ -306,6 +360,7 @@ fn permission_presets_are_the_owner_presets_that_compile() {
         presets("codex"),
         [
             with_mcp_ungated(read_only()),
+            codex_accept_edits(),
             with_mcp_ungated(with_protected_gap(reviewed_workspace())),
             full_access(false)
         ]
@@ -336,15 +391,83 @@ fn permission_presets_are_the_owner_presets_that_compile() {
     // hidden. `workspace` allows the web and names no deny, so it compiles once the
     // protected-path default is acknowledged. Antigravity has no web grammar, so the web allow
     // is not granted: no web claim, and a note says so. It does not gate MCP tool calls either.
+    // Antigravity adds its plan and accept-edits modes as tailored presets, listed by posture.
     assert_eq!(
         presets("antigravity"),
         [
+            antigravity_plan_first(),
+            antigravity_accept_edits(),
             with_mcp_ungated(acknowledged_workspace_without_web()),
             full_access(true)
         ]
     );
     // No permission compiler, so no rule set can apply: no presets.
     assert_eq!(presets("local"), []);
+}
+
+/// Words that claim a permission boundary. A tailored preset has no rule set, so its plan has no
+/// rule deny, exact or not; its text must claim no block (working modes are not blocks, owner
+/// rule 2026-11-30).
+const BLOCK_CLAIMS: [&str; 8] = [
+    "block",
+    "cannot write",
+    "can't write",
+    "cannot change",
+    "read only",
+    "read-only",
+    "no changes",
+    "denied",
+];
+
+/// The owner's preset ids keep their meaning on every vendor; any other id is a tailored preset
+/// of one adapter. Every tailored preset, on every vendor, launches the axes only (no rule set),
+/// is not the default, carries its vendor's id as a prefix and claims no block. A tailored
+/// `plan` preset says that it is a starting mode the chat can leave and that FerroLoop cannot
+/// stop writes.
+#[test]
+fn tailored_presets_have_no_rule_set_and_claim_no_block() {
+    const SHARED: [&str; 4] = ["read-only", "ask", "workspace", "full-access"];
+    let mut seen = 0;
+    for adapter in default_catalog_registry().iter() {
+        let vendor = adapter.vendor_id();
+        for preset in adapter.built_in().permission_presets {
+            if SHARED.contains(&preset.id.as_str()) {
+                continue;
+            }
+            seen += 1;
+            assert!(
+                preset.id.starts_with(&format!("{vendor}-")),
+                "{vendor}: {}",
+                preset.id
+            );
+            assert_eq!(preset.rules, None, "{vendor} {}", preset.id);
+            assert!(!preset.is_default, "{vendor} {}", preset.id);
+            assert_eq!(
+                preset.unenforced_defaults,
+                UnenforcedDefaults::Refuse,
+                "{vendor} {}",
+                preset.id
+            );
+            let text = preset.description.unwrap_or_default().to_lowercase();
+            for claim in BLOCK_CLAIMS {
+                assert!(!text.contains(claim), "{vendor} {}: {text}", preset.id);
+            }
+            if preset.posture == Posture::Plan {
+                assert!(text.contains("starting mode"), "{vendor} {}", preset.id);
+                assert!(
+                    text.contains("leave it in the chat"),
+                    "{vendor} {}",
+                    preset.id
+                );
+                assert!(
+                    text.contains("ferroloop cannot stop writes"),
+                    "{vendor} {}",
+                    preset.id
+                );
+            }
+        }
+    }
+    assert_eq!(seen, 3, "the tailored presets of Antigravity and Codex");
 }
 
 #[test]
