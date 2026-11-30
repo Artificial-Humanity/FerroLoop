@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ferrohost_contracts::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, CatalogError, CatalogRegistry,
-    CatalogSource, ColourToken, EffortOption, MAX_EFFORTS_PER_MODEL, MAX_ID_BYTES,
-    MAX_JSON_SAFE_INTEGER, MAX_LABEL_BYTES, MAX_MODELS, MAX_PERMISSION_PRESETS,
+    CatalogSource, ColourToken, EffortOption, MAX_DESCRIPTION_BYTES, MAX_EFFORTS_PER_MODEL,
+    MAX_ID_BYTES, MAX_JSON_SAFE_INTEGER, MAX_LABEL_BYTES, MAX_MODELS, MAX_PERMISSION_PRESETS,
     MAX_SELECTABLE_WINDOWS, ModelOption, PermissionModeOption, PermissionPreset, Posture,
     Provenance, RulePreset, SandboxChoice, UnenforcedDefaults, VendorAdapterError, VendorCatalog,
 };
@@ -979,9 +979,17 @@ fn validate_rejects_bad_preset_labels_and_descriptions() {
     );
     let at = "l".repeat(MAX_LABEL_BYTES);
     let over = "l".repeat(MAX_LABEL_BYTES + 1);
+    // A description has its own, larger limit (#697): a label-sized overflow is still valid there.
+    assert_eq!(MAX_LABEL_BYTES, 256);
+    assert_eq!(MAX_DESCRIPTION_BYTES, 512);
+    let description_at = "d".repeat(MAX_DESCRIPTION_BYTES);
+    let description_over = "d".repeat(MAX_DESCRIPTION_BYTES + 1);
     let mut value = catalog();
     value.permission_presets[1].label = at.clone();
-    value.permission_presets[1].description = Some(at);
+    value.permission_presets[1].description = Some(description_at);
+    assert_eq!(value.validate(), Ok(()));
+    let mut value = catalog();
+    value.permission_presets[1].description = Some(over.clone());
     assert_eq!(value.validate(), Ok(()));
     assert_eq!(
         invalid(|c| c.permission_presets[1].label = over.clone()),
@@ -991,10 +999,10 @@ fn validate_rejects_bad_preset_labels_and_descriptions() {
         }
     );
     assert_eq!(
-        invalid(|c| c.permission_presets[1].description = Some(over.clone())),
+        invalid(|c| c.permission_presets[1].description = Some(description_over.clone())),
         CatalogError::PresetDescriptionTooLong {
             preset: loose(),
-            len: MAX_LABEL_BYTES + 1
+            len: MAX_DESCRIPTION_BYTES + 1
         }
     );
 }
