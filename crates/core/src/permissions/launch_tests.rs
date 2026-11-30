@@ -255,7 +255,7 @@ fn claude_preset_rules_are_in_the_settings_argument() {
 /// read-only preset its web-search key.
 #[test]
 fn codex_preset_keys_are_config_overrides() {
-    let (_, workspace) = launch_preset(
+    let (policy, workspace) = launch_preset(
         Vendor::Codex,
         Posture::Auto,
         SandboxChoice::VendorDefault,
@@ -267,11 +267,17 @@ fn codex_preset_keys_are_config_overrides() {
         o.contains(&"sandbox_workspace_write.network_access=true"),
         "{o:?}"
     );
-    assert!(
-        o.contains(&"sandbox_workspace_write.writable_roots=[]"),
-        "{o:?}"
-    );
+    // No explicit root: no `writable_roots` key at all (#697; Codex refuses it with `--remote`).
+    assert!(!o.iter().any(|kv| kv.contains("writable_roots")), "{o:?}");
     assert!(workspace.args().contains(&"--search".to_owned()));
+    // The same launch as a `--remote` client of the shared app-server is identical.
+    let remote = compile_launch(
+        Vendor::Codex,
+        &pty().with_remote_app_server(true),
+        &LaunchPermission::Policy(policy),
+    )
+    .unwrap();
+    assert_eq!(remote.args(), workspace.args());
 
     let (_, read_only) = launch_preset(
         Vendor::Codex,
@@ -305,7 +311,7 @@ fn claude_settings_merge_into_one_argument() {
             r#"{"env":{"A":"1"},"permissions":{"allow":["Bash(ls)"]}}"#.to_owned(),
         ],
     );
-    let plan = per_session(plan).unwrap();
+    let plan = per_session(plan, &pty()).unwrap();
     assert!(plan.config_files.is_empty());
     assert_eq!(plan.launch_args[0], "--settings");
     let s = settings_arg(&plan.launch_args);
@@ -329,7 +335,7 @@ fn claude_settings_conflict_is_refused() {
         content: r#"{"model":"b"}"#.to_owned(),
     });
     assert!(matches!(
-        per_session(plan),
+        per_session(plan, &pty()),
         Err(CompileRefusal::InternalInvariant(m)) if m.contains("`model`")
     ));
 }
@@ -647,6 +653,74 @@ fn codex_config_flattens_to_dotted_overrides() {
     }
 }
 
+/// #697: a hosted Codex launch is a `codex --remote` client of the shared app-server, and Codex
+/// refuses a `writable_roots` override there. A policy that needs explicit roots is refused with
+/// a typed refusal that names the server-side setting; a local launch keeps the override. The
+/// `network_access` and `/tmp` keys are not refused under `--remote`.
+#[test]
+fn codex_remote_launch_refuses_explicit_writable_roots() {
+    let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault).rule(
+        Capability::FsWriteExternal,
+        Effect::Allow,
+        Some(Pattern::AbsPathGlob {
+            glob: "/data/out/**".into(),
+        }),
+    );
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let permission = LaunchPermission::Policy(policy);
+    let remote = pty().with_remote_app_server(true);
+    match compile_launch(Vendor::Codex, &remote, &permission) {
+        Err(CompileRefusal::NoPerSessionForm {
+            vendor: Vendor::Codex,
+            target: ConfigTarget::CodexConfig,
+            reason,
+        }) => {
+            assert!(reason.contains("--remote"), "{reason}");
+            assert!(
+                reason.contains("Configure additional workspace roots on the server"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let local = compile_launch(Vendor::Codex, &pty(), &permission).unwrap();
+    assert!(
+        overrides(local.args())
+            .contains(&r#"sandbox_workspace_write.writable_roots=["/data/out"]"#),
+        "{:?}",
+        local.args()
+    );
+
+    // The other `[sandbox_workspace_write]` keys pass under `--remote`.
+    let plan = per_session(
+        codex_plan_with_config(
+            "[sandbox_workspace_write]\nnetwork_access = true\nexclude_slash_tmp = true\nexclude_tmpdir_env_var = true\n",
+        ),
+        &remote,
+    )
+    .unwrap();
+    let o = overrides(&plan.launch_args);
+    for key in [
+        "sandbox_workspace_write.network_access=true",
+        "sandbox_workspace_write.exclude_slash_tmp=true",
+        "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+    ] {
+        assert!(o.contains(&key), "{o:?}");
+    }
+
+    // The fact is Codex's: it changes no other vendor's launch.
+    for vendor in Vendor::ALL.into_iter().filter(|v| *v != Vendor::Codex) {
+        for posture in [Posture::Auto, Posture::Plan] {
+            let permission = LaunchPermission::axes(posture);
+            assert_eq!(
+                compile_launch(vendor, &remote, &permission),
+                compile_launch(vendor, &pty(), &permission),
+                "{vendor} {posture}"
+            );
+        }
+    }
+}
+
 /// A disabled MCP server compiles to `[mcp_servers.<s>] enabled = false` (only with
 /// `HardDeny(McpToolCall)` proven). As `-c mcp_servers.<s>.enabled=false` it aborts Codex at
 /// startup when the server is not defined, which a launch cannot check: the launch is refused,
@@ -686,7 +760,10 @@ fn codex_mcp_server_override_refuses_the_launch() {
     );
     // The same key added by hand to an axes plan is refused the same way.
     assert!(matches!(
-        per_session(codex_plan_with_config("[mcp_servers.x]\nenabled = false\n")),
+        per_session(
+            codex_plan_with_config("[mcp_servers.x]\nenabled = false\n"),
+            &pty()
+        ),
         Err(CompileRefusal::NoPerSessionForm { .. })
     ));
 }
@@ -811,7 +888,7 @@ fn codex_config_without_override_form_is_refused() {
     ] {
         assert!(
             matches!(
-                per_session(plan(content)),
+                per_session(plan(content), &pty()),
                 Err(CompileRefusal::NoPerSessionForm {
                     target: ConfigTarget::CodexConfig,
                     ..
@@ -918,7 +995,11 @@ fn codex_writable_roots_with_hostile_characters_parse_back() {
         "sandbox_workspace_write".into(),
         toml::Value::Table(section),
     );
-    let plan = per_session(codex_plan_with_config(&toml::to_string(&config).unwrap())).unwrap();
+    let plan = per_session(
+        codex_plan_with_config(&toml::to_string(&config).unwrap()),
+        &pty(),
+    )
+    .unwrap();
     assert_eq!(writable_roots(&plan.launch_args), roots);
 }
 
@@ -926,12 +1007,12 @@ fn codex_writable_roots_with_hostile_characters_parse_back() {
 /// lets a later duplicate key win silently. The same config converts without the clash.
 fn assert_override_clash_refused(existing: [&str; 2]) {
     let content = "web_search = \"disabled\"\n";
-    per_session(codex_plan_with_config(content)).unwrap();
+    per_session(codex_plan_with_config(content), &pty()).unwrap();
     let mut plan = codex_plan_with_config(content);
     plan.launch_args.extend(existing.map(str::to_owned));
     assert!(
         matches!(
-            per_session(plan),
+            per_session(plan, &pty()),
             Err(CompileRefusal::InternalInvariant(m)) if m == "`-c web_search` is set twice"
         ),
         "{existing:?}"
@@ -964,7 +1045,7 @@ fn codex_config_datetime_is_refused() {
     ] {
         assert!(
             matches!(
-                per_session(codex_plan_with_config(content)),
+                per_session(codex_plan_with_config(content), &pty()),
                 Err(CompileRefusal::NoPerSessionForm {
                     vendor: Vendor::Codex,
                     target: ConfigTarget::CodexConfig,
@@ -979,9 +1060,12 @@ fn codex_config_datetime_is_refused() {
 /// Integers and booleans are written bare, never as strings, also in arrays.
 #[test]
 fn codex_config_integers_and_booleans_are_bare() {
-    let plan = per_session(codex_plan_with_config(
-        "n = 5\nneg = -3\nyes = true\nno = false\nlist = [1, 2]\nflags = [true, false]\n",
-    ))
+    let plan = per_session(
+        codex_plan_with_config(
+            "n = 5\nneg = -3\nyes = true\nno = false\nlist = [1, 2]\nflags = [true, false]\n",
+        ),
+        &pty(),
+    )
     .unwrap();
     let o = overrides(&plan.launch_args);
     for kv in [
@@ -1042,7 +1126,7 @@ fn foreign_native_file_is_refused() {
         });
         assert!(
             matches!(
-                per_session(plan),
+                per_session(plan, &pty()),
                 Err(CompileRefusal::NoPerSessionForm {
                     target: ConfigTarget::ClaudeSettings,
                     ..

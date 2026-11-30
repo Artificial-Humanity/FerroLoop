@@ -695,8 +695,12 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
         roots.dedup();
         toml.push_str("\n[sandbox_workspace_write]\n");
         toml.push_str(&format!("network_access = {net_access}\n"));
-        let r: Vec<String> = roots.iter().map(|r| q(r)).collect();
-        toml.push_str(&format!("writable_roots = [{}]\n", r.join(", ")));
+        // An empty list is Codex's default, so it is left out: it adds nothing, and Codex
+        // refuses any `writable_roots` override from a `--remote` client (#697).
+        if !roots.is_empty() {
+            let r: Vec<String> = roots.iter().map(|r| q(r)).collect();
+            toml.push_str(&format!("writable_roots = [{}]\n", r.join(", ")));
+        }
         if exclude_tmp {
             toml.push_str("exclude_slash_tmp = true\nexclude_tmpdir_env_var = true\n");
         }

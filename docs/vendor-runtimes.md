@@ -748,6 +748,15 @@ before launch. FerroLoop checks that its Unix control socket accepts a connectio
 the child. `FL_WIRE_CODEX_CONTROL_SOCK` selects delivery traffic, not this launch endpoint.
 Non-Unix remote launches refuse because this transport requires Unix sockets.
 
+A `--remote` client does not configure its own sandbox roots: Codex 0.172.0 refuses a
+`-c sandbox_workspace_write.writable_roots=…` override with `--remote` ("Configure additional
+workspace roots on the server."). The permission compile knows the launch form
+(`VendorFacts::remote_app_server`), so the Codex launch arguments never carry an empty
+`writable_roots` list, and a permission policy that needs an explicit writable root (an external
+write allow) is refused before launch (`NoPerSessionForm`, HTTP 400) rather than started as a
+session that exits at once. Add such a directory to the shared app-server's configuration. The
+`network_access` override of "Work in the project" is still passed (#697).
+
 Spin-up, restart and remodel return HTTP 409 with `code: codex_app_server_unavailable`
 when this prerequisite is unavailable. Automatic recovery emits a
 `session.prerequisite_unavailable` event. An automatically recoverable stopped record has

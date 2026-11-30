@@ -268,6 +268,19 @@ fn every_catalog_preset_spawns_its_catalog_compile() {
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert!(catalog.plan.config_files.is_empty(), "{what}");
                 assert_carries_once(&argv, catalog.args(), &what);
+                // #697: a hosted Codex launch is a `--remote` client of the shared app-server,
+                // which refuses any `writable_roots` override, so no preset may carry one.
+                if vendor == "codex" {
+                    assert_eq!(
+                        argv.windows(2).any(|w| w == ["--remote", "unix://"]),
+                        super::remote_control_enabled(),
+                        "{what}: {argv:?}"
+                    );
+                    assert!(
+                        !argv.iter().any(|a| a.contains("writable_roots")),
+                        "{what}: {argv:?}"
+                    );
+                }
                 assert_eq!(out.posture, preset.posture, "{what}");
                 let receipts: Vec<fl_wire::vendor_adapter::PermissionReceipt> = catalog
                     .plan
@@ -293,6 +306,58 @@ fn every_catalog_preset_spawns_its_catalog_compile() {
         assert!(
             checked >= 10,
             "host tier {host_tier}: only {checked} presets"
+        );
+    }
+}
+
+/// #697: a Codex policy whose external write allow compiles to an explicit writable root has no
+/// per-session form on a hosted (`--remote`) launch: Codex refuses the `writable_roots` override
+/// there. The spin-up is a 400 naming the server-side setting, through both launch tiers, and
+/// nothing is spawned or stored.
+#[test]
+fn codex_remote_spin_up_refuses_explicit_writable_roots() {
+    let fx = Fixture::new();
+    assert!(
+        super::remote_control_enabled(),
+        "FL_WIRE_REMOTE_CONTROL is off"
+    );
+    let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault).rule(
+        Capability::FsWriteExternal,
+        Effect::Allow,
+        Some(Pattern::AbsPathGlob {
+            glob: "/data/out/**".into(),
+        }),
+    );
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    for host_tier in [false, true] {
+        let _registries = Registries::install(host_tier);
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(fx.home.path());
+        let err = spin_up(
+            &store,
+            &env,
+            &SpinUpRequest {
+                permission_policy: Some(policy.clone()),
+                ..req("ada", "codex")
+            },
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap_err();
+        assert_eq!(err.status(), 400, "host tier {host_tier}: {err}");
+        let msg = err.to_string();
+        assert!(msg.contains("--remote"), "{msg}");
+        assert!(
+            msg.contains("Configure additional workspace roots on the server"),
+            "{msg}"
+        );
+        assert!(fake.launches.borrow().is_empty(), "host tier {host_tier}");
+        assert!(
+            find_hosted_session(&store, &["codex:ada"])
+                .unwrap()
+                .is_none(),
+            "host tier {host_tier}"
         );
     }
 }
@@ -340,6 +405,7 @@ fn restart_keeps_the_stored_permission() {
                 vendor,
                 &stored,
                 fake.env(fx.home.path()).auto_approval_for(vendor),
+                super::remote_control_enabled(),
             )
             .unwrap()
             .args;
@@ -402,6 +468,7 @@ fn remodel_carries_the_stored_permission_or_refuses() {
         "codex",
         &stored,
         env.auto_approval_for("codex"),
+        super::remote_control_enabled(),
     )
     .unwrap()
     .args;
@@ -560,6 +627,7 @@ fn ask_preset_survives_a_remodel_that_omits_the_posture() {
         to,
         &resolved,
         env.auto_approval_for(to),
+        super::remote_control_enabled(),
     )
     .unwrap()
     .args;
@@ -844,6 +912,7 @@ fn web_deny_args(env: &LifecycleEnv<'_>, vendor: &str) -> Vec<String> {
         vendor,
         &LaunchPermission::Policy(web_deny_policy()),
         env.auto_approval_for(vendor),
+        super::remote_control_enabled(),
     )
     .unwrap()
     .args

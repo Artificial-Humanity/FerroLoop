@@ -1642,10 +1642,11 @@ fn fixture_codex_never_widens_to_satisfy_a_narrow_policy() {
         ],
     );
     let x = ok(Vendor::Codex, &p);
+    // No root survives, and an empty list is Codex's default: the key is left out (#697).
     assert!(
-        file(&x, ConfigTarget::CodexConfig)
+        !file(&x, ConfigTarget::CodexConfig)
             .unwrap()
-            .contains("writable_roots = []")
+            .contains("writable_roots")
     );
     // Plan with the sandbox off is a conflict, not a silent widening.
     let mut off = pol(Posture::Plan, &[]);

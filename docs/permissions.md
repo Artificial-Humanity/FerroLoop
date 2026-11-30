@@ -166,8 +166,10 @@ compile(vendor: Vendor, facts: &VendorFacts, policy: &PermissionPolicy)
 ```
 
 `VendorFacts` is everything the caller knows: the `transport` (`pty`, `print`, `app_server`,
-`msp`), the `installed_version`, a set of `capabilities_proven`, and three vendor-specific
-lists (`exact_commands` for Antigravity, `muse_profiles` for Muse, `sandbox_profile` for Grok).
+`msp`), the `installed_version`, a set of `capabilities_proven`, three vendor-specific
+lists (`exact_commands` for Antigravity, `muse_profiles` for Muse, `sandbox_profile` for Grok),
+and `remote_app_server` for Codex (the launch is a `codex --remote` client of the shared
+app-server; absent means `false`).
 A proven fact is one of: `interactive_ask`, `fs_enforcement_coverage`, `hard_deny(capability)`,
 `hot_edit(field)`, `runtime_proven(surface)`, `execpolicy_allow_keeps_sandbox` (Codex) and
 `profile_confines_external` (Muse). Nothing is assumed. Profile and sandbox ids may not start
@@ -207,7 +209,8 @@ Notes on what degrades:
   root, and falls back to the default protected-path deny; an ask on an external read likewise
   withdraws the read allows; an ask on workspace reads is refused.
 * **Codex.** Extra writable directories are explicit `writable_roots`, and only for a pattern
-  that is exactly a directory subtree under the workspace-write sandbox. A narrower workspace
+  that is exactly a directory subtree under the workspace-write sandbox. With no such root the
+  key is left out (an empty list is the Codex default). A narrower workspace
   write rule never widens the sandbox: a scoped write deny selects `read-only`. A coarse grant
   never satisfies a narrower policy. Shell rules are argv prefixes only; a string glob loses its
   wildcard part (stricter) or is not granted; only plain tokens become pattern elements, and a
@@ -297,9 +300,20 @@ sandbox off on Codex and Muse), `FsEnforcementRequired`, `UnenforcedRequest`,
 A launch writes no file. `compile_launch` compiles a `LaunchPermission` (the posture axes, or a
 full policy) and turns each native file into per-session arguments: Claude settings become one
 `--settings <json>`, a Codex `config.toml` key becomes `-c key=value`. A file with no such form
-refuses the launch (`NoPerSessionForm`): a Codex execpolicy rules file (shell rules), and a Codex
+refuses the launch (`NoPerSessionForm`): a Codex execpolicy rules file (shell rules), a Codex
 `mcp_servers.<server>.enabled` key, which aborts Codex at startup when the server is not
-defined. In a policy launch every rule field changes by `respawn` (no channel edits a running
+defined, and, on a hosted Codex launch (`remote_app_server`: a `codex --remote unix://` client
+of the shared app-server), a `sandbox_workspace_write.writable_roots` key. Codex 0.172.0 exits
+at startup with "writable_roots overrides are not supported with --remote. Configure additional
+workspace roots on the server.", so a policy whose external write allow compiles to an explicit
+root is refused with that reason; add the directory to the app-server's own configuration
+instead (#697). The other `[sandbox_workspace_write]` keys (`network_access`,
+`exclude_slash_tmp`, `exclude_tmpdir_env_var`) are still passed as `-c` overrides: the 0.172.0
+binary has no other `--remote` override refusal, and a live `network_access=true` launch did not
+fail. Whether the shared server applies a client's sandbox overrides is not runtime-proven. The
+Hub sets `remote_app_server` for a Codex launch exactly when it launches with remote control
+(`FL_WIRE_REMOTE_CONTROL`, on by default), the switch that makes both launch tiers add
+`--remote unix://`. In a policy launch every rule field changes by `respawn` (no channel edits a running
 process's arguments), except the Codex shell rules.
 
 `POST /api/v1/sessions/spin-up` takes one of:
