@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::permissions::{
-    Capability, ChangeClass, CompileRefusal, CompiledPlan, ConfigTarget, Effect, NativeFile,
-    NativeFormat, Pattern, PermissionPolicy, Posture, Preset, PresetPolicy, ProvenFact,
+    Capability, ChangeClass, ChangeField, CompileRefusal, CompiledPlan, ConfigTarget, Effect,
+    NativeFile, NativeFormat, Pattern, PermissionPolicy, Posture, Preset, PresetPolicy, ProvenFact,
     SandboxChoice, Transport, UnenforcedDefaults, Vendor, VendorFacts, compile, compile_posture,
 };
 
@@ -369,6 +369,30 @@ fn converted_rules_change_by_respawn() {
     assert!(launch.plan.requires_respawn);
 }
 
+/// A Claude policy launch with no settings file (posture `bypass` with no rules emits none)
+/// still carries any rule change by launch argument: its rule fields are `respawn`, not
+/// `pending_next_start`.
+#[test]
+fn claude_policy_without_settings_changes_by_respawn() {
+    let policy = PermissionPolicy::new(Posture::Bypass, SandboxChoice::VendorDefault);
+    let before = compile(Vendor::Claude, &pty(), &policy).unwrap();
+    assert!(before.config_files.is_empty(), "{:?}", before.config_files);
+    assert!(
+        before
+            .change_classes
+            .iter()
+            .any(|c| c.class == ChangeClass::PendingNextStart)
+    );
+    let launch = compile_launch(Vendor::Claude, &pty(), &LaunchPermission::Policy(policy)).unwrap();
+    for entry in &launch.plan.change_classes {
+        assert_eq!(entry.class, ChangeClass::Respawn, "{:?}", entry.field);
+    }
+    assert_eq!(
+        launch.plan.requires_respawn,
+        requires_respawn(&launch.plan.change_classes, &launch.plan.receipts)
+    );
+}
+
 // ---------------------------------------------------------------- Codex
 
 /// A Codex shell rule compiles to an execpolicy rules file, which no launch argument carries:
@@ -396,6 +420,154 @@ fn codex_execpolicy_rules_refuse_the_launch() {
             target: ConfigTarget::CodexRules,
             reason: "execpolicy rules load only from a rules file under the vendor home; no launch argument carries them, and a launch writes no file".to_owned(),
         })
+    );
+}
+
+/// A Codex shell `ask` with no prefix-rule form (no pattern, or a pure glob) tightens the
+/// approval policy to `untrusted`, which the interactive CLI no longer accepts. The posture
+/// gate does not see rules, and no rules file is emitted, so under `accept-edits` and `plan`
+/// the launch is refused after the full compile, typed, naming the rule.
+#[test]
+fn codex_shell_ask_that_needs_untrusted_is_refused() {
+    let patterns = [
+        None,
+        Some(Pattern::ShellGlob {
+            glob: "* --force".into(),
+        }),
+    ];
+    for posture in [Posture::AcceptEdits, Posture::Plan] {
+        for pattern in &patterns {
+            let policy = shell_ask(posture, None, pattern.clone());
+            let plan = compile(Vendor::Codex, &pty(), &policy).unwrap();
+            assert!(
+                plan.launch_args
+                    .windows(2)
+                    .any(|w| w == ["-a", "untrusted"]),
+                "{posture} {pattern:?}: {:?}",
+                plan.launch_args
+            );
+            assert!(
+                plan.config_files
+                    .iter()
+                    .all(|f| f.target != ConfigTarget::CodexRules),
+                "{posture} {pattern:?}"
+            );
+            let rule = policy.rules[0].describe();
+            match compile_launch(Vendor::Codex, &pty(), &LaunchPermission::Policy(policy)) {
+                Err(CompileRefusal::UnenforceableAsk {
+                    vendor: Vendor::Codex,
+                    rule: r,
+                    reason,
+                }) => {
+                    assert_eq!(r, rule);
+                    assert!(
+                        reason.contains("no longer accepts approval untrusted"),
+                        "{reason}"
+                    );
+                }
+                other => panic!("{posture} {pattern:?}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// Under posture `auto` (default automatic approval or `vendor-reviewer`) and `bypass` a shell
+/// `ask` is an invalid policy, so the launch never reaches `untrusted` (nor loses
+/// `--approve-for-me`): it is refused, typed, before any compile.
+#[test]
+fn codex_shell_ask_under_auto_or_bypass_is_an_invalid_policy() {
+    use crate::permissions::PolicyError;
+    for (posture, auto_approval) in [
+        (Posture::Auto, None),
+        (Posture::Auto, Some(AutoApproval::VendorReviewer)),
+        (Posture::Bypass, None),
+    ] {
+        let policy = shell_ask(posture, auto_approval, None);
+        let launch = compile_launch(Vendor::Codex, &pty(), &LaunchPermission::Policy(policy));
+        assert!(
+            matches!(
+                launch,
+                Err(CompileRefusal::InvalidPolicy(
+                    PolicyError::PostureDisablesChecks { .. }
+                        | PolicyError::BypassWithRestrictions { .. }
+                ))
+            ),
+            "{posture} {auto_approval:?}: {launch:?}"
+        );
+    }
+}
+
+/// A Codex shell `ask` with an argv prefix compiles to an execpolicy prompt rule, not to
+/// `untrusted`, and is still refused for its rules file.
+#[test]
+fn codex_shell_ask_with_prefix_refuses_for_its_rules_file() {
+    for posture in [Posture::AcceptEdits, Posture::Plan] {
+        let policy = shell_ask(
+            posture,
+            None,
+            Some(Pattern::ArgvPrefix {
+                argv: vec!["git".into(), "push".into()],
+            }),
+        );
+        let plan = compile(Vendor::Codex, &pty(), &policy).unwrap();
+        assert!(
+            !plan.launch_args.iter().any(|a| a == "untrusted"),
+            "{posture}"
+        );
+        assert!(
+            matches!(
+                compile_launch(Vendor::Codex, &pty(), &LaunchPermission::Policy(policy)),
+                Err(CompileRefusal::NoPerSessionForm {
+                    vendor: Vendor::Codex,
+                    target: ConfigTarget::CodexRules,
+                    ..
+                })
+            ),
+            "{posture}"
+        );
+    }
+}
+
+fn shell_ask(
+    posture: Posture,
+    auto_approval: Option<AutoApproval>,
+    pattern: Option<Pattern>,
+) -> PermissionPolicy {
+    let mut policy = PermissionPolicy::new(posture, SandboxChoice::VendorDefault).rule(
+        Capability::ShellExec,
+        Effect::Ask,
+        pattern,
+    );
+    policy.auto_approval = auto_approval;
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    policy
+}
+
+/// A Codex policy launch with a `config.toml` keeps the shell rules `pending_next_start`: they
+/// have no per-session form. Every other rule field changes by respawn.
+#[test]
+fn codex_shell_rules_keep_their_change_class() {
+    let mut policy = Preset::WorkspaceWeb.policy();
+    policy.posture = Posture::Auto;
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let plan = compile(Vendor::Codex, &pty(), &policy).unwrap();
+    assert!(
+        plan.config_files
+            .iter()
+            .any(|f| f.target == ConfigTarget::CodexConfig)
+    );
+    let launch = compile_launch(Vendor::Codex, &pty(), &LaunchPermission::Policy(policy)).unwrap();
+    for entry in &launch.plan.change_classes {
+        let expected = if entry.field == ChangeField::Rules(Capability::ShellExec) {
+            ChangeClass::PendingNextStart
+        } else {
+            ChangeClass::Respawn
+        };
+        assert_eq!(entry.class, expected, "{:?}", entry.field);
+    }
+    assert_eq!(
+        launch.plan.requires_respawn,
+        requires_respawn(&launch.plan.change_classes, &launch.plan.receipts)
     );
 }
 

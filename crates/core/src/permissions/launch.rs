@@ -18,9 +18,11 @@
 //! Pure, like the compiler: no I/O, and the same inputs give the same bytes.
 
 use super::compile::{compile, compile_axes, requires_respawn};
-use super::facts::{Vendor, VendorFacts};
-use super::plan::{ChangeClass, CompileRefusal, CompiledPlan, ConfigTarget, NativeFile};
-use super::policy::{AutoApproval, PermissionPolicy, Posture, SandboxChoice};
+use super::facts::{ChangeField, Vendor, VendorFacts};
+use super::plan::{
+    ChangeClass, CompileRefusal, CompiledPlan, ConfigTarget, NativeFile, ReceiptSubject,
+};
+use super::policy::{AutoApproval, Capability, Effect, PermissionPolicy, Posture, SandboxChoice};
 use ferrohost_contracts::PermissionPreset;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -106,7 +108,10 @@ impl LaunchCompile {
 /// [`super::compile_posture`], the compile every launch runs today. [`LaunchPermission::Policy`]
 /// runs the full [`compile`], after the same axes compile as a gate: a posture that a launch
 /// cannot start (for example Codex `ask`, which the interactive CLI no longer accepts) is
-/// refused here as it is for an axes launch, although the full compiler accepts it.
+/// refused here as it is for an axes launch, although the full compiler accepts it. The gate
+/// does not see rules, so a Codex policy whose shell `ask` rule tightens the approval policy to
+/// `untrusted` is refused after the full compile. A policy launch's rule fields change by
+/// respawn, except Codex shell rules, which have no per-session form.
 pub fn compile_launch(
     vendor: Vendor,
     facts: &VendorFacts,
@@ -119,22 +124,85 @@ pub fn compile_launch(
             auto_approval,
         } => {
             let auto_approval = auto_approval.unwrap_or_else(|| vendor.default_auto_approval());
-            compile_axes(vendor, facts, *posture, *sandbox, auto_approval)?
+            per_session(compile_axes(
+                vendor,
+                facts,
+                *posture,
+                *sandbox,
+                auto_approval,
+            )?)?
         }
         LaunchPermission::Policy(policy) => {
             let auto_approval = policy
                 .auto_approval
                 .unwrap_or_else(|| vendor.default_auto_approval());
             compile_axes(vendor, facts, policy.posture, policy.sandbox, auto_approval)?;
-            compile(vendor, facts, policy)?
+            let plan = compile(vendor, facts, policy)?;
+            refuse_codex_untrusted(&plan, policy.posture)?;
+            let mut plan = per_session(plan)?;
+            launch_change_classes(&mut plan);
+            plan
         }
     };
-    per_session(plan).map(|plan| LaunchCompile { plan })
+    Ok(LaunchCompile { plan })
+}
+
+/// The reason a Codex launch with approval `untrusted` is refused; the same words as the
+/// compiler's refusal of Codex posture `ask`.
+const CODEX_UNTRUSTED: &str = "the interactive CLI no longer accepts approval untrusted";
+
+/// Refuses a Codex plan that would launch with approval `untrusted`. Only posture `ask` sets it
+/// on the axes, and the gate refuses that; a policy also sets it when a shell `ask` rule has no
+/// prefix-rule form (no pattern, or a pure glob), which the gate does not see. The refusal names
+/// that rule when the receipts show it.
+fn refuse_codex_untrusted(plan: &CompiledPlan, posture: Posture) -> Result<(), CompileRefusal> {
+    let untrusted = plan
+        .launch_args
+        .windows(2)
+        .any(|w| (w[0] == "-a" || w[0] == "--ask-for-approval") && w[1] == "untrusted");
+    if plan.vendor != Vendor::Codex || !untrusted {
+        return Ok(());
+    }
+    let ask = plan.receipts.iter().find(|l| {
+        l.effect == Some(Effect::Ask)
+            && matches!(l.subject, ReceiptSubject::Capability(_))
+            && l.native.iter().any(|n| n == "-a untrusted")
+    });
+    Err(match ask {
+        Some(line) => CompileRefusal::UnenforceableAsk {
+            vendor: plan.vendor,
+            rule: line.requested.clone(),
+            reason: format!(
+                "{CODEX_UNTRUSTED}, and this ask has no prefix-rule form, so it would need it; \
+                 give the rule an argv prefix or drop it"
+            ),
+        },
+        None => CompileRefusal::PostureNotEnforceable {
+            vendor: plan.vendor,
+            posture,
+            reason: format!("{CODEX_UNTRUSTED}; choose accept-edits, auto or plan"),
+        },
+    })
+}
+
+/// A policy launch carries its rules as launch arguments, so a rule edit needs a new process:
+/// a `pending_next_start` field (a file write) becomes `respawn`, whether or not this plan had
+/// a file. A field with no per-session form keeps its class: Codex shell rules load only from an
+/// execpolicy rules file.
+fn launch_change_classes(plan: &mut CompiledPlan) {
+    for entry in &mut plan.change_classes {
+        let no_per_session_form = plan.vendor == Vendor::Codex
+            && entry.field == ChangeField::Rules(Capability::ShellExec);
+        if entry.class == ChangeClass::PendingNextStart && !no_per_session_form {
+            entry.class = ChangeClass::Respawn;
+        }
+    }
+    plan.requires_respawn = requires_respawn(&plan.change_classes, &plan.receipts);
 }
 
 /// Moves every native file of `plan` into its launch arguments, or refuses. A plan with no
-/// native file is returned unchanged. Otherwise the rules the files carried are launch
-/// arguments now, so a `pending_next_start` change class (a file write) becomes `respawn`.
+/// native file is returned unchanged. The change classes are not touched here: a policy launch
+/// sets them in [`launch_change_classes`].
 fn per_session(mut plan: CompiledPlan) -> Result<CompiledPlan, CompileRefusal> {
     if plan.config_files.is_empty() {
         return Ok(plan);
@@ -178,12 +246,6 @@ fn per_session(mut plan: CompiledPlan) -> Result<CompiledPlan, CompileRefusal> {
     if !settings.is_empty() {
         claude_settings(&mut plan.launch_args, &settings)?;
     }
-    for entry in &mut plan.change_classes {
-        if entry.class == ChangeClass::PendingNextStart {
-            entry.class = ChangeClass::Respawn;
-        }
-    }
-    plan.requires_respawn = requires_respawn(&plan.change_classes, &plan.receipts);
     Ok(plan)
 }
 
