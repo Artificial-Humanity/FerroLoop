@@ -23,8 +23,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use fl_core::VendorAdapterError;
 use fl_core::permissions::{
-    AutoApproval, Effect, EvidenceClass, Origin, Posture, ReceiptClass, ReceiptLine,
-    ReceiptSubject, Transport, Vendor, VendorFacts, compile_posture,
+    AutoApproval, Effect, EvidenceClass, LaunchPermission, Origin, Posture, ReceiptClass,
+    ReceiptLine, ReceiptSubject, SandboxChoice, Transport, Vendor, VendorFacts, compile_launch,
 };
 use fl_host_proto::{ChildState, SessionId, SessionSummary};
 use serde::{Deserialize, Serialize};
@@ -85,7 +85,7 @@ pub struct LaunchPermissions {
 /// vendor's default [`AutoApproval`] choice.
 ///
 /// The five permission-compiler vendors (`claude`, `codex`, `muse`, `grok`, `antigravity`) run
-/// [`compile_posture`]. Vendors without a permission compiler (`lemonade`, `ollama`, and custom
+/// `compile_posture` (as [`compile_launch`] of [`LaunchPermission::axes`]). Vendors without a permission compiler (`lemonade`, `ollama`, and custom
 /// prompt-delivery or API vendors) accept only [`Posture::Auto`] with an `unsupported` receipt and
 /// refuse any other posture with an actionable error.
 pub fn launch_permissions(vendor: &str, posture: Posture) -> Result<LaunchPermissions, String> {
@@ -94,25 +94,55 @@ pub fn launch_permissions(vendor: &str, posture: Posture) -> Result<LaunchPermis
 
 /// Compile the launch permission arguments and receipts for `vendor`, `posture`, and an optional
 /// explicit [`AutoApproval`] choice (defaulting to [`Vendor::default_auto_approval`] when `None`).
+/// The same as [`compile_launch_permission`] of [`LaunchPermission::axes`]`(posture)`.
 pub fn launch_permissions_with_auto_approval(
     vendor: &str,
     posture: Posture,
     auto_approval: Option<AutoApproval>,
 ) -> Result<LaunchPermissions, String> {
+    compile_launch_permission(vendor, &LaunchPermission::axes(posture), auto_approval)
+}
+
+/// Compile a launch permission for `vendor` into its per-session launch arguments and receipts
+/// ([`compile_launch`] with a PTY transport). `auto_approval` fills in the permission's
+/// auto-approval choice when it has none (the Hub passes its setting for the vendor), and the
+/// vendor's default applies when both are `None`.
+///
+/// A vendor without a permission compiler (`lemonade`, `ollama`, custom vendors) takes only
+/// [`LaunchPermission::axes`] of [`Posture::Auto`], with no arguments and an `unsupported`
+/// receipt; any other posture, a sandbox choice or a policy is refused, so nothing is dropped.
+/// An `Err` is the refusal text.
+pub fn compile_launch_permission(
+    vendor: &str,
+    permission: &LaunchPermission,
+    auto_approval: Option<AutoApproval>,
+) -> Result<LaunchPermissions, String> {
     let v = vendor.trim().to_ascii_lowercase();
     if let Ok(cv) = v.parse::<Vendor>() {
-        let choice = auto_approval.unwrap_or_else(|| cv.default_auto_approval());
-        let plan = compile_posture(cv, &VendorFacts::new(Transport::Pty), posture, choice)
+        let permission = permission.clone().or_auto_approval(auto_approval);
+        let launch = compile_launch(cv, &VendorFacts::new(Transport::Pty), &permission)
             .map_err(|e| e.to_string())?;
         return Ok(LaunchPermissions {
-            args: plan.launch_args,
-            receipts: plan
+            args: launch.plan.launch_args,
+            receipts: launch
+                .plan
                 .receipts
                 .into_iter()
                 .map(PermissionReceipt::from)
                 .collect(),
         });
     }
+    let LaunchPermission::Axes {
+        posture,
+        sandbox: SandboxChoice::VendorDefault,
+        ..
+    } = *permission
+    else {
+        return Err(format!(
+            "vendor `{v}` has no permission compiler, so it cannot launch with a permission \
+             preset, policy or sandbox choice; launch it without one"
+        ));
+    };
     if posture != Posture::Auto {
         return Err(format!(
             "vendor `{v}` cannot express posture `{posture}`: no permission flags exist for it"
@@ -238,6 +268,20 @@ pub trait VendorCliAdapter: Launch + Session + Screen {
             "vendor `{}` does not support CLI resume launch specs",
             self.vendor_id()
         ))
+    }
+
+    /// The permission arguments of a launch with `options`: the caller's precompiled
+    /// [`VendorLaunchOptions::permission_args`] as they are, else the flags of
+    /// [`Self::check_posture_with_auto_approval`]. Every launch spec builder puts exactly these
+    /// where its permission flags go, so a caller that compiled a full launch permission
+    /// ([`compile_launch_permission`]) is the one source of the argv's permission flags.
+    fn launch_permission_args(&self, options: &VendorLaunchOptions) -> Result<Vec<String>, String> {
+        match &options.permission_args {
+            Some(args) => Ok(args.clone()),
+            None => Ok(self
+                .check_posture_with_auto_approval(options.posture, options.auto_approval)?
+                .args),
+        }
     }
 
     /// Whether a launch on this vendor can express `posture` with `auto_approval`, returning the
@@ -705,13 +749,12 @@ impl VendorCliAdapter for ClaudeCliAdapter {
         // (which accepts an optional name in Commander.js) is always followed by a `--` flag
         // and never consumes the trailing positional `<prompt>` when `model` and
         // `thinking_level` are both `None`.
-        let perms =
-            self.check_posture_with_auto_approval(options.posture, options.auto_approval)?;
+        let perms = self.launch_permission_args(&options)?;
         let mut argv = vec![self.resolve_binary(home)];
         if options.remote_control {
             argv.extend(self.remote_control_args(persona));
         }
-        argv.extend(perms.args);
+        argv.extend(perms);
         if let Some(raw_sid) = vendor_session_id.map(str::trim).filter(|s| !s.is_empty()) {
             let sid =
                 fl_core::vendor_adapter::validate_claude_session_id(raw_sid, "prepare_launch")
@@ -743,8 +786,7 @@ impl VendorCliAdapter for ClaudeCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms =
-            self.check_posture_with_auto_approval(options.posture, options.auto_approval)?;
+        let perms = self.launch_permission_args(&options)?;
         let session_id = fl_core::vendor_adapter::validate_claude_session_id(
             vendor_session_id,
             "prepare_resume",
@@ -765,7 +807,7 @@ impl VendorCliAdapter for ClaudeCliAdapter {
         if options.remote_control {
             argv.extend(self.remote_control_args(persona));
         }
-        argv.extend(perms.args);
+        argv.extend(perms);
         argv.extend(["--resume".to_string(), session_id.to_string()]);
         if let Some(display_name) = claude_display_name_for_persona(persona) {
             argv.extend(["--name".to_string(), display_name]);
@@ -864,10 +906,9 @@ impl VendorCliAdapter for CodexCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms =
-            self.check_posture_with_auto_approval(options.posture, options.auto_approval)?;
+        let perms = self.launch_permission_args(&options)?;
         let mut argv = vec![self.resolve_binary(home)];
-        argv.extend(perms.args);
+        argv.extend(perms);
         if options.remote_control {
             argv.extend(self.remote_control_args(persona));
         }
@@ -960,10 +1001,9 @@ impl VendorCliAdapter for AntigravityCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms =
-            self.check_posture_with_auto_approval(options.posture, options.auto_approval)?;
+        let perms = self.launch_permission_args(&options)?;
         let mut argv = vec![self.resolve_binary(home)];
-        argv.extend(perms.args);
+        argv.extend(perms);
         if options.remote_control {
             argv.extend(self.remote_control_args(persona));
         }
@@ -1024,10 +1064,9 @@ impl VendorCliAdapter for GrokCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms =
-            self.check_posture_with_auto_approval(options.posture, options.auto_approval)?;
+        let perms = self.launch_permission_args(&options)?;
         let mut argv = vec![self.resolve_binary(home)];
-        argv.extend(perms.args);
+        argv.extend(perms);
         if let Some(m) = self.normalize_model(model) {
             argv.extend(["--model".to_string(), m]);
         }
@@ -1094,8 +1133,7 @@ impl VendorCliAdapter for MuseCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms =
-            self.check_posture_with_auto_approval(options.posture, options.auto_approval)?;
+        let perms = self.launch_permission_args(&options)?;
         let mut argv = vec![
             self.resolve_binary(home),
             "--model".to_string(),
@@ -1104,7 +1142,7 @@ impl VendorCliAdapter for MuseCliAdapter {
         if let Some(effort) = normalize_muse_reasoning_effort(thinking_level) {
             argv.extend(["--reasoning-effort".to_string(), effort.to_string()]);
         }
-        argv.extend(perms.args);
+        argv.extend(perms);
         if options.posture == Posture::Auto {
             argv.push("--disable-sandbox".to_string());
         }
@@ -1155,8 +1193,7 @@ impl VendorCliAdapter for LemonadeCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms =
-            self.check_posture_with_auto_approval(options.posture, options.auto_approval)?;
+        let perms = self.launch_permission_args(&options)?;
         let first_set = |vars: [&str; 2]| {
             vars.into_iter()
                 .find_map(|var| std::env::var(var).ok().filter(|s| !s.trim().is_empty()))
@@ -1174,7 +1211,7 @@ impl VendorCliAdapter for LemonadeCliAdapter {
             port,
             "chat".to_string(),
         ];
-        argv.extend(perms.args);
+        argv.extend(perms);
         if !prompt.trim().is_empty() {
             argv.extend(["--system".to_string(), prompt.to_string()]);
         }
@@ -1237,15 +1274,14 @@ impl VendorCliAdapter for OllamaCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms =
-            self.check_posture_with_auto_approval(options.posture, options.auto_approval)?;
+        let perms = self.launch_permission_args(&options)?;
         let mut argv = vec![
             self.resolve_binary(home),
             "run".to_string(),
             self.normalize_model(model)
                 .unwrap_or_else(|| OLLAMA_DEFAULT_CLI_MODEL.to_string()),
         ];
-        argv.extend(perms.args);
+        argv.extend(perms);
         if !prompt.trim().is_empty() {
             argv.push(muse_prompt_argument(prompt));
         }
@@ -1531,6 +1567,105 @@ mod tests {
         ChildRecord, HostInstance, InputState, SessionEpoch, SessionMode, SpawnKind, StreamId,
     };
 
+    /// Every CLI launch spec builder puts the caller's precompiled permission arguments where
+    /// its permission flags go, and compiles none of its own: a `bypass` posture beside them
+    /// adds no bypass flag. The resume builder (Claude) does the same.
+    #[test]
+    fn precompiled_permission_args_replace_the_posture_flags() {
+        let marker = vec!["--fl-permission-marker".to_string(), "x".to_string()];
+        let options = VendorLaunchOptions {
+            remote_control: true,
+            posture: Posture::Bypass,
+            auto_approval: None,
+            permission_args: Some(marker.clone()),
+        };
+        let bypass_tokens = [
+            "--dangerously-skip-permissions",
+            "--yolo",
+            "--always-approve",
+            "--disable-approval",
+            "bypassPermissions",
+            "never",
+            "--permission-mode",
+            "--approval-mode",
+        ];
+        let check = |vendor: &str, argv: &[String]| {
+            assert!(
+                argv.windows(2).any(|w| w == marker.as_slice()),
+                "{vendor}: {argv:?}"
+            );
+            for token in bypass_tokens {
+                assert!(!argv.iter().any(|a| a == token), "{vendor}: {argv:?}");
+            }
+        };
+        for adapter in list_vendor_cli_adapters() {
+            let vendor = adapter.vendor_id();
+            let spec = adapter
+                .build_launch_spec_with_options("ada", None, None, "Hydrate", None, options.clone())
+                .unwrap_or_else(|e| panic!("{vendor}: {e}"));
+            check(vendor, &spec.argv);
+        }
+        let claude = lookup_vendor_cli_adapter("claude").unwrap();
+        let resume = claude
+            .build_resume_spec_with_options(
+                "ada",
+                "0192c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+                None,
+                None,
+                None,
+                options,
+            )
+            .unwrap();
+        check("claude resume", &resume.argv);
+    }
+
+    /// `compile_launch_permission`: a policy compiles to per-session arguments (Claude rules in
+    /// one `--settings`); axes of a posture equal `launch_permissions_with_auto_approval`; a
+    /// vendor with no permission compiler refuses anything but the `auto` posture alone.
+    #[test]
+    fn compile_launch_permission_covers_policies_and_refuses_what_it_cannot_carry() {
+        use fl_core::permissions::{
+            Capability, PermissionPolicy, SandboxChoice, UnenforcedDefaults,
+        };
+        let mut policy = PermissionPolicy::new(Posture::AcceptEdits, SandboxChoice::VendorDefault)
+            .rule(Capability::NetworkWeb, Effect::Deny, None);
+        policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        let permission = LaunchPermission::Policy(policy);
+        let claude = compile_launch_permission("claude", &permission, None).unwrap();
+        assert_eq!(
+            claude.args.iter().filter(|a| *a == "--settings").count(),
+            1,
+            "{:?}",
+            claude.args
+        );
+        for vendor in ["claude", "codex", "grok", "muse", "antigravity", "ollama"] {
+            assert_eq!(
+                compile_launch_permission(vendor, &LaunchPermission::axes(Posture::Auto), None),
+                launch_permissions_with_auto_approval(vendor, Posture::Auto, None),
+                "{vendor}"
+            );
+        }
+        for refused in [
+            permission.clone(),
+            LaunchPermission::Axes {
+                posture: Posture::Auto,
+                sandbox: SandboxChoice::Off,
+                auto_approval: None,
+            },
+        ] {
+            let err = compile_launch_permission("lemonade", &refused, None).unwrap_err();
+            assert!(err.contains("no permission compiler"), "{err}");
+        }
+        assert!(
+            compile_launch_permission(
+                "lemonade",
+                &LaunchPermission::axes(Posture::Auto).or_auto_approval(Some(AutoApproval::Native)),
+                None
+            )
+            .is_ok()
+        );
+    }
+
     /// Launch spec with default [`VendorLaunchOptions`], which every built-in adapter supports.
     fn default_launch_spec(
         adapter: &dyn VendorCliAdapter,
@@ -1752,11 +1887,12 @@ mod tests {
             remote_control: false,
             posture: Posture::Auto,
             auto_approval: None,
+            permission_args: None,
         };
         let claude = lookup_vendor_cli_adapter("claude").unwrap();
         assert!(claude.supports_remote_control());
         let spec_off = claude
-            .build_launch_spec_with_options("ada", Some("opus"), None, "Hi", None, off)
+            .build_launch_spec_with_options("ada", Some("opus"), None, "Hi", None, off.clone())
             .unwrap();
         assert_eq!(
             &spec_off.argv[1..],
@@ -1766,7 +1902,7 @@ mod tests {
         let codex = lookup_vendor_cli_adapter("codex").unwrap();
         assert!(codex.supports_remote_control());
         let spec_off = codex
-            .build_launch_spec_with_options("ada", Some("gpt-5"), None, "Hi", None, off)
+            .build_launch_spec_with_options("ada", Some("gpt-5"), None, "Hi", None, off.clone())
             .unwrap();
         assert_eq!(
             &spec_off.argv[1..],
@@ -1856,6 +1992,7 @@ mod tests {
                     remote_control: true,
                     posture: Posture::Auto,
                     auto_approval: Some(AutoApproval::AskHuman),
+                    permission_args: None,
                 },
             )
             .unwrap();
@@ -1950,6 +2087,7 @@ mod tests {
                     remote_control: true,
                     posture: Posture::Auto,
                     auto_approval: Some(AutoApproval::AskHuman),
+                    permission_args: None,
                 },
             )
             .unwrap();
@@ -1978,6 +2116,7 @@ mod tests {
                         remote_control: true,
                         posture: non_auto,
                         auto_approval: None,
+                        permission_args: None,
                     },
                 )
                 .unwrap();
@@ -1997,6 +2136,7 @@ mod tests {
                 remote_control: true,
                 posture: Posture::Plan,
                 auto_approval: None,
+                permission_args: None,
             },
         );
         assert!(spec_muse_plan.is_err());
@@ -2213,6 +2353,7 @@ mod tests {
                         remote_control: true,
                         posture,
                         auto_approval: None,
+                        permission_args: None,
                     },
                 );
                 if unsupported {

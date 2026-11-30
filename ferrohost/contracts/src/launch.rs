@@ -33,6 +33,14 @@ pub struct VendorLaunchRequest {
     pub posture: crate::permissions::Posture,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_approval: Option<crate::permissions::AutoApproval>,
+    /// The per-session permission arguments the caller already compiled for this launch
+    /// (FerroLoop: `fl_core::permissions::compile_launch` of the agent's stored launch
+    /// permission). When present, the adapter puts exactly these where its permission flags go,
+    /// compiles no permission flag of its own from `posture` and `auto_approval`, and reports
+    /// them in [`VendorLaunchPlan::permission_args`]. Absent (an older caller): the adapter
+    /// compiles `posture` with `auto_approval` itself. Left out of the JSON when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_args: Option<Vec<String>>,
 }
 
 /// Prepared command-line and environment plan for launching a vendor CLI in a runtime session.
@@ -73,6 +81,9 @@ pub struct AttachOrResumeRequest {
     pub posture: crate::permissions::Posture,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_approval: Option<crate::permissions::AutoApproval>,
+    /// See [`VendorLaunchRequest::permission_args`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_args: Option<Vec<String>>,
 }
 
 impl AttachOrResumeRequest {
@@ -89,6 +100,7 @@ impl AttachOrResumeRequest {
             remote_control: true,
             posture: crate::permissions::Posture::default(),
             auto_approval: None,
+            permission_args: None,
         }
     }
 }
@@ -178,7 +190,7 @@ pub struct LaunchSpec {
 
 /// Per-session launch options interpreted by the vendor's CLI adapter (`VendorCliAdapter` in
 /// `fl-wire` today).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VendorLaunchOptions {
     /// Whether the session should start with the vendor's remote-control / remote-interface
     /// bridge enabled when supported by the vendor CLI (`true` by default).
@@ -188,6 +200,10 @@ pub struct VendorLaunchOptions {
     /// Explicit [`AutoApproval`] choice used when `posture == Posture::Auto`. When `None`, the
     /// vendor's compiler default (`fl_core::permissions::Vendor::default_auto_approval`) is used.
     pub auto_approval: Option<AutoApproval>,
+    /// The per-session permission arguments the caller already compiled, as
+    /// [`VendorLaunchRequest::permission_args`]: when `Some`, the adapter uses exactly these in
+    /// place of the flags it would compile from `posture` and `auto_approval`.
+    pub permission_args: Option<Vec<String>>,
 }
 
 impl Default for VendorLaunchOptions {
@@ -196,6 +212,7 @@ impl Default for VendorLaunchOptions {
             remote_control: true,
             posture: Posture::Auto,
             auto_approval: None,
+            permission_args: None,
         }
     }
 }

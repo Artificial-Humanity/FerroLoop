@@ -575,6 +575,7 @@ dependencies = [
  "fl-install",
  "fl-mcp",
  "fl-store",
+ "fl-vendor-adapters",
  "fl-watch",
  "fl-wire",
  "flate2",

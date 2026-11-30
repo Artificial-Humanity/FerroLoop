@@ -393,9 +393,9 @@ may let some actions run without asking."
 with the `bypass` posture or the sandbox off does not need a confirm step or is the default, or
 where a preset acknowledges unenforced defaults without a rule set or under `bypass`.
 
-A launch that uses a preset must send the preset's posture, sandbox, rule set and
-`unenforced_defaults`. The launch today sends the posture only, with the vendor's default
-sandbox and rules, so a client must not offer presets until the launch accepts them (#667).
+A launch that uses a preset sends its id (`permission_preset` in the spin-up request). The Hub
+resolves it from the same catalog and launches with the preset's posture, sandbox, rule set and
+`unenforced_defaults` together (#667; see `docs/permissions.md`, Launch).
 
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain

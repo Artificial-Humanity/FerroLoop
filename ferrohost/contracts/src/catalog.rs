@@ -253,10 +253,8 @@ pub struct VendorCatalog {
     ///
     /// A launch that uses a preset must send the preset's posture, sandbox choice, rule set and
     /// `unenforced_defaults` together: the preset's promise (and the compile check behind it)
-    /// covers all of them. The launch today sends the posture only, with the vendor's default
-    /// sandbox and rules (`launch_permissions_with_auto_approval` in `fl-wire`), so it does not
-    /// keep that promise. A client must not offer presets until the launch accepts a preset's
-    /// sandbox, rules and acknowledgement (#667).
+    /// covers all of them. The FerroLoop Hub does: its spin-up takes the preset's id, resolves it
+    /// from this catalog and compiles all four (#667).
     ///
     /// An empty list means the vendor offers no simple choice (no compiler, or only a preset
     /// that needs confirmation would be left): the client shows the advanced controls.

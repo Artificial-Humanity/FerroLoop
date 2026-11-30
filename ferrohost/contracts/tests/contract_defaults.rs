@@ -64,6 +64,7 @@ fn launch_defaults() {
         remote_control: false,
         posture: Posture::Auto,
         auto_approval: Some(AutoApproval::AskHuman),
+        permission_args: None,
     };
     assert_eq!(
         bare.prepare_launch(&launch),
@@ -84,6 +85,7 @@ fn launch_defaults() {
         remote_control: false,
         posture: Posture::Auto,
         auto_approval: None,
+        permission_args: None,
     };
     assert_eq!(
         bare.prepare_resume(&resume),

@@ -217,6 +217,10 @@ pub struct LifecycleEnv<'a> {
     /// Borrowed proof for nested helpers; never a bypass for a different persona.
     pub(crate) lifecycle_fence: Option<&'a lock::LifecycleFence>,
     pub(crate) blocker_evidence: Option<&'a blockers::PromptExitEvidence>,
+    /// The Hub's vendor catalog cache, where a spin-up resolves a `permission_preset` (the last
+    /// good answer, as `GET /api/v1/vendors/{id}/catalog` serves it). `None` (the CLI, tests):
+    /// the vendor's built-in catalog.
+    pub(crate) vendor_catalogs: Option<&'a crate::vendors_api::CatalogCache>,
 }
 
 /// Process-wide [`fl_core::VendorHostAdapterRegistry`] slot injected at startup by `fl-cli`.
@@ -267,6 +271,7 @@ impl<'a> LifecycleEnv<'a> {
             direct_version_receipts: None,
             lifecycle_fence: None,
             blocker_evidence: None,
+            vendor_catalogs: None,
         }
     }
 
@@ -324,6 +329,7 @@ impl<'a> LifecycleEnv<'a> {
             remote_control,
             posture,
             auto_approval: None,
+            permission_args: None,
         }
     }
 
@@ -1355,7 +1361,7 @@ fn launch_spec_for(
         persona,
         model,
         thinking_level,
-        fl_core::permissions::Posture::Auto,
+        &fl_core::permissions::LaunchPermission::axes(fl_core::permissions::Posture::Auto),
         prompt,
         None,
         None,
@@ -1365,6 +1371,61 @@ fn launch_spec_for(
     .flatten()
 }
 
+/// The field a launch permission's refusal is reported under: `posture` for a request with only
+/// a posture (the wording older clients get), else `permission`.
+fn permission_field(permission: &fl_core::permissions::LaunchPermission) -> &'static str {
+    if permission.is_posture_only() {
+        "posture"
+    } else {
+        "permission"
+    }
+}
+
+/// Compiles `permission` for a launch of `vendor` with the Hub's auto-approval setting for the
+/// vendor ([`LifecycleEnv::auto_approval_for`]; the permission's own explicit choice stays). The
+/// one compile of a launch: the arguments go to the adapter as they are, and the receipts are
+/// the ones the spin-up and remodel report. An `Err` is the refusal text; every caller turns it
+/// into a 400 under [`permission_field`], and a launch never falls back to the posture alone.
+fn compile_launch_for(
+    env: &LifecycleEnv<'_>,
+    vendor: &str,
+    permission: &fl_core::permissions::LaunchPermission,
+) -> Result<fl_wire::vendor_adapter::LaunchPermissions, String> {
+    fl_wire::vendor_adapter::compile_launch_permission(
+        vendor,
+        permission,
+        env.auto_approval_for(vendor),
+    )
+}
+
+/// [`compile_launch_for`] as a spin-up or remodel reports it before any side effect:
+/// `posture: <why>` (or `permission: <why>`).
+fn compile_launch_receipts(
+    env: &LifecycleEnv<'_>,
+    vendor: &str,
+    permission: &fl_core::permissions::LaunchPermission,
+) -> Result<Vec<fl_wire::vendor_adapter::PermissionReceipt>, LifecycleError> {
+    compile_launch_for(env, vendor, permission)
+        .map(|compiled| compiled.receipts)
+        .map_err(|why| LifecycleError::Invalid(format!("{}: {why}", permission_field(permission))))
+}
+
+/// The adapter options of a launch of `vendor` with `permission`: the posture and the Hub's
+/// auto-approval as before, and the per-session permission arguments compiled once here
+/// ([`compile_launch_for`]). Both launch tiers put exactly these arguments where their permission
+/// flags go and compile none of their own, so the argv carries the permission once.
+fn launch_options_for(
+    env: &LifecycleEnv<'_>,
+    vendor: &str,
+    permission: &fl_core::permissions::LaunchPermission,
+) -> Result<fl_wire::vendor_adapter::VendorLaunchOptions, LifecycleError> {
+    let compiled = compile_launch_for(env, vendor, permission)
+        .map_err(|why| invalid_field(permission_field(permission), &why))?;
+    let mut options = env.vendor_launch_options_for_vendor(vendor, permission.posture());
+    options.permission_args = Some(compiled.args);
+    Ok(options)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_spec_for_with_session(
     env: &LifecycleEnv<'_>,
@@ -1372,7 +1433,7 @@ fn launch_spec_for_with_session(
     persona: &str,
     model: Option<&str>,
     thinking_level: Option<&str>,
-    posture: fl_core::permissions::Posture,
+    permission: &fl_core::permissions::LaunchPermission,
     prompt: &str,
     cwd: Option<&str>,
     vendor_session_id: Option<&str>,
@@ -1382,8 +1443,12 @@ fn launch_spec_for_with_session(
         .home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-    let options = env.vendor_launch_options_for_vendor(vendor, posture);
-    if let Some(host_adapter) = env.host_vendor_adapter(vendor) {
+    let host_adapter = env.host_vendor_adapter(vendor);
+    if host_adapter.is_none() && env.vendor_adapter(vendor).is_none() {
+        return Ok(None);
+    }
+    let options = launch_options_for(env, vendor, permission)?;
+    if let Some(host_adapter) = host_adapter {
         let mut binding = fl_core::AdapterIdentityBinding::new(
             format!("{vendor}:{persona}"),
             1,
@@ -1402,8 +1467,9 @@ fn launch_spec_for_with_session(
             cwd: cwd.map(PathBuf::from),
             home_dir: home.clone(),
             remote_control: options.remote_control,
-            posture,
+            posture: options.posture,
             auto_approval: options.auto_approval,
+            permission_args: options.permission_args.clone(),
         };
         match host_adapter.prepare_launch(&req) {
             Ok(plan) => {
@@ -1485,7 +1551,7 @@ fn resume_spec_for_with_session(
     persona: &str,
     model: Option<&str>,
     thinking_level: Option<&str>,
-    posture: fl_core::permissions::Posture,
+    permission: &fl_core::permissions::LaunchPermission,
     cwd: Option<&str>,
     vendor_session_id: &str,
     hydration_generation: Option<&str>,
@@ -1494,8 +1560,12 @@ fn resume_spec_for_with_session(
         .home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-    let options = env.vendor_launch_options_for_vendor(vendor, posture);
-    if let Some(host_adapter) = env.host_vendor_adapter(vendor) {
+    let host_adapter = env.host_vendor_adapter(vendor);
+    if host_adapter.is_none() && env.vendor_adapter(vendor).is_none() {
+        return Ok(None);
+    }
+    let options = launch_options_for(env, vendor, permission)?;
+    if let Some(host_adapter) = host_adapter {
         let binding = fl_core::AdapterIdentityBinding::new(
             format!("{vendor}:{persona}"),
             1,
@@ -1513,8 +1583,9 @@ fn resume_spec_for_with_session(
             model: model.map(str::to_string),
             thinking_effort: thinking_level.map(str::to_string),
             remote_control: options.remote_control,
-            posture,
+            posture: options.posture,
             auto_approval: options.auto_approval,
+            permission_args: options.permission_args.clone(),
         };
         match host_adapter.prepare_resume(&req) {
             Ok(plan) => {
@@ -1755,7 +1826,7 @@ fn evaluate_claude_resume_eligibility<S: StateStore>(
     effective_model: Option<&str>,
     effective_thinking_level: Option<&str>,
     effective_context_window: Option<u64>,
-    posture: fl_core::permissions::Posture,
+    permission: &fl_core::permissions::LaunchPermission,
     cwd: Option<&str>,
 ) -> Result<ClaudeResumeDecision, LifecycleError> {
     let mut resume_state = load_claude_resume_state(store, &record.session_id);
@@ -1958,7 +2029,7 @@ fn evaluate_claude_resume_eligibility<S: StateStore>(
         &record.persona,
         effective_model,
         effective_thinking_level,
-        posture,
+        permission,
         cwd,
         &sid,
         Some(&existing_gen),
@@ -2875,6 +2946,7 @@ impl FakeRuntime {
             log_hydration_warnings: true,
             lifecycle_fence: None,
             blocker_evidence: None,
+            vendor_catalogs: None,
             direct_version_receipts: None,
         }
     }
@@ -3300,9 +3372,33 @@ pub struct SpinUpRequest {
     )]
     pub context_window: Option<u64>,
     /// Operator-facing permission posture (`ask`, `accept-edits`, `auto`, `plan`, `bypass`).
-    /// Defaults to `auto`.
+    /// Defaults to `auto`. With a `permission_preset` or `permission_policy`, the posture is
+    /// that permission's: `posture` must then be absent, `auto` or the same posture.
     #[serde(default, deserialize_with = "deserialize_posture")]
     pub posture: fl_core::permissions::Posture,
+    /// The id of a permission preset in the vendor's catalog (`permission_presets` of
+    /// `GET /api/v1/vendors/{id}/catalog`), for example `workspace`. The Hub resolves it from the
+    /// same catalog and launches with the preset's posture, sandbox, rule set and
+    /// unenforced-defaults choice. An id the vendor does not offer is refused (400). Not with
+    /// `permission_policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_preset: Option<String>,
+    /// `true` confirms a preset whose catalog entry has `requires_confirmation` (for example
+    /// full access); without it such a preset is refused (400). Only with `permission_preset`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm_permission_preset: bool,
+    /// A full canonical permission policy (posture, sandbox, rules, unenforced-defaults
+    /// choice). The launch compiles it for the vendor; a policy the vendor cannot enforce is
+    /// refused (400) with the compiler's reason, never launched with the posture alone. Not with
+    /// `permission_preset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<fl_core::permissions::PermissionPolicy>,
+    /// A launch permission already resolved by a trusted in-process caller: a remodel carries
+    /// the agent's stored permission to the new session, and a failed remodel's restore puts the
+    /// old one back. Never read from or written to JSON, so an API request cannot set it; not
+    /// with the two fields above.
+    #[serde(skip)]
+    pub launch_permission: Option<fl_core::permissions::LaunchPermission>,
 }
 
 /// `posture` from JSON: absent or `null` is `auto`; any other value must name one of the five
@@ -3396,8 +3492,83 @@ struct ValidSpinUp {
     hosted: bool,
     cwd: Option<String>,
     context_window: Option<u64>,
+    /// The launch permission's posture.
     posture: fl_core::permissions::Posture,
+    /// What every launch of the session compiles ([`compile_launch_for`]). A request with only a
+    /// posture gets [`fl_core::permissions::LaunchPermission::axes`] of it.
+    permission: fl_core::permissions::LaunchPermission,
+    /// A `permission_preset` id not resolved yet: [`SpinUpRequest::validate_with_permission`]
+    /// resolves it from the vendor catalog into `permission`.
+    permission_preset: Option<String>,
     permission_receipts: Vec<fl_wire::vendor_adapter::PermissionReceipt>,
+}
+
+impl ValidSpinUp {
+    /// The permission a hosted record stores: `None` when it is only the posture, which the
+    /// record already holds, so the record's JSON stays as an older Hub wrote it.
+    fn stored_permission(&self) -> Option<fl_core::permissions::LaunchPermission> {
+        (!self.permission.is_posture_only()).then(|| self.permission.clone())
+    }
+}
+
+/// Refuses a request `posture` that disagrees with the posture of the permission the request
+/// also carries (`field`). `auto` is the absent value, so it never disagrees.
+fn check_request_posture(
+    requested: fl_core::permissions::Posture,
+    permission: &fl_core::permissions::LaunchPermission,
+    field: &str,
+) -> Result<(), LifecycleError> {
+    let carried = permission.posture();
+    if requested != fl_core::permissions::Posture::Auto && requested != carried {
+        return Err(LifecycleError::Invalid(format!(
+            "posture `{requested}` conflicts with the posture `{carried}` of the {field}; leave \
+             posture out or send `{carried}`"
+        )));
+    }
+    Ok(())
+}
+
+/// The preset `id` of `vendor`'s catalog: the Hub's last good catalog answer when it has one
+/// (`env.vendor_catalogs`, as `GET /api/v1/vendors/{id}/catalog` serves it), else the vendor's
+/// built-in catalog. Refused (400) when the vendor has no catalog or no such preset, or when the
+/// preset needs a confirmation that `confirmed` does not give.
+fn resolve_permission_preset(
+    env: &LifecycleEnv<'_>,
+    vendor: &str,
+    id: &str,
+    confirmed: bool,
+) -> Result<fl_core::vendor_adapter::PermissionPreset, LifecycleError> {
+    let presets = env
+        .vendor_catalogs
+        .and_then(|cache| cache.peek(vendor, |catalog| catalog.permission_presets.clone()))
+        .or_else(|| {
+            crate::vendors_api::built_in_catalog(vendor).map(|catalog| catalog.permission_presets)
+        })
+        .ok_or_else(|| {
+            LifecycleError::Invalid(format!(
+                "permission_preset `{id}`: vendor `{vendor}` has no catalog, so it offers no \
+                 permission presets"
+            ))
+        })?;
+    let Some(preset) = presets.iter().find(|p| p.id == id) else {
+        let offered: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+        return Err(LifecycleError::Invalid(format!(
+            "permission_preset `{id}` is not a preset of vendor `{vendor}`; it offers: {}",
+            if offered.is_empty() {
+                "none".to_string()
+            } else {
+                offered.join(", ")
+            }
+        )));
+    };
+    if preset.requires_confirmation && !confirmed {
+        return Err(LifecycleError::Invalid(format!(
+            "permission_preset `{id}` (\"{}\") of vendor `{vendor}` needs confirmation: send \
+             `confirm_permission_preset: true` with it",
+            preset.label
+        )));
+    }
+    Ok(preset.clone())
 }
 
 fn trimmed_opt(raw: &Option<String>) -> Option<String> {
@@ -3619,8 +3790,17 @@ impl SpinUpRequest {
         if let Some(cwd) = &cwd {
             check_text("cwd", cwd)?;
         }
-        let perms = fl_wire::vendor_adapter::launch_permissions(&vendor, self.posture)
-            .map_err(|msg| LifecycleError::Invalid(format!("posture: {msg}")))?;
+        let (permission, permission_preset) = self.requested_permission()?;
+        // A preset is compiled once it is resolved (`validate_with_permission`).
+        let permission_receipts = if permission_preset.is_some() {
+            Vec::new()
+        } else {
+            fl_wire::vendor_adapter::compile_launch_permission(&vendor, &permission, None)
+                .map_err(|msg| {
+                    LifecycleError::Invalid(format!("{}: {msg}", permission_field(&permission)))
+                })?
+                .receipts
+        };
         Ok(ValidSpinUp {
             persona,
             project,
@@ -3632,9 +3812,75 @@ impl SpinUpRequest {
             hosted: self.hosted.unwrap_or(true),
             cwd,
             context_window: self.context_window,
-            posture: self.posture,
-            permission_receipts: perms.receipts,
+            posture: permission.posture(),
+            permission,
+            permission_preset,
+            permission_receipts,
         })
+    }
+
+    /// The launch permission the request asks for, and a `permission_preset` id still to
+    /// resolve from the vendor catalog (the permission is then a placeholder). At most one of
+    /// `permission_preset` and `permission_policy`; a request with neither asks for its posture
+    /// alone, exactly as before.
+    fn requested_permission(
+        &self,
+    ) -> Result<(fl_core::permissions::LaunchPermission, Option<String>), LifecycleError> {
+        use fl_core::permissions::LaunchPermission;
+        let preset = trimmed_opt(&self.permission_preset);
+        if self.confirm_permission_preset && preset.is_none() {
+            return Err(invalid_field(
+                "confirm_permission_preset",
+                "applies only with permission_preset",
+            ));
+        }
+        if let Some(permission) = &self.launch_permission {
+            if preset.is_some() || self.permission_policy.is_some() {
+                return Err(LifecycleError::Invalid(
+                    "a resolved launch permission comes with no permission_preset or \
+                     permission_policy"
+                        .into(),
+                ));
+            }
+            return Ok((permission.clone(), None));
+        }
+        match (preset, &self.permission_policy) {
+            (Some(_), Some(_)) => Err(LifecycleError::Invalid(
+                "permission_preset and permission_policy: send one of them, not both".into(),
+            )),
+            (Some(id), None) => {
+                check_text("permission_preset", &id)?;
+                Ok((LaunchPermission::axes(self.posture), Some(id)))
+            }
+            (None, Some(policy)) => {
+                let permission = LaunchPermission::Policy(policy.clone());
+                check_request_posture(self.posture, &permission, "permission_policy")?;
+                Ok((permission, None))
+            }
+            (None, None) => Ok((LaunchPermission::axes(self.posture), None)),
+        }
+    }
+
+    /// [`Self::validate`], then the `permission_preset` resolved from the vendor's catalog
+    /// ([`resolve_permission_preset`]) and the launch permission compiled with the Hub's
+    /// auto-approval setting for the vendor: the receipts are those of the launch. Every check
+    /// runs before any side effect.
+    fn validate_with_permission(
+        &self,
+        env: &LifecycleEnv<'_>,
+    ) -> Result<ValidSpinUp, LifecycleError> {
+        let mut v = self.validate()?;
+        if let Some(id) = v.permission_preset.take() {
+            let preset =
+                resolve_permission_preset(env, &v.vendor, &id, self.confirm_permission_preset)?;
+            // The Hub's auto-approval applies at each launch (`compile_launch_for`).
+            let permission = fl_core::permissions::LaunchPermission::from_preset(&preset, None);
+            check_request_posture(self.posture, &permission, "permission_preset")?;
+            v.posture = permission.posture();
+            v.permission = permission;
+        }
+        v.permission_receipts = compile_launch_receipts(env, &v.vendor, &v.permission)?;
+        Ok(v)
     }
 }
 
@@ -3747,6 +3993,13 @@ pub struct HostedSessionRecord {
     /// before the field existed deserialize to `auto`.
     #[serde(default)]
     pub posture: fl_core::permissions::Posture,
+    /// The launch permission of a session started with a permission preset or policy, resolved
+    /// (a preset is stored as what it compiled to, not by its id, so a later catalog change does
+    /// not change a running agent's permissions). Every later launch (restart, resume, respawn,
+    /// remodel) compiles it. Absent for a session started with a posture alone, and in records
+    /// written before the field existed: [`Self::launch_permission`] is then the posture alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_permission: Option<fl_core::permissions::LaunchPermission>,
     /// Whether the prompt was handed to the vendor; this is not acceptance evidence.
     pub hydration_dispatched: bool,
     #[serde(default)]
@@ -3783,6 +4036,22 @@ pub struct HostedSessionRecord {
 }
 
 impl HostedSessionRecord {
+    /// What every launch of this session compiles: the stored launch permission, else
+    /// [`fl_core::permissions::LaunchPermission::axes`] of [`Self::posture`].
+    pub fn launch_permission(&self) -> fl_core::permissions::LaunchPermission {
+        self.launch_permission
+            .clone()
+            .unwrap_or_else(|| fl_core::permissions::LaunchPermission::axes(self.posture))
+    }
+
+    /// Sets the posture, and the stored launch permission's posture with it, so the two agree.
+    fn set_posture(&mut self, posture: fl_core::permissions::Posture) {
+        self.posture = posture;
+        if let Some(permission) = self.launch_permission.take() {
+            self.launch_permission = Some(permission.with_posture(posture));
+        }
+    }
+
     fn stopped_while_blocked(&self) -> bool {
         self.status.eq_ignore_ascii_case(STATUS_STOPPED)
             && self.stop_reason.as_deref() == Some(STOP_REASON_STARTUP_BLOCKED)
@@ -4862,7 +5131,7 @@ pub fn set_hosted_session_posture<S: StateStore>(
     let Some(mut record) = find_hosted_session(store, keys)? else {
         return Ok(None);
     };
-    record.posture = posture;
+    record.set_posture(posture);
     record.updated_at_ms = now_ms();
     persist_hosted_session(store, &record, by)?;
     Ok(Some(record))
@@ -6673,14 +6942,7 @@ where
     } else {
         req
     };
-    let mut v = req.validate()?;
-    v.permission_receipts = fl_wire::vendor_adapter::launch_permissions_with_auto_approval(
-        &v.vendor,
-        v.posture,
-        env.auto_approval_for(&v.vendor),
-    )
-    .map_err(|msg| LifecycleError::Invalid(format!("posture: {msg}")))?
-    .receipts;
+    let mut v = req.validate_with_permission(env)?;
     let recast_assignment = current_recast_assignment(store, &v.persona)?;
     let recast_staged_in_store = recast_assignment.is_some();
     if let Some(agent) = recast_assignment {
@@ -6798,7 +7060,7 @@ where
             v.model.as_deref(),
             v.thinking_level.as_deref(),
             v.context_window,
-            v.posture,
+            &v.permission,
             v.cwd.as_deref(),
         )?);
     }
@@ -6863,7 +7125,7 @@ where
                 &v.persona,
                 v.model.as_deref(),
                 v.thinking_level.as_deref(),
-                v.posture,
+                &v.permission,
                 &prompt,
                 v.cwd.as_deref(),
                 fresh_sid.as_deref(),
@@ -6881,7 +7143,7 @@ where
                     &v.persona,
                     v.model.as_deref(),
                     v.thinking_level.as_deref(),
-                    v.posture,
+                    &v.permission,
                     &prompt,
                     v.cwd.as_deref(),
                     sid.as_deref(),
@@ -6927,6 +7189,7 @@ where
         cwd: v.cwd.clone(),
         context_window: v.context_window,
         posture: v.posture,
+        launch_permission: v.stored_permission(),
         hydration_dispatched: is_claude_resume,
         hydration_status: if is_claude_resume {
             crate::lifecycle::HydrationStatus::Confirmed
@@ -7140,7 +7403,7 @@ where
                 &v.persona,
                 v.model.as_deref(),
                 v.thinking_level.as_deref(),
-                v.posture,
+                &v.permission,
                 &prompt,
                 v.cwd.as_deref(),
                 vendor_session_id.as_deref(),
@@ -7509,6 +7772,7 @@ fn record_for_target<S: AgentRegistry>(
         cwd: None,
         context_window: None,
         posture: fl_core::permissions::Posture::Auto,
+        launch_permission: None,
         hydration_dispatched: false,
         hydration_status: crate::lifecycle::HydrationStatus::Unconfirmed,
         hydration_generation: None,
@@ -9259,12 +9523,9 @@ where
         if record.hosted && vendor_has_runtime(&record.vendor) && env.spawn_runtime {
             env.runtime.preflight_spawn(&record.session_id)?;
         }
-        fl_wire::vendor_adapter::launch_permissions_with_auto_approval(
-            &record.vendor,
-            record.posture,
-            env.auto_approval_for(&record.vendor),
-        )
-        .map_err(|why| invalid_field("posture", &why))?;
+        let permission = record.launch_permission();
+        compile_launch_for(env, &record.vendor, &permission)
+            .map_err(|why| invalid_field(permission_field(&permission), &why))?;
         Ok(config_home)
     })();
     let config_home = match preparation {
@@ -9367,7 +9628,7 @@ where
         let model = record.model.clone();
         let thinking = record.thinking_level.clone();
         let ctx_win = record.context_window;
-        let posture = record.posture;
+        let permission = record.launch_permission();
         let cwd = record.cwd.clone();
         resume_decision = Some(evaluate_claude_resume_eligibility(
             store,
@@ -9377,7 +9638,7 @@ where
             model.as_deref(),
             thinking.as_deref(),
             ctx_win,
-            posture,
+            &permission,
             cwd.as_deref(),
         )?);
     }
@@ -9444,7 +9705,7 @@ where
                 &record.persona,
                 record.model.as_deref(),
                 record.thinking_level.as_deref(),
-                record.posture,
+                &record.launch_permission(),
                 &prompt,
                 record.cwd.as_deref(),
                 record.vendor_session_id.as_deref(),
@@ -9471,7 +9732,7 @@ where
                     &record.persona,
                     record.model.as_deref(),
                     record.thinking_level.as_deref(),
-                    record.posture,
+                    &record.launch_permission(),
                     &prompt,
                     record.cwd.as_deref(),
                     record.vendor_session_id.as_deref(),
@@ -9696,7 +9957,7 @@ where
                 &record.persona,
                 record.model.as_deref(),
                 record.thinking_level.as_deref(),
-                record.posture,
+                &record.launch_permission(),
                 &prompt,
                 record.cwd.as_deref(),
                 record.vendor_session_id.as_deref(),
@@ -10673,6 +10934,9 @@ impl RemodelPlan {
             // A window is chosen for one vendor and model: a remodel starts without one.
             context_window: None,
             posture: self.to.posture,
+            // The resolved permission, so the new record stores it as the old one did.
+            launch_permission: Some(self.to.permission.clone()),
+            ..SpinUpRequest::default()
         }
     }
 }
@@ -10908,6 +11172,18 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     let from_model = old.and_then(|r| r.model.clone());
     let from_thinking_level = old.and_then(|r| r.thinking_level.clone());
     let from_posture = old.map_or(fl_core::permissions::Posture::Auto, |r| r.posture);
+    // A session started with a permission preset or policy keeps it: the remodel compiles the
+    // stored permission for the new vendor, and a refusal fails the remodel before the old
+    // session is touched (never a silent fall back to the posture alone). The request's posture
+    // may only repeat it (`auto`, the absent value, keeps it).
+    let carried_permission = old.and_then(|r| r.launch_permission.clone());
+    if let Some(carried) = &carried_permission {
+        check_request_posture(
+            req.posture,
+            carried,
+            "agent's stored permission preset or policy",
+        )?;
+    }
     let resolved_cwd = if trimmed_opt(&req.cwd).is_some() {
         req.cwd.clone()
     } else {
@@ -10935,15 +11211,10 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
         cwd: resolved_cwd,
         context_window: None,
         posture: req.posture,
+        launch_permission: carried_permission,
+        ..SpinUpRequest::default()
     }
-    .validate()?;
-    to.permission_receipts = fl_wire::vendor_adapter::launch_permissions_with_auto_approval(
-        &to.vendor,
-        to.posture,
-        env.auto_approval_for(&to.vendor),
-    )
-    .map_err(|msg| LifecycleError::Invalid(format!("posture: {msg}")))?
-    .receipts;
+    .validate_with_permission(env)?;
     validate_catalog_role(store, &to.role)?;
     registered_role_prompt(
         store,
@@ -10962,12 +11233,11 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     // The restore puts back what was there: a session with no record was not hosted, and a
     // restore must not turn it into a managed one.
     let restore = if lookup_vendor(&from_vendor).is_some() {
-        fl_wire::vendor_adapter::launch_permissions_with_auto_approval(
-            &from_vendor,
-            from_posture,
-            env.auto_approval_for(&from_vendor),
-        )
-        .map_err(|why| {
+        let from_permission = old.map_or_else(
+            || fl_core::permissions::LaunchPermission::axes(from_posture),
+            HostedSessionRecord::launch_permission,
+        );
+        compile_launch_for(env, &from_vendor, &from_permission).map_err(|why| {
             LifecycleError::Invalid(format!(
                 "cannot build restore plan for `{}` on `{from_vendor}` with recorded posture `{from_posture}`: {why}",
                 target.session_id
@@ -10986,6 +11256,8 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
             // A restore must not fail on a window: it puts the session back as it can start.
             context_window: None,
             posture: from_posture,
+            launch_permission: old.and_then(|r| r.launch_permission.clone()),
+            ..SpinUpRequest::default()
         })
     } else {
         None
@@ -11640,6 +11912,9 @@ mod vendor_registry_tests;
 mod muse_launch_tests;
 
 #[cfg(test)]
+mod launch_permission_tests;
+
+#[cfg(test)]
 mod restore_source_tests;
 
 #[cfg(test)]
@@ -12150,6 +12425,7 @@ mod tests {
             log_hydration_warnings: true,
             lifecycle_fence: None,
             blocker_evidence: None,
+            vendor_catalogs: None,
             direct_version_receipts: None,
         }
     }
@@ -16690,6 +16966,7 @@ mod tests {
             model: None,
             thinking_level: None,
             posture: fl_core::permissions::Posture::Auto,
+            launch_permission: None,
             node_id: DEFAULT_NODE_ID.into(),
             hosted: true,
             status: status.into(),
@@ -18162,7 +18439,7 @@ mod tests {
             "ada",
             Some("opus[1m]"),
             None,
-            Posture::Ask,
+            &fl_core::permissions::LaunchPermission::axes(Posture::Ask),
             "Hydrate",
             None,
             None,
@@ -18212,7 +18489,7 @@ mod tests {
             "ada",
             None,
             None,
-            Posture::Auto,
+            &fl_core::permissions::LaunchPermission::axes(Posture::Auto),
             "Hydrate",
             None,
             None,
@@ -18353,7 +18630,16 @@ mod tests {
         let env = env(&home);
         let launch = |vendor: &str, posture: Posture, sid: Option<&str>| {
             launch_spec_for_with_session(
-                &env, vendor, "ada", None, None, posture, "Hydrate", None, sid, None,
+                &env,
+                vendor,
+                "ada",
+                None,
+                None,
+                &fl_core::permissions::LaunchPermission::axes(posture),
+                "Hydrate",
+                None,
+                sid,
+                None,
             )
         };
         let cli_refusal = LifecycleError::Invalid(
@@ -18539,7 +18825,7 @@ mod tests {
                 "ada",
                 None,
                 None,
-                Posture::Auto,
+                &fl_core::permissions::LaunchPermission::axes(Posture::Auto),
                 None,
                 &sid,
                 None,
@@ -19702,6 +19988,65 @@ mod tests {
         }
         std::fs::write(&path, content).unwrap();
         path
+    }
+
+    /// A Claude `--resume` launch carries the stored launch permission (#667): the restart
+    /// resumes with the same per-session `--settings` rules as the spin-up, once.
+    #[test]
+    fn claude_resume_launches_with_the_stored_permission() {
+        use fl_core::permissions::{
+            Capability, Effect, LaunchPermission, Pattern, PermissionPolicy, Posture,
+            SandboxChoice, UnenforcedDefaults,
+        };
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+        let mut policy = PermissionPolicy::new(Posture::AcceptEdits, SandboxChoice::VendorDefault)
+            .rule(Capability::NetworkWeb, Effect::Deny, None::<Pattern>);
+        policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        let mut request = req("ada", "assistant", "claude");
+        request.permission_policy = Some(policy.clone());
+        let spun = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+        let g1 = spun.hydration_generation.clone().unwrap();
+        let rec = find_hosted_session(&store, &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.launch_permission,
+            Some(LaunchPermission::Policy(policy))
+        );
+        let sid = rec.vendor_session_id.clone().unwrap();
+        let settings_of = |argv: &[String]| {
+            assert_eq!(
+                argv.iter().filter(|a| *a == "--settings").count(),
+                1,
+                "{argv:?}"
+            );
+            let i = argv.iter().position(|a| a == "--settings").unwrap();
+            argv[i + 1].clone()
+        };
+        let spun_settings = settings_of(&fake.launches.borrow()[0].1.clone().unwrap().argv);
+        assert!(spun_settings.contains("WebFetch"), "{spun_settings}");
+
+        assert!(record_hydration_ack(&store, "ada", true, Some(&g1), Some("claude:ada")).unwrap());
+        write_claude_transcript(home.path(), false, &sid, "claude-opus-5-5", 388_396, false);
+        fake.clear();
+        fake.launches.borrow_mut().clear();
+        restart_hosted_session(&store, &env, "claude:ada", "owner").unwrap();
+        let launches = fake.launches.borrow().clone();
+        assert_eq!(launches.len(), 1);
+        let argv = launches[0].1.clone().unwrap().argv;
+        assert!(
+            argv.windows(2).any(|w| w == ["--resume", &sid]),
+            "expected a resume: {argv:?}"
+        );
+        assert_eq!(settings_of(&argv), spun_settings);
+        assert_eq!(
+            argv.iter().filter(|a| *a == "--permission-mode").count(),
+            1,
+            "{argv:?}"
+        );
     }
 
     #[test]
@@ -21018,7 +21363,7 @@ mod tests {
             "ada",
             Some("claude-opus-5-5"),
             None,
-            fl_core::permissions::Posture::Auto,
+            &fl_core::permissions::LaunchPermission::axes(fl_core::permissions::Posture::Auto),
             None,
             &sid_ada,
             Some(&g_ada),

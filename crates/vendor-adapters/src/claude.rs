@@ -543,19 +543,13 @@ impl Launch for ClaudeHostAdapter {
         // Place `--remote-control` before `--permission-mode <mode>` so `--remote-control [name]`
         // in Commander.js is always followed by a `--` flag and never consumes a trailing
         // positional `<prompt>` when `model` and `thinking_effort` are both `None`.
-        let auto_approval = request
-            .auto_approval
-            .unwrap_or_else(|| fl_core::permissions::Vendor::Claude.default_auto_approval());
-        let perms = fl_core::permissions::compile_posture(
+        let permission_args = crate::host_permission_args(
             fl_core::permissions::Vendor::Claude,
-            &fl_core::permissions::VendorFacts::new(fl_core::permissions::Transport::Pty),
+            self.vendor_id(),
+            request.permission_args.as_deref(),
             request.posture,
-            auto_approval,
-        )
-        .map_err(|e| VendorAdapterError::PermissionRefused {
-            vendor: self.vendor_id().to_string(),
-            reason: format!("posture: {e}"),
-        })?;
+            request.auto_approval,
+        )?;
         let cfg =
             self.validate_config(request.model.as_deref(), request.thinking_effort.as_deref())?;
         let binary = self.resolve_binary(request.home_dir.as_deref());
@@ -563,7 +557,7 @@ impl Launch for ClaudeHostAdapter {
         if request.remote_control {
             argv.push("--remote-control".to_string());
         }
-        argv.extend(perms.launch_args);
+        argv.extend(permission_args.iter().cloned());
 
         if let Some(raw_sid) = request
             .binding
@@ -596,7 +590,7 @@ impl Launch for ClaudeHostAdapter {
             env: build_claude_launch_env(&request.persona, request.home_dir.as_deref()),
             cwd: request.cwd.clone(),
             remote_control: request.remote_control,
-            permission_args: Vec::new(),
+            permission_args,
         })
     }
 
@@ -604,19 +598,13 @@ impl Launch for ClaudeHostAdapter {
         &self,
         request: &AttachOrResumeRequest,
     ) -> Result<VendorLaunchPlan, VendorAdapterError> {
-        let auto_approval = request
-            .auto_approval
-            .unwrap_or_else(|| fl_core::permissions::Vendor::Claude.default_auto_approval());
-        let perms = fl_core::permissions::compile_posture(
+        let permission_args = crate::host_permission_args(
             fl_core::permissions::Vendor::Claude,
-            &fl_core::permissions::VendorFacts::new(fl_core::permissions::Transport::Pty),
+            self.vendor_id(),
+            request.permission_args.as_deref(),
             request.posture,
-            auto_approval,
-        )
-        .map_err(|e| VendorAdapterError::PermissionRefused {
-            vendor: self.vendor_id().to_string(),
-            reason: format!("posture: {e}"),
-        })?;
+            request.auto_approval,
+        )?;
         let session_id =
             validate_required_session_id(&request.vendor_session_id, "prepare_resume")?;
         let cfg =
@@ -626,7 +614,7 @@ impl Launch for ClaudeHostAdapter {
         if request.remote_control {
             argv.push("--remote-control".to_string());
         }
-        argv.extend(perms.launch_args);
+        argv.extend(permission_args.iter().cloned());
         argv.extend(["--resume".to_string(), session_id.to_string()]);
 
         if let Some(persona) = request.persona.as_deref()
@@ -649,7 +637,7 @@ impl Launch for ClaudeHostAdapter {
             env: build_claude_launch_env(persona, request.home_dir.as_deref()),
             cwd: request.cwd.clone(),
             remote_control: request.remote_control,
-            permission_args: Vec::new(),
+            permission_args,
         })
     }
 }
@@ -839,6 +827,7 @@ mod tests {
             remote_control: true,
             posture: fl_core::permissions::Posture::Auto,
             auto_approval: None,
+            permission_args: None,
         };
         let plan_minimal = adapter.prepare_launch(&req_minimal).unwrap();
         assert_eq!(
@@ -872,6 +861,7 @@ mod tests {
             remote_control: true,
             posture: fl_core::permissions::Posture::Auto,
             auto_approval: None,
+            permission_args: None,
         };
         let plan_bound = adapter.prepare_launch(&req_bound).unwrap();
         assert_eq!(
@@ -892,6 +882,59 @@ mod tests {
             ]
         );
         assert_eq!(plan_bound.cwd.as_deref(), Some(tmp.path()));
+    }
+
+    /// The caller's precompiled permission arguments take the place of the posture flags, once,
+    /// and the plan reports them; without them the plan reports the posture compile.
+    #[test]
+    fn precompiled_permission_args_are_used_as_they_are() {
+        let tmp = TempDir::new().unwrap();
+        let adapter = ClaudeHostAdapter::new();
+        let args: Vec<String> = [
+            "--permission-mode",
+            "acceptEdits",
+            "--settings",
+            r#"{"permissions":{"deny":["WebFetch"]}}"#,
+        ]
+        .map(String::from)
+        .to_vec();
+        let req = VendorLaunchRequest {
+            binding: sample_binding(),
+            persona: "ferris".into(),
+            model: None,
+            thinking_effort: None,
+            initial_prompt: "Hydrate".into(),
+            cwd: None,
+            home_dir: Some(tmp.path().to_path_buf()),
+            remote_control: true,
+            // A posture that would add a bypass flag: the precompiled arguments win.
+            posture: fl_core::permissions::Posture::Bypass,
+            auto_approval: None,
+            permission_args: Some(args.clone()),
+        };
+        let plan = adapter.prepare_launch(&req).unwrap();
+        let mut expected = vec!["--remote-control".to_string()];
+        expected.extend(args.iter().cloned());
+        expected.push("Hydrate".into());
+        assert_eq!(&plan.argv[1..], expected.as_slice());
+        assert_eq!(plan.permission_args, args);
+
+        let mut resume =
+            AttachOrResumeRequest::new(sample_binding(), "550e8400-e29b-41d4-a716-446655440000");
+        resume.posture = fl_core::permissions::Posture::Bypass;
+        resume.permission_args = Some(args.clone());
+        let plan = adapter.prepare_resume(&resume).unwrap();
+        assert!(plan.argv.windows(args.len()).any(|w| w == args.as_slice()));
+        assert!(!plan.argv.iter().any(|a| a == "bypassPermissions"));
+        assert_eq!(plan.permission_args, args);
+
+        let older = VendorLaunchRequest {
+            permission_args: None,
+            posture: fl_core::permissions::Posture::Auto,
+            ..req
+        };
+        let plan = adapter.prepare_launch(&older).unwrap();
+        assert_eq!(plan.permission_args, ["--permission-mode", "auto"]);
     }
 
     #[test]

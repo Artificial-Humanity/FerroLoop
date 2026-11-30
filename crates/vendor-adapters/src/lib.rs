@@ -50,6 +50,35 @@ use std::sync::Arc;
 use fl_core::vendor_adapter::{CatalogRegistry, valid_release_version};
 use fl_core::{VendorHostAdapterRegistry, VendorVersionRegistry};
 
+/// The permission arguments of a host launch or resume plan. The caller's precompiled
+/// arguments (`permission_args` of the request, from `compile_launch` of the agent's launch
+/// permission) are used as they are: the adapter adds no permission flag of its own, so the argv
+/// carries the permission exactly once. Without them (an older caller), the adapter compiles
+/// `posture` with `auto_approval` (the vendor's default when `None`), as before.
+pub(crate) fn host_permission_args(
+    vendor: fl_core::permissions::Vendor,
+    vendor_id: &str,
+    permission_args: Option<&[String]>,
+    posture: fl_core::permissions::Posture,
+    auto_approval: Option<fl_core::permissions::AutoApproval>,
+) -> Result<Vec<String>, fl_core::VendorAdapterError> {
+    if let Some(args) = permission_args {
+        return Ok(args.to_vec());
+    }
+    let auto_approval = auto_approval.unwrap_or_else(|| vendor.default_auto_approval());
+    fl_core::permissions::compile_posture(
+        vendor,
+        &fl_core::permissions::VendorFacts::new(fl_core::permissions::Transport::Pty),
+        posture,
+        auto_approval,
+    )
+    .map(|plan| plan.launch_args)
+    .map_err(|e| fl_core::VendorAdapterError::PermissionRefused {
+        vendor: vendor_id.to_string(),
+        reason: format!("posture: {e}"),
+    })
+}
+
 /// Build a [`VendorHostAdapterRegistry`] pre-populated with all concrete vendor host adapters
 /// implemented in this crate.
 pub fn default_vendor_host_adapter_registry() -> VendorHostAdapterRegistry {
@@ -130,6 +159,7 @@ mod host_registry_tests {
                 remote_control: false,
                 posture: Default::default(),
                 auto_approval: None,
+                permission_args: None,
             });
             assert_overridden(&vendor, "prepare_launch", &launch);
 

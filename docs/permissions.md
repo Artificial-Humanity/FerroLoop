@@ -241,14 +241,44 @@ sandbox change, is `respawn`. `requires_respawn` is true when a field the plan a
 `CompileRefusal` is one of: `InvalidPolicy`, `InvalidFacts`, `UnsupportedTransport`,
 `UnenforceableDeny`, `UnenforceableAsk`, `PostureNotEnforceable`, `SandboxConflict` (plan with
 sandbox off on Codex and Muse), `FsEnforcementRequired`, `UnenforcedRequest`,
-`InternalInvariant`. A refusal emits nothing.
+`InternalInvariant`, `NoPerSessionForm` (a launch only). A refusal emits nothing.
+
+## Launch
+
+A launch writes no file. `compile_launch` compiles a `LaunchPermission` (the posture axes, or a
+full policy) and turns each native file into per-session arguments: Claude settings become one
+`--settings <json>`, a Codex `config.toml` key becomes `-c key=value`. A file with no such form
+refuses the launch (`NoPerSessionForm`): a Codex execpolicy rules file (shell rules), and a Codex
+`mcp_servers.<server>.enabled` key, which aborts Codex at startup when the server is not
+defined. In a policy launch every rule field changes by `respawn` (no channel edits a running
+process's arguments), except the Codex shell rules.
+
+`POST /api/v1/sessions/spin-up` takes one of:
+
+* `posture` alone (or nothing): the posture axes, as before.
+* `permission_preset`: the id of a preset in the vendor's catalog (the Hub's cached catalog
+  answer, else the built-in one). An unknown id is a 400. A preset with `requires_confirmation`
+  also needs `confirm_permission_preset: true`.
+* `permission_policy`: a full canonical policy.
+
+Both a preset and a policy is a 400, and so is a `posture` other than `auto` that disagrees with
+the preset's or policy's posture. The Hub compiles the permission with its auto-approval setting
+for the vendor; a refusal is a 400 with the compiler's reason, before anything starts. The hosted
+record stores the resolved permission (`launch_permission`; absent for a posture alone, and in
+older records, which launch with their `posture`). A preset is stored as what it resolved to, so
+a later catalog change does not change a running agent. Restart, respawn, Claude `--resume` and
+remodel compile the stored permission; a remodel compiles it for the new vendor and fails, before
+the old session stops, when that vendor refuses it. A remodel `posture` may only repeat it.
+
+The Hub compiles once and hands the arguments to the launch tier (`permission_args`), which puts
+them where its permission flags go and adds none of its own.
 
 ## What this does not do
 
 * Live interception and remote resolution of approvals (spec section 3), the PTY bridge, and
   drift or sync-back from native files.
-* Wiring into the Hub: spin-up, the settings editor, the compile receipt in the UI, writing the
-  files, and applying a plan to a running session.
+* The settings editor, the compile receipt in the UI, and applying a plan to a running
+  session.
 * Reading a vendor's installed version, schema or settings; the caller supplies facts.
 * The open decisions D6 (Always Allow writes vendor-native rules) and D7 (Antigravity remote
   resolution).
