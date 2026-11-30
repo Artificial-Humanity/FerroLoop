@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HubApiClient } from "../api/client";
 import { parseVendorCatalogResponse } from "../api/vendors";
@@ -7,6 +7,7 @@ import {
   SpinUpAgentModal,
   spinUpDefaultPreset,
   spinUpPresetConfirmText,
+  spinUpPresetNeedsConfirmation,
   spinUpPresetsAdvancedOnly,
 } from "../components/SpinUpAgentModal";
 import type { SpinUpSessionRequest, SpinUpSessionResponse } from "../types/api";
@@ -15,6 +16,7 @@ import { TEST_PROJECTS } from "./fixtures/testAgents";
 import {
   chooseAdvanced,
   goldenCatalogJson,
+  launchVendors,
   previewedLaunchVendors,
   stubGoldenVendors,
   waitForSpinUpCatalog,
@@ -92,6 +94,7 @@ afterEach(() => {
 function dialog(
   isOpen: boolean,
   onSpinUp: (req: SpinUpSessionRequest) => Promise<SpinUpSessionResponse>,
+  apiClient?: HubApiClient,
 ) {
   return (
     <SpinUpAgentModal
@@ -100,6 +103,7 @@ function dialog(
       initialProject="ai-lab-amd"
       projects={TEST_PROJECTS}
       onSpinUp={onSpinUp}
+      apiClient={apiClient}
     />
   );
 }
@@ -542,5 +546,197 @@ describe("spin-up preset defaults (#635 slice E)", () => {
     await waitForSpinUpCatalog();
     expect(checkedOption()).toEqual(["spin-up-preset-option-a"]);
     expect(screen.queryByTestId("spin-up-preset-confirm")).toBeNull();
+  });
+});
+
+describe("spin-up preset confirmation, refreshes and submitting (#695 review)", () => {
+  const form = () => screen.getByTestId("spin-up-agent-modal").querySelector("form")!;
+  const confirmBox = () =>
+    screen.getByTestId("spin-up-preset-confirm-checkbox") as HTMLInputElement;
+
+  it("clears the confirmation when the user unticks the confirm box", async () => {
+    stubVendors();
+    const { onSpinUp } = renderDialog();
+    await waitForSpinUpCatalog();
+    fireEvent.click(radio("full"));
+    fireEvent.click(confirmBox());
+    expect(confirmBox()).toBeChecked();
+    expect(submit()).toBeEnabled();
+    fireEvent.click(confirmBox());
+    expect(confirmBox()).not.toBeChecked();
+    expect(submit()).toBeDisabled();
+    expect(submit()).toHaveAttribute("title", "Confirm the Full access preset to spin up with it.");
+    // A submit (Enter in a field) is refused too.
+    fireEvent.submit(form());
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Confirm the Full access preset to spin up with it.",
+    );
+    expect(onSpinUp).not.toHaveBeenCalled();
+    // Ticked again, it spins up confirmed.
+    fireEvent.click(confirmBox());
+    expect(permissionFields(await submitAndBody(onSpinUp))).toEqual({
+      permission_preset: "full",
+      confirm_permission_preset: true,
+    });
+  });
+
+  /** Presets that a hostile catalog serves without `requires_confirmation`. */
+  const HOSTILE = [
+    { ...FULL_ACCESS, id: "yolo", label: "Yolo", requires_confirmation: false, is_default: true },
+    preset("no-sandbox", { label: "No sandbox", posture: "ask", sandbox: "off", is_default: true }),
+    preset("bypass-boxed", { label: "Bypass boxed", posture: "bypass" }),
+  ];
+
+  it("asks for confirmation for bypass or sandbox off even without requires_confirmation", () => {
+    const parsed = parseVendorCatalogResponse(
+      goldenCatalogJson("claude", { permission_presets: [...HOSTILE, preset("a")] }),
+      "claude",
+    ).permission_presets;
+    expect(parsed.map(spinUpPresetNeedsConfirmation)).toEqual([true, true, true, false]);
+    expect(parsed.slice(0, 3).every((p) => !p.requires_confirmation)).toBe(true);
+    expect(spinUpDefaultPreset(parsed)?.id).toBe("a");
+    expect(spinUpDefaultPreset(parsed.slice(0, 3))).toBeNull();
+    expect(spinUpPresetsAdvancedOnly(parsed.slice(0, 3))).toBe(true);
+    expect(spinUpPresetsAdvancedOnly(parsed)).toBe(false);
+  });
+
+  it.each(["yolo", "no-sandbox", "bypass-boxed"])(
+    "never preselects the hostile preset %s and confirms it before sending it",
+    async (id) => {
+      stubVendors([...HOSTILE, preset("a")]);
+      const { onSpinUp } = renderDialog();
+      await waitForSpinUpCatalog();
+      expect(checkedOption()).toEqual(["spin-up-preset-option-a"]);
+      expect(screen.queryByTestId("spin-up-preset-confirm")).toBeNull();
+      fireEvent.click(radio(id));
+      expect(screen.getByTestId("spin-up-preset-confirm")).toBeInTheDocument();
+      expect(confirmBox()).not.toBeChecked();
+      expect(submit()).toBeDisabled();
+      fireEvent.submit(form());
+      expect(await screen.findByRole("alert")).toHaveTextContent("Confirm the");
+      expect(onSpinUp).not.toHaveBeenCalled();
+      fireEvent.click(confirmBox());
+      // The confirmation makes the request Owner-only at the Hub.
+      expect(permissionFields(await submitAndBody(onSpinUp))).toEqual({
+        permission_preset: id,
+        confirm_permission_preset: true,
+      });
+    },
+  );
+
+  it("offers only Advanced when every preset of a hostile catalog is bypass or sandbox off", async () => {
+    stubVendors(HOSTILE);
+    const { onSpinUp } = renderDialog();
+    await waitForSpinUpCatalog();
+    expect(screen.queryByTestId("spin-up-preset-group")).toBeNull();
+    expect(screen.getByTestId("spin-up-presets-advanced-only")).toBeInTheDocument();
+    expect(permissionFields(await submitAndBody(onSpinUp))).toEqual({ posture: "auto" });
+  });
+
+  it("offers only Advanced for a catalog with a duplicate preset id", async () => {
+    stubVendors([...CLAUDE_PRESETS, preset("read", { label: "Read again" })]);
+    const { onSpinUp } = renderDialog();
+    await waitForSpinUpCatalog();
+    expect(screen.queryByTestId("spin-up-preset-group")).toBeNull();
+    expect(screen.getByTestId("spin-up-presets-advanced-only")).toHaveTextContent(
+      "This vendor's catalog offers no permission presets.",
+    );
+    expect(permissionFields(await submitAndBody(onSpinUp))).toEqual({ posture: "auto" });
+  });
+
+  /**
+   * Render with a client of its own, let `choose` pick, then change the session token so the
+   * dialog loads the vendor list and catalogs again, now from `next()`; return the body sent.
+   */
+  async function spinUpAcrossRefresh(
+    stubs: ReturnType<typeof stubVendors>,
+    choose: () => void,
+    next: () => void,
+    inspect: () => void,
+  ): Promise<SpinUpSessionRequest> {
+    const client = new HubApiClient({ storageKey: "spin-up-presets-refresh-test" });
+    try {
+      const onSpinUp = spinUpSpy();
+      render(dialog(true, onSpinUp, client));
+      fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
+        target: { value: "fixture-persona" },
+      });
+      await waitForSpinUpCatalog();
+      choose();
+      const calls = stubs.catalog.mock.calls.length;
+      next();
+      act(() => client.setToken("another-principal"));
+      await waitFor(() => expect(stubs.catalog.mock.calls.length).toBeGreaterThan(calls));
+      await waitForSpinUpCatalog();
+      inspect();
+      return await submitAndBody(onSpinUp);
+    } finally {
+      // Unmounted first, so the token reset loads nothing into the dialog.
+      cleanup();
+      client.setToken(null);
+    }
+  }
+
+  it("falls back to the default when a refresh drops the chosen preset", async () => {
+    const stubs = stubVendors();
+    let claude = CLAUDE_PRESETS;
+    stubs.catalog.mockImplementation(async (id: string) =>
+      parseVendorCatalogResponse(catalogs(claude)[id as "claude" | "codex"], id),
+    );
+    const body = await spinUpAcrossRefresh(
+      stubs,
+      () => {
+        fireEvent.click(radio("read"));
+        expect(radio("read")).toBeChecked();
+      },
+      () => {
+        claude = CLAUDE_PRESETS.filter((p) => p.id !== "read");
+      },
+      () => {
+        expect(screen.queryByTestId("spin-up-preset-option-read")).toBeNull();
+        expect(checkedOption()).toEqual(["spin-up-preset-option-work"]);
+      },
+    );
+    // The catalog's default preset, not the posture alone.
+    expect(body.vendor).toBe("claude");
+    expect(permissionFields(body)).toEqual({ permission_preset: "work" });
+  });
+
+  it("starts at the new vendor's default when a vendor list refresh drops the chosen vendor", async () => {
+    // Both vendors offer `accept-edits`; only Claude's choice of it was made.
+    const stubs = stubVendors([...CLAUDE_PRESETS, preset("accept-edits")]);
+    const body = await spinUpAcrossRefresh(
+      stubs,
+      () => fireEvent.click(radio("accept-edits")),
+      () => stubs.vendors.mockImplementation(async () => launchVendors(["codex"])),
+      () => {
+        expect(screen.getByTestId("spin-up-vendor-select")).toHaveValue("codex");
+        expect(checkedOption()).toEqual(["spin-up-preset-option-work"]);
+      },
+    );
+    expect(body.vendor).toBe("codex");
+    expect(permissionFields(body)).toEqual({ permission_preset: "work" });
+  });
+
+  it("disables the preset radios and the confirm box while the spin-up runs", async () => {
+    stubVendors();
+    const onSpinUp = vi.fn(() => new Promise<SpinUpSessionResponse>(() => {}));
+    render(dialog(true, onSpinUp));
+    fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
+      target: { value: "fixture-persona" },
+    });
+    await waitForSpinUpCatalog();
+    fireEvent.click(radio("full"));
+    fireEvent.click(confirmBox());
+    const radios = within(screen.getByTestId("spin-up-preset-group")).getAllByRole("radio");
+    expect(radios.every((r) => !(r as HTMLInputElement).disabled)).toBe(true);
+    expect(confirmBox()).toBeEnabled();
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(radios).toHaveLength(5);
+    for (const r of within(screen.getByTestId("spin-up-preset-group")).getAllByRole("radio")) {
+      expect(r).toBeDisabled();
+    }
+    expect(confirmBox()).toBeDisabled();
   });
 });

@@ -185,23 +185,34 @@ export function catalogSourceNote(catalog: VendorCatalogResponse): string {
 export type SpinUpPermissionChoice = { kind: "preset"; id: string } | { kind: "advanced" };
 
 /**
+ * Whether the dialog asks the user to confirm this preset before it spins up with it, and then
+ * sends `confirm_permission_preset: true` (which only the Owner may send). That is a preset with
+ * `requires_confirmation`, and also, whatever that flag says, a preset with posture `bypass` or
+ * with the sandbox off: the dialog does not trust a catalog that leaves the flag off them.
+ */
+export function spinUpPresetNeedsConfirmation(preset: PermissionPreset): boolean {
+  return preset.requires_confirmation || preset.posture === "bypass" || preset.sandbox === "off";
+}
+
+/**
  * Whether the dialog offers only the Advanced controls for these catalog presets: when there is
- * no preset, or every preset needs confirmation (owner decision "Advanced only"). The Hub should
- * not serve such a list; the dialog applies the rule in case one does.
+ * no preset, or every preset needs confirmation (owner decision "Advanced only"). For the second
+ * case the Hub serves an empty list; the dialog applies the rule in case a list where every
+ * preset needs confirmation reaches it.
  */
 export function spinUpPresetsAdvancedOnly(presets: readonly PermissionPreset[]): boolean {
-  return presets.every((p) => p.requires_confirmation);
+  return presets.every(spinUpPresetNeedsConfirmation);
 }
 
 /**
  * The preset the dialog starts at: the catalog's default, else the first preset. Never a preset
- * that needs confirmation: when the default needs it, the first preset that does not. `null`
- * when every preset needs confirmation (or there is none).
+ * that needs confirmation (`spinUpPresetNeedsConfirmation`): when the default needs it, the
+ * first preset that does not. `null` when every preset needs confirmation (or there is none).
  */
 export function spinUpDefaultPreset(
   presets: readonly PermissionPreset[],
 ): PermissionPreset | null {
-  const open = presets.filter((p) => !p.requires_confirmation);
+  const open = presets.filter((p) => !spinUpPresetNeedsConfirmation(p));
   return open.find((p) => p.is_default) ?? open[0] ?? null;
 }
 
@@ -1072,9 +1083,11 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     chosenPermission?.kind === "preset"
       ? (presets.find((p) => p.id === chosenPermission.id) ?? null)
       : null;
+  const selectedPresetAsksConfirmation =
+    selectedPreset !== null && spinUpPresetNeedsConfirmation(selectedPreset);
   const presetNeedsConfirmation =
     selectedPreset !== null &&
-    selectedPreset.requires_confirmation &&
+    selectedPresetAsksConfirmation &&
     !(presetConfirmed?.vendor === vendor && presetConfirmed.id === selectedPreset.id);
   const choosePermission = (choice: SpinUpPermissionChoice) => {
     setPermissionChoice({ vendor, choice });
@@ -1291,7 +1304,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       ...(selectedPreset
         ? {
             permission_preset: selectedPreset.id,
-            ...(selectedPreset.requires_confirmation ? { confirm_permission_preset: true } : {}),
+            ...(selectedPresetAsksConfirmation ? { confirm_permission_preset: true } : {}),
           }
         : {}),
       // Advanced: never a policy built from missing rule sets: without them, the posture alone.
@@ -1946,7 +1959,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
               </div>
             )}
 
-            {selectedPreset?.requires_confirmation && (
+            {selectedPreset && selectedPresetAsksConfirmation && (
               <label
                 data-testid="spin-up-preset-confirm"
                 style={{
@@ -1967,11 +1980,15 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                   data-testid="spin-up-preset-confirm-checkbox"
                   checked={!presetNeedsConfirmation}
                   disabled={submitting}
-                  onChange={(e) =>
-                    setPresetConfirmed(
-                      e.target.checked ? { vendor, id: selectedPreset.id } : null,
-                    )
-                  }
+                  onChange={(e) => {
+                    // Unticked, the confirmation is gone: the dialog cannot spin up again
+                    // until the user ticks it once more.
+                    if (e.target.checked) {
+                      setPresetConfirmed({ vendor, id: selectedPreset.id });
+                    } else {
+                      setPresetConfirmed(null);
+                    }
+                  }}
                   style={{ marginTop: "2px" }}
                 />
                 <span>
@@ -1981,8 +1998,9 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
               </label>
             )}
 
-            {/* The preset's receipt is its catalog description, which the adapter derived from
-                the compiled plan. FerroDeck compiles nothing for a preset. */}
+            {/* The preset's receipt is its catalog description: the adapter's text for the
+                preset, which it derives from the compiled plan for the `auto` preset and adds
+                plan notes to for the others. FerroDeck compiles nothing for a preset. */}
             {selectedPreset && (
               <div
                 data-testid="spin-up-preset-receipt"

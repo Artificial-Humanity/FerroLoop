@@ -17,6 +17,10 @@
  *   or `null`: the vendor's default rules apply. A missing `unenforced_defaults` reads as
  *   `refuse`.
  *
+ * Two permission presets with one id leave `permission_presets` empty (fail closed): FerroDeck
+ * sends a preset by id, so it cannot tell which of the two the Hub would launch. The dialog then
+ * offers only its Advanced controls for that vendor.
+ *
  * The size limits of `VendorCatalog::validate` (ferrohost/contracts/src/catalog.rs) apply here
  * too: a catalog over a limit is malformed.
  */
@@ -258,13 +262,20 @@ function parsePermissionModes(c: Checker, raw: unknown): PermissionModeOption[] 
  * dropped preset can be the one with `is_default`, so the result can have no default preset.
  * Every other field is checked as strictly as a model's: a missing id or label, or a value of
  * the wrong type, is malformed.
+ *
+ * When two entries have the same id (kept or dropped), every preset is dropped: the result is
+ * empty. A preset is sent by id, so a duplicate id makes it unknown which entry the Hub launches.
  */
 function parsePermissionPresets(c: Checker, raw: unknown): PermissionPreset[] {
   const presets: PermissionPreset[] = [];
+  const ids = new Set<string>();
+  let duplicate = false;
   c.list(raw, "permission_presets", MAX_PERMISSION_PRESETS).forEach((entry, i) => {
     const at = `permission_presets[${i}]`;
     const p = c.object(entry, at);
     const id = c.bounded(c.id(p.id, `${at}.id`), `${at}.id`, MAX_ID_BYTES);
+    if (ids.has(id)) duplicate = true;
+    ids.add(id);
     const label = c.bounded(c.id(p.label, `${at}.label`), `${at}.label`, MAX_LABEL_BYTES);
     const description = optionalLabel(c, p.description, `${at}.description`);
     const posture = c.id(p.posture, `${at}.posture`);
@@ -297,7 +308,7 @@ function parsePermissionPresets(c: Checker, raw: unknown): PermissionPreset[] {
       });
     }
   });
-  return presets;
+  return duplicate ? [] : presets;
 }
 
 function parseCatalogError(c: Checker, raw: unknown): VendorCatalogError | null {
@@ -314,7 +325,7 @@ function parseCatalogError(c: Checker, raw: unknown): VendorCatalogError | null 
  * with `is_default` even when the Hub marked one. Consumers must then fall back to the first
  * mode, or to the vendor's own default when the list is empty. Likewise a permission preset with
  * an unknown posture, sandbox or rules value is dropped, so `permission_presets` can have no
- * default preset.
+ * default preset; and a list with a duplicate preset id is read as empty.
  *
  * `requested` is the canonical id that was asked for (see `canonicalVendorId`). When it is
  * given, a `vendor` that is not exactly that id is malformed: the Hub answers with the
