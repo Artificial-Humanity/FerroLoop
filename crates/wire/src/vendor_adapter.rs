@@ -1751,10 +1751,11 @@ mod tests {
     }
 
     /// #697: a Codex launch with `remote_control` is a `codex --remote unix://` client of the
-    /// shared app-server. The `workspace` preset's launch carries no `writable_roots` override
-    /// in either form; a policy that needs explicit writable roots is refused under `--remote`
-    /// and keeps its `-c …writable_roots=[…]` override on a local launch. The fact is set for
-    /// Codex only.
+    /// shared app-server. The `workspace` preset's hosted launch carries no `writable_roots`
+    /// override; its local launch passes the empty list, which clears any root from the user's
+    /// config file. A policy that needs explicit writable roots is refused under `--remote` and
+    /// keeps its `-c …writable_roots=[…]` override on a local launch. The fact is set for Codex
+    /// only.
     #[test]
     fn codex_remote_control_refuses_writable_roots_and_omits_the_empty_list() {
         use fl_core::permissions::{
@@ -1770,10 +1771,19 @@ mod tests {
             let args = compile_launch_permission("codex", &workspace, None, remote)
                 .unwrap()
                 .args;
-            assert!(
-                !args.iter().any(|a| a.contains("writable_roots")),
-                "{args:?}"
-            );
+            let roots: Vec<&String> = args
+                .iter()
+                .filter(|a| a.contains("writable_roots"))
+                .collect();
+            if remote {
+                assert!(roots.is_empty(), "{args:?}");
+            } else {
+                assert_eq!(
+                    roots,
+                    ["sandbox_workspace_write.writable_roots=[]"],
+                    "{args:?}"
+                );
+            }
             assert!(
                 args.iter()
                     .any(|a| a == "sandbox_workspace_write.network_access=true"),

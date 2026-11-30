@@ -751,10 +751,22 @@ Non-Unix remote launches refuse because this transport requires Unix sockets.
 A `--remote` client does not configure its own sandbox roots: Codex 0.172.0 refuses a
 `-c sandbox_workspace_write.writable_roots=…` override with `--remote` ("Configure additional
 workspace roots on the server."). The permission compile knows the launch form
-(`VendorFacts::remote_app_server`), so the Codex launch arguments never carry an empty
-`writable_roots` list, and a permission policy that needs an explicit writable root (an external
-write allow) is refused before launch (`NoPerSessionForm`, HTTP 400) rather than started as a
-session that exits at once. Add such a directory to the shared app-server's configuration. The
+(`VendorFacts::remote_app_server`). A hosted launch carries no `writable_roots` list, and a
+permission policy that needs an explicit writable root (an external write allow) is refused
+before launch (`NoPerSessionForm`, HTTP 400) rather than started as a session that exits at once.
+Add such a directory to the shared app-server's configuration. A local launch (remote control
+off) still passes `writable_roots=[]` when no root is allowed: Codex keeps the roots of the
+user's `config.toml` when the key is left out, and the empty list clears them.
+
+The shared app-server sets the extra writable roots of a hosted thread, and FerroLoop does not
+know them. In the `workspace-write` sandbox, writes inside those roots run without a prompt. So
+the receipt of the canonical external-write default is `unsupported` and listed as an ungated ask
+(disclosed; the launch goes ahead), and the Codex `workspace` preset text says "On hosted Codex
+the shared app-server sets the extra writable folders." A policy with an explicit external-write
+deny or ask is refused before launch (`UnenforceableDeny` or `UnenforceableAsk`, HTTP 400),
+because it cannot hold inside the server's roots. The `read-only` sandbox writes nowhere and is
+not affected. The catalog compiles Codex as a hosted launch, the Hub's default; see
+[permissions.md](permissions.md#launch) for the local and hosted arguments. The
 `network_access` override of "Work in the project" is still passed (#697), and the launch does
 not fail on it, but the shared app-server runs the sandbox and it is not yet verified that the
 server applies this network setting. The receipt line stays `Exact`, so the open network is

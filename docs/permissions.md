@@ -209,8 +209,11 @@ Notes on what degrades:
   root, and falls back to the default protected-path deny; an ask on an external read likewise
   withdraws the read allows; an ask on workspace reads is refused.
 * **Codex.** Extra writable directories are explicit `writable_roots`, and only for a pattern
-  that is exactly a directory subtree under the workspace-write sandbox. With no such root the
-  key is left out (an empty list is the Codex default). A narrower workspace
+  that is exactly a directory subtree under the workspace-write sandbox. With no such root a
+  local launch still writes `writable_roots = []`: Codex 0.172.0 keeps the roots of the user's
+  `config.toml` when the key is left out, and an explicit empty list clears them. A hosted launch
+  (`remote_app_server`) leaves the key out, and the shared app-server sets the extra writable
+  roots (see [Launch](#launch)). A narrower workspace
   write rule never widens the sandbox: a scoped write deny selects `read-only`. A coarse grant
   never satisfies a narrower policy. Shell rules are argv prefixes only; a string glob loses its
   wildcard part (stricter) or is not granted; only plain tokens become pattern elements, and a
@@ -315,6 +318,32 @@ Hub sets `remote_app_server` for a Codex launch exactly when it launches with re
 (`FL_WIRE_REMOTE_CONTROL`, on by default), the switch that makes both launch tiers add
 `--remote unix://`. In a policy launch every rule field changes by `respawn` (no channel edits a running
 process's arguments), except the Codex shell rules.
+
+Writable roots on Codex, local and hosted (#697):
+
+| Launch | `writable_roots` argument | Extra writable roots in effect |
+| --- | --- | --- |
+| Local (`remote_app_server` false) | `-c sandbox_workspace_write.writable_roots=[...]`, the empty list when no root is allowed | Exactly the compiled list; the empty list clears the roots of the user's config file |
+| Hosted (`remote_app_server` true) | None; an explicit root refuses the launch (`NoPerSessionForm`) | The shared app-server's own roots, which FerroLoop does not know |
+
+On a hosted launch in the `workspace-write` sandbox, external writes are therefore not fully
+enforced: writes inside the server's roots run without a prompt. The compiler reports this:
+
+* The canonical external-write default (`ask fs_write_external`, a policy that names no
+  external-write rule, such as "Work in the project") gets an `unsupported` receipt line that says
+  the server sets the roots, and `plan.unenforced` lists it as an ungated ask. The launch goes
+  ahead, disclosed. The catalog text of the Codex `workspace` preset says "On hosted Codex the
+  shared app-server sets the extra writable folders."
+* An explicit external-write deny or ask is refused before spawn (`UnenforceableDeny` or
+  `UnenforceableAsk`), with a reason that names the server-set roots: FerroLoop cannot see or
+  exclude them, so the rule would not hold inside them.
+* The `read-only` sandbox (`plan`, or a policy that a workspace-write restriction tightens to
+  read-only) writes nowhere, so the server's roots do not apply and nothing changes. The client
+  sends its sandbox mode with the thread start (Codex 0.172.0 `thread_start_params`), and only the
+  workspace roots are left to the server.
+
+A hosted Codex restart starts a fresh thread, so this covers every hosted Codex launch;
+FerroLoop's thread resume is Claude-only today.
 
 `POST /api/v1/sessions/spin-up` takes one of:
 

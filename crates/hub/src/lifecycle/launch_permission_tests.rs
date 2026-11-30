@@ -224,7 +224,9 @@ fn shell_deny_policy() -> PermissionPolicy {
 #[test]
 fn every_catalog_preset_spawns_its_catalog_compile() {
     let fx = Fixture::new();
-    for host_tier in [false, true] {
+    // Both launch forms (#697): a local Codex process and a hosted `--remote` client.
+    for (hosted, host_tier) in [(false, false), (false, true), (true, false), (true, true)] {
+        let _remote = super::TestRemoteControl::set(hosted);
         let _registries = Registries::install(host_tier);
         let probe = FakeRuntime::default();
         let vendors = launchable_catalog_vendors(&probe.env(fx.home.path()));
@@ -236,7 +238,10 @@ fn every_catalog_preset_spawns_its_catalog_compile() {
             let presets = catalog_presets(vendor);
             assert!(!presets.is_empty(), "{vendor} offers no preset");
             for preset in presets {
-                let what = format!("{vendor} {} (host tier {host_tier})", preset.id);
+                let what = format!(
+                    "{vendor} {} (hosted {hosted}, host tier {host_tier})",
+                    preset.id
+                );
                 let store = MemStore::default();
                 let fake = FakeRuntime::default();
                 let env = fake.env(fx.home.path());
@@ -270,17 +275,30 @@ fn every_catalog_preset_spawns_its_catalog_compile() {
                 assert!(catalog.plan.config_files.is_empty(), "{what}");
                 assert_carries_once(&argv, catalog.args(), &what);
                 // #697: a hosted Codex launch is a `--remote` client of the shared app-server,
-                // which refuses any `writable_roots` override, so no preset may carry one.
+                // which refuses any `writable_roots` override, so no hosted preset carries one;
+                // a local launch of a workspace-write preset passes the empty list, which clears
+                // any root from the user's config file.
                 if vendor == "codex" {
                     assert_eq!(
                         argv.windows(2).any(|w| w == ["--remote", "unix://"]),
-                        super::remote_control_enabled(),
+                        hosted,
                         "{what}: {argv:?}"
                     );
-                    assert!(
-                        !argv.iter().any(|a| a.contains("writable_roots")),
-                        "{what}: {argv:?}"
-                    );
+                    let roots: Vec<&String> = argv
+                        .iter()
+                        .filter(|a| a.contains("writable_roots"))
+                        .collect();
+                    // Of the Codex presets only `workspace` selects the workspace-write sandbox
+                    // and writes a `[sandbox_workspace_write]` table.
+                    if hosted || preset.id != "workspace" {
+                        assert!(roots.is_empty(), "{what}: {argv:?}");
+                    } else {
+                        assert_eq!(
+                            roots,
+                            ["sandbox_workspace_write.writable_roots=[]"],
+                            "{what}: {argv:?}"
+                        );
+                    }
                 }
                 assert_eq!(out.posture, preset.posture, "{what}");
                 let receipts: Vec<fl_wire::vendor_adapter::PermissionReceipt> = catalog
@@ -306,7 +324,7 @@ fn every_catalog_preset_spawns_its_catalog_compile() {
         }
         assert!(
             checked >= 10,
-            "host tier {host_tier}: only {checked} presets"
+            "hosted {hosted}, host tier {host_tier}: only {checked} presets"
         );
     }
 }

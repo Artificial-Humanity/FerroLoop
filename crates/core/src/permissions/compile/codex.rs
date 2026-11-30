@@ -54,6 +54,14 @@ fn rule_line(tokens: &[String], decision: &str) -> String {
     )
 }
 
+/// The receipt note of the canonical external-write default on a hosted Codex launch
+/// ([`crate::permissions::VendorFacts::remote_app_server`]) in the workspace-write sandbox. The
+/// shared app-server sets the thread's extra writable roots (Codex 0.172.0 sends no workspace
+/// roots from a `--remote` client), and FerroLoop does not know them, so the default is not
+/// enforced: writes inside those roots run without a prompt (#697). The catalog keys its hosted
+/// Codex sentence off this note.
+pub const CODEX_HOSTED_WRITABLE_ROOTS_NOTE: &str = "hosted Codex: the shared app-server sets the extra writable roots, which FerroLoop does not know; writes inside them are not gated, writes elsewhere outside the workspace escalate to a prompt";
+
 pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     let vendor = cx.vendor;
     let posture = cx.policy.posture;
@@ -160,6 +168,10 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
         }
     }
 
+    // Hosted Codex (#697): a `--remote` client of the shared app-server sends no workspace roots;
+    // the server sets the extra writable roots of a workspace-write thread, and FerroLoop does
+    // not know them. The read-only sandbox writes nowhere, so only workspace-write is affected.
+    let hosted_roots = cx.facts.remote_app_server && mode == Mode::WorkspaceWrite;
     // `workspace-write` keeps `/tmp` and `$TMPDIR` writable by default; an external write
     // restriction (deny or ask) would be silently open there unless both are excluded.
     let exclude_tmp = mode == Mode::WorkspaceWrite
@@ -210,6 +222,8 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                 Capability::NetworkWeb => cx.default_line(cap, surface,
                     vec!["network off".to_owned()], ReceiptClass::StricterDowngrade,
                     "the sandbox network is off (and enabled only by an allow): an ask becomes blocked, escalation prompts"),
+                Capability::FsWriteExternal if hosted_roots => cx.default_line(cap, surface, vec![],
+                    ReceiptClass::Unsupported, CODEX_HOSTED_WRITABLE_ROOTS_NOTE),
                 Capability::FsReadExternal | Capability::FsWriteExternal | Capability::FsWriteWorkspace => {
                     let c = if mode == Mode::DangerFullAccess { ReceiptClass::Unsupported } else { ReceiptClass::Exact };
                     cx.default_line(cap, surface, vec![], c,
@@ -348,6 +362,16 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                                 CompileRefusal::UnenforceableAsk { vendor, rule: r.describe(), reason: "sandbox off writes anywhere".into() }
                             });
                         }
+                        // Hosted Codex (#697): the shared app-server's extra writable roots are
+                        // unknown here, so a deny or ask could be open inside them: fail closed.
+                        Effect::Deny | Effect::Ask if hosted_roots => {
+                            let reason = "hosted Codex (a `--remote` client of the shared app-server): the server sets the extra writable roots, which FerroLoop cannot see or exclude, so writes inside them would run unchecked";
+                            return Err(if r.effect == Effect::Deny {
+                                cx.refuse_deny(r, reason)
+                            } else {
+                                CompileRefusal::UnenforceableAsk { vendor, rule: r.describe(), reason: reason.into() }
+                            });
+                        }
                         Effect::Deny => cx.push(sub, Origin::Rule, Some(Effect::Deny), r.describe(), tmp_native(exclude_tmp), ReceiptClass::Exact, surface,
                             "writes outside the workspace and the writable roots are blocked by the sandbox; /tmp and $TMPDIR are excluded from the default writable set"),
                         Effect::Ask => cx.push(sub, Origin::Rule, Some(Effect::Ask), r.describe(), tmp_native(exclude_tmp), ReceiptClass::StricterDowngrade, surface,
@@ -385,6 +409,17 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                                 "explicit writable root (absolute)");
                         }
                     }
+                    }
+                    // Hosted Codex (#697): with only allows named, the rest of the external paths
+                    // fall to the canonical ask, which the server's unknown roots leave ungated.
+                    if hosted_roots && !restricted {
+                        cx.default_line(
+                            cap,
+                            surface,
+                            vec![],
+                            ReceiptClass::Unsupported,
+                            CODEX_HOSTED_WRITABLE_ROOTS_NOTE,
+                        );
                     }
                 }
                 Capability::ShellExec => {
@@ -703,9 +738,12 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
         roots.dedup();
         toml.push_str("\n[sandbox_workspace_write]\n");
         toml.push_str(&format!("network_access = {net_access}\n"));
-        // An empty list is Codex's default, so it is left out: it adds nothing, and Codex
-        // refuses any `writable_roots` override from a `--remote` client (#697).
-        if !roots.is_empty() {
+        // A local launch always writes the list: an explicit empty list clears roots from the
+        // user's config file, while an omitted key keeps them. A hosted (`--remote`) launch omits
+        // an empty list: Codex refuses any `writable_roots` override there, and the server sets
+        // the roots (#697). A nonempty list on a hosted launch is still written, so
+        // `compile_launch` refuses it before spawn.
+        if !roots.is_empty() || !cx.facts.remote_app_server {
             let r: Vec<String> = roots.iter().map(|r| q(r)).collect();
             toml.push_str(&format!("writable_roots = [{}]\n", r.join(", ")));
         }

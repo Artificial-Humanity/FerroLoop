@@ -12,9 +12,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fl_core::permissions::{
-    AutoApproval, Capability, CompileRefusal, CompiledPlan, Effect, Origin, PermissionPolicy,
-    Posture, Preset as RulePreset, PresetPolicy, ReceiptClass, ReceiptSubject, SandboxChoice,
-    Transport, UnenforcedDefaults, Vendor, VendorFacts, compile, compile_axes, compile_posture,
+    AutoApproval, CODEX_HOSTED_WRITABLE_ROOTS_NOTE, Capability, CompileRefusal, CompiledPlan,
+    Effect, Origin, PermissionPolicy, Posture, Preset as RulePreset, PresetPolicy, ReceiptClass,
+    ReceiptSubject, SandboxChoice, Transport, UnenforcedDefaults, Vendor, VendorFacts, compile,
+    compile_axes, compile_posture,
 };
 use fl_core::vendor_adapter::{
     CatalogContext, CatalogSource, EffortOption, MAX_JSON_SAFE_INTEGER, PermissionModeOption,
@@ -45,7 +46,7 @@ const POSTURES_IN_DISPLAY_ORDER: [Posture; 5] = [
 /// proven facts and the vendor's default automatic approval), so the list never offers a posture
 /// that a launch then refuses. Pure: no I/O.
 pub(crate) fn permission_modes_for(vendor: Vendor) -> Vec<PermissionModeOption> {
-    let facts = VendorFacts::new(Transport::Pty);
+    let facts = catalog_facts(vendor);
     POSTURES_IN_DISPLAY_ORDER
         .into_iter()
         .filter(|&posture| {
@@ -56,6 +57,17 @@ pub(crate) fn permission_modes_for(vendor: Vendor) -> Vec<PermissionModeOption> 
             is_default: posture == Posture::default(),
         })
         .collect()
+}
+
+/// The facts every catalog compile uses: a PTY transport and nothing proven, and for Codex a
+/// hosted launch ([`VendorFacts::remote_app_server`]): a `codex --remote unix://` client of the
+/// shared app-server, the Hub's normal launch form (remote control is on unless
+/// `FL_WIRE_REMOTE_CONTROL` turns it off). The catalog has no view of that switch, so the Codex
+/// texts describe the hosted launch, and its hosted-only sentences say "hosted" (#697). The
+/// launch argv differs between the two forms only by the empty `writable_roots` list; the
+/// posture list and the unenforced-defaults choice are the same.
+pub(crate) fn catalog_facts(vendor: Vendor) -> VendorFacts {
+    VendorFacts::new(Transport::Pty).with_remote_app_server(vendor == Vendor::Codex)
 }
 
 /// Display labels for the effort ids that vendors share (owner choice A, 2026-11-29). An id not
@@ -208,8 +220,7 @@ const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network
 /// ([`SERVER_NETWORK_FORM`]). A hosted Codex seat is a `--remote` client of the shared
 /// app-server, which runs the sandbox, and it is not yet runtime-proven that the server applies
 /// the key (#697). The open network is still disclosed (the safe side); the sentence only drops
-/// the certainty. It is short because the Codex `workspace` description is near the
-/// 256-byte catalog limit.
+/// the certainty.
 const SERVER_NETWORK_SENTENCE: &str = " Commands can reach any host (hosted: unproven).";
 
 /// The native form of a web allow that a hosted Codex seat passes to the shared app-server
@@ -354,8 +365,8 @@ fn presets_from(
     presets
 }
 
-/// The plan a launch of `posture`, `sandbox` and `rules` would compile for `vendor`, with a PTY
-/// transport, no proven facts and the vendor's default automatic approval, and the
+/// The plan a launch of `posture`, `sandbox` and `rules` would compile for `vendor`, with the
+/// catalog facts ([`catalog_facts`]) and the vendor's default automatic approval, and the
 /// unenforced-defaults choice that the plan needs.
 ///
 /// With a rule set the full permission compiler ([`compile`]) runs on the rule set's rules under
@@ -371,7 +382,7 @@ fn compile_preset(
     sandbox: SandboxChoice,
     rules: Option<RulePreset>,
 ) -> Result<(CompiledPlan, UnenforcedDefaults), CompileRefusal> {
-    let facts = VendorFacts::new(Transport::Pty);
+    let facts = catalog_facts(vendor);
     let auto_approval = vendor.default_auto_approval();
     let Some(rules) = rules else {
         return compile_axes(vendor, &facts, posture, sandbox, auto_approval)
@@ -457,6 +468,31 @@ fn ungated_ask_note(capability: Capability) -> &'static str {
         Capability::NetworkWeb => "This vendor does not ask before web access.",
         Capability::McpToolCall => "This vendor does not ask before MCP tool calls.",
     }
+}
+
+/// The sentence a preset's description gains, instead of [`ungated_ask_note`], for an
+/// external-write ask that a hosted Codex plan leaves ungated because the shared app-server sets
+/// the extra writable roots ([`CODEX_HOSTED_WRITABLE_ROOTS_NOTE`], #697). Codex still asks before
+/// writes outside the workspace and those roots, so the generic sentence would overstate it.
+const HOSTED_CODEX_ROOTS_SENTENCE: &str =
+    "On hosted Codex the shared app-server sets the extra writable folders.";
+
+/// The sentence for each ask that `plan` leaves ungated ([`ungated_asks`]): the
+/// [`HOSTED_CODEX_ROOTS_SENTENCE`] for an external-write default whose receipt line carries
+/// [`CODEX_HOSTED_WRITABLE_ROOTS_NOTE`], else [`ungated_ask_note`].
+fn ungated_ask_notes(plan: &CompiledPlan) -> impl Iterator<Item = &'static str> + '_ {
+    let hosted_roots = plan.receipts.iter().any(|line| {
+        line.subject == ReceiptSubject::Capability(Capability::FsWriteExternal)
+            && line.class == ReceiptClass::Unsupported
+            && line.note == CODEX_HOSTED_WRITABLE_ROOTS_NOTE
+    });
+    ungated_asks(plan).map(move |capability| {
+        if hosted_roots && capability == Capability::FsWriteExternal {
+            HOSTED_CODEX_ROOTS_SENTENCE
+        } else {
+            ungated_ask_note(capability)
+        }
+    })
 }
 
 /// The capabilities whose rule allow `plan` does not grant (a receipt line for the allow is a
@@ -594,7 +630,7 @@ fn compiler_fit(
 /// The [`PresetFit`] of a preset compile: [`PresetFit::Refused`] when it was refused. Otherwise
 /// the description gains, in order, a fixed sentence for each acknowledged deny
 /// ([`unenforced_note`]), one for each rule allow the plan does not grant
-/// ([`ungranted_allow_note`]), one for each ask the vendor does not gate ([`ungated_ask_note`],
+/// ([`ungranted_allow_note`]), one for each ask the vendor does not gate ([`ungated_ask_notes`],
 /// whatever the acknowledgement), for an `ask` preset whose posture receipts are not all exact,
 /// that the vendor's own settings may let some actions run without asking, and, for a
 /// sandbox-off preset whose sandbox receipt is not exact, that the vendor's own sandbox can stay
@@ -618,7 +654,7 @@ fn fit_from(
             .into_iter()
             .map(ungranted_allow_note),
     );
-    notes.extend(ungated_asks(&plan).map(ungated_ask_note));
+    notes.extend(ungated_ask_notes(&plan));
     if posture == Posture::Ask && !axis_exact(&plan, ReceiptSubject::Posture) {
         notes.push(ASK_NOT_EXACT_NOTE);
     }
@@ -1948,27 +1984,29 @@ mod tests {
             catalog
                 .validate()
                 .unwrap_or_else(|e| panic!("{vendor:?}: {e}"));
-            let facts = VendorFacts::new(Transport::Pty);
-            for preset in &catalog.permission_presets {
-                let compiled = match preset.rules {
-                    Some(rules) => {
-                        let mut policy = rules
-                            .policy()
-                            .with_auto_approval(vendor.default_auto_approval());
-                        policy.posture = preset.posture;
-                        policy.sandbox = preset.sandbox;
-                        policy.unenforced_defaults = preset.unenforced_defaults;
-                        compile(vendor, &facts, &policy)
-                    }
-                    None => compile_axes(
-                        vendor,
-                        &facts,
-                        preset.posture,
-                        preset.sandbox,
-                        vendor.default_auto_approval(),
-                    ),
-                };
-                assert!(compiled.is_ok(), "{vendor:?} {}: {compiled:?}", preset.id);
+            // Both launch forms: the catalog's (hosted for Codex) and a local process.
+            for facts in [catalog_facts(vendor), VendorFacts::new(Transport::Pty)] {
+                for preset in &catalog.permission_presets {
+                    let compiled = match preset.rules {
+                        Some(rules) => {
+                            let mut policy = rules
+                                .policy()
+                                .with_auto_approval(vendor.default_auto_approval());
+                            policy.posture = preset.posture;
+                            policy.sandbox = preset.sandbox;
+                            policy.unenforced_defaults = preset.unenforced_defaults;
+                            compile(vendor, &facts, &policy)
+                        }
+                        None => compile_axes(
+                            vendor,
+                            &facts,
+                            preset.posture,
+                            preset.sandbox,
+                            vendor.default_auto_approval(),
+                        ),
+                    };
+                    assert!(compiled.is_ok(), "{vendor:?} {}: {compiled:?}", preset.id);
+                }
             }
         }
     }
@@ -1980,8 +2018,8 @@ mod tests {
     #[test]
     fn offered_presets_launch_with_per_session_arguments() {
         use fl_core::permissions::{LaunchPermission, compile_launch};
-        let facts = VendorFacts::new(Transport::Pty);
         for vendor in Vendor::ALL {
+            let facts = catalog_facts(vendor);
             for preset in default_presets(vendor) {
                 let (catalog, _) =
                     compile_preset(vendor, preset.posture, preset.sandbox, preset.rules)
@@ -2060,8 +2098,8 @@ mod tests {
     /// preset's only unenforced denies are canonical defaults, named in its description.
     #[test]
     fn compile_preset_acknowledges_only_when_refuse_is_refused() {
-        let facts = VendorFacts::new(Transport::Pty);
         for vendor in Vendor::ALL {
+            let facts = catalog_facts(vendor);
             for spec in &PRESETS {
                 let Ok((plan, choice)) =
                     compile_preset(vendor, spec.posture, spec.sandbox, spec.rules)
@@ -2253,7 +2291,9 @@ mod tests {
     }
 
     /// Every ask the vendor does not gate adds a fixed note, with or without the
-    /// acknowledgement, after the acknowledged-deny notes.
+    /// acknowledgement, after the acknowledged-deny notes. The catalog compiles Codex as a
+    /// hosted launch, so its external-write default is ungated and gets the hosted sentence
+    /// ([`HOSTED_CODEX_ROOTS_SENTENCE`], #697), not the generic one.
     #[test]
     fn ungated_asks_add_a_note_whatever_the_acknowledgement() {
         let (canonical, _, _) = plan_with_a_named_unenforced_deny();
@@ -2269,12 +2309,43 @@ mod tests {
             notes(UnenforcedDefaults::Acknowledge),
             [
                 "This vendor cannot block writes to protected paths, such as .git.",
+                HOSTED_CODEX_ROOTS_SENTENCE,
                 "This vendor does not ask before MCP tool calls."
             ]
         );
         assert_eq!(
             notes(UnenforcedDefaults::Refuse),
+            [
+                HOSTED_CODEX_ROOTS_SENTENCE,
+                "This vendor does not ask before MCP tool calls."
+            ]
+        );
+        // A local Codex plan enforces the external-write default: no sentence for it.
+        let mut local = canonical.clone();
+        local
+            .unenforced
+            .retain(|item| item.capability != Capability::FsWriteExternal);
+        for line in &mut local.receipts {
+            if line.note == CODEX_HOSTED_WRITABLE_ROOTS_NOTE {
+                line.class = ReceiptClass::Exact;
+            }
+        }
+        assert_eq!(
+            ungated_ask_notes(&local).collect::<Vec<_>>(),
             ["This vendor does not ask before MCP tool calls."]
+        );
+        // The hosted sentence needs the hosted receipt line: an ungated external-write ask
+        // without it keeps the generic sentence.
+        let mut generic = canonical.clone();
+        generic
+            .receipts
+            .retain(|line| line.note != CODEX_HOSTED_WRITABLE_ROOTS_NOTE);
+        assert_eq!(
+            ungated_ask_notes(&generic).collect::<Vec<_>>(),
+            [
+                ungated_ask_note(Capability::FsWriteExternal),
+                "This vendor does not ask before MCP tool calls."
+            ]
         );
         assert_eq!(
             fit_from(

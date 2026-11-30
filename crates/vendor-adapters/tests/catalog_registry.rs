@@ -304,13 +304,24 @@ fn permission_presets_are_the_owner_presets_that_compile() {
     // Its web allow opens the sandbox network (`network_access=true`), so the text says that
     // commands can reach any host ("Open the network", owner decision 2026-11-29), and that
     // this is unproven on a hosted seat, where the shared app-server runs the sandbox (#697).
-    // Codex does not gate MCP tool calls, so every rule-set preset says so. The whole
-    // `workspace` text is pinned verbatim below, with its size under the catalog limit.
+    // The catalog compiles Codex as a hosted launch: the shared app-server sets the extra
+    // writable roots of the workspace-write sandbox, so `workspace` says so (#697); the
+    // read-only sandbox writes nowhere and full access has no sandbox, so neither does. Codex
+    // does not gate MCP tool calls, so every rule-set preset says so. The whole `workspace`
+    // text is pinned verbatim below, with its size under the catalog description limit.
+    let hosted_workspace = with_protected_gap(codex_workspace());
+    let hosted_workspace = PresetRow {
+        description: format!(
+            "{} On hosted Codex the shared app-server sets the extra writable folders.",
+            hosted_workspace.description
+        ),
+        ..hosted_workspace
+    };
     assert_eq!(
         presets("codex"),
         [
             with_mcp_ungated(read_only()),
-            with_mcp_ungated(with_protected_gap(codex_workspace())),
+            with_mcp_ungated(hosted_workspace),
             full_access(false)
         ]
     );
@@ -324,9 +335,12 @@ fn permission_presets_are_the_owner_presets_that_compile() {
         codex_workspace,
         "Makes changes in the project and can use the web; an automatic reviewer approves each \
          action. Commands can reach any host (hosted: unproven). This vendor cannot block writes \
-         to protected paths, such as .git. This vendor does not ask before MCP tool calls."
+         to protected paths, such as .git. On hosted Codex the shared app-server sets the extra \
+         writable folders. This vendor does not ask before MCP tool calls."
     );
-    assert!(codex_workspace.len() <= fl_core::vendor_adapter::MAX_LABEL_BYTES);
+    // Over the 256-byte label limit, under the 512-byte description limit.
+    assert!(codex_workspace.len() > fl_core::vendor_adapter::MAX_LABEL_BYTES);
+    assert!(codex_workspace.len() <= fl_core::vendor_adapter::MAX_DESCRIPTION_BYTES);
     // No `plan` posture. The `workspace` rule set has the same gap as on Codex. Without a
     // verified workspace profile Muse does not grant the workspace-write allow, so `workspace`
     // does not claim changes; its base text says the vendor's settings decide. Its web allow

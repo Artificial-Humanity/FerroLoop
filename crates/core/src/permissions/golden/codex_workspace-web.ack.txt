@@ -9,6 +9,7 @@ workspace-write
 
 [sandbox_workspace_write]
 network_access = true
+writable_roots = []
 == receipts ==
 [Exact/SchemaDefined] Capability(FsReadWorkspace) Rule: allow fs_read_workspace ->  | the workspace is readable in every sandbox mode
 [Exact/SchemaDefined] Capability(FsReadExternal) Default: ask fs_read_external (canonical default) ->  | the sandbox scope applies; leaving it needs an escalation prompt
