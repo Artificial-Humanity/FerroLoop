@@ -204,8 +204,9 @@ fn a_peer_needs_the_owner_for_a_permission_past_the_unconfirmed_presets() {
 }
 
 /// A Peer keeps every catalog preset that needs no confirmation, including the Codex and Muse
-/// workspace presets that acknowledge unenforced defaults through their catalog entry, and a
-/// policy with none of the gated choices.
+/// workspace presets that acknowledge unenforced defaults through their catalog entry, the
+/// adapter-tailored presets of Codex and Antigravity (resolved from the catalog like any other),
+/// and a policy with none of the gated choices.
 #[test]
 fn a_peer_launches_the_unconfirmed_presets_and_a_plain_policy() {
     let _catalogs = Catalogs::install();
@@ -213,7 +214,8 @@ fn a_peer_launches_the_unconfirmed_presets_and_a_plain_policy() {
     let state = hub(&tmp);
     let mut launched = 0;
     let mut acknowledged = Vec::new();
-    for vendor in ["claude", "codex", "muse"] {
+    let mut ids = Vec::new();
+    for vendor in ["claude", "codex", "muse", "antigravity"] {
         for (i, preset) in presets(vendor)
             .into_iter()
             .filter(|p| !p.requires_confirmation)
@@ -242,10 +244,18 @@ fn a_peer_launches_the_unconfirmed_presets_and_a_plain_policy() {
             if preset.unenforced_defaults == fl_core::permissions::UnenforcedDefaults::Acknowledge {
                 acknowledged.push(format!("{vendor} {}", preset.id));
             }
+            ids.push(preset.id.clone());
             launched += 1;
         }
     }
     assert!(launched >= 6, "only {launched} presets");
+    for tailored in [
+        "codex-accept-edits",
+        "antigravity-plan-first",
+        "antigravity-accept-edits",
+    ] {
+        assert!(ids.iter().any(|id| id == tailored), "{tailored}: {ids:?}");
+    }
     for vendor in ["codex", "muse"] {
         assert!(
             acknowledged.iter().any(|a| a.starts_with(vendor)),
