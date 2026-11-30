@@ -365,7 +365,7 @@ gets a 403, as for a chosen `context_window`, when the request has
 or a plain `posture: bypass` with no preset or policy (#684). A Peer keeps every other catalog
 preset (including a Codex or Muse workspace preset that acknowledges unenforced defaults in its
 catalog entry), any other policy and any other plain posture. A remodel or balance switch takes
-no permission from its request: it compiles the stored one. Remodel is Owner-only; a balance
+no permission from its request: it uses the stored one. Remodel is Owner-only; a balance
 switch, which a Peer may run with an Owner warrant, is not refused for an agent whose stored
 permission is `bypass`. The Hub compiles the permission with its auto-approval setting
 for the vendor; a refusal is a 400 with the compiler's reason, before anything starts. The hosted
@@ -374,8 +374,8 @@ or policy, even one that resolves to a posture alone (the `ask` preset), so a re
 switch that omits the posture keeps it. It is absent for a request with a posture alone, and in
 older records, which launch with their `posture`. A preset is stored as what it resolved to, so
 a later catalog change does not change a running agent. Restart, respawn, Claude `--resume` and
-remodel compile the stored permission; a remodel compiles it for the new vendor and fails, before
-the old session stops, when that vendor refuses it. A remodel `posture` may only repeat it.
+a remodel to the same vendor compile the stored permission; a remodel to another vendor follows
+the preset by id or compiles the policy (see below). A remodel `posture` may only repeat it.
 
 The Hub compiles once and hands the arguments to the launch tier (`permission_args`), which puts
 them where its permission flags go and adds none of its own: no posture flag, and no Muse
@@ -383,6 +383,49 @@ them where its permission flags go and adds none of its own: no posture flag, an
 compiles that posture as before (Muse `auto` still turns its sandbox off). For Claude, the hosted
 update settings (`env.DISABLE_AUTOUPDATER`) merge into the permission's one `--settings`; a value
 that disagrees with them is a 400.
+
+### Remodel and balance switch to another vendor
+
+A preset follows the agent by its id. The record also stores the id of the catalog preset that
+the agent was spun up with (`permission_preset`). A remodel or balance switch to another vendor
+resolves the same id from the target vendor's catalog (the Hub's cached catalog answer, else the
+built-in one, as at spin-up) and launches with that preset. The target's own tailoring applies:
+a Claude or Grok agent spun up with `workspace` moves to Codex, Muse or Antigravity with that
+vendor's `workspace`, which acknowledges the protected-path deny that the vendor cannot enforce.
+The new record keeps the id and stores the target's resolved preset.
+
+When the target vendor's catalog has no preset with that id (for example `ask` on Codex), the
+remodel is refused (400) with an error that names the id and the target vendor, before the old
+session stops. The Hub never selects a different preset. A balance plan skips that switch
+(`not_remodelable`).
+
+A preset that needs confirmation on the target (`full-access`) follows only when the target
+preset defines the permission that the Owner confirmed at spin-up. When the Owner confirms a
+preset that needs confirmation, the record stores `permission_preset_confirmed: true` and the
+confirmed preset's definition (`confirmed_permission`: its `posture`, `sandbox`, `rules` and
+`unenforced_defaults`). The id alone authorizes nothing, because the same id can define a
+different permission on another vendor or in a later catalog. When the target preset's
+definition is not equal to the stored one, the remodel is refused (400) before the old session
+stops, with an error that names the id and the target vendor and says that its permissions
+differ from what the Owner confirmed. The built-in `full-access` (posture `bypass`, sandbox off,
+the vendor's default rules, unenforced defaults refused) is the same on every vendor, so it
+follows. Every move carries the definition from the original spin-up unchanged, so each move of
+a chain is compared with what the Owner confirmed, not with the previous vendor's preset.
+
+Only the Owner can send `confirm_permission_preset`, so a balance switch by a Peer with a
+warrant cannot get a permission that needs confirmation unless the Owner confirmed it for that
+agent. When the target preset needs confirmation and the spin-up did not confirm it, the
+remodel is refused (400) for every caller, also the Owner. A record that has
+`permission_preset_confirmed: true` but no `confirmed_permission` (written before that field)
+is refused in the same way, and the error says that the confirmation cannot be compared. A
+target preset that needs no confirmation follows without a stored confirmation. Following a
+preset never confirms it.
+
+A record without a preset id keeps the earlier behaviour: the remodel compiles the stored
+permission for the new vendor, and fails before the old session stops when that vendor refuses
+it. Such a record is one spun up with a `permission_policy`, with a posture alone, or by a Hub
+older than this field. A posture change after spin-up also removes the preset id, because the
+permission is then not the preset's permission.
 
 ### Rolling the Hub back
 
@@ -392,6 +435,14 @@ relaunches each agent (restart, crash respawn, Claude `--resume`, remodel) from 
 workspace preset relaunches with the legacy `--disable-sandbox` of posture `auto`. Before you
 roll the Hub back, stop or respawn with a posture alone every agent that was spun up with a
 `permission_preset` or `permission_policy` (its record shows `launch_permission`).
+
+A Hub older than the preset id ignores `permission_preset`, `permission_preset_confirmed` and
+`confirmed_permission`. It compiles the stored permission on a remodel to another vendor, so a
+remodel of a `workspace` agent to Codex, Muse or Antigravity is refused again. When it writes a
+session record again (for example on a restart, a respawn or a posture change), it drops the
+preset id and the confirmation from that record. After you upgrade the Hub again, those records
+have no preset id, so a remodel uses the earlier behaviour with the stored resolved permission
+(see above). Records that the older Hub did not write again keep the preset id.
 
 ## What this does not do
 
