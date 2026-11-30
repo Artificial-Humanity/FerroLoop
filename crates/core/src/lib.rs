@@ -6,6 +6,7 @@ pub mod agent;
 pub mod arch;
 pub mod artifact_layout;
 pub mod at;
+pub mod authority;
 pub mod build_info;
 pub mod child_env;
 pub mod cloud_sessions;
@@ -171,9 +172,9 @@ pub use pr_policy::{
     CommitTrailerAuthor, DEFAULT_OWNER_LOGIN, DEFAULT_PROTECTED_PATTERNS, DEFAULT_REVIEWER_APP_IDS,
     DEFAULT_REVIEWER_APP_LOGINS, FlReviewMarker, PolicyRefusal, PrCommitSummary,
     PrPolicyEvaluation, PrReviewSummary, RequiredTier, ReviewVerdict, ReviewerApps,
-    authorize_agent_action, authorize_agent_merge, evaluate_pr_policy, extract_review_marker,
-    format_review_body, is_protected_path, parse_co_authors, verify_merge_approvals,
-    verify_review_integrity,
+    authorize_agent_action, authorize_agent_merge, evaluate_pr_policy, evaluate_pr_policy_in_tree,
+    extract_review_marker, format_review_body, is_protected_path, parse_co_authors,
+    verify_merge_approvals, verify_review_integrity,
 };
 pub use ref_index::{
     MAX_REF_SOURCES, RefIndexError, RefIndexPlan, RefIndexReport, RefIndexStatus, RefKind,

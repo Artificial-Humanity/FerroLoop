@@ -18,9 +18,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fl_core::agent::{AgentRecord, AgentStatus};
+use fl_core::authority::DirectorTree;
 use fl_core::pr_policy::{
     FlReviewMarker, PrCommitSummary, PrReviewSummary, ReviewVerdict, authorize_agent_action,
-    authorize_agent_merge, evaluate_pr_policy, format_review_body, verify_merge_approvals,
+    authorize_agent_merge, evaluate_pr_policy_in_tree, format_review_body, verify_merge_approvals,
 };
 use fl_core::store::{AgentRegistry, StoreError};
 use fl_exec::stamp;
@@ -161,6 +162,22 @@ impl HubGithub {
             "a GitHub App or a GitHub token is needed to review",
         ))
     }
+}
+
+/// The Director tree for review routing: areas from the store, the Workspace area from the
+/// workspace configuration on disk (never from a pull request head).
+fn director_tree(
+    state: &HubState,
+    store: &AnyStore,
+    agents: &[AgentRecord],
+) -> Result<DirectorTree, HttpResponse> {
+    let root = fl_core::find_workspace_root(&state.config.repo_root);
+    DirectorTree::from_registry(store, agents, root.as_deref()).map_err(|e| {
+        HttpResponse::json(
+            500,
+            json!({ "error": format!("could not read the area tree: {e}") }),
+        )
+    })
 }
 
 fn client_failure(e: ClientError) -> HttpResponse {
@@ -325,6 +342,10 @@ pub(crate) fn handle_post_pr_merge(
         Err(resp) => return resp,
     };
     let agents = store.list_agents(None, true).unwrap_or_default();
+    let tree = match director_tree(state, store, &agents) {
+        Ok(tree) => tree,
+        Err(resp) => return resp,
+    };
     let caller = if authority.is_owner() {
         None
     } else {
@@ -361,12 +382,13 @@ pub(crate) fn handle_post_pr_merge(
         return resp;
     }
 
-    let eval = evaluate_pr_policy(
+    let eval = evaluate_pr_policy_in_tree(
         &project_slug,
         &facts.commits,
         &facts.files,
         &[],
         &agents,
+        &tree,
         &state.config.owner_login,
     );
     let mut approved_by = None;
@@ -465,6 +487,10 @@ pub(crate) fn handle_post_pr_review(
         Err(resp) => return resp,
     };
     let agents = store.list_agents(None, true).unwrap_or_default();
+    let tree = match director_tree(state, store, &agents) {
+        Ok(tree) => tree,
+        Err(resp) => return resp,
+    };
     let caller = if authority.is_owner() {
         None
     } else {
@@ -490,6 +516,7 @@ pub(crate) fn handle_post_pr_review(
             &caller_name,
             caller,
             &agents,
+            &tree,
             &payload,
         );
     };
@@ -510,12 +537,13 @@ pub(crate) fn handle_post_pr_review(
     if let Some(resp) = head_mismatch(payload.head_sha.as_deref(), &facts.pr.head_sha) {
         return resp;
     }
-    let eval = evaluate_pr_policy(
+    let eval = evaluate_pr_policy_in_tree(
         &project_slug,
         &facts.commits,
         &facts.files,
         &[],
         &agents,
+        &tree,
         &state.config.owner_login,
     );
 
@@ -622,18 +650,20 @@ fn dry_run_review(
     caller_name: &str,
     caller: Option<&AgentRecord>,
     agents: &[AgentRecord],
+    tree: &DirectorTree,
     payload: &ReviewPayload,
 ) -> HttpResponse {
     let head_sha = payload
         .head_sha
         .clone()
         .unwrap_or_else(|| "HEAD".to_string());
-    let eval = evaluate_pr_policy(
+    let eval = evaluate_pr_policy_in_tree(
         project_slug,
         &payload.commits,
         &payload.files,
         &[],
         agents,
+        tree,
         &state.config.owner_login,
     );
     let Some(caller) = caller else {

@@ -4,12 +4,13 @@ use crate::config;
 use crate::ctx::Ctx;
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Subcommand};
-use fl_core::agent::AgentStatus;
+use fl_core::agent::{AgentRecord, AgentStatus};
+use fl_core::authority::DirectorTree;
 use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
 use fl_core::ids::AgentId;
 use fl_core::pr_policy::{
     DEFAULT_OWNER_LOGIN, FlReviewMarker, PolicyRefusal, RequiredTier, ReviewVerdict,
-    authorize_agent_action, authorize_agent_merge, evaluate_pr_policy, format_review_body,
+    authorize_agent_action, authorize_agent_merge, evaluate_pr_policy_in_tree, format_review_body,
     verify_merge_approvals, verify_review_integrity,
 };
 use fl_core::store::{AgentRegistry, MessageStore};
@@ -303,6 +304,16 @@ fn send_wire_notification(
     Ok(())
 }
 
+/// The Director tree for review routing: areas from the workspace store, the Workspace area
+/// from the workspace configuration on disk (never from a pull request head).
+fn director_tree(ws_store: &AnyStore, agents: &[AgentRecord]) -> Result<DirectorTree> {
+    let root = std::env::current_dir()
+        .ok()
+        .and_then(|dir| fl_core::find_workspace_root(&dir));
+    DirectorTree::from_registry(ws_store, agents, root.as_deref())
+        .context("could not read the area tree from the workspace store")
+}
+
 pub fn run(
     _ctx: &Ctx<'_>,
     gh: &GithubTracker,
@@ -333,12 +344,13 @@ pub fn run(
             let commits = list_pr_commits(gh.client(), repo, pr.number)?;
             let files = list_pr_files(gh.client(), repo, pr.number)?;
             let agents = ws_store.list_agents(None, true)?;
-            let eval = evaluate_pr_policy(
+            let eval = evaluate_pr_policy_in_tree(
                 &project_slug,
                 &commits,
                 &files,
                 &[],
                 &agents,
+                &director_tree(ws_store, &agents)?,
                 DEFAULT_OWNER_LOGIN,
             );
 
@@ -430,12 +442,13 @@ pub fn run(
             let files = list_pr_files(gh.client(), repo, number)?;
             let reviews = list_pr_reviews(gh.client(), repo, number)?;
             let agents = ws_store.list_agents(None, true)?;
-            let eval = evaluate_pr_policy(
+            let eval = evaluate_pr_policy_in_tree(
                 &project_slug,
                 &commits,
                 &files,
                 &[],
                 &agents,
+                &director_tree(ws_store, &agents)?,
                 DEFAULT_OWNER_LOGIN,
             );
             let approved_by = verify_merge_approvals(
@@ -511,12 +524,13 @@ pub fn run(
             let commits = list_pr_commits(gh.client(), repo, number)?;
             let files = list_pr_files(gh.client(), repo, number)?;
             let agents = ws_store.list_agents(None, true)?;
-            let eval = evaluate_pr_policy(
+            let eval = evaluate_pr_policy_in_tree(
                 &project_slug,
                 &commits,
                 &files,
                 &[],
                 &agents,
+                &director_tree(ws_store, &agents)?,
                 DEFAULT_OWNER_LOGIN,
             );
 
@@ -652,12 +666,13 @@ pub fn run(
             let files = list_pr_files(gh.client(), repo, number)?;
             let reviews = list_pr_reviews(gh.client(), repo, number)?;
             let agents = ws_store.list_agents(None, true)?;
-            let eval = evaluate_pr_policy(
+            let eval = evaluate_pr_policy_in_tree(
                 &project_slug,
                 &commits,
                 &files,
                 &[],
                 &agents,
+                &director_tree(ws_store, &agents)?,
                 DEFAULT_OWNER_LOGIN,
             );
 
@@ -748,12 +763,13 @@ pub fn run(
             let files = list_pr_files(gh.client(), repo, number)?;
             let reviews = list_pr_reviews(gh.client(), repo, number)?;
             let agents = ws_store.list_agents(None, true)?;
-            let eval = evaluate_pr_policy(
+            let eval = evaluate_pr_policy_in_tree(
                 &project_slug,
                 &commits,
                 &files,
                 &[],
                 &agents,
+                &director_tree(ws_store, &agents)?,
                 DEFAULT_OWNER_LOGIN,
             );
 

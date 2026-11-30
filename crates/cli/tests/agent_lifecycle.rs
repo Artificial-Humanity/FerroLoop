@@ -1046,6 +1046,67 @@ fn area_set_preserves_nested_competition_path() {
     assert_eq!(area["path"], "Kaggle/Competition/");
 }
 
+#[test]
+fn area_set_parent_links_refuses_cycles_and_unknown_parents_and_clears() {
+    let env = Env::new();
+    for name in ["a", "b", "c"] {
+        env.fl()
+            .args([
+                "agent",
+                "area",
+                "set",
+                name,
+                "--purpose",
+                "test",
+                "--by",
+                "owner",
+            ])
+            .assert()
+            .success();
+    }
+    let set_parent = |args: &[&str]| {
+        let mut cmd = env.fl();
+        cmd.args(["agent", "area", "set-parent"])
+            .args(args)
+            .args(["--by", "owner"]);
+        cmd.assert()
+    };
+    set_parent(&["b", "a"])
+        .success()
+        .stdout(contains("b\tparent=a"));
+    set_parent(&["c", "b"]).success();
+    set_parent(&["a", "c"])
+        .failure()
+        .stderr(contains("would make a cycle"));
+    set_parent(&["b", "missing"])
+        .failure()
+        .stderr(contains("unknown parent area `missing`"));
+    set_parent(&["missing", "a"])
+        .failure()
+        .stderr(contains("unknown area `missing`"));
+    set_parent(&["b"]).failure();
+    set_parent(&["b", "a", "--none"]).failure();
+    let parent_of = |key: &str| {
+        let mut cmd = env.fl();
+        cmd.args(["agent", "area", "list", "--json"]);
+        let areas = Env::json_of(cmd);
+        areas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["area_key"] == key)
+            .unwrap()["parent"]
+            .clone()
+    };
+    assert_eq!(parent_of("b"), "a");
+    assert_eq!(parent_of("c"), "b");
+    set_parent(&["b", "--none"])
+        .success()
+        .stdout(contains("b\tparent=-"));
+    assert!(parent_of("b").is_null());
+    assert_eq!(parent_of("c"), "b");
+}
+
 // CI-only under #539: isolated subprocess/store regression, never a local pure filter.
 #[test]
 fn restart_reuses_saved_configuration_and_changes_only_selected_session() {
