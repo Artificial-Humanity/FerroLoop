@@ -1170,12 +1170,12 @@ fn catalog_preset(vendor: &str, id: &str) -> PermissionPreset {
         .unwrap_or_else(|| panic!("{vendor} offers no `{id}` preset"))
 }
 
-/// The per-session arguments of `preset` for `vendor`, as the catalog compiles it.
+/// The per-session arguments of `preset` for `vendor` in the current launch form.
 fn preset_args(vendor: &str, preset: &PermissionPreset) -> Vec<String> {
     let cv = vendor_of(vendor);
     compile_launch(
         cv,
-        &VendorFacts::new(Transport::Pty),
+        &fl_wire::vendor_adapter::launch_facts(cv, super::remote_control_enabled()),
         &LaunchPermission::from_preset(preset, Some(cv.default_auto_approval())),
     )
     .unwrap_or_else(|e| panic!("{vendor} {}: {e}", preset.id))
@@ -1214,6 +1214,7 @@ fn remodel_to(
 #[test]
 fn the_workspace_preset_follows_the_agent_to_every_vendor_by_id() {
     let fx = Fixture::new();
+    let _remote = super::TestRemoteControl::set(true);
     for host_tier in [false, true] {
         let _registries = Registries::install(host_tier);
         for from in ["claude", "grok"] {
@@ -1227,6 +1228,7 @@ fn the_workspace_preset_follows_the_agent_to_every_vendor_by_id() {
                         to,
                         &LaunchPermission::from_preset(&source, None),
                         None,
+                        super::remote_control_enabled(),
                     )
                     .is_err(),
                     "{what}: the source policy compiles on the target"
@@ -1256,7 +1258,15 @@ fn the_workspace_preset_follows_the_agent_to_every_vendor_by_id() {
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 let target = catalog_preset(to, "workspace");
                 assert_eq!(out.posture, target.posture, "{what}");
-                assert_carries_once(&last_argv(&fake), &preset_args(to, &target), &what);
+                let argv = last_argv(&fake);
+                assert_carries_once(&argv, &preset_args(to, &target), &what);
+                if to == "codex" {
+                    assert!(argv.windows(2).any(|w| w == ["--remote", "unix://"]));
+                    assert!(
+                        !argv.iter().any(|arg| arg.contains("writable_roots")),
+                        "{what}: {argv:?}"
+                    );
+                }
                 let moved = find_hosted_session(&store, &[&format!("{to}:ada")])
                     .unwrap()
                     .unwrap();
@@ -1455,6 +1465,7 @@ fn a_same_vendor_relaunch_keeps_the_stored_permission_when_the_catalog_changes()
         "claude",
         &stored,
         env.auto_approval_for("claude"),
+        super::remote_control_enabled(),
     )
     .unwrap()
     .args;
