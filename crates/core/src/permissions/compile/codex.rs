@@ -503,8 +503,16 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                         Effect::Allow if r.pattern.is_none() && mode == Mode::WorkspaceWrite => {
                             net_access = true;
                             search = Some("live");
+                            // Hosted Codex (#697): the shared app-server runs the sandbox. The key
+                            // stays Exact so the open network is still disclosed (the safe side),
+                            // but the note does not claim the server applies it.
+                            let net_note = if cx.facts.remote_app_server {
+                                "sandbox network on: passed to the shared app-server with --remote; not runtime-proven that the server applies it"
+                            } else {
+                                "sandbox network on"
+                            };
                             lines(cx, Effect::Allow,
-                                (vec!["network_access=true".to_owned()], ReceiptClass::Exact, "sandbox network on"),
+                                (vec!["network_access=true".to_owned()], ReceiptClass::Exact, net_note),
                                 (vec![], ReceiptClass::Exact, "all hosts allowed; no host rules"),
                                 (vec!["--search".to_owned()], ReceiptClass::Exact, "search tool enabled"));
                         }

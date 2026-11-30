@@ -184,10 +184,10 @@ fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
     };
     // Fail-safe: an open sandbox network is disclosed even when the web allow is not granted
     // exactly (another of its lines is downgraded).
-    let network = if grants.open_network {
-        OPEN_NETWORK_SENTENCE
-    } else {
-        ""
+    let network = match (grants.open_network, grants.server_network) {
+        (true, true) => SERVER_NETWORK_SENTENCE,
+        (true, false) => OPEN_NETWORK_SENTENCE,
+        (false, _) => "",
     };
     let settings = match (grants.writes, auto_approval) {
         (true, _) => "",
@@ -204,6 +204,18 @@ fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
 /// owner decision 2026-11-29), whether or not the whole web allow is granted exactly.
 const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network.";
 
+/// [`OPEN_NETWORK_SENTENCE`] when the open network is Codex's `network_access=true`
+/// ([`SERVER_NETWORK_FORM`]). A hosted Codex seat is a `--remote` client of the shared
+/// app-server, which runs the sandbox, and it is not yet runtime-proven that the server applies
+/// the key (#697). The open network is still disclosed (the safe side); the sentence only drops
+/// the certainty. It is short because the Codex `workspace` description is near the
+/// 256-byte catalog limit.
+const SERVER_NETWORK_SENTENCE: &str = " Commands can reach any host (hosted: unproven).";
+
+/// The native form of a web allow that a hosted Codex seat passes to the shared app-server
+/// rather than to a sandbox of its own ([`SERVER_NETWORK_SENTENCE`]).
+const SERVER_NETWORK_FORM: &str = "network_access=true";
+
 /// The native forms of a web allow that open the sandbox network to every host for commands,
 /// as the compiler records them on the allow's receipt lines: Codex's workspace-write sandbox
 /// setting and Muse's network mode. The plan has no typed field for this (a receipt line
@@ -215,15 +227,18 @@ const SANDBOX_NETWORK_FORMS: [&str; 2] = ["network_access=true", "--sandbox-netw
 /// network: its native form is one of [`SANDBOX_NETWORK_FORMS`]. Other lines of the same allow
 /// may be downgraded; the network is still open.
 fn opens_sandbox_network(plan: &CompiledPlan) -> bool {
+    web_allow_has_exact_form(plan, |form| SANDBOX_NETWORK_FORMS.contains(&form))
+}
+
+/// Whether any exact receipt line of a rule allow of `network_web` in `plan` has a native form
+/// that `matches`.
+fn web_allow_has_exact_form(plan: &CompiledPlan, matches: impl Fn(&str) -> bool) -> bool {
     plan.receipts.iter().any(|line| {
         line.subject == ReceiptSubject::Capability(Capability::NetworkWeb)
             && line.origin == Origin::Rule
             && line.effect == Some(Effect::Allow)
             && line.class == ReceiptClass::Exact
-            && line
-                .native
-                .iter()
-                .any(|form| SANDBOX_NETWORK_FORMS.contains(&form.as_str()))
+            && line.native.iter().any(|form| matches(form))
     })
 }
 
@@ -238,6 +253,9 @@ struct Grants {
     /// An exact line of the web allow opens the sandbox network for commands
     /// ([`opens_sandbox_network`]), even when the whole allow is not granted exactly.
     open_network: bool,
+    /// That open network is Codex's `network_access=true` ([`SERVER_NETWORK_FORM`]), which a
+    /// hosted seat passes to the shared app-server, unproven to apply there.
+    server_network: bool,
 }
 
 /// Whether a vendor can launch a preset's posture, sandbox and rule set, and what the preset's
@@ -485,6 +503,7 @@ fn grants_of(plan: &CompiledPlan) -> Grants {
         writes: grants_exactly(plan, Capability::FsWriteWorkspace),
         web: grants_exactly(plan, Capability::NetworkWeb),
         open_network: opens_sandbox_network(plan),
+        server_network: web_allow_has_exact_form(plan, |form| form == SERVER_NETWORK_FORM),
     }
 }
 
@@ -1443,6 +1462,7 @@ mod tests {
         writes: true,
         web: true,
         open_network: false,
+        server_network: false,
     };
 
     /// A kept preset with at most one note, no acknowledgement and every claimed allow granted.
@@ -1632,6 +1652,7 @@ mod tests {
                     writes,
                     web,
                     open_network: false,
+                    server_network: false,
                 },
             };
             presets_from(&modes, auto_approval, fit)[0]
@@ -1697,7 +1718,7 @@ mod tests {
         );
         // A web allow that opens the sandbox network: commands can reach any host. Without the
         // web grant the sentence is never added.
-        let describe_open = |auto_approval, writes, web| {
+        let describe_network = |auto_approval, writes, web, server_network| {
             let fit = |_: Posture, _: SandboxChoice, _: Option<RulePreset>| PresetFit::Offered {
                 notes: Vec::new(),
                 unenforced_defaults: UnenforcedDefaults::Refuse,
@@ -1705,6 +1726,7 @@ mod tests {
                     writes,
                     web,
                     open_network: true,
+                    server_network,
                 },
             };
             presets_from(&modes, auto_approval, fit)[0]
@@ -1712,6 +1734,8 @@ mod tests {
                 .clone()
                 .unwrap()
         };
+        let describe_open =
+            |auto_approval, writes, web| describe_network(auto_approval, writes, web, false);
         assert_eq!(
             describe_open(AutoApproval::Native, true, true),
             "Makes changes in the project and can use the web without asking. Commands can reach \
@@ -1728,6 +1752,13 @@ mod tests {
             describe_open(AutoApproval::AskHuman, true, false),
             "Makes changes in the project; asks you when the vendor wants approval. Commands can \
              reach any host on the network."
+        );
+        // Codex's `network_access=true` reaches the shared app-server on a hosted seat, unproven
+        // to apply there (#697): still disclosed, without the certainty.
+        assert_eq!(
+            describe_network(AutoApproval::VendorReviewer, true, true, true),
+            "Makes changes in the project and can use the web; an automatic reviewer approves \
+             each action. Commands can reach any host (hosted: unproven)."
         );
         // Each vendor's `auto` preset, when offered, starts with its default auto-approval's
         // text for what its plan grants (notes follow it).
@@ -1760,7 +1791,8 @@ mod tests {
         let web_note = ungranted_allow_note(Capability::NetworkWeb);
         let write_claim = "Makes changes in the project";
         let write_note = ungranted_allow_note(Capability::FsWriteWorkspace);
-        let network_claim = "Commands can reach any host on the network.";
+        // Codex's server-side sentence ([`SERVER_NETWORK_SENTENCE`]) starts the same way.
+        let network_claim = "Commands can reach any host";
         let (mut web, mut writes, mut network) = ((0, 0), (0, 0), (0, 0));
         for vendor in Vendor::ALL {
             let Some(preset) = default_presets(vendor)
@@ -2305,7 +2337,8 @@ mod tests {
                     Grants {
                         writes: true,
                         web: false,
-                        open_network: false
+                        open_network: false,
+                        server_network: false,
                     }
                 ),
                 "{class:?}"
@@ -2363,7 +2396,7 @@ mod tests {
             .unwrap();
         assert!(!description.contains("can use the web"), "{description}");
         assert!(
-            description.contains("Commands can reach any host on the network."),
+            description.contains(SERVER_NETWORK_SENTENCE.trim_start()),
             "{description}"
         );
         assert!(

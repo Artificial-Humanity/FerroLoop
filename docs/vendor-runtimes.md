@@ -755,7 +755,11 @@ workspace roots on the server."). The permission compile knows the launch form
 `writable_roots` list, and a permission policy that needs an explicit writable root (an external
 write allow) is refused before launch (`NoPerSessionForm`, HTTP 400) rather than started as a
 session that exits at once. Add such a directory to the shared app-server's configuration. The
-`network_access` override of "Work in the project" is still passed (#697).
+`network_access` override of "Work in the project" is still passed (#697), and the launch does
+not fail on it, but the shared app-server runs the sandbox and it is not yet verified that the
+server applies this network setting. The receipt line stays `Exact`, so the open network is
+still disclosed, but its note says the key is passed to the server and not runtime-proven
+there; the catalog text says "Commands can reach any host (hosted: unproven)."
 
 Spin-up, restart and remodel return HTTP 409 with `code: codex_app_server_unavailable`
 when this prerequisite is unavailable. Automatic recovery emits a

@@ -708,17 +708,49 @@ fn codex_remote_launch_refuses_explicit_writable_roots() {
         assert!(o.contains(&key), "{o:?}");
     }
 
-    // The fact is Codex's: it changes no other vendor's launch.
+    // The fact is Codex's: it changes no other vendor's launch, posture-only or with rules (the
+    // "Work in the project" rule set, and an external write allow like the one refused above).
+    let mut workspace_web = Preset::WorkspaceWeb.policy();
+    workspace_web.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let mut permissions = vec![LaunchPermission::Policy(workspace_web), permission.clone()];
+    for posture in [Posture::Auto, Posture::Plan] {
+        permissions.push(LaunchPermission::axes(posture));
+    }
     for vendor in Vendor::ALL.into_iter().filter(|v| *v != Vendor::Codex) {
-        for posture in [Posture::Auto, Posture::Plan] {
-            let permission = LaunchPermission::axes(posture);
+        for permission in &permissions {
             assert_eq!(
-                compile_launch(vendor, &remote, &permission),
-                compile_launch(vendor, &pty(), &permission),
-                "{vendor} {posture}"
+                compile_launch(vendor, &remote, permission),
+                compile_launch(vendor, &pty(), permission),
+                "{vendor} {permission:?}"
             );
         }
     }
+}
+
+/// #697: on a hosted Codex launch the `network_access=true` line stays Exact, so the open
+/// network is still disclosed, but its note says the key only reaches the shared app-server and
+/// is not runtime-proven to apply there. A local launch keeps the plain note.
+#[test]
+fn codex_remote_network_receipt_does_not_claim_the_server_applies_it() {
+    let mut policy = Preset::WorkspaceWeb.policy();
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let network_line = |facts: &VendorFacts| {
+        let plan = compile(Vendor::Codex, facts, &policy).unwrap();
+        plan.receipts
+            .into_iter()
+            .find(|l| l.native == ["network_access=true"])
+            .expect("a network_access=true line")
+    };
+    let remote = network_line(&pty().with_remote_app_server(true));
+    assert_eq!(remote.class, crate::permissions::ReceiptClass::Exact);
+    assert_eq!(
+        remote.note,
+        "sandbox network on: passed to the shared app-server with --remote; not runtime-proven \
+         that the server applies it"
+    );
+    let local = network_line(&pty());
+    assert_eq!(local.class, crate::permissions::ReceiptClass::Exact);
+    assert_eq!(local.note, "sandbox network on");
 }
 
 /// A disabled MCP server compiles to `[mcp_servers.<s>] enabled = false` (only with

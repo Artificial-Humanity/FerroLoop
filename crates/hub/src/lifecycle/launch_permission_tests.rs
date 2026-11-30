@@ -8,7 +8,7 @@ use super::*;
 use fl_core::MemStore;
 use fl_core::permissions::{
     Capability, Effect, LaunchPermission, Pattern, PermissionPolicy, Posture, SandboxChoice,
-    Transport, UnenforcedDefaults, Vendor, VendorFacts, compile_launch,
+    UnenforcedDefaults, Vendor, compile_launch,
 };
 use fl_core::vendor_adapter::PermissionPreset;
 use tempfile::TempDir;
@@ -259,10 +259,11 @@ fn every_catalog_preset_spawns_its_catalog_compile() {
                 let argv = only_argv(&fake);
 
                 // The catalog's compile of the preset (the same posture, sandbox, rule set and
-                // unenforced-defaults choice), as per-session launch arguments.
+                // unenforced-defaults choice), as per-session launch arguments, with the launch
+                // form's facts: a hosted Codex receipt says the key reaches the server (#697).
                 let catalog = compile_launch(
                     cv,
-                    &VendorFacts::new(Transport::Pty),
+                    &fl_wire::vendor_adapter::launch_facts(cv, super::remote_control_enabled()),
                     &LaunchPermission::from_preset(&preset, Some(cv.default_auto_approval())),
                 )
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -317,10 +318,8 @@ fn every_catalog_preset_spawns_its_catalog_compile() {
 #[test]
 fn codex_remote_spin_up_refuses_explicit_writable_roots() {
     let fx = Fixture::new();
-    assert!(
-        super::remote_control_enabled(),
-        "FL_WIRE_REMOTE_CONTROL is off"
-    );
+    // Remote control on, whatever the host's `FL_WIRE_REMOTE_CONTROL`.
+    let _remote = super::TestRemoteControl::set(true);
     let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault).rule(
         Capability::FsWriteExternal,
         Effect::Allow,

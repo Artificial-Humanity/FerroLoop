@@ -371,7 +371,36 @@ impl<'a> LifecycleEnv<'a> {
 /// control is a `codex --remote unix://` client of the shared app-server, and the permission
 /// compile must know it (#697), so every launch compile reads the same switch.
 pub(crate) fn remote_control_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REMOTE_CONTROL.with(std::cell::Cell::get) {
+        return on;
+    }
     parse_remote_control_env(std::env::var("FL_WIRE_REMOTE_CONTROL").ok().as_deref())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's [`remote_control_enabled`] answer on this thread, so a test does not depend on
+    /// the host's `FL_WIRE_REMOTE_CONTROL` ([`TestRemoteControl`]).
+    static TEST_REMOTE_CONTROL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets [`remote_control_enabled`] on this thread until dropped (tests only).
+#[cfg(test)]
+pub(crate) struct TestRemoteControl(Option<bool>);
+
+#[cfg(test)]
+impl TestRemoteControl {
+    pub(crate) fn set(on: bool) -> Self {
+        Self(TEST_REMOTE_CONTROL.with(|slot| slot.replace(Some(on))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRemoteControl {
+    fn drop(&mut self) {
+        TEST_REMOTE_CONTROL.with(|slot| slot.set(self.0));
+    }
 }
 
 pub(crate) fn parse_remote_control_env(raw: Option<&str>) -> bool {
