@@ -332,8 +332,8 @@ enforced: writes inside the server's roots run without a prompt. The compiler re
 * The canonical external-write default (`ask fs_write_external`, a policy that names no
   external-write rule, such as "Work in the project") gets an `unsupported` receipt line that says
   the server sets the roots, and `plan.unenforced` lists it as an ungated ask. The launch goes
-  ahead, disclosed. The catalog text of the Codex `workspace` preset says "Hosted: the
-  app-server sets extra writable folders."
+  ahead, disclosed. The catalog text of the Codex `workspace` preset says "Hosted: server
+  adds writable folders."
 * An explicit external-write deny or ask is refused before spawn (`UnenforceableDeny` or
   `UnenforceableAsk`), with a reason that names the server-set roots: FerroLoop cannot see or
   exclude them, so the rule would not hold inside them.

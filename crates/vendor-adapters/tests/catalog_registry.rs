@@ -178,7 +178,7 @@ fn presets(vendor: &str) -> Vec<PresetRow> {
         .collect()
 }
 
-const PROTECTED_GAP: &str = "Cannot block writes to protected paths such as .git.";
+const PROTECTED_GAP: &str = "Cannot block writes to protected paths like .git.";
 const MCP_UNGATED: &str = "Does not ask before MCP tool calls.";
 const ASK_NOT_EXACT: &str = "The vendor's own settings may let some actions run without asking.";
 const WEB_NOT_GRANTED: &str =
@@ -216,7 +216,7 @@ fn workspace() -> PresetRow {
     PresetRow {
         id: "workspace".into(),
         label: "Work in the project".into(),
-        description: "Changes the project and uses the web without asking.".into(),
+        description: "Edits the project and uses the web without asking.".into(),
         posture: Posture::Auto,
         sandbox: SandboxChoice::VendorDefault,
         rules: Some(RulePreset::WorkspaceWeb),
@@ -229,11 +229,12 @@ fn workspace() -> PresetRow {
 /// The `workspace` preset of Codex: its automatic reviewer approves each action at `auto`, and
 /// its web allow opens the sandbox network with `network_access=true`. A hosted Codex seat
 /// passes that key to the shared app-server, which runs the sandbox and is not yet proven to
-/// apply it (#697), so the network reach is disclosed without the certainty.
+/// apply it (#697), so the text still says that commands can reach any host and marks only the
+/// hosted case unproven.
 fn codex_workspace() -> PresetRow {
     PresetRow {
-        description: "Changes the project and uses the web; an automatic reviewer approves \
-                      each action. Hosted: network reach unproven."
+        description: "Edits the project and uses the web; an automatic reviewer approves \
+                      each action. Commands can reach any host (unproven if hosted)."
             .into(),
         ..workspace()
     }
@@ -253,9 +254,7 @@ fn with_protected_gap(row: PresetRow) -> PresetRow {
 /// in order (acknowledged deny, then the allow not granted).
 fn acknowledged_workspace_without_web() -> PresetRow {
     PresetRow {
-        description: format!(
-            "Changes the project without asking. {PROTECTED_GAP} {WEB_NOT_GRANTED}"
-        ),
+        description: format!("Edits the project without asking. {PROTECTED_GAP} {WEB_NOT_GRANTED}"),
         unenforced_defaults: UnenforcedDefaults::Acknowledge,
         ..workspace()
     }
@@ -302,8 +301,8 @@ fn permission_presets_are_the_owner_presets_that_compile() {
     assert_eq!(presets("grok"), all);
     // No `ask` posture. `workspace` leaves protected paths writable, which Codex cannot block.
     // Its web allow opens the sandbox network (`network_access=true`), so the text discloses
-    // the network reach ("Open the network", owner decision 2026-11-29) as unproven on a hosted
-    // seat, where the shared app-server runs the sandbox (#697).
+    // that commands can reach any host ("Open the network", owner decision 2026-11-29), unproven
+    // on a hosted seat, where the shared app-server runs the sandbox (#697).
     // The catalog compiles Codex as a hosted launch: the shared app-server sets the extra
     // writable roots of the workspace-write sandbox, so `workspace` says so (#697); the
     // read-only sandbox writes nowhere and full access has no sandbox, so neither does. Codex
@@ -313,7 +312,7 @@ fn permission_presets_are_the_owner_presets_that_compile() {
     let hosted_workspace = with_protected_gap(codex_workspace());
     let hosted_workspace = PresetRow {
         description: format!(
-            "{} Hosted: the app-server sets extra writable folders.",
+            "{} Hosted: server adds writable folders.",
             hosted_workspace.description
         ),
         ..hosted_workspace
@@ -334,13 +333,13 @@ fn permission_presets_are_the_owner_presets_that_compile() {
         .description;
     assert_eq!(
         codex_workspace,
-        "Changes the project and uses the web; an automatic reviewer approves each action. \
-         Hosted: network reach unproven. Cannot block writes to protected paths such as .git. \
-         Hosted: the app-server sets extra writable folders. Does not ask before MCP tool calls."
+        "Edits the project and uses the web; an automatic reviewer approves each action. \
+         Commands can reach any host (unproven if hosted). Cannot block writes to protected \
+         paths like .git. Hosted: server adds writable folders. Does not ask before MCP tool calls."
     );
     // The longest built-in description: within the old 256-byte client limit
     // (`every_built_in_preset_description_fits_the_deployed_client_limit`).
-    assert_eq!(codex_workspace.len(), 254);
+    assert_eq!(codex_workspace.len(), 253);
     // No `plan` posture. The `workspace` rule set has the same gap as on Codex. Without a
     // verified workspace profile Muse does not grant the workspace-write allow, so `workspace`
     // does not claim changes; its base text says the vendor's settings decide. Its web allow
