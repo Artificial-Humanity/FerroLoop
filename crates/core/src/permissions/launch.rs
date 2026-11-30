@@ -11,7 +11,9 @@
 //! * Codex: each `config.toml` key becomes a `-c key=value` override, the value in TOML
 //!   spelling. An execpolicy rules file has no per-session form, so the launch is refused. An
 //!   `mcp_servers.<server>.…` key is refused too: Codex aborts at startup when the override names
-//!   a server it does not define, which a launch cannot check.
+//!   a server it does not define, which a launch cannot check. On a `codex --remote` client of
+//!   the shared app-server ([`VendorFacts::remote_app_server`]) a `writable_roots` key is
+//!   refused as well: Codex does not take that override from a remote client.
 //! * Any other native file has no per-session form: the launch is refused.
 //!
 //! A file is never dropped: either it is converted or the launch is refused
@@ -180,13 +182,10 @@ pub fn compile_launch(
             auto_approval,
         } => {
             let auto_approval = auto_approval.unwrap_or_else(|| vendor.default_auto_approval());
-            per_session(compile_axes(
-                vendor,
+            per_session(
+                compile_axes(vendor, facts, *posture, *sandbox, auto_approval)?,
                 facts,
-                *posture,
-                *sandbox,
-                auto_approval,
-            )?)?
+            )?
         }
         LaunchPermission::Policy(policy) => {
             let auto_approval = policy
@@ -195,7 +194,7 @@ pub fn compile_launch(
             compile_axes(vendor, facts, policy.posture, policy.sandbox, auto_approval)?;
             let plan = compile(vendor, facts, policy)?;
             refuse_codex_untrusted(&plan, policy.posture)?;
-            let mut plan = per_session(plan)?;
+            let mut plan = per_session(plan, facts)?;
             launch_change_classes(&mut plan);
             plan
         }
@@ -263,8 +262,12 @@ fn launch_change_classes(plan: &mut CompiledPlan) {
 
 /// Moves every native file of `plan` into its launch arguments, or refuses. A plan with no
 /// native file is returned unchanged. The change classes are not touched here: a policy launch
-/// sets them in [`launch_change_classes`].
-fn per_session(mut plan: CompiledPlan) -> Result<CompiledPlan, CompileRefusal> {
+/// sets them in [`launch_change_classes`]. `facts` says whether the launch is a Codex `--remote`
+/// client ([`VendorFacts::remote_app_server`]), which has no per-session form for some keys.
+fn per_session(
+    mut plan: CompiledPlan,
+    facts: &VendorFacts,
+) -> Result<CompiledPlan, CompileRefusal> {
     if plan.config_files.is_empty() {
         return Ok(plan);
     }
@@ -278,6 +281,7 @@ fn per_session(mut plan: CompiledPlan) -> Result<CompiledPlan, CompileRefusal> {
                 let overrides = codex_overrides(vendor, file)?;
                 for (key, value) in overrides {
                     refuse_mcp_server_override(vendor, file.target, &key)?;
+                    refuse_remote_server_override(vendor, file.target, &key, facts)?;
                     if codex_override_keys(&plan.launch_args).any(|k| k == key) {
                         return Err(CompileRefusal::InternalInvariant(format!(
                             "`-c {key}` is set twice"
@@ -427,6 +431,37 @@ fn refuse_mcp_server_override(
                 "`-c {key}` aborts Codex at startup when the server is not defined in its \
                  configuration, which a launch cannot check; deny the server in the vendor's own \
                  configuration instead"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The `-c` key a Codex `--remote` client may not set: the shared app-server owns it.
+const CODEX_REMOTE_REFUSED_KEY: &str = "sandbox_workspace_write.writable_roots";
+
+/// Refuses a `-c sandbox_workspace_write.writable_roots=…` override on a launch that is a
+/// `codex --remote` client of a shared app-server ([`VendorFacts::remote_app_server`]). Codex
+/// 0.172.0 exits at startup with "sandbox_workspace_write.writable_roots overrides are not
+/// supported with --remote. Configure additional workspace roots on the server.", so the launch
+/// fails closed here rather than start a process that exits at once (#697). The compiler emits
+/// the key only for explicit roots (an external write allow); an empty list is left out.
+fn refuse_remote_server_override(
+    vendor: Vendor,
+    target: ConfigTarget,
+    key: &str,
+    facts: &VendorFacts,
+) -> Result<(), CompileRefusal> {
+    if vendor == Vendor::Codex && facts.remote_app_server && key == CODEX_REMOTE_REFUSED_KEY {
+        return Err(CompileRefusal::NoPerSessionForm {
+            vendor,
+            target,
+            reason: format!(
+                "this session is a `codex --remote` client of the shared app-server, and Codex \
+                 refuses `-c {key}` there (\"writable_roots overrides are not supported with \
+                 --remote. Configure additional workspace roots on the server.\"); add the \
+                 directory to the app-server's own workspace roots, or drop the external write \
+                 allow"
             ),
         });
     }

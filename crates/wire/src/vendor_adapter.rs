@@ -94,19 +94,38 @@ pub fn launch_permissions(vendor: &str, posture: Posture) -> Result<LaunchPermis
 
 /// Compile the launch permission arguments and receipts for `vendor`, `posture`, and an optional
 /// explicit [`AutoApproval`] choice (defaulting to [`Vendor::default_auto_approval`] when `None`).
-/// The same as [`compile_launch_permission`] of [`LaunchPermission::axes`]`(posture)`.
+/// The same as [`compile_launch_permission`] of [`LaunchPermission::axes`]`(posture)`. The
+/// posture axes write no native file, so the launch form (`remote_control`) changes nothing here.
 pub fn launch_permissions_with_auto_approval(
     vendor: &str,
     posture: Posture,
     auto_approval: Option<AutoApproval>,
 ) -> Result<LaunchPermissions, String> {
-    compile_launch_permission(vendor, &LaunchPermission::axes(posture), auto_approval)
+    compile_launch_permission(
+        vendor,
+        &LaunchPermission::axes(posture),
+        auto_approval,
+        false,
+    )
+}
+
+/// The facts a launch of `vendor` compiles with: a PTY transport, and for Codex whether the
+/// launch is a `codex --remote unix://` client of the shared app-server
+/// ([`VendorFacts::remote_app_server`]). Both Codex launch tiers add `--remote unix://` exactly
+/// when [`VendorLaunchOptions::remote_control`] is set ([`CodexCliAdapter`]'s
+/// `remote_control_args`, and the host adapter's `prepare_launch`), so `remote_control` is that
+/// option. For any other vendor it is ignored: their remote control is not a shared server.
+pub fn launch_facts(vendor: Vendor, remote_control: bool) -> VendorFacts {
+    VendorFacts::new(Transport::Pty)
+        .with_remote_app_server(vendor == Vendor::Codex && remote_control)
 }
 
 /// Compile a launch permission for `vendor` into its per-session launch arguments and receipts
-/// ([`compile_launch`] with a PTY transport). `auto_approval` fills in the permission's
+/// ([`compile_launch`] with [`launch_facts`]). `auto_approval` fills in the permission's
 /// auto-approval choice when it has none (the Hub passes its setting for the vendor), and the
-/// vendor's default applies when both are `None`.
+/// vendor's default applies when both are `None`. `remote_control` is the launch's
+/// [`VendorLaunchOptions::remote_control`]: a Codex launch with it is a `--remote` client of the
+/// shared app-server, which refuses a launch that needs explicit writable roots (#697).
 ///
 /// A vendor without a permission compiler (`lemonade`, `ollama`, custom vendors) takes only
 /// [`LaunchPermission::axes`] of [`Posture::Auto`], with no arguments and an `unsupported`
@@ -116,11 +135,12 @@ pub fn compile_launch_permission(
     vendor: &str,
     permission: &LaunchPermission,
     auto_approval: Option<AutoApproval>,
+    remote_control: bool,
 ) -> Result<LaunchPermissions, String> {
     let v = vendor.trim().to_ascii_lowercase();
     if let Ok(cv) = v.parse::<Vendor>() {
         let permission = permission.clone().or_auto_approval(auto_approval);
-        let launch = compile_launch(cv, &VendorFacts::new(Transport::Pty), &permission)
+        let launch = compile_launch(cv, &launch_facts(cv, remote_control), &permission)
             .map_err(|e| e.to_string())?;
         return Ok(LaunchPermissions {
             args: launch.plan.launch_args,
@@ -1689,7 +1709,7 @@ mod tests {
             .rule(Capability::NetworkWeb, Effect::Deny, None);
         policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
         let permission = LaunchPermission::Policy(policy);
-        let claude = compile_launch_permission("claude", &permission, None).unwrap();
+        let claude = compile_launch_permission("claude", &permission, None, true).unwrap();
         assert_eq!(
             claude.args.iter().filter(|a| *a == "--settings").count(),
             1,
@@ -1698,7 +1718,12 @@ mod tests {
         );
         for vendor in ["claude", "codex", "grok", "muse", "antigravity", "ollama"] {
             assert_eq!(
-                compile_launch_permission(vendor, &LaunchPermission::axes(Posture::Auto), None),
+                compile_launch_permission(
+                    vendor,
+                    &LaunchPermission::axes(Posture::Auto),
+                    None,
+                    true
+                ),
                 launch_permissions_with_auto_approval(vendor, Posture::Auto, None),
                 "{vendor}"
             );
@@ -1711,17 +1736,91 @@ mod tests {
                 auto_approval: None,
             },
         ] {
-            let err = compile_launch_permission("lemonade", &refused, None).unwrap_err();
+            let err = compile_launch_permission("lemonade", &refused, None, true).unwrap_err();
             assert!(err.contains("no permission compiler"), "{err}");
         }
         assert!(
             compile_launch_permission(
                 "lemonade",
                 &LaunchPermission::axes(Posture::Auto).or_auto_approval(Some(AutoApproval::Native)),
-                None
+                None,
+                false
             )
             .is_ok()
         );
+    }
+
+    /// #697: a Codex launch with `remote_control` is a `codex --remote unix://` client of the
+    /// shared app-server. The `workspace` preset's hosted launch carries no `writable_roots`
+    /// override; its local launch passes the empty list, which clears any root from the user's
+    /// config file. A policy that needs explicit writable roots is refused under `--remote` and
+    /// keeps its `-c …writable_roots=[…]` override on a local launch. The fact is set for Codex
+    /// only.
+    #[test]
+    fn codex_remote_control_refuses_writable_roots_and_omits_the_empty_list() {
+        use fl_core::permissions::{
+            Capability, Pattern, PermissionPolicy, Preset, PresetPolicy, SandboxChoice,
+            UnenforcedDefaults,
+        };
+        // The catalog `workspace` preset ("Work in the project") is the `workspace-web` rule set.
+        let mut workspace = Preset::WorkspaceWeb.policy();
+        workspace.posture = Posture::Auto;
+        workspace.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        let workspace = LaunchPermission::Policy(workspace);
+        for remote in [true, false] {
+            let args = compile_launch_permission("codex", &workspace, None, remote)
+                .unwrap()
+                .args;
+            let roots: Vec<&String> = args
+                .iter()
+                .filter(|a| a.contains("writable_roots"))
+                .collect();
+            if remote {
+                assert!(roots.is_empty(), "{args:?}");
+            } else {
+                assert_eq!(
+                    roots,
+                    ["sandbox_workspace_write.writable_roots=[]"],
+                    "{args:?}"
+                );
+            }
+            assert!(
+                args.iter()
+                    .any(|a| a == "sandbox_workspace_write.network_access=true"),
+                "{args:?}"
+            );
+        }
+
+        let mut external = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault).rule(
+            Capability::FsWriteExternal,
+            Effect::Allow,
+            Some(Pattern::AbsPathGlob {
+                glob: "/data/out/**".into(),
+            }),
+        );
+        external.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        let external = LaunchPermission::Policy(external);
+        let err = compile_launch_permission("codex", &external, None, true).unwrap_err();
+        assert!(
+            err.contains("--remote")
+                && err.contains("Configure additional workspace roots on the server"),
+            "{err}"
+        );
+        let local = compile_launch_permission("codex", &external, None, false)
+            .unwrap()
+            .args;
+        assert!(
+            local
+                .iter()
+                .any(|a| a == r#"sandbox_workspace_write.writable_roots=["/data/out"]"#),
+            "{local:?}"
+        );
+
+        assert!(launch_facts(Vendor::Codex, true).remote_app_server);
+        assert!(!launch_facts(Vendor::Codex, false).remote_app_server);
+        for vendor in Vendor::ALL.into_iter().filter(|v| *v != Vendor::Codex) {
+            assert!(!launch_facts(vendor, true).remote_app_server, "{vendor}");
+        }
     }
 
     /// Launch spec with default [`VendorLaunchOptions`], which every built-in adapter supports.

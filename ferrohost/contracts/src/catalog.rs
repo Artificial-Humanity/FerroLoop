@@ -46,8 +46,8 @@
 //!
 //! Catalogs can come from vendor cache files that FerroLoop does not control, so
 //! [`VendorCatalog::validate`] limits their size: [`MAX_MODELS`], [`MAX_EFFORTS_PER_MODEL`],
-//! [`MAX_SELECTABLE_WINDOWS`], [`MAX_PERMISSION_PRESETS`], [`MAX_ID_BYTES`] and
-//! [`MAX_LABEL_BYTES`].
+//! [`MAX_SELECTABLE_WINDOWS`], [`MAX_PERMISSION_PRESETS`], [`MAX_ID_BYTES`],
+//! [`MAX_LABEL_BYTES`] and [`MAX_DESCRIPTION_BYTES`].
 //!
 //! # Control characters
 //!
@@ -90,8 +90,15 @@ pub const MAX_PERMISSION_PRESETS: usize = 8;
 /// The longest model, effort or permission preset id, in UTF-8 bytes.
 pub const MAX_ID_BYTES: usize = 128;
 
-/// The longest model, effort or permission preset label, or preset description, in UTF-8 bytes.
+/// The longest model, effort or permission preset label, in UTF-8 bytes.
 pub const MAX_LABEL_BYTES: usize = 256;
+
+/// The longest permission preset description that a reader accepts, in UTF-8 bytes. Longer than
+/// a label: a description carries every sentence about what the vendor cannot enforce, and
+/// those are never dropped to fit. FerroDeck clients deployed before #699 still cap descriptions
+/// at [`MAX_LABEL_BYTES`] and reject the whole catalog when one is longer, so the built-in
+/// presets stay within 256 bytes (a registry test checks it); this larger limit is headroom.
+pub const MAX_DESCRIPTION_BYTES: usize = 512;
 
 /// Where a catalog answer came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -364,7 +371,7 @@ pub enum CatalogError {
     ControlCharacterInPresetDescription { preset: String },
     #[error(
         "permission preset `{preset}` has a description {len} bytes long; the limit is \
-         {MAX_LABEL_BYTES}"
+         {MAX_DESCRIPTION_BYTES}"
     )]
     PresetDescriptionTooLong { preset: String, len: usize },
     #[error("more than one permission preset is the default")]
@@ -510,7 +517,7 @@ impl VendorCatalog {
                         preset: name(),
                     });
                 }
-                if description.len() > MAX_LABEL_BYTES {
+                if description.len() > MAX_DESCRIPTION_BYTES {
                     return Err(CatalogError::PresetDescriptionTooLong {
                         preset: name(),
                         len: description.len(),
