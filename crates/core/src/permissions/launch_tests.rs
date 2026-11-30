@@ -393,6 +393,33 @@ fn claude_policy_without_settings_changes_by_respawn() {
     );
 }
 
+/// With a hot posture channel proven, a Claude policy compile alone needs no respawn: the
+/// posture is `session` and the rules are `pending_next_start`. The launch carries the rules as
+/// an argument, so the same policy launched needs a respawn: `requires_respawn` is computed
+/// again from the launch change classes.
+#[test]
+fn hot_posture_launch_needs_respawn_for_its_rules() {
+    let facts = pty().with(ProvenFact::HotEdit(ChangeField::Posture));
+    let policy = Preset::Workspace.policy();
+    let posture_class = |plan: &CompiledPlan| {
+        plan.change_classes
+            .iter()
+            .find(|e| e.field == ChangeField::Posture)
+            .unwrap()
+            .class
+    };
+    let before = compile(Vendor::Claude, &facts, &policy).unwrap();
+    assert_eq!(posture_class(&before), ChangeClass::Session);
+    assert!(!before.requires_respawn, "{:?}", before.change_classes);
+    let launch = compile_launch(Vendor::Claude, &facts, &LaunchPermission::Policy(policy)).unwrap();
+    assert_eq!(posture_class(&launch.plan), ChangeClass::Session);
+    assert!(
+        launch.plan.requires_respawn,
+        "{:?}",
+        launch.plan.change_classes
+    );
+}
+
 // ---------------------------------------------------------------- Codex
 
 /// A Codex shell rule compiles to an execpolicy rules file, which no launch argument carries:
@@ -644,6 +671,180 @@ fn codex_config_without_override_form_is_refused() {
             ),
             "{content}"
         );
+    }
+}
+
+/// A Codex plan under posture `auto` with `config.toml` content added as a native file.
+fn codex_plan_with_config(content: &str) -> CompiledPlan {
+    let mut plan =
+        compile_posture(Vendor::Codex, &pty(), Posture::Auto, AutoApproval::AskHuman).unwrap();
+    plan.config_files.push(NativeFile {
+        target: ConfigTarget::CodexConfig,
+        format: NativeFormat::Toml,
+        content: content.to_owned(),
+    });
+    plan
+}
+
+/// The `writable_roots` override in `args`, parsed back with the TOML crate.
+fn writable_roots(args: &[String]) -> Vec<String> {
+    let o: Vec<&str> = overrides(args)
+        .into_iter()
+        .filter(|kv| kv.starts_with("sandbox_workspace_write.writable_roots="))
+        .collect();
+    assert_eq!(o.len(), 1, "{args:?}");
+    let (_, value) = o[0].split_once('=').unwrap();
+    let back: toml::Table = toml::from_str(&format!("v = {value}")).unwrap();
+    back["v"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// External write roots with hostile characters reach Codex `writable_roots` as one `-c`
+/// value that the TOML crate parses back to exactly the roots. A quote, `=`, `#` and U+2028
+/// go through the full launch compile. The policy refuses `\` and control characters, so those
+/// reach the conversion only in a native file.
+#[test]
+fn codex_writable_roots_with_hostile_characters_parse_back() {
+    let roots = [
+        "/opt/a\"b",
+        "/opt/c=d",
+        "/opt/e#f",
+        "/opt/g\u{2028}h",
+        "/opt/i\" = \"j # k",
+    ];
+    let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault);
+    for root in roots {
+        policy = policy.rule(
+            Capability::FsWriteExternal,
+            Effect::Allow,
+            Some(Pattern::AbsPathGlob {
+                glob: format!("{root}/**"),
+            }),
+        );
+    }
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let launch = compile_launch(Vendor::Codex, &pty(), &LaunchPermission::Policy(policy)).unwrap();
+    let mut expected: Vec<String> = roots.iter().map(|r| (*r).to_owned()).collect();
+    expected.sort();
+    assert_eq!(writable_roots(launch.args()), expected);
+
+    // The policy refuses a root with `\` or a control character.
+    for root in ["/opt/a\\b", "/opt/c\nd", "/opt/e\u{7f}f"] {
+        let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault).rule(
+            Capability::FsWriteExternal,
+            Effect::Allow,
+            Some(Pattern::AbsPathGlob {
+                glob: format!("{root}/**"),
+            }),
+        );
+        policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        assert!(
+            matches!(
+                compile_launch(Vendor::Codex, &pty(), &LaunchPermission::Policy(policy)),
+                Err(CompileRefusal::InvalidPolicy(_))
+            ),
+            "{root:?}"
+        );
+    }
+
+    // In a native file they are converted and parse back.
+    let roots = [
+        "/opt/a\"b",
+        "/opt/a\\b",
+        "/opt/c\nd",
+        "/opt/e\u{7f}f",
+        "/opt/g\u{2028}h",
+        "/opt/i=j#k",
+    ];
+    let mut section = toml::Table::new();
+    section.insert(
+        "writable_roots".into(),
+        toml::Value::Array(roots.iter().map(|r| toml::Value::from(*r)).collect()),
+    );
+    let mut config = toml::Table::new();
+    config.insert(
+        "sandbox_workspace_write".into(),
+        toml::Value::Table(section),
+    );
+    let plan = per_session(codex_plan_with_config(&toml::to_string(&config).unwrap())).unwrap();
+    assert_eq!(writable_roots(&plan.launch_args), roots);
+}
+
+/// The conversion refuses a `config.toml` key that the launch arguments already set: Codex
+/// lets a later duplicate key win silently. The same config converts without the clash.
+fn assert_override_clash_refused(existing: [&str; 2]) {
+    let content = "web_search = \"disabled\"\n";
+    per_session(codex_plan_with_config(content)).unwrap();
+    let mut plan = codex_plan_with_config(content);
+    plan.launch_args.extend(existing.map(str::to_owned));
+    assert!(
+        matches!(
+            per_session(plan),
+            Err(CompileRefusal::InternalInvariant(m)) if m == "`-c web_search` is set twice"
+        ),
+        "{existing:?}"
+    );
+}
+
+#[test]
+fn codex_override_clash_with_short_form_is_refused() {
+    assert_override_clash_refused(["-c", "web_search=\"live\""]);
+}
+
+#[test]
+fn codex_override_clash_with_long_form_is_refused() {
+    assert_override_clash_refused(["--config", "web_search=\"live\""]);
+}
+
+#[test]
+fn codex_override_clash_with_spaced_key_is_refused() {
+    assert_override_clash_refused(["-c", " web_search = \"live\""]);
+}
+
+/// A datetime value has no `-c` spelling: the conversion refuses it, typed, also in an array.
+#[test]
+fn codex_config_datetime_is_refused() {
+    for content in [
+        "x = 1979-05-27T07:32:00Z\n",
+        "x = 1979-05-27\n",
+        "x = 07:32:00\n",
+        "x = [1979-05-27T07:32:00Z]\n",
+    ] {
+        assert!(
+            matches!(
+                per_session(codex_plan_with_config(content)),
+                Err(CompileRefusal::NoPerSessionForm {
+                    vendor: Vendor::Codex,
+                    target: ConfigTarget::CodexConfig,
+                    ..
+                })
+            ),
+            "{content}"
+        );
+    }
+}
+
+/// Integers and booleans are written bare, never as strings, also in arrays.
+#[test]
+fn codex_config_integers_and_booleans_are_bare() {
+    let plan = per_session(codex_plan_with_config(
+        "n = 5\nneg = -3\nyes = true\nno = false\nlist = [1, 2]\nflags = [true, false]\n",
+    ))
+    .unwrap();
+    let o = overrides(&plan.launch_args);
+    for kv in [
+        "n=5",
+        "neg=-3",
+        "yes=true",
+        "no=false",
+        "list=[1, 2]",
+        "flags=[true, false]",
+    ] {
+        assert!(o.contains(&kv), "{kv} in {o:?}");
     }
 }
 
