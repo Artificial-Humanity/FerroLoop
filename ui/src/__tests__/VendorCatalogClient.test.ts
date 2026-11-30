@@ -479,10 +479,11 @@ describe("vendor catalog: the contract's size limits", () => {
       presetWith({ label: bytes(256) }),
       presetWith({ label: bytes(257) }),
     ],
+    // A description has its own, larger limit than a label (#697).
     [
-      "a 256-byte preset description",
-      presetWith({ description: bytes(256) }),
-      presetWith({ description: bytes(257) }),
+      "a 512-byte preset description",
+      presetWith({ description: bytes(512) }),
+      presetWith({ description: bytes(513) }),
     ],
   ])("accepts %s and rejects one more", (_what, atLimit, overLimit) => {
     expect(() => parseVendorCatalogResponse(atLimit)).not.toThrow();

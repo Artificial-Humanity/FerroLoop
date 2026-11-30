@@ -53,9 +53,10 @@ export const MAX_SELECTABLE_WINDOWS = 32;
 export const MAX_PERMISSION_PRESETS = 8;
 /** `MAX_ID_BYTES` in the contract: the UTF-8 length of a model, effort or preset id. */
 export const MAX_ID_BYTES = 128;
-/** `MAX_LABEL_BYTES` in the contract: the UTF-8 length of a model, effort or preset label, or of
- * a preset description. */
+/** `MAX_LABEL_BYTES` in the contract: the UTF-8 length of a model, effort or preset label. */
 export const MAX_LABEL_BYTES = 256;
+/** `MAX_DESCRIPTION_BYTES` in the contract: the UTF-8 length of a preset description. */
+export const MAX_DESCRIPTION_BYTES = 512;
 
 // Rust's `char::is_whitespace` (Unicode White_Space), which `str::trim` removes. JavaScript's
 // `trim` differs: it removes U+FEFF and keeps U+0085.
@@ -214,9 +215,14 @@ function parseEffort(c: Checker, raw: unknown, path: string): EffortOption {
   };
 }
 
-function optionalLabel(c: Checker, raw: unknown, path: string): string | null {
+function optionalLabel(
+  c: Checker,
+  raw: unknown,
+  path: string,
+  maxBytes: number = MAX_LABEL_BYTES,
+): string | null {
   const label = c.optionalString(raw, path);
-  return label === null ? null : c.bounded(label, path, MAX_LABEL_BYTES);
+  return label === null ? null : c.bounded(label, path, maxBytes);
 }
 
 function parseModel(c: Checker, raw: unknown, path: string): ModelOption {
@@ -277,7 +283,12 @@ function parsePermissionPresets(c: Checker, raw: unknown): PermissionPreset[] {
     if (ids.has(id)) duplicate = true;
     ids.add(id);
     const label = c.bounded(c.id(p.label, `${at}.label`), `${at}.label`, MAX_LABEL_BYTES);
-    const description = optionalLabel(c, p.description, `${at}.description`);
+    const description = optionalLabel(
+      c,
+      p.description,
+      `${at}.description`,
+      MAX_DESCRIPTION_BYTES,
+    );
     const posture = c.id(p.posture, `${at}.posture`);
     const sandbox = c.id(p.sandbox, `${at}.sandbox`);
     // Missing or `null`: the vendor's default rules.

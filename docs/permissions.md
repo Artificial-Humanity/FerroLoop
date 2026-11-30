@@ -173,8 +173,10 @@ compile(vendor: Vendor, facts: &VendorFacts, policy: &PermissionPolicy)
 ```
 
 `VendorFacts` is everything the caller knows: the `transport` (`pty`, `print`, `app_server`,
-`msp`), the `installed_version`, a set of `capabilities_proven`, and three vendor-specific
-lists (`exact_commands` for Antigravity, `muse_profiles` for Muse, `sandbox_profile` for Grok).
+`msp`), the `installed_version`, a set of `capabilities_proven`, three vendor-specific
+lists (`exact_commands` for Antigravity, `muse_profiles` for Muse, `sandbox_profile` for Grok),
+and `remote_app_server` for Codex (the launch is a `codex --remote` client of the shared
+app-server; absent means `false`).
 A proven fact is one of: `interactive_ask`, `fs_enforcement_coverage`, `hard_deny(capability)`,
 `hot_edit(field)`, `runtime_proven(surface)`, `execpolicy_allow_keeps_sandbox` (Codex) and
 `profile_confines_external` (Muse). Nothing is assumed. Profile and sandbox ids may not start
@@ -214,7 +216,11 @@ Notes on what degrades:
   root, and falls back to the default protected-path deny; an ask on an external read likewise
   withdraws the read allows; an ask on workspace reads is refused.
 * **Codex.** Extra writable directories are explicit `writable_roots`, and only for a pattern
-  that is exactly a directory subtree under the workspace-write sandbox. A narrower workspace
+  that is exactly a directory subtree under the workspace-write sandbox. With no such root a
+  local launch still writes `writable_roots = []`: Codex 0.172.0 keeps the roots of the user's
+  `config.toml` when the key is left out, and an explicit empty list clears them. A hosted launch
+  (`remote_app_server`) leaves the key out, and the shared app-server sets the extra writable
+  roots (see [Launch](#launch)). A narrower workspace
   write rule never widens the sandbox: a scoped write deny selects `read-only`. A coarse grant
   never satisfies a narrower policy. Shell rules are argv prefixes only; a string glob loses its
   wildcard part (stricter) or is not granted; only plain tokens become pattern elements, and a
@@ -304,10 +310,47 @@ sandbox off on Codex and Muse), `FsEnforcementRequired`, `UnenforcedRequest`,
 A launch writes no file. `compile_launch` compiles a `LaunchPermission` (the posture axes, or a
 full policy) and turns each native file into per-session arguments: Claude settings become one
 `--settings <json>`, a Codex `config.toml` key becomes `-c key=value`. A file with no such form
-refuses the launch (`NoPerSessionForm`): a Codex execpolicy rules file (shell rules), and a Codex
+refuses the launch (`NoPerSessionForm`): a Codex execpolicy rules file (shell rules), a Codex
 `mcp_servers.<server>.enabled` key, which aborts Codex at startup when the server is not
-defined. In a policy launch every rule field changes by `respawn` (no channel edits a running
+defined, and, on a hosted Codex launch (`remote_app_server`: a `codex --remote unix://` client
+of the shared app-server), a `sandbox_workspace_write.writable_roots` key. Codex 0.172.0 exits
+at startup with "writable_roots overrides are not supported with --remote. Configure additional
+workspace roots on the server.", so a policy whose external write allow compiles to an explicit
+root is refused with that reason; add the directory to the app-server's own configuration
+instead (#697). The other `[sandbox_workspace_write]` keys (`network_access`,
+`exclude_slash_tmp`, `exclude_tmpdir_env_var`) are still passed as `-c` overrides: the 0.172.0
+binary has no other `--remote` override refusal, and a live `network_access=true` launch did not
+fail. Whether the shared server applies a client's sandbox overrides is not runtime-proven. The
+Hub sets `remote_app_server` for a Codex launch exactly when it launches with remote control
+(`FL_WIRE_REMOTE_CONTROL`, on by default), the switch that makes both launch tiers add
+`--remote unix://`. In a policy launch every rule field changes by `respawn` (no channel edits a running
 process's arguments), except the Codex shell rules.
+
+Writable roots on Codex, local and hosted (#697):
+
+| Launch | `writable_roots` argument | Extra writable roots in effect |
+| --- | --- | --- |
+| Local (`remote_app_server` false) | `-c sandbox_workspace_write.writable_roots=[...]`, the empty list when no root is allowed | Exactly the compiled list; the empty list clears the roots of the user's config file |
+| Hosted (`remote_app_server` true) | None; an explicit root refuses the launch (`NoPerSessionForm`) | The shared app-server's own roots, which FerroLoop does not know |
+
+On a hosted launch in the `workspace-write` sandbox, external writes are therefore not fully
+enforced: writes inside the server's roots run without a prompt. The compiler reports this:
+
+* The canonical external-write default (`ask fs_write_external`, a policy that names no
+  external-write rule, such as "Work in the project") gets an `unsupported` receipt line that says
+  the server sets the roots, and `plan.unenforced` lists it as an ungated ask. The launch goes
+  ahead, disclosed. The catalog text of the Codex `workspace` preset says "Hosted: server
+  adds writable folders."
+* An explicit external-write deny or ask is refused before spawn (`UnenforceableDeny` or
+  `UnenforceableAsk`), with a reason that names the server-set roots: FerroLoop cannot see or
+  exclude them, so the rule would not hold inside them.
+* The `read-only` sandbox (`plan`, or a policy that a workspace-write restriction tightens to
+  read-only) writes nowhere, so the server's roots do not apply and nothing changes. The client
+  sends its sandbox mode with the thread start (Codex 0.172.0 `thread_start_params`), and only the
+  workspace roots are left to the server.
+
+A hosted Codex restart starts a fresh thread, so this covers every hosted Codex launch;
+FerroLoop's thread resume is Claude-only today.
 
 `POST /api/v1/sessions/spin-up` takes one of:
 
@@ -393,7 +436,7 @@ gets a 403, as for a chosen `context_window`, when the request has
 or a plain `posture: bypass` with no preset or policy (#684). A Peer keeps every other catalog
 preset (including a Codex or Muse workspace preset that acknowledges unenforced defaults in its
 catalog entry), any other policy and any other plain posture. A remodel or balance switch takes
-no permission from its request: it compiles the stored one. Remodel is Owner-only; a balance
+no permission from its request: it uses the stored one. Remodel is Owner-only; a balance
 switch, which a Peer may run with an Owner warrant, is not refused for an agent whose stored
 permission is `bypass`. The Hub compiles the permission with its auto-approval setting
 for the vendor; a refusal is a 400 with the compiler's reason, before anything starts. The hosted
@@ -402,17 +445,8 @@ or policy, even one that resolves to a posture alone (the `ask` preset), so a re
 switch that omits the posture keeps it. It is absent for a request with a posture alone, and in
 older records, which launch with their `posture`. A preset is stored as what it resolved to, so
 a later catalog change does not change a running agent. Restart, respawn, Claude `--resume` and
-remodel compile the stored permission. A remodel `posture` may only repeat it.
-
-A remodel or balance switch to another vendor does not compile the old vendor's resolved preset
-for the new vendor: the preset follows the agent by id to the target vendor's catalog preset of
-the same id, which is compiled for that vendor. When the target vendor's catalog has no preset
-of that id, the remodel or balance switch is refused, before the old session stops. (This is
-the intended behaviour; the Hub change for item 1 of the #695 review implements it. Without
-it, a default Claude or Grok agent, which stores `workspace` with `unenforced_defaults:
-refuse`, cannot move to Codex, Muse or Antigravity, which refuse that permission.) A stored
-policy (from the Advanced controls) is compiled for the new vendor as it is, and the remodel or
-balance switch fails, before the old session stops, when that vendor refuses it.
+a remodel to the same vendor compile the stored permission; a remodel to another vendor follows
+the preset by id or compiles the policy (see below). A remodel `posture` may only repeat it.
 
 The Hub compiles once and hands the arguments to the launch tier (`permission_args`), which puts
 them where its permission flags go and adds none of its own: no posture flag, and no Muse
@@ -420,6 +454,49 @@ them where its permission flags go and adds none of its own: no posture flag, an
 compiles that posture as before (Muse `auto` still turns its sandbox off). For Claude, the hosted
 update settings (`env.DISABLE_AUTOUPDATER`) merge into the permission's one `--settings`; a value
 that disagrees with them is a 400.
+
+### Remodel and balance switch to another vendor
+
+A preset follows the agent by its id. The record also stores the id of the catalog preset that
+the agent was spun up with (`permission_preset`). A remodel or balance switch to another vendor
+resolves the same id from the target vendor's catalog (the Hub's cached catalog answer, else the
+built-in one, as at spin-up) and launches with that preset. The target's own tailoring applies:
+a Claude or Grok agent spun up with `workspace` moves to Codex, Muse or Antigravity with that
+vendor's `workspace`, which acknowledges the protected-path deny that the vendor cannot enforce.
+The new record keeps the id and stores the target's resolved preset.
+
+When the target vendor's catalog has no preset with that id (for example `ask` on Codex), the
+remodel is refused (400) with an error that names the id and the target vendor, before the old
+session stops. The Hub never selects a different preset. A balance plan skips that switch
+(`not_remodelable`).
+
+A preset that needs confirmation on the target (`full-access`) follows only when the target
+preset defines the permission that the Owner confirmed at spin-up. When the Owner confirms a
+preset that needs confirmation, the record stores `permission_preset_confirmed: true` and the
+confirmed preset's definition (`confirmed_permission`: its `posture`, `sandbox`, `rules` and
+`unenforced_defaults`). The id alone authorizes nothing, because the same id can define a
+different permission on another vendor or in a later catalog. When the target preset's
+definition is not equal to the stored one, the remodel is refused (400) before the old session
+stops, with an error that names the id and the target vendor and says that its permissions
+differ from what the Owner confirmed. The built-in `full-access` (posture `bypass`, sandbox off,
+the vendor's default rules, unenforced defaults refused) is the same on every vendor, so it
+follows. Every move carries the definition from the original spin-up unchanged, so each move of
+a chain is compared with what the Owner confirmed, not with the previous vendor's preset.
+
+Only the Owner can send `confirm_permission_preset`, so a balance switch by a Peer with a
+warrant cannot get a permission that needs confirmation unless the Owner confirmed it for that
+agent. When the target preset needs confirmation and the spin-up did not confirm it, the
+remodel is refused (400) for every caller, also the Owner. A record that has
+`permission_preset_confirmed: true` but no `confirmed_permission` (written before that field)
+is refused in the same way, and the error says that the confirmation cannot be compared. A
+target preset that needs no confirmation follows without a stored confirmation. Following a
+preset never confirms it.
+
+A record without a preset id keeps the earlier behaviour: the remodel compiles the stored
+permission for the new vendor, and fails before the old session stops when that vendor refuses
+it. Such a record is one spun up with a `permission_policy`, with a posture alone, or by a Hub
+older than this field. A posture change after spin-up also removes the preset id, because the
+permission is then not the preset's permission.
 
 ### Rolling the Hub back
 
@@ -434,6 +511,14 @@ up from the dialog since presets came to it, not only to agents for which someon
 permission. Before you roll the Hub back, stop every agent that was spun up with a
 `permission_preset` or `permission_policy` (its record shows `launch_permission`), or respawn it
 with a posture alone.
+
+A Hub older than the preset id ignores `permission_preset`, `permission_preset_confirmed` and
+`confirmed_permission`. It compiles the stored permission on a remodel to another vendor, so a
+remodel of a `workspace` agent to Codex, Muse or Antigravity is refused again. When it writes a
+session record again (for example on a restart, a respawn or a posture change), it drops the
+preset id and the confirmation from that record. After you upgrade the Hub again, those records
+have no preset id, so a remodel uses the earlier behaviour with the stored resolved permission
+(see above). Records that the older Hub did not write again keep the preset id.
 
 ## What this does not do
 
