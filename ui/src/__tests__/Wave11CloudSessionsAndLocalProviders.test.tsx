@@ -11,6 +11,7 @@ import {
   SettingsModal,
 } from "../components/SettingsModal";
 import { SpinUpAgentModal } from "../components/SpinUpAgentModal";
+import { stubGoldenVendors, waitForSpinUpCatalog } from "./fixtures/vendors";
 
 afterEach(() => {
   cleanup();
@@ -150,7 +151,8 @@ describe("Wave 11 Item 2 (Record #72): Local Model & API-Key Agent Lifecycle UI"
     );
   });
 
-  it("exposes local/API-key provider preset selector in SpinUpAgentModal with endpoint & lifecycle preview", () => {
+  it("offers no provider preset selector of its own in SpinUpAgentModal: a local provider is a vendor only when the Hub's catalog says it can launch", async () => {
+    stubGoldenVendors();
     render(
       <SpinUpAgentModal
         isOpen={true}
@@ -158,19 +160,13 @@ describe("Wave 11 Item 2 (Record #72): Local Model & API-Key Agent Lifecycle UI"
         initialProject="FerroLoop"
       />,
     );
+    await waitForSpinUpCatalog();
 
-    expect(screen.getByTestId("spin-up-local-provider-section")).toBeTruthy();
-    const select = screen.getByTestId(
-      "spin-up-local-provider-select",
-    ) as HTMLSelectElement;
-    expect(select.value).toBe("vendor-native");
-
-    fireEvent.change(select, { target: { value: "lemonade-rocm" } });
-    expect(select.value).toBe("lemonade-rocm");
-
-    const preview = screen.getByTestId(
-      "spin-up-local-provider-endpoint-preview",
-    );
-    expect(preview.textContent).toContain("http://127.0.0.1:8000/v1 (ROCm)");
+    // The #72 selector (a preview that was never sent) is gone.
+    expect(screen.queryByTestId("spin-up-local-provider-section")).toBeNull();
+    expect(screen.queryByTestId("spin-up-local-provider-select")).toBeNull();
+    // A catalog-only vendor (no `launch` capability) is not offered.
+    const vendors = screen.getByTestId("spin-up-vendor-select") as HTMLSelectElement;
+    expect(Array.from(vendors.options).map((o) => o.value)).toEqual(["aurelith", "zephyrine"]);
   });
 });

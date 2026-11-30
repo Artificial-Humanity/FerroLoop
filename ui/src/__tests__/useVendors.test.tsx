@@ -627,6 +627,53 @@ describe("useVendorCatalog", () => {
     expect(consoleError).not.toHaveBeenCalled();
   });
 
+  it("reload fetches again without refresh=1 after a failed load, and recovers", async () => {
+    let status = 500;
+    const { client, urls } = hub(() =>
+      status === 200 ? { status, body: catalog() } : { status, body: { error: "hub down" } },
+    );
+    const { result } = renderHook(() => useVendorCatalog("quillmoor", client));
+    await waitFor(() => expect(result.current.errorStatus).toBe(500));
+    status = 200;
+    await act(async () => {
+      await result.current.reload();
+    });
+    expect(result.current).toMatchObject({ loading: false, error: null, errorStatus: null });
+    expect(result.current.catalog?.vendor).toBe("quillmoor");
+    expect(urls()).toEqual([
+      "/api/v1/vendors/quillmoor/catalog",
+      "/api/v1/vendors/quillmoor/catalog",
+    ]);
+  });
+
+  it("does nothing when a reload kept from before is called after unmount", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    const { client, fetchImpl } = hub(() => ({ status: 200, body: catalog() }));
+    const { result, unmount } = renderHook(() => useVendorCatalog("quillmoor", client));
+    await waitFor(() => expect(result.current.catalog).not.toBeNull());
+    const { reload } = result.current;
+    const before = result.current;
+    unmount();
+
+    await act(async () => {
+      await reload();
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(result.current).toBe(before);
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("shows a client that throws at once as an error state, not a crash", async () => {
+    const client = new HubApiClient();
+    vi.spyOn(client, "getVendorCatalog").mockImplementation(() => {
+      throw new Error("no catalog method");
+    });
+    const { result } = renderHook(() => useVendorCatalog("quillmoor", client));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current).toMatchObject({ catalog: null, error: "no catalog method" });
+    expect(vendorCacheSize().catalogs).toBe(0);
+  });
+
   it("fetches once under StrictMode", async () => {
     const { client, fetchImpl } = hub(() => ({ status: 200, body: catalog() }));
     const wrapper = ({ children }: { children: ReactNode }) => <StrictMode>{children}</StrictMode>;
@@ -775,6 +822,17 @@ describe("useVendors", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(result.current).toBe(before);
     expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("shows a client that throws at once as an error state, not a crash", async () => {
+    const client = new HubApiClient();
+    vi.spyOn(client, "getVendors").mockImplementation(() => {
+      throw new Error("no vendors method");
+    });
+    const { result } = renderHook(() => useVendors(client));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current).toMatchObject({ vendors: [], error: "no vendors method" });
+    expect(vendorCacheSize().lists).toBe(0);
   });
 
   it("shows an error state", async () => {

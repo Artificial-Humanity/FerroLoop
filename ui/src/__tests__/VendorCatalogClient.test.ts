@@ -7,35 +7,11 @@ import {
   parseVendorsResponse,
   utf8ByteLength,
 } from "../api/vendors";
-
-// Copied byte for byte from `golden_json_of_both_endpoints` in
-// crates/hub/src/vendors_api_tests.rs. If the Hub's JSON changes, both tests must change.
-const GOLDEN_VENDORS =
-  '{"vendors":[{"capabilities":["catalog"],"colour":"violet",' +
-  '"id":"lumenfall","label":"Lumenfall"}]}';
-const GOLDEN_MODELS =
-  '"models":[{"context_window":200000,"default_effort":"high",' +
-  '"effort_required":true,"efforts":[{"id":"low","label":"Low"},' +
-  '{"id":"high","label":"High"}],"id":"lumen-large","is_default":true,' +
-  '"label":"Lumen Large","selectable_windows":[200000,1000000]}],' +
-  '"models_source":{"max_age_ms":3153600000000,"observed_at_ms":1700000000000,' +
-  '"source":"cache"},' +
-  '"permission_modes":[{"is_default":false,"posture":"ask"},' +
-  '{"is_default":true,"posture":"auto"}],' +
-  '"permission_presets":[{"description":"Asks before each change or command.",' +
-  '"id":"ask","is_default":true,"label":"Ask before changes","posture":"ask",' +
-  '"requires_confirmation":false,"rules":null,"sandbox":"vendor-default",' +
-  '"unenforced_defaults":"refuse"},' +
-  '{"description":null,"id":"open","is_default":false,"label":"Open",' +
-  '"posture":"auto","requires_confirmation":true,"rules":"custom","sandbox":"off",' +
-  '"unenforced_defaults":"acknowledge"}],' +
-  '"permission_source":{"max_age_ms":3153600000000,' +
-  '"observed_at_ms":1700000000000,"source":"live"},';
-const GOLDEN_CATALOG = `{"error":null,${GOLDEN_MODELS}"stale":false,"vendor":"lumenfall"}`;
-const GOLDEN_STALE_CATALOG =
-  '{"error":{"kind":"transport","message":"the vendor catalog could ' +
-  `not be read; the Owner can see why"},${GOLDEN_MODELS}"stale":true,` +
-  '"vendor":"lumenfall"}';
+import {
+  GOLDEN_CATALOG,
+  GOLDEN_STALE_CATALOG,
+  GOLDEN_VENDORS,
+} from "./fixtures/vendors";
 
 function respond(status: number, body: string) {
   return new Response(body, { status, headers: { "Content-Type": "application/json" } });

@@ -29,6 +29,8 @@ import {
 } from "../components/SpinUpAgentModal";
 import type { RulePreset } from "../types/api";
 import { goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
+import { stubGoldenVendors, waitForSpinUpCatalog } from "./fixtures/vendors";
+import { parseVendorsResponse } from "../api/vendors";
 
 /** The compile input of a served rule set, as the dialogs build it. */
 function served(preset: RulePreset) {
@@ -219,7 +221,15 @@ describe("Wave 8 & Wave 9 (Record #103): Universal Agent Permission 3-Layer Mode
       resolvePermissionChangeClass("antigravity", "pipe-rpc", "posture"),
     ).toBe("respawn");
 
+    // The compile receipt preview is FerroDeck's Claude text (vendor-specific until P7); the
+    // vendor list comes from the Hub (#635).
+    stubGoldenVendors().vendors.mockResolvedValue(
+      parseVendorsResponse({
+        vendors: [{ id: "claude", label: "Claude", colour: "orange", capabilities: ["launch"] }],
+      }).vendors,
+    );
     render(<SpinUpAgentModal isOpen={true} onClose={() => {}} />);
+    await waitForSpinUpCatalog();
 
     expect(await screen.findByTestId("spin-up-compile-receipt")).toBeTruthy();
     expect(screen.getByTestId("spin-up-permissions-section")).toBeTruthy();

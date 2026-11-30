@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { roleLabel, roleOptions, selectedRoleOptions } from "../hooks/useRoles";
-import { SPIN_UP_VENDORS, spinUpProjectOptions } from "../components/SpinUpAgentModal";
+import { spinUpProjectOptions, spinUpVendorOptions } from "../components/SpinUpAgentModal";
+import { goldenLaunchVendors } from "./fixtures/vendors";
 import { THINKING_LEVEL_OPTIONS } from "../components/AgentSettingsModal";
 import { SettingsModal } from "../components/SettingsModal";
 
@@ -83,7 +84,8 @@ describe("operator labels and settings navigation", () => {
   });
   it("shows human labels for projects, vendors and thinking levels", () => {
     expect(spinUpProjectOptions([{ slug: "ferroloop", name: "FerroLoop" } as never])[0]).toEqual({ value: "ferroloop", label: "FerroLoop" });
-    expect(SPIN_UP_VENDORS.find((v) => v.value === "codex")?.label).toBe("OpenAI Codex");
+    // Vendor labels are the Hub catalog's (#635); FerroDeck keeps no vendor list.
+    expect(spinUpVendorOptions(goldenLaunchVendors()).find((v) => v.value === "zephyrine")?.label).toBe("Zephyrine CLI");
     expect(THINKING_LEVEL_OPTIONS.find((v) => v.value === "medium")?.label).toBe("Balanced");
   });
   it("offers keyboard-accessible section buttons", () => {

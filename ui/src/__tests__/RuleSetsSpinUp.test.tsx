@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HubApiClient } from "../api/client";
 import {
   buildCanonicalPermissionPolicy,
@@ -16,6 +16,17 @@ import type {
 import { TEST_PROJECTS } from "./fixtures/testAgents";
 import { parseRuleSetsResponse } from "../api/ruleSets";
 import { GOLDEN_RULE_SETS, goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
+import {
+  previewedLaunchVendors,
+  stubGoldenVendors,
+  waitForSpinUpCatalog,
+} from "./fixtures/vendors";
+
+// The catalogs come from the Hub's golden vendor catalog (#635). The vendors are ones the
+// permission preview knows: for any other vendor the dialog sends the posture alone.
+beforeEach(() => {
+  stubGoldenVendors().vendors.mockImplementation(async () => previewedLaunchVendors());
+});
 
 afterEach(() => {
   cleanup();
@@ -79,6 +90,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     for (const id of RULE_CONTROLS) expect(screen.getByTestId(id)).toBeDisabled();
     // A touched posture would send a policy; without rule sets it sends the posture.
     fireEvent.change(screen.getByTestId("spin-up-posture-select"), { target: { value: "ask" } });
+    await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
     expect(onSpinUp.mock.calls[0][0]).toMatchObject({ posture: "ask" });
@@ -106,6 +118,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     expect(
       (screen.getByTestId("spin-up-perm-select-shell_exec") as HTMLSelectElement).value,
     ).toBe("ask");
+    await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
     expect(onSpinUp.mock.calls[0][0].permission_policy).toEqual({
@@ -137,8 +150,9 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     const onSpinUp = renderDialog();
     await screen.findByText(/Rule sets unavailable \(Hub is down\)/);
     expect(postureOptions().bypass.disabled).toBe(true);
-    // Even a forced selection is refused before the request: the Hub would not gate it.
+    // Even a forced selection is refused before the request.
     fireEvent.change(screen.getByTestId("spin-up-posture-select"), { target: { value: "bypass" } });
+    await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     expect(await screen.findByRole("alert")).toHaveTextContent(/bypass needs the Hub's rule sets/);
     expect(onSpinUp).not.toHaveBeenCalled();
@@ -150,6 +164,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     await screen.findByTestId("spin-up-compile-receipt");
     expect(postureOptions().bypass.disabled).toBe(false);
     fireEvent.change(screen.getByTestId("spin-up-posture-select"), { target: { value: "bypass" } });
+    await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
     const policy = onSpinUp.mock.calls[0][0].permission_policy as CanonicalPermissionPolicy;
@@ -173,6 +188,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     for (const id of RULE_CONTROLS) expect(screen.getByTestId(id)).toBeDisabled();
     expect(postureOptions().bypass.disabled).toBe(true);
     fireEvent.change(screen.getByTestId("spin-up-posture-select"), { target: { value: "ask" } });
+    await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
     expect(onSpinUp.mock.calls[0][0]).not.toHaveProperty("permission_policy");
@@ -188,6 +204,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     fireEvent.change(mode, { target: { value: "auto-accept" } });
     expect(screen.getByTestId("spin-up-posture-select")).toHaveValue("bypass");
     expectBypassGrid();
+    await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
     const policy = onSpinUp.mock.calls[0][0].permission_policy as CanonicalPermissionPolicy;
@@ -200,6 +217,8 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
 
   it("locks a granular grid under bypass and restores the user's edits on leaving it", async () => {
     stubGoldenRuleSets();
+    // The compile receipt preview below is FerroDeck's Claude text (vendor-specific until P7):
+    // the beforeEach serves `claude` first.
     const onSpinUp = renderDialog();
     await screen.findByTestId("spin-up-compile-receipt");
     fireEvent.change(screen.getByTestId("spin-up-permission-mode-select"), {
@@ -218,6 +237,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     expect(screen.getByTestId("spin-up-compile-receipt")).toHaveTextContent(
       /fs_write_protected compiled as tool-scoped deny/,
     );
+    await waitForSpinUpCatalog();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
     const policy = onSpinUp.mock.calls[0][0].permission_policy as CanonicalPermissionPolicy;
@@ -268,6 +288,7 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
       fireEvent.change(screen.getByTestId("spin-up-posture-select"), {
         target: { value: posture },
       });
+      await waitForSpinUpCatalog();
       fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
       await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
       const policy = onSpinUp.mock.calls[0][0].permission_policy as CanonicalPermissionPolicy;

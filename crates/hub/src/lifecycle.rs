@@ -69,10 +69,15 @@ pub const SPIN_UP_ROLES: [&str; 12] = [
     "journalist",
     "lab-manager",
 ];
-/// The five subscription-CLI vendors. Not the list `spin-up` accepts: every decision about a
+/// The five subscription-CLI vendors: the vendors whose agents run on a flat-rate subscription,
+/// not on metered API billing. Balance moves an agent only between these
+/// ([`crate::balance_api`]'s candidate vendors), so a switch never lands on a metered vendor.
+///
+/// Not the list `spin-up` accepts, and not the list FerroDeck offers: every decision about a
 /// vendor goes through the vendor registry ([`spin_up_vendor_ids`]), which also holds the
-/// direct-API vendors and any vendor registered at run time.
-pub const SPIN_UP_VENDORS: [&str; 5] = ["claude", "antigravity", "codex", "grok", "muse"];
+/// direct-API vendors and any vendor registered at run time, and the spin-up dialog reads its
+/// vendors from `GET /api/v1/vendors` (#635).
+pub const SUBSCRIPTION_CLI_VENDORS: [&str; 5] = ["claude", "antigravity", "codex", "grok", "muse"];
 
 /// Every vendor id `spin-up` and `remodel` accept: the ids in the vendor registry, sorted.
 pub fn spin_up_vendor_ids() -> Vec<String> {
@@ -12609,7 +12614,7 @@ mod tests {
     #[test]
     fn validation_defaults_and_accepts_every_listed_role_and_vendor() {
         for role in SPIN_UP_ROLES {
-            for vendor in SPIN_UP_VENDORS {
+            for vendor in SUBSCRIPTION_CLI_VENDORS {
                 req("felicity", role, vendor).validate().unwrap();
             }
         }
@@ -12679,7 +12684,7 @@ mod tests {
 
     #[test]
     fn hosted_session_slug_is_a_valid_state_slug_for_every_vendor() {
-        for vendor in SPIN_UP_VENDORS {
+        for vendor in SUBSCRIPTION_CLI_VENDORS {
             let id = format!("{vendor}:{}", "a".repeat(MAX_PERSONA_LEN));
             let slug = hosted_session_slug(&id);
             assert_eq!(validate_slug(&slug).unwrap(), slug);

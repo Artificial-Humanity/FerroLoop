@@ -827,6 +827,9 @@ export interface SpinUpSessionRequest {
   role: string;
   vendor: string;
   model?: string;
+  /** An effort id from the vendor catalog (`efforts` of the model); omitted for the vendor's own
+   * default. The Hub's vendor adapter decides whether it applies. */
+  thinking_level?: string;
   posture?: PermissionPosture;
   node_id?: string;
   hosted?: boolean;
@@ -835,7 +838,8 @@ export interface SpinUpSessionRequest {
   allocated_port?: number;
   allocated_vite_port?: number;
   permission_policy?: unknown;
-  /** Context window in tokens to store on the record. Type only: Spin-Up has no field for it yet. */
+  /** Context window in tokens, one of the model's `selectable_windows` in the vendor catalog.
+   * The Hub validates it against the vendor and model and records it. */
   context_window?: number;
 }
 

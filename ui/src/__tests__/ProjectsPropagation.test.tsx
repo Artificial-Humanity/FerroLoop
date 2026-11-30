@@ -4,6 +4,7 @@ import App from "../App";
 import { HubApiClient } from "../api/client";
 import type { HubWsClient } from "../api/ws";
 import type { AgentRecord, AreaRecord, ProjectSummary } from "../types/api";
+import { stubGoldenVendors, waitForSpinUpCatalog } from "./fixtures/vendors";
 
 function summary(
   slug: string,
@@ -201,11 +202,16 @@ async function createCouncilThroughSettings() {
 }
 
 describe("one project list for the switcher, the roster and Spin-Up", () => {
+  // The spin-up dialog's vendors come from the Hub's golden vendor catalog (#635).
+  let vendorStubs: ReturnType<typeof stubGoldenVendors>;
   beforeEach(() => {
     window.localStorage.clear();
+    vendorStubs = stubGoldenVendors();
   });
   afterEach(() => {
     setViewport(1024, 768);
+    vendorStubs.vendors.mockRestore();
+    vendorStubs.catalog.mockRestore();
   });
 
   it("shows a virtual group in all three places after the initial load", async () => {
@@ -249,6 +255,7 @@ describe("one project list for the switcher, the roster and Spin-Up", () => {
     await openSpinUp();
     fireEvent.change(screen.getByTestId("spin-up-persona-input"), { target: { value: "kacey" } });
     fireEvent.change(screen.getByTestId("spin-up-project-select"), { target: { value: "council" } });
+    await waitForSpinUpCatalog();
     await act(async () => {
       fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     });
@@ -363,6 +370,7 @@ describe("one project list for the switcher, the roster and Spin-Up", () => {
       expect(within(select).getByRole("option", { name: "Analysis" })).toHaveValue("reporting");
       expect(select).toHaveValue("");
       fireEvent.change(screen.getByTestId("spin-up-persona-input"), { target: { value: "modeler" } });
+      await waitForSpinUpCatalog();
       fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
       expect(await screen.findByRole("alert")).toHaveTextContent(/select a project/i);
       expect(calls.some(({ url }) => url.endsWith("/api/v1/sessions/spin-up"))).toBe(false);
