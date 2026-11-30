@@ -15,13 +15,17 @@ import type {
 } from "../types/api";
 import { TEST_PROJECTS } from "./fixtures/testAgents";
 import { parseRuleSetsResponse } from "../api/ruleSets";
-import { parseVendorsResponse } from "../api/vendors";
 import { GOLDEN_RULE_SETS, goldenRuleSets, stubGoldenRuleSets } from "./fixtures/ruleSets";
-import { stubGoldenVendors, waitForSpinUpCatalog } from "./fixtures/vendors";
+import {
+  previewedLaunchVendors,
+  stubGoldenVendors,
+  waitForSpinUpCatalog,
+} from "./fixtures/vendors";
 
-// The vendors come from the Hub's golden vendor catalog (#635).
+// The catalogs come from the Hub's golden vendor catalog (#635). The vendors are ones the
+// permission preview knows: for any other vendor the dialog sends the posture alone.
 beforeEach(() => {
-  stubGoldenVendors();
+  stubGoldenVendors().vendors.mockImplementation(async () => previewedLaunchVendors());
 });
 
 afterEach(() => {
@@ -213,12 +217,8 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
 
   it("locks a granular grid under bypass and restores the user's edits on leaving it", async () => {
     stubGoldenRuleSets();
-    // The compile receipt preview below is FerroDeck's Claude text (vendor-specific until P7).
-    vi.spyOn(HubApiClient.prototype, "getVendors").mockResolvedValue(
-      parseVendorsResponse({
-        vendors: [{ id: "claude", label: "Claude", colour: "orange", capabilities: ["launch"] }],
-      }).vendors,
-    );
+    // The compile receipt preview below is FerroDeck's Claude text (vendor-specific until P7):
+    // the beforeEach serves `claude` first.
     const onSpinUp = renderDialog();
     await screen.findByTestId("spin-up-compile-receipt");
     fireEvent.change(screen.getByTestId("spin-up-permission-mode-select"), {

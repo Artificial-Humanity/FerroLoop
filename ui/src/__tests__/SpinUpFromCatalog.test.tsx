@@ -3,7 +3,12 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HubApiClient } from "../api/client";
 import { parseVendorsResponse } from "../api/vendors";
-import { SpinUpAgentModal, spinUpVendorOptions } from "../components/SpinUpAgentModal";
+import {
+  NO_PERMISSION_PREVIEW,
+  SPIN_UP_LAST_VENDOR_STORAGE_KEY,
+  SpinUpAgentModal,
+  spinUpVendorOptions,
+} from "../components/SpinUpAgentModal";
 import type { SpinUpSessionRequest, SpinUpSessionResponse } from "../types/api";
 import { stubGoldenRuleSets } from "./fixtures/ruleSets";
 import { TEST_PROJECTS } from "./fixtures/testAgents";
@@ -26,9 +31,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function renderDialog() {
+function renderDialog(fail = false) {
   const onSpinUp = vi.fn(
-    async (req: SpinUpSessionRequest): Promise<SpinUpSessionResponse> => ({
+    async (req: SpinUpSessionRequest): Promise<SpinUpSessionResponse> => {
+      if (fail) throw new Error("spin-up refused");
+      return {
       session_id: "fixture",
       persona: req.persona,
       project: req.project,
@@ -39,7 +46,8 @@ function renderDialog() {
       hosted: true,
       status: "running",
       hydration_dispatched: true,
-    }),
+      };
+    },
   );
   render(
     <SpinUpAgentModal
@@ -213,7 +221,7 @@ describe("spin-up dialog from the Hub's vendor catalog (#635)", () => {
     renderDialog();
     await catalogLoaded();
     expect(screen.getByTestId("spin-up-catalog-source")).toHaveTextContent(
-      "Models: built-in list (the vendor was not asked)",
+      /^Models: built-in list$/,
     );
     fireEvent.change(vendorSelect(), { target: { value: "zephyrine" } });
     await waitFor(() =>
@@ -356,5 +364,183 @@ describe("spin-up dialog from the Hub's vendor catalog (#635)", () => {
     expect(vendors).not.toHaveBeenCalled();
     rerender(<SpinUpAgentModal isOpen onClose={vi.fn()} apiClient={new HubApiClient()} />);
     await waitFor(() => expect(vendors).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe("spin-up dialog remembers the last vendor used (#635)", () => {
+  const saved = () => window.localStorage.getItem(SPIN_UP_LAST_VENDOR_STORAGE_KEY);
+
+  it("selects the first launchable vendor when no vendor is saved", async () => {
+    stubGoldenVendors();
+    expect(saved()).toBeNull();
+    renderDialog();
+    await catalogLoaded();
+    expect(vendorSelect().value).toBe(FIRST_LAUNCH_VENDOR);
+  });
+
+  it("selects the saved vendor while the Hub offers it for launch", async () => {
+    stubGoldenVendors();
+    window.localStorage.setItem(SPIN_UP_LAST_VENDOR_STORAGE_KEY, "zephyrine");
+    const onSpinUp = renderDialog();
+    await catalogLoaded();
+    expect(vendorSelect().value).toBe("zephyrine");
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0]).toMatchObject({ vendor: "zephyrine" });
+  });
+
+  it.each([
+    ["a vendor that cannot launch", "lumenfall"],
+    ["a vendor the Hub does not list", "retired-vendor"],
+  ])("selects the first launchable vendor when the saved one is %s", async (_, savedVendor) => {
+    stubGoldenVendors();
+    window.localStorage.setItem(SPIN_UP_LAST_VENDOR_STORAGE_KEY, savedVendor);
+    renderDialog();
+    await catalogLoaded();
+    expect(vendorSelect().value).toBe(FIRST_LAUNCH_VENDOR);
+  });
+
+  it("works when browser storage throws: first launchable vendor, spin-up still succeeds", async () => {
+    stubGoldenVendors();
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage disabled");
+    });
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage disabled");
+    });
+    const onClose = vi.fn();
+    const onSpinUp = vi.fn(async (req: SpinUpSessionRequest) => ({
+      session_id: "fixture",
+      persona: req.persona,
+      project: req.project,
+      role: req.role,
+      vendor: req.vendor,
+      model: null,
+      node_id: "",
+      hosted: true,
+      status: "running",
+      hydration_dispatched: true,
+    }));
+    render(
+      <SpinUpAgentModal
+        isOpen
+        onClose={onClose}
+        initialProject="ai-lab-amd"
+        projects={TEST_PROJECTS}
+        onSpinUp={onSpinUp}
+      />,
+    );
+    fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
+      target: { value: "fixture-persona" },
+    });
+    await catalogLoaded();
+    expect(vendorSelect().value).toBe(FIRST_LAUNCH_VENDOR);
+    fireEvent.click(submit());
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(setItem).toHaveBeenCalledWith(SPIN_UP_LAST_VENDOR_STORAGE_KEY, FIRST_LAUNCH_VENDOR);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("saves the vendor on a successful spin-up only, not on a select change or a failed spin-up", async () => {
+    stubGoldenVendors();
+    const failing = renderDialog(true);
+    await catalogLoaded();
+    fireEvent.change(vendorSelect(), { target: { value: "zephyrine" } });
+    await catalogLoaded();
+    expect(saved()).toBeNull();
+    fireEvent.click(submit());
+    expect(await screen.findByText("spin-up refused")).toBeInTheDocument();
+    expect(failing).toHaveBeenCalledTimes(1);
+    expect(saved()).toBeNull();
+    cleanup();
+
+    renderDialog();
+    await catalogLoaded();
+    fireEvent.change(vendorSelect(), { target: { value: "zephyrine" } });
+    await catalogLoaded();
+    fireEvent.click(submit());
+    await waitFor(() => expect(saved()).toBe("zephyrine"));
+  });
+});
+
+describe("spin-up effort sends nothing unless chosen or required (#635)", () => {
+  // A model like Codex's: a catalog default effort, but the vendor does not require one.
+  const optional = () =>
+    stubGoldenVendors({
+      [FIRST_LAUNCH_VENDOR]: goldenModelCatalogJson(FIRST_LAUNCH_VENDOR, {
+        default_effort: "high",
+        effort_required: false,
+      }),
+    });
+
+  it("starts an optional effort at the vendor default, naming the catalog default, and sends none", async () => {
+    optional();
+    const onSpinUp = renderDialog();
+    await catalogLoaded();
+    expect(options(effortSelect())).toEqual([
+      ["", "Vendor default (High)"],
+      ["low", "Low"],
+      ["high", "High"],
+    ]);
+    expect(effortSelect().value).toBe("");
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0]).not.toHaveProperty("thinking_level");
+  });
+
+  it("sends an optional effort the user picks, even the catalog default", async () => {
+    optional();
+    const onSpinUp = renderDialog();
+    await catalogLoaded();
+    fireEvent.change(effortSelect(), { target: { value: "high" } });
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0]).toMatchObject({ thinking_level: "high" });
+  });
+
+  it("sends a required effort's default unchanged, with no vendor-default option", async () => {
+    stubGoldenVendors();
+    const onSpinUp = renderDialog();
+    await catalogLoaded();
+    expect(options(effortSelect()).map(([value]) => value)).toEqual(["low", "high"]);
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0]).toMatchObject({ thinking_level: "high" });
+  });
+});
+
+describe("spin-up permission preview for a vendor it does not know (#635)", () => {
+  it("shows a neutral note and sends the posture without a policy", async () => {
+    // The golden vendors can launch, but the permission preview knows neither of them.
+    stubGoldenVendors();
+    const onSpinUp = renderDialog();
+    await catalogLoaded();
+    expect(await screen.findByTestId("spin-up-no-permission-preview")).toHaveTextContent(
+      `${NO_PERMISSION_PREVIEW} Spin-up sends the posture only.`,
+    );
+    expect(screen.queryByTestId("spin-up-compile-receipt")).toBeNull();
+    expect(screen.queryByText(/Muse/)).toBeNull();
+    expect(screen.getByTestId("spin-up-permission-vendor-preview")).toHaveTextContent(
+      NO_PERMISSION_PREVIEW,
+    );
+    const posture = screen.getByTestId("spin-up-posture-select") as HTMLSelectElement;
+    // A bypass posture without a policy would skip the Hub's Owner check (#684).
+    expect(Array.from(posture.options).find((o) => o.value === "bypass")).toBeDisabled();
+    fireEvent.change(posture, { target: { value: "ask" } });
+    fireEvent.click(submit());
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    expect(onSpinUp.mock.calls[0][0]).toMatchObject({ posture: "ask" });
+    expect(onSpinUp.mock.calls[0][0]).not.toHaveProperty("permission_policy");
+  });
+});
+
+describe("spin-up context window note (#635)", () => {
+  it("says the window is recorded but not applied at launch", async () => {
+    stubGoldenVendors();
+    renderDialog();
+    await catalogLoaded();
+    expect(screen.getByTestId("spin-up-window-note")).toHaveTextContent(
+      "Recorded; not applied at launch yet.",
+    );
   });
 });

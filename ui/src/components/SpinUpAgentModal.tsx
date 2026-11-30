@@ -61,6 +61,43 @@ export function spinUpVendorOptions(vendors: readonly VendorSummary[]): SpinUpVe
     .map((v) => ({ value: v.id, label: v.label.trim() || v.id }));
 }
 
+/** The browser-storage key of the vendor of the last successful spin-up. */
+export const SPIN_UP_LAST_VENDOR_STORAGE_KEY = "ferrodeck.spin_up.last_vendor";
+
+/** The vendor of the last successful spin-up, or `""` when none is saved or storage fails. */
+export function readLastSpinUpVendor(): string {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      return window.localStorage.getItem(SPIN_UP_LAST_VENDOR_STORAGE_KEY)?.trim() ?? "";
+    }
+  } catch {
+    // Storage is unavailable: no remembered vendor.
+  }
+  return "";
+}
+
+/** Remember `vendor` as the vendor of the last successful spin-up; a storage failure is ignored. */
+export function saveLastSpinUpVendor(vendor: string): void {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(SPIN_UP_LAST_VENDOR_STORAGE_KEY, vendor);
+    }
+  } catch {
+    // Storage is unavailable: the choice is not remembered.
+  }
+}
+
+/**
+ * The vendor the dialog selects: `preferred` (the user's choice, else the remembered vendor)
+ * while the Hub offers it, otherwise the first vendor the Hub offers, otherwise `""`.
+ */
+export function resolveSpinUpVendor(
+  options: readonly SpinUpVendorOption[],
+  preferred: string,
+): string {
+  return options.some((o) => o.value === preferred) ? preferred : (options[0]?.value ?? "");
+}
+
 /** A catalog model's display text: its label or id, marked when the vendor uses it by default. */
 export function spinUpModelLabel(model: ModelOption): string {
   const text = model.label ?? model.id;
@@ -71,6 +108,15 @@ export function spinUpModelLabel(model: ModelOption): string {
 export function spinUpEffortLabel(effort: EffortOption, defaultEffort: string | null): string {
   const text = effort.label ?? effort.id;
   return effort.id === defaultEffort ? `${text} (default)` : text;
+}
+
+/**
+ * The text of the effort select's "send nothing" option: `Vendor default`, with the catalog's
+ * default effort named when the model lists it (`Vendor default (High)`).
+ */
+export function spinUpVendorDefaultEffortLabel(model: ModelOption | null): string {
+  const effort = model?.efforts.find((e) => e.id === model.default_effort);
+  return effort ? `Vendor default (${effort.label ?? effort.id})` : "Vendor default";
 }
 
 /**
@@ -89,16 +135,17 @@ export function spinUpEffectiveModel(
 }
 
 /**
- * The effort the effort select starts at for `model`: its `default_effort` when the model lists
- * it, otherwise the first effort when the model requires one, otherwise none (`""`, the vendor's
- * own default).
+ * The effort the effort select starts at for `model`. A model that requires an effort starts at
+ * its `default_effort` when it lists it, otherwise at its first effort; spin-up always sends it.
+ * Any other model starts at none (`""`): spin-up sends no effort and the vendor uses its own
+ * default, for example the user's own vendor config, until the user picks one.
  */
 export function spinUpDefaultEffort(model: ModelOption | null): string {
-  if (!model || model.efforts.length === 0) return "";
+  if (!model || model.efforts.length === 0 || !model.effort_required) return "";
   if (model.default_effort && model.efforts.some((e) => e.id === model.default_effort)) {
     return model.default_effort;
   }
-  return model.effort_required ? model.efforts[0].id : "";
+  return model.efforts[0].id;
 }
 
 /** A context window in tokens as short text: `200K tokens`, `1M tokens`, `131,072 tokens`. */
@@ -120,7 +167,7 @@ export function catalogSourceNote(catalog: VendorCatalogResponse): string {
       : source === "cache"
         ? "Models: read from the vendor's cache file"
         : source === "built_in"
-          ? "Models: built-in list (the vendor was not asked)"
+          ? "Models: built-in list"
           : `Models: source ${source}`,
   ];
   if (catalog.stale) parts.push("may be out of date");
@@ -500,6 +547,21 @@ export interface PermissionCompileReceipt {
   respawnOnLaterChange: string[];
 }
 
+/** The receipt text for a vendor {@link compileUniversalPermissions} has no preview for. */
+export const NO_PERMISSION_PREVIEW = "No permission preview for this vendor.";
+
+/** The vendor names {@link compileUniversalPermissions} has a preview for (matched as substrings). */
+const PERMISSION_PREVIEW_VENDOR_KEYS = ["claude", "codex", "antigravity", "agy", "grok", "muse"];
+
+/**
+ * Whether {@link compileUniversalPermissions} knows how `vendor` compiles a permission policy.
+ * Spin-up sends a policy only for such a vendor; for any other it sends the posture alone.
+ */
+export function hasPermissionPreview(vendor: string | null | undefined): boolean {
+  const v = (vendor ?? "claude").trim().toLowerCase();
+  return PERMISSION_PREVIEW_VENDOR_KEYS.some((key) => v.includes(key));
+}
+
 export function compileUniversalPermissions(
   vendor: string | null | undefined,
   input: BuildCanonicalPolicyInput,
@@ -735,6 +797,24 @@ export function compileUniversalPermissions(
     };
   }
 
+  if (!v.includes("muse")) {
+    // A vendor this preview does not know: no guessed flags, only the vendor-neutral refusals.
+    return {
+      vendor: v,
+      posture,
+      sandbox,
+      policy,
+      requiresRespawn: false,
+      unenforced,
+      receiptLines,
+      nativeFlagsOrConfig: NO_PERMISSION_PREVIEW,
+      downgrades,
+      emulationNotices,
+      refused,
+      respawnOnLaterChange: [],
+    };
+  }
+
   // Muse
   if (matrix.network_web === "deny") {
     const msg =
@@ -882,28 +962,32 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
   defaultNodeRef.current = { defaultNodeId, nodes };
   const [role, setRole] = useState<string>("assistant");
   // The vendors, models, efforts and windows come from the Hub's vendor catalog (#635). The
-  // vendor is the chosen one while the Hub offers it, otherwise the first vendor it offers.
-  const [vendorChoice, setVendorChoice] = useState("");
+  // vendor is the chosen one while the Hub offers it, otherwise the first vendor it offers. The
+  // choice starts at the vendor of the last successful spin-up, remembered in browser storage.
+  const [vendorChoice, setVendorChoice] = useState(readLastSpinUpVendor);
   const [model, setModel] = useState("");
   // An effort or window choice belongs to one vendor and model; another one drops it.
   const [effortChoice, setEffortChoice] = useState<{ key: string; value: string } | null>(null);
   const [windowChoice, setWindowChoice] = useState<{ key: string; value: number } | null>(null);
   const vendorList = useVendors(apiClient, isOpen);
   const vendorOptions = spinUpVendorOptions(vendorList.vendors);
-  const vendor = vendorOptions.some((o) => o.value === vendorChoice)
-    ? vendorChoice
-    : (vendorOptions[0]?.value ?? "");
+  const vendor = resolveSpinUpVendor(vendorOptions, vendorChoice);
+  // Without a preview of how the vendor compiles a policy, spin-up sends the posture alone.
+  const permissionPreviewKnown = hasPermissionPreview(vendor);
   const vendorCatalog = useVendorCatalog(isOpen && vendor ? vendor : null, apiClient);
   const modelCatalog = vendorCatalog.catalog;
   const chosenModel = modelCatalog?.models.some((m) => m.id === model) ? model : "";
   const effectiveModel = spinUpEffectiveModel(modelCatalog, chosenModel);
   const choiceKey = JSON.stringify([vendor, chosenModel]);
   const efforts = effectiveModel?.efforts ?? [];
+  const effortRequired = effectiveModel?.effort_required ?? false;
+  // Unchanged, the effort is sent only when the model requires one; otherwise it starts at the
+  // vendor's own default and is sent only once the user picks one.
   const defaultEffort = spinUpDefaultEffort(effectiveModel);
   const effort =
     effortChoice?.key === choiceKey &&
     (efforts.some((e) => e.id === effortChoice.value) ||
-      (effortChoice.value === "" && defaultEffort === ""))
+      (effortChoice.value === "" && !effortRequired))
       ? effortChoice.value
       : defaultEffort;
   const windows = effectiveModel?.selectable_windows ?? [];
@@ -990,6 +1074,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
         ),
       );
       setNodeIdTouched(false);
+      setVendorChoice(readLastSpinUpVendor());
       setPosture("auto");
       setWorktreePolicyTouched(false);
       setPermissionsTouched(false);
@@ -1076,6 +1161,11 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       setError("Posture bypass needs the Hub's rule sets; they are not available.");
       return;
     }
+    if (posture === "bypass" && !permissionPreviewKnown) {
+      // No policy is sent for this vendor, so the plain posture would skip that check (#684).
+      setError("Posture bypass is not offered for this vendor: it has no permission preview.");
+      return;
+    }
 
     setError(null);
     setSubmitting(true);
@@ -1106,7 +1196,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
           }
         : {}),
       // Never a policy built from missing rule sets: without them, the posture alone.
-      ...(permissionsTouched && ruleSets && effectiveMatrix
+      ...(permissionsTouched && permissionPreviewKnown && ruleSets && effectiveMatrix
         ? {
             permission_policy: buildCanonicalPermissionPolicy({
               posture,
@@ -1137,6 +1227,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
         warnings: normalizeHydrationWarnings(res.warnings),
       };
       setLastSpinUpResult(normalizedRes);
+      saveLastSpinUpVendor(vendor);
       onSpunUp?.(normalizedRes);
       setPersona("");
       setModel("");
@@ -1418,10 +1509,14 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                     disabled={submitting}
                     style={{ width: "100%" }}
                   >
-                    {defaultEffort === "" && <option value="">Vendor default</option>}
+                    {!effortRequired && (
+                      <option value="">{spinUpVendorDefaultEffortLabel(effectiveModel)}</option>
+                    )}
                     {efforts.map((e) => (
                       <option key={e.id} value={e.id}>
-                        {spinUpEffortLabel(e, effectiveModel.default_effort)}
+                        {effortRequired
+                          ? spinUpEffortLabel(e, effectiveModel.default_effort)
+                          : (e.label ?? e.id)}
                       </option>
                     ))}
                   </select>
@@ -1456,6 +1551,12 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                       </option>
                     ))}
                   </select>
+                  <div
+                    data-testid="spin-up-window-note"
+                    style={{ fontSize: "10.5px", color: "var(--text-muted)", marginTop: "2px" }}
+                  >
+                    Recorded; not applied at launch yet.
+                  </div>
                 </div>
               )}
             </div>
@@ -1680,7 +1781,9 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                     data-testid="spin-up-permission-vendor-preview"
                     style={{ fontSize: "10.5px", color: "var(--accent-primary)" }}
                   >
-                    {resolveVendorPermissionPreview(vendor, permissionMode)}
+                    {permissionPreviewKnown
+                      ? resolveVendorPermissionPreview(vendor, permissionMode)
+                      : NO_PERMISSION_PREVIEW}
                   </code>
                 </div>
 
@@ -1733,7 +1836,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                       <option value="plan">plan</option>
                       {/* Without rule sets no policy is sent, and the Hub gates only a
                           bypass policy (#684): the plain posture would skip that check. */}
-                      <option value="bypass" disabled={!rulesReady}>
+                      <option value="bypass" disabled={!rulesReady || !permissionPreviewKnown}>
                         bypass (skip prompts)
                       </option>
                     </select>
@@ -2010,8 +2113,18 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                   </div>
                 )}
 
+                {compileReceipt && !permissionPreviewKnown && (
+                  <div
+                    role="note"
+                    data-testid="spin-up-no-permission-preview"
+                    style={{ fontSize: "10.5px", color: "var(--text-muted)" }}
+                  >
+                    {NO_PERMISSION_PREVIEW} Spin-up sends the posture only.
+                  </div>
+                )}
+
                 {/* Compile Receipt & Downgrade Preview */}
-                {compileReceipt && (
+                {compileReceipt && permissionPreviewKnown && (
                   <div
                     data-testid="spin-up-compile-receipt"
                     style={{

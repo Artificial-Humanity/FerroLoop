@@ -2,6 +2,7 @@ import { screen, waitFor } from "@testing-library/react";
 import { expect, vi } from "vitest";
 import { HubApiClient } from "../../api/client";
 import { parseVendorCatalogResponse, parseVendorsResponse } from "../../api/vendors";
+import { SPIN_UP_LAST_VENDOR_STORAGE_KEY } from "../../components/SpinUpAgentModal";
 import { clearVendorCaches } from "../../hooks/useVendors";
 import type { VendorCatalogResponse, VendorSummary } from "../../types/api";
 
@@ -44,6 +45,19 @@ export const GOLDEN_LAUNCH_VENDORS =
   '{"capabilities":["catalog","doctor","launch"],"colour":"blue",' +
   '"id":"zephyrine","label":"Zephyrine CLI"}]}';
 
+/**
+ * A launchable vendor list whose vendors the spin-up permission preview knows, so the dialog
+ * sends a permission policy (it sends the posture alone for a vendor the preview does not know).
+ */
+export function previewedLaunchVendors(): VendorSummary[] {
+  return parseVendorsResponse({
+    vendors: [
+      { id: "claude", label: "Claude", colour: "orange", capabilities: ["launch"] },
+      { id: "codex", label: "Codex", colour: "green", capabilities: ["launch"] },
+    ],
+  }).vendors;
+}
+
 /** The first vendor the spin-up dialog offers for `GOLDEN_LAUNCH_VENDORS`. */
 export const FIRST_LAUNCH_VENDOR = "aurelith";
 
@@ -72,10 +86,12 @@ export function goldenModelCatalogJson(
 /**
  * Make every `HubApiClient` answer `getVendors` with `GOLDEN_LAUNCH_VENDORS` and
  * `getVendorCatalog(id)` with the golden catalog for `id` (or `catalogs[id]`, raw JSON parsed as
- * the client parses it). Clears the vendor caches first, so no earlier answer is served.
+ * the client parses it). Clears the vendor caches and the spin-up dialog's remembered vendor
+ * first, so no earlier answer or spin-up is served.
  */
 export function stubGoldenVendors(catalogs: Record<string, Record<string, unknown>> = {}) {
   clearVendorCaches();
+  window.localStorage.removeItem(SPIN_UP_LAST_VENDOR_STORAGE_KEY);
   const vendors = vi
     .spyOn(HubApiClient.prototype, "getVendors")
     .mockImplementation(async () => goldenLaunchVendors());

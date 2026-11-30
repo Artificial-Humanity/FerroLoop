@@ -26,6 +26,7 @@ import {
   FIRST_LAUNCH_VENDOR,
   goldenCatalogJson,
   goldenModelCatalogJson,
+  previewedLaunchVendors,
   stubGoldenVendors,
   waitForSpinUpCatalog,
 } from "./fixtures/vendors";
@@ -783,9 +784,9 @@ describe("SpinUpAgentModal", () => {
   it("defaults permission posture to auto, requires explicit choice for bypass, resets on reopen, and surfaces posture rejection errors", async () => {
     const onSpinUp = vi.fn(
       async (req: SpinUpSessionRequest): Promise<SpinUpSessionResponse> => {
-        if (req.vendor === "zephyrine" && req.posture === "accept-edits") {
+        if (req.vendor === "codex" && req.posture === "accept-edits") {
           throw new Error(
-            "Unsupported permission posture 'accept-edits' for vendor 'zephyrine'",
+            "Unsupported permission posture 'accept-edits' for vendor 'codex'",
           );
         }
         return {
@@ -804,8 +805,10 @@ describe("SpinUpAgentModal", () => {
       },
     );
     const onClose = vi.fn();
-    // Bypass is offered only with the Hub's rule sets, so that it is sent as a policy.
+    // Bypass is offered only with the Hub's rule sets, so that it is sent as a policy, and only
+    // for a vendor the permission preview knows.
     const ruleSetsStub = stubGoldenRuleSets();
+    vendorStubs.vendors.mockImplementation(async () => previewedLaunchVendors());
 
     const { rerender, unmount } = render(
       <SpinUpAgentModal
@@ -864,7 +867,7 @@ describe("SpinUpAgentModal", () => {
     });
     await waitForSpinUpCatalog();
     fireEvent.change(screen.getByTestId("spin-up-vendor-select"), {
-      target: { value: "zephyrine" },
+      target: { value: "codex" },
     });
     fireEvent.change(reopenedPostureSelect, {
       target: { value: "accept-edits" },
@@ -873,7 +876,7 @@ describe("SpinUpAgentModal", () => {
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      /Unsupported permission posture 'accept-edits' for vendor 'zephyrine'/i,
+      /Unsupported permission posture 'accept-edits' for vendor 'codex'/i,
     );
     expect(onClose).not.toHaveBeenCalled();
 
@@ -888,7 +891,7 @@ describe("SpinUpAgentModal", () => {
       expect(onSpinUp).toHaveBeenLastCalledWith(
         expect.objectContaining({
           persona: "felix",
-          vendor: "zephyrine",
+          vendor: "codex",
           posture: "bypass",
           permission_policy: expect.objectContaining({ posture: "bypass" }),
         }),
