@@ -227,13 +227,7 @@ fn claude_preset_rules_are_in_the_settings_argument() {
     let read_only = read_only.unwrap();
     let s = settings_arg(read_only.args());
     let deny = string_set(&s["permissions"]["deny"]);
-    for entry in [
-        "Edit(./**)",
-        "Write(./**)",
-        "WebFetch",
-        "WebSearch",
-        "Edit(.git/**)",
-    ] {
+    for entry in ["Edit(./**)", "WebFetch", "WebSearch", "Edit(.git/**)"] {
         assert!(deny.iter().any(|d| d == entry), "{entry} in {deny:?}");
     }
     assert!(string_set(&s["permissions"]["allow"]).contains(&"Read(./**)".to_owned()));
@@ -252,13 +246,7 @@ fn claude_preset_rules_are_in_the_settings_argument() {
     );
     let s = settings_arg(workspace.unwrap().args());
     let allow = string_set(&s["permissions"]["allow"]);
-    for entry in [
-        "Read(./**)",
-        "Edit(./**)",
-        "Write(./**)",
-        "WebFetch",
-        "WebSearch",
-    ] {
+    for entry in ["Read(./**)", "Edit(./**)", "WebFetch", "WebSearch"] {
         assert!(allow.iter().any(|a| a == entry), "{entry} in {allow:?}");
     }
 }

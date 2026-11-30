@@ -299,8 +299,9 @@ keep their canonical defaults. Ask before changes has no rule set ("Really ask",
 of 2026-11-29). With the `workspace` rule set it compiled an allow of workspace writes, so
 project edits could skip the prompt:
 
-- Claude: documented. The plan put `Edit(./**)` and `Write(./**)` in `permissions.allow`, and
-  Claude Code documents that an allow rule lets a tool run without manual approval.
+- Claude: documented. The plan put `Edit(./**)` in `permissions.allow` (with a `Write(./**)`
+  that Claude does not match; the compiler no longer emits it, #691), and Claude Code documents
+  that an allow rule lets a tool run without manual approval.
 - Grok: inferred, not observed. The plan passed `--allow Edit(./**)` (and `Write(./**)`), and the
   compiler treats an allow as outranking an ask (`compile/mod.rs`: "an allow would outrank the
   ask"). No run has shown Grok skipping the prompt.

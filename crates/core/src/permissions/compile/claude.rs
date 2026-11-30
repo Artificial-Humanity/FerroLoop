@@ -31,6 +31,18 @@ fn anchored(p: &Option<Pattern>) -> String {
     }
 }
 
+/// The file-write tool rules for one path. Claude matches only `Edit(path)` in its file
+/// permission checks, and an `Edit` rule covers every file-editing tool; it ignores a
+/// `Write(path)` rule and warns at launch (#691). Grok keeps both forms: no evidence shows
+/// that it folds `Write` into `Edit`.
+fn write_rules(vendor: Vendor, path: &str) -> Vec<String> {
+    if vendor == Vendor::Claude {
+        vec![format!("Edit({path})")]
+    } else {
+        vec![format!("Edit({path})"), format!("Write({path})")]
+    }
+}
+
 fn native(entries: Vec<String>, class: ReceiptClass, note: &str) -> Translation {
     Translation::Native {
         entries,
@@ -59,16 +71,14 @@ pub(super) fn translate(vendor: Vendor, rule: &Rule) -> Translation {
         }
         (Capability::FsWriteWorkspace, p) => {
             let g = anchored(p);
-            native(vec![format!("Edit({g})"), format!("Write({g})")], scoped, tool_note)
+            native(write_rules(vendor, &g), scoped, tool_note)
         }
         (Capability::FsReadExternal, Some(Pattern::AbsPathGlob { glob })) => {
             native(vec![format!("Read(/{glob})")], scoped, tool_note)
         }
-        (Capability::FsWriteExternal, Some(Pattern::AbsPathGlob { glob })) => native(
-            vec![format!("Edit(/{glob})"), format!("Write(/{glob})")],
-            scoped,
-            tool_note,
-        ),
+        (Capability::FsWriteExternal, Some(Pattern::AbsPathGlob { glob })) => {
+            native(write_rules(vendor, &format!("/{glob}")), scoped, tool_note)
+        }
         (Capability::FsReadExternal | Capability::FsWriteExternal, _) => Translation::Unsupported(
             "every path outside the workspace cannot be separated from workspace paths in a tool rule"
                 .to_owned(),
@@ -81,15 +91,15 @@ pub(super) fn translate(vendor: Vendor, rule: &Rule) -> Translation {
             let mut v = Vec::new();
             for c in classes {
                 for g in protected_globs(vendor, c) {
-                    v.push(format!("Edit({g})"));
-                    v.push(format!("Write({g})"));
+                    v.extend(write_rules(vendor, g));
                 }
             }
-            native(
-                v,
-                ReceiptClass::ToolScopedEmulation,
-                "emulation: the vendor has no protected-path rule; Edit/Write rules bind those tools only",
-            )
+            let note = if vendor == Vendor::Claude {
+                "emulation: the vendor has no protected-path rule; Edit rules bind the file-editing tools only"
+            } else {
+                "emulation: the vendor has no protected-path rule; Edit/Write rules bind those tools only"
+            };
+            native(v, ReceiptClass::ToolScopedEmulation, note)
         }
         (Capability::ShellExec, None) => native(vec!["Bash".to_owned()], ReceiptClass::Exact, "whole Bash tool"),
         (Capability::ShellExec, Some(Pattern::ArgvPrefix { argv })) => {

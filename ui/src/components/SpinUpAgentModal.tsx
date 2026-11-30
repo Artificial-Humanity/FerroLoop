@@ -470,7 +470,7 @@ export function compileUniversalPermissions(
     // Bypass applies no defaults, so it compiles no protected-path denies.
     if (matrix.fs_write_protected === "deny" && posture !== "bypass") {
       const msg =
-        "fs_write_protected compiled as tool-scoped deny rules: Edit(.claude/**), Edit(.git/**), Write(.claude/**), Write(.git/**); Bash writes remain governed by shell_exec.";
+        "fs_write_protected compiled as tool-scoped deny rules: Edit(.claude/**), Edit(.git/**) (Edit rules cover every file-editing tool); Bash writes remain governed by shell_exec.";
       emulationNotices.push(msg);
       receiptLines.push({
         class: "emulated",
