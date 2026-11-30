@@ -108,18 +108,79 @@ fn count(args: &[String], token: &str) -> usize {
     args.iter().filter(|a| *a == token).count()
 }
 
-/// `argv` carries `expected` as one contiguous run, and no flag of `expected` a second time
-/// anywhere else: the permission is in the argv exactly once.
+/// The launch arguments of `argv` that are not a permission: each vendor's fixed arguments,
+/// whatever the permission. Flags that take a value, and flags that take none.
+const FIXED_VALUED: [&str; 10] = [
+    "--model",
+    "--effort",
+    "--reasoning-effort",
+    "--session-id",
+    "--name",
+    "--resume",
+    "--remote",
+    "--system",
+    "--host",
+    "--port",
+];
+const FIXED_BARE: [&str; 3] = ["--remote-control", "--prompt-interactive", "--no-discovery"];
+/// The `-c` overrides that are not a permission (Codex): the effort and the update policy.
+const FIXED_OVERRIDES: [&str; 2] = ["model_reasoning_effort=", "check_for_update_on_startup="];
+
+/// `argv` without the executable, the prompt (the last argument, when it is the multi-line
+/// hydration prompt) and every fixed non-permission argument ([`FIXED_VALUED`],
+/// [`FIXED_BARE`], [`FIXED_OVERRIDES`]): what is left is the permission the launch carries.
+fn permission_remainder(argv: &[String]) -> Vec<String> {
+    let mut rest = argv.get(1..).unwrap_or_default().to_vec();
+    if rest.last().is_some_and(|prompt| prompt.contains('\n')) {
+        rest.pop();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        let next = rest.get(i + 1).map(String::as_str);
+        if FIXED_VALUED.contains(&arg)
+            || (arg == "-c"
+                && next.is_some_and(|v| FIXED_OVERRIDES.iter().any(|k| v.starts_with(k))))
+        {
+            i += 2;
+        } else if FIXED_BARE.contains(&arg) {
+            i += 1;
+        } else {
+            out.push(rest[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Permission tokens that widen access: none may be in a launch unless its compile emitted it.
+const WIDENING_TOKENS: [&str; 9] = [
+    "--disable-sandbox",
+    "--yolo",
+    "--dangerously-skip-permissions",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "bypassPermissions",
+    "danger-full-access",
+    "--approve-for-me",
+    "--always-approve",
+    "never",
+];
+
+/// The permission `argv` carries is EXACTLY `expected`: once, and with no other permission
+/// flag beside it (a flag an adapter adds on its own, such as a sandbox-off, fails here). As a
+/// second guard, no widening token is in `argv` unless `expected` has it.
 fn assert_carries_once(argv: &[String], expected: &[String], what: &str) {
-    assert!(
-        expected.is_empty() || argv.windows(expected.len()).any(|w| w == expected),
-        "{what}: {expected:?} is not in {argv:?}"
+    assert_eq!(
+        permission_remainder(argv),
+        expected,
+        "{what}: the permission arguments of {argv:?}"
     );
-    for flag in expected.iter().filter(|a| a.starts_with('-')) {
+    for token in WIDENING_TOKENS {
         assert_eq!(
-            count(argv, flag),
-            count(expected, flag),
-            "{what}: `{flag}` repeated in {argv:?}"
+            count(argv, token),
+            count(expected, token),
+            "{what}: `{token}` in {argv:?}"
         );
     }
 }
@@ -222,11 +283,9 @@ fn every_catalog_preset_spawns_its_catalog_compile() {
                     .unwrap();
                 let resolved = LaunchPermission::from_preset(&preset, None);
                 assert_eq!(record.launch_permission(), resolved, "{what}");
-                assert_eq!(
-                    record.launch_permission.is_some(),
-                    !resolved.is_posture_only(),
-                    "{what}"
-                );
+                // A named preset is stored even when it is only a posture (`ask`), so a later
+                // remodel that omits the posture keeps it.
+                assert_eq!(record.launch_permission.as_ref(), Some(&resolved), "{what}");
                 assert_eq!(record.posture, preset.posture, "{what}");
                 checked += 1;
             }
@@ -414,6 +473,115 @@ fn remodel_carries_the_stored_permission_or_refuses() {
             .unwrap()
             .is_none()
     );
+}
+
+/// The `ask` preset resolves to the posture alone, yet it is stored: a remodel or a balance
+/// switch (a remodel request with only the vendor, so `posture` is the absent `auto`) keeps
+/// `ask`, or is refused where the vendor cannot launch `ask`; it never widens to `auto`. A
+/// spin-up with only a posture still stores no permission.
+#[test]
+fn ask_preset_survives_a_remodel_that_omits_the_posture() {
+    let fx = Fixture::new();
+    let _registries = Registries::install(false);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    let ask = catalog_presets("claude")
+        .into_iter()
+        .find(|p| p.id == "ask")
+        .expect("claude offers the ask preset");
+    let resolved = LaunchPermission::from_preset(&ask, None);
+    assert!(resolved.is_posture_only());
+    assert_eq!(resolved.posture(), Posture::Ask);
+    let spun = spin_up(
+        &store,
+        &env,
+        &preset_req("ada", "claude", &ask),
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    assert_eq!(spun.posture, Posture::Ask);
+    let record = find_hosted_session(&store, &[&spun.session_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.launch_permission.as_ref(), Some(&resolved));
+
+    // A balance switch to a vendor that cannot launch `ask` (Codex) is refused, and the
+    // session stays as it was.
+    let launches = fake.launches.borrow().len();
+    let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+    let err = remodel_session(
+        &store,
+        &env,
+        &target,
+        &RemodelRequest {
+            vendor: "codex".into(),
+            ..RemodelRequest::default()
+        },
+        "owner",
+        Caller::Owner,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err.status(), 400, "{err}");
+    assert_eq!(fake.launches.borrow().len(), launches);
+    assert!(
+        find_hosted_session(&store, &["codex:ada"])
+            .unwrap()
+            .is_none()
+    );
+
+    // A remodel to a vendor that can launch `ask`, with no posture: still `ask`.
+    let to = ["muse", "grok", "antigravity"]
+        .into_iter()
+        .find(|v| catalog_presets(v).iter().any(|p| p.posture == Posture::Ask))
+        .expect("another vendor offers ask");
+    let out = remodel_session(
+        &store,
+        &env,
+        &target,
+        &RemodelRequest {
+            vendor: to.into(),
+            ..RemodelRequest::default()
+        },
+        "owner",
+        Caller::Owner,
+        |_| {},
+    )
+    .unwrap_or_else(|e| panic!("remodel to {to}: {e}"));
+    assert_eq!(out.posture, Posture::Ask, "{to}");
+    let moved = find_hosted_session(&store, &[&format!("{to}:ada")])
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.posture, Posture::Ask, "{to}");
+    assert_eq!(moved.launch_permission.as_ref(), Some(&resolved), "{to}");
+    let expected = fl_wire::vendor_adapter::compile_launch_permission(
+        to,
+        &resolved,
+        env.auto_approval_for(to),
+    )
+    .unwrap()
+    .args;
+    assert_carries_once(&last_argv(&fake), &expected, to);
+
+    // A posture-only spin-up stores nothing, as before.
+    let plain = spin_up(
+        &store,
+        &env,
+        &SpinUpRequest {
+            posture: Posture::Ask,
+            ..req("bea", "claude")
+        },
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    let plain = find_hosted_session(&store, &[&plain.session_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(plain.posture, Posture::Ask);
+    assert_eq!(plain.launch_permission, None);
 }
 
 /// A record written before the field existed loads with no stored permission, and launches

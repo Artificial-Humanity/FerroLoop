@@ -264,14 +264,20 @@ process's arguments), except the Codex shell rules.
 Both a preset and a policy is a 400, and so is a `posture` other than `auto` that disagrees with
 the preset's or policy's posture. The Hub compiles the permission with its auto-approval setting
 for the vendor; a refusal is a 400 with the compiler's reason, before anything starts. The hosted
-record stores the resolved permission (`launch_permission`; absent for a posture alone, and in
-older records, which launch with their `posture`). A preset is stored as what it resolved to, so
+record stores the resolved permission (`launch_permission`) whenever the request named a preset
+or policy, even one that resolves to a posture alone (the `ask` preset), so a remodel or balance
+switch that omits the posture keeps it. It is absent for a request with a posture alone, and in
+older records, which launch with their `posture`. A preset is stored as what it resolved to, so
 a later catalog change does not change a running agent. Restart, respawn, Claude `--resume` and
 remodel compile the stored permission; a remodel compiles it for the new vendor and fails, before
 the old session stops, when that vendor refuses it. A remodel `posture` may only repeat it.
 
 The Hub compiles once and hands the arguments to the launch tier (`permission_args`), which puts
-them where its permission flags go and adds none of its own.
+them where its permission flags go and adds none of its own: no posture flag, and no Muse
+`--disable-sandbox`. A permission that is only a posture passes no arguments, and the tier
+compiles that posture as before (Muse `auto` still turns its sandbox off). For Claude, the hosted
+update settings (`env.DISABLE_AUTOUPDATER`) merge into the permission's one `--settings`; a value
+that disagrees with them is a 400.
 
 ## What this does not do
 

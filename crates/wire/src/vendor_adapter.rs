@@ -1143,7 +1143,10 @@ impl VendorCliAdapter for MuseCliAdapter {
             argv.extend(["--reasoning-effort".to_string(), effort.to_string()]);
         }
         argv.extend(perms);
-        if options.posture == Posture::Auto {
+        // The posture-only `auto` launch turns Muse's sandbox off, as it always has. A caller's
+        // precompiled permission arguments carry the sandbox choice themselves (a preset that
+        // keeps the sandbox must not be launched with it off), so nothing is added to them.
+        if options.permission_args.is_none() && options.posture == Posture::Auto {
             argv.push("--disable-sandbox".to_string());
         }
         argv.push(muse_prompt_argument(prompt));
@@ -1568,55 +1571,110 @@ mod tests {
     };
 
     /// Every CLI launch spec builder puts the caller's precompiled permission arguments where
-    /// its permission flags go, and compiles none of its own: a `bypass` posture beside them
-    /// adds no bypass flag. The resume builder (Claude) does the same.
+    /// its permission flags go, and compiles or adds none of its own: neither a `bypass` posture
+    /// beside them (a bypass flag) nor the `auto` posture (Muse's `--disable-sandbox`) adds a
+    /// flag. The resume builder (Claude) does the same.
     #[test]
     fn precompiled_permission_args_replace_the_posture_flags() {
         let marker = vec!["--fl-permission-marker".to_string(), "x".to_string()];
-        let options = VendorLaunchOptions {
-            remote_control: true,
-            posture: Posture::Bypass,
-            auto_approval: None,
-            permission_args: Some(marker.clone()),
-        };
         let bypass_tokens = [
             "--dangerously-skip-permissions",
+            "--dangerously-bypass-approvals-and-sandbox",
             "--yolo",
             "--always-approve",
             "--disable-approval",
+            "--disable-sandbox",
+            "--approve-for-me",
             "bypassPermissions",
+            "danger-full-access",
             "never",
             "--permission-mode",
             "--approval-mode",
+            "--sandbox",
         ];
-        let check = |vendor: &str, argv: &[String]| {
-            assert!(
-                argv.windows(2).any(|w| w == marker.as_slice()),
-                "{vendor}: {argv:?}"
-            );
-            for token in bypass_tokens {
-                assert!(!argv.iter().any(|a| a == token), "{vendor}: {argv:?}");
+        for posture in [Posture::Bypass, Posture::Auto] {
+            let options = VendorLaunchOptions {
+                remote_control: true,
+                posture,
+                auto_approval: None,
+                permission_args: Some(marker.clone()),
+            };
+            let check = |vendor: &str, argv: &[String]| {
+                assert!(
+                    argv.windows(2).any(|w| w == marker.as_slice()),
+                    "{vendor} {posture}: {argv:?}"
+                );
+                for token in bypass_tokens {
+                    assert!(
+                        !argv.iter().any(|a| a == token),
+                        "{vendor} {posture}: `{token}` in {argv:?}"
+                    );
+                }
+            };
+            for adapter in list_vendor_cli_adapters() {
+                let vendor = adapter.vendor_id();
+                let spec = adapter
+                    .build_launch_spec_with_options(
+                        "ada",
+                        None,
+                        None,
+                        "Hydrate",
+                        None,
+                        options.clone(),
+                    )
+                    .unwrap_or_else(|e| panic!("{vendor}: {e}"));
+                check(vendor, &spec.argv);
             }
-        };
-        for adapter in list_vendor_cli_adapters() {
-            let vendor = adapter.vendor_id();
-            let spec = adapter
-                .build_launch_spec_with_options("ada", None, None, "Hydrate", None, options.clone())
-                .unwrap_or_else(|e| panic!("{vendor}: {e}"));
-            check(vendor, &spec.argv);
+            let claude = lookup_vendor_cli_adapter("claude").unwrap();
+            let resume = claude
+                .build_resume_spec_with_options(
+                    "ada",
+                    "0192c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
+                    None,
+                    None,
+                    None,
+                    options,
+                )
+                .unwrap();
+            check("claude resume", &resume.argv);
         }
-        let claude = lookup_vendor_cli_adapter("claude").unwrap();
-        let resume = claude
-            .build_resume_spec_with_options(
+        // Muse in particular: the posture-only `auto` launch still turns the sandbox off, a
+        // precompiled `auto` launch never does.
+        let muse = lookup_vendor_cli_adapter("muse").unwrap();
+        let launch = |permission_args: Option<Vec<String>>| {
+            muse.build_launch_spec_with_options(
                 "ada",
-                "0192c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d",
                 None,
                 None,
+                "Hydrate",
                 None,
-                options,
+                VendorLaunchOptions {
+                    remote_control: false,
+                    posture: Posture::Auto,
+                    auto_approval: None,
+                    permission_args,
+                },
             )
-            .unwrap();
-        check("claude resume", &resume.argv);
+            .unwrap()
+            .argv
+        };
+        assert!(launch(None).iter().any(|a| a == "--disable-sandbox"));
+        let workspace: Vec<String> = [
+            "--approval-mode",
+            "on-request",
+            "--approval-judge",
+            "on",
+            "--sandbox-network",
+            "enabled",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let argv = launch(Some(workspace.clone()));
+        assert!(!argv.iter().any(|a| a == "--disable-sandbox"), "{argv:?}");
+        assert!(
+            argv.windows(workspace.len())
+                .any(|w| w == workspace.as_slice())
+        );
     }
 
     /// `compile_launch_permission`: a policy compiles to per-session arguments (Claude rules in

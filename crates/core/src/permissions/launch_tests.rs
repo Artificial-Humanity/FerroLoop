@@ -346,6 +346,42 @@ fn claude_settings_conflict_is_refused() {
     ));
 }
 
+/// `merge_claude_settings` merges another settings document into a launch's one `--settings`
+/// (or adds one when there is none), idempotently, and refuses a disagreeing value.
+#[test]
+fn merge_claude_settings_keeps_one_argument_and_refuses_a_conflict() {
+    let hosted = r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#;
+    let mut args = compile_launch(
+        Vendor::Claude,
+        &pty(),
+        &LaunchPermission::Policy(Preset::Workspace.policy()),
+    )
+    .unwrap()
+    .args()
+    .to_vec();
+    let before = args.len();
+    for _ in 0..2 {
+        merge_claude_settings(&mut args, hosted).unwrap();
+        assert_eq!(args.len(), before, "{args:?}");
+    }
+    assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1);
+    let s = settings_arg(&args);
+    assert_eq!(s["env"]["DISABLE_AUTOUPDATER"], "1");
+    assert!(string_set(&s["permissions"]["allow"]).contains(&"Edit(./**)".to_owned()));
+
+    let mut bare = vec!["--permission-mode".to_owned(), "auto".to_owned()];
+    merge_claude_settings(&mut bare, hosted).unwrap();
+    assert_eq!(bare, ["--permission-mode", "auto", "--settings", hosted]);
+
+    let mut conflict = args.clone();
+    assert!(matches!(
+        merge_claude_settings(&mut conflict, r#"{"env":{"DISABLE_AUTOUPDATER":"0"}}"#),
+        Err(CompileRefusal::InternalInvariant(m)) if m.contains("`env.DISABLE_AUTOUPDATER`")
+    ));
+    let mut path = vec!["--settings".to_owned(), "/team/settings.json".to_owned()];
+    assert!(merge_claude_settings(&mut path, hosted).is_err());
+}
+
 /// A Claude policy launch carries its rules as a launch argument, so a rule edit needs a new
 /// process: no field stays `pending_next_start`, and the plan needs a respawn.
 #[test]

@@ -306,14 +306,25 @@ fn per_session(mut plan: CompiledPlan) -> Result<CompiledPlan, CompileRefusal> {
         }
     }
     if !settings.is_empty() {
-        claude_settings(&mut plan.launch_args, &settings)?;
+        let contents: Vec<&str> = settings.iter().map(|f| f.content.as_str()).collect();
+        claude_settings(&mut plan.launch_args, &contents)?;
     }
     Ok(plan)
 }
 
-/// Merges every Claude settings file and any `--settings` argument already in `args` into one
-/// `--settings <json>` argument, at the place of the existing one or at the end.
-fn claude_settings(args: &mut Vec<String>, files: &[&NativeFile]) -> Result<(), CompileRefusal> {
+/// Merges the inline JSON settings object `settings` into the one `--settings <json>` argument
+/// of `args` (Claude launch arguments, without the executable), or adds it at the end when
+/// `args` has none: the merge a launch's compiled settings get. Objects merge by key, arrays
+/// gain the items they lack, and two different scalars under one key are refused (neither is
+/// dropped or overwritten). Every `--settings` already in `args` must be inline JSON; any other
+/// value is refused.
+pub fn merge_claude_settings(args: &mut Vec<String>, settings: &str) -> Result<(), CompileRefusal> {
+    claude_settings(args, &[settings])
+}
+
+/// Merges every Claude settings document (`contents`) and any `--settings` argument already in
+/// `args` into one `--settings <json>` argument, at the place of the existing one or at the end.
+fn claude_settings(args: &mut Vec<String>, contents: &[&str]) -> Result<(), CompileRefusal> {
     let bad = |what: String| CompileRefusal::InternalInvariant(what);
     let mut merged = Map::new();
     let mut at: Option<usize> = None;
@@ -345,8 +356,8 @@ fn claude_settings(args: &mut Vec<String>, files: &[&NativeFile]) -> Result<(), 
             None => i += 1,
         }
     }
-    for file in files {
-        let object = settings_object(&file.content).map_err(|e| {
+    for content in contents {
+        let object = settings_object(content).map_err(|e| {
             bad(format!(
                 "the compiled Claude settings are not a JSON object: {e}"
             ))

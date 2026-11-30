@@ -1386,16 +1386,30 @@ fn permission_field(permission: &fl_core::permissions::LaunchPermission) -> &'st
 /// one compile of a launch: the arguments go to the adapter as they are, and the receipts are
 /// the ones the spin-up and remodel report. An `Err` is the refusal text; every caller turns it
 /// into a 400 under [`permission_field`], and a launch never falls back to the posture alone.
+///
+/// The vendor's CLI update policy must apply to the compiled arguments without overwriting
+/// anything they set (`Doctor::check_cli_update_policy`; for Claude, the hosted update settings
+/// merge into the permission's one `--settings`). A conflict is refused here, before any side
+/// effect, so the policy applied at launch (`finalize_vendor_launch_spec`) never meets one.
 fn compile_launch_for(
     env: &LifecycleEnv<'_>,
     vendor: &str,
     permission: &fl_core::permissions::LaunchPermission,
 ) -> Result<fl_wire::vendor_adapter::LaunchPermissions, String> {
-    fl_wire::vendor_adapter::compile_launch_permission(
+    let compiled = fl_wire::vendor_adapter::compile_launch_permission(
         vendor,
         permission,
         env.auto_approval_for(vendor),
-    )
+    )?;
+    if let Some(adapter) =
+        launch_versions::vendor_version_adapters().and_then(|adapters| adapters.lookup(vendor))
+    {
+        let argv: Vec<String> = std::iter::once(vendor.to_string())
+            .chain(compiled.args.iter().cloned())
+            .collect();
+        adapter.check_cli_update_policy(&argv)?;
+    }
+    Ok(compiled)
 }
 
 /// [`compile_launch_for`] as a spin-up or remodel reports it before any side effect:
@@ -1413,7 +1427,11 @@ fn compile_launch_receipts(
 /// The adapter options of a launch of `vendor` with `permission`: the posture and the Hub's
 /// auto-approval as before, and the per-session permission arguments compiled once here
 /// ([`compile_launch_for`]). Both launch tiers put exactly these arguments where their permission
-/// flags go and compile none of their own, so the argv carries the permission once.
+/// flags go and compile or add none of their own, so the argv carries the permission once.
+///
+/// A permission that is only a posture passes no arguments (`permission_args: None`; the compile
+/// here is still the gate): the adapter compiles that posture with the same auto-approval, and
+/// keeps its posture-only launch behaviour, for example Muse's `--disable-sandbox` on `auto`.
 fn launch_options_for(
     env: &LifecycleEnv<'_>,
     vendor: &str,
@@ -1422,7 +1440,9 @@ fn launch_options_for(
     let compiled = compile_launch_for(env, vendor, permission)
         .map_err(|why| invalid_field(permission_field(permission), &why))?;
     let mut options = env.vendor_launch_options_for_vendor(vendor, permission.posture());
-    options.permission_args = Some(compiled.args);
+    if !permission.is_posture_only() {
+        options.permission_args = Some(compiled.args);
+    }
     Ok(options)
 }
 
@@ -3500,14 +3520,22 @@ struct ValidSpinUp {
     /// A `permission_preset` id not resolved yet: [`SpinUpRequest::validate_with_permission`]
     /// resolves it from the vendor catalog into `permission`.
     permission_preset: Option<String>,
+    /// Whether the request named its permission: a `permission_preset`, a `permission_policy`,
+    /// or a resolved launch permission carried by a remodel or restore. `false`: a request with
+    /// only a posture.
+    named_permission: bool,
     permission_receipts: Vec<fl_wire::vendor_adapter::PermissionReceipt>,
 }
 
 impl ValidSpinUp {
-    /// The permission a hosted record stores: `None` when it is only the posture, which the
-    /// record already holds, so the record's JSON stays as an older Hub wrote it.
+    /// The permission a hosted record stores: the permission whenever the request named one,
+    /// even one that resolves to a posture alone (the `ask` preset), so a later remodel or
+    /// balance switch that omits the posture keeps it instead of launching with `auto`. `None`
+    /// for a request with only a posture, which the record already holds, so that record's
+    /// JSON stays as an older Hub wrote it.
     fn stored_permission(&self) -> Option<fl_core::permissions::LaunchPermission> {
-        (!self.permission.is_posture_only()).then(|| self.permission.clone())
+        (self.named_permission || !self.permission.is_posture_only())
+            .then(|| self.permission.clone())
     }
 }
 
@@ -3791,6 +3819,9 @@ impl SpinUpRequest {
             check_text("cwd", cwd)?;
         }
         let (permission, permission_preset) = self.requested_permission()?;
+        let named_permission = permission_preset.is_some()
+            || self.permission_policy.is_some()
+            || self.launch_permission.is_some();
         // A preset is compiled once it is resolved (`validate_with_permission`).
         let permission_receipts = if permission_preset.is_some() {
             Vec::new()
@@ -3815,6 +3846,7 @@ impl SpinUpRequest {
             posture: permission.posture(),
             permission,
             permission_preset,
+            named_permission,
             permission_receipts,
         })
     }
@@ -10934,8 +10966,9 @@ impl RemodelPlan {
             // A window is chosen for one vendor and model: a remodel starts without one.
             context_window: None,
             posture: self.to.posture,
-            // The resolved permission, so the new record stores it as the old one did.
-            launch_permission: Some(self.to.permission.clone()),
+            // The stored permission, so the new record stores it as the old one did; `None` for a
+            // session with only a posture, which `posture` carries.
+            launch_permission: self.to.stored_permission(),
             ..SpinUpRequest::default()
         }
     }

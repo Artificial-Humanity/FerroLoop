@@ -233,24 +233,48 @@ impl fl_core::VendorVersionAdapter for ClaudeHostAdapter {
     /// variable from the launching environment, so the switch alone can be undone by any of
     /// those files. Only managed settings outrank `--settings`.
     ///
-    /// When argv already has a `--settings` before any `--`, it is left alone and no second
-    /// one is added, because Claude does not document how two such flags combine. That
-    /// launch then relies on the environment switch only. This also makes the policy
-    /// idempotent.
+    /// When argv already has an inline JSON `--settings` before any `--` (a launch permission's
+    /// rules), the hosted settings are merged into it ([`merge_hosted_settings`]), so the argv
+    /// still holds exactly one. A `--settings` that names a file is left alone and no second
+    /// one is added, because Claude does not document how two such flags combine; that launch
+    /// relies on the environment switch only, as does one whose settings disagree with the
+    /// hosted ones (a launch the Hub refuses before it is built). The policy is idempotent.
     fn apply_cli_update_policy(&self, argv: &mut Vec<String>, env: &mut Vec<(String, String)>) {
         let (name, value) = CLAUDE_AUTO_UPDATE_DISABLED;
         env.retain(|(key, _)| key != name);
         env.push((name.into(), value.into()));
-        let Some(options) = argv.get(1..) else {
+        if argv.is_empty() {
             return;
-        };
-        let has_settings = options
+        }
+        let end = argv
             .iter()
-            .take_while(|arg| *arg != "--")
+            .skip(1)
+            .position(|arg| arg == "--")
+            .map_or(argv.len(), |at| at + 1);
+        let has_settings = argv[1..end]
+            .iter()
             .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
         if !has_settings {
             argv.splice(1..1, ["--settings".into(), CLAUDE_HOSTED_SETTINGS.into()]);
+            return;
         }
+        let mut options = argv[1..end].to_vec();
+        if let Ok(true) = merge_hosted_settings(&mut options) {
+            argv.splice(1..end, options);
+        }
+    }
+
+    /// Refuses a command whose inline `--settings` disagrees with the hosted settings
+    /// ([`merge_hosted_settings`]): the update policy would otherwise leave it without them.
+    fn check_cli_update_policy(&self, argv: &[String]) -> Result<(), String> {
+        let Some(options) = argv.get(1..) else {
+            return Ok(());
+        };
+        let end = options
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(options.len());
+        merge_hosted_settings(&mut options[..end].to_vec()).map(|_| ())
     }
 
     /// Each control follows Claude's documented settings precedence, highest first: the
@@ -332,7 +356,38 @@ const CLAUDE_AUTO_UPDATE_DISABLED: (&str, &str) = ("DISABLE_AUTOUPDATER", "1");
 
 /// The inline `--settings` document for hosted commands: [`CLAUDE_AUTO_UPDATE_DISABLED`] in
 /// an `env` block.
-const CLAUDE_HOSTED_SETTINGS: &str = r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#;
+pub const CLAUDE_HOSTED_SETTINGS: &str = r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#;
+
+/// Merges [`CLAUDE_HOSTED_SETTINGS`] into the inline JSON `--settings` of `options` (Claude
+/// arguments without the executable and without anything after `--`), with the launch
+/// permission merge ([`fl_core::permissions::merge_claude_settings`]), so they hold one
+/// `--settings` carrying both. `Ok(false)`, unchanged: `options` has no `--settings`, or one
+/// that is not an inline JSON object (a settings file). `Err`: a value of the existing settings
+/// disagrees with the hosted ones; it is refused, never overwritten.
+pub fn merge_hosted_settings(options: &mut Vec<String>) -> Result<bool, String> {
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < options.len() {
+        if options[i] == "--settings" {
+            values.push(options.get(i + 1).map(String::as_str));
+            i += 2;
+        } else {
+            if let Some(value) = options[i].strip_prefix("--settings=") {
+                values.push(Some(value));
+            }
+            i += 1;
+        }
+    }
+    let inline = |value: &Option<&str>| {
+        value.is_some_and(|v| serde_json::from_str::<serde_json::Map<_, _>>(v).is_ok())
+    };
+    if values.is_empty() || !values.iter().all(inline) {
+        return Ok(false);
+    }
+    fl_core::permissions::merge_claude_settings(options, CLAUDE_HOSTED_SETTINGS)
+        .map(|()| true)
+        .map_err(|e| format!("the launch settings disagree with the hosted settings: {e}"))
+}
 
 /// Claude's documented system directory for file-based managed settings on this platform.
 #[cfg(target_os = "macos")]
