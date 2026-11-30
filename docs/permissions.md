@@ -345,8 +345,9 @@ ids; it shows what the catalog lists.
   enforce).
 * A preset that needs confirmation shows a confirm step (for full access: "Full access: no
   limits. The agent can change any file and run any command."). Until the user ticks it, the
-  dialog cannot spin up; to untick it takes the confirmation back. With it ticked, the dialog
-  also sends `confirm_permission_preset: true`, which only the Owner may send. A preset needs
+  dialog cannot spin up. Unticking it or loading a new catalog clears the confirmation, even if
+  the preset ID stays the same. With it ticked, the dialog also sends
+  `confirm_permission_preset: true`, which only the Owner may send. A preset needs
   confirmation when its catalog entry has `requires_confirmation`, and also when its posture is
   `bypass` or its sandbox is `off`, whatever the flag says: the dialog does not trust a catalog
   that leaves the flag off them.
@@ -372,9 +373,11 @@ every vendor today is `workspace` ("Work in the project": posture `auto`, rule s
 * Claude: `--settings` with allow rules for edits and reads in the project, `WebFetch` and
   `WebSearch`, and deny rules for edits of `.claude/**`, `.claude/settings*.json`, `.git/**`
   and `.mcp.json`. Grok gets the matching `--allow` and `--deny` flags.
-* Codex: `--search`, and the workspace-write sandbox with `network_access = true` and an empty
-  `writable_roots`. Codex cannot block writes to `.git`; the preset acknowledges that, and its
-  description says so and that commands can reach any host.
+* Codex: `--search` and the workspace-write sandbox with `network_access = true`. A local
+  launch passes an empty `writable_roots` list, and commands can reach any host. A hosted launch
+  passes no `writable_roots` override. The shared app-server sets the extra writable roots, and
+  whether it applies the network override is unproven. The preset also acknowledges that Codex
+  cannot block writes to `.git`.
 * Muse: posture `on-request` with its judge as before, but no `--disable-sandbox` (the sandbox
   stays on) and `--sandbox-network enabled`. Its description says that commands can reach any
   host.

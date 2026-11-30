@@ -1058,10 +1058,10 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     vendor: string;
     choice: SpinUpPermissionChoice;
   } | null>(null);
-  // The preset whose confirm step the user ticked; any other choice needs it again.
-  const [presetConfirmed, setPresetConfirmed] = useState<{ vendor: string; id: string } | null>(
-    null,
-  );
+  const [presetConfirmed, setPresetConfirmed] = useState<{
+    catalog: VendorCatalogResponse;
+    preset: PermissionPreset;
+  } | null>(null);
   const presets = catalogReady && modelCatalog ? modelCatalog.permission_presets : [];
   const advancedOnly = catalogReady && spinUpPresetsAdvancedOnly(presets);
   const userChoice = permissionChoice?.vendor === vendor ? permissionChoice.choice : null;
@@ -1085,10 +1085,16 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
       : null;
   const selectedPresetAsksConfirmation =
     selectedPreset !== null && spinUpPresetNeedsConfirmation(selectedPreset);
-  const presetNeedsConfirmation =
-    selectedPreset !== null &&
-    selectedPresetAsksConfirmation &&
-    !(presetConfirmed?.vendor === vendor && presetConfirmed.id === selectedPreset.id);
+  const presetIsConfirmed =
+    presetConfirmed !== null &&
+    presetConfirmed.catalog === modelCatalog &&
+    presetConfirmed.preset === selectedPreset;
+  // A refresh can reuse the ID with different permissions. Discard consent when its snapshot
+  // stops being current so returning to a cached snapshot cannot restore it.
+  if (presetConfirmed && !presetIsConfirmed) {
+    setPresetConfirmed(null);
+  }
+  const presetNeedsConfirmation = selectedPresetAsksConfirmation && !presetIsConfirmed;
   const choosePermission = (choice: SpinUpPermissionChoice) => {
     setPermissionChoice({ vendor, choice });
     setPresetConfirmed(null);
@@ -1978,17 +1984,15 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                 <input
                   type="checkbox"
                   data-testid="spin-up-preset-confirm-checkbox"
-                  checked={!presetNeedsConfirmation}
+                  checked={presetIsConfirmed}
                   disabled={submitting}
-                  onChange={(e) => {
-                    // Unticked, the confirmation is gone: the dialog cannot spin up again
-                    // until the user ticks it once more.
-                    if (e.target.checked) {
-                      setPresetConfirmed({ vendor, id: selectedPreset.id });
-                    } else {
-                      setPresetConfirmed(null);
-                    }
-                  }}
+                  onChange={(e) =>
+                    setPresetConfirmed(
+                      e.target.checked && modelCatalog
+                        ? { catalog: modelCatalog, preset: selectedPreset }
+                        : null,
+                    )
+                  }
                   style={{ marginTop: "2px" }}
                 />
                 <span>

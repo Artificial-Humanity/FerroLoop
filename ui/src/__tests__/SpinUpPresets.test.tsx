@@ -667,7 +667,7 @@ describe("spin-up preset confirmation, refreshes and submitting (#695 review)", 
       next();
       act(() => client.setToken("another-principal"));
       await waitFor(() => expect(stubs.catalog.mock.calls.length).toBeGreaterThan(calls));
-      await waitForSpinUpCatalog();
+      await screen.findByTestId("spin-up-catalog-source");
       inspect();
       return await submitAndBody(onSpinUp);
     } finally {
@@ -700,6 +700,47 @@ describe("spin-up preset confirmation, refreshes and submitting (#695 review)", 
     // The catalog's default preset, not the posture alone.
     expect(body.vendor).toBe("claude");
     expect(permissionFields(body)).toEqual({ permission_preset: "work" });
+  });
+
+  it("requires new confirmation when a catalog refresh changes the preset under the same id", async () => {
+    const stubs = stubVendors([
+      ...CLAUDE_PRESETS.filter((p) => p.id !== "full"),
+      preset("full", {
+        ...FULL_ACCESS,
+        label: "Access with approval prompts",
+        description: "The agent asks before a command runs outside the sandbox.",
+        posture: "ask",
+        sandbox: "vendor-default",
+      }),
+    ]);
+    const body = await spinUpAcrossRefresh(
+      stubs,
+      () => {
+        fireEvent.click(radio("full"));
+        fireEvent.click(confirmBox());
+        expect(confirmBox()).toBeChecked();
+        expect(submit()).toBeEnabled();
+      },
+      () => {
+        stubs.catalog.mockImplementation(async (id: string) =>
+          parseVendorCatalogResponse(catalogs()[id as "claude" | "codex"], id),
+        );
+      },
+      () => {
+        expect(radio("full")).toBeChecked();
+        expect(confirmBox()).not.toBeChecked();
+        expect(submit()).toBeDisabled();
+        fireEvent.submit(screen.getByTestId("spin-up-agent-modal").querySelector("form")!);
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Confirm the Full access preset to spin up with it.",
+        );
+        fireEvent.click(confirmBox());
+      },
+    );
+    expect(permissionFields(body)).toEqual({
+      permission_preset: "full",
+      confirm_permission_preset: true,
+    });
   });
 
   it("starts at the new vendor's default when a vendor list refresh drops the chosen vendor", async () => {
