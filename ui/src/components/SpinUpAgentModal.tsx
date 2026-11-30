@@ -362,9 +362,9 @@ export function ruleSetFor(
 /**
  * The matrix and pattern rules a permission mode selects: `workspace-write` is the `workspace`
  * rule set, `granular` the `workspace-web` rule set, and `auto-accept` allows every capability
- * but protected paths. Protected paths keep their served default: `auto-accept` runs under the
- * `bypass` posture, which keeps only allow rules, so the policy holds no rule for them and the
- * grid must show what the policy says (#667). `null` when the Hub does not offer the rule set.
+ * but protected paths, which keep their served default. Spin-up does not store the
+ * `auto-accept` effects: under the `bypass` posture it shows and sends {@link bypassEffects}
+ * (#667). `null` when the Hub does not offer the rule set.
  */
 export function permissionModeRules(
   mode: UniversalPermissionMode,
@@ -378,6 +378,24 @@ export function permissionModeRules(
     return { effects, pattern_rules: [] };
   }
   return ruleSetFor(ruleSets, mode === "workspace-write" ? "workspace" : "workspace-web") ?? null;
+}
+
+/** The note shown next to the grid whenever the posture is `bypass` (#667). */
+export const BYPASS_GRID_NOTE =
+  "Bypass enforces no rules. Every capability is allowed, including writes to protected paths.";
+
+/**
+ * The grid under the `bypass` posture: every capability `allow`. Bypass applies no rules and
+ * no canonical defaults, so a deny or ask cell would not be enforced, and the Hub refuses a
+ * non-allow rule under bypass (`BypassWithRestrictions`). The grid shows and the policy holds
+ * exactly this (#667).
+ */
+export function bypassEffects(
+  capabilities: readonly CapabilityDefault[],
+): UniversalPermissionMatrix {
+  const effects = {} as UniversalPermissionMatrix;
+  for (const { id } of capabilities) effects[id] = "allow";
+  return effects;
 }
 
 export interface PermissionCompileReceipt {
@@ -819,6 +837,16 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
     }
   }, [ruleSets, permissionMatrix, rulePreset]);
   const rulesReady = ruleSets !== null && permissionMatrix !== null;
+  // Under bypass the grid, the receipt, and the policy are all-allow with no pattern rules.
+  // `permissionMatrix` keeps the user's non-bypass grid, so leaving bypass restores it (#667).
+  const isBypass = posture === "bypass";
+  const effectiveMatrix: UniversalPermissionMatrix | null =
+    ruleSets && permissionMatrix
+      ? isBypass
+        ? bypassEffects(ruleSets.capabilities)
+        : permissionMatrix
+      : null;
+  const effectivePatternRules = isBypass ? [] : patternRules;
 
   useEffect(() => {
     if (isOpen) {
@@ -940,16 +968,16 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
           }
         : {}),
       // Never a policy built from missing rule sets: without them, the posture alone.
-      ...(permissionsTouched && ruleSets && permissionMatrix
+      ...(permissionsTouched && ruleSets && effectiveMatrix
         ? {
             permission_policy: buildCanonicalPermissionPolicy({
               posture,
               sandbox,
               capabilities: ruleSets.capabilities,
-              matrix: permissionMatrix,
+              matrix: effectiveMatrix,
               requireFsEnforcement,
               unenforcedDefaults,
-              patternRules,
+              patternRules: effectivePatternRules,
             }),
           }
         : {}),
@@ -1426,15 +1454,15 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
           {/* Record #103: Universal Agent Permission & Auto-Accept Management (3-Layer Model) */}
           {(() => {
             const compileReceipt =
-              ruleSets && permissionMatrix
+              ruleSets && effectiveMatrix
                 ? compileUniversalPermissions(vendor, {
                     posture,
                     sandbox,
                     capabilities: ruleSets.capabilities,
-                    matrix: permissionMatrix,
+                    matrix: effectiveMatrix,
                     requireFsEnforcement,
                     unenforcedDefaults,
-                    patternRules,
+                    patternRules: effectivePatternRules,
                   })
                 : null;
             const rulesDisabled = submitting || !rulesReady;
@@ -1702,8 +1730,12 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                     if (!rules) return;
                     setPermissionsTouched(true);
                     setPermissionMode(nextMode);
-                    setPermissionMatrix({ ...rules.effects });
-                    setPatternRules(rules.pattern_rules);
+                    // Auto-accept is the bypass posture, whose all-allow grid is derived: the
+                    // user's grid is kept for when they leave bypass.
+                    if (nextMode !== "auto-accept") {
+                      setPermissionMatrix({ ...rules.effects });
+                      setPatternRules(rules.pattern_rules);
+                    }
                     if (nextMode === "auto-accept") {
                       setPosture("bypass");
                       setRequireFsEnforcement(false);
@@ -1736,7 +1768,7 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                     marginTop: "2px",
                   }}
                 >
-                  {permissionMatrix &&
+                  {effectiveMatrix &&
                     (ruleSets?.capabilities ?? []).map(({ id: cap }) => (
                     <div
                       key={cap}
@@ -1758,8 +1790,8 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                         data-testid={`spin-up-perm-select-${cap}`}
                         className="fd-select fd-mono"
                         style={{ fontSize: "10px", padding: "1px 4px" }}
-                        value={permissionMatrix[cap]}
-                        disabled={rulesDisabled}
+                        value={effectiveMatrix[cap]}
+                        disabled={rulesDisabled || isBypass}
                         onChange={(e) => {
                           const nextAction = e.target
                             .value as PermissionRuleAction;
@@ -1778,6 +1810,16 @@ export const SpinUpAgentModal: React.FC<SpinUpAgentModalProps> = ({
                     </div>
                   ))}
                 </div>
+
+                {effectiveMatrix && isBypass && (
+                  <div
+                    role="note"
+                    data-testid="spin-up-bypass-note"
+                    style={{ fontSize: "10.5px", color: "#FBBF24" }}
+                  >
+                    {BYPASS_GRID_NOTE}
+                  </div>
+                )}
 
                 {!compileReceipt && (
                   <div

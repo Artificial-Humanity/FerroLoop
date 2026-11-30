@@ -177,28 +177,68 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     expect(onSpinUp.mock.calls[0][0]).not.toHaveProperty("permission_policy");
   });
 
-  it("shows in the auto-accept grid what the bypass policy holds for each capability", async () => {
+  it("shows every capability allowed and locked under bypass, as the policy holds it", async () => {
     stubGoldenRuleSets();
     const onSpinUp = renderDialog();
     await screen.findByTestId("spin-up-compile-receipt");
     const mode = screen.getByTestId("spin-up-permission-mode-select");
     fireEvent.change(mode, { target: { value: "granular" } });
+    fireEvent.change(gridCell("network_web"), { target: { value: "deny" } });
     fireEvent.change(mode, { target: { value: "auto-accept" } });
-    expect(
-      (screen.getByTestId("spin-up-perm-select-fs_write_protected") as HTMLSelectElement).value,
-    ).toBe("deny");
-    // The served default deny is no explicit deny rule, so bypass is not refused.
-    expect(screen.queryByTestId("spin-up-compile-refused")).toBeNull();
-    // Bypass applies no defaults: the Claude receipt claims no protected-path deny rules.
-    expect(screen.queryByText(/fs_write_protected compiled as tool-scoped deny/)).toBeNull();
+    expect(screen.getByTestId("spin-up-posture-select")).toHaveValue("bypass");
+    expectBypassGrid();
     fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
     await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
     const policy = onSpinUp.mock.calls[0][0].permission_policy as CanonicalPermissionPolicy;
     expect(policy.posture).toBe("bypass");
+    expect(policy.rules.filter((r) => r.effect !== "allow")).toEqual([]);
     for (const { id, default: canonicalDefault } of goldenRuleSets().capabilities) {
-      const grid = screen.getByTestId(`spin-up-perm-select-${id}`) as HTMLSelectElement;
-      expect(grid.value, id).toBe(holds(policy, id, canonicalDefault));
+      expect(holds(policy, id, canonicalDefault), id).toBe("allow");
     }
+  });
+
+  it("locks a granular grid under bypass and restores the user's edits on leaving it", async () => {
+    stubGoldenRuleSets();
+    const onSpinUp = renderDialog();
+    await screen.findByTestId("spin-up-compile-receipt");
+    fireEvent.change(screen.getByTestId("spin-up-permission-mode-select"), {
+      target: { value: "granular" },
+    });
+    fireEvent.change(gridCell("network_web"), { target: { value: "deny" } });
+    const posture = screen.getByTestId("spin-up-posture-select");
+    fireEvent.change(posture, { target: { value: "bypass" } });
+    expectBypassGrid();
+
+    fireEvent.change(posture, { target: { value: "ask" } });
+    expect(screen.queryByTestId("spin-up-bypass-note")).toBeNull();
+    for (const { id } of goldenRuleSets().capabilities) expect(gridCell(id), id).toBeEnabled();
+    expect(gridCell("network_web")).toHaveValue("deny");
+    expect(gridCell("fs_write_protected")).toHaveValue("deny");
+    expect(screen.getByTestId("spin-up-compile-receipt")).toHaveTextContent(
+      /fs_write_protected compiled as tool-scoped deny/,
+    );
+    fireEvent.click(screen.getByTestId("spin-up-submit-btn"));
+    await waitFor(() => expect(onSpinUp).toHaveBeenCalledTimes(1));
+    const policy = onSpinUp.mock.calls[0][0].permission_policy as CanonicalPermissionPolicy;
+    expect(policy.posture).toBe("ask");
+    expect(policy.rules).toContainEqual({ capability: "network_web", effect: "deny" });
+  });
+
+  it("restores the served preset's effects when auto-accept is left for another posture", async () => {
+    stubGoldenRuleSets();
+    renderDialog();
+    await screen.findByTestId("spin-up-compile-receipt");
+    fireEvent.change(screen.getByTestId("spin-up-permission-mode-select"), {
+      target: { value: "auto-accept" },
+    });
+    expectBypassGrid();
+    fireEvent.change(screen.getByTestId("spin-up-posture-select"), { target: { value: "auto" } });
+    const served = goldenRuleSets().rule_sets.find((set) => set.id === "workspace")!;
+    for (const { id } of goldenRuleSets().capabilities) {
+      expect(gridCell(id), id).toBeEnabled();
+      expect(gridCell(id), id).toHaveValue(served.effects[id]);
+    }
+    expect(screen.queryByTestId("spin-up-bypass-note")).toBeNull();
   });
 
   it("builds auto-accept rules whose effect is the matrix value for every capability", () => {
@@ -216,6 +256,24 @@ describe("spin-up rule controls read the Hub's rule sets (#667)", () => {
     }
   });
 });
+
+/** The grid cell of a capability. */
+function gridCell(capability: string): HTMLSelectElement {
+  return screen.getByTestId(`spin-up-perm-select-${capability}`) as HTMLSelectElement;
+}
+
+/** Under bypass: every cell allow and locked, the note shown, no deny or protection claimed. */
+function expectBypassGrid() {
+  for (const { id } of goldenRuleSets().capabilities) {
+    expect(gridCell(id), id).toHaveValue("allow");
+    expect(gridCell(id), id).toBeDisabled();
+  }
+  expect(screen.getByTestId("spin-up-bypass-note")).toHaveTextContent(
+    "Bypass enforces no rules. Every capability is allowed, including writes to protected paths.",
+  );
+  expect(screen.queryByTestId("spin-up-compile-refused")).toBeNull();
+  expect(screen.getByTestId("spin-up-compile-receipt")).not.toHaveTextContent(/deny|protect/i);
+}
 
 /** The posture options by value. */
 function postureOptions(): Record<string, HTMLOptionElement> {
