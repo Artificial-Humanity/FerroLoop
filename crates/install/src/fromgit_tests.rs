@@ -330,7 +330,7 @@ fn source_plan_refuses_ferrohost_missing_its_checkout_or_pinned_commit() {
     fs::create_dir_all(&child).unwrap();
     refuse(); // empty directory inside the parent checkout
     fs::write(child.join(".git"), "gitdir: ../../.git\n").unwrap();
-    assert!(refuse().contains("the superproject's object directory"));
+    assert!(refuse().contains("parent-managed submodule"));
     fs::remove_file(child.join(".git")).unwrap();
     gitrepo::git(&child, &["init", "-q", "-b", "main"]);
     assert!(refuse().contains("does not name a commit"));
@@ -358,6 +358,104 @@ fn source_plan_refuses_symlinked_ferrohost_checkouts() {
     let (_, error) = w.run(&commit, false, false, Mode::Ok);
     assert!(error.unwrap_err().to_string().contains("symlink"));
     assert!(!w.prefix.exists());
+}
+
+#[test]
+fn source_plan_refuses_ferrohost_with_an_external_gitfile() {
+    let w = W::new();
+    let remote = gitrepo::make_repo(&w.base.path().join("unrelated"));
+    let child = w.repo.dir.join("submodules/FerroHost");
+    fs::create_dir_all(&child).unwrap();
+    gitrepo::git(
+        &remote.dir,
+        &["config", "core.worktree", child.to_str().unwrap()],
+    );
+    fs::write(
+        child.join(".git"),
+        format!("gitdir: {}\n", remote.dir.join(".git").display()),
+    )
+    .unwrap();
+    assert_eq!(
+        gitrepo::git(&child, &["rev-parse", "--show-toplevel"]),
+        child.canonicalize().unwrap().to_str().unwrap(),
+    );
+    let commit = w.repo_with_ferrohost(&remote.commits[1]);
+    let (_, result) = w.run(&commit, false, false, Mode::Ok);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("parent-managed submodule"), "{error}");
+    assert!(!w.prefix.exists());
+}
+
+#[test]
+fn source_plan_refuses_ferrohost_with_symlinked_objects() {
+    use std::os::unix::fs::symlink;
+
+    let w = W::new();
+    let remote = gitrepo::make_repo(&w.base.path().join("standalone"));
+    let child = w.repo.dir.join("submodules/FerroHost");
+    fs::create_dir(child.parent().unwrap()).unwrap();
+    gitrepo::git(
+        child.parent().unwrap(),
+        &["clone", remote.dir.to_str().unwrap(), "FerroHost"],
+    );
+    let commit = w.repo_with_ferrohost(&remote.commits[1]);
+    let (_, valid) = w.run(&commit, false, false, Mode::Ok);
+    valid.unwrap(); // A real inline child repository is supported.
+
+    let objects = child.join(".git/objects");
+    let outside = w.base.path().join("outside-objects");
+    fs::rename(&objects, &outside).unwrap();
+    symlink(outside, objects).unwrap();
+    let (_, result) = w.run(&commit, false, false, Mode::Ok);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("object directory"), "{error}");
+    assert!(!w.prefix.exists());
+}
+
+#[test]
+fn opens_ferrohost_in_a_linked_superproject_worktree() {
+    let w = W::new();
+    let remote = gitrepo::make_repo(&w.base.path().join("ferrohost-origin"));
+    gitrepo::git(
+        &w.repo.dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            remote.dir.to_str().unwrap(),
+            "submodules/FerroHost",
+        ],
+    );
+    let pinned = &remote.commits[1];
+    let commit = w.repo_with_ferrohost(pinned);
+    let linked = w.base.path().join("worktree");
+    gitrepo::git(
+        &w.repo.dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            &commit,
+        ],
+    );
+    gitrepo::git(
+        &linked,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--",
+            "submodules/FerroHost",
+        ],
+    );
+    let git = crate::git::Git::find(std::ffi::OsStr::new(&gitrepo::system_path())).unwrap();
+    let parent = git.open(&linked).unwrap();
+    let child = parent.open_submodule("submodules/FerroHost").unwrap();
+    assert_eq!(child.resolve("HEAD").unwrap(), *pinned);
 }
 
 #[test]

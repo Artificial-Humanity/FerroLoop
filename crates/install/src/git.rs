@@ -323,6 +323,58 @@ impl Repo {
         self.git.run(&self.top, args, cap)
     }
 
+    fn metadata_dir(&self, option: &str) -> Result<PathBuf> {
+        let out = self.run(&["rev-parse", "--path-format=absolute", option], 4096)?;
+        if !out.success() {
+            return Err(git_err(option, &out));
+        }
+        let path = PathBuf::from(out.text().trim_end_matches('\n'));
+        if !path.is_absolute() {
+            return Err(InstallError::refused(
+                "Git did not name an absolute superproject metadata directory",
+            ));
+        }
+        path.canonicalize()
+            .ctx(|| "cannot resolve the superproject's metadata directory".to_string())
+    }
+
+    fn managed_submodule_git_dir(&self, path: &str, marker: &Path) -> Result<PathBuf> {
+        const MAX_GITFILE_BYTES: usize = 4096;
+        let mut gitfile = String::new();
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(marker)
+            .and_then(|file| {
+                file.take((MAX_GITFILE_BYTES + 1) as u64)
+                    .read_to_string(&mut gitfile)
+            })
+            .ctx(|| "cannot read the submodule's .git file".to_string())?;
+        let target = gitfile
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("gitdir: ")
+            .filter(|target| {
+                gitfile.len() <= MAX_GITFILE_BYTES
+                    && !target.is_empty()
+                    && !target.contains(['\r', '\n', '\0'])
+            })
+            .ok_or_else(|| InstallError::refused("the submodule's .git file is invalid"))?;
+        let git_dir = marker
+            .with_file_name(target)
+            .canonicalize()
+            .ctx(|| "cannot resolve the submodule's .git file target".to_string())?;
+        let modules_path = Path::new("modules").join(path);
+        // A linked superproject worktree can have its own modules directory under its gitdir.
+        if git_dir != self.metadata_dir("--git-dir")?.join(&modules_path)
+            && git_dir != self.metadata_dir("--git-common-dir")?.join(modules_path)
+        {
+            return Err(InstallError::refused(
+                "the .git file must name the exact parent-managed submodule metadata directory",
+            ));
+        }
+        Ok(git_dir)
+    }
+
     /// Open one exact checkout under this repository, without following path symlinks
     /// or allowing Git to discover the superproject in an empty submodule directory.
     pub(super) fn open_submodule(&self, path: &str) -> Result<Repo> {
@@ -341,25 +393,45 @@ impl Repo {
                 ));
             }
         }
-        let marker = fs::symlink_metadata(dir.join(".git"))
+        let marker = dir.join(".git");
+        let marker_type = fs::symlink_metadata(&marker)
             .ctx(|| "the submodule has no .git checkout marker".to_string())?
             .file_type();
-        if !marker.is_file() && !marker.is_dir() {
+        let git_dir = if marker_type.is_dir() {
+            marker
+        } else if marker_type.is_file() {
+            self.managed_submodule_git_dir(path, &marker)?
+        } else {
             return Err(InstallError::refused(
                 "the submodule .git marker must be a regular file or directory, without symlinks",
             ));
-        }
-        let child = self.git.open_checkout(&dir, true)?;
-        let parent_objects = fs::canonicalize(&self.objects)
-            .ctx(|| "cannot resolve the superproject's object directory".to_string())?;
-        let child_objects = fs::canonicalize(&child.objects)
-            .ctx(|| "cannot resolve the submodule's object directory".to_string())?;
-        if child_objects == parent_objects {
+        };
+        if !fs::symlink_metadata(git_dir.join("commondir"))
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
             return Err(InstallError::refused(
-                "the submodule points to the superproject's object directory",
+                "the submodule metadata must keep its own object directory",
             ));
         }
-        Ok(child)
+        let objects = git_dir.join("objects");
+        if !fs::symlink_metadata(&objects)
+            .ctx(|| "cannot inspect the submodule object directory".to_string())?
+            .file_type()
+            .is_dir()
+        {
+            return Err(InstallError::refused(
+                "the submodule object directory must be a real directory, without symlinks",
+            ));
+        }
+        let child = self.git.open_checkout(&dir, true)?;
+        let child_objects = fs::canonicalize(&child.objects)
+            .ctx(|| "cannot resolve the submodule's object directory".to_string())?;
+        if child_objects != objects {
+            return Err(InstallError::refused(
+                "Git did not report the submodule's own object directory",
+            ));
+        }
+        Ok(Repo { objects, ..child })
     }
 
     /// The commit `rev` names, as 40 lowercase hex digits.
