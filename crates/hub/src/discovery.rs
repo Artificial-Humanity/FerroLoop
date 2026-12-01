@@ -6530,7 +6530,7 @@ pub fn read_worktree_diff(
 fn should_skip_dir(name: &str) -> bool {
     matches!(
         name,
-        ".git" | "target" | "node_modules" | "dist" | ".fl" | ".superpowers" | ".cargo"
+        "target" | "node_modules" | "dist" | ".fl" | ".superpowers" | ".cargo"
     )
 }
 
@@ -6571,19 +6571,20 @@ fn workspace_arch_paths(repo_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
 
 /// Walk `repo_root` for the architecture scan (`fl arch check`, `fl arch init`, and the hub's
 /// architecture API). Skips build and tool directories and Cargo exclusions that have not
-/// opted back into architecture checks.
+/// opted back into architecture checks. Git metadata can be a directory or a gitfile.
 pub fn arch_scan_walk(repo_root: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
     let (excluded, _) = workspace_arch_paths(repo_root);
     WalkDir::new(repo_root)
         .into_iter()
         .filter_entry(move |e| {
             e.depth() == 0
-                || !e.file_type().is_dir()
-                || (e
-                    .file_name()
-                    .to_str()
-                    .is_none_or(|name| !should_skip_dir(name))
-                    && !excluded.iter().any(|ex| e.path() == ex))
+                || (e.file_name() != ".git"
+                    && (!e.file_type().is_dir()
+                        || (e
+                            .file_name()
+                            .to_str()
+                            .is_none_or(|name| !should_skip_dir(name))
+                            && !excluded.iter().any(|ex| e.path() == ex))))
         })
         .flatten()
 }
@@ -6591,6 +6592,17 @@ pub fn arch_scan_walk(repo_root: &Path) -> impl Iterator<Item = walkdir::DirEntr
 /// Scan `repo_root` for Cargo package dependencies, Rust source crate references, and
 /// repository files for architecture conformance checking (spec §1.3).
 pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, String> {
+    let (_, included) = workspace_arch_paths(repo_root);
+    for dir in &included {
+        if !dir.join("Cargo.toml").is_file() {
+            let relative = dir.strip_prefix(repo_root).unwrap_or(dir);
+            return Err(format!(
+                "included architecture workspace `{}` is missing Cargo.toml. Initialize the required checkout before scanning.",
+                relative.display()
+            ));
+        }
+    }
+
     let mut manifest_paths = BTreeSet::new();
     let root_cargo = repo_root.join("Cargo.toml");
     if root_cargo.is_file() {
@@ -6657,7 +6669,6 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
 
     let mut source_refs = Vec::new();
     let mut repo_files = Vec::new();
-    let (_, included) = workspace_arch_paths(repo_root);
     let has_crates_or_ui = repo_root.join("crates").is_dir() || repo_root.join("ui").is_dir();
 
     for entry in arch_scan_walk(repo_root) {
@@ -7141,6 +7152,21 @@ mod tests {
             scan.source_refs
                 .iter()
                 .any(|reference| reference.from_path == "submodules/Standalone/src/lib.rs")
+        );
+    }
+
+    #[test]
+    fn arch_scan_reports_an_uninitialized_required_workspace() {
+        let tmp = arch_scan_fixture(
+            "exclude = [\"submodules/Standalone\"]\n\n\
+             [workspace.metadata.ferroloop.architecture]\n\
+             include = [\"submodules/Standalone\"]\n",
+        );
+        fs::remove_file(tmp.path().join("submodules/Standalone/Cargo.toml")).unwrap();
+        let err = scan_workspace_for_arch(tmp.path()).unwrap_err();
+        assert!(
+            err.contains("`submodules/Standalone` is missing Cargo.toml"),
+            "{err}"
         );
     }
 
