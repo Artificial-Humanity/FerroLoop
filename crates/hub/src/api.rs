@@ -9934,10 +9934,10 @@ fn contextual_reforge_prompt(
         cwd,
         &agent.project,
     );
-    if only_required && !current_guidance_required && !context.has_ancestor_instructions() {
+    let mut guidance = guidance.render(context, &agent.display_name, &agent.project);
+    if only_required && !current_guidance_required && !guidance.has_ancestor_instructions() {
         return None;
     }
-    let mut guidance = guidance.render(context, &agent.display_name, &agent.project);
     guidance.warnings.extend(warnings);
     let session_id = hosted
         .as_ref()

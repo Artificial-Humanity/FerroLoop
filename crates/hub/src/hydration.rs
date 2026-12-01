@@ -1,5 +1,6 @@
 //! Filesystem-backed startup guidance. Logical project names are never read paths.
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use fl_core::agent::AreaRecord;
@@ -13,10 +14,42 @@ use crate::project_init::{
 const PROJECT_FILES: [&str; 3] = ["AGENTS.md", "WORKFLOW.md", "PERSONA.md"];
 // Leave space for the existing prompt and other launch arguments.
 const MAX_ANCESTOR_GUIDANCE_BYTES: usize = 8 * 1024;
+const ANCESTOR_HEADING: &str =
+    "Read inherited project guidance in this order, then read the current project guidance.\n";
+pub(crate) const ANCESTOR_BUDGET_WARNING: &str =
+    "some ancestor guidance paths were omitted to fit the launch prompt";
 
 pub(crate) struct HydrationPrompt {
     pub text: String,
     pub warnings: Vec<String>,
+    ancestor_range: Option<Range<usize>>,
+}
+
+impl HydrationPrompt {
+    pub(crate) fn has_ancestor_instructions(&self) -> bool {
+        self.ancestor_range.is_some()
+    }
+
+    pub(crate) fn fit_launch_argv(&mut self, argv: &mut [String], windows: bool) -> bool {
+        let Some(range) = self.ancestor_range.clone() else {
+            return false;
+        };
+        let bytes: usize = argv.iter().map(String::len).sum();
+        if bytes <= fl_host_proto::MAX_ARGV_AGGREGATE
+            && (!windows || fl_host_proto::windows_command_line(argv).is_ok())
+        {
+            return false;
+        }
+        // Hosted adapters pass this startup prompt as an argument. Preserve the original
+        // prompt if the rest of the argv leaves insufficient space for inherited guidance.
+        let Some(argument) = argv.iter_mut().find(|arg| **arg == self.text) else {
+            return false;
+        };
+        self.text.replace_range(range, "");
+        argument.clone_from(&self.text);
+        self.ancestor_range = None;
+        true
+    }
 }
 
 #[derive(Default)]
@@ -41,6 +74,43 @@ fn registered_dir(path: &Path) -> Option<PathBuf> {
     // A binding has no specified base for relative paths. Do not let the hub's
     // process cwd accidentally authorize another repository's instructions.
     path.is_absolute().then(|| canonical_dir(path)).flatten()
+}
+
+fn anchored_ancestor_dir(path: &Path) -> Option<PathBuf> {
+    let canonical = registered_dir(path)?;
+    if canonical == path {
+        return Some(canonical);
+    }
+    #[cfg(windows)]
+    if same_windows_path_spelling(path, &canonical) {
+        return Some(canonical);
+    }
+    None
+}
+
+#[cfg(windows)]
+fn same_windows_path_spelling(path: &Path, canonical: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    let (mut path, mut canonical) = (path.components(), canonical.components());
+    let (Some(Component::Prefix(left)), Some(Component::Prefix(right))) =
+        (path.next(), canonical.next())
+    else {
+        return false;
+    };
+    // canonicalize adds the extended-length prefix. Compare the prefix payload
+    // and require all path components to retain their spelling.
+    let same_prefix = match (left.kind(), right.kind()) {
+        (Prefix::Disk(a) | Prefix::VerbatimDisk(a), Prefix::Disk(b) | Prefix::VerbatimDisk(b)) => {
+            a == b
+        }
+        (
+            Prefix::UNC(a, b) | Prefix::VerbatimUNC(a, b),
+            Prefix::UNC(c, d) | Prefix::VerbatimUNC(c, d),
+        ) => a == c && b == d,
+        _ => false,
+    };
+    same_prefix && path.eq(canonical)
 }
 
 fn matching_dirs(parent: &Path, name: &str) -> Vec<PathBuf> {
@@ -119,8 +189,9 @@ fn trusted_ancestor_root(
 ) -> Option<PathBuf> {
     let key = fl_core::state::validate_slug(&area.area_key).ok()?;
     if let Some(path) = area.path.as_deref() {
-        // An area row by itself does not authorize loading another directory's guidance.
-        let registered = registered_dir(Path::new(path))?;
+        // Both records may store the same canonical path. A redirect must not make
+        // two re-resolved copies of that path authorize an unrelated directory.
+        let registered = anchored_ancestor_dir(Path::new(path))?;
         let trusted = match resolve_bound_project(bindings?, &key).ok()? {
             Some((root, _)) => root,
             None => catalog_ancestor_root(projects?, &key)?,
@@ -372,18 +443,12 @@ impl Context {
                 };
                 let line = format!("Read `{path}`.\n");
                 if self.ancestor_instructions.len() + line.len() > MAX_ANCESTOR_GUIDANCE_BYTES {
-                    self.warnings.push(
-                        "some ancestor guidance paths were omitted to fit the launch prompt".into(),
-                    );
+                    self.warnings.push(ANCESTOR_BUDGET_WARNING.into());
                     return;
                 }
                 self.ancestor_instructions.push_str(&line);
             }
         }
-    }
-
-    pub(crate) fn has_ancestor_instructions(&self) -> bool {
-        !self.ancestor_instructions.is_empty()
     }
 
     fn required(&mut self, path: Option<PathBuf>, label: &str) -> String {
@@ -499,14 +564,6 @@ pub(crate) fn render_with_generation(
             )
         })
         .join("\n");
-    let instructions = if context.has_ancestor_instructions() {
-        format!(
-            "Read inherited project guidance in this order, then read the current project guidance.\n{}{instructions}",
-            context.ancestor_instructions
-        )
-    } else {
-        instructions
-    };
     let legacy = context.workspace.as_ref().and_then(|ws| {
         let dirs = unique(matching_dirs(&ws.join("Notes"), project));
         (dirs.len() == 1).then(|| regular_file(&dirs[0].join("STATE.md"))).flatten()
@@ -522,12 +579,16 @@ pub(crate) fn render_with_generation(
     } else {
         format!("--scope workspace --scope {scope}")
     };
-    let text = format!(
+    let mut text = format!(
         "Take the name of {name} and take up residence in {residence} as the {role}.\n\n\
          This session has just been reset (`/clear`) for clean-slate context hygiene. Perform your root startup hydration now:\n\
          1. {workspace} Check the active roster with `fl agent roster`.\n\
          2. {role_guidance}\n\
-         3. {instructions}\n\
+         3. "
+    );
+    let ancestor_start = text.len();
+    text.push_str(&format!(
+        "{instructions}\n\
          4. Read your working state from FerroState, the primary state source: run `fl state render {render_scopes}` for the startup summary, `fl state handoff get --scope {scope} --key {name_lower}` for your own latest handoff (if it reports none, `fl state handoff get --scope {scope}` reads the shared `current` handoff), and `fl state search \"<query>\"` to look up anything specific.\n\
          {legacy}\
          5. Re-register your active session route so FerroWire and FerroDeck track this fresh session:\n\
@@ -535,10 +596,38 @@ pub(crate) fn render_with_generation(
          6. Check and acknowledge any pending FerroWire messages:\n\
          ```bash\nAGENT_PERSONA={name_lower} fl wire read --ack\n```\n\n\
          Identity summary: `{name}` | Co-author trailer: `Co-authored-by: {name} <{name_lower}@artificialhumanity.io>`"
-    );
+    ));
+    let budget = fl_host_proto::MAX_ARG_BYTES
+        .saturating_sub(text.len())
+        .min(MAX_ANCESTOR_GUIDANCE_BYTES)
+        .saturating_sub(ANCESTOR_HEADING.len());
+    let mut included = 0;
+    for line in context.ancestor_instructions.split_inclusive('\n') {
+        if included + line.len() > budget {
+            break;
+        }
+        included += line.len();
+    }
+    let ancestor_range = (included != 0).then(|| {
+        let section = format!(
+            "{ANCESTOR_HEADING}{}",
+            &context.ancestor_instructions[..included]
+        );
+        text.insert_str(ancestor_start, &section);
+        ancestor_start..ancestor_start + section.len()
+    });
+    if included < context.ancestor_instructions.len()
+        && !context
+            .warnings
+            .iter()
+            .any(|warning| warning == ANCESTOR_BUDGET_WARNING)
+    {
+        context.warnings.push(ANCESTOR_BUDGET_WARNING.into());
+    }
     HydrationPrompt {
         text,
         warnings: context.warnings,
+        ancestor_range,
     }
 }
 
@@ -695,7 +784,12 @@ mod tests {
     #[test]
     fn logical_ancestors_are_required_in_root_to_project_order() {
         let f = Fixture::new();
-        let external = f.home.path().join("outside-workspace");
+        let external = f
+            .home
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("outside-workspace");
         let parent = project_instructions(&external);
         let grandparent = project_instructions(&f.workspace.join(".agents/projects/kaggle"));
         let unlinked = project_instructions(&f.workspace);
@@ -732,7 +826,7 @@ mod tests {
     #[test]
     fn unbound_or_ambiguous_ancestor_is_not_used() {
         let f = Fixture::new();
-        let root = f.home.path().join("Parent");
+        let root = f.home.path().canonicalize().unwrap().join("Parent");
         let decoy = f.home.path().join("another/Parent");
         let parent = project_instructions(&root);
         project_instructions(&decoy);
@@ -758,6 +852,121 @@ mod tests {
         )
         .unwrap();
         assert!(!render().text.contains(&claimed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registered_ancestor_root_cannot_be_redirected_after_registration() {
+        use std::os::unix::fs::symlink;
+
+        let f = Fixture::new();
+        let home = f.home.path().canonicalize().unwrap();
+        let container = home.join("registered");
+        let root = container.join("portfolio");
+        let original = project_instructions(&root);
+        let decoy = project_instructions(&home.join("unrelated/portfolio"));
+        let config = f.home.path().join(".config/fl/config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            config,
+            format!("{text}[[project]]\nname='portfolio'\nroot={root:?}\n"),
+        )
+        .unwrap();
+        set_area(&f, "portfolio", Some(&root), None);
+        set_area(&f, "logical-name", Some(&f.project), Some("portfolio"));
+        let render = || f.prompt(&f.project, "assistant", RoleGuidance::File);
+        assert!(render().text.contains(original.to_str().unwrap()));
+
+        let unrelated = decoy.parent().unwrap();
+        for (replaced, target) in [
+            (root.as_path(), unrelated),
+            (container.as_path(), unrelated.parent().unwrap()),
+        ] {
+            let held = replaced.with_extension("held");
+            std::fs::rename(replaced, &held).unwrap();
+            symlink(target, replaced).unwrap();
+            let redirected = render();
+            assert!(!redirected.text.contains(decoy.to_str().unwrap()));
+            assert!(
+                redirected
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("no trusted instruction root"))
+            );
+            std::fs::remove_file(replaced).unwrap();
+            std::fs::rename(held, replaced).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extended_windows_spelling_preserves_only_the_same_root() {
+        for (ordinary, extended, other) in [
+            (
+                r"C:\projects\parent",
+                r"\\?\C:\projects\parent",
+                r"\\?\C:\projects\decoy",
+            ),
+            (
+                r"\\server\share\parent",
+                r"\\?\UNC\server\share\parent",
+                r"\\?\UNC\server\other\parent",
+            ),
+        ] {
+            assert!(same_windows_path_spelling(
+                Path::new(ordinary),
+                Path::new(extended)
+            ));
+            assert!(!same_windows_path_spelling(
+                Path::new(ordinary),
+                Path::new(other)
+            ));
+        }
+    }
+
+    #[test]
+    fn ancestor_guidance_preserves_a_near_limit_catalog_prompt() {
+        let f = Fixture::new();
+        let root = f.workspace.join(".agents/projects/portfolio");
+        let first = project_instructions(&root);
+        let second = root.join("WORKFLOW.md");
+        std::fs::write(&second, "second ancestor instruction").unwrap();
+        let render =
+            |template: &str| f.prompt(&f.project, "custom-role", RoleGuidance::Catalog(template));
+        let template_ceiling = fl_host_proto::MAX_ARG_BYTES - render("").text.len();
+        let no_room = "x".repeat(template_ceiling - 1);
+        let one_line_room = "x".repeat(
+            template_ceiling
+                - ANCESTOR_HEADING.len()
+                - format!("Read `{}`.\n", first.display()).len(),
+        );
+        let flat = render(&no_room);
+        let flat_for_windows = render(&one_line_room);
+        set_area(&f, "portfolio", None, None);
+        set_area(&f, "logical-name", Some(&f.project), Some("portfolio"));
+
+        let full_role = render(&no_room);
+        assert!(
+            flat.text == full_role.text,
+            "ancestor guidance displaced the original prompt"
+        );
+        let mut partial = render(&one_line_room);
+        assert_eq!(partial.text.len(), fl_host_proto::MAX_ARG_BYTES);
+        assert!(partial.text.contains(first.to_str().unwrap()));
+        assert!(!partial.text.contains(second.to_str().unwrap()));
+
+        let mut argv = vec![
+            "vendor".into(),
+            "--flag".into(),
+            "x".repeat((partial.text.len() - flat_for_windows.text.len()) / 2),
+            partial.text.clone(),
+        ];
+        assert!(fl_host_proto::windows_command_line(&argv).is_err());
+        assert!(partial.fit_launch_argv(&mut argv, true));
+        assert!(fl_host_proto::windows_command_line(&argv).is_ok());
+        assert!(partial.text == flat_for_windows.text);
+        assert!(argv.last().unwrap() == &flat_for_windows.text);
+        assert!(!partial.has_ancestor_instructions());
     }
 
     #[test]

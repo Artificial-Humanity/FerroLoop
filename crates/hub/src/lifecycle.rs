@@ -5616,6 +5616,24 @@ pub(crate) fn registered_role_prompt<S: StateStore + Catalog + AgentRegistry>(
     registered_role_prompt_with_generation(store, env, cwd, display, project, role, None)
 }
 
+fn finalize_launch_hydration(
+    mut guidance: crate::hydration::HydrationPrompt,
+    launch: Option<&mut LaunchSpec>,
+    warnings: &mut Vec<String>,
+) -> String {
+    use crate::hydration::ANCESTOR_BUDGET_WARNING;
+
+    if let Some(launch) = launch
+        && guidance.fit_launch_argv(&mut launch.argv, cfg!(windows))
+        && !warnings
+            .iter()
+            .any(|warning| warning == ANCESTOR_BUDGET_WARNING)
+    {
+        warnings.push(ANCESTOR_BUDGET_WARNING.into());
+    }
+    guidance.text
+}
+
 pub(crate) fn registered_role_prompt_with_generation<S: StateStore + Catalog + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
@@ -7388,7 +7406,7 @@ where
             .clone()
             .unwrap_or_else(next_hydration_generation),
     };
-    let guidance = registered_role_prompt_with_generation(
+    let mut guidance = registered_role_prompt_with_generation(
         store,
         env,
         v.cwd.as_deref().map(Path::new),
@@ -7400,8 +7418,7 @@ where
     if env.log_hydration_warnings {
         crate::hydration::log_warnings(&v.persona, &session_id, &guidance.warnings);
     }
-    warnings.extend(guidance.warnings);
-    let mut prompt = guidance.text;
+    warnings.append(&mut guidance.warnings);
 
     let mut is_claude_resume = false;
     let (mut vendor_session_id, mut launch) = match resume_decision.take() {
@@ -7439,7 +7456,7 @@ where
                 v.model.as_deref(),
                 v.thinking_level.as_deref(),
                 &v.permission,
-                &prompt,
+                &guidance.text,
                 v.cwd.as_deref(),
                 fresh_sid.as_deref(),
                 Some(&hydration_generation),
@@ -7457,7 +7474,7 @@ where
                     v.model.as_deref(),
                     v.thinking_level.as_deref(),
                     &v.permission,
-                    &prompt,
+                    &guidance.text,
                     v.cwd.as_deref(),
                     sid.as_deref(),
                     Some(&hydration_generation),
@@ -7468,6 +7485,7 @@ where
             (sid, spec)
         }
     };
+    let mut prompt = finalize_launch_hydration(guidance, launch.as_mut(), &mut warnings);
     pin_launch_config(
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
@@ -7712,7 +7730,6 @@ where
                 &agent_role_from_label(&v.role),
                 Some(&hydration_generation),
             )?;
-            prompt = fresh_guidance.text;
             launch = launch_spec_for_with_session(
                 env,
                 &v.vendor,
@@ -7720,11 +7737,12 @@ where
                 v.model.as_deref(),
                 v.thinking_level.as_deref(),
                 &v.permission,
-                &prompt,
+                &fresh_guidance.text,
                 v.cwd.as_deref(),
                 vendor_session_id.as_deref(),
                 Some(&hydration_generation),
             )?;
+            prompt = finalize_launch_hydration(fresh_guidance, launch.as_mut(), &mut warnings);
             pin_launch_config(
                 &mut launch,
                 config_home.as_ref().map(|config| config.home.as_path()),
@@ -9973,7 +9991,7 @@ where
             .unwrap_or_else(next_hydration_generation),
     };
     let display = capitalize(&record.persona);
-    let guidance = registered_role_prompt_with_generation(
+    let mut guidance = registered_role_prompt_with_generation(
         store,
         env,
         record.cwd.as_deref().map(Path::new),
@@ -9985,8 +10003,7 @@ where
     if env.log_hydration_warnings {
         crate::hydration::log_warnings(&record.persona, &record.session_id, &guidance.warnings);
     }
-    warnings.extend(guidance.warnings);
-    let mut prompt = guidance.text;
+    warnings.append(&mut guidance.warnings);
 
     let mut is_claude_resume = false;
     let mut launch = match resume_decision.take() {
@@ -10025,7 +10042,7 @@ where
                 record.model.as_deref(),
                 record.thinking_level.as_deref(),
                 &record.launch_permission(),
-                &prompt,
+                &guidance.text,
                 record.cwd.as_deref(),
                 record.vendor_session_id.as_deref(),
                 Some(&hydration_generation),
@@ -10052,7 +10069,7 @@ where
                     record.model.as_deref(),
                     record.thinking_level.as_deref(),
                     &record.launch_permission(),
-                    &prompt,
+                    &guidance.text,
                     record.cwd.as_deref(),
                     record.vendor_session_id.as_deref(),
                     Some(&hydration_generation),
@@ -10062,6 +10079,7 @@ where
             }
         }
     };
+    let mut prompt = finalize_launch_hydration(guidance, launch.as_mut(), &mut warnings);
     pin_launch_config(
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
@@ -10269,7 +10287,6 @@ where
                 &agent_role_from_label(&record.role),
                 Some(&hydration_generation),
             )?;
-            prompt = fresh_guidance.text;
             launch = launch_spec_for_with_session(
                 env,
                 &record.vendor,
@@ -10277,11 +10294,12 @@ where
                 record.model.as_deref(),
                 record.thinking_level.as_deref(),
                 &record.launch_permission(),
-                &prompt,
+                &fresh_guidance.text,
                 record.cwd.as_deref(),
                 record.vendor_session_id.as_deref(),
                 Some(&hydration_generation),
             )?;
+            prompt = finalize_launch_hydration(fresh_guidance, launch.as_mut(), &mut warnings);
             pin_launch_config(
                 &mut launch,
                 config_home.as_ref().map(|config| config.home.as_path()),
