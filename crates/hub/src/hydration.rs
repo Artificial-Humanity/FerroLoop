@@ -78,14 +78,18 @@ fn registered_dir(path: &Path) -> Option<PathBuf> {
 
 fn anchored_ancestor_dir(path: &Path) -> Option<PathBuf> {
     let canonical = registered_dir(path)?;
-    if canonical == path {
-        return Some(canonical);
+    same_registered_path(path, &canonical).then_some(canonical)
+}
+
+fn same_registered_path(path: &Path, canonical: &Path) -> bool {
+    if path == canonical {
+        return true;
     }
     #[cfg(windows)]
-    if same_windows_path_spelling(path, &canonical) {
-        return Some(canonical);
+    if same_windows_path_spelling(path, canonical) {
+        return true;
     }
-    None
+    false
 }
 
 #[cfg(windows)]
@@ -261,6 +265,7 @@ impl Context {
         let mut roots = Vec::new();
         let mut bound = false;
         let mut invalid_binding = false;
+        let mut registered_roots_anchored = true;
         let mut binding_policies = Vec::new();
         let bindings = user_config_path(home).map_or_else(
             || Ok(Vec::new()),
@@ -284,7 +289,9 @@ impl Context {
                             context.warnings.push(error);
                         }
                     }
-                    if let Some(root) = registered_dir(Path::new(&entry.root)) {
+                    let path = Path::new(&entry.root);
+                    if let Some(root) = registered_dir(path) {
+                        registered_roots_anchored &= same_registered_path(path, &root);
                         roots.push(root);
                     } else {
                         invalid_binding = true;
@@ -315,8 +322,10 @@ impl Context {
                         {
                             bound = true;
                             if let Some(root) = registered_dir(path) {
+                                registered_roots_anchored &= same_registered_path(path, &root);
                                 roots.push(root);
                             } else {
+                                registered_roots_anchored = false;
                                 context.warnings.push(format!(
                                     "registered project root unavailable for {name}"
                                 ));
@@ -365,10 +374,10 @@ impl Context {
             ));
         }
         let roots = unique(roots);
-        // The legacy workspace hint may come from cwd. Only an explicit workspace or
-        // a unique registered project root can establish the virtual instruction directory.
-        let trusted_workspace =
-            explicit_workspace || (bound && !invalid_binding && roots.len() == 1);
+        // Virtual ancestry needs an explicit workspace or a unique registered root.
+        // Every matching registration must still point to its original directory.
+        let trusted_workspace = explicit_workspace
+            || (bound && !invalid_binding && registered_roots_anchored && roots.len() == 1);
         if roots.len() > 1 {
             context.warnings.push(format!(
                 "ambiguous project roots for {name}; project guidance unavailable"
@@ -998,6 +1007,45 @@ mod tests {
         set_area(&f, "logical-name", None, Some("portfolio"));
         let prompt = f.prompt(&foreign, "assistant", RoleGuidance::File);
         assert!(!prompt.text.contains(spoofed.to_str().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_child_cannot_establish_virtual_ancestor_workspace() {
+        use std::os::unix::fs::symlink;
+
+        for catalog in [false, true] {
+            let f = Fixture::new();
+            let child = f.workspace.join("logical-name");
+            std::fs::create_dir(&child).unwrap();
+            if catalog {
+                f.bind(&[]);
+                f.store.add_project(child.to_str().unwrap()).unwrap();
+            } else {
+                f.bind(std::slice::from_ref(&child));
+            }
+            let original = project_instructions(&f.workspace.join(".agents/projects/portfolio"));
+            set_area(&f, "portfolio", None, None);
+            set_area(&f, "logical-name", Some(&child), Some("portfolio"));
+            let render = || f.prompt(f.home.path(), "assistant", RoleGuidance::File);
+            assert!(render().text.contains(original.to_str().unwrap()));
+
+            let unrelated = f.workspace.with_file_name("unrelated");
+            std::fs::create_dir_all(unrelated.join("Notes")).unwrap();
+            let spoofed = project_instructions(&unrelated.join(".agents/projects/portfolio"));
+            let target = unrelated.join("logical-name");
+            std::fs::rename(&child, &target).unwrap();
+            symlink(&target, &child).unwrap();
+
+            assert!(!render().text.contains(spoofed.to_str().unwrap()));
+            // A second registration of the real directory must not hide the redirect.
+            if catalog {
+                f.store.add_project(target.to_str().unwrap()).unwrap();
+            } else {
+                f.bind(&[child, target]);
+            }
+            assert!(!render().text.contains(spoofed.to_str().unwrap()));
+        }
     }
 
     #[cfg(unix)]
