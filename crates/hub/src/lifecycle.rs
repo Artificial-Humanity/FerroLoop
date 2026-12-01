@@ -3586,6 +3586,8 @@ pub struct PresetOrigin {
 pub struct ConfirmedPermission {
     pub posture: fl_core::permissions::Posture,
     pub sandbox: fl_core::permissions::SandboxChoice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_approval: Option<fl_core::permissions::AutoApproval>,
     /// The preset's rule set, or `None` for the vendor's default rules.
     #[serde(default)]
     pub rules: Option<fl_core::permissions::Preset>,
@@ -3599,6 +3601,7 @@ impl ConfirmedPermission {
         Self {
             posture: preset.posture,
             sandbox: preset.sandbox,
+            auto_approval: preset.auto_approval,
             rules: preset.rules,
             unenforced_defaults: preset.unenforced_defaults,
         }
@@ -4132,7 +4135,7 @@ impl SpinUpRequest {
         if let Some(id) = v.permission_preset.take() {
             let preset =
                 resolve_permission_preset(env, &v.vendor, &id, self.confirm_permission_preset)?;
-            // The Hub's auto-approval applies at each launch (`compile_launch_for`).
+            // When the preset inherits the reviewer, the Hub's choice applies at each launch.
             let permission = fl_core::permissions::LaunchPermission::from_preset(&preset, None);
             check_request_posture(self.posture, &permission, "permission_preset")?;
             v.posture = permission.posture();

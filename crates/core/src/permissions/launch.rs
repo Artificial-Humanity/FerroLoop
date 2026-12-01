@@ -124,9 +124,11 @@ impl LaunchPermission {
     /// (`fl-vendor-adapters` `catalog_common::compile_preset`): a preset with a rule set is a
     /// [`LaunchPermission::Policy`] of those rules under the preset's posture, sandbox and
     /// unenforced-defaults choice; a preset with none is [`LaunchPermission::Axes`] with the
-    /// preset's posture and sandbox, so the vendor's default rules stand.
-    pub fn from_preset(preset: &PermissionPreset, auto_approval: Option<AutoApproval>) -> Self {
+    /// preset's posture and sandbox, so the vendor's default rules stand. An explicit preset
+    /// reviewer takes precedence over the launcher's choice.
+    pub fn from_preset(preset: &PermissionPreset, fallback: Option<AutoApproval>) -> Self {
         use super::policy::PresetPolicy;
+        let auto_approval = preset.auto_approval.or(fallback);
         match preset.rules {
             None => LaunchPermission::Axes {
                 posture: preset.posture,

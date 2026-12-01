@@ -7,8 +7,8 @@ use super::muse_launch_tests::{MuseBinEnv, install_home_muse};
 use super::*;
 use fl_core::MemStore;
 use fl_core::permissions::{
-    Capability, Effect, LaunchPermission, Pattern, PermissionPolicy, Posture, SandboxChoice,
-    UnenforcedDefaults, Vendor, compile_launch,
+    AutoApproval, Capability, Effect, LaunchPermission, Pattern, PermissionPolicy, Posture,
+    SandboxChoice, UnenforcedDefaults, Vendor, compile_launch,
 };
 use fl_core::vendor_adapter::PermissionPreset;
 use tempfile::TempDir;
@@ -326,6 +326,86 @@ fn every_catalog_preset_spawns_its_catalog_compile() {
             checked >= 10,
             "hosted {hosted}, host tier {host_tier}: only {checked} presets"
         );
+    }
+}
+
+#[test]
+fn codex_native_presets_keep_their_reviewer_across_spin_up_and_restart() {
+    let fx = Fixture::new();
+    let _remote = super::TestRemoteControl::set(true);
+    let _registries = Registries::install(true);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let env = fake.env(fx.home.path());
+    let ask_args = [
+        "-a",
+        "on-request",
+        "-s",
+        "workspace-write",
+        "-c",
+        r#"approvals_reviewer="user""#,
+    ];
+    let cases = [
+        (
+            "ada",
+            "codex-ask-for-approval",
+            AutoApproval::AskHuman,
+            AutoApproval::VendorReviewer,
+            ask_args.as_slice(),
+        ),
+        (
+            "bea",
+            "codex-approve-for-me",
+            AutoApproval::VendorReviewer,
+            AutoApproval::AskHuman,
+            ["--approve-for-me"].as_slice(),
+        ),
+    ];
+    let set_hub_reviewer = |reviewer: AutoApproval| {
+        crate::settings::update(
+            fx.home.path(),
+            crate::settings::SettingsPatch {
+                auto_approval: Some([("codex".into(), Some(reviewer.to_string()))].into()),
+                ..crate::settings::SettingsPatch::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(env.auto_approval_for("codex"), Some(reviewer));
+    };
+    for (persona, id, reviewer, opposite, expected) in cases {
+        set_hub_reviewer(opposite);
+        let preset = catalog_preset("codex", id);
+        let out = spin_up(
+            &store,
+            &env,
+            &preset_req(persona, "codex", &preset),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let record = find_hosted_session(&store, &[&out.session_id])
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.launch_permission().auto_approval(), Some(reviewer));
+        assert_eq!(record.permission_preset.as_deref(), Some(id));
+        let argv = last_argv(&fake);
+        assert_eq!(&argv[1..1 + expected.len()], expected);
+        assert_eq!(argv[1 + expected.len()], "--remote");
+    }
+    // Each launch reloads the persisted record while the Hub prefers the opposite reviewer.
+    for (persona, id, reviewer, opposite, expected) in cases {
+        set_hub_reviewer(opposite);
+        fake.live.borrow_mut().clear();
+        let restarted =
+            restart_hosted_session(&store, &env, &format!("codex:{persona}"), "owner").unwrap();
+        assert_eq!(
+            restarted.record.launch_permission().auto_approval(),
+            Some(reviewer)
+        );
+        assert_eq!(restarted.record.permission_preset.as_deref(), Some(id));
+        let argv = last_argv(&fake);
+        assert_eq!(&argv[1..1 + expected.len()], expected);
+        assert_eq!(argv[1 + expected.len()], "--remote");
     }
 }
 

@@ -438,12 +438,12 @@ preset (including a Codex or Muse workspace preset that acknowledges unenforced 
 catalog entry), any other policy and any other plain posture. A remodel or balance switch takes
 no permission from its request: it uses the stored one. Remodel is Owner-only; a balance
 switch, which a Peer may run with an Owner warrant, is not refused for an agent whose stored
-permission is `bypass`. The Hub compiles the permission with its auto-approval setting
-for the vendor; a refusal is a 400 with the compiler's reason, before anything starts. The hosted
-record stores the resolved permission (`launch_permission`) whenever the request named a preset
-or policy, even one that resolves to a posture alone (the `ask` preset), so a remodel or balance
-switch that omits the posture keeps it. It is absent for a request with a posture alone, and in
-older records, which launch with their `posture`. A preset is stored as what it resolved to, so
+permission is `bypass`. The Hub uses the vendor's auto-approval setting when the preset or
+policy leaves the reviewer unspecified. A refusal is a 400 with the compiler's reason, before
+anything starts. The hosted record stores the resolved permission (`launch_permission`) whenever
+the request named a preset or policy, even one that resolves to a posture alone (the `ask` preset).
+A remodel or balance switch that omits the posture keeps it. The field is absent for requests
+with a posture alone and for older records, which launch with their `posture`. A preset is stored as what it resolved to, so
 a later catalog change does not change a running agent. Restart, respawn, Claude `--resume` and
 a remodel to the same vendor compile the stored permission; a remodel to another vendor follows
 the preset by id or compiles the policy (see below). A remodel `posture` may only repeat it.
@@ -473,9 +473,9 @@ session stops. The Hub never selects a different preset. A balance plan skips th
 A preset that needs confirmation on the target (`full-access`) follows only when the target
 preset defines the permission that the Owner confirmed at spin-up. When the Owner confirms a
 preset that needs confirmation, the record stores `permission_preset_confirmed: true` and the
-confirmed preset's definition (`confirmed_permission`: its `posture`, `sandbox`, `rules` and
-`unenforced_defaults`). The id alone authorizes nothing, because the same id can define a
-different permission on another vendor or in a later catalog. When the target preset's
+confirmed preset's definition (`confirmed_permission`: its `posture`, `sandbox`, `rules`,
+`unenforced_defaults` and any explicit reviewer). The same id can define a different permission
+on another vendor or in a later catalog. When the target preset's
 definition is not equal to the stored one, the remodel is refused (400) before the old session
 stops, with an error that names the id and the target vendor and says that its permissions
 differ from what the Owner confirmed. The built-in `full-access` (posture `bypass`, sandbox off,

@@ -95,7 +95,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
             AutoApproval::AskHuman | AutoApproval::Native => (
                 "on-request",
                 ReceiptClass::StricterDowngrade,
-                "no reviewer is enabled (auto_approval=ask-human): approval requests ask a human",
+                "automatic review is off (auto_approval=ask-human): approval requests ask a human",
             ),
         },
         Posture::Plan => (
@@ -694,6 +694,23 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
             } else {
                 mode_notes.join("; ")
             },
+        );
+    }
+    if posture == Posture::Auto
+        && cx.auto_approval == AutoApproval::AskHuman
+        && approval == "on-request"
+    {
+        let reviewer_args = vec!["-c".to_owned(), r#"approvals_reviewer="user""#.to_owned()];
+        cx.args.extend(reviewer_args.iter().cloned());
+        cx.push(
+            ReceiptSubject::ApprovalReviewer,
+            Origin::Axis,
+            None,
+            "approval reviewer: human".to_owned(),
+            reviewer_args,
+            ReceiptClass::Exact,
+            Surface::Posture,
+            "explicit Codex reviewer for eligible approval requests",
         );
     }
     if read_all {

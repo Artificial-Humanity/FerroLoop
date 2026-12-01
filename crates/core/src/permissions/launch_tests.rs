@@ -1435,6 +1435,7 @@ fn from_preset_matches_the_catalog_compile() {
         description: None,
         posture,
         sandbox,
+        auto_approval: None,
         rules,
         unenforced_defaults,
         requires_confirmation: false,

@@ -281,10 +281,10 @@ marks the default effort; `default_effort` does that.
 
 #### Permission presets
 
-A permission preset is a simple permission choice: one posture, sandbox choice and rule set
-under a plain name. The adapter gives the presets, not the Hub or FerroDeck. Each adapter
-starts from the same four presets, in this order (owner decisions on #668 and of 2026-11-29),
-and an adapter can add tailored presets for its own working modes (see Tailored presets below):
+A permission preset groups a posture, sandbox choice, optional rule set and optional reviewer
+under a plain name. Each adapter starts its catalog with the same four shared presets
+(owner decisions on #668 and of 2026-11-29). It can add tailored presets for its own working
+modes, as described below. The table lists the shared presets in catalog order.
 
 | Preset | Posture | Sandbox | Rule set |
 | --- | --- | --- | --- |
@@ -380,7 +380,7 @@ Today the presets are:
 | --- | --- | --- |
 | Claude | all four (default: Work in the project) | |
 | Grok | all four (default: Work in the project) | |
-| Codex | Read only (notes ungated MCP tool calls); Accept edits (tailored); Work in the project (default, acknowledged; says commands can reach any host, unproven when hosted, and that the server adds writable folders; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture |
+| Codex | Read only, Use Codex approval settings (tailored), Work in the project (default, acknowledged), Ask for approval (tailored), Approve for me (tailored), Full access | Ask before changes: no `ask` posture |
 | Muse | Ask before changes (notes that the vendor's own settings may let some actions run without asking: the vendor default profile governs, which the plan does not pin); Work in the project (default, acknowledged; says commands can reach any host on the network; workspace writes not granted, so the base text says "Works in the project" and that the vendor's settings decide the changes); Full access | Read only: Muse cannot enforce the `plan` posture without a caller-verified read-only profile, so `plan` is not listed |
 | Antigravity | Plan first (tailored); Accept edits (tailored); Work in the project (default, acknowledged; no web claim: Antigravity has no web grammar, so the web allow is not granted and the note says so; notes ungated MCP tool calls); Full access | Ask before changes: no `ask` posture. Read only: the `read-only` rules deny workspace writes, which Antigravity has no native deny for; the compiler refuses it outright (`UnenforceableDeny`) under both `refuse` and `acknowledge`, so it never reaches the acknowledgement |
 | `local` | none | no permission compiler, so no rule set can apply |
@@ -407,11 +407,12 @@ meaning on every vendor, so a tailored preset never uses one. Its id starts with
 (`antigravity-plan-first`), so a shared preset added later cannot collide with it. A tailored
 preset:
 
-- sets only the posture and the sandbox: it has no rule set (`"rules": null`), so the vendor's
-  default rules apply and a launch compiles only the axes (`LaunchPermission::Axes`), with
-  `"unenforced_defaults": "refuse"`;
+- sets the posture and sandbox and can pin an `auto_approval` reviewer. The vendor's default
+  rules apply (`"rules": null`), so a launch compiles only the axes (`LaunchPermission::Axes`),
+  with `"unenforced_defaults": "refuse"`;
 - compiles with the same facts as the shared presets (PTY transport, no proven facts, and a
-  hosted launch for Codex) and the vendor's default automatic approval;
+  hosted launch for Codex) and the chosen reviewer, using the vendor's default automatic
+  approval when no reviewer is specified;
 - is offered only when its posture is in `permission_modes`, its axes compile, it describes at
   least one receipt line, and the compiled plan has an exact receipt line for each native form
   that its description describes; the description therefore always matches what a launch emits;
@@ -432,24 +433,28 @@ leave it in the chat, and that FerroLoop cannot stop writes.
 | --- | --- | --- | --- | --- | --- |
 | Antigravity | `antigravity-plan-first` | Plan first | `plan` | `--mode plan` (exact); no sandbox flag | Starts in plan mode, so the agent plans before it acts. This is a starting mode: you or the agent can leave it in the chat, and FerroLoop cannot stop writes. Does not ask before MCP tool calls. |
 | Antigravity | `antigravity-accept-edits` | Accept edits | `accept-edits` | `--mode accept-edits` (exact); no sandbox flag | Starts in accept-edits mode, so file edits run without asking. This is a starting mode: you or the agent can change it in the chat. Does not ask before MCP tool calls. The vendor's own settings decide the rest. |
-| Codex | `codex-accept-edits` | Accept edits | `accept-edits` | `-a on-request -s workspace-write` (both exact) | Edits files and runs commands in the workspace sandbox. Command escalations follow Codex approval and command rules. Hosted: server adds writable folders. Codex settings govern MCP approvals. The vendor's own settings decide the rest. |
+| Codex | `codex-accept-edits` | Use Codex approval settings | `accept-edits` | `-a on-request -s workspace-write` | Applies the workspace sandbox and inherits the reviewer from Codex settings. |
+| Codex | `codex-ask-for-approval` | Ask for approval | `auto` | `-a on-request -s workspace-write -c 'approvals_reviewer="user"'` | Applies the workspace sandbox and routes eligible approval requests to you. |
+| Codex | `codex-approve-for-me` | Approve for me | `auto` | `--approve-for-me` | Applies the workspace sandbox and routes eligible approval requests to Codex's automatic reviewer. |
 
 A preset promises no more than the plan enforces. With no rule set the compiled plan has no
 canonical defaults, so it records none of the default receipt lines behind the shared presets'
 notes. A tailored preset therefore carries fixed notes. Both Antigravity presets say the preset
 does not ask before MCP tool calls. With no rule set, the Antigravity plan sets no
-`allowNonWorkspaceAccess`, so its descriptions leave outside-project access unspecified. Codex's
-Accept edits discloses the extra hosted writable folders and leaves command escalations and MCP
-approvals to Codex policy. Its plan pins no `network_access`, `writable_roots` or `prefix_rule`
-allow. Codex's Accept edits takes the place of Ask before changes, which Codex cannot launch.
+`allowNonWorkspaceAccess`, so its descriptions leave outside-project access unspecified. The
+tailored Codex choices disclose the hosted server's extra writable folders and leave MCP
+approvals to Codex settings. They do not set `network_access`, `writable_roots` or command
+rules. The two native reviewer choices keep their selection across FerroHost relaunches,
+including when the Hub defaults to a different reviewer. Codex Full access is the shared
+`full-access` preset and requires Owner confirmation.
 
 `VendorCatalog::validate` limits a catalog to 8 presets, and refuses a catalog where a preset
 with the `bypass` posture or the sandbox off does not need a confirm step or is the default, or
 where a preset acknowledges unenforced defaults without a rule set or under `bypass`.
 
 A launch that uses a preset sends its id (`permission_preset` in the spin-up request). The Hub
-resolves it from the same catalog and launches with the preset's posture, sandbox, rule set and
-`unenforced_defaults` together (#667; see `docs/permissions.md`, Launch).
+resolves the posture, sandbox, rule set, `unenforced_defaults`, and any explicit
+`auto_approval` from that catalog and compiles them for launch (see `docs/permissions.md`, Launch).
 
 Any authenticated caller can read the two endpoints. `?refresh=1` makes the Hub call the
 adapter now, and only the Owner can use it (a Peer gets 403). An error message can contain

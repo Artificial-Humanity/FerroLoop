@@ -68,7 +68,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Adapter, Posture, RulePreset, SandboxChoice, UnenforcedDefaults, VendorAdapterError};
+use crate::{
+    Adapter, AutoApproval, Posture, RulePreset, SandboxChoice, UnenforcedDefaults,
+    VendorAdapterError,
+};
 
 /// The largest integer a catalog may carry in JSON (a millisecond value in a [`Provenance`] or a
 /// context window): `2^53 - 1`, JavaScript's `Number.MAX_SAFE_INTEGER`. A larger value loses
@@ -207,7 +210,7 @@ pub struct PermissionModeOption {
     pub is_default: bool,
 }
 
-/// A simple permission choice: one posture, sandbox choice and rule set under a plain name,
+/// A simple permission choice: a posture, sandbox choice and rule set under a plain name,
 /// offered before the separate posture, sandbox and rule controls. With no `rules`, the vendor's
 /// own default rules apply. The adapter offers a preset only when its permission compiler
 /// accepts the posture, the sandbox choice and the rule set together, so every preset in a
@@ -226,6 +229,9 @@ pub struct PermissionPreset {
     pub description: Option<String>,
     pub posture: Posture,
     pub sandbox: SandboxChoice,
+    /// The preset's reviewer choice for the auto posture. Absent: use the launcher's choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_approval: Option<AutoApproval>,
     /// A named rule set, or `None` (JSON `null` or absent) for the vendor's default rules.
     #[serde(default)]
     pub rules: Option<RulePreset>,
@@ -258,10 +264,9 @@ pub struct VendorCatalog {
     /// Permission presets in display order. Each preset's posture is one of
     /// `permission_modes`. [`Self::permission_source`] covers both lists.
     ///
-    /// A launch that uses a preset must send the preset's posture, sandbox choice, rule set and
-    /// `unenforced_defaults` together: the preset's promise (and the compile check behind it)
-    /// covers all of them. The FerroLoop Hub does: its spin-up takes the preset's id, resolves it
-    /// from this catalog and compiles all four (#667).
+    /// A launch that uses a preset must compile its posture, sandbox choice, rule set,
+    /// `unenforced_defaults` and explicit `auto_approval` together. The FerroLoop Hub resolves
+    /// them from the preset's id at spin-up (#667).
     ///
     /// An empty list means the vendor offers no simple choice (no compiler, or only a preset
     /// that needs confirmation would be left): the client shows the advanced controls.

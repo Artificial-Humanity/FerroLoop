@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use fl_core::permissions::{Posture, Preset as RulePreset, SandboxChoice, UnenforcedDefaults};
+use fl_core::permissions::{
+    AutoApproval, Posture, Preset as RulePreset, SandboxChoice, UnenforcedDefaults,
+};
 use fl_core::vendor_adapter::{
     Catalog, CatalogContext, CatalogSource, ColourToken, ModelOption, Provenance,
     VendorAdapterError, VendorCatalog,
@@ -152,6 +154,7 @@ struct PresetRow {
     description: String,
     posture: Posture,
     sandbox: SandboxChoice,
+    auto_approval: Option<AutoApproval>,
     rules: Option<RulePreset>,
     requires_confirmation: bool,
     unenforced_defaults: UnenforcedDefaults,
@@ -170,6 +173,7 @@ fn presets(vendor: &str) -> Vec<PresetRow> {
             description: p.description.unwrap_or_default(),
             posture: p.posture,
             sandbox: p.sandbox,
+            auto_approval: p.auto_approval,
             rules: p.rules,
             requires_confirmation: p.requires_confirmation,
             unenforced_defaults: p.unenforced_defaults,
@@ -192,6 +196,7 @@ fn read_only() -> PresetRow {
         description: "Reads and plans. Makes no changes.".into(),
         posture: Posture::Plan,
         sandbox: SandboxChoice::VendorDefault,
+        auto_approval: None,
         rules: Some(RulePreset::ReadOnly),
         requires_confirmation: false,
         unenforced_defaults: UnenforcedDefaults::Refuse,
@@ -206,6 +211,7 @@ fn ask() -> PresetRow {
         description: "Asks before each change or command.".into(),
         posture: Posture::Ask,
         sandbox: SandboxChoice::VendorDefault,
+        auto_approval: None,
         rules: None,
         requires_confirmation: false,
         unenforced_defaults: UnenforcedDefaults::Refuse,
@@ -220,6 +226,7 @@ fn workspace() -> PresetRow {
         description: "Edits the project and uses the web without asking.".into(),
         posture: Posture::Auto,
         sandbox: SandboxChoice::VendorDefault,
+        auto_approval: None,
         rules: Some(RulePreset::WorkspaceWeb),
         requires_confirmation: false,
         unenforced_defaults: UnenforcedDefaults::Refuse,
@@ -282,6 +289,7 @@ fn full_access(sandbox_stays: bool) -> PresetRow {
         description: description.into(),
         posture: Posture::Bypass,
         sandbox: SandboxChoice::Off,
+        auto_approval: None,
         rules: None,
         requires_confirmation: true,
         unenforced_defaults: UnenforcedDefaults::Refuse,
@@ -299,6 +307,7 @@ fn tailored(id: &str, label: &str, description: &str, posture: Posture) -> Prese
         description: description.into(),
         posture,
         sandbox: SandboxChoice::VendorDefault,
+        auto_approval: None,
         rules: None,
         requires_confirmation: false,
         unenforced_defaults: UnenforcedDefaults::Refuse,
@@ -306,18 +315,43 @@ fn tailored(id: &str, label: &str, description: &str, posture: Posture) -> Prese
     }
 }
 
-/// Codex "Accept edits", in place of "Ask before changes": its plan emits `-a on-request` and
-/// `-s workspace-write`, both exact. The description discloses extra hosted writable folders
-/// and leaves command escalations and MCP approvals to Codex policy.
-fn codex_accept_edits() -> PresetRow {
-    tailored(
-        "codex-accept-edits",
-        "Accept edits",
-        "Edits files and runs commands in the workspace sandbox. Command escalations follow \
-         Codex approval and command rules. Hosted: server adds writable folders. Codex settings \
-         govern MCP approvals. The vendor's own settings decide the rest.",
-        Posture::AcceptEdits,
-    )
+/// Codex's reviewer choices disclose extra hosted writable folders and leave MCP approvals
+/// to the vendor's settings.
+fn codex_approval_presets() -> [PresetRow; 3] {
+    let codex = |id, label, description, posture, auto_approval| PresetRow {
+        auto_approval,
+        ..tailored(
+            id,
+            label,
+            &format!(
+                "{description} Hosted: server adds writable folders. Codex settings govern MCP approvals. {VENDOR_DECIDES_REST}"
+            ),
+            posture,
+        )
+    };
+    [
+        codex(
+            "codex-accept-edits",
+            "Use Codex approval settings",
+            "Edits files and runs commands in the workspace sandbox. The reviewer follows Codex settings.",
+            Posture::AcceptEdits,
+            None,
+        ),
+        codex(
+            "codex-ask-for-approval",
+            "Ask for approval",
+            "Uses the workspace sandbox and asks you to review eligible approval requests.",
+            Posture::Auto,
+            Some(AutoApproval::AskHuman),
+        ),
+        codex(
+            "codex-approve-for-me",
+            "Approve for me",
+            "Uses the workspace sandbox and sends eligible approval requests to Codex's automatic reviewer.",
+            Posture::Auto,
+            Some(AutoApproval::VendorReviewer),
+        ),
+    ]
 }
 
 /// Antigravity "Plan first": its plan emits `--mode plan` (exact) and nothing else. Plan is a
@@ -377,12 +411,15 @@ fn permission_presets_are_the_owner_presets_that_compile() {
         ),
         ..hosted_workspace
     };
+    let [inherits, ask_human, auto_review] = codex_approval_presets();
     assert_eq!(
         presets("codex"),
         [
             with_mcp_ungated(read_only()),
-            codex_accept_edits(),
+            inherits,
             with_mcp_ungated(hosted_workspace),
+            ask_human,
+            auto_review,
             full_access(false)
         ]
     );
@@ -517,7 +554,7 @@ fn tailored_presets_have_no_rule_set_and_claim_no_block() {
             }
         }
     }
-    assert_eq!(seen, 3, "the tailored presets of Antigravity and Codex");
+    assert_eq!(seen, 5, "the tailored presets of Antigravity and Codex");
 }
 
 /// Readers accept a preset description up to `MAX_DESCRIPTION_BYTES` (512), but FerroDeck

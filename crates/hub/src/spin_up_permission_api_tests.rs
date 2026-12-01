@@ -251,6 +251,8 @@ fn a_peer_launches_the_unconfirmed_presets_and_a_plain_policy() {
     assert!(launched >= 6, "only {launched} presets");
     for tailored in [
         "codex-accept-edits",
+        "codex-ask-for-approval",
+        "codex-approve-for-me",
         "antigravity-plan-first",
         "antigravity-accept-edits",
     ] {
@@ -394,6 +396,7 @@ fn the_cached_catalog_resolves_the_preset() {
         description: None,
         posture: Posture::Plan,
         sandbox: fl_core::permissions::SandboxChoice::VendorDefault,
+        auto_approval: None,
         rules: None,
         unenforced_defaults: fl_core::permissions::UnenforcedDefaults::Refuse,
         requires_confirmation: false,
