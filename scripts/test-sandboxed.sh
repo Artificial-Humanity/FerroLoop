@@ -95,33 +95,8 @@ case $(stat -f -c %t -- "$recovery") in
 esac
 python3 "$root/scripts/test-sandbox-mounts.py" --check "$recovery" || die 'invalid recovery mount'
 python3 "$root/scripts/test-sandbox-target.py" "$recovery" || die 'invalid recovery directory'
-# Snapshot only Git-tracked files, without VCS metadata or runtime data. Never
-# traverse untracked files or submodules; tracked changes are included.
-python3 - "$root" "$scratch/source" <<'PY'
-import os, shutil, stat, subprocess, sys
-src, dst = sys.argv[1:]
-records = subprocess.check_output(['git', '-C', src, 'ls-files', '--stage', '-z']).split(b'\0')
-for record in filter(None, records):
-    metadata, raw_path = record.split(b'\t', 1)
-    mode, _, stage = metadata.split()
-    if stage != b'0': raise RuntimeError('unmerged source entry')
-    name = os.fsdecode(raw_path)
-    parts = name.split('/')
-    if any(p in ('', '.', '..', '.git', 'target') for p in parts):
-        raise RuntimeError('unsafe tracked source path: ' + name)
-    if mode == b'160000': continue  # Submodules are not workspace members.
-    source = os.path.join(src, name)
-    destination = os.path.join(dst, name)
-    for i in range(1, len(parts)):
-        if os.path.islink(os.path.join(src, *parts[:i])):
-            raise RuntimeError('symlinked parent of tracked source: ' + name)
-    try: info = os.lstat(source)
-    except FileNotFoundError: continue  # A tracked deletion is intentional.
-    os.makedirs(os.path.dirname(destination), exist_ok=True)
-    if stat.S_ISLNK(info.st_mode): os.symlink(os.readlink(source), destination)
-    elif stat.S_ISREG(info.st_mode): shutil.copy2(source, destination, follow_symlinks=False)
-    else: raise RuntimeError('unsupported tracked source entry: ' + name)
-PY
+# Copy parent tracked files and the indexed FerroHost commit without Git metadata.
+python3 "$root/scripts/test-sandbox-source.py" --copy "$root" "$scratch/source" || die 'cannot snapshot tracked source'
 
 args=(--unshare-user --unshare-pid --unshare-net --unshare-ipc --unshare-uts --unshare-cgroup-try
       --die-with-parent --new-session --clearenv --cap-drop ALL
@@ -144,7 +119,12 @@ args=(--unshare-user --unshare-pid --unshare-net --unshare-ipc --unshare-uts --u
 inherit_stdin=0
 if [[ ${1:-} == --stdin ]]; then inherit_stdin=1; shift; fi
 if [[ ${1:-} == -- ]]; then shift; fi
-if (($# == 0)); then set -- /toolchain/bin/cargo test --workspace --offline; fi
+if (($# == 0)); then
+    set -- /usr/bin/bash -ec '
+        /toolchain/bin/cargo test --workspace --offline --locked
+        /toolchain/bin/cargo test --manifest-path submodules/FerroHost/Cargo.toml --workspace --offline --locked
+    '
+fi
 
 # Close all descriptors inherited from the launching shell before bwrap starts.
 if ((!inherit_stdin)); then exec </dev/null; fi

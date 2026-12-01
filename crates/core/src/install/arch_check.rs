@@ -49,7 +49,7 @@ pub const FORBIDDEN_VENDOR_ADAPTER_CONSUMERS: &[(&str, &str)] = &[
 ];
 
 /// Non-growing allowlist of pre-existing legacy vendor module paths in `crates/hub`,
-/// `crates/wire`, and `crates/host`. No new vendor-specific module files may be added to
+/// `crates/wire`, and the FerroHost daemon. No new vendor-specific module files may be added to
 /// those crates; all new vendor host adapters belong in `crates/vendor-adapters`.
 pub const LEGACY_VENDOR_MODULE_ALLOWLIST: &[&str] = &[
     "crates/hub/src/cloud_adapters.rs",
@@ -160,7 +160,7 @@ pub fn check_contracts_isolation(package_deps: &[PackageDep]) -> Vec<String> {
 }
 
 /// Verify that no new vendor-specific module files are introduced under `crates/hub/src`,
-/// `crates/wire/src`, or `crates/host/src` beyond [`LEGACY_VENDOR_MODULE_ALLOWLIST`].
+/// `crates/wire/src`, or the FerroHost daemon beyond [`LEGACY_VENDOR_MODULE_ALLOWLIST`].
 pub fn check_legacy_vendor_module_allowlist(repo_files: &[String]) -> Vec<String> {
     const VENDOR_TOKENS: &[&str] = &[
         "codex",
@@ -179,7 +179,8 @@ pub fn check_legacy_vendor_module_allowlist(repo_files: &[String]) -> Vec<String
         let norm = raw.trim().trim_start_matches("./").trim_matches('/');
         if !(norm.starts_with("crates/hub/src/")
             || norm.starts_with("crates/wire/src/")
-            || norm.starts_with("crates/host/src/"))
+            || norm.starts_with("crates/host/src/")
+            || norm.starts_with("submodules/FerroHost/host/src/"))
             || !norm.ends_with(".rs")
         {
             continue;

@@ -6534,20 +6534,8 @@ fn should_skip_dir(name: &str) -> bool {
     )
 }
 
-/// The paths listed under `[workspace] exclude` in `repo_root/Cargo.toml`, joined onto
-/// `repo_root`. Cargo reads each entry as a plain path relative to the workspace root and
-/// excludes everything beneath it; it expands no globs there, so neither does this. A missing
-/// or unparsable root manifest excludes nothing.
-fn workspace_exclude_paths(repo_root: &Path) -> Vec<PathBuf> {
-    let Ok(raw) = fs::read_to_string(repo_root.join("Cargo.toml")) else {
-        return Vec::new();
-    };
-    let Ok(parsed) = toml::from_str::<toml::Value>(&raw) else {
-        return Vec::new();
-    };
-    parsed
-        .get("workspace")
-        .and_then(|w| w.get("exclude"))
+fn workspace_paths(repo_root: &Path, value: Option<&toml::Value>) -> Vec<PathBuf> {
+    value
         .and_then(toml::Value::as_array)
         .into_iter()
         .flatten()
@@ -6557,12 +6545,35 @@ fn workspace_exclude_paths(repo_root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Cargo exclusions are plain paths relative to the workspace. An independent
+/// workspace that the parent builds against can opt back into architecture
+/// checks via `[workspace.metadata.ferroloop.architecture] include`.
+fn workspace_arch_paths(repo_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let Some(manifest) = fs::read_to_string(repo_root.join("Cargo.toml"))
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let workspace = manifest.get("workspace");
+    let mut excluded = workspace_paths(repo_root, workspace.and_then(|w| w.get("exclude")));
+    let included = workspace_paths(
+        repo_root,
+        workspace
+            .and_then(|w| w.get("metadata"))
+            .and_then(|m| m.get("ferroloop"))
+            .and_then(|m| m.get("architecture"))
+            .and_then(|a| a.get("include")),
+    );
+    excluded.retain(|path| !included.contains(path));
+    (excluded, included)
+}
+
 /// Walk `repo_root` for the architecture scan (`fl arch check`, `fl arch init`, and the hub's
-/// architecture API). Skips build and tool directories, and every path the root manifest's
-/// `[workspace] exclude` lists, so a directory cargo does not treat as part of the workspace
-/// (for example a mounted git submodule) contributes no packages, sources or files.
+/// architecture API). Skips build and tool directories and Cargo exclusions that have not
+/// opted back into architecture checks.
 pub fn arch_scan_walk(repo_root: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
-    let excluded = workspace_exclude_paths(repo_root);
+    let (excluded, _) = workspace_arch_paths(repo_root);
     WalkDir::new(repo_root)
         .into_iter()
         .filter_entry(move |e| {
@@ -6646,6 +6657,7 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
 
     let mut source_refs = Vec::new();
     let mut repo_files = Vec::new();
+    let (_, included) = workspace_arch_paths(repo_root);
     let has_crates_or_ui = repo_root.join("crates").is_dir() || repo_root.join("ui").is_dir();
 
     for entry in arch_scan_walk(repo_root) {
@@ -6662,12 +6674,11 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
             continue;
         }
 
-        // `ferrohost/` is FerroLoop's in-repo FerroHost tree (docs/architecture/ferrohost.md);
-        // it leaves this repository at the phase-6 split.
         if !has_crates_or_ui
             || rel.starts_with("crates/")
             || rel.starts_with("ferrohost/")
             || rel.starts_with("ui/")
+            || included.iter().any(|dir| path.starts_with(dir))
         {
             repo_files.push(rel.clone());
         }
@@ -7106,6 +7117,30 @@ mod tests {
                 .all(|r| !r.from_path.starts_with("submodules/")),
             "{:?}",
             scan.source_refs
+        );
+    }
+
+    #[test]
+    fn arch_scan_includes_an_explicit_independent_workspace() {
+        let tmp = arch_scan_fixture(
+            "exclude = [\"submodules/Standalone\", \"vendor/lib\"]\n\
+             [workspace.metadata.ferroloop.architecture]\n\
+             include = [\"submodules/Standalone\"]\n",
+        );
+        let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+        assert_eq!(
+            scanned_packages(&scan),
+            BTreeSet::from(["pkg-a", "pkg-nested", "pkg-standalone"])
+        );
+        assert!(
+            scan.repo_files
+                .iter()
+                .any(|file| file == "submodules/Standalone/src/lib.rs")
+        );
+        assert!(
+            scan.source_refs
+                .iter()
+                .any(|reference| reference.from_path == "submodules/Standalone/src/lib.rs")
         );
     }
 

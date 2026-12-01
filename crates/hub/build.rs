@@ -11,12 +11,12 @@ fn main() {
     // wider; `crates/core/tests/build_stamp.rs` checks it against the `Cargo.toml` files.
     stamp::emit(&[
         ".",
-        "../../ferrohost/contracts",
+        "../../submodules/FerroHost/contracts",
         "../core",
         "../exec",
         "../gate",
         "../github",
-        "../host-proto",
+        "../../submodules/FerroHost/proto",
         "../install",
         "../mcp",
         "../store",
