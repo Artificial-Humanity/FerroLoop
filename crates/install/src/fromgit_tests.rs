@@ -117,6 +117,27 @@ impl W {
         Self { base, repo, prefix }
     }
 
+    fn repo_with_ferrohost(&self, ferrohost: &str) -> String {
+        gitrepo::git(
+            &self.repo.dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{ferrohost},submodules/FerroHost"),
+                "--cacheinfo",
+                &format!("160000,{ferrohost},submodules/Optional"),
+            ],
+        );
+        gitrepo::git(&self.repo.dir, &["commit", "-qm", "pin submodules"]);
+        let commit = gitrepo::git(&self.repo.dir, &["rev-parse", "HEAD"]);
+        gitrepo::git(
+            &self.repo.dir,
+            &["update-ref", "refs/remotes/origin/main", &commit],
+        );
+        commit
+    }
+
     fn run(
         &self,
         rev: &str,
@@ -222,6 +243,120 @@ fn a_dry_run_through_the_seam_never_calls_the_builder() {
     let (_, res) = r.unwrap();
     assert!(matches!(res, FromGitResult::Planned { .. }));
     assert!(fake.seen_src.borrow().is_none());
+    assert!(!w.prefix.exists());
+}
+
+#[test]
+fn source_build_extracts_only_the_pinned_ferrohost_with_clean_git_stamps() {
+    let w = W::new();
+    let remote = gitrepo::make_repo(&w.base.path().join("ferrohost-origin"));
+    let child = w.repo.dir.join("submodules/FerroHost");
+    gitrepo::git(
+        &w.repo.dir,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            remote.dir.to_str().unwrap(),
+            "submodules/FerroHost",
+        ],
+    );
+    // The child is checked out at its newer commit when FerroLoop pins an older one.
+    let pinned = &remote.commits[1];
+    assert_eq!(
+        gitrepo::git(&child, &["rev-parse", "HEAD"]),
+        remote.commits[2]
+    );
+    fs::write(child.join("README.md"), "dirty source\n").unwrap();
+    fs::write(child.join("untracked.txt"), "untracked source\n").unwrap();
+    let commit = w.repo_with_ferrohost(pinned);
+
+    let (_, plan) = w.run(&commit, false, false, Mode::Ok);
+    let (info, _) = plan.unwrap();
+    assert!(info.notes.iter().any(|note| note.contains(pinned)));
+    assert!(!w.prefix.exists());
+
+    let (_, error) = w.run(&commit, true, false, Mode::BuildFails);
+    assert!(matches!(error, Err(InstallError::Kept { .. })), "{error:?}");
+
+    let src = w.prefix.join("build").join(&commit[..12]).join("src");
+    let extracted_child = src.join("submodules/FerroHost");
+    assert_eq!(
+        fs::read_to_string(extracted_child.join("README.md")).unwrap(),
+        "two\n"
+    );
+    assert!(!extracted_child.join("untracked.txt").exists());
+    assert_eq!(gitrepo::git(&src, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(gitrepo::git(&src, &["status", "--porcelain"]), "");
+    assert_eq!(
+        gitrepo::git(&extracted_child, &["rev-parse", "HEAD"]),
+        *pinned
+    );
+    assert_eq!(
+        gitrepo::git(&extracted_child, &["status", "--porcelain"]),
+        ""
+    );
+    assert_eq!(
+        fs::read_dir(src.join("submodules/Optional"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(
+        fs::read_to_string(child.join("README.md")).unwrap(),
+        "dirty source\n"
+    );
+}
+
+#[test]
+fn source_plan_refuses_ferrohost_missing_its_checkout_or_pinned_commit() {
+    let w = W::new();
+    let pinned = w.repo.commits[1].clone();
+    let commit = w.repo_with_ferrohost(&pinned);
+    let child = w.repo.dir.join("submodules/FerroHost");
+    let refuse = || {
+        let (_, error) = w.run(&commit, false, false, Mode::Ok);
+        let error = error.unwrap_err().to_string();
+        assert!(
+            error.contains("git submodule update --init -- submodules/FerroHost")
+                && error.contains(&pinned),
+            "{error}"
+        );
+        assert!(!w.prefix.exists());
+        error
+    };
+    refuse(); // missing directory
+    fs::create_dir_all(&child).unwrap();
+    refuse(); // empty directory inside the parent checkout
+    fs::write(child.join(".git"), "gitdir: ../../.git\n").unwrap();
+    assert!(refuse().contains("the superproject's object directory"));
+    fs::remove_file(child.join(".git")).unwrap();
+    gitrepo::git(&child, &["init", "-q", "-b", "main"]);
+    assert!(refuse().contains("does not name a commit"));
+}
+
+#[test]
+fn source_plan_refuses_symlinked_ferrohost_checkouts() {
+    use std::os::unix::fs::symlink;
+
+    let w = W::new();
+    let remote = gitrepo::make_repo(&w.base.path().join("outside"));
+    let commit = w.repo_with_ferrohost(&remote.commits[1]);
+    let modules = w.repo.dir.join("submodules");
+    fs::create_dir(&modules).unwrap();
+    symlink(&remote.dir, modules.join("FerroHost")).unwrap();
+    let (_, error) = w.run(&commit, false, false, Mode::Ok);
+    assert!(error.unwrap_err().to_string().contains("symlink"));
+
+    fs::remove_file(modules.join("FerroHost")).unwrap();
+    fs::remove_dir(&modules).unwrap();
+    let outside_modules = w.base.path().join("outside-modules");
+    fs::create_dir(&outside_modules).unwrap();
+    fs::rename(remote.dir, outside_modules.join("FerroHost")).unwrap();
+    symlink(outside_modules, &modules).unwrap();
+    let (_, error) = w.run(&commit, false, false, Mode::Ok);
+    assert!(error.unwrap_err().to_string().contains("symlink"));
     assert!(!w.prefix.exists());
 }
 

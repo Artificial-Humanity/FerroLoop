@@ -402,7 +402,8 @@ reproducible. The result is not a signed release and says so: kind `source_build
 **Order of events.**
 
 1. Read-only: open the checkout, resolve the revision, apply the review rule, read the commit's
-   file list, plan the install, and check every conflict decision. A refusal here costs nothing
+   file list and the FerroHost pin if present, plan the install, and check every conflict
+   decision. A refusal here costs nothing
    and writes nothing. `--dry-run` (and a run without `--yes`) stops here: it prints the
    resolved commit, its review status, the build directory, the exact `cargo` command, and
    the install plan, and builds nothing.
@@ -438,7 +439,16 @@ absolute path, `..`, empty segment, backslash or control character, and no `.git
 spelling a file system folds into it: case, trailing dots or spaces, `::$INDEX_ALLOCATION`, the
 `git~1` short name, HFS+ ignorable code points; bounded count, symlinks and submodules included,
 and size) and one bad path refuses the whole commit. Symlinks are not written (a note counts them);
-a submodule becomes an empty directory. The build scripts need a `HEAD` to stamp, so the tree
+a submodule becomes an empty directory unless it is `submodules/FerroHost`. When the selected
+commit pins FerroHost, the installer requires that checkout to be initialized at that path and
+the exact pinned commit to be present in its local object database. From a trusted checkout of
+the selected revision, populate the local objects with
+`git submodule update --init -- submodules/FerroHost`. The installer reads the pin from the
+parent commit and extracts that child commit's blobs under the same combined file and byte
+limits. It does not fetch, resolve URLs, traverse into nested submodules, or use the child's
+checked-out files or `HEAD` as sources.
+
+The build scripts need a `HEAD` to stamp, so each extracted tree
 gets a FRESH `.git` (no template, empty config) whose `HEAD` is the commit, whose index is the
 commit's tree, and whose only tie to your repository is an `objects/info/alternates` line
 (read-only). `git status` there is clean exactly when the files match the commit, which is what
