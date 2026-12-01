@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use fl_core::agent::AreaRecord;
+use fl_core::authority::parent_chain;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::project_init::{
@@ -64,7 +65,8 @@ pub(crate) fn slug_from_project_name(name: &str) -> Result<String, InitError> {
 }
 
 /// Return the verified root-to-parent chain. A malformed or incomplete linked area projects
-/// as a root. Each hop must remove one name segment, so cycles cannot consume unbounded work.
+/// as a root. The walk is the shared, cycle-safe and depth-bounded
+/// [`fl_core::authority::parent_chain`]; for display each hop must also remove one name segment.
 pub(crate) fn ancestors(
     areas: &BTreeMap<String, AreaRecord>,
     area: &AreaRecord,
@@ -72,17 +74,14 @@ pub(crate) fn ancestors(
     if area.parent.is_none() {
         return Some(Vec::new());
     }
-    let mut links = Vec::new();
+    let mut links = parent_chain(areas, area).ok()?;
     let mut expected = display_path(&area.name).ok()?;
-    let mut current = area;
-    while let Some(parent) = &current.parent {
+    for parent in &links {
         let (prefix, _) = expected.rsplit_once('/')?;
-        current = areas.get(parent)?;
-        if !matches_display_path(&current.name, prefix) {
+        if !matches_display_path(&areas.get(parent)?.name, prefix) {
             return None;
         }
         expected.truncate(prefix.len());
-        links.push(parent.clone());
     }
     if expected.contains('/') {
         return None;
