@@ -693,7 +693,12 @@ mod tests {
     use super::*;
     use crate::{HubServerConfig, HubState};
     use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_core::authority::DIRECTOR_SETTING_SLUG;
     use fl_core::pr_policy::{ReviewerApps, format_review_body};
+    use fl_core::state::{
+        MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, StateScope, UpsertStateArgs,
+    };
+    use fl_core::store::StateStore;
     use fl_github::fake::{APP_BOT_ID, FakeGithub, FakePull, LOOKALIKE_ID};
     use serde_json::Value;
     use std::process::Command;
@@ -807,6 +812,23 @@ mod tests {
                     reviews: vec![],
                 },
             );
+        }
+
+        fn seed_preexisting_director_setting(&self, value: Value) {
+            let store = self.state.open_store().unwrap();
+            store
+                .upsert_state(UpsertStateArgs {
+                    scope: StateScope::Workspace,
+                    slug: DIRECTOR_SETTING_SLUG.into(),
+                    sensitivity: SensitivityPatch::Inherit,
+                    payload: StatePayload::Runtime(RuntimeEntry {
+                        value,
+                        merge_mode: MergeMode::LastWriter,
+                    }),
+                    at: stamp::now(),
+                    by: "old-writer".into(),
+                })
+                .unwrap();
         }
 
         fn approve_as_app(&self, login: &str, id: Option<u64>) {
@@ -1069,6 +1091,8 @@ mod tests {
     #[test]
     fn review_is_submitted_by_the_app_on_the_head_github_reports() {
         let mut f = Fixture::new();
+        // A setting written before the key was reserved has no say in real broker actions.
+        f.seed_preexisting_director_setting(json!({ "director_model": "enabled" }));
         let key = f._tmp.path().join("app.pem");
         std::fs::write(&key, rsa_pem()).unwrap();
         f.state.config.github.app_id = Some(42);
@@ -1084,6 +1108,7 @@ mod tests {
         let out = json_of(&resp);
         assert_eq!(out["submitted"], true);
         assert_eq!(out["head_sha"], "sha1");
+        assert_eq!(out["policy"]["required_tier"]["tier"], "lead");
         let review = f.fake.pull(1).reviews.pop().expect("a review on GitHub");
         assert_eq!(review.state, "APPROVED");
         assert_eq!(review.author_id, Some(APP_BOT_ID));
@@ -1175,6 +1200,27 @@ mod tests {
                 .unwrap()
                 .contains("nothing was posted")
         );
+    }
+
+    #[test]
+    fn dry_run_keeps_legacy_review_policy_with_preexisting_director_state() {
+        let mut f = Fixture::new();
+        f.state.config.github = HubGithub::default();
+        let approve = json!({
+            "by": "ferris", "project": "ferroloop", "approve": true, "head_sha": "abc",
+            "files": ["crates/core/src/lib.rs"], "commits": [co_authored("abc")],
+        });
+        for value in [
+            json!({ "director_model": "enabled", "workspace_node": "ferroloop" }),
+            json!({ "director_model": "invalid" }),
+        ] {
+            f.seed_preexisting_director_setting(value);
+            let resp = f.post(PEER, None, "/api/v1/prs/1/review", &approve);
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            let body = json_of(&resp);
+            assert_eq!(body["dry_run"], true);
+            assert_eq!(body["policy"]["required_tier"]["tier"], "lead");
+        }
     }
 
     #[test]

@@ -5,9 +5,14 @@
 use assert_cmd::Command;
 use fl_core::agent::AgentRole;
 use fl_core::at::At;
+use fl_core::authority::DIRECTOR_SETTING_SLUG;
 use fl_core::pr_policy::{
     FlReviewMarker, PrCommitSummary, ReviewVerdict, extract_review_marker, format_review_body,
 };
+use fl_core::state::{
+    MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, StateScope, UpsertStateArgs,
+};
+use fl_core::store::StateStore;
 use fl_github::fake::{APP_BOT_ID, APP_SLUG, FakeGithub, LOOKALIKE_ID, USER_LOGIN};
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
@@ -157,6 +162,24 @@ impl PrFixture {
 fn full_pr_hierarchy_assistant_to_lead_to_lab_manager_to_owner() {
     let f = PrFixture::new(true);
     f.seed_roster();
+
+    // Simulate an upgrade from a release that treated this key as ordinary runtime state.
+    {
+        let store = fl_store::open_store(&f.home.path().join("fl.redb")).unwrap();
+        store
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: DIRECTOR_SETTING_SLUG.into(),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: serde_json::json!({ "director_model": "enabled" }),
+                    merge_mode: MergeMode::LastWriter,
+                }),
+                at: At::from_unix_millis(1),
+                by: "old-writer".into(),
+            })
+            .unwrap();
+    }
 
     // -------------------------------------------------------------------------
     // 1. Assistant (`felicia`) opens PR #1 -> routes to Project Lead (`ferris`)

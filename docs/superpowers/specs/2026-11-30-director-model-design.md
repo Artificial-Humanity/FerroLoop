@@ -1,0 +1,61 @@
+# Director model + multi-tier: design (Ferris, 2026-11-30)
+
+Source of owner decisions: Notes branch `kayla/kaggle-multi-tier`, `Kaggle/ferroloop-multi-tier-gaps.md` sections 7-9. STATUS: APPROVED by the owner 2026-11-30 ("I approve", in Ferris's session). Slice 1 started in parallel with the presets chain (low file overlap).
+
+This file is the plan of record, copied from the working plan and corrected where the slice 1 implementation proved a fact wrong. The **Slice** tags say which slice implements each part.
+
+## Owner decisions (2026-11-30)
+- Nodes: top = Workspace (virtual). Below: Projects, nested by store parent links only; placement on disk is free (A /projects/a, B /projects/a/b, C /projects/c, D /other-projects/d; a project outside the workspace dir, e.g. ~/Projects/Kaggle/..., can sit under the Workspace).
+- One supervising role: Director (replaces Lab Manager, Lead, Project Lead, Project Director/Manager). An agent directs ONE node; several Directors may share a node; a project need not have a Director.
+- Coverage by inheritance: effective Director(s) of a node = Directors assigned to the nearest ancestor node (self included) that has any. Covering = directing.
+- FerroLoop = mechanism, not policy: no hard-coded participation limits; rules live in the workspace's own instruction files (.agents).
+- Several Directors on a node: any may take a request; sender picks by duty fit, then workload, then random.
+- Review: co-Directors of the same node may review each other (peers yes); a lower-node Director may NOT review a higher Director's request; an ancestor Director may approve directly (skipping levels allowed).
+- Workspace node = `artificial-humanity`.
+- Pick: skip exited sessions; if no live Director at a level, notify the next level up. Do not log the pick in the PR body. A PR is transferable: the author may ask another Director up the chain.
+- Coverage is logical: review chain, reports_to, @tree: and hydration follow store parent links, not directories.
+
+## Design (from research on main ffe20333)
+- **No store migration** (slice 1, confirmed). Keep stored role slugs (registry/events, wire messages whose digest includes the role string, GitHub review markers, hosted session records). One authority resolver maps at use sites: `lead` -> Director of its project; `lab_manager` -> Director of the Workspace node; `director` for new registrations. Old slugs stay readable aliases.
+  - **Role migration waits for activation.** Workflow step approvals still require `lead` or `lab_manager`. Keep those registrations until workflow approvals support Directors and the Owner activates the model in a later release.
+  - Correction: `director` is not new. `AgentRole::Director` already existed (wire `director`, catalog label "Project Director"). Slice 1 keeps the stored value and gives it the new meaning in the resolver: a `director` directs its primary project. The section 8 idea "today's `director` = Director of its parent node" is not adopted. No decoder mapping changed.
+  - Correction: the store already holds the parent link (`AreaRecord.parent`, format step `FORMAT_WITH_AREA_PARENT` = 10). No format change is needed, but the first parent link written raises the store to format 10, and older fl builds then refuse the store. The Hub's parent-link endpoint therefore refuses (409, `needs_raise_format: true`) to write a link on a store below format 10 unless the request says `raise_format: true`. Upgrade every fl binary that opens the workspace store first.
+- **Directed node** = the agent's primary project (area); a `lab_manager` directs the Workspace; an agent whose primary project is the Workspace area directs the Workspace. Effective Director = nearest assigned ancestor. Extra areas confer no direction. (Slice 1: `fl_core::authority::DirectorTree`, `directs`, `director_of`, `effective_directors`.)
+- **Activation is unavailable in slice 1.** All CLI and Hub GitHub PR operations use the legacy Lead / Lab Manager policy. They do not read the Director setting, even if a store from an older release already contains `director_model: enabled` or a malformed value. The pure evaluator can use the tree for tests. A future release needs authenticated per-agent identities for CLI and Hub approval and merge, and repository-to-area bindings from a trusted source. That release must also enforce the rollout prerequisites and verify that activation came from an authenticated Owner write.
+- **Review chain** (pure evaluator in slice 1). Eligible reviewers include non-co-author Directors of the author’s effective node and its ancestors. `RequiredTier` adds `Director { area, eligible }` and retains the Lead and Lab Manager variants. Update MCP and UI clients before rollout.
+  - The pure evaluator finds the **common ancestors** of the supplied PR project and of every level a co-author Director directs, including each level itself. Every non-co-author Director from the lowest common level to the Workspace is eligible, nearest level first, with names sorted within a level. When only the Workspace is common, Workspace Directors are eligible. The policy escalates to the Owner if no Director is eligible or if either walk finds a cycle, dangling parent, or more than 32 links. Protected paths, unattributed commits, unknown co-authors and Owner-authored PRs still require the Owner. The common-ancestor check does not establish the repository binding, since an ordinary member may have no Director level to constrain the project.
+  - Correction: the variant field is `area`, not `node` (this plan says to avoid "node" in code). JSON: `{"tier":"director","area":"a","eligible":["adir2","jarvis"]}`; old variants unchanged (`{"tier":"lead","project":"x"}`, `{"tier":"lab_manager"}`, `{"tier":"owner"}`). Display: `director(<area>)`. `authorize_agent_action` accepts any name in `eligible`.
+  - Clients: the UI (`ui/src/components/GitPrPane.tsx`, `inferRequiredTier`) reads `required_tier` only as a string and otherwise infers the tier from `LEAD_AUTHORS`. Support the new object shape before any CLI or Hub PR response emits the Director tier.
+- reports_to: Directors of the nearest ancestor with any (list; add reports_to_all; keep the 7 string sites). (Slice 2.)
+- Policy out of code: the 4 "one Lead per project" checks (store/state.rs:741,1014; core/mem.rs:1323,1484; hub/agents.rs:170,311) removed or made config. (Slice 2.)
+- **Config: an Owner-only staging endpoint.** The Hub stages the Workspace area in the reserved workspace runtime state entry `fl-authority-director-setting`. The JSON fields are `director_model` and `workspace_node`. The model is always reported as `disabled` in slice 1. Without a setting, there is no configured Workspace area. Only the administrative API reads the setting. The PR commands do not consult it.
+  - Any authenticated caller can read `GET /api/v1/director-model/setting`. Owner-only `POST /api/v1/director-model/setting` accepts a full or partial setting. A non-null `workspace_node` must name a known area with no parent. A request to enable the model returns 409. Each successful change writes an audit entry `fl-authority-audit-<ms>-<n>` (`{change, by, at_ms, area?, before, after}`, with the authenticated Owner as `by`) and broadcasts `director_model.setting_changed` on `projects`.
+  - The generic writers refuse every `fl-authority-*` key: `fl state` and the FerroState MCP tools (`validate_runtime_key`), the Hub state API (403), and `fl state sync` neither exports nor imports them. They are hidden from state listings.
+  - `workspace_node` unset: the Workspace level is unnamed and directed by `lab_manager` agents only.
+  - `.agents/ferroloop.toml` is dropped as an authority source. It is reserved for later non-authority text (duty descriptions); nothing reads it now.
+  - Later slices add duties/path globs, pick policy and instruction locations; whatever decides authority among them goes in the store setting, not a file.
+- Pick (slice 3): `fl agent pick --area <slug> --role director [--duty d]` skips exited sessions, then uses duty fit, fewest queued wire messages plus unacknowledged review notices, and seeded random. It escalates a level when no Director is live. After activation, use the pick in `fl github pr create` to route notices. Any eligible Director can still approve.
+- Wire: add `@tree:<slug>[/<role>]` (descendants via parent links); keep `@<group>`; ship after all decoders upgrade. (G5, later slice.)
+- Hydration (G3): walk store parent links; per ancestor: its directory's AGENTS/WORKFLOW/PERSONA if it has a path, else configured location (default `.agents/projects/<node>/`); role files `.agents/roles/<node>/director.md`. Path checks must allow registered project roots OUTSIDE the workspace directory (owner: placement free); keep symlink/containment checks relative to each registered root. Per vendor: scoped read allow (Claude) or capped inline content. (G3, later slice; it uses `fl_core::authority::parent_chain`.)
+- **Parent links** (slice 1). Owner-only `POST /api/v1/director-model/parent` accepts `{"area":"<key>","parent":"<key>"|null,"raise_format"?:true}`. The `parent` field is required, and `null` clears the link. Unknown areas return 404 and unknown parents return 400. A self link, an invalid new chain for the edited area, damage to a previously valid chain, or a new parent for the configured Workspace returns 409. The first parent link requires explicit format consent as described above. Each successful change records the authenticated Owner, writes an audit entry and the store’s `AreaUpsert` registry event, and broadcasts `area.parent_changed` on `projects`.
+  - The Hub display hierarchy still shows a link only when the display names nest (`A` / `A/B`). The pure resolver follows stored links for areas whose names do not nest. The Hub roster needs a later UI update to display those links.
+- Avoid the word "node" in code (already = machine hosts, hub/nodes.rs:56). Code says "area" and "level"; the config key `workspace_node` is owner-facing and kept as approved.
+- Not changed in slice 1: workflow step approval tiers (`workflow.rs` `ApprovalTier`) still use the legacy Lead / Lab Manager rule (see the re-registration warning above).
+- **Activation prerequisites.** #703 tracks Owner control of supervising role assignments. Lead and Lab Manager registry roles still affect legacy decisions. #704 tracks other paths that can change authority inputs or persistence, including nested CLI project creation, delete and recreate, sync, older binaries, and non-atomic audit writes. Close these gaps before an activation release, along with credential-bound principals, trusted repository-to-area bindings, and trusted activation provenance.
+
+## Estimate
+G1+G2 merged ~1,050-1,100 prod + ~1,000 tests (resolver, chain, tier, reports_to, wire selectors, one-Lead checks to config, CLI/UI labels, set-parent); routing config + pick ~350 + 300; G3 ~250; G5 ~200. Gate ~3,000 LOC, 10-12 working days, separate PRs: resolver + chain first.
+
+Slice 1 includes Owner-only staging endpoints with audit, reserved keys, the shared ancestry walk, and the pure common-ancestor evaluator.
+
+## Slices
+1. Owner-only staging of parent links and the Workspace area, plus a pure tree-derived PR evaluator. Live PR policy stays on the legacy approval rules. (This PR.)
+2. Workflow approvals on the Director model, `reports_to` from the tree, the one-Lead checks out of code, and Director labels and response support in CLI, UI, and MCP clients. Role migration waits for the activation prerequisites and an Owner opt-in.
+3. Routing config and the pick.
+4. G3 hydration, G5 `@tree:`.
+
+## Acceptance (owner allowed a test child project)
+Kaggle/Multi-Tier-Test with a test Director/agents (test-agent grant: Codex gpt-6.1-terra medium; Antigravity Hydrogen medium after #702): PR routing up the chain, reports_to, inherited instructions at hydration, @tree:kaggle delivery, pick skipping an exited Director; then archive/remove.
+
+## Later (not gate)
+G4 ancestor state scopes, G6 reparent/rename (#310; Kaggle-Gemma4 -> Kaggle/Gemma4-SWE archive, key kaggle-gemma4 unchanged), G7 resource ledger (governor-style; interim Append runtime at group:kaggle), G8 archive lifecycle, G9 bootstrap template.
