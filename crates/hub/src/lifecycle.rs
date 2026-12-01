@@ -5605,7 +5605,7 @@ pub(crate) fn prepare_registered_role_guidance<S: StateStore>(
 
 /// Catalog guidance for custom roles. Structural custom shadows may share a catalog slug,
 /// but must never inherit the builtin structural template or file.
-pub(crate) fn registered_role_prompt<S: StateStore + Catalog>(
+pub(crate) fn registered_role_prompt<S: StateStore + Catalog + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
     cwd: Option<&Path>,
@@ -5616,7 +5616,7 @@ pub(crate) fn registered_role_prompt<S: StateStore + Catalog>(
     registered_role_prompt_with_generation(store, env, cwd, display, project, role, None)
 }
 
-pub(crate) fn registered_role_prompt_with_generation<S: StateStore + Catalog>(
+pub(crate) fn registered_role_prompt_with_generation<S: StateStore + Catalog + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
     cwd: Option<&Path>,
@@ -13483,6 +13483,59 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("Missing guidance")
+            );
+        }
+    }
+
+    #[test]
+    fn hydration_launch_and_fresh_restart_dispatch_ancestor_paths() {
+        use fl_core::agent::AreaRecord;
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let directory = root.join(".agents/projects/kaggle");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::create_dir_all(root.join("Notes")).unwrap();
+        let file = directory.join("WORKFLOW.md");
+        std::fs::write(&file, "private parent text").unwrap();
+        let parent = AreaRecord::new("kaggle", None, "portfolio", stamp::now(), "owner").unwrap();
+        store.upsert_area(parent).unwrap();
+        let mut child =
+            AreaRecord::new("ferroloop", None, "child project", stamp::now(), "owner").unwrap();
+        child.parent = Some("kaggle".into());
+        store.upsert_area(child).unwrap();
+
+        let runtime = FakeRuntime::default();
+        let mut test_env = env(&home);
+        test_env.workspace_root = Some(&root);
+        test_env.runtime = &runtime;
+        test_env.spawn_runtime = true;
+        let started = spin_up(
+            &store,
+            &test_env,
+            &req("ada", "assistant", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        runtime.clear();
+        let restarted =
+            restart_hosted_session(&store, &test_env, &started.session_id, "owner").unwrap();
+        let read = format!("Read `{}`.", file.display());
+        for prompt in [started.prompt.unwrap(), restarted.prompt] {
+            assert!(prompt.contains(&read), "{prompt}");
+            assert!(!prompt.contains("private parent text"));
+        }
+        let launches = runtime.launches.borrow();
+        assert_eq!(launches.len(), 2);
+        for (_, launch) in launches.iter() {
+            assert!(
+                launch
+                    .as_ref()
+                    .unwrap()
+                    .argv
+                    .iter()
+                    .any(|arg| arg.contains(&read))
             );
         }
     }

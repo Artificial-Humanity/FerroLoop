@@ -1,10 +1,18 @@
 //! Filesystem-backed startup guidance. Logical project names are never read paths.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use fl_core::store::Catalog;
+use fl_core::agent::AreaRecord;
+use fl_core::store::{AgentRegistry, Catalog};
 use fl_mcp::project_paths::{GitProjectLayout, resolve_git_project};
 
-use crate::project_init::{binding_config_entries, read_config, user_config_path};
+use crate::project_init::{
+    ConfigEntry, binding_config_entries, read_config, resolve_bound_project, user_config_path,
+};
+
+const PROJECT_FILES: [&str; 3] = ["AGENTS.md", "WORKFLOW.md", "PERSONA.md"];
+// Leave space for the existing prompt and other launch arguments.
+const MAX_ANCESTOR_GUIDANCE_BYTES: usize = 8 * 1024;
 
 pub(crate) struct HydrationPrompt {
     pub text: String,
@@ -15,6 +23,7 @@ pub(crate) struct HydrationPrompt {
 pub(crate) struct Context {
     workspace: Option<PathBuf>,
     project: Option<PathBuf>,
+    ancestor_instructions: String,
     warnings: Vec<String>,
 }
 
@@ -56,12 +65,70 @@ fn unique(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 pub(crate) type ProjectRoots = Result<Vec<String>, ()>;
+pub(crate) type AncestorAreas = Result<Vec<AreaRecord>, ()>;
 
 pub(crate) fn project_roots(store: &impl Catalog) -> ProjectRoots {
     store
         .list_projects()
         .map(|projects| projects.into_iter().map(|project| project.root).collect())
         .map_err(|_| ())
+}
+
+pub(crate) fn ancestor_areas(store: &impl AgentRegistry, name: &str) -> AncestorAreas {
+    let Some(area) = store.get_area(name).map_err(|_| ())? else {
+        return Ok(Vec::new());
+    };
+    if area.parent.is_none() {
+        return Ok(Vec::new());
+    }
+    let areas: BTreeMap<_, _> = store
+        .list_areas()
+        .map_err(|_| ())?
+        .into_iter()
+        .map(|area| (area.area_key.clone(), area))
+        .collect();
+    let start = areas.get(&area.area_key).ok_or(())?;
+    let chain = fl_core::authority::parent_chain(&areas, start).map_err(|_| ())?;
+    Ok(chain
+        .into_iter()
+        .rev()
+        .map(|key| areas[&key].clone())
+        .collect())
+}
+
+fn catalog_ancestor_root(projects: &[String], key: &str) -> Option<PathBuf> {
+    let candidates = projects
+        .iter()
+        .map(|project| Path::new(project.trim()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(key))
+        })
+        .map(registered_dir)
+        .collect::<Option<Vec<_>>>()?;
+    let mut roots = unique(candidates);
+    if roots.len() == 1 { roots.pop() } else { None }
+}
+
+fn trusted_ancestor_root(
+    area: &AreaRecord,
+    bindings: Option<&[ConfigEntry]>,
+    projects: Option<&[String]>,
+    workspace: Option<&Path>,
+) -> Option<PathBuf> {
+    let key = fl_core::state::validate_slug(&area.area_key).ok()?;
+    if let Some(path) = area.path.as_deref() {
+        // An area row by itself does not authorize loading another directory's guidance.
+        let registered = registered_dir(Path::new(path))?;
+        let trusted = match resolve_bound_project(bindings?, &key).ok()? {
+            Some((root, _)) => root,
+            None => catalog_ancestor_root(projects?, &key)?,
+        };
+        return (registered == trusted).then_some(trusted);
+    }
+    let expected = workspace?.join(".agents/projects").join(key);
+    canonical_dir(&expected).filter(|root| root == &expected)
 }
 
 fn corresponding_project(
@@ -86,18 +153,26 @@ fn corresponding_project(
 }
 
 impl Context {
-    pub(crate) fn resolve<S: Catalog>(
+    pub(crate) fn resolve<S: Catalog + AgentRegistry>(
         store: &S,
         home: Option<&Path>,
         workspace: Option<&Path>,
         cwd: Option<&Path>,
         name: &str,
     ) -> Self {
-        Self::resolve_with_catalog(project_roots(store), home, workspace, cwd, name)
+        Self::resolve_with_snapshot(
+            project_roots(store),
+            ancestor_areas(store, name),
+            home,
+            workspace,
+            cwd,
+            name,
+        )
     }
 
-    pub(crate) fn resolve_with_catalog(
+    pub(crate) fn resolve_with_snapshot(
         projects: ProjectRoots,
+        ancestors: AncestorAreas,
         home: Option<&Path>,
         workspace: Option<&Path>,
         cwd: Option<&Path>,
@@ -111,49 +186,55 @@ impl Context {
             workspace: workspace.and_then(canonical_dir),
             ..Self::default()
         };
+        let explicit_workspace = context.workspace.is_some();
         let mut roots = Vec::new();
         let mut bound = false;
         let mut invalid_binding = false;
         let mut binding_policies = Vec::new();
-        if let Some(config) = user_config_path(home) {
-            match read_config(&config).and_then(|doc| binding_config_entries(&doc, &config)) {
-                Ok(entries) => {
-                    if let Err(error) = crate::project_init::resolve_bound_project(&entries, name) {
-                        invalid_binding = true;
-                        context.warnings.push(error);
-                    }
-                    for entry in entries
-                        .iter()
-                        .filter(|e| e.slug().is_some_and(|slug| slug.eq_ignore_ascii_case(name)))
-                    {
-                        bound = true;
-                        match entry.exact_cwd() {
-                            Ok(policy) => binding_policies.push(policy),
-                            Err(error) => {
-                                invalid_binding = true;
-                                context.warnings.push(error);
-                            }
-                        }
-                        if let Some(root) = registered_dir(Path::new(&entry.root)) {
-                            roots.push(root);
-                        } else {
-                            invalid_binding = true;
-                            context
-                                .warnings
-                                .push(format!("registered project root unavailable for {name}"));
-                        }
-                    }
+        let bindings = user_config_path(home).map_or_else(
+            || Ok(Vec::new()),
+            |config| read_config(&config).and_then(|doc| binding_config_entries(&doc, &config)),
+        );
+        match &bindings {
+            Ok(entries) => {
+                if let Err(error) = resolve_bound_project(entries, name) {
+                    invalid_binding = true;
+                    context.warnings.push(error);
                 }
-                Err(_) => {
-                    // TOML errors can echo credentials or other private config contents.
-                    context.warnings.push("project bindings unavailable: could not read or parse project configuration".into());
+                for entry in entries
+                    .iter()
+                    .filter(|e| e.slug().is_some_and(|slug| slug.eq_ignore_ascii_case(name)))
+                {
                     bound = true;
+                    match entry.exact_cwd() {
+                        Ok(policy) => binding_policies.push(policy),
+                        Err(error) => {
+                            invalid_binding = true;
+                            context.warnings.push(error);
+                        }
+                    }
+                    if let Some(root) = registered_dir(Path::new(&entry.root)) {
+                        roots.push(root);
+                    } else {
+                        invalid_binding = true;
+                        context
+                            .warnings
+                            .push(format!("registered project root unavailable for {name}"));
+                    }
                 }
+            }
+            Err(_) => {
+                // TOML errors can echo credentials or other private config contents.
+                context.warnings.push(
+                    "project bindings unavailable: could not read or parse project configuration"
+                        .into(),
+                );
+                bound = true;
             }
         }
         // Config names are authoritative; catalog roots have only their directory name.
         if !bound {
-            match projects {
+            match &projects {
                 Ok(projects) => {
                     for project in projects {
                         let path = Path::new(project.trim());
@@ -213,6 +294,10 @@ impl Context {
             ));
         }
         let roots = unique(roots);
+        // The legacy workspace hint may come from cwd. Only an explicit workspace or
+        // a unique registered project root can establish the virtual instruction directory.
+        let trusted_workspace =
+            explicit_workspace || (bound && !invalid_binding && roots.len() == 1);
         if roots.len() > 1 {
             context.warnings.push(format!(
                 "ambiguous project roots for {name}; project guidance unavailable"
@@ -242,7 +327,63 @@ impl Context {
                 _ => context.warnings.push(format!("cwd is outside project {name} or its repository identity is unavailable; using registered project guidance")),
             }
         }
+        context.resolve_ancestor_instructions(
+            ancestors,
+            bindings.as_deref().ok(),
+            projects.as_deref().ok(),
+            trusted_workspace,
+        );
         context
+    }
+
+    fn resolve_ancestor_instructions(
+        &mut self,
+        ancestors: AncestorAreas,
+        bindings: Option<&[ConfigEntry]>,
+        projects: Option<&[String]>,
+        trusted_workspace: bool,
+    ) {
+        let Ok(areas) = ancestors else {
+            self.warnings
+                .push("ancestor guidance unavailable: could not resolve project hierarchy".into());
+            return;
+        };
+        let workspace = self.workspace.as_deref().filter(|_| trusted_workspace);
+        for area in areas {
+            let Some(root) = trusted_ancestor_root(&area, bindings, projects, workspace) else {
+                self.warnings.push(format!(
+                    "ancestor guidance unavailable for {}: no trusted instruction root",
+                    area.area_key
+                ));
+                continue;
+            };
+            for file in PROJECT_FILES {
+                let Some(path) = regular_file(&root.join(file)) else {
+                    continue;
+                };
+                let Some(path) = path.to_str().filter(|text| {
+                    path.starts_with(&root) && !text.chars().any(|c| c.is_control() || c == '`')
+                }) else {
+                    self.warnings.push(format!(
+                        "ancestor {file} unavailable for {}: unsafe instruction path",
+                        area.area_key
+                    ));
+                    continue;
+                };
+                let line = format!("Read `{path}`.\n");
+                if self.ancestor_instructions.len() + line.len() > MAX_ANCESTOR_GUIDANCE_BYTES {
+                    self.warnings.push(
+                        "some ancestor guidance paths were omitted to fit the launch prompt".into(),
+                    );
+                    return;
+                }
+                self.ancestor_instructions.push_str(&line);
+            }
+        }
+    }
+
+    pub(crate) fn has_ancestor_instructions(&self) -> bool {
+        !self.ancestor_instructions.is_empty()
     }
 
     fn required(&mut self, path: Option<PathBuf>, label: &str) -> String {
@@ -350,7 +491,7 @@ pub(crate) fn render_with_generation(
             }
         },
     };
-    let instructions = ["AGENTS.md", "WORKFLOW.md", "PERSONA.md"]
+    let instructions = PROJECT_FILES
         .map(|file| {
             context.required(
                 context.project.as_ref().map(|p| p.join(file)),
@@ -358,6 +499,14 @@ pub(crate) fn render_with_generation(
             )
         })
         .join("\n");
+    let instructions = if context.has_ancestor_instructions() {
+        format!(
+            "Read inherited project guidance in this order, then read the current project guidance.\n{}{instructions}",
+            context.ancestor_instructions
+        )
+    } else {
+        instructions
+    };
     let legacy = context.workspace.as_ref().and_then(|ws| {
         let dirs = unique(matching_dirs(&ws.join("Notes"), project));
         (dirs.len() == 1).then(|| regular_file(&dirs[0].join("STATE.md"))).flatten()
@@ -520,6 +669,153 @@ mod tests {
         fn prompt(&self, cwd: &Path, role: &str, guidance: RoleGuidance<'_>) -> HydrationPrompt {
             render(self.context(cwd), "Ada", "logical-name", role, guidance)
         }
+    }
+
+    fn set_area(f: &Fixture, key: &str, root: Option<&Path>, parent: Option<&str>) {
+        use fl_core::store::AgentRegistry;
+        let mut area = fl_core::agent::AreaRecord::new(
+            key,
+            root.map(|path| path.to_str().unwrap().to_owned()),
+            "test project",
+            crate::stamp::now(),
+            "owner",
+        )
+        .unwrap();
+        area.parent = parent.map(str::to_owned);
+        f.store.upsert_area(area).unwrap();
+    }
+
+    fn project_instructions(root: &Path) -> PathBuf {
+        std::fs::create_dir_all(root).unwrap();
+        let file = root.join("AGENTS.md");
+        std::fs::write(&file, "private ancestor text").unwrap();
+        file.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn logical_ancestors_are_required_in_root_to_project_order() {
+        let f = Fixture::new();
+        let external = f.home.path().join("outside-workspace");
+        let parent = project_instructions(&external);
+        let grandparent = project_instructions(&f.workspace.join(".agents/projects/kaggle"));
+        let unlinked = project_instructions(&f.workspace);
+        let config = f.home.path().join(".config/fl/config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            config,
+            format!(
+                "{text}[[project]]\nname='portfolio'\nroot={:?}\n",
+                external.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        set_area(&f, "kaggle", None, None);
+        set_area(&f, "portfolio", Some(&external), Some("kaggle"));
+        set_area(&f, "logical-name", Some(&f.project), Some("portfolio"));
+
+        let prompt = f.prompt(f.home.path(), "assistant", RoleGuidance::File);
+        let positions = [grandparent, parent, f.project.join("AGENTS.md")].map(|file| {
+            prompt
+                .text
+                .find(&format!("Read `{}`.", file.display()))
+                .unwrap()
+        });
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            !prompt
+                .text
+                .contains(&format!("Read `{}`.", unlinked.display()))
+        );
+        assert!(!prompt.text.contains("private ancestor text"));
+    }
+
+    #[test]
+    fn unbound_or_ambiguous_ancestor_is_not_used() {
+        let f = Fixture::new();
+        let root = f.home.path().join("Parent");
+        let decoy = f.home.path().join("another/Parent");
+        let parent = project_instructions(&root);
+        project_instructions(&decoy);
+        set_area(&f, "parent", Some(&root), None);
+        set_area(&f, "logical-name", Some(&f.project), Some("parent"));
+
+        let render = || f.prompt(&f.project, "assistant", RoleGuidance::File);
+        let claimed = format!("Read `{}`.", parent.display());
+        assert!(!render().text.contains(&claimed));
+        f.store.add_project(root.to_str().unwrap()).unwrap();
+        assert!(render().text.contains(&claimed));
+        f.store.add_project(decoy.to_str().unwrap()).unwrap();
+        assert!(!render().text.contains(&claimed));
+
+        let config = f.home.path().join(".config/fl/config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            config,
+            format!(
+                "{text}[[project]]\nname='parent'\nroot={:?}\n",
+                decoy.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(!render().text.contains(&claimed));
+    }
+
+    #[test]
+    fn broken_ancestor_chain_does_not_use_partial_guidance() {
+        let f = Fixture::new();
+        let parent = project_instructions(&f.workspace.join(".agents/projects/portfolio"));
+        set_area(&f, "logical-name", Some(&f.project), Some("portfolio"));
+        for invalid_parent in ["missing", "logical-name"] {
+            set_area(&f, "portfolio", None, Some(invalid_parent));
+            let prompt = f.prompt(&f.project, "assistant", RoleGuidance::File);
+            assert!(!prompt.text.contains(parent.to_str().unwrap()));
+            assert!(
+                prompt
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("ancestor guidance unavailable"))
+            );
+        }
+    }
+
+    #[test]
+    fn unbound_cwd_cannot_supply_virtual_ancestor_guidance() {
+        let f = Fixture::new();
+        f.bind(&[]);
+        let foreign = f.home.path().join("foreign");
+        std::fs::create_dir_all(foreign.join("Notes")).unwrap();
+        let spoofed = project_instructions(&foreign.join(".agents/projects/portfolio"));
+        set_area(&f, "portfolio", None, None);
+        set_area(&f, "logical-name", None, Some("portfolio"));
+        let prompt = f.prompt(&foreign, "assistant", RoleGuidance::File);
+        assert!(!prompt.text.contains(spoofed.to_str().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_files_and_virtual_roots_cannot_escape() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        let outside = project_instructions(&f.home.path().join("elsewhere"));
+        let parent = f.workspace.join(".agents/projects/portfolio");
+        std::fs::create_dir_all(&parent).unwrap();
+        set_area(&f, "logical-name", Some(&f.project), Some("portfolio"));
+        set_area(&f, "portfolio", None, None);
+
+        symlink(&outside, parent.join("AGENTS.md")).unwrap();
+        let prompt = f.prompt(&f.project, "assistant", RoleGuidance::File);
+        assert!(!prompt.text.contains(outside.to_str().unwrap()));
+        assert!(
+            !prompt
+                .text
+                .contains(parent.join("AGENTS.md").to_str().unwrap())
+        );
+
+        std::fs::remove_file(parent.join("AGENTS.md")).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        symlink(outside.parent().unwrap(), &parent).unwrap();
+        let prompt = f.prompt(&f.project, "assistant", RoleGuidance::File);
+        assert!(!prompt.text.contains(outside.to_str().unwrap()));
     }
 
     #[test]

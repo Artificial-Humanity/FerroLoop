@@ -9773,14 +9773,19 @@ fn build_reforge_prompt_with_hydrate(
             .open_store()
             .map_err(|e| LifecycleError::Store(e.to_string()))?;
         let authority = read_reforge_authority(&*store, persona)?;
-        // Recast and catalog roles require current local guidance. Other roles need
-        // only authority checks before trying the external helper.
-        authority
-            .filter(|authority| authority.current_guidance_required)
-            .map(|authority| snapshot_reforge_prompt(&*store, authority))
+        // Recast, catalog roles, and linked projects can need guidance the helper
+        // cannot supply. Keep the helper as the first choice for flat projects.
+        authority.and_then(|authority| {
+            let ancestors = crate::hydration::ancestor_areas(&*store, &authority.agent.project);
+            let linked = ancestors.as_ref().is_ok_and(|areas| !areas.is_empty());
+            (authority.current_guidance_required || linked)
+                .then(|| snapshot_reforge_prompt(&*store, authority, ancestors))
+        })
     };
-    if let Some(snapshot) = snapshot {
-        return Ok(contextual_reforge_prompt(state, snapshot));
+    if let Some(snapshot) = snapshot
+        && let Some(prompt) = contextual_reforge_prompt(state, snapshot, true)
+    {
+        return Ok(prompt);
     }
     if let Some(prompt) = hydrate()
         && !prompt.trim().is_empty()
@@ -9796,10 +9801,11 @@ fn build_reforge_prompt_with_hydrate(
         let authority = read_reforge_authority(&*store, persona)?.ok_or_else(|| {
             LifecycleError::NotFound(format!("no agent record for reforge of `{persona}`"))
         })?;
-        snapshot_reforge_prompt(&*store, authority)
+        let ancestors = crate::hydration::ancestor_areas(&*store, &authority.agent.project);
+        snapshot_reforge_prompt(&*store, authority, ancestors)
     };
     // Both the external helper and filesystem rendering run outside the store lock.
-    Ok(contextual_reforge_prompt(state, snapshot))
+    Ok(contextual_reforge_prompt(state, snapshot, false).expect("fallback uses local guidance"))
 }
 
 struct ReforgeAuthority {
@@ -9848,6 +9854,7 @@ fn prepare_reforge_authority<S: fl_core::store::StateStore>(
 struct ReforgePromptSnapshot {
     authority: ReforgeAuthority,
     projects: crate::hydration::ProjectRoots,
+    ancestors: crate::hydration::AncestorAreas,
     hosted: Option<lifecycle::HostedSessionRecord>,
     warnings: Vec<String>,
 }
@@ -9861,9 +9868,10 @@ thread_local! {
 fn snapshot_reforge_prompt<S: fl_core::store::StateStore + fl_core::store::Catalog>(
     store: &S,
     authority: ReforgeAuthority,
+    ancestors: crate::hydration::AncestorAreas,
 ) -> ReforgePromptSnapshot {
     let persona = authority.agent.name_key.clone();
-    snapshot_reforge_context(store, authority, || {
+    snapshot_reforge_context(store, authority, ancestors, || {
         lifecycle::find_hosted_session(store, &[&persona])
     })
 }
@@ -9871,6 +9879,7 @@ fn snapshot_reforge_prompt<S: fl_core::store::StateStore + fl_core::store::Catal
 fn snapshot_reforge_context<S: fl_core::store::Catalog>(
     store: &S,
     authority: ReforgeAuthority,
+    ancestors: crate::hydration::AncestorAreas,
     hosted: impl FnOnce() -> Result<Option<lifecycle::HostedSessionRecord>, LifecycleError>,
 ) -> ReforgePromptSnapshot {
     #[cfg(test)]
@@ -9887,17 +9896,26 @@ fn snapshot_reforge_context<S: fl_core::store::Catalog>(
     ReforgePromptSnapshot {
         authority,
         projects: crate::hydration::project_roots(store),
+        ancestors,
         hosted,
         warnings,
     }
 }
 
-fn contextual_reforge_prompt(state: &HubState, snapshot: ReforgePromptSnapshot) -> String {
+fn contextual_reforge_prompt(
+    state: &HubState,
+    snapshot: ReforgePromptSnapshot,
+    only_required: bool,
+) -> Option<String> {
     let ReforgePromptSnapshot {
-        authority: ReforgeAuthority {
-            agent, guidance, ..
-        },
+        authority:
+            ReforgeAuthority {
+                agent,
+                guidance,
+                current_guidance_required,
+            },
         projects,
+        ancestors,
         hosted,
         warnings,
     } = snapshot;
@@ -9908,13 +9926,17 @@ fn contextual_reforge_prompt(state: &HubState, snapshot: ReforgePromptSnapshot) 
         .filter(|record| record.hosted)
         .and_then(|record| record.cwd.as_deref())
         .map(Path::new);
-    let context = crate::hydration::Context::resolve_with_catalog(
+    let context = crate::hydration::Context::resolve_with_snapshot(
         projects,
+        ancestors,
         env.home_override,
         workspace.as_deref(),
         cwd,
         &agent.project,
     );
+    if only_required && !current_guidance_required && !context.has_ancestor_instructions() {
+        return None;
+    }
     let mut guidance = guidance.render(context, &agent.display_name, &agent.project);
     guidance.warnings.extend(warnings);
     let session_id = hosted
@@ -9922,7 +9944,7 @@ fn contextual_reforge_prompt(state: &HubState, snapshot: ReforgePromptSnapshot) 
         .map(|record| record.session_id.as_str())
         .unwrap_or(&agent.name_key);
     crate::hydration::log_warnings(&agent.name_key, session_id, &guidance.warnings);
-    guidance.text
+    Some(guidance.text)
 }
 
 pub(crate) fn reforge_role_label(role: &AgentRole) -> String {
@@ -12706,7 +12728,7 @@ mod council_guidance_tests {
             })
             .unwrap();
         let authority = prepare_reforge_authority(&store, agent.clone()).unwrap();
-        let snapshot = snapshot_reforge_context(&store, authority, || {
+        let snapshot = snapshot_reforge_context(&store, authority, Ok(Vec::new()), || {
             Err(LifecycleError::Store("PRIVATE backend details".into()))
         });
         assert!(snapshot.hosted.is_none());
@@ -12721,7 +12743,7 @@ mod council_guidance_tests {
             ..HubServerConfig::default()
         });
         crate::hydration::WARNING_LOG.with_borrow_mut(Vec::clear);
-        let prompt = contextual_reforge_prompt(&state, snapshot);
+        let prompt = contextual_reforge_prompt(&state, snapshot, false).unwrap();
         assert!(prompt.contains("--project ferroloop --role assistant"));
         let logs = crate::hydration::WARNING_LOG.with_borrow(Clone::clone);
         assert!(logs.iter().any(|line| {
@@ -12793,6 +12815,50 @@ mod council_guidance_tests {
             0,
             "successful hydrate must skip optional context reads"
         );
+    }
+
+    #[test]
+    fn hydration_reforge_uses_local_ancestor_guidance_when_available() {
+        use fl_core::agent::AreaRecord;
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("checkout");
+        let parent = root.join(".agents/projects/kaggle");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir_all(root.join("Notes")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let file = parent.join("AGENTS.md");
+        std::fs::write(&file, "private parent contents").unwrap();
+        let state = HubState::new(HubServerConfig {
+            store_path: root.join("store.redb"),
+            repo_root: repo,
+            home_override: Some(root),
+            ..HubServerConfig::default()
+        });
+        register_reforge_agent(&state, "child-project", AgentRole::Assistant);
+        {
+            let store = state.open_store().unwrap();
+            store
+                .upsert_area(
+                    AreaRecord::new("kaggle", None, "portfolio", stamp::now(), "owner").unwrap(),
+                )
+                .unwrap();
+            let mut child = store.get_area("child-project").unwrap().unwrap();
+            child.parent = Some("kaggle".into());
+            store.upsert_area(child).unwrap();
+        }
+        let prompt = build_reforge_prompt_with_hydrate(&state, "ada", || {
+            panic!("the legacy helper cannot supply the current inherited guidance")
+        })
+        .unwrap();
+        assert!(prompt.contains(&format!("Read `{}`.", file.display())));
+        assert!(!prompt.contains("private parent contents"));
+
+        std::fs::remove_file(file).unwrap();
+        let prompt =
+            build_reforge_prompt_with_hydrate(&state, "ada", || Some("EXTERNAL PROMPT".into()))
+                .unwrap();
+        assert_eq!(prompt, "EXTERNAL PROMPT");
     }
 
     #[test]
