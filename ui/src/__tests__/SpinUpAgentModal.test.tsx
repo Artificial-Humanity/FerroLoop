@@ -24,6 +24,7 @@ import { TEST_PROJECTS } from "./fixtures/testAgents";
 import { stubGoldenRuleSets } from "./fixtures/ruleSets";
 import {
   FIRST_LAUNCH_VENDOR,
+  chooseAdvanced,
   goldenCatalogJson,
   goldenModelCatalogJson,
   previewedLaunchVendors,
@@ -126,7 +127,7 @@ describe("SpinUpAgentModal", () => {
         model: "lumen-large",
         // The model's default effort, preselected from the catalog.
         thinking_level: "high",
-        posture: "auto",
+        permission_preset: "ask",
         node_id: "ai-lab-0",
         hosted: true,
       });
@@ -181,7 +182,7 @@ describe("SpinUpAgentModal", () => {
       vendor: FIRST_LAUNCH_VENDOR,
       // The default model's default effort, preselected from the catalog.
       thinking_level: "high",
-      posture: "auto",
+      permission_preset: "ask",
       hosted: true,
     });
     expect("node_id" in onSpinUp.mock.calls[0][0]).toBe(false);
@@ -259,7 +260,7 @@ describe("SpinUpAgentModal", () => {
       role: "assistant",
       vendor: FIRST_LAUNCH_VENDOR,
       thinking_level: "high",
-      posture: "auto",
+      permission_preset: "ask",
       node_id: "worker-mac-1",
       hosted: true,
     });
@@ -650,7 +651,7 @@ describe("SpinUpAgentModal", () => {
           role: "assistant",
           vendor: FIRST_LAUNCH_VENDOR,
           thinking_level: "high",
-          posture: "auto",
+          permission_preset: "ask",
           hosted: true,
         },
       ]);
@@ -820,6 +821,9 @@ describe("SpinUpAgentModal", () => {
       />,
     );
 
+    // The posture is an Advanced control (#635 slice E): the catalog's presets come first.
+    await waitForSpinUpCatalog();
+    chooseAdvanced();
     const postureSelect = screen.getByTestId(
       "spin-up-posture-select",
     ) as HTMLSelectElement;
@@ -856,19 +860,28 @@ describe("SpinUpAgentModal", () => {
       />,
     );
 
-    const reopenedPostureSelect = screen.getByTestId(
-      "spin-up-posture-select",
-    ) as HTMLSelectElement;
-    expect(reopenedPostureSelect.value).toBe("auto");
+    // Reopening starts at the catalog's default preset again, and Advanced at posture auto.
+    await waitForSpinUpCatalog();
+    expect(screen.getByTestId("spin-up-preset-option-ask")).toBeChecked();
+    expect(screen.queryByTestId("spin-up-posture-select")).toBeNull();
+    chooseAdvanced();
+    expect(
+      (screen.getByTestId("spin-up-posture-select") as HTMLSelectElement).value,
+    ).toBe("auto");
 
     // Surface server error when unsupported vendor+posture is rejected
     fireEvent.change(screen.getByTestId("spin-up-persona-input"), {
       target: { value: "felix" },
     });
-    await waitForSpinUpCatalog();
     fireEvent.change(screen.getByTestId("spin-up-vendor-select"), {
       target: { value: "codex" },
     });
+    // Another vendor starts at its own default preset: Advanced is chosen again.
+    await waitForSpinUpCatalog();
+    chooseAdvanced();
+    const reopenedPostureSelect = screen.getByTestId(
+      "spin-up-posture-select",
+    ) as HTMLSelectElement;
     fireEvent.change(reopenedPostureSelect, {
       target: { value: "accept-edits" },
     });

@@ -110,7 +110,13 @@ and Muse when the plan needs a writable sandbox or profile, until the policy ack
 Every preset uses `sandbox: vendor-default`. `Preset::policy()` builds each one, and it is the
 only definition of the rule sets: FerroDeck keeps no copy.
 
-`GET /api/v1/permissions/rule-sets` serves them, derived from `Preset::policy()`. Any
+These rule-set presets are not the vendor catalog's permission presets (`permission_presets`
+of `GET /api/v1/vendors/{id}/catalog`), which the spin-up dialog offers. Two ids are the same
+and mean different things: the rule set `workspace` above (posture `ask`, web denied) is a
+choice of FerroDeck's Advanced controls, and the catalog preset `workspace` ("Work in the
+project") is posture `auto` with the rule set `workspace-web` (web allowed).
+
+`GET /api/v1/permissions/rule-sets` serves the rule sets, derived from `Preset::policy()`. Any
 authenticated caller may read it, as for `GET /api/v1/vendors`.
 
 ```json
@@ -129,11 +135,12 @@ authenticated caller may read it, as for `GET /api/v1/vendors`.
   The posture and sandbox are not served: a launch takes them from the catalog preset or the
   request.
 
-FerroDeck's spin-up and agent settings rule controls read this endpoint. While it loads, after
-it fails, when its answer is malformed, or when it does not serve the selected preset,
-FerroDeck has no rule sets: the controls are disabled and a spin-up sends the posture alone,
-never a policy. Neither the spin-up nor the agent settings then offer the `bypass` posture: the
-Hub checks Owner authority on a bypass policy, not on the plain posture (#684).
+FerroDeck's spin-up Advanced controls and agent settings rule controls read this endpoint.
+While it loads, after it fails, when its answer is malformed, or when it does not serve the
+selected preset, FerroDeck has no rule sets: the controls are disabled and a spin-up sends the
+posture alone, never a policy. Neither the spin-up nor the agent settings then offer the
+`bypass` posture: the Hub checks Owner authority on a bypass policy, not on the plain posture
+(#684).
 
 FerroDeck reads the answer as untrusted input (`ui/src/api/ruleSets.ts`). It rejects the whole
 answer, and so has no rule sets, when:
@@ -358,6 +365,70 @@ the preset's or policy's posture. An unknown field is a 400, so a misspelled
 `permision_preset` does not launch with the posture alone. FerroDeck's `worktree_policy`,
 `allocated_port` and `allocated_vite_port` are accepted and not applied yet (#682).
 
+### The spin-up dialog
+
+FerroDeck's spin-up dialog shows the chosen vendor's catalog presets (`permission_presets` of
+`GET /api/v1/vendors/{id}/catalog`) as a radio group, in catalog order, with each preset's
+label and description, and an "Advanced…" choice after them. The dialog does not know preset
+ids; it shows what the catalog lists.
+
+* The catalog's default preset is chosen when the dialog opens and when the vendor changes;
+  without a default, the first preset. A preset that needs confirmation is never chosen by
+  default. The dialog does not remember a preset between opens. A choice belongs to one vendor:
+  when a refresh of the catalog no longer lists the chosen preset, or a refresh of the vendor
+  list drops the chosen vendor, the dialog goes back to the default preset of the vendor it
+  shows.
+* A preset sends `permission_preset: <id>` and no `posture` and no `permission_policy`: the Hub
+  uses the preset's posture. Its receipt is the catalog description and the preset's posture,
+  sandbox and rules; the dialog compiles no preview for a preset. The adapter writes the
+  description. For the `auto` preset ("Work in the project") it derives the description from
+  the compiled plan: it claims changes and web use only where the plan grants them exactly, and
+  it says when commands can reach any host. The other presets have a fixed text, to which the
+  adapter adds notes from the compiled plan (for example a default that the vendor cannot
+  enforce).
+* A preset that needs confirmation shows a confirm step (for full access: "Full access: no
+  limits. The agent can change any file and run any command."). Until the user ticks it, the
+  dialog cannot spin up. Unticking it or loading a new catalog clears the confirmation, even if
+  the preset ID stays the same. With it ticked, the dialog also sends
+  `confirm_permission_preset: true`, which only the Owner may send. A preset needs
+  confirmation when its catalog entry has `requires_confirmation`, and also when its posture is
+  `bypass` or its sandbox is `off`, whatever the flag says: the dialog does not trust a catalog
+  that leaves the flag off them.
+* "Advanced…" shows the posture, sandbox, rule set and capability controls and the compiled
+  preview. It sends `posture`, and `permission_policy` once the user changes a control, as
+  before presets, and no `permission_preset`. A return to a preset drops them from the request.
+* Advanced only: when the catalog has no preset, or every preset needs confirmation, the dialog
+  shows only the Advanced controls. An empty list is legitimate: a vendor can offer no preset,
+  and when every preset of a vendor would need confirmation, the Hub serves an empty list. The
+  dialog also applies the rule to a list where every preset needs confirmation, in case a Hub
+  serves one.
+* FerroDeck reads a list with two presets of one id as empty (fail closed), so the dialog shows
+  only the Advanced controls for that vendor: a preset is sent by id, and FerroDeck cannot tell
+  which of the two the Hub would launch.
+* While the catalog loads, or after it fails, the presets area shows that state, no preset is
+  chosen, and the dialog cannot spin up.
+
+What a spin-up from the untouched dialog does: it sends the catalog's default preset, which for
+every vendor today is `workspace` ("Work in the project": posture `auto`, rule set
+`workspace-web`, so the web is allowed). Before presets, the untouched dialog sent posture
+`auto` alone. The preset changes the launch per vendor:
+
+* Claude: `--settings` with allow rules for edits and reads in the project, `WebFetch` and
+  `WebSearch`, and deny rules for edits of `.claude/**`, `.claude/settings*.json`, `.git/**`
+  and `.mcp.json`. Grok gets the matching `--allow` and `--deny` flags.
+* Codex: `--search` and the workspace-write sandbox with `network_access = true`. A local
+  launch passes an empty `writable_roots` list, and commands can reach any host. A hosted launch
+  passes no `writable_roots` override. The shared app-server sets the extra writable roots, and
+  whether it applies the network override is unproven. The preset also acknowledges that Codex
+  cannot block writes to `.git`.
+* Muse: posture `on-request` with its judge as before, but no `--disable-sandbox` (the sandbox
+  stays on) and `--sandbox-network enabled`. Its description says that commands can reach any
+  host.
+* Antigravity: `allowNonWorkspaceAccess false`.
+
+The hosted record of each such agent stores the resolved permission (`launch_permission`, see
+below).
+
 Only the Owner may choose a permission past the catalog's unconfirmed presets. Any other caller
 gets a 403, as for a chosen `context_window`, when the request has
 `confirm_permission_preset: true`, a preset whose catalog entry has `requires_confirmation`, a
@@ -365,17 +436,17 @@ gets a 403, as for a chosen `context_window`, when the request has
 or a plain `posture: bypass` with no preset or policy (#684). A Peer keeps every other catalog
 preset (including a Codex or Muse workspace preset that acknowledges unenforced defaults in its
 catalog entry), any other policy and any other plain posture. A remodel or balance switch takes
-no permission from its request: it compiles the stored one. Remodel is Owner-only; a balance
+no permission from its request: it uses the stored one. Remodel is Owner-only; a balance
 switch, which a Peer may run with an Owner warrant, is not refused for an agent whose stored
-permission is `bypass`. The Hub compiles the permission with its auto-approval setting
-for the vendor; a refusal is a 400 with the compiler's reason, before anything starts. The hosted
-record stores the resolved permission (`launch_permission`) whenever the request named a preset
-or policy, even one that resolves to a posture alone (the `ask` preset), so a remodel or balance
-switch that omits the posture keeps it. It is absent for a request with a posture alone, and in
-older records, which launch with their `posture`. A preset is stored as what it resolved to, so
+permission is `bypass`. The Hub uses the vendor's auto-approval setting when the preset or
+policy leaves the reviewer unspecified. A refusal is a 400 with the compiler's reason, before
+anything starts. The hosted record stores the resolved permission (`launch_permission`) whenever
+the request named a preset or policy, even one that resolves to a posture alone (the `ask` preset).
+A remodel or balance switch that omits the posture keeps it. The field is absent for requests
+with a posture alone and for older records, which launch with their `posture`. A preset is stored as what it resolved to, so
 a later catalog change does not change a running agent. Restart, respawn, Claude `--resume` and
-remodel compile the stored permission; a remodel compiles it for the new vendor and fails, before
-the old session stops, when that vendor refuses it. A remodel `posture` may only repeat it.
+a remodel to the same vendor compile the stored permission; a remodel to another vendor follows
+the preset by id or compiles the policy (see below). A remodel `posture` may only repeat it.
 
 The Hub compiles once and hands the arguments to the launch tier (`permission_args`), which puts
 them where its permission flags go and adds none of its own: no posture flag, and no Muse
@@ -384,14 +455,70 @@ compiles that posture as before (Muse `auto` still turns its sandbox off). For C
 update settings (`env.DISABLE_AUTOUPDATER`) merge into the permission's one `--settings`; a value
 that disagrees with them is a 400.
 
+### Remodel and balance switch to another vendor
+
+A preset follows the agent by its id. The record also stores the id of the catalog preset that
+the agent was spun up with (`permission_preset`). A remodel or balance switch to another vendor
+resolves the same id from the target vendor's catalog (the Hub's cached catalog answer, else the
+built-in one, as at spin-up) and launches with that preset. The target's own tailoring applies:
+a Claude or Grok agent spun up with `workspace` moves to Codex, Muse or Antigravity with that
+vendor's `workspace`, which acknowledges the protected-path deny that the vendor cannot enforce.
+The new record keeps the id and stores the target's resolved preset.
+
+When the target vendor's catalog has no preset with that id (for example `ask` on Codex), the
+remodel is refused (400) with an error that names the id and the target vendor, before the old
+session stops. The Hub never selects a different preset. A balance plan skips that switch
+(`not_remodelable`).
+
+A preset that needs confirmation on the target (`full-access`) follows only when the target
+preset defines the permission that the Owner confirmed at spin-up. When the Owner confirms a
+preset that needs confirmation, the record stores `permission_preset_confirmed: true` and the
+confirmed preset's definition (`confirmed_permission`: its `posture`, `sandbox`, `rules`,
+`unenforced_defaults` and any explicit reviewer). The same id can define a different permission
+on another vendor or in a later catalog. When the target preset's
+definition is not equal to the stored one, the remodel is refused (400) before the old session
+stops, with an error that names the id and the target vendor and says that its permissions
+differ from what the Owner confirmed. The built-in `full-access` (posture `bypass`, sandbox off,
+the vendor's default rules, unenforced defaults refused) is the same on every vendor, so it
+follows. Every move carries the definition from the original spin-up unchanged, so each move of
+a chain is compared with what the Owner confirmed, not with the previous vendor's preset.
+
+Only the Owner can send `confirm_permission_preset`, so a balance switch by a Peer with a
+warrant cannot get a permission that needs confirmation unless the Owner confirmed it for that
+agent. When the target preset needs confirmation and the spin-up did not confirm it, the
+remodel is refused (400) for every caller, also the Owner. A record that has
+`permission_preset_confirmed: true` but no `confirmed_permission` (written before that field)
+is refused in the same way, and the error says that the confirmation cannot be compared. A
+target preset that needs no confirmation follows without a stored confirmation. Following a
+preset never confirms it.
+
+A record without a preset id keeps the earlier behaviour: the remodel compiles the stored
+permission for the new vendor, and fails before the old session stops when that vendor refuses
+it. Such a record is one spun up with a `permission_policy`, with a posture alone, or by a Hub
+older than this field. A posture change after spin-up also removes the preset id, because the
+permission is then not the preset's permission.
+
 ### Rolling the Hub back
 
 A Hub older than this launch support ignores the hosted record's `launch_permission` field. It
 relaunches each agent (restart, crash respawn, Claude `--resume`, remodel) from the record's
 `posture` alone: the preset's or policy's rules and sandbox choice are dropped, and a Muse
-workspace preset relaunches with the legacy `--disable-sandbox` of posture `auto`. Before you
-roll the Hub back, stop or respawn with a posture alone every agent that was spun up with a
-`permission_preset` or `permission_policy` (its record shows `launch_permission`).
+workspace preset relaunches with the legacy `--disable-sandbox` of posture `auto` (its sandbox
+goes off).
+
+The spin-up dialog sends a preset by default, so this applies to essentially every agent spun
+up from the dialog since presets came to it, not only to agents for which someone chose a
+permission. Before you roll the Hub back, stop every agent that was spun up with a
+`permission_preset` or `permission_policy` (its record shows `launch_permission`), or respawn it
+with a posture alone.
+
+A Hub older than the preset id ignores `permission_preset`, `permission_preset_confirmed` and
+`confirmed_permission`. It compiles the stored permission on a remodel to another vendor, so a
+remodel of a `workspace` agent to Codex, Muse or Antigravity is refused again. When it writes a
+session record again (for example on a restart, a respawn or a posture change), it drops the
+preset id and the confirmation from that record. After you upgrade the Hub again, those records
+have no preset id, so a remodel uses the earlier behaviour with the stored resolved permission
+(see above). Records that the older Hub did not write again keep the preset id.
 
 ## What this does not do
 

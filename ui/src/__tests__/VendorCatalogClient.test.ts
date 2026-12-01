@@ -393,6 +393,23 @@ describe("vendor endpoints: permission presets from a newer Hub", () => {
     expect(parsed.permission_presets).toEqual([open]);
     expect(parsed.permission_presets.some((p) => p.is_default)).toBe(false);
   });
+
+  it("drops every preset of a list with a duplicate id (fail closed)", () => {
+    const golden = JSON.parse(GOLDEN_CATALOG);
+    const [ask, open] = golden.permission_presets;
+    const read = (presets: unknown[]) =>
+      parseVendorCatalogResponse(catalogWith({ permission_presets: presets })).permission_presets;
+    // Two entries with one id: FerroDeck cannot tell which one the Hub launches.
+    expect(read([ask, open, { ...open, id: "ask", label: "Other ask" }])).toEqual([]);
+    // Also when one of the two is a preset FerroDeck would leave out.
+    expect(read([ask, { ...ask, posture: "yolo" }])).toEqual([]);
+    // The rest of the catalog is kept.
+    const parsed = parseVendorCatalogResponse(catalogWith({ permission_presets: [ask, ask] }));
+    expect(parsed.models.map((m) => m.id)).toEqual(["lumen-large"]);
+    expect(parsed.permission_modes.length).toBe(2);
+    // Distinct ids are kept.
+    expect(read([ask, open]).map((p) => p.id)).toEqual(["ask", "open"]);
+  });
 });
 
 describe("vendor ids: the Hub's canonical form", () => {

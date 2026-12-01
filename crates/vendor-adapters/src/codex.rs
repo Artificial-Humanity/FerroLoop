@@ -2561,6 +2561,8 @@ mod tests {
                 "on-request",
                 "-s",
                 "workspace-write",
+                "-c",
+                r#"approvals_reviewer="user""#,
                 "--remote",
                 "unix://",
                 "--model",

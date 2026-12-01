@@ -39,7 +39,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fl_core::permissions::Vendor;
+use fl_core::permissions::{AutoApproval, Posture, ReceiptSubject, SandboxChoice, Vendor};
 use fl_core::vendor_adapter::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, ColourToken, MAX_JSON_SAFE_INTEGER,
     ModelOption, Provenance, VendorAdapterError, VendorCatalog,
@@ -47,7 +47,8 @@ use fl_core::vendor_adapter::{
 use serde_json::Value;
 
 use crate::catalog_common::{
-    ReportSource, cache_provenance, log_parse_report, permission_modes_for, read_cache_file,
+    HOSTED_CODEX_ROOTS_SENTENCE, ReportSource, TailoredPreset, VENDOR_DECIDES_REST_NOTE,
+    cache_provenance, log_parse_report, permission_modes_for, presets_for, read_cache_file,
 };
 use crate::catalog_parse::{
     ModelList, ParseError, ParseReport, ParsedCatalog, SkipReason, SkippedRow, context_window,
@@ -75,7 +76,7 @@ const CODEX_BUILT_IN_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 /// The Codex [`Catalog`]: models and efforts from the CLI's model cache, else built in.
 ///
 /// Permission postures and presets are always built in ([`permission_modes_for`]: Codex has no
-/// `ask`; `crate::catalog_common::default_presets`). The
+/// `ask`; [`presets_for`] with [`CODEX_TAILORED_PRESETS`]). The
 /// cache answer has no maximum age, as for Grok: the CLI rewrites the file when it refreshes its
 /// list, so the file's age says nothing about whether the list is current.
 /// [`Catalog::reads_vendor_files`] is `true`, so the Hub reads the cache again about every 30 s.
@@ -153,12 +154,68 @@ impl Catalog for CodexCatalogAdapter {
     }
 }
 
+const CODEX_APPROVAL_NOTES: &[&str] = &[
+    HOSTED_CODEX_ROOTS_SENTENCE,
+    "Codex settings govern MCP approvals.",
+    VENDOR_DECIDES_REST_NOTE,
+];
+
+/// Codex's workspace approval modes, including the original reviewer-inheriting preset. The
+/// pinned choices share a workspace sandbox and differ in who reviews eligible requests.
+/// None pins network access, writable roots or command rules.
+pub(crate) const CODEX_TAILORED_PRESETS: [TailoredPreset; 3] = [
+    TailoredPreset {
+        id: "codex-accept-edits",
+        label: "Use Codex approval settings",
+        description: "Edits files and runs commands in the workspace sandbox. The reviewer follows \
+                      Codex settings.",
+        notes: CODEX_APPROVAL_NOTES,
+        posture: Posture::AcceptEdits,
+        sandbox: SandboxChoice::VendorDefault,
+        auto_approval: None,
+        describes: &[
+            (ReceiptSubject::Posture, &["-a", "on-request"]),
+            (ReceiptSubject::Sandbox, &["-s", "workspace-write"]),
+        ],
+    },
+    TailoredPreset {
+        id: "codex-ask-for-approval",
+        label: "Ask for approval",
+        description: "Uses the workspace sandbox and asks you to review eligible approval requests.",
+        notes: CODEX_APPROVAL_NOTES,
+        posture: Posture::Auto,
+        sandbox: SandboxChoice::VendorDefault,
+        auto_approval: Some(AutoApproval::AskHuman),
+        describes: &[
+            (
+                ReceiptSubject::ApprovalReviewer,
+                &["-c", r#"approvals_reviewer="user""#],
+            ),
+            (ReceiptSubject::Sandbox, &["-s", "workspace-write"]),
+        ],
+    },
+    TailoredPreset {
+        id: "codex-approve-for-me",
+        label: "Approve for me",
+        description: "Uses the workspace sandbox and sends eligible approval requests to Codex's \
+                      automatic reviewer.",
+        notes: CODEX_APPROVAL_NOTES,
+        posture: Posture::Auto,
+        sandbox: SandboxChoice::VendorDefault,
+        auto_approval: Some(AutoApproval::VendorReviewer),
+        describes: &[
+            (ReceiptSubject::Posture, &["--approve-for-me"]),
+            (ReceiptSubject::Sandbox, &["--approve-for-me"]),
+        ],
+    },
+];
+
 fn codex_catalog(models: Vec<ModelOption>, models_source: Provenance) -> VendorCatalog {
     VendorCatalog {
         models,
         models_source,
         permission_modes: permission_modes_for(Vendor::Codex),
-        permission_presets: crate::catalog_common::default_presets(Vendor::Codex),
+        permission_presets: presets_for(Vendor::Codex, &CODEX_TAILORED_PRESETS),
         permission_source: Provenance::built_in(),
     }
 }

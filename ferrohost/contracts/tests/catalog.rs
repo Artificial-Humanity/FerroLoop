@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ferrohost_contracts::{
-    Adapter, AdapterDescriptor, Catalog, CatalogContext, CatalogError, CatalogRegistry,
-    CatalogSource, ColourToken, EffortOption, MAX_DESCRIPTION_BYTES, MAX_EFFORTS_PER_MODEL,
-    MAX_ID_BYTES, MAX_JSON_SAFE_INTEGER, MAX_LABEL_BYTES, MAX_MODELS, MAX_PERMISSION_PRESETS,
-    MAX_SELECTABLE_WINDOWS, ModelOption, PermissionModeOption, PermissionPreset, Posture,
-    Provenance, RulePreset, SandboxChoice, UnenforcedDefaults, VendorAdapterError, VendorCatalog,
+    Adapter, AdapterDescriptor, AutoApproval, Catalog, CatalogContext, CatalogError,
+    CatalogRegistry, CatalogSource, ColourToken, EffortOption, MAX_DESCRIPTION_BYTES,
+    MAX_EFFORTS_PER_MODEL, MAX_ID_BYTES, MAX_JSON_SAFE_INTEGER, MAX_LABEL_BYTES, MAX_MODELS,
+    MAX_PERMISSION_PRESETS, MAX_SELECTABLE_WINDOWS, ModelOption, PermissionModeOption,
+    PermissionPreset, Posture, Provenance, RulePreset, SandboxChoice, UnenforcedDefaults,
+    VendorAdapterError, VendorCatalog,
 };
 
 /// A made-up vendor that only has a built-in catalog.
@@ -110,6 +111,7 @@ fn preset(id: &str, posture: Posture) -> PermissionPreset {
         description: None,
         posture,
         sandbox: SandboxChoice::VendorDefault,
+        auto_approval: None,
         rules: None,
         unenforced_defaults: UnenforcedDefaults::Refuse,
         requires_confirmation: false,
@@ -161,6 +163,7 @@ fn catalog() -> VendorCatalog {
                 description: Some("Asks first.".into()),
                 posture: Posture::Ask,
                 sandbox: SandboxChoice::VendorDefault,
+                auto_approval: None,
                 rules: Some(RulePreset::ReadOnly),
                 unenforced_defaults: UnenforcedDefaults::Acknowledge,
                 requires_confirmation: false,
@@ -172,6 +175,7 @@ fn catalog() -> VendorCatalog {
                 description: None,
                 posture: Posture::AcceptEdits,
                 sandbox: SandboxChoice::Off,
+                auto_approval: None,
                 rules: None,
                 unenforced_defaults: UnenforcedDefaults::Refuse,
                 requires_confirmation: true,
@@ -325,6 +329,20 @@ fn vendor_catalog_json_is_stable() {
     assert_eq!(
         serde_json::from_str::<VendorCatalog>(CATALOG_JSON).unwrap(),
         value
+    );
+}
+
+#[test]
+fn explicit_preset_reviewer_is_serialized() {
+    let pinned = PermissionPreset {
+        auto_approval: Some(AutoApproval::AskHuman),
+        ..preset("review", Posture::Auto)
+    };
+    let json = serde_json::to_value(&pinned).unwrap();
+    assert_eq!(json["auto_approval"], "ask-human");
+    assert_eq!(
+        serde_json::from_value::<PermissionPreset>(json).unwrap(),
+        pinned
     );
 }
 
