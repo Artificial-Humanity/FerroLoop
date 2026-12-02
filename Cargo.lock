@@ -396,7 +396,6 @@ version = "0.1.0"
 dependencies = [
  "semver",
  "serde",
- "serde_json",
  "thiserror",
 ]
 
@@ -538,7 +537,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "vt100",
  "windows-sys 0.61.2",
@@ -555,7 +553,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
  "thiserror",
  "tokio",
  "windows-sys 0.61.2",

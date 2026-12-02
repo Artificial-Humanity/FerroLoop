@@ -141,6 +141,25 @@ fn fl_arch_init_show_check_and_likec4_export_end_to_end() {
     );
     assert_eq!(repo_check["violations"].as_array().unwrap().len(), 0);
 
+    let repo_scan = fl_hub::scan_workspace_for_arch(repo_root).unwrap();
+    for path in [
+        "submodules/FerroHost/host/Cargo.toml",
+        "submodules/FerroHost/proto/Cargo.toml",
+        "submodules/FerroHost/contracts/Cargo.toml",
+        "submodules/FerroHost/build/stamp.rs",
+    ] {
+        assert!(
+            repo_scan.repo_files.iter().any(|file| file == path),
+            "{path}"
+        );
+    }
+    assert!(
+        !repo_scan
+            .repo_files
+            .iter()
+            .any(|file| file == "submodules/FerroHost/.git")
+    );
+
     let repo_show = run_json({
         let mut c = env.fl_in(repo_root);
         c.args(["arch", "show", "--json"]);

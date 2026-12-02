@@ -9,5 +9,5 @@ fn main() {
     // flag and are what cargo reruns the script for (with `HEAD`). Cargo rebuilds the package
     // and its dependants whenever the script reruns, so the list is exactly the closure, no
     // wider; `crates/core/tests/build_stamp.rs` checks it against the `Cargo.toml` files.
-    stamp::emit(&[".", "../../ferrohost/contracts", "../core"]);
+    stamp::emit(&[".", "../../submodules/FerroHost/contracts", "../core"]);
 }

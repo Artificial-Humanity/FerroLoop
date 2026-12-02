@@ -1,8 +1,12 @@
 [workspace]
-members = ["crates/core", "crates/store", "crates/exec", "crates/cli", "crates/github", "crates/mcp", "crates/wire", "crates/hub", "crates/gate", "crates/watch", "crates/install", "crates/browse", "crates/host-proto", "crates/host", "crates/vendor-adapters", "ferrohost/contracts"]
-# Standalone repositories mounted as git submodules; optional, never built from here.
-exclude = ["submodules"]
+members = ["crates/core", "crates/store", "crates/exec", "crates/cli", "crates/github", "crates/mcp", "crates/wire", "crates/hub", "crates/gate", "crates/watch", "crates/install", "crates/browse", "crates/vendor-adapters"]
+# Optional submodules are excluded from the workspace and architecture scan.
+# FerroHost has its own workspace and supplies the required path dependencies.
+exclude = ["submodules/FerroDeck", "submodules/FerroGate", "submodules/FerroHost", "submodules/FerroState", "submodules/FerroStore", "submodules/FerroTrack", "submodules/FerroWire"]
 resolver = "3"
+
+[workspace.metadata.ferroloop.architecture]
+include = ["submodules/FerroHost"]
 
 [workspace.package]
 edition = "2024"

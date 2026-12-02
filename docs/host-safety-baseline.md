@@ -21,8 +21,8 @@ Polling uses finite deadlines.
 | ReliablePipe, held replay cursor | Backpressures the producer while replay retains its obligations | Stall observed before producer completion, release and ACK recover every numbered record without gaps, fresh final capture and cleanup |
 | Sinkless internal pump | Capture retains the newest bytes within its cap | Module tests exercise over 8 MiB through the actual Unix pump; direct capture tests also cover oversized writes and repeated overflow |
 
-Subprocess tests live in `crates/host/tests/host_ipc.rs` and
-`crates/host/tests/reliable_events.rs`. They assert the Legacy backlog stays at
+Subprocess tests live in `submodules/FerroHost/host/tests/host_ipc.rs` and
+`submodules/FerroHost/host/tests/reliable_events.rs`. They assert the Legacy backlog stays at
 most 4,096 events and 8 MiB charged bytes. Reliable unattended replay checks at
 most 4,096 retained DATA records and 8 MiB payload; internal journal and slice
 budget tests cover charged allocation accounting. On Linux the flood scenarios

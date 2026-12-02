@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fail closed when a source snapshot would silently omit new inputs."""
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -8,6 +10,7 @@ import tempfile
 SOURCE_ROOTS = ('crates/', 'ferrohost/', 'scripts/', 'tests/', 'src/', 'benches/', 'examples/', 'ui/', 'contrib/', 'docs/')
 BUILD_INPUTS = {'Cargo.toml', 'Cargo.lock', 'build.rs', '.cargo/config', '.cargo/config.toml'}
 RUNTIME_DIRS = {'target', 'node_modules', 'dist', '.vite', '.git', '.fl', '.cache', '.codex', '.venv'}
+FERROHOST = 'submodules/FerroHost'
 
 def git_files(root, *args):
     raw = subprocess.check_output(['git', '-C', root, 'ls-files', '-z', *args])
@@ -31,6 +34,81 @@ def missing_inputs(root):
         and (p in BUILD_INPUTS or p.startswith(SOURCE_ROOTS))]
     return sorted(set(untracked + relevant_ignored))
 
+def source_path(raw):
+    name = os.fsdecode(raw)
+    if any(part in ('', '.', '..', '.git', 'target') for part in name.split('/')):
+        raise RuntimeError('unsafe tracked source path: ' + name)
+    return name
+
+def copy_ferrohost(root, destination, oid):
+    child = os.path.join(root, FERROHOST)
+    if os.path.realpath(child) != child or not os.path.isdir(child):
+        raise RuntimeError('initialize the pinned checkout: git submodule update --init -- ' + FERROHOST)
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    env.update(GIT_NO_REPLACE_OBJECTS='1', GIT_NO_LAZY_FETCH='1',
+               GIT_ALLOW_PROTOCOL='', GIT_OPTIONAL_LOCKS='0',
+               GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', child, *args], env=env)
+
+    if os.fsdecode(git('rev-parse', '--show-toplevel').rstrip(b'\n')) != child:
+        raise RuntimeError('initialize the pinned checkout: git submodule update --init -- ' + FERROHOST)
+    try:
+        object_type = git('cat-file', '-t', oid).rstrip()
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError('FerroHost checkout is missing pinned commit ' + oid) from error
+    if object_type != b'commit':
+        raise RuntimeError('FerroHost gitlink does not name a commit')
+    entries = git('ls-tree', '-r', '-z', oid).split(b'\0')
+    for entry in filter(None, entries):
+        metadata, raw = entry.split(b'\t', 1)
+        mode, kind, blob = metadata.split()
+        path = os.path.join(destination, source_path(raw))
+        if kind != b'blob':
+            raise RuntimeError('unexpected gitlink in FerroHost source: ' + path)
+        if mode not in (b'100644', b'100755', b'120000'):
+            raise RuntimeError('unsupported FerroHost source mode: ' + os.fsdecode(mode))
+        data = git('cat-file', 'blob', os.fsdecode(blob))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if mode == b'120000':
+            os.symlink(os.fsdecode(data), path)
+        else:
+            with open(path, 'xb') as output:
+                output.write(data)
+            if mode == b'100755':
+                os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+
+def copy_snapshot(root, destination):
+    raw = subprocess.check_output(['git', '-C', root, 'ls-files', '--stage', '-z'])
+    for record in filter(None, raw.split(b'\0')):
+        metadata, raw_path = record.split(b'\t', 1)
+        mode, oid, stage = metadata.split()
+        if stage != b'0':
+            raise RuntimeError('unmerged source entry')
+        name = source_path(raw_path)
+        target = os.path.join(destination, name)
+        if mode == b'160000':
+            if name == FERROHOST:
+                copy_ferrohost(root, target, os.fsdecode(oid))
+            continue
+        parts = name.split('/')
+        if any(os.path.islink(os.path.join(root, *parts[:i]))
+               for i in range(1, len(parts))):
+            raise RuntimeError('symlinked parent of tracked source: ' + name)
+        source = os.path.join(root, name)
+        try:
+            info = os.lstat(source)
+        except FileNotFoundError:
+            continue  # A tracked deletion is intentional.
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if stat.S_ISLNK(info.st_mode):
+            os.symlink(os.readlink(source), target)
+        elif stat.S_ISREG(info.st_mode):
+            shutil.copy2(source, target, follow_symlinks=False)
+        else:
+            raise RuntimeError('unsupported tracked source entry: ' + name)
+
 def self_test():
     with tempfile.TemporaryDirectory(prefix='sandbox-source-fixture-') as root:
         def git(*args):
@@ -52,7 +130,25 @@ def self_test():
         assert missing_inputs(root) == ['crates/example/src/hidden.generated.rs']
         git('add', '-f', 'crates/example/src/hidden.generated.rs')
         assert not missing_inputs(root)
-    print('PASS: test-owned Git source-input fixture')
+        child = os.path.join(root, FERROHOST)
+        put(FERROHOST + '/host/src/lib.rs', 'pinned child source')
+        git('-C', child, 'init', '-q')
+        git('-C', child, 'add', '.')
+        git('-C', child, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+            '-c', 'commit.gpgsign=false', 'commit', '-qm', 'pinned')
+        git('add', FERROHOST)
+        put(FERROHOST + '/host/src/lib.rs', 'dirty child source')
+        put(FERROHOST + '/host/src/local.rs', 'untracked child source')
+        put('crates/example/src/new.rs', 'edited parent source')
+        with tempfile.TemporaryDirectory(prefix='sandbox-source-copy-') as destination:
+            copy_snapshot(root, destination)
+            with open(os.path.join(destination, FERROHOST, 'host/src/lib.rs')) as copied:
+                assert copied.read() == 'pinned child source'
+            with open(os.path.join(destination, 'crates/example/src/new.rs')) as copied:
+                assert copied.read() == 'edited parent source'
+            assert not os.path.lexists(os.path.join(destination, FERROHOST, '.git'))
+            assert not os.path.lexists(os.path.join(destination, FERROHOST, 'host/src/local.rs'))
+    print('PASS: test-owned Git source-input and pinned submodule fixtures')
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
@@ -63,5 +159,7 @@ if __name__ == '__main__':
             print('test-sandboxed: source snapshot would omit untracked inputs:', file=sys.stderr)
             for path in missing: print('  ' + repr(path), file=sys.stderr)
             raise SystemExit('Stage intended source/test/build files (git add; use -f only after reviewing ignored files), or move unrelated files outside the checkout. Never stage secrets or runtime data. Ignored runtime data is never copied.')
+    elif len(sys.argv) == 4 and sys.argv[1] == '--copy':
+        copy_snapshot(os.path.realpath(sys.argv[2]), sys.argv[3])
     else:
-        raise SystemExit('usage: test-sandbox-source.py --check ROOT | --self-test')
+        raise SystemExit('usage: test-sandbox-source.py --check ROOT | --copy ROOT DEST | --self-test')

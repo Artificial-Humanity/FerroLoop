@@ -21,7 +21,7 @@
  * sends a preset by id, so it cannot tell which of the two the Hub would launch. The dialog then
  * offers only its Advanced controls for that vendor.
  *
- * The size limits of `VendorCatalog::validate` (ferrohost/contracts/src/catalog.rs) apply here
+ * The size limits of `VendorCatalog::validate` (submodules/FerroHost/contracts/src/catalog.rs) apply here
  * too: a catalog over a limit is malformed.
  */
 import {
@@ -43,7 +43,7 @@ import {
   type VendorsResponse,
 } from "../types/api";
 
-/** `MAX_MODELS` in ferrohost/contracts/src/catalog.rs. */
+/** `MAX_MODELS` in submodules/FerroHost/contracts/src/catalog.rs. */
 export const MAX_MODELS = 256;
 /** `MAX_EFFORTS_PER_MODEL` in the contract. */
 export const MAX_EFFORTS_PER_MODEL = 32;

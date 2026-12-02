@@ -155,21 +155,21 @@ pub fn git_dir_until(start: &Path, ceilings: &[PathBuf]) -> Option<PathBuf> {
         if (dot.is_dir() || dot.is_file()) && !dir.join(WORKSPACE_MARKER).is_file() {
             return None;
         }
-        if dot.is_dir() {
-            return Some(dot);
-        }
-        if dot.is_file() {
-            let text = std::fs::read_to_string(&dot).ok()?;
-            let target = text.trim().strip_prefix("gitdir:")?.trim();
-            let p = Path::new(target);
-            return Some(if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                dir.join(p)
-            });
+        if dot.is_dir() || dot.is_file() {
+            return checkout_git_dir(dir);
         }
     }
     None
+}
+
+fn checkout_git_dir(root: &Path) -> Option<PathBuf> {
+    let dot = root.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let text = std::fs::read_to_string(dot).ok()?;
+    let target = Path::new(text.trim().strip_prefix("gitdir:")?.trim());
+    Some(root.join(target))
 }
 
 /// The directory that holds `refs/` and `packed-refs`: `commondir` of a linked worktree
@@ -213,6 +213,19 @@ pub fn watch_paths(git_dir: &Path) -> Vec<PathBuf> {
 pub const CRATE_INPUTS: [&str; 4] = ["src", "build", "build.rs", "Cargo.toml"];
 /// Workspace files every stamped crate builds with, including this shared build helper.
 pub const WORKSPACE_INPUTS: [&str; 3] = ["Cargo.toml", "Cargo.lock", WORKSPACE_MARKER];
+const FERROHOST_SUBMODULE: &str = "submodules/FerroHost";
+
+fn ferrohost_input_root(manifest_dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
+    let host = manifest_dir
+        .join("../..")
+        .canonicalize()
+        .ok()?
+        .join(FERROHOST_SUBMODULE);
+    paths
+        .iter()
+        .any(|path| path.starts_with(&host))
+        .then_some(host)
+}
 
 /// The existing source paths of `crates` (directories relative to `manifest_dir`, such as
 /// `"."` and `"../core"`) plus the shared workspace inputs rooted two levels above
@@ -229,6 +242,14 @@ pub fn inputs(manifest_dir: &Path, crates: &[&str]) -> Vec<PathBuf> {
         .chain(WORKSPACE_INPUTS.iter().map(|i| root.join(i)))
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .collect();
+    if let Some(host) = ferrohost_input_root(manifest_dir, &out) {
+        out.extend(
+            ["Cargo.toml", "Cargo.lock", "build"]
+                .into_iter()
+                .map(|input| host.join(input))
+                .filter(|path| path.exists()),
+        );
+    }
     out.sort();
     out.dedup();
     out
@@ -241,6 +262,38 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_status<'a>(
+    dir: &Path,
+    paths: impl IntoIterator<Item = &'a Path>,
+    submodules: Option<&'static str>,
+) -> Option<String> {
+    let paths: Vec<_> = paths.into_iter().map(Path::to_string_lossy).collect();
+    let mut args = vec!["--no-optional-locks", "status", "--porcelain"];
+    args.extend(submodules);
+    if !paths.is_empty() {
+        args.push("--");
+        args.extend(paths.iter().map(|p| p.as_ref()));
+    }
+    run_git(dir, &args)
+}
+
+fn workspace_status(dir: &Path, paths: &[PathBuf]) -> Option<String> {
+    let Some(host) = ferrohost_input_root(dir, paths) else {
+        return git_status(dir, paths.iter().map(PathBuf::as_path), None);
+    };
+    let (child, mut parent): (Vec<_>, Vec<_>) = paths
+        .iter()
+        .map(PathBuf::as_path)
+        .partition(|p| p.starts_with(&host));
+    parent.push(&host);
+    // The parent can check the gitlink, but Git rejects pathspecs inside it.
+    // Check the child's actual build inputs in its own checkout.
+    checkout_git_dir(&host)?;
+    let parent_status = git_status(dir, parent, Some("--ignore-submodules=dirty"))?;
+    let child_status = git_status(&host, child, None)?;
+    Some(parent_status + &child_status)
 }
 
 /// Stamp the checkout holding `manifest_dir` with the real git, clock and environment.
@@ -277,17 +330,8 @@ pub fn collect_in(
         .then(|| run_git(manifest_dir, &["rev-parse", "HEAD"]))
         .flatten();
     // Dirty is the state of the binary's own inputs; with none given, of the whole tree.
-    let mut status_args: Vec<&str> = vec!["--no-optional-locks", "status", "--porcelain"];
-    let paths: Vec<String> = inputs
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    if !paths.is_empty() {
-        status_args.push("--");
-        status_args.extend(paths.iter().map(String::as_str));
-    }
     let status = have_git
-        .then(|| run_git(manifest_dir, &status_args))
+        .then(|| workspace_status(manifest_dir, inputs))
         .flatten();
     let ct = have_git
         .then(|| run_git(manifest_dir, &["log", "-1", "--format=%ct", "HEAD"]))
@@ -336,6 +380,11 @@ pub fn emit(crates: &[&str]) {
     let mut watch = git_dir(&manifest_dir)
         .map(|g| watch_paths(&g))
         .unwrap_or_default();
+    if let Some(host) = ferrohost_input_root(&manifest_dir, &inputs)
+        && let Some(git) = checkout_git_dir(&host)
+    {
+        watch.extend(watch_paths(&git));
+    }
     watch.extend(inputs);
     let release = std::env::var("FL_RELEASE_ID").ok();
     for line in cargo_lines(&stamp, release.as_deref(), &watch) {
@@ -659,6 +708,66 @@ mod tests {
             (clean.commit.clone(), Some(false))
         );
         assert_eq!(w.time, clean.time);
+    }
+
+    #[test]
+    fn pinned_ferrohost_build_inputs_affect_the_parent_stamp() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("parent");
+        let seed = temp.path().join("child");
+        let manifest = repo.join("crates/a");
+        std::fs::create_dir_all(&manifest).unwrap();
+        std::fs::create_dir_all(seed.join("host/src")).unwrap();
+        std::fs::create_dir_all(seed.join("host/tests")).unwrap();
+        if !git(&repo, &["init", "-q"]) {
+            eprintln!(
+                "SKIP pinned_ferrohost_build_inputs_affect_the_parent_stamp: `git init` failed"
+            );
+            return;
+        }
+        assert!(git(&seed, &["init", "-q"]));
+        add_marker(&repo);
+        std::fs::write(manifest.join("Cargo.toml"), "parent manifest").unwrap();
+        std::fs::write(seed.join("host/src/lib.rs"), "child source").unwrap();
+        std::fs::write(seed.join("host/tests/fixture.rs"), "fixture").unwrap();
+        assert!(git(&seed, &["add", "."]));
+        assert!(git(&seed, &["commit", "-q", "-m", "seed"]));
+        assert!(git(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                "--",
+                seed.to_str().unwrap(),
+                FERROHOST_SUBMODULE,
+            ],
+        ));
+        assert!(git(&repo, &["add", "."]));
+        assert!(git(&repo, &["commit", "-q", "-m", "pin"]));
+        let host = repo.join(FERROHOST_SUBMODULE);
+        let inputs = inputs(&manifest, &[".", "../../submodules/FerroHost/host"]);
+        let stamp = || collect_in(&manifest, &[], &inputs, None, 1);
+        let clean = stamp();
+        assert_ne!(
+            clean.commit,
+            run_git(&host, &["rev-parse", "HEAD"]).unwrap().trim()
+        );
+        assert_eq!(clean.dirty, Some(false));
+        assert!(checkout_git_dir(&host).unwrap().join("HEAD").is_file());
+        std::fs::write(host.join("host/tests/fixture.rs"), "unrelated edit").unwrap();
+        assert_eq!(stamp(), clean);
+        std::fs::write(host.join("host/src/lib.rs"), "modified build input").unwrap();
+        assert_eq!(stamp().dirty, Some(true));
+        assert!(git(&host, &["add", "host/src/lib.rs"]));
+        assert!(git(
+            &host,
+            &["commit", "-q", "-m", "different child commit"]
+        ));
+        assert_eq!(stamp().dirty, Some(true));
+        assert_eq!(stamp().commit, clean.commit);
     }
 
     #[test]

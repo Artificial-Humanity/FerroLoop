@@ -276,15 +276,15 @@ mod as_a_build_script {
 /// path dependencies and not to the list would leave the dirty flag stale for edits in it.
 mod closure {
     use std::collections::BTreeSet;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     fn crates_dir() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
     }
 
-    /// The `../name` path dependencies of `[dependencies]` and `[build-dependencies]`.
-    fn path_deps(krate: &str) -> BTreeSet<String> {
-        let text = std::fs::read_to_string(crates_dir().join(krate).join("Cargo.toml")).unwrap();
+    /// The local path dependencies of `[dependencies]` and `[build-dependencies]`.
+    fn path_deps(krate: &Path) -> BTreeSet<PathBuf> {
+        let text = std::fs::read_to_string(krate.join("Cargo.toml")).unwrap();
         let mut in_deps = false;
         let mut out = BTreeSet::new();
         for line in text.lines() {
@@ -296,16 +296,22 @@ mod closure {
                     || (name.starts_with("target.")
                         && name.ends_with("dependencies")
                         && !name.contains("dev-"));
-            } else if in_deps && let Some(rest) = line.split("path = \"../").nth(1) {
-                out.insert(rest.split('"').next().unwrap().to_string());
+            } else if in_deps && let Some(rest) = line.split("path = \"").nth(1) {
+                out.insert(
+                    krate
+                        .join(rest.split('"').next().unwrap())
+                        .canonicalize()
+                        .unwrap(),
+                );
             }
         }
         out
     }
 
-    fn closure(krate: &str) -> BTreeSet<String> {
-        let mut seen = BTreeSet::from([krate.to_string()]);
-        let mut todo = vec![krate.to_string()];
+    fn closure(krate: &Path) -> BTreeSet<PathBuf> {
+        let krate = krate.canonicalize().unwrap();
+        let mut seen = BTreeSet::from([krate.clone()]);
+        let mut todo = vec![krate];
         while let Some(k) = todo.pop() {
             for d in path_deps(&k) {
                 if seen.insert(d.clone()) {
@@ -317,8 +323,8 @@ mod closure {
     }
 
     /// The crates a `build.rs` hands to `stamp::emit(&[...])`: `"."` is the package itself.
-    fn listed(krate: &str) -> BTreeSet<String> {
-        let text = std::fs::read_to_string(crates_dir().join(krate).join("build.rs")).unwrap();
+    fn listed(krate: &Path) -> BTreeSet<PathBuf> {
+        let text = std::fs::read_to_string(krate.join("build.rs")).unwrap();
         let call = text.split("stamp::emit(&[").nth(1).expect("an emit call");
         call.split("])")
             .next()
@@ -326,39 +332,43 @@ mod closure {
             .split(',')
             .map(|e| e.trim().trim_matches('"'))
             .filter(|e| !e.is_empty())
-            .map(|e| match e {
-                "." => krate.to_string(),
-                other => other.strip_prefix("../").unwrap_or(other).to_string(),
-            })
+            .map(|path| krate.join(path).canonicalize().unwrap())
             .collect()
     }
 
     #[test]
     fn each_build_script_names_its_whole_path_dependency_closure() {
-        for krate in ["cli", "store", "hub", "host"] {
-            let want = closure(krate);
-            assert!(want.len() > 1, "{krate}: {want:?}");
-            assert_eq!(listed(krate), want, "crates/{krate}/build.rs");
+        let crates = crates_dir();
+        let host = crates.join("../submodules/FerroHost/host");
+        for krate in [
+            crates.join("cli"),
+            crates.join("store"),
+            crates.join("hub"),
+            host,
+        ] {
+            let want = closure(&krate);
+            assert!(want.len() > 1, "{}: {want:?}", krate.display());
+            assert_eq!(listed(&krate), want, "{}/build.rs", krate.display());
         }
     }
 
     #[test]
     fn the_closure_reader_sees_the_real_dependencies() {
-        // fl-store builds from fl-core and the FerroHost contracts fl-core depends on (a
-        // `../../ferrohost/contracts` path, read as `../ferrohost/contracts` from `crates/`);
-        // fl-cli from the whole workspace.
+        let crates = crates_dir().canonicalize().unwrap();
+        let ferrohost = crates.parent().unwrap().join("submodules/FerroHost");
         assert_eq!(
-            closure("store"),
+            closure(&crates.join("store")),
             BTreeSet::from([
-                "store".into(),
-                "core".into(),
-                "../ferrohost/contracts".into()
+                crates.join("store"),
+                crates.join("core"),
+                ferrohost.join("contracts")
             ])
         );
         assert_eq!(
-            closure("host"),
-            BTreeSet::from(["host".into(), "host-proto".into()])
+            closure(&ferrohost.join("host")),
+            BTreeSet::from([ferrohost.join("host"), ferrohost.join("proto")])
         );
-        assert!(closure("cli").contains("hub") && closure("hub").contains("store"));
+        assert!(closure(&crates.join("cli")).contains(&crates.join("hub")));
+        assert!(closure(&crates.join("hub")).contains(&crates.join("store")));
     }
 }

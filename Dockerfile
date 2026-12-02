@@ -12,9 +12,13 @@ FROM rust:1.98-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY ferrohost ./ferrohost
+COPY submodules/FerroHost/Cargo.toml submodules/FerroHost/Cargo.lock ./submodules/FerroHost/
+COPY submodules/FerroHost/build ./submodules/FerroHost/build
+COPY submodules/FerroHost/contracts ./submodules/FerroHost/contracts
+COPY submodules/FerroHost/host ./submodules/FerroHost/host
+COPY submodules/FerroHost/proto ./submodules/FerroHost/proto
 
-RUN cargo build --release --package fl-cli --bin fl
+RUN cargo build --locked --release --package fl-cli --bin fl
 
 FROM debian:bookworm-slim AS runtime
 

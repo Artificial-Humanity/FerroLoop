@@ -21,8 +21,8 @@ fl-install = { path = "../install" }
 fl-gate = { path = "../gate" }
 fl-watch = { path = "../watch" }
 fl-browse = { path = "../browse" }
-fl-host = { path = "../host" }
-fl-host-proto = { path = "../host-proto" }
+fl-host = { path = "../../submodules/FerroHost/host" }
+fl-host-proto = { path = "../../submodules/FerroHost/proto" }
 fl-vendor-adapters = { path = "../vendor-adapters" }
 anyhow.workspace = true
 clap.workspace = true

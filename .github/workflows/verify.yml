@@ -46,6 +46,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Initialize the pinned FerroHost checkout
+        run: git submodule update --init -- submodules/FerroHost
 
       - name: Record the toolchain this run used
         run: |
@@ -59,16 +61,23 @@ jobs:
       # kept rustfmt-clean, so a drift here is worth seeing before a 2-minute
       # compile.
       - name: cargo fmt --all --check
-        run: cargo fmt --all --check
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path submodules/FerroHost/Cargo.toml --all --check
 
       - name: cargo clippy --all-targets -- -D warnings
-        run: cargo clippy --all-targets --workspace -- -D warnings
+        run: cargo clippy --locked --all-targets --workspace -- -D warnings
 
       # Integration tests spawn the real `fl` binary and drive real git
       # repositories in temp directories, so this step covers AGENTS.md's
       # "integration smoke checks" as well as the unit layer.
       - name: cargo test --workspace
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+
+      - name: Verify FerroHost workspace
+        run: |
+          cargo clippy --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace --all-targets -- -D warnings
+          cargo test --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace
 
   # Not ruleset checks. `test, clippy, fmt` above stays the required check.
   # These jobs run the host crates' real daemon and test-child subprocesses.
@@ -80,6 +89,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Initialize the pinned FerroHost checkout
+        run: git submodule update --init -- submodules/FerroHost
 
       - name: Install Rust 1.98
         run: |
@@ -91,26 +102,30 @@ jobs:
           "$HOME/.cargo/bin/cargo" --version
 
       - name: cargo fmt --all --check
-        run: cargo fmt --all --check
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path submodules/FerroHost/Cargo.toml --all --check
 
-      - name: cargo clippy -p fl-host -p fl-host-proto --all-targets -- -D warnings
-        run: cargo clippy -p fl-host -p fl-host-proto --all-targets -- -D warnings
+      - name: Check FerroHost workspace with Clippy
+        run: cargo clippy --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace --all-targets -- -D warnings
 
       # GitHub's runner temp is too long for macOS sun_path (104 bytes
       # including NUL). Tests build socket paths under the process temp dir.
-      - name: cargo test -p fl-host -p fl-host-proto
+      - name: Test FerroHost workspace
         env:
           TMPDIR: /tmp/flh
         run: |
           mkdir -p "$TMPDIR"
           chmod 700 "$TMPDIR"
-          cargo test -p fl-host -p fl-host-proto
+          cargo test --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace
 
   host_windows:
     name: fl-host (windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Initialize the pinned FerroHost checkout
+        run: git submodule update --init -- submodules/FerroHost
 
       - name: Install Rust 1.98
         shell: pwsh
@@ -133,15 +148,17 @@ jobs:
 
       - name: cargo fmt --all --check
         shell: bash
-        run: cargo fmt --all --check
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path submodules/FerroHost/Cargo.toml --all --check
 
-      - name: cargo clippy -p fl-host -p fl-host-proto --all-targets -- -D warnings
+      - name: Check FerroHost workspace with Clippy
         shell: bash
-        run: cargo clippy -p fl-host -p fl-host-proto --all-targets -- -D warnings
+        run: cargo clippy --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace --all-targets -- -D warnings
 
-      - name: cargo test -p fl-host -p fl-host-proto
+      - name: Test FerroHost workspace
         shell: bash
-        run: cargo test -p fl-host -p fl-host-proto
+        run: cargo test --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace
 
       - name: cargo check -p fl-browse --tests
         shell: bash
