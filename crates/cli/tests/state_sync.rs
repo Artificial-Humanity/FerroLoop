@@ -1,3 +1,6 @@
+#[path = "common/registry.rs"]
+mod registry;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -866,16 +869,41 @@ fn sync_keeps_hosted_recovery_runtime_local() {
 fn render_orders_tiers_respects_byte_cap_omits_sensitive_and_refuses_symlinks() {
     let (tmp, _bare, a, _b) = setup_two_machines(false);
 
-    // Register agent and verify exit code 2 on collision without --replace.
+    registry::seed_supervisor(
+        &a.data_dir.join("fl/fl.redb"),
+        "Ferris",
+        "ferroloop",
+        fl_core::agent::AgentRole::Lead,
+    );
+    let refusal = a
+        .fl()
+        .args([
+            "agent",
+            "register",
+            "Ferris",
+            "--project",
+            "ferroloop",
+            "--role",
+            "lead",
+            "--replace",
+            "--by",
+            "owner",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refusal.status.code(), Some(1), "{refusal:?}");
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("authenticated Owner"));
+
+    // A member still collides without --replace.
     let mut reg1 = a.fl();
     reg1.args([
         "agent",
         "register",
-        "Ferris",
+        "Felicia",
         "--project",
         "ferroloop",
         "--role",
-        "lead",
+        "assistant",
         "--create-area",
         "--by",
         "owner",
@@ -887,11 +915,11 @@ fn render_orders_tiers_respects_byte_cap_omits_sensitive_and_refuses_symlinks() 
     reg_collision.args([
         "agent",
         "register",
-        "Ferris",
+        "Felicia",
         "--project",
         "ferroloop",
         "--role",
-        "lead",
+        "assistant",
         "--by",
         "owner",
     ]);
