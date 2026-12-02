@@ -169,6 +169,13 @@ fn register_json_reports_discarded_hydration_context() {
 
 #[test]
 fn daemon_binds_codex_native_route_from_generation_only_registration() {
+    assert_daemon_binds_codex_native_route_from_hosted_generation(false);
+    assert_daemon_binds_codex_native_route_from_hosted_generation(true);
+}
+
+fn assert_daemon_binds_codex_native_route_from_hosted_generation(supervisor: bool) {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_core::{AgentRegistry, At};
     use fl_hub::lifecycle::{
         HostedSessionRecord, HydrationStatus, STATUS_RUNNING, next_hydration_generation,
         persist_hosted_session,
@@ -179,12 +186,32 @@ fn daemon_binds_codex_native_route_from_generation_only_registration() {
     let env = TestEnv::new();
     let store_path = env.data_dir.join("fl/fl.redb");
     let store = Arc::new(fl_store::open_store(&store_path).unwrap());
+    let role = if supervisor { "lead" } else { "assistant" };
+    let supervisor_record = if supervisor {
+        Some(
+            store
+                .register_agent(RegisterAgentArgs {
+                    display_name: "Feira".into(),
+                    email: None,
+                    project: "ferroloop".into(),
+                    role: AgentRole::Lead,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace: false,
+                    at: At::from_unix_millis(1),
+                    by: "owner".into(),
+                })
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let generation = next_hydration_generation();
     let mut hosted = HostedSessionRecord {
         session_id: "codex:feira".into(),
         persona: "feira".into(),
         project: "ferroloop".into(),
-        role: "assistant".into(),
+        role: role.into(),
         vendor: "codex".into(),
         model: None,
         thinking_level: None,
@@ -198,7 +225,7 @@ fn daemon_binds_codex_native_route_from_generation_only_registration() {
         restart_count: 0,
         tmux_target: None,
         host_session_id: Some("Feira.codex".into()),
-        cwd: None,
+        cwd: supervisor.then(|| env.work_dir.to_string_lossy().into_owned()),
         context_window: None,
         posture: fl_core::permissions::Posture::Auto,
         launch_permission: None,
@@ -243,7 +270,7 @@ fn daemon_binds_codex_native_route_from_generation_only_registration() {
             "--project",
             "ferroloop",
             "--role",
-            "assistant",
+            role,
             "--replace",
             "--json",
         ])
@@ -251,6 +278,34 @@ fn daemon_binds_codex_native_route_from_generation_only_registration() {
         .env("CODEX_THREAD_ID", thread);
         cmd
     };
+    if supervisor {
+        let unbound = register("hosted-native-thread")
+            .env("AGENT_HYDRATION_GENERATION", &generation)
+            .env("FL_HOSTED_ID", "codex:feira")
+            .output()
+            .unwrap();
+        assert_eq!(unbound.status.code(), Some(1));
+        assert!(
+            RouteTable::load(Some(&env.routes_file))
+                .get("feira")
+                .is_none()
+        );
+
+        hosted.vendor_session_id = Some("hosted-native-thread".into());
+        persist_hosted_session(&*store, &hosted, "owner").unwrap();
+        let forged = register("foreign-native-thread")
+            .env("AGENT_HYDRATION_GENERATION", &generation)
+            .env("FL_HOSTED_ID", "codex:feira")
+            .output()
+            .unwrap();
+        assert_eq!(forged.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&forged.stderr).contains("authenticated Owner"));
+        assert!(
+            RouteTable::load(Some(&env.routes_file))
+                .get("feira")
+                .is_none()
+        );
+    }
     // Codex supplies the thread ID. Hosted hydration adds only persona and generation.
     let mut current = register("hosted-native-thread");
     current.env("AGENT_HYDRATION_GENERATION", &generation);
@@ -285,6 +340,35 @@ fn daemon_binds_codex_native_route_from_generation_only_registration() {
         .env("AGENT_HYDRATION_GENERATION", &newer_generation)
         .output()
         .unwrap();
+    if let Some(supervisor_record) = supervisor_record {
+        assert_eq!(foreign.status.code(), Some(1));
+        assert_eq!(
+            register("external-native-thread")
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(1)
+        );
+        assert_eq!(
+            run_json(register("hosted-native-thread"))["hydration_ack"],
+            "not_written"
+        );
+        assert_eq!(
+            store.agent_by_name("feira").unwrap().unwrap(),
+            supervisor_record
+        );
+        assert_eq!(
+            RouteTable::load(Some(&env.routes_file))
+                .get("feira")
+                .unwrap()
+                .registered_hosted_launch("feira"),
+            Some(("codex:feira", generation.as_str()))
+        );
+        daemon.stop();
+        return;
+    }
+
     assert_eq!(foreign.status.code(), Some(3));
     let table = RouteTable::load(Some(&env.routes_file));
     assert_eq!(
@@ -313,11 +397,11 @@ fn daemon_binds_codex_native_route_from_generation_only_registration() {
 fn fl_wire_cli_send_broadcast_ask_reply_read_ack_wait_status_and_prune() {
     let env = TestEnv::new();
 
-    // Register three agents: ferris (ferroloop lead), kayla (kaggle-gemma4 lead), kacey (kaggle-gemma4 journalist, registered via the legacy `scribe` spelling)
+    // Register three agents: ferris (ferroloop assistant), kayla (kaggle-gemma4 assistant), kacey (kaggle-gemma4 journalist, registered via the legacy `scribe` spelling)
     let agent_msg_bin = env.symlink_bin("agent-msg");
     for (name, proj, role) in [
-        ("Ferris", "ferroloop", "lead"),
-        ("Kayla", "kaggle-gemma4", "lead"),
+        ("Ferris", "ferroloop", "assistant"),
+        ("Kayla", "kaggle-gemma4", "assistant"),
         ("Kacey", "kaggle-gemma4", "scribe"),
     ] {
         let out = env
@@ -353,7 +437,7 @@ fn fl_wire_cli_send_broadcast_ask_reply_read_ack_wait_status_and_prune() {
             "--project",
             "ferroloop",
             "--role",
-            "lead",
+            "assistant",
         ])
         .output()
         .unwrap();
@@ -804,7 +888,10 @@ fn agent_msg_register_and_unregister_update_the_workspace_registry_from_a_subdir
     std::fs::create_dir_all(&sub).unwrap();
     let registry = env.work_dir.join(".agents/REGISTRY.md");
 
-    for (name, proj, role) in [("Ferris", "ferroloop", "lead"), ("Kayla", "kaggle", "lead")] {
+    for (name, proj, role) in [
+        ("Ferris", "ferroloop", "assistant"),
+        ("Kayla", "kaggle", "assistant"),
+    ] {
         let out = env
             .cmd_for(&agent_msg_bin)
             .current_dir(&sub)
@@ -875,7 +962,7 @@ fn agent_msg_read_defaults_to_unread_and_all_includes_acknowledged() {
     for (name, proj) in [("Ferris", "ferroloop"), ("Kayla", "kaggle")] {
         assert!(
             env.cmd_for(&agent_msg_bin)
-                .args(["register", name, "--project", proj, "--role", "lead"])
+                .args(["register", name, "--project", proj, "--role", "assistant"])
                 .status()
                 .unwrap()
                 .success()
@@ -966,76 +1053,153 @@ fn agent_msg_hydrate_runs_agent_hydrate_and_forwards_its_exit_status() {
 }
 
 #[test]
-fn agent_msg_register_replace_keeps_an_existing_lab_manager_and_never_raises_anyone() {
+fn standalone_registration_keeps_the_owner_assignment_and_refuses_privileged_changes() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_core::{AgentRegistry, At};
+
     let env = TestEnv::new();
-    let agent_msg_bin = env.symlink_bin("agent-msg");
-    let register = |name: &str, project: &str, role: &str, extra: Option<&str>, replace: bool| {
-        let mut cmd = env.cmd_for(&agent_msg_bin);
-        cmd.args(["register", name, "--project", project, "--role", role]);
-        if let Some(extra) = extra {
-            cmd.args(["--extra-areas", extra]);
-        }
-        if replace {
-            cmd.arg("--replace");
-        }
-        let out = cmd.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    let roster = || -> Value {
-        let out = env
-            .cmd_for(&agent_msg_bin)
-            .args(["roster", "--json"])
-            .output()
-            .unwrap();
-        serde_json::from_slice(&out.stdout).unwrap()
-    };
-    let find = |roster: &Value, key: &str| -> Value {
-        roster
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a["name_key"] == key)
-            .unwrap_or_else(|| panic!("{key} missing from {roster}"))
-            .clone()
-    };
+    let db = env.data_dir.join("fl/fl.redb");
+    let store = fl_store::open_store(&db).unwrap();
+    let manager = store
+        .register_agent(RegisterAgentArgs {
+            display_name: "Manager".into(),
+            email: Some("manager@example.com".into()),
+            project: "lab".into(),
+            role: AgentRole::LabManager,
+            extra_areas: vec!["agents".into(), "notes".into()],
+            create_area: true,
+            replace: false,
+            at: At::from_unix_millis(1),
+            by: "owner".into(),
+        })
+        .unwrap();
+    drop(store);
 
-    register("Manager", "lab", "lab_manager", Some("agents,notes"), false);
-    register("Worker", "other", "assistant", None, false);
-    // A reforge-style re-registration as lead.
-    register("Manager", "lab", "lead", None, true);
-    register("Worker", "other", "lead", None, true);
-
-    let r = roster();
-    let manager = find(&r, "manager");
-    assert_eq!(manager["role"], "lab_manager", "{manager}");
-    assert_eq!(
-        manager["extra_areas"],
-        serde_json::json!(["agents", "notes"])
-    );
-    // Only an existing lab manager is preserved: asking for lead raises nobody, and the name
-    // is irrelevant.
-    assert_eq!(find(&r, "worker")["role"], "lead");
-
-    // A retired lab manager holds no role: unregister, then a lead --replace comes back as lead.
-    let out = env
-        .cmd_for(&agent_msg_bin)
-        .args(["unregister", "manager"])
+    let worker = env
+        .fl()
+        .args([
+            "agent",
+            "register",
+            "Worker",
+            "--project",
+            "lab",
+            "--role",
+            "assistant",
+            "--by",
+            "worker",
+        ])
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
+        worker.status.success(),
         "{}",
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&worker.stderr)
     );
-    register("Manager", "lab", "lead", None, true);
-    let r = roster();
-    let manager = find(&r, "manager");
-    assert_eq!(manager["role"], "lead", "{manager}");
-    assert_eq!(manager["extra_areas"], serde_json::json!([]), "{manager}");
+
+    // An old reforge invocation can reuse the Owner's Lab Manager assignment.
+    let reused = env
+        .cmd_for(&env.symlink_bin("agent-msg"))
+        .args([
+            "register",
+            "Manager",
+            "--project",
+            "lab",
+            "--role",
+            "lead",
+            "--replace",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reused.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reused.stderr)
+    );
+
+    for command in ["agent", "wire"] {
+        for (name, project, role) in [
+            ("NewLead", "elsewhere", "LEAD"),
+            ("NewManager", "elsewhere", "lab-manager"),
+            ("NewDirector", "elsewhere", "custom:Director"),
+            ("Worker", "lab", "director"),
+            ("Manager", "lab", "assistant"),
+            ("Manager", "elsewhere", "LAB_MANAGER"),
+        ] {
+            let mut register = env.fl();
+            register.args([
+                command,
+                "register",
+                name,
+                "--project",
+                project,
+                "--role",
+                role,
+                "--replace",
+            ]);
+            if command == "agent" {
+                register.args(["--by", "owner"]);
+            }
+            let refused = register.output().unwrap();
+            assert_eq!(refused.status.code(), Some(1), "{command} {name}");
+            assert!(
+                String::from_utf8_lossy(&refused.stderr).contains("authenticated Owner"),
+                "{command} {name}: {}",
+                String::from_utf8_lossy(&refused.stderr)
+            );
+        }
+    }
+
+    let new_coverage = env
+        .fl()
+        .args([
+            "wire",
+            "register",
+            "Manager",
+            "--project",
+            "lab",
+            "--role",
+            "lab-manager",
+            "--extra-areas",
+            "notes,elsewhere",
+            "--replace",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(new_coverage.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&new_coverage.stderr).contains("authenticated Owner"));
+
+    let redirect = env
+        .fl()
+        .args([
+            "wire",
+            "register",
+            "Manager",
+            "--project",
+            "lab",
+            "--role",
+            "lab-manager",
+            "--replace",
+        ])
+        .env("CODEX_THREAD_ID", "new-thread")
+        .output()
+        .unwrap();
+    assert_eq!(redirect.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&redirect.stderr).contains("authenticated Owner"),
+        "{}",
+        String::from_utf8_lossy(&redirect.stderr)
+    );
+
+    let store = fl_store::open_store(&db).unwrap();
+    assert_eq!(store.agent_by_name("manager").unwrap().unwrap(), manager);
+    assert_eq!(
+        store.agent_by_name("worker").unwrap().unwrap().role,
+        AgentRole::Assistant
+    );
+    assert_eq!(store.list_agents(None, true).unwrap().len(), 2);
+    assert!(store.get_area("elsewhere").unwrap().is_none());
+    let status = fl_wire::identity::RouteTable::load(Some(&env.routes_file));
+    assert!(status.get("manager").is_none());
 }
 
 // Scripted peers exercise actual CLI Unix framing with fixture-only paths.

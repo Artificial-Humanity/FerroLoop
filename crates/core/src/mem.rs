@@ -1,6 +1,6 @@
 use crate::agent::{
-    AgentRecord, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs, RegistryEvent,
-    RegistryEventKind, validate_agent_identity,
+    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
+    RegistryEvent, RegistryEventKind, validate_agent_identity,
 };
 use crate::at::At;
 use crate::authority::{DIRECTOR_SETTING_SLUG, director_setting_from_entry};
@@ -1260,6 +1260,14 @@ impl AgentRegistry for MemStore {
     }
 
     fn register_agent(&self, args: RegisterAgentArgs) -> Result<AgentRecord, StoreError> {
+        self.register_agent_with_policy(args, AgentRegistrationPolicy::Trusted)
+    }
+
+    fn register_agent_with_policy(
+        &self,
+        args: RegisterAgentArgs,
+        policy: AgentRegistrationPolicy,
+    ) -> Result<AgentRecord, StoreError> {
         let (name_key, display_name, email) =
             validate_agent_identity(&args.display_name, args.email.as_deref())
                 .map_err(StoreError::InvalidState)?;
@@ -1274,6 +1282,13 @@ impl AgentRegistry for MemStore {
         extra_areas.dedup();
 
         let mut s = self.inner.borrow_mut();
+
+        let existing_by_name = s
+            .agent_by_name
+            .get(&name_key)
+            .cloned()
+            .and_then(|id| s.agents.get(&id).cloned());
+        policy.check(&args, existing_by_name.as_ref())?;
 
         // Area validation / creation.
         for area_key in std::iter::once(&project).chain(extra_areas.iter()) {
@@ -1303,11 +1318,6 @@ impl AgentRegistry for MemStore {
         }
 
         // Check name collision (active or retired).
-        let existing_by_name = s
-            .agent_by_name
-            .get(&name_key)
-            .cloned()
-            .and_then(|id| s.agents.get(&id).cloned());
         if let Some(ref existing) = existing_by_name
             && !args.replace
         {

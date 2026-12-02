@@ -158,6 +158,11 @@ impl AgentRole {
         }
     }
 
+    /// These structural roles are inputs to the legacy or Director review policy.
+    pub fn has_review_authority(&self) -> bool {
+        matches!(self, Self::Director | Self::Lead | Self::LabManager)
+    }
+
     pub fn as_wire(&self) -> String {
         match self {
             Self::Director => "director".to_string(),
@@ -260,6 +265,30 @@ pub struct RegisterAgentArgs {
     pub replace: bool,
     pub at: At,
     pub by: String,
+}
+
+/// Which registry writes the caller has been authorized to make. This policy is
+/// selected by the entry point, never by the registration payload.
+#[derive(Debug, Clone, Copy)]
+pub enum AgentRegistrationPolicy {
+    Trusted,
+    MemberOnly,
+}
+
+impl AgentRegistrationPolicy {
+    pub fn check(
+        self,
+        args: &RegisterAgentArgs,
+        existing: Option<&AgentRecord>,
+    ) -> Result<(), StoreError> {
+        if matches!(self, Self::MemberOnly)
+            && (args.role.has_review_authority()
+                || (args.replace && existing.is_some_and(|a| a.role.has_review_authority())))
+        {
+            return Err(StoreError::SupervisorRegistrationRequiresOwner);
+        }
+        Ok(())
+    }
 }
 
 /// Derive `reports_to` deterministically from registry state (spec §2.3):

@@ -1,4 +1,6 @@
-use crate::agent::{AgentRecord, AgentStatus, AreaRecord, RegisterAgentArgs, RegistryEvent};
+use crate::agent::{
+    AgentRecord, AgentRegistrationPolicy, AgentStatus, AreaRecord, RegisterAgentArgs, RegistryEvent,
+};
 use crate::at::At;
 use crate::decision::{Decision, Flushed};
 use crate::escalation::EscalationFault;
@@ -25,6 +27,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error(
+        "supervisor registration requires an authenticated Owner; register a member first and use the Hub's Recast action, or have the Owner spin up the seat in the Hub"
+    )]
+    SupervisorRegistrationRequiresOwner,
     #[error("no such gate: {0}")]
     NoSuchGate(GateId),
     #[error("no such record: {0}")]
@@ -918,6 +924,21 @@ pub trait AgentRegistry {
     fn delete_area(&self, area_key: &str, at: At, by: &str) -> Result<bool, StoreError>;
 
     fn register_agent(&self, args: RegisterAgentArgs) -> Result<AgentRecord, StoreError>;
+
+    /// Check the policy against the named record in the same write transaction.
+    /// Backends without a transactional implementation cannot accept a member-only write.
+    fn register_agent_with_policy(
+        &self,
+        args: RegisterAgentArgs,
+        policy: AgentRegistrationPolicy,
+    ) -> Result<AgentRecord, StoreError> {
+        match policy {
+            AgentRegistrationPolicy::Trusted => self.register_agent(args),
+            AgentRegistrationPolicy::MemberOnly => Err(StoreError::Backend(
+                "store does not support transactional member registration".into(),
+            )),
+        }
+    }
     fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError>;
     fn get_agent(&self, id: &AgentId) -> Result<Option<AgentRecord>, StoreError>;
     fn agent_by_name(&self, name_key: &str) -> Result<Option<AgentRecord>, StoreError>;

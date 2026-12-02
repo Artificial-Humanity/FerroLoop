@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use fl_core::agent::{RegisterAgentArgs, reports_to};
+use fl_core::agent::{
+    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs, reports_to,
+    validate_agent_identity,
+};
 use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
@@ -14,7 +17,7 @@ use fl_core::ferrowire::{
 };
 use fl_core::ids::MessageId;
 use fl_core::iri::Iri;
-use fl_core::state::StateScope;
+use fl_core::state::{StateScope, validate_slug};
 use fl_core::store::{AgentRegistry, MessageStore, StoreError};
 use fl_wire::daemon::{
     DEFAULT_LOCAL_RPC_TIMEOUT, DaemonConfig, LocalClient, LocalEvent, LocalRequest, LocalResponse,
@@ -153,7 +156,8 @@ pub enum WireCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Register an agent and record the caller's live FerroWire route.
+    /// Register a member and record the caller's live FerroWire route.
+    /// A supervisor may only reattach to an existing assignment.
     ///
     /// Exit 3 means a supplied hydration generation was discarded; registration succeeded,
     /// but this invocation did not write an acknowledgement. In JSON, hydration_ack is
@@ -262,6 +266,7 @@ pub enum AgentMsgCmd {
         block: bool,
     },
     Listen,
+    /// Register a member, or reattach an existing supervisor assignment.
     Register {
         name: String,
         #[arg(long)]
@@ -413,10 +418,19 @@ enum CallerProcessContext<'a> {
 struct HostedSessionVerification {
     verified: bool,
     hosted_id: Option<String>,
+    hosted_assignment: Option<HostedRegistrationAssignment>,
     live_gen_mismatch: bool,
     process_mismatch: bool,
     process_proven: bool,
     unverified_process: bool,
+}
+
+#[derive(Debug, Clone)]
+struct HostedRegistrationAssignment {
+    project: String,
+    role: AgentRole,
+    native_session_id: Option<String>,
+    cwd: Option<PathBuf>,
 }
 
 fn verify_hosted_session_in_store<S: fl_core::StateStore>(
@@ -552,12 +566,27 @@ fn verify_hosted_session_in_store<S: fl_core::StateStore>(
             })
         {
             out.hosted_id = Some(rec.session_id);
+            if rec.status == fl_hub::lifecycle::STATUS_RUNNING
+                && caller_generation.is_some_and(|generation| {
+                    rec.hydration_generation.as_deref() == Some(generation)
+                        && fl_hub::lifecycle::is_valid_hydration_generation(generation)
+                })
+                && let Ok(role) = AgentRole::from_wire(&rec.role)
+            {
+                out.hosted_assignment = Some(HostedRegistrationAssignment {
+                    project: rec.project,
+                    role,
+                    native_session_id: rec.vendor_session_id,
+                    cwd: rec.cwd.map(PathBuf::from),
+                });
+            }
         }
     }
     if out.live_gen_mismatch {
         out.verified = false;
         out.process_proven = false;
         out.hosted_id = None;
+        out.hosted_assignment = None;
     }
     out
 }
@@ -582,6 +611,7 @@ struct RegistrationGuardArgs<'a, S: fl_core::StateStore> {
 #[derive(Debug, Clone)]
 struct RegistrationGuardVerdict {
     effective_hosted_id: Option<String>,
+    hosted_assignment: Option<HostedRegistrationAssignment>,
     effective_generation: Option<String>,
     hosted_session_verified: bool,
     unverified_process: bool,
@@ -629,6 +659,7 @@ fn evaluate_registration_guard<S: fl_core::StateStore>(
     };
 
     let mut effective_hosted_id: Option<String> = None;
+    let mut hosted_assignment = None;
     let mut effective_generation: Option<String> = None;
     let mut hosted_session_verified = false;
     let mut process_proven = false;
@@ -704,6 +735,7 @@ fn evaluate_registration_guard<S: fl_core::StateStore>(
                             }
                             hosted_session_verified = ver.verified;
                             process_proven = ver.process_proven;
+                            hosted_assignment = ver.hosted_assignment;
                             unverified_process = ver.unverified_process;
                         }
                         effective_hosted_id = Some(format!("{hid_vendor}:{hid_persona}"));
@@ -752,6 +784,7 @@ fn evaluate_registration_guard<S: fl_core::StateStore>(
                 hosted_session_verified = ver.verified;
                 effective_hosted_id = ver.hosted_id;
                 process_proven = ver.process_proven;
+                hosted_assignment = ver.hosted_assignment;
                 unverified_process = ver.unverified_process;
             }
             effective_generation = candidate_gen;
@@ -831,6 +864,7 @@ fn evaluate_registration_guard<S: fl_core::StateStore>(
 
     Ok(RegistrationGuardVerdict {
         effective_hosted_id,
+        hosted_assignment,
         effective_generation,
         hosted_session_verified,
         unverified_process,
@@ -2513,6 +2547,77 @@ fn execute_register_with_hydration_env(
     )
 }
 
+/// Supervisor hydration reuses the Owner's assignment without rewriting it. A non-replace
+/// request is still a collision, and an ordinary registration never takes this path.
+fn supervisor_reattachment<'a>(
+    args: &RegisterAgentArgs,
+    existing: Option<&'a AgentRecord>,
+) -> Result<Option<&'a AgentRecord>, StoreError> {
+    if let Some(supervisor) = existing.filter(|record| record.role.has_review_authority()) {
+        if !args.replace {
+            return Err(StoreError::AgentCollision {
+                name_key: supervisor.name_key.clone(),
+                existing_id: supervisor.id.clone(),
+                status: supervisor.status,
+            });
+        }
+        let project = validate_slug(&args.project)
+            .map_err(|error| StoreError::InvalidState(error.to_string()))?;
+        let mut extra_areas = args
+            .extra_areas
+            .iter()
+            .map(|area| {
+                validate_slug(area).map_err(|error| StoreError::InvalidState(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        extra_areas.sort();
+        extra_areas.dedup();
+        if supervisor.status == AgentStatus::Active
+            && supervisor.project == project
+            && supervisor.role == args.role
+            && supervisor.extra_areas == extra_areas
+        {
+            return Ok(Some(supervisor));
+        }
+    }
+    AgentRegistrationPolicy::MemberOnly.check(args, existing)?;
+    Ok(None)
+}
+
+/// A launch generation is a sequencing fence. A supervisor can only publish a route to
+/// a native destination already recorded by Hub, or restamp that same installed route.
+fn hosted_supervisor_route(
+    assignment: &HostedRegistrationAssignment,
+    supervisor: &AgentRecord,
+    captured: &VendorRoute,
+    incumbent: Option<&VendorRoute>,
+) -> Option<VendorRoute> {
+    if assignment.project != supervisor.project || assignment.role != supervisor.role {
+        return None;
+    }
+    let (_, native_id) = captured.session_identity()?;
+    if !fl_wire::identity::is_native_session_id(native_id)
+        || assignment.native_session_id.as_deref() != Some(native_id)
+    {
+        return None;
+    }
+    match captured {
+        VendorRoute::Codex { .. } => Some(VendorRoute::Codex {
+            thread_id: native_id.to_string(),
+            cwd: assignment.cwd.clone(),
+        }),
+        _ => incumbent.filter(|route| *route == captured).cloned(),
+    }
+}
+
+fn registration_error(error: StoreError) -> (i32, String) {
+    let code = match error {
+        StoreError::AgentCollision { .. } | StoreError::LeadTaken { .. } => 2,
+        _ => 1,
+    };
+    (code, error.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_register_with_hydration_env_output(
     env: &StateEnv<'_>,
@@ -2536,7 +2641,7 @@ fn execute_register_with_hydration_env_output(
                 .collect()
         })
         .unwrap_or_default();
-    let by = name.trim().to_ascii_lowercase();
+    let (by, _, _) = validate_agent_identity(&name, None).map_err(|error| (1, error))?;
     let captured_route = capture_current_env_route();
     let trimmed_hid = hosted_id.map(str::trim).filter(|s| !s.is_empty());
     let challenger_vendor_from_env = captured_route
@@ -2619,49 +2724,80 @@ fn execute_register_with_hydration_env_output(
         .is_some_and(|g| !g.is_empty())
         && verdict.effective_generation.is_none();
 
-    let existing = store.agent_by_name(&by).map_err(|e| (1, e.to_string()))?;
-    // Run `fence_hydration_register` and route update AFTER `evaluate_registration_guard`
-    // succeeds (and only when `replace || existing.is_none()`), BEFORE writing the agent
-    // registration or hydration receipt to the store.
-    if replace || existing.is_none() {
-        fl_hub::lifecycle::fence_hydration_register(&store, &by, fence_generation)
-            .map_err(|msg| (1, msg))?;
-        if let Some(route) = captured_route {
-            record_caller_route_with_provenance_meta(
-                env,
-                &by,
-                route,
-                true,
-                RouteRegistrationMeta {
-                    replace,
-                    hosted_id: verdict.effective_hosted_id.as_deref(),
-                    hydration_generation: verdict.effective_generation.as_deref(),
-                    hosted_session_verified: verdict.hosted_session_verified,
-                    unverified_process: verdict.unverified_process,
-                },
-            )
-            .map_err(|error| (1, format!("route registration failed: {error}")))?;
-        }
-    }
-
-    let (parsed_role, extras) = preserve_on_replace(
+    let existing = store.agent_by_name(&by).map_err(registration_error)?;
+    let (role, extra_areas) = preserve_on_replace(
         existing.as_ref(),
         replace,
         parsed_role,
         extras,
         extra_areas.is_some(),
     );
-    match store.register_agent(RegisterAgentArgs {
+    let args = RegisterAgentArgs {
         display_name: name,
         email: None,
         project,
-        role: parsed_role,
-        extra_areas: extras,
+        role,
+        extra_areas,
         create_area: true,
         replace,
         at: now_at(),
-        by,
-    }) {
+        by: by.clone(),
+    };
+    if replace || existing.is_none() {
+        fl_hub::lifecycle::fence_hydration_register(&store, &by, fence_generation)
+            .map_err(|msg| (1, msg))?;
+    }
+    let reattachment =
+        supervisor_reattachment(&args, existing.as_ref()).map_err(registration_error)?;
+    let mut hosted_reattachment = false;
+    let route = match (reattachment, captured_route) {
+        (Some(supervisor), Some(captured)) => {
+            let incumbent = existing_route_for(env, &by);
+            let hosted_route = verdict.hosted_assignment.as_ref().and_then(|assignment| {
+                hosted_supervisor_route(assignment, supervisor, &captured, incumbent.as_ref())
+            });
+            hosted_reattachment = hosted_route.is_some();
+            let same_route = incumbent.as_ref().is_some_and(|route| {
+                route == &captured
+                    || (route.canonical_vendor() == captured.canonical_vendor()
+                        && route.session_identity().is_some()
+                        && route.session_identity() == captured.session_identity())
+            });
+            if !hosted_reattachment && !same_route {
+                return Err(registration_error(
+                    StoreError::SupervisorRegistrationRequiresOwner,
+                ));
+            }
+            hosted_route
+        }
+        (Some(_), None) => None,
+        (None, route) if replace || existing.is_none() => route,
+        (None, _) => None,
+    };
+
+    if let Some(route) = route {
+        record_caller_route_with_provenance_meta(
+            env,
+            &by,
+            route,
+            true,
+            RouteRegistrationMeta {
+                replace,
+                hosted_id: verdict.effective_hosted_id.as_deref(),
+                hydration_generation: verdict.effective_generation.as_deref(),
+                hosted_session_verified: verdict.hosted_session_verified,
+                unverified_process: verdict.unverified_process,
+            },
+        )
+        .map_err(|error| (1, format!("route registration failed: {error}")))?;
+    }
+
+    let result = if let Some(supervisor) = reattachment {
+        Ok(supervisor.clone())
+    } else {
+        store.register_agent_with_policy(args, AgentRegistrationPolicy::MemberOnly)
+    };
+    match result {
         Ok(rec) => {
             sync_store_retired_personas(&store);
             let ack_pid = captured_route_pid.or_else(|| {
@@ -2670,7 +2806,7 @@ fn execute_register_with_hydration_env_output(
             let hydration_ack = match fl_hub::lifecycle::record_hydration_ack_with_runtime(
                 &store,
                 &rec.name_key,
-                replace,
+                replace && (reattachment.is_none() || hosted_reattachment),
                 verdict.effective_generation.as_deref(),
                 verdict.effective_hosted_id.as_deref(),
                 ack_pid,
@@ -2737,10 +2873,7 @@ fn execute_register_with_hydration_env_output(
                 },
             )
         }
-        Err(e @ (StoreError::AgentCollision { .. } | StoreError::LeadTaken { .. })) => {
-            Err((2, e.to_string()))
-        }
-        Err(e) => Err((1, e.to_string())),
+        Err(error) => Err(registration_error(error)),
     }
 }
 

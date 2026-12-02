@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use fl_core::agent::{
-    AgentRecord, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs, RegistryEvent,
-    RegistryEventKind, validate_agent_identity,
+    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
+    RegistryEvent, RegistryEventKind, validate_agent_identity,
 };
 use fl_core::at::At;
 use fl_core::authority::{
@@ -748,6 +748,14 @@ impl AgentRegistry for RedbStore {
     }
 
     fn register_agent(&self, args: RegisterAgentArgs) -> Result<AgentRecord, StoreError> {
+        self.register_agent_with_policy(args, AgentRegistrationPolicy::Trusted)
+    }
+
+    fn register_agent_with_policy(
+        &self,
+        args: RegisterAgentArgs,
+        policy: AgentRegistrationPolicy,
+    ) -> Result<AgentRecord, StoreError> {
         let (name_key, display_name, email) =
             validate_agent_identity(&args.display_name, args.email.as_deref())
                 .map_err(StoreError::InvalidState)?;
@@ -763,6 +771,29 @@ impl AgentRegistry for RedbStore {
 
         let tx = self.db.begin_write().map_err(backend)?;
         raise_format(&tx, FORMAT_WITH_STATE)?;
+
+        let existing_by_name: Option<AgentRecord> = {
+            let by_name = tx.open_table(AGENT_BY_NAME).map_err(backend)?;
+            let agents = tx.open_table(AGENTS).map_err(backend)?;
+            let id_opt = by_name
+                .get(name_key.as_str())
+                .map_err(backend)?
+                .map(|g| g.value().to_owned());
+            match id_opt {
+                Some(id_str) => {
+                    let raw = agents
+                        .get(id_str.as_str())
+                        .map_err(backend)?
+                        .map(|g| g.value().to_owned());
+                    match raw {
+                        Some(json) => Some(serde_json::from_str(&json).map_err(decode)?),
+                        None => None,
+                    }
+                }
+                None => None,
+            }
+        };
+        policy.check(&args, existing_by_name.as_ref())?;
 
         let mut pending_area_events = Vec::new();
         {
@@ -800,27 +831,6 @@ impl AgentRegistry for RedbStore {
             self.append_registry_event_in(&tx, &ev)?;
         }
 
-        let existing_by_name: Option<AgentRecord> = {
-            let by_name = tx.open_table(AGENT_BY_NAME).map_err(backend)?;
-            let agents = tx.open_table(AGENTS).map_err(backend)?;
-            let id_opt = by_name
-                .get(name_key.as_str())
-                .map_err(backend)?
-                .map(|g| g.value().to_owned());
-            match id_opt {
-                Some(id_str) => {
-                    let raw = agents
-                        .get(id_str.as_str())
-                        .map_err(backend)?
-                        .map(|g| g.value().to_owned());
-                    match raw {
-                        Some(json) => Some(serde_json::from_str(&json).map_err(decode)?),
-                        None => None,
-                    }
-                }
-                None => None,
-            }
-        };
         if let Some(ref existing) = existing_by_name
             && !args.replace
         {

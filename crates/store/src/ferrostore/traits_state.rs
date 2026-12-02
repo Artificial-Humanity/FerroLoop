@@ -12,8 +12,8 @@ use super::doc::{
 use crate::director::{DirectorChange, DirectorEdit, DirectorEditError};
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
-    AgentRecord, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs, RegistryEvent,
-    RegistryEventKind, validate_agent_identity,
+    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
+    RegistryEvent, RegistryEventKind, validate_agent_identity,
 };
 use fl_core::at::At;
 use fl_core::authority::{
@@ -447,6 +447,14 @@ impl AgentRegistry for FerroStore {
     }
 
     fn register_agent(&self, args: RegisterAgentArgs) -> Result<AgentRecord, StoreError> {
+        self.register_agent_with_policy(args, AgentRegistrationPolicy::Trusted)
+    }
+
+    fn register_agent_with_policy(
+        &self,
+        args: RegisterAgentArgs,
+        policy: AgentRegistrationPolicy,
+    ) -> Result<AgentRecord, StoreError> {
         let (name_key, display_name, email) =
             validate_agent_identity(&args.display_name, args.email.as_deref())
                 .map_err(StoreError::InvalidState)?;
@@ -463,6 +471,12 @@ impl AgentRegistry for FerroStore {
 
         self.with_write(|txn| {
             doc::raise_format(txn, FORMAT_WITH_STATE)?;
+            let existing_by_name = match doc::get_json::<String>(txn, AGENT_BY_NAME, &name_key)? {
+                Some(id_str) => doc::get_json::<AgentRecord>(txn, AGENTS, &id_str)?,
+                None => None,
+            };
+            policy.check(&args, existing_by_name.as_ref())?;
+
             let mut pending_area_events = Vec::new();
             for area_key in std::iter::once(&project).chain(extra_areas.iter()) {
                 if doc::get_json::<AreaRecord>(txn, AREAS, area_key)?.is_some() {
@@ -492,10 +506,6 @@ impl AgentRegistry for FerroStore {
                 append_registry_event(txn, ev)?;
             }
 
-            let existing_by_name = match doc::get_json::<String>(txn, AGENT_BY_NAME, &name_key)? {
-                Some(id_str) => doc::get_json::<AgentRecord>(txn, AGENTS, &id_str)?,
-                None => None,
-            };
             if let Some(ref existing) = existing_by_name
                 && !args.replace
             {

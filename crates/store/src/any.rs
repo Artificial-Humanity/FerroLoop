@@ -26,6 +26,7 @@
 use crate::director::{DirectorChange, DirectorEdit, DirectorEditError};
 use crate::manifest::{Manifest, ManifestError};
 use crate::{FerroStore, ImportReport, RedbStore, backend};
+use fl_core::agent::AgentRegistrationPolicy;
 use fl_core::{
     AgentId, AgentRecord, AgentRegistry, AreaRecord, At, Attempt, Bindings, CachedSegment, Catalog,
     Decision, DeliveryReceipt, DeliveryStatus, Escalations, Finding, FindingId, Flushed,
@@ -1296,6 +1297,7 @@ delegate! {
         fn list_areas(&self) -> Result<Vec<AreaRecord>, StoreError>;
         fn delete_area(&self, area_key: &str, at: At, by: &str) -> Result<bool, StoreError>;
         fn register_agent(&self, args: RegisterAgentArgs) -> Result<AgentRecord, StoreError>;
+        fn register_agent_with_policy(&self, args: RegisterAgentArgs, policy: AgentRegistrationPolicy) -> Result<AgentRecord, StoreError>;
         fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError>;
         fn get_agent(&self, id: &AgentId) -> Result<Option<AgentRecord>, StoreError>;
         fn agent_by_name(&self, name_key: &str) -> Result<Option<AgentRecord>, StoreError>;
