@@ -388,13 +388,19 @@ function legacyProjectPreferenceLabel(
   return group.unassigned || references.isAmbiguousLabel(group.label) ? null : group.label;
 }
 
+// Matches MAX_AREA_DEPTH in crates/core/src/authority.rs.
+const MAX_ROSTER_PARENT_DEPTH = 32;
+
 function rosterProjectParent(group: ProjectGroup, groups: ReadonlyMap<string, ProjectGroup>) {
   let ancestor = group.parent;
-  // Every valid path from a leaf has at most three ancestors. A stale link,
-  // cycle, or excessively deep path leaves each affected group visible as a root.
-  for (let depth = 0; ancestor && depth < 3; depth += 1) {
+  if (!ancestor) return null;
+  const seen = new Set([group.key]);
+  // A stale link, cycle, or excessively deep path leaves the group visible as a root.
+  for (let depth = 0; ancestor && depth < MAX_ROSTER_PARENT_DEPTH; depth += 1) {
+    if (seen.has(ancestor)) return null;
     const parent = groups.get(ancestor);
     if (!parent || parent.unassigned) return null;
+    seen.add(ancestor);
     ancestor = parent.parent;
   }
   return ancestor ? null : group.parent;
@@ -1011,6 +1017,18 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
       addGroup(slug, label, virtual, Boolean(project) || parent !== undefined, parent);
     }
 
+    // Only a stored project can be a parent. Agent assignments can add fallback roots below.
+    const roots: ProjectGroup[] = [];
+    for (const group of groups.values()) {
+      const parent = rosterProjectParent(group, groups);
+      if (parent) {
+        groups.get(parent)?.children.push(group);
+        group.linked = true;
+      } else {
+        roots.push(group);
+      }
+    }
+
     for (const item of enrichedAgents) {
       const { record, adapter } = item;
       const agentGroups = new Set(
@@ -1020,7 +1038,9 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
           if (known) return known;
           const label = rawProject.trim();
           const unassigned = areaReferences.isAmbiguousLabel(label);
-          return addGroup(slug, unassigned ? `${label} (unassigned)` : label, false, false, null, unassigned);
+          const group = addGroup(slug, unassigned ? `${label} (unassigned)` : label, false, false, null, unassigned);
+          roots.push(group);
+          return group;
         }),
       );
       const matches = !query ||
@@ -1048,16 +1068,6 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
       if (aIdx !== bIdx) return aIdx - bIdx;
       return a.label.localeCompare(b.label);
     };
-    const roots: ProjectGroup[] = [];
-    for (const group of groups.values()) {
-      const parent = rosterProjectParent(group, groups);
-      if (parent) {
-        groups.get(parent)?.children.push(group);
-        group.linked = true;
-      } else {
-        roots.push(group);
-      }
-    }
     const visible = (nodes: ProjectGroup[]): ProjectGroup[] => nodes
       .filter((group) => {
         group.children = visible(group.children);
