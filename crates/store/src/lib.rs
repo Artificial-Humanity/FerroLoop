@@ -30,6 +30,7 @@ pub(crate) fn guarded_unix_connect(
 pub mod any;
 pub mod cli;
 pub mod code_knowledge;
+pub mod director;
 mod f1_preparation;
 pub mod ferrostore;
 pub mod ferrowire;

@@ -1,0 +1,247 @@
+use std::sync::Barrier;
+
+use fl_core::authority::read_director_setting;
+use fl_core::state::{StateConcern, StatePayload, StateScope};
+use fl_core::store::{AgentRegistry, StateStore};
+use tempfile::TempDir;
+
+use super::*;
+use crate::any::{AnyStore, open_store};
+use crate::{FerroStore, RedbStore};
+
+fn for_each_engine(run: impl Fn(&AnyStore)) {
+    let dir = TempDir::new().unwrap();
+    let redb = RedbStore::open(&dir.path().join("test.redb")).unwrap();
+    let ferro = FerroStore::open(dir.path().join("test.fls")).unwrap();
+    run(&redb.into());
+    run(&ferro.into());
+}
+
+fn seed_director_areas(store: &AnyStore, at: &At, keys: &[&str]) {
+    for key in keys {
+        store
+            .upsert_area(AreaRecord::new(key, None, "test", at.clone(), "seed").unwrap())
+            .unwrap();
+    }
+}
+
+fn select_workspace(key: &str) -> DirectorEdit {
+    DirectorEdit::Setting(
+        serde_json::json!({"workspace_node": key})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+}
+
+fn parent_edit(area: &str, parent: &str) -> DirectorEdit {
+    DirectorEdit::Parent {
+        area: area.into(),
+        parent: Some(parent.into()),
+        raise_format: true,
+    }
+}
+
+fn authority_audit(store: &AnyStore, slug: &str) -> fl_core::authority::AuthorityAudit {
+    let entry = store
+        .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, slug)
+        .unwrap()
+        .unwrap();
+    let StatePayload::Runtime(runtime) = entry.payload else {
+        panic!("authority audit must be runtime state");
+    };
+    serde_json::from_value(runtime.value).unwrap()
+}
+
+fn assert_director_audit_rollback(store: &AnyStore) {
+    let at = At::from_unix_millis(10);
+    seed_director_areas(store, &at, &["a", "b"]);
+    let original_area = store.get_area("b").unwrap().unwrap();
+    let original_format = store.format_version().unwrap();
+    let original_events = store.registry_events_after(0).unwrap();
+    // The actor's length leaves the setting and area records valid and exceeds
+    // the runtime value limit only when serialized into the audit entry.
+    let actor = "x".repeat(fl_core::state::MAX_BODY_BYTES);
+    for edit in [select_workspace("a"), parent_edit("b", "a")] {
+        let result = store.edit_director(&edit, at.clone(), &actor);
+        assert!(matches!(
+            result,
+            Err(DirectorEditError::Store(StoreError::InvalidState(message)))
+                if message.contains("runtime value")
+        ));
+        assert_eq!(
+            read_director_setting(store).unwrap(),
+            DirectorSetting::default()
+        );
+        assert_eq!(store.get_area("b").unwrap().unwrap(), original_area);
+        assert_eq!(store.format_version().unwrap(), original_format);
+        assert_eq!(store.registry_events_after(0).unwrap(), original_events);
+        assert!(store.state_revisions_after(0).unwrap().is_empty());
+    }
+
+    // The same edits now succeed with a valid actor and distinct keys at one timestamp.
+    let (change, setting_audit) = store
+        .edit_director(&select_workspace("a"), at.clone(), "owner")
+        .unwrap();
+    let DirectorChange::Setting(setting) = change else {
+        panic!("expected setting change");
+    };
+    assert_eq!(setting.workspace_node.as_deref(), Some("a"));
+    assert_eq!(setting_audit, "fl-authority-audit-10-0");
+    let setting_audit = authority_audit(store, &setting_audit);
+    assert_eq!(
+        setting_audit.before["workspace_node"],
+        serde_json::Value::Null
+    );
+    assert_eq!(setting_audit.after["workspace_node"], "a");
+
+    let (change, parent_audit) = store
+        .edit_director(&parent_edit("b", "a"), at, "owner")
+        .unwrap();
+    let DirectorChange::Parent(area) = change else {
+        panic!("expected parent change");
+    };
+    assert_eq!(area.parent.as_deref(), Some("a"));
+    assert_eq!(
+        store.format_version().unwrap(),
+        Some(crate::FORMAT_WITH_AREA_PARENT)
+    );
+    let events = store.registry_events_after(0).unwrap();
+    assert_eq!(events.len(), original_events.len() + 1);
+    assert_eq!(
+        events.last().unwrap().1.kind,
+        fl_core::agent::RegistryEventKind::AreaUpsert(area)
+    );
+
+    assert_eq!(parent_audit, "fl-authority-audit-10-1");
+    let parent_audit = authority_audit(store, &parent_audit);
+    assert_eq!(parent_audit.by, "owner");
+    assert_eq!(parent_audit.area.as_deref(), Some("b"));
+    assert_eq!(parent_audit.before, serde_json::Value::Null);
+    assert_eq!(parent_audit.after, "a");
+}
+
+fn race_edits(
+    first: impl FnOnce() -> EditResult + Send,
+    second: impl FnOnce() -> EditResult + Send,
+) -> (EditResult, EditResult) {
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let start = &start;
+        let first = scope.spawn(move || {
+            start.wait();
+            first()
+        });
+        let second = scope.spawn(move || {
+            start.wait();
+            second()
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    })
+}
+
+type EditResult = Result<(DirectorChange, String), DirectorEditError>;
+
+fn assert_director_edit_races(first: &AnyStore, second: &AnyStore) {
+    let at = At::from_unix_millis(10);
+    seed_director_areas(first, &at, &["a", "b", "c", "d"]);
+    let (workspace, parent) = race_edits(
+        || first.edit_director(&select_workspace("b"), at.clone(), "workspace-owner"),
+        || second.edit_director(&parent_edit("b", "a"), at.clone(), "parent-owner"),
+    );
+
+    let setting = read_director_setting(first).unwrap();
+    let area = first.get_area("b").unwrap().unwrap();
+    let audit = match (workspace, parent) {
+        (
+            Ok((DirectorChange::Setting(_), audit)),
+            Err(DirectorEditError::WorkspaceHasParent(key)),
+        ) => {
+            assert_eq!(key, "b");
+            assert_eq!(setting.workspace_node.as_deref(), Some("b"));
+            assert!(area.parent.is_none());
+            assert_eq!(authority_audit(first, &audit).by, "workspace-owner");
+            audit
+        }
+        (
+            Err(DirectorEditError::WorkspaceHasParent(key)),
+            Ok((DirectorChange::Parent(_), audit)),
+        ) => {
+            assert_eq!(key, "b");
+            assert!(setting.workspace_node.is_none());
+            assert_eq!(area.parent.as_deref(), Some("a"));
+            assert_eq!(authority_audit(first, &audit).by, "parent-owner");
+            audit
+        }
+        results => panic!("one edit should commit and one should reject: {results:?}"),
+    };
+    assert_eq!(audit, "fl-authority-audit-10-0");
+    assert!(
+        first
+            .get_state_by_key(
+                &StateScope::Workspace,
+                StateConcern::Runtime,
+                "fl-authority-audit-10-1"
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    let (c, d) = race_edits(
+        || first.edit_director(&parent_edit("c", "d"), at.clone(), "first-owner"),
+        || second.edit_director(&parent_edit("d", "c"), at.clone(), "second-owner"),
+    );
+    let (area, audit) = match (c, d) {
+        (Ok(saved), Err(DirectorEditError::ParentLink(ParentLinkError::Cycle { .. })))
+        | (Err(DirectorEditError::ParentLink(ParentLinkError::Cycle { .. })), Ok(saved)) => saved,
+        results => panic!("one parent link should commit and one should form a cycle: {results:?}"),
+    };
+    let DirectorChange::Parent(area) = area else {
+        panic!("expected parent change");
+    };
+    let parent = area.parent.as_deref().unwrap();
+    assert_eq!(first.get_area(&area.area_key).unwrap(), Some(area.clone()));
+    assert!(first.get_area(parent).unwrap().unwrap().parent.is_none());
+    assert_eq!(audit, "fl-authority-audit-10-1");
+    assert_eq!(
+        authority_audit(first, &audit).area.as_deref(),
+        Some(area.area_key.as_str())
+    );
+}
+
+#[test]
+fn director_audit_failure_rolls_back_owner_edits_on_both_engines() {
+    for_each_engine(assert_director_audit_rollback);
+}
+
+#[test]
+fn director_owner_edits_validate_in_transaction_on_both_engines() {
+    for_each_engine(|store| assert_director_edit_races(store, store));
+}
+
+#[test]
+fn director_owner_edits_use_remote_ferrostore_transactions() {
+    use crate::ferrostore::{FerroStoreServer, default_socket_path_for_store};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("race.fls");
+    let _server = FerroStoreServer::bind_unix(
+        default_socket_path_for_store(&path),
+        FerroStore::open(&path).unwrap(),
+    )
+    .unwrap();
+    let first = open_store(&path).unwrap();
+    let second = open_store(&path).unwrap();
+    assert!(first.is_remote() && second.is_remote());
+    assert_director_edit_races(&first, &second);
+
+    let path = dir.path().join("rollback.fls");
+    let _rollback_server = FerroStoreServer::bind_unix(
+        default_socket_path_for_store(&path),
+        FerroStore::open(&path).unwrap(),
+    )
+    .unwrap();
+    let store = open_store(&path).unwrap();
+    assert!(store.is_remote());
+    assert_director_audit_rollback(&store);
+}
