@@ -2201,6 +2201,51 @@ impl RouteTable {
         }
     }
 
+    /// Check route ownership with the canonical workspace assignment guard held. An exact
+    /// observation of an installed supervisor route succeeds without changing the route table.
+    pub fn workspace_registration_needs_write(
+        &self,
+        registry: &impl AgentRegistry,
+        persona: &str,
+        route: &VendorRoute,
+        assignment_checked: bool,
+    ) -> Result<bool, String> {
+        let persona = normalize_persona(persona).ok_or_else(|| "invalid persona".to_owned())?;
+        if !assignment_checked
+            && let Some(agent) = registry
+                .agent_by_name(&persona)
+                .map_err(|e| e.to_string())?
+            && agent.role.has_review_authority()
+        {
+            if agent.status == AgentStatus::Active
+                && self
+                    .get(&persona)
+                    .is_some_and(|entry| entry.explicit && &entry.route == route)
+            {
+                return Ok(false);
+            }
+            return Err(format!(
+                "workspace route for supervisor `{persona}` must match the verified hosted assignment"
+            ));
+        }
+        if let Some(identity) = route.session_identity() {
+            for (name, entry) in &self.entries {
+                if name != &persona
+                    && entry.route.session_identity() == Some(identity)
+                    && registry
+                        .agent_by_name(name)
+                        .map_err(|error| error.to_string())?
+                        .is_some_and(|agent| agent.role.has_review_authority())
+                {
+                    return Err(format!(
+                        "session route belongs to workspace supervisor `{name}`"
+                    ));
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub fn register_route_checked(
         &mut self,
         args: RegisterRouteCheckArgs,

@@ -3614,6 +3614,7 @@ where
         let now = now_at();
         // The client may have timed out or disconnected before this handler publishes. Its
         // own fence cannot cover this thread, so keep this guard through the whole request.
+        let assignment_checked = matches!(&req, LocalRequest::RegisterWorkspaceRoute { .. });
         let (_assignments, supervisor_route) = match &req {
             LocalRequest::RegisterWorkspaceRoute {
                 registry,
@@ -3626,6 +3627,20 @@ where
                     Err(message) => return (LocalResponse::Error { message }, None),
                 }
             }
+            LocalRequest::RegisterRoute { .. } => match &self.workspace_registry {
+                Some(store) => match RegistryAuthorityGuard::acquire(store, false) {
+                    Ok(guard) => (Some(guard), false),
+                    Err(error) => {
+                        return (
+                            LocalResponse::Error {
+                                message: error.to_string(),
+                            },
+                            None,
+                        );
+                    }
+                },
+                None => (None, false),
+            },
             _ => (None, false),
         };
         match req {
@@ -3885,6 +3900,18 @@ where
                     let _order = lock(&self.enqueue_gate);
                     {
                         let mut routes = lock(&self.routes);
+                        if let Some(registry) = self.workspace_registry.as_deref() {
+                            match routes.workspace_registration_needs_write(
+                                registry,
+                                &norm,
+                                &route,
+                                assignment_checked,
+                            ) {
+                                Ok(true) => {}
+                                Ok(false) => return (LocalResponse::RouteRegistered, None),
+                                Err(message) => return (LocalResponse::Error { message }, None),
+                            }
+                        }
                         if explicit
                             && !crate::identity::same_opt_registration_identity(
                                 routes.get(&norm),
@@ -5124,6 +5151,111 @@ mod tests {
         let persisted = RouteTable::load(inner.config.routes_path.as_deref());
         assert_eq!(persisted.get("leslie").unwrap().route, route);
         assert!(RegistryAuthorityGuard::acquire(&store, true).is_ok());
+    }
+
+    #[test]
+    fn legacy_workspace_registration_holds_the_recast_fence_through_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(fl_store::open_store(&tmp.path().join("registry.fls")).unwrap());
+        let mut inner = rig_inner(&tmp, Arc::clone(&store), hosted_reference, |_, _, _| {});
+        Arc::get_mut(&mut inner).unwrap().workspace_registry = Some(Arc::clone(&store));
+        let route = VendorRoute::Webhook {
+            socket_path: tmp.path().join("recipient.sock"),
+        };
+        let request = LocalRequest::register("leslie", route.clone(), true);
+        let (entered, inside) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        *lock(&inner.registration_locked_hook) = Some((entered, blocked));
+        std::thread::scope(|scope| {
+            let service = scope.spawn(|| inner.handle_local_request(request).0);
+            inside.recv_timeout(Duration::from_secs(5)).unwrap();
+            let owner_attempt = RegistryAuthorityGuard::acquire(&store, true);
+            resume.send(()).unwrap();
+            assert!(matches!(owner_attempt, Err(RegistryAuthorityError::Busy)));
+            assert!(matches!(
+                service.join().unwrap(),
+                LocalResponse::RouteRegistered
+            ));
+        });
+        let persisted = RouteTable::load(inner.config.routes_path.as_deref());
+        assert_eq!(persisted.get("leslie").unwrap().route, route);
+        assert!(RegistryAuthorityGuard::acquire(&store, true).is_ok());
+    }
+
+    fn workspace_supervisor_route_rig(
+        tmp: &tempfile::TempDir,
+    ) -> (Arc<DaemonInner<AnyStore>>, VendorRoute) {
+        use fl_core::agent::RegisterAgentArgs;
+
+        let store = Arc::new(fl_store::open_store(&tmp.path().join("registry.fls")).unwrap());
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Leslie".into(),
+                email: None,
+                project: "sample".into(),
+                role: AgentRole::Lead,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: At::from_unix_millis(1),
+                by: "owner".into(),
+            })
+            .unwrap();
+        let mut inner = rig_inner(tmp, Arc::clone(&store), hosted_reference, |_, _, _| {});
+        Arc::get_mut(&mut inner).unwrap().workspace_registry = Some(store);
+        let route = VendorRoute::Codex {
+            thread_id: "current-native-thread".into(),
+            cwd: Some(tmp.path().to_path_buf()),
+        };
+        (inner, route)
+    }
+
+    #[test]
+    fn legacy_workspace_registration_cannot_create_a_supervisor_route() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (inner, route) = workspace_supervisor_route_rig(&tmp);
+        let response = inner
+            .handle_local_request(LocalRequest::register("leslie", route, true))
+            .0;
+        assert!(matches!(response, LocalResponse::Error { message }
+            if message.contains("verified hosted assignment")));
+        assert!(lock(&inner.routes).get("leslie").is_none());
+        assert!(!inner.config.routes_path.as_deref().unwrap().exists());
+    }
+
+    #[test]
+    fn legacy_workspace_registration_keeps_only_an_installed_supervisor_route() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (inner, route) = workspace_supervisor_route_rig(&tmp);
+        let request =
+            |persona: &str, route: VendorRoute| LocalRequest::register(persona, route, true);
+        let path = inner.config.routes_path.as_deref().unwrap();
+        {
+            let mut routes = lock(&inner.routes);
+            routes.upsert_explicit("leslie", route.clone(), At::from_unix_millis(100));
+            routes.save(Some(path)).unwrap();
+        }
+        let before = std::fs::read(path).unwrap();
+        let stale_route = VendorRoute::Codex {
+            thread_id: "retired-native-thread".into(),
+            cwd: Some(tmp.path().to_path_buf()),
+        };
+        assert!(matches!(
+            inner.handle_local_request(request("leslie", stale_route)).0,
+            LocalResponse::Error { message } if message.contains("verified hosted assignment")
+        ));
+        assert!(matches!(
+            inner
+                .handle_local_request(request("leslie", route.clone()))
+                .0,
+            LocalResponse::RouteRegistered
+        ));
+        assert!(matches!(
+            inner.handle_local_request(request("alias", route)).0,
+            LocalResponse::Error { message } if message.contains("supervisor")
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        assert!(lock(&inner.routes).get("alias").is_none());
     }
 
     #[test]

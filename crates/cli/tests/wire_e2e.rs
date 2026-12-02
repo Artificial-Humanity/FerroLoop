@@ -256,16 +256,73 @@ fn registry_authority_is_held_during_wire_route_publication() {
 
 #[test]
 fn daemon_binds_codex_native_route_from_generation_only_registration() {
-    assert_daemon_binds_codex_native_route_from_hosted_generation(false);
-    assert_daemon_binds_codex_native_route_from_hosted_generation(true);
+    assert_daemon_binds_codex_native_route_from_hosted_generation(false, false);
+    assert_daemon_binds_codex_native_route_from_hosted_generation(true, false);
 }
 
-fn assert_daemon_binds_codex_native_route_from_hosted_generation(supervisor: bool) {
+#[test]
+fn first_hosted_registration_waits_for_owner_launch_guard() {
+    assert_daemon_binds_codex_native_route_from_hosted_generation(true, true);
+}
+
+#[test]
+fn first_hosted_registration_expires_without_publishing_when_owner_guard_stays_busy() {
+    use fl_core::state::{StateConcern, StateScope};
+    use fl_core::{AgentRegistry, StateStore};
+    use fl_hub::lifecycle::{hydration_ack_slug, next_hydration_generation};
+    use fl_store::registry_authority::RegistryAuthorityGuard;
+    use std::time::{Duration, Instant};
+
+    let env = TestEnv::new();
+    let store_path = env.data_dir.join("fl/fl.redb");
+    let store = fl_store::open_store(&store_path).unwrap();
+    let _owner_guard = RegistryAuthorityGuard::acquire(&store, true).unwrap();
+    let generation = next_hydration_generation();
+    let started = Instant::now();
+    let output = env
+        .fl()
+        .args([
+            "wire",
+            "register",
+            "Feira",
+            "--project",
+            "sample",
+            "--role",
+            "assistant",
+            "--replace",
+        ])
+        .env("AGENT_PERSONA", "feira")
+        .env("AGENT_HYDRATION_GENERATION", &generation)
+        .env("CODEX_THREAD_ID", "current-native-thread")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("lifecycle operation is in progress"));
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    assert!(store.agent_by_name("feira").unwrap().is_none());
+    assert!(!env.routes_file.exists());
+    assert!(
+        store
+            .get_state_by_key(
+                &StateScope::Workspace,
+                StateConcern::Runtime,
+                &hydration_ack_slug(&generation)
+            )
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn assert_daemon_binds_codex_native_route_from_hosted_generation(
+    supervisor: bool,
+    owner_overlap: bool,
+) {
     use fl_core::agent::{AgentRole, RegisterAgentArgs};
-    use fl_core::{AgentRegistry, At};
+    use fl_core::state::{StateConcern, StateScope};
+    use fl_core::{AgentRegistry, At, StateStore};
     use fl_hub::lifecycle::{
-        HostedSessionRecord, HydrationStatus, STATUS_RUNNING, next_hydration_generation,
-        persist_hosted_session,
+        HostedSessionRecord, HydrationStatus, STATUS_RUNNING, hydration_ack_slug,
+        next_hydration_generation, persist_hosted_session,
     };
     use fl_wire::identity::{RouteTable, VendorRoute};
     use std::sync::Arc;
@@ -294,6 +351,7 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(supervisor: boo
         None
     };
     let generation = next_hydration_generation();
+    let ack_slug = hydration_ack_slug(&generation);
     let mut hosted = HostedSessionRecord {
         session_id: "codex:feira".into(),
         persona: "feira".into(),
@@ -332,7 +390,9 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(supervisor: boo
         updated_at_ms: 1,
         decommission_prepared_at_ms: None,
     };
-    persist_hosted_session(&*store, &hosted, "owner").unwrap();
+    if !owner_overlap {
+        persist_hosted_session(&*store, &hosted, "owner").unwrap();
+    }
     let mut daemon = fl_wire::daemon::spawn_workspace_daemon(
         Arc::clone(&store),
         fl_wire::daemon::DaemonConfig {
@@ -396,7 +456,46 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(supervisor: boo
     // Codex supplies the thread ID. Hosted hydration adds only persona and generation.
     let mut current = register("hosted-native-thread");
     current.env("AGENT_HYDRATION_GENERATION", &generation);
-    assert_eq!(run_json(current)["hydration_ack"], "written");
+    let current = if owner_overlap {
+        use fl_store::registry_authority::RegistryAuthorityGuard;
+
+        let owner_guard = RegistryAuthorityGuard::acquire(&store, true).unwrap();
+        let mut child = current
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let early_exit = child.try_wait().unwrap();
+        assert!(
+            RouteTable::load(Some(&env.routes_file))
+                .get("feira")
+                .is_none()
+        );
+        assert!(
+            store
+                .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &ack_slug)
+                .unwrap()
+                .is_none()
+        );
+        persist_hosted_session(&*store, &hosted, "owner").unwrap();
+        drop(owner_guard);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            early_exit.is_none() && output.status.success(),
+            "startup should wait for the Owner guard: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    } else {
+        run_json(current)
+    };
+    assert_eq!(current["hydration_ack"], "written");
+    let ack = store
+        .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &ack_slug)
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.state_revisions(&ack.id).unwrap().len(), 1);
 
     let table = RouteTable::load(Some(&env.routes_file));
     assert_eq!(

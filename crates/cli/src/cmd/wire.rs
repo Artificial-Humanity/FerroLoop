@@ -19,13 +19,15 @@ use fl_core::ids::MessageId;
 use fl_core::iri::Iri;
 use fl_core::state::{StateScope, validate_slug};
 use fl_core::store::{AgentRegistry, MessageStore, StoreError};
+use fl_store::AnyStore;
+use fl_store::registry_authority::{RegistryAuthorityError, RegistryAuthorityGuard};
 use fl_wire::daemon::{
     DEFAULT_LOCAL_RPC_TIMEOUT, DaemonConfig, LocalClient, LocalEvent, LocalRequest, LocalResponse,
     WorkspaceRouteRegistration, default_socket_path, spawn_workspace_daemon,
 };
 use fl_wire::dispatch_diagnostics::{
     RegistrationConflictReason, RegistrationDiagnosticOutcome, RouteAdapter,
-    RouteRegistrationDiagnostic,
+    RouteRegistrationDiagnostic, sanitize_generation_token,
 };
 use fl_wire::dispatcher::dispatch_message_for_store;
 use fl_wire::identity::{
@@ -362,17 +364,21 @@ pub fn resolve_caller_with_source(
     (persona, source)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct RouteRegistrationMeta<'a> {
     replace: bool,
     hosted_id: Option<&'a str>,
     hydration_generation: Option<&'a str>,
     hosted_session_verified: bool,
     unverified_process: bool,
-    workspace_assignment: Option<(
-        &'a fl_hub::lifecycle::RegistryAuthorityGuard,
-        Option<&'a AgentRecord>,
-    )>,
+    workspace_assignment: Option<WorkspaceRouteAssignment<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct WorkspaceRouteAssignment<'a> {
+    store: &'a AnyStore,
+    guard: &'a RegistryAuthorityGuard,
+    expected_agent: Option<&'a AgentRecord>,
 }
 
 fn cli_host_probes_allowed() -> bool {
@@ -898,15 +904,31 @@ fn record_caller_route_with_provenance_meta(
     explicit: bool,
     meta: RouteRegistrationMeta<'_>,
 ) -> Result<(), String> {
-    let prune_roster = explicit && !matches!(route, VendorRoute::Muse { .. });
+    let raw_store;
+    let _raw_guard;
+    let registry = if let Some(assignment) = meta.workspace_assignment {
+        assignment.store
+    } else {
+        raw_store = env.open_for_scope(Some(&StateScope::Workspace))?;
+        _raw_guard = RegistryAuthorityGuard::acquire(&raw_store, false)
+            .map_err(|error| error.to_string())?;
+        &raw_store
+    };
+    let prune_roster = explicit
+        && !matches!(route, VendorRoute::Muse { .. })
+        && (meta.workspace_assignment.is_some()
+            || !registry
+                .agent_by_name(persona)
+                .map_err(|error| error.to_string())?
+                .is_some_and(|agent| agent.role.has_review_authority()));
     let sock = resolve_socket_path(env, None);
     if let Ok(mut client) = LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT) {
         let hosted_id = meta.hosted_id.map(str::to_string);
         let hydration_generation = meta.hydration_generation.map(str::to_string);
-        let request = if let Some((assignments, expected_agent)) = meta.workspace_assignment {
+        let request = if let Some(assignment) = meta.workspace_assignment {
             LocalRequest::RegisterWorkspaceRoute {
-                registry: assignments.identity().clone(),
-                expected_agent: expected_agent.cloned(),
+                registry: assignment.guard.identity().clone(),
+                expected_agent: assignment.expected_agent.cloned(),
                 registration: WorkspaceRouteRegistration {
                     persona: persona.to_string(),
                     route,
@@ -937,6 +959,14 @@ fn record_caller_route_with_provenance_meta(
     } else {
         let rpath = resolve_routes_path_for(env);
         let mut table = RouteTable::load(Some(&rpath));
+        if !table.workspace_registration_needs_write(
+            registry,
+            persona,
+            &route,
+            meta.workspace_assignment.is_some(),
+        )? {
+            return Ok(());
+        }
         if explicit {
             if let Err(refusal) = table.register_route_checked(RegisterRouteCheckArgs {
                 persona: persona.to_string(),
@@ -2648,6 +2678,46 @@ fn registration_error(error: StoreError) -> (i32, String) {
     (code, error.to_string())
 }
 
+fn open_registration_registry(
+    env: &StateEnv<'_>,
+    generation: Option<&str>,
+) -> Result<(AnyStore, RegistryAuthorityGuard), (i32, String)> {
+    const STARTUP_WAIT: Duration = Duration::from_secs(5);
+    const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+    let mut store = env
+        .open_for_scope(Some(&StateScope::Workspace))
+        .map_err(|error| (1, error))?;
+    let error = match RegistryAuthorityGuard::acquire(&store, false) {
+        Ok(guard) => return Ok((store, guard)),
+        Err(error) => error,
+    };
+    if !matches!(error, RegistryAuthorityError::Busy)
+        || sanitize_generation_token(generation).is_none()
+    {
+        return Err((1, error.to_string()));
+    }
+
+    // A hosted agent can start before the Owner finishes its launch. Drop the store while
+    // waiting, so the Owner can continue registration and publish the final hosted record.
+    let path = store.registry_path().map_err(registration_error)?;
+    let kind = store.kind();
+    let deadline = Instant::now() + STARTUP_WAIT;
+    loop {
+        drop(store);
+        std::thread::sleep(RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+        if Instant::now() >= deadline {
+            return Err((1, RegistryAuthorityError::Busy.to_string()));
+        }
+        store = AnyStore::reopen_registry_file(&path, kind).map_err(registration_error)?;
+        match RegistryAuthorityGuard::acquire(&store, false) {
+            Ok(guard) => return Ok((store, guard)),
+            Err(RegistryAuthorityError::Busy) => {}
+            Err(error) => return Err((1, error.to_string())),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_register_with_hydration_env_output(
     env: &StateEnv<'_>,
@@ -2710,14 +2780,9 @@ fn execute_register_with_hydration_env_output(
         caller_generation
     };
 
-    let store = env
-        .open_for_scope(Some(&StateScope::Workspace))
-        .map_err(|e| (1, e))?;
     // Route publication is an external effect of the checked assignment. Hold the
     // workspace guard until publication, registration and hydration acknowledgement finish.
-    let assignments =
-        fl_hub::lifecycle::protect_registry_assignments(&store, fl_hub::lifecycle::Caller::Local)
-            .map_err(|error| (1, error.to_string()))?;
+    let (store, assignments) = open_registration_registry(env, fence_generation)?;
 
     let captured_session_id = captured_route
         .as_ref()
@@ -2822,7 +2887,11 @@ fn execute_register_with_hydration_env_output(
                 hydration_generation: verdict.effective_generation.as_deref(),
                 hosted_session_verified: verdict.hosted_session_verified,
                 unverified_process: verdict.unverified_process,
-                workspace_assignment: Some((&assignments, existing.as_ref())),
+                workspace_assignment: Some(WorkspaceRouteAssignment {
+                    store: &store,
+                    guard: &assignments,
+                    expected_agent: existing.as_ref(),
+                }),
             },
         )
         .map_err(|error| (1, format!("route registration failed: {error}")))?;
@@ -3536,6 +3605,63 @@ pub(crate) mod tests {
         let roster: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(roster["ada"]["session_id"], "keep");
     }
+
+    #[test]
+    fn standalone_raw_route_requires_the_workspace_fence_and_preserves_supervisor_routes() {
+        let rig = HookRig::new(Some("ada"));
+        let env = StateEnv {
+            explicit_db: Some(&rig.db),
+            default_store: &rig.db,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        let registry = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        registry
+            .register_agent(RegisterAgentArgs {
+                display_name: "Ada".into(),
+                email: None,
+                project: "sample".into(),
+                role: AgentRole::Lead,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: now_at(),
+                by: "owner".into(),
+            })
+            .unwrap();
+        let route = VendorRoute::Codex {
+            thread_id: "installed-thread".into(),
+            cwd: None,
+        };
+        let register = |name| record_caller_route_with_provenance(&env, name, route.clone(), true);
+        assert!(
+            register("ada")
+                .unwrap_err()
+                .contains("verified hosted assignment")
+        );
+        let path = rig.routes_path();
+        assert!(!path.exists());
+
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit("ada", route.clone(), now_at());
+        routes.save(Some(&path)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let owner = RegistryAuthorityGuard::acquire(&registry, true).unwrap();
+        assert!(
+            register("ada")
+                .unwrap_err()
+                .contains("operation is in progress")
+        );
+        drop(owner);
+        register("ada").unwrap();
+        assert!(
+            register("alias")
+                .unwrap_err()
+                .contains("workspace supervisor")
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
     #[test]
     fn registering_a_non_muse_route_prunes_only_that_personas_muse_roster_entry() {
         let rig = HookRig::new(Some("ada"));
