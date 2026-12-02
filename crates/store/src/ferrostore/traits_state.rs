@@ -30,6 +30,7 @@ use fl_core::state::{
 };
 use fl_core::store::{
     AgentRegistry, RegistryImportDeferrals, RegistryImportReport, StateStore, StoreError,
+    check_state_revision_key, check_state_revision_relocation_source,
 };
 
 fn append_registry_event(txn: &mut super::Txn, ev: &RegistryEvent) -> Result<u64, StoreError> {
@@ -141,16 +142,8 @@ fn apply_imported_state_revision(
     rev.entry_id = resolved_entry_id.clone();
     let mut existing_entry =
         doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_entry_id.as_str())?;
-    if let Some(ref existing) = existing_entry
-        && (existing.scope != rev.scope
-            || existing.concern != rev.concern
-            || existing.slug != rev.slug)
-    {
-        return Err(StoreError::Tampered {
-            id: resolved_entry_id.0,
-            detail: "revision changed immutable (scope, concern, slug) of existing state entry"
-                .into(),
-        });
+    if let Some(existing) = &existing_entry {
+        check_state_revision_key(&rev, existing)?;
     }
 
     let scope_wire = rev.scope.as_wire();
@@ -161,14 +154,18 @@ fn apply_imported_state_revision(
     if let Some(existing_id_str) = doc::get_json::<String>(txn, STATE_KEYS, &key)? {
         let existing_id = StateId(Iri::parse(&existing_id_str).map_err(decode)?);
         if existing_id != rev.entry_id {
+            let primary = doc::resolve_if_kind(txn, label, existing_id.iri(), Kind::State)?;
+            let mut local_entry = check_state_revision_relocation_source(
+                &rev,
+                &existing_id,
+                &primary,
+                doc::get_json(txn, STATE_ENTRIES, existing_id.as_str())?,
+            )?;
             doc::alias_unpublished(txn, Kind::State, existing_id.iri(), rev.entry_id.iri())?;
-            if let Some(mut local_entry) =
-                doc::take_json::<StateEntry>(txn, STATE_ENTRIES, existing_id.as_str())?
-            {
-                local_entry.id = rev.entry_id.clone();
-                doc::put_json(txn, STATE_ENTRIES, rev.entry_id.as_str(), &local_entry)?;
-                existing_entry = Some(local_entry);
-            }
+            txn.delete(STATE_ENTRIES, existing_id.as_str());
+            local_entry.id = rev.entry_id.clone();
+            doc::put_json(txn, STATE_ENTRIES, rev.entry_id.as_str(), &local_entry)?;
+            existing_entry = Some(local_entry);
             if let Some(mut conflict) =
                 doc::take_json::<StateConflict>(txn, STATE_CONFLICTS, existing_id.as_str())?
             {
@@ -1410,6 +1407,24 @@ impl StateStore for FerroStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_revision_import_rejects_stale_collision_source() {
+        let store = FerroStore::in_memory();
+        fl_core::conformance::state_revision_import_rejects_stale_collision_source(
+            &store,
+            |scope, concern, slug, id| {
+                store
+                    .put_doc_unchecked(
+                        STATE_KEYS,
+                        &doc::triple(&scope.as_wire(), concern.as_wire(), slug),
+                        &serde_json::json!(id.as_str()),
+                        false,
+                    )
+                    .unwrap();
+            },
+        );
+    }
 
     #[test]
     fn conditional_miss_leaves_pre_state_schema_unchanged() {

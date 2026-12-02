@@ -28,7 +28,8 @@ use crate::state::{
 };
 use crate::store::{
     AgentRegistry, Catalog, Handles, Ledger, MessageStore, RegistryImportDeferrals,
-    RegistryImportReport, StateStore, StoreError, Tracker, WorkflowStore,
+    RegistryImportReport, StateStore, StoreError, Tracker, WorkflowStore, check_state_revision_key,
+    check_state_revision_relocation_source,
 };
 use crate::workflow::{WorkflowDef, WorkflowRun, validate_workflow_def};
 use std::cell::RefCell;
@@ -336,16 +337,8 @@ impl Inner {
         let resolved_entry_id = StateId(self.resolve_if_kind(rev.entry_id.iri(), Kind::State)?);
         rev.entry_id = resolved_entry_id.clone();
         let mut existing_entry = self.state_entries.get(&resolved_entry_id).cloned();
-        if let Some(ref existing) = existing_entry
-            && (existing.scope != rev.scope
-                || existing.concern != rev.concern
-                || existing.slug != rev.slug)
-        {
-            return Err(StoreError::Tampered {
-                id: resolved_entry_id.0,
-                detail: "revision changed immutable (scope, concern, slug) of existing state entry"
-                    .into(),
-            });
+        if let Some(existing) = &existing_entry {
+            check_state_revision_key(&rev, existing)?;
         }
 
         let key = (
@@ -358,13 +351,18 @@ impl Inner {
         if let Some(existing_id) = self.state_by_key.get(&key).cloned()
             && existing_id != rev.entry_id
         {
+            let mut local_entry = check_state_revision_relocation_source(
+                &rev,
+                &existing_id,
+                &self.resolve_if_kind(existing_id.iri(), Kind::State)?,
+                self.state_entries.get(&existing_id).cloned(),
+            )?;
             self.alias_unpublished_id(Kind::State, existing_id.iri(), rev.entry_id.iri())?;
-            if let Some(mut local_entry) = self.state_entries.remove(&existing_id) {
-                local_entry.id = rev.entry_id.clone();
-                self.state_entries
-                    .insert(rev.entry_id.clone(), local_entry.clone());
-                existing_entry = Some(local_entry);
-            }
+            self.state_entries.remove(&existing_id);
+            local_entry.id = rev.entry_id.clone();
+            self.state_entries
+                .insert(rev.entry_id.clone(), local_entry.clone());
+            existing_entry = Some(local_entry);
             if let Some(mut conflict) = self.state_conflicts.remove(&existing_id) {
                 conflict.entry_id = rev.entry_id.clone();
                 self.state_conflicts.insert(rev.entry_id.clone(), conflict);
@@ -2749,6 +2747,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(message.id, id);
+    }
+
+    #[test]
+    fn state_revision_import_rejects_stale_collision_source() {
+        let store = MemStore::default();
+        crate::conformance::state_revision_import_rejects_stale_collision_source(
+            &store,
+            |scope, concern, slug, id| {
+                store.inner.borrow_mut().state_by_key.insert(
+                    (scope.as_wire(), concern.as_wire().into(), slug.into()),
+                    id.clone(),
+                );
+            },
+        );
     }
 
     #[test]

@@ -4437,6 +4437,95 @@ fn state_revision_import_preserves_occupied_ids<
     }
 }
 
+/// Exercise a stale key from a store written before collision sources were checked.
+pub fn state_revision_import_rejects_stale_collision_source<S: StateStore + Catalog + Handles>(
+    store: &S,
+    point_key_to: impl Fn(
+        &crate::state::StateScope,
+        crate::state::StateConcern,
+        &str,
+        &crate::ids::StateId,
+    ),
+) {
+    use crate::authority::{
+        DIRECTOR_SETTING_SLUG, DirectorSetting, read_director_setting, write_director_setting,
+    };
+    use crate::ids::{RevisionId, StateId};
+    use crate::state::{StateConcern, StateScope};
+
+    let at = At::from_unix_millis(10);
+    let setting = write_director_setting(
+        store,
+        &DirectorSetting {
+            workspace_node: Some("workspace".into()),
+            ..Default::default()
+        },
+        at.clone(),
+        "owner",
+    )
+    .unwrap();
+    let original = store
+        .get_state_by_key(
+            &StateScope::Workspace,
+            StateConcern::Runtime,
+            DIRECTOR_SETTING_SLUG,
+        )
+        .unwrap()
+        .unwrap();
+
+    // A valid offline import gives the protected entry a canonical ID and an old alias.
+    let mut revision = store.state_revisions(&original.id).unwrap().remove(0);
+    revision.parent_revisions = vec![revision.revision_id.clone()];
+    revision.revision_id = RevisionId(seq_iri(2_200));
+    revision.entry_id = StateId(seq_iri(2_201));
+    store
+        .import_state_revisions(std::slice::from_ref(&revision), at.clone())
+        .unwrap();
+    let protected = store.get_state(&original.id).unwrap().unwrap();
+    assert_ne!(protected.id, original.id);
+    let handle = store
+        .handle_of(Kind::State, protected.id.iri())
+        .unwrap()
+        .unwrap();
+    let log = store.state_revisions_after(0).unwrap();
+
+    revision.parent_revisions = vec![revision.revision_id.clone()];
+    revision.revision_id = RevisionId(seq_iri(2_202));
+    revision.entry_id = StateId(seq_iri(2_203));
+    revision.slug = "ordinary".into();
+
+    for indexed_id in [&protected.id, &original.id] {
+        point_key_to(
+            &revision.scope,
+            revision.concern,
+            &revision.slug,
+            indexed_id,
+        );
+        assert!(matches!(
+            store.import_state_revisions(std::slice::from_ref(&revision), at.clone()),
+            Err(StoreError::Tampered { id, .. }) if id == *indexed_id.iri()
+        ));
+        assert_eq!(
+            store.get_state(&original.id).unwrap(),
+            Some(protected.clone())
+        );
+        assert_eq!(
+            store.get_state(&protected.id).unwrap(),
+            Some(protected.clone())
+        );
+        assert_eq!(read_director_setting(store).unwrap(), setting);
+        assert_eq!(store.state_revisions_after(0).unwrap(), log);
+        assert_eq!(
+            store.resolve_handle(Kind::State, handle).unwrap().as_ref(),
+            Some(protected.id.iri())
+        );
+        assert!(matches!(
+            store.kind_of(revision.entry_id.iri()),
+            Err(StoreError::NotOwned { .. })
+        ));
+    }
+}
+
 fn direct_and_unregistered_persona_addressing_round_trips_across_registration<
     S: MessageStore + AgentRegistry + Catalog + Handles,
 >(

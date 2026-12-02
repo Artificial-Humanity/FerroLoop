@@ -21,6 +21,7 @@ use fl_core::state::{
 };
 use fl_core::store::{
     AgentRegistry, RegistryImportDeferrals, RegistryImportReport, StateStore, StoreError,
+    check_state_revision_key, check_state_revision_relocation_source,
 };
 use redb::{ReadableTable, TableDefinition};
 
@@ -306,16 +307,8 @@ impl RedbStore {
             &tx.open_table(STATE_ENTRIES).map_err(backend)?,
             resolved_entry_id.iri(),
         )?;
-        if let Some(ref existing) = existing_entry
-            && (existing.scope != rev.scope
-                || existing.concern != rev.concern
-                || existing.slug != rev.slug)
-        {
-            return Err(StoreError::Tampered {
-                id: resolved_entry_id.0,
-                detail: "revision changed immutable (scope, concern, slug) of existing state entry"
-                    .into(),
-            });
+        if let Some(existing) = &existing_entry {
+            check_state_revision_key(&rev, existing)?;
         }
 
         let scope_wire = rev.scope.as_wire();
@@ -332,6 +325,16 @@ impl RedbStore {
         if let Some(existing_id_str) = existing_key_id {
             let existing_id = StateId(Iri::parse(&existing_id_str).map_err(decode)?);
             if existing_id != rev.entry_id {
+                let primary = self.resolve_if_kind_in_wtx(tx, existing_id.iri(), Kind::State)?;
+                let mut local_entry = check_state_revision_relocation_source(
+                    &rev,
+                    &existing_id,
+                    &primary,
+                    json_at(
+                        &tx.open_table(STATE_ENTRIES).map_err(backend)?,
+                        existing_id.iri(),
+                    )?,
+                )?;
                 self.alias_unpublished_id_in(
                     tx,
                     Kind::State,
@@ -340,20 +343,13 @@ impl RedbStore {
                 )?;
                 {
                     let mut entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
-                    let removed = entries
-                        .remove(existing_id.as_str())
-                        .map_err(backend)?
-                        .map(|g| g.value().to_owned());
-                    if let Some(json) = removed {
-                        let mut local_entry: StateEntry =
-                            serde_json::from_str(&json).map_err(decode)?;
-                        local_entry.id = rev.entry_id.clone();
-                        let updated_json = serde_json::to_string(&local_entry).map_err(backend)?;
-                        entries
-                            .insert(rev.entry_id.as_str(), updated_json.as_str())
-                            .map_err(backend)?;
-                        existing_entry = Some(local_entry);
-                    }
+                    entries.remove(existing_id.as_str()).map_err(backend)?;
+                    local_entry.id = rev.entry_id.clone();
+                    let updated_json = serde_json::to_string(&local_entry).map_err(backend)?;
+                    entries
+                        .insert(rev.entry_id.as_str(), updated_json.as_str())
+                        .map_err(backend)?;
+                    existing_entry = Some(local_entry);
                 }
                 {
                     let mut conflicts = tx.open_table(STATE_CONFLICTS).map_err(backend)?;
@@ -2024,5 +2020,30 @@ impl StateStore for RedbStore {
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_revision_import_rejects_stale_collision_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(&dir.path().join("state.redb")).unwrap();
+        fl_core::conformance::state_revision_import_rejects_stale_collision_source(
+            &store,
+            |scope, concern, slug, id| {
+                let tx = store.db.begin_write().unwrap();
+                tx.open_table(STATE_KEYS)
+                    .unwrap()
+                    .insert(
+                        (scope.as_wire().as_str(), concern.as_wire(), slug),
+                        id.as_str(),
+                    )
+                    .unwrap();
+                tx.commit().unwrap();
+            },
+        );
     }
 }

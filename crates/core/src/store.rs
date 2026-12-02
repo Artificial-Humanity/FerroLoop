@@ -949,6 +949,40 @@ pub trait AgentRegistry {
     }
 }
 
+/// Reject changing the key of an existing entry during state revision import.
+pub fn check_state_revision_key(
+    revision: &StateRevision,
+    entry: &StateEntry,
+) -> Result<(), StoreError> {
+    if (&entry.scope, entry.concern, entry.slug.as_str())
+        != (&revision.scope, revision.concern, revision.slug.as_str())
+    {
+        return Err(StoreError::Tampered {
+            id: entry.id.0.clone(),
+            detail: "revision changed immutable (scope, concern, slug) of existing state entry"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+/// A same-key collision may relocate only the live primary row named by the key index.
+pub fn check_state_revision_relocation_source(
+    revision: &StateRevision,
+    indexed_id: &StateId,
+    primary: &Iri,
+    entry: Option<StateEntry>,
+) -> Result<StateEntry, StoreError> {
+    let entry = entry
+        .filter(|entry| &entry.id == indexed_id && indexed_id.iri() == primary)
+        .ok_or_else(|| StoreError::Tampered {
+            id: indexed_id.0.clone(),
+            detail: "state key index does not name its live primary entry".into(),
+        })?;
+    check_state_revision_key(revision, &entry)?;
+    Ok(entry)
+}
+
 /// Durable project/agent memory, handoff snapshots, and workflow runtime state (spec §1, §3).
 pub trait StateStore {
     fn upsert_state(&self, args: UpsertStateArgs) -> Result<StateEntry, StoreError>;
