@@ -2688,6 +2688,11 @@ fn execute_register_with_hydration_env_output(
     let store = env
         .open_for_scope(Some(&StateScope::Workspace))
         .map_err(|e| (1, e))?;
+    // Route publication is an external effect of the checked assignment. Hold the
+    // workspace guard until publication, registration and hydration acknowledgement finish.
+    let _assignments =
+        fl_hub::lifecycle::protect_registry_assignments(&store, fl_hub::lifecycle::Caller::Local)
+            .map_err(|error| (1, error.to_string()))?;
 
     let captured_session_id = captured_route
         .as_ref()

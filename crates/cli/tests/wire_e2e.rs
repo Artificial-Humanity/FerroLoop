@@ -168,6 +168,91 @@ fn register_json_reports_discarded_hydration_context() {
 }
 
 #[test]
+fn registry_authority_is_held_during_wire_route_publication() {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    use fl_core::AgentRegistry;
+    use fl_hub::lifecycle::{Caller, LifecycleError, protect_registry_assignments};
+    use fl_wire::daemon::{DaemonStatus, LocalRequest, LocalResponse};
+
+    let env = TestEnv::new();
+    let store_path = env.data_dir.join("fl/fl.redb");
+    let listener = UnixListener::bind(&env.sock_file).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let socket_path = env.sock_file.clone();
+    let (output, owner_result) = std::thread::scope(|threads| {
+        let peer = threads.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let receive = || {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "Wire request did not arrive");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept Wire request: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream).read_line(&mut line).unwrap();
+                (stream, serde_json::from_str::<LocalRequest>(&line).unwrap())
+            };
+            let (mut stream, request) = receive();
+            assert!(matches!(request, LocalRequest::Status { .. }));
+            let status = LocalResponse::Status(DaemonStatus {
+                node_id: "fixture-node".into(),
+                host: "fixture-host".into(),
+                socket_path,
+                listen_addr: None,
+                connected_peers: vec![],
+                routes: vec![],
+                dispatch_diagnostics: None,
+                registration_diagnostics: vec![],
+                pending_recipients: vec![],
+                codex_queues: vec![],
+            });
+            writeln!(stream, "{}", serde_json::to_string(&status).unwrap()).unwrap();
+            drop(stream);
+
+            let (mut stream, request) = receive();
+            assert!(
+                matches!(request, LocalRequest::RegisterRoute { persona, .. } if persona == "ada")
+            );
+            // The CLI has admitted the member and is waiting for publication to finish.
+            // Recast and Owner Git import must wait for this workspace guard.
+            let owner_store = fl_store::open_store(&store_path).unwrap();
+            let owner_result = protect_registry_assignments(&owner_store, Caller::Owner);
+            let ack = serde_json::to_string(&LocalResponse::RouteRegistered).unwrap();
+            writeln!(stream, "{ack}").unwrap();
+            owner_result
+        });
+        let output = env
+            .fl()
+            .args(["wire", "register", "Ada", "--project", "ferroloop"])
+            .env("CODEX_THREAD_ID", "01a1eb3a-351b-7000-8000-8225f982f971")
+            .output()
+            .unwrap();
+        (output, peer.join().unwrap())
+    });
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(matches!(owner_result, Err(LifecycleError::Conflict(_))));
+    let store = fl_store::open_store(&store_path).unwrap();
+    assert!(store.agent_by_name("ada").unwrap().is_some());
+    assert!(protect_registry_assignments(&store, Caller::Owner).is_ok());
+}
+
+#[test]
 fn daemon_binds_codex_native_route_from_generation_only_registration() {
     assert_daemon_binds_codex_native_route_from_hosted_generation(false);
     assert_daemon_binds_codex_native_route_from_hosted_generation(true);
