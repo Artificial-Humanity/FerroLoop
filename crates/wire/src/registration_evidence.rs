@@ -2,7 +2,6 @@
 //!
 //! This deliberately does not use `RouteTable::load`: permissive legacy recovery and
 //! passive discovery cannot establish the provenance needed for terminal mutation.
-use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +9,7 @@ use serde_json::Value;
 
 use crate::identity::{
     RouteEntry, RouteTable, normalize_persona, parse_hosted_identity, route_entry_proven_live,
+    validate_typed_route_entries,
 };
 
 fn strict_table(source: &Path) -> Result<RouteTable, &'static str> {
@@ -21,27 +21,7 @@ fn strict_table(source: &Path) -> Result<RouteTable, &'static str> {
         .get("entries")
         .and_then(Value::as_object)
         .ok_or("invalid registration source; re-register and resubmit")?;
-    let mut aliases = BTreeSet::new();
-    let mut personas = BTreeSet::new();
-    for (key, entry) in entries {
-        let alias = normalize_persona(key)
-            .ok_or("invalid registration source; re-register and resubmit")?;
-        if !aliases.insert(alias) {
-            return Err("ambiguous registration source; re-register and resubmit");
-        }
-        // Modern typed entries only; never reconstruct explicit identity from legacy defaults.
-        if !entry.is_object() || entry.get("route").is_none() {
-            return Err("incomplete registration source; re-register and resubmit");
-        }
-        let persona = entry
-            .get("persona")
-            .and_then(Value::as_str)
-            .and_then(normalize_persona)
-            .ok_or("invalid registration source; re-register and resubmit")?;
-        if !personas.insert(persona) {
-            return Err("ambiguous registration source; re-register and resubmit");
-        }
-    }
+    validate_typed_route_entries(entries)?;
     serde_json::from_value(value)
         .map_err(|_| "invalid registration source; re-register and resubmit")
 }

@@ -10297,26 +10297,32 @@ mod tests {
         ));
         let original = fs::read(&path).unwrap();
         let ada = lock(&rig.inner.routes).get("ada").unwrap().clone();
-        let damaged =
-            br#"{"unrelated":{"vendor":"codex","thread_id":"saved"},"ada":{"route":null}}"#;
-        fs::write(&path, damaged).unwrap();
-        for request in [
-            register("grace"),
-            LocalRequest::UnregisterRoute {
-                persona: "unrelated".into(),
-            },
-        ] {
-            let reply = rig.inner.handle_local_request(request).0;
-            assert!(
-                matches!(&reply, LocalResponse::Error { message }
-                if message.contains("restore a valid route file")
-                    && message.contains("routes-b.json")),
-                "{reply:?}"
-            );
-            assert_eq!(fs::read(&path).unwrap(), damaged);
-            assert_eq!(lock(&rig.inner.routes).get("ada"), Some(&ada));
-            assert_eq!(lock(&rig.inner.routes_disk).get("ada"), Some(&ada));
-            assert!(lock(&rig.inner.routes).get("grace").is_none());
+        let damaged_snapshots: &[&[u8]] = &[
+            br#"{"unrelated":{"vendor":"codex","thread_id":"saved"},"ada":{"route":null}}"#,
+            br#"{"entries":{},"unrelated":{"vendor":"codex","thread_id":"saved"}}"#,
+            br#"{"entries":{},"format_version":2}"#,
+        ];
+        for &damaged in damaged_snapshots {
+            fs::write(&path, damaged).unwrap();
+            for request in [
+                register("grace"),
+                LocalRequest::UnregisterRoute {
+                    persona: "unrelated".into(),
+                },
+            ] {
+                let reply = rig.inner.handle_local_request(request).0;
+                assert!(
+                    matches!(&reply, LocalResponse::Error { message }
+                    if message.contains("restore a valid route file")
+                        && message.contains("routes-b.json")),
+                    "{reply:?}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), damaged);
+                assert_eq!(lock(&rig.inner.routes).get("ada"), Some(&ada));
+                assert_eq!(lock(&rig.inner.routes_disk).get("ada"), Some(&ada));
+                assert!(lock(&rig.inner.routes).get("grace").is_none());
+                assert!(lock(&rig.inner.routes_disk).get("grace").is_none());
+            }
         }
 
         fs::write(&path, &original).unwrap();

@@ -1220,7 +1220,10 @@ fn standalone_registration_refuses_a_partially_decodable_route_snapshot() {
 
     let env = TestEnv::new();
     let complete = br#"{"unrelated":{"vendor":"codex","thread_id":"saved"}}"#;
-    let damaged = br#"{"unrelated":{"vendor":"codex","thread_id":"saved"},"partial":null}"#;
+    let damaged_snapshots: &[&[u8]] = &[
+        br#"{"unrelated":{"vendor":"codex","thread_id":"saved"},"partial":null}"#,
+        br#"{"entries":{},"unrelated":{"vendor":"codex","thread_id":"saved"}}"#,
+    ];
     let register = || {
         env.fl()
             .env("FL_WIRE_SOCKET", env.root.join("offline.sock"))
@@ -1229,14 +1232,16 @@ fn standalone_registration_refuses_a_partially_decodable_route_snapshot() {
             .output()
             .unwrap()
     };
-    std::fs::write(&env.routes_file, damaged).unwrap();
-    let output = register();
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("restore a valid route file"),
-        "{output:?}"
-    );
-    assert_eq!(std::fs::read(&env.routes_file).unwrap(), damaged);
+    for &damaged in damaged_snapshots {
+        std::fs::write(&env.routes_file, damaged).unwrap();
+        let output = register();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("restore a valid route file"),
+            "{output:?}"
+        );
+        assert_eq!(std::fs::read(&env.routes_file).unwrap(), damaged);
+    }
 
     std::fs::write(&env.routes_file, complete).unwrap();
     let before = RouteTable::load(Some(&env.routes_file));

@@ -12,6 +12,7 @@ use fl_core::at::At;
 use fl_core::state::validate_slug;
 use fl_core::store::AgentRegistry;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::dispatch_diagnostics::{
@@ -353,6 +354,74 @@ pub struct RouteTable {
     /// invalidation or identity-age normalization survives snapshot reconciliation.
     #[serde(skip)]
     passive_agy_revalidation: BTreeMap<String, PassiveAgyRevalidation>,
+}
+
+pub(crate) fn validate_typed_route_entries(
+    entries: &serde_json::Map<String, Value>,
+) -> Result<(), &'static str> {
+    let mut aliases = BTreeSet::new();
+    let mut personas = BTreeSet::new();
+    for (key, entry) in entries {
+        let alias = normalize_persona(key)
+            .ok_or("invalid registration source; re-register and resubmit")?;
+        if !aliases.insert(alias) {
+            return Err("ambiguous registration source; re-register and resubmit");
+        }
+        // Modern typed entries only; never reconstruct explicit identity from legacy defaults.
+        if !entry.is_object() || entry.get("route").is_none() {
+            return Err("incomplete registration source; re-register and resubmit");
+        }
+        let persona = entry
+            .get("persona")
+            .and_then(Value::as_str)
+            .and_then(normalize_persona)
+            .ok_or("invalid registration source; re-register and resubmit")?;
+        if !personas.insert(persona) {
+            return Err("ambiguous registration source; re-register and resubmit");
+        }
+    }
+    Ok(())
+}
+
+fn writer_entry_fields_known(source: &Value, route: &VendorRoute) -> bool {
+    let Some(entry) = source.as_object() else {
+        return false;
+    };
+    let Some(route_object) = entry.get("route").and_then(Value::as_object) else {
+        return false;
+    };
+    let route_fields: &[&str] = match route {
+        VendorRoute::Claude { .. } => &["pid", "session_id", "socket_path", "key_path"],
+        VendorRoute::Agy { .. } => &[
+            "conversation_id",
+            "ls_pid",
+            "ls_address",
+            "csrf_token",
+            "agentapi_exe",
+        ],
+        VendorRoute::Codex { .. } => &["thread_id", "cwd"],
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => {
+            &["session_id", "cwd", "tmux_target", "tmux_pane"]
+        }
+        VendorRoute::HostCli { .. } => &["vendor", "session_id", "cwd", "tmux_target", "tmux_pane"],
+        VendorRoute::Webhook { .. } => &["socket_path"],
+    };
+    entry.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "persona"
+                | "route"
+                | "updated_at"
+                | "identity_at"
+                | "explicit"
+                | "hosted_id"
+                | "hydration_generation"
+                | "registered_hosted_native_id"
+                | "pid_start_time"
+        )
+    }) && route_object
+        .keys()
+        .all(|key| key == "kind" || route_fields.contains(&key.as_str()))
 }
 
 #[derive(Debug, Clone)]
@@ -1909,20 +1978,33 @@ impl RouteTable {
         Ok(Some(table))
     }
 
-    fn decode_writer_table(value: &serde_json::Value) -> Option<Self> {
+    fn decode_writer_table(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
         if let Ok(mut table) = Self::deserialize(value) {
+            if object
+                .keys()
+                .any(|key| !matches!(key.as_str(), "entries" | "registration_diagnostics"))
+            {
+                return None;
+            }
+            table.entries =
+                Self::checked_writer_entries(object.get("entries")?.as_object()?, table.entries)?;
             table.sanitize_loaded_diagnostics();
             return Some(table);
         }
         if let Ok(entries) = BTreeMap::<String, RouteEntry>::deserialize(value) {
             return Some(Self {
-                entries,
+                entries: Self::checked_writer_entries(object, entries)?,
                 ..Self::default()
             });
         }
         let mut entries = BTreeMap::new();
         for (persona, item) in object {
+            // A typed entry cannot fall back to the historical flat projection,
+            // which would discard its registration metadata.
+            if item.get("route").is_some() {
+                return None;
+            }
             let (norm, entry) = Self::legacy_entry(persona, item)?;
             if entries.insert(norm, entry).is_some() {
                 return None;
@@ -1932,6 +2014,27 @@ impl RouteTable {
             entries,
             ..Self::default()
         })
+    }
+
+    fn checked_writer_entries(
+        source: &serde_json::Map<String, Value>,
+        entries: BTreeMap<String, RouteEntry>,
+    ) -> Option<BTreeMap<String, RouteEntry>> {
+        validate_typed_route_entries(source).ok()?;
+        entries
+            .into_iter()
+            .map(|(key, entry)| {
+                let alias = normalize_persona(&key)?;
+                // Canonical keys let later upserts find a mixed-case legacy row.
+                // A different persona would make the row claim two identities.
+                if normalize_persona(&entry.persona)? != alias
+                    || !writer_entry_fields_known(source.get(&key)?, &entry.route)
+                {
+                    return None;
+                }
+                Some((alias, entry))
+            })
+            .collect()
     }
 
     /// The table in `primary`, falling back to `legacy` (`~/.cache/agent-bus/routes.json`) only
@@ -6586,6 +6689,110 @@ mod tests {
             RouteTable::load_for_write(Some(&path)).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn writer_snapshot_preserves_flat_entries_persona_and_canonicalizes_aliases() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let mut typed_entry = serde_json::json!({
+            "persona": "Entries",
+            "route": {"kind": "codex", "thread_id": "native-id", "cwd": null},
+            "updated_at": At::from_unix_millis(100),
+            "identity_at": null,
+            "explicit": true,
+            "hosted_id": "codex:entries",
+            "hydration_generation": "hydration-1",
+            "registered_hosted_native_id": "native-id",
+            "pid_start_time": null,
+        });
+        let expected: RouteEntry = serde_json::from_value(typed_entry.clone()).unwrap();
+        for snapshot in [
+            serde_json::json!({"entries": typed_entry}),
+            serde_json::json!({"entries": {"Entries": typed_entry}}),
+        ] {
+            fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+            let mut table = RouteTable::load_for_write(Some(&path)).unwrap();
+            assert_eq!(table.get("entries"), Some(&expected));
+            table.upsert_explicit(
+                "ENTRIES",
+                VendorRoute::Codex {
+                    thread_id: "new-native-id".into(),
+                    cwd: None,
+                },
+                At::from_unix_millis(200),
+            );
+            table.save(Some(&path)).unwrap();
+            let saved = RouteTable::load_for_write(Some(&path)).unwrap();
+            assert_eq!(saved.entries.len(), 1);
+            assert!(matches!(
+                &saved.get("entries").unwrap().route,
+                VendorRoute::Codex { thread_id, .. } if thread_id == "new-native-id"
+            ));
+        }
+
+        fs::write(
+            &path,
+            br#"{"entries":{"vendor":"codex","session_id":"native-id","cwd":null}}"#,
+        )
+        .unwrap();
+        let legacy = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert_eq!(legacy.get("entries").unwrap().route, expected.route);
+        assert!(!legacy.get("entries").unwrap().explicit);
+
+        typed_entry["explicit"] = Value::Bool(false);
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"Entries": typed_entry})).unwrap(),
+        )
+        .unwrap();
+        let typed_flat = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert!(!typed_flat.get("entries").unwrap().explicit);
+    }
+
+    #[test]
+    fn writer_snapshot_refuses_unsupported_formats_and_ambiguous_typed_rows() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let ada = serde_json::json!({
+            "persona": "ada",
+            "route": {"kind": "codex", "thread_id": "ada-thread"},
+            "updated_at": At::from_unix_millis(100),
+        });
+        let mut grace = ada.clone();
+        grace["persona"] = Value::String("grace".into());
+        let mut same_persona = grace.clone();
+        same_persona["persona"] = Value::String("ADA".into());
+        let mut extra_entry_field = ada.clone();
+        extra_entry_field["new_registration_field"] = Value::Null;
+        let mut extra_route_field = ada.clone();
+        extra_route_field["route"]["new_route_field"] = Value::Bool(true);
+        let mut incomplete_typed = ada.clone();
+        incomplete_typed["route"] = Value::Null;
+        incomplete_typed["vendor"] = Value::String("codex".into());
+        incomplete_typed["thread_id"] = Value::String("legacy-thread".into());
+
+        for snapshot in [
+            serde_json::json!({
+                "entries": {"ada": ada},
+                "grace": {"vendor": "codex", "thread_id": "saved"},
+            }),
+            serde_json::json!({"entries": {"ada": ada}, "format_version": 2}),
+            serde_json::json!({"entries": {"ada": ada, "ADA": grace}}),
+            serde_json::json!({"ada": ada, "ADA": grace}),
+            serde_json::json!({"entries": {"ada": ada, "grace": same_persona}}),
+            serde_json::json!({"ada": ada, "grace": same_persona}),
+            serde_json::json!({"entries": {"other": ada}}),
+            serde_json::json!({"entries": {"ada": extra_entry_field}}),
+            serde_json::json!({"ada": extra_route_field}),
+            serde_json::json!({"ada": incomplete_typed}),
+        ] {
+            let bytes = serde_json::to_vec_pretty(&snapshot).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let error = RouteTable::load_for_write(Some(&path)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{snapshot}");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]
