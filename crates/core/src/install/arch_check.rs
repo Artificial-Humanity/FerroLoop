@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Components that belong to no product: the ones that serve every product (the binary's entry
 /// point, the MCP catalog writer and the installer's I/O), FerroBrowse, which ships inside
 /// the `fl` binary and has no product of its own, the standalone host crates, the concrete
-/// vendor host adapters (`fl_vendor_adapters`) composed at `fl_cli`, and the vendor adapter
-/// contracts (`ferrohost_contracts`).
+/// vendor host adapters (`fl_vendor_adapters`) composed at `fl_cli`, and the adapter
+/// contracts and libraries from FerroHost.
 pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_cli",
     "fl_mcp",
@@ -22,6 +22,10 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_host",
     "fl_host_proto",
     "fl_vendor_adapters",
+    "ferrohost_adapter_antigravity",
+    "ferrohost_adapter_grok",
+    "ferrohost_adapter_muse",
+    "ferrohost_adapter_support",
     "ferrohost_contracts",
 ];
 
