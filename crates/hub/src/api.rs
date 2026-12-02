@@ -434,6 +434,9 @@ fn route_http_request(state: &HubState, req: &HttpRequest) -> HttpResponse {
     if let Some(resp) = crate::director_api::route(state, &authority, req) {
         return resp;
     }
+    if let Some(resp) = crate::owner_git_registry_api::route(state, &authority, req) {
+        return resp;
+    }
     if let Some(resp) = crate::mcp_api::route(state, &authority, req) {
         return resp;
     }

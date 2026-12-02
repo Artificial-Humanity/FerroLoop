@@ -26,6 +26,9 @@ pub mod lifecycle;
 mod mcp_api;
 pub mod nodes;
 mod operators;
+mod owner_git_registry_api;
+#[cfg(target_os = "linux")]
+mod owner_git_registry_checkpoint;
 mod permissions_api;
 mod pr_feedback;
 mod project_config_lock;

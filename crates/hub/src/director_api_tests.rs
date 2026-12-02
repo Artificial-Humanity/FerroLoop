@@ -57,6 +57,32 @@ fn post(state: &HubState, path: &str, token: &str, body: Value) -> (u16, Value) 
     call(state, "POST", path, token, Some(&body))
 }
 
+#[test]
+fn owner_git_registry_import_refuses_peer_and_caller_supplied_trust() {
+    const IMPORT: &str = "/api/v1/registry/git/import";
+    let tmp = TempDir::new().unwrap();
+    let state = hub(&tmp);
+    let input = json!({ "source_id": "workspace-registry" });
+    assert_eq!(post(&state, IMPORT, PEER, input).0, 403);
+    assert_eq!(call(&state, "GET", IMPORT, OWNER, None).0, 405);
+    for key in [
+        "endpoint",
+        "branch_ref",
+        "verified_tip",
+        "raise_format",
+        "store",
+    ] {
+        let mut input = json!({ "source_id": "workspace-registry" });
+        input[key] = json!("caller-controlled");
+        assert_eq!(post(&state, IMPORT, OWNER, input).0, 400, "{key}");
+    }
+    let request = HttpRequest::new("POST", format!("{IMPORT}?remote=origin"))
+        .with_header("Authorization", format!("Bearer {OWNER}"))
+        .with_json_body(&json!({ "source_id": "workspace-registry" }));
+    assert_eq!(handle_http_request(&state, &request).status, 400);
+    assert!(!state.config.store_path.exists());
+}
+
 fn seed_areas(state: &HubState, keys: &[&str]) {
     let store = state.open_store().unwrap();
     for key in keys {
