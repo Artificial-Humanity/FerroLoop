@@ -1281,6 +1281,78 @@ fn standalone_explicit_registration_finds_a_mixed_case_route_key() {
     assert_eq!(persisted["entries"]["ada"]["route"], entry["route"]);
 }
 
+#[test]
+fn standalone_registration_checks_loose_agent_bus_claims_before_rewriting() {
+    use fl_wire::identity::RouteTable;
+
+    let env = TestEnv::new();
+    let register = || {
+        env.fl()
+            .env("FL_WIRE_SOCKET", env.root.join("offline.sock"))
+            .env("CODEX_THREAD_ID", "new-native")
+            .args(["wire", "register", "separate", "--project", "fixture"])
+            .output()
+            .unwrap()
+    };
+    for damaged in [
+        br#"{"alias":{"kind":"codex","thread_id":"a","persona":"Ada"},"ada":{"kind":"codex","thread_id":"b"}}"#.as_slice(),
+        br#"{"alias":{"kind":"codex","thread_id":"a","persona":"Ada"}}"#,
+        br#"{"ada":{"kind":"codex","thread_id":"a","persona":false}}"#,
+        br#"{"ada":{"kind":"codex","thread_id":"a","identity_at":"2026-10-10T00:00:00.000Z"}}"#,
+        br#"{"ada":{"kind":"codex","thread_id":"a","cwd":99}}"#,
+        br#"{"ada":{"kind":"codex","thread_id":"a","session_id":"b"}}"#,
+        br#"{"ada":{"kind":"codex","vendor":"muse","thread_id":"a"}}"#,
+        br#"{"ada":{"kind":"codex","thread_id":"a","pid":4294967296}}"#,
+        br#"{"ada":{"kind":"codex","thread_id":"a","updated_at":"2026-10-10T00:00:00.000invalid"}}"#,
+    ] {
+        std::fs::write(&env.routes_file, damaged).unwrap();
+        let output = register();
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(std::fs::read(&env.routes_file).unwrap(), damaged);
+    }
+
+    let old = json!({
+        "Ada": {"persona": "ADA", "kind": "codex", "thread_id": "a", "session_id": "a",
+                "cwd": "/fixture/project", "updated_at": "2026-10-10T00:00:00.123456Z",
+                "codex_exe": "/fixture/codex", "transcript_path": "/fixture/rollout.jsonl",
+                "pid": 42, "tmux_pane": "%1", "tmux_target": "codex:ada", "tmux_session": "codex"},
+        "bea": {"persona": "bea", "kind": "muse", "session_id": "b", "pid": null,
+                "cwd": null, "muse_exe": "/fixture/muse", "tmux_window": "bea",
+                "tmux_session": "muse", "tmux_pane": "%2", "socket_path": "/fixture/muse.sock"},
+        "cal": {"persona": "cal", "kind": "claude", "session_id": null,
+                "cwd": null, "pid": 42, "socket_path": "/fixture/42.sock", "peer_token": "fixture"},
+        "dee": {"kind": "grok", "sessionId": "d", "pid": 42, "grok_exe": "/fixture/grok"},
+        "eve": {"kind": "agy", "vendor": "antigravity", "conversation_id": "e", "cwd": "/fixture"},
+        "fay": {"kind": "host_cli", "vendor": "ollama", "session_id": "f"}
+    });
+    std::fs::write(&env.routes_file, serde_json::to_vec(&old).unwrap()).unwrap();
+    let output = register();
+    assert!(output.status.success(), "{output:?}");
+    let saved = RouteTable::load_for_write(Some(&env.routes_file)).unwrap();
+    assert_eq!(saved.entries.len(), 7);
+    assert_eq!(saved.get("ada").unwrap().persona, "ADA");
+    assert_eq!(
+        saved.get("ada").unwrap().updated_at.as_str(),
+        "2026-10-10T00:00:00.123Z"
+    );
+    assert_eq!(
+        saved.get("ada").unwrap().route.session_identity(),
+        Some(("codex", "a"))
+    );
+    assert_eq!(
+        saved.get("bea").unwrap().route.session_identity(),
+        Some(("muse", "b"))
+    );
+    assert_eq!(
+        saved.get("dee").unwrap().route.session_identity(),
+        Some(("grok", "d"))
+    );
+    let local = &saved.get("fay").unwrap().route;
+    assert_eq!(local.canonical_vendor(), "ollama");
+    assert_eq!(local.session_identity(), Some(("host_cli", "f")));
+    assert!(saved.get("separate").is_some());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn daemon_rebases_route_changes_after_other_process_publication() {

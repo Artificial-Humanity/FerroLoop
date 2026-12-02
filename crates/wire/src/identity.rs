@@ -2000,14 +2000,11 @@ impl RouteTable {
             });
         }
         let mut entries = BTreeMap::new();
-        for (persona, item) in object {
-            // A typed entry cannot fall back to the historical flat projection,
-            // which would discard its registration metadata.
-            if item.get("route").is_some() {
-                return None;
-            }
-            let (norm, entry) = Self::legacy_entry(persona, item)?;
-            if entries.insert(norm, entry).is_some() {
+        for (key, item) in object {
+            let alias = normalize_persona(key)?;
+            let (persona, route) = checked_legacy_route_item(&alias, item)?;
+            let entry = Self::legacy_entry_from_route(persona, route, item);
+            if entries.insert(alias, entry).is_some() {
                 return None;
             }
         }
@@ -2338,28 +2335,32 @@ impl RouteTable {
         }
     }
 
-    fn legacy_entry(persona: &str, item: &serde_json::Value) -> Option<(String, RouteEntry)> {
+    fn legacy_entry(persona: &str, item: &Value) -> Option<(String, RouteEntry)> {
         let persona = normalize_persona(persona)?;
         let route = parse_legacy_route_item(item)?;
+        Some((
+            persona.clone(),
+            Self::legacy_entry_from_route(persona, route, item),
+        ))
+    }
+
+    fn legacy_entry_from_route(persona: String, route: VendorRoute, item: &Value) -> RouteEntry {
         let updated_at = item
             .get("updated_at")
             .and_then(|v| v.as_str())
             .and_then(parse_flexible_at)
             .unwrap_or_else(|| At::from_unix_millis(0));
-        Some((
-            persona.clone(),
-            RouteEntry {
-                persona,
-                pid_start_time: route.route_pid().and_then(proc_start_time_ticks),
-                route,
-                updated_at,
-                identity_at: None,
-                explicit: false,
-                hosted_id: None,
-                hydration_generation: None,
-                registered_hosted_native_id: None,
-            },
-        ))
+        RouteEntry {
+            persona,
+            pid_start_time: route.route_pid().and_then(proc_start_time_ticks),
+            route,
+            updated_at,
+            identity_at: None,
+            explicit: false,
+            hosted_id: None,
+            hydration_generation: None,
+            registered_hosted_native_id: None,
+        }
     }
 
     pub fn push_registration_diagnostic(&mut self, diagnostic: RouteRegistrationDiagnostic) {
@@ -4845,6 +4846,148 @@ fn parse_flexible_at(raw: &str) -> Option<At> {
         }
     };
     At::parse(&format!("{date_time}.{millis_str}Z")).ok()
+}
+
+// Checked publication upgrades a loose Agent Bus row to RouteEntry. The
+// recovery reader is intentionally tolerant, so only use its projection
+// after checking the identity aliases and every field in the original row.
+fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, VendorRoute)> {
+    let fields = item.as_object()?;
+    let persona = match fields.get("persona") {
+        Some(value) => {
+            let persona = value.as_str()?;
+            // Historical writers use the map key as the delivery identity.
+            // A different embedded identity makes the row ambiguous even
+            // when the file has no other row with that name.
+            if normalize_persona(persona)?.as_str() != alias {
+                return None;
+            }
+            persona.to_owned()
+        }
+        None => alias.to_owned(),
+    };
+    let route = parse_legacy_route_item(item)?;
+    if let (Some(kind), Some(vendor)) = (fields.get("kind"), fields.get("vendor")) {
+        let kind = canonical_vendor_id(kind.as_str()?);
+        let vendor = canonical_vendor_id(vendor.as_str()?);
+        // An older generic host row could carry both its family and concrete adapter.
+        let generic_host = kind == "host_cli"
+            && matches!(&route, VendorRoute::HostCli { vendor: selected, .. } if selected == vendor);
+        if kind != vendor && !generic_host {
+            return None;
+        }
+    }
+
+    // In addition to fields consumed by the route, historical discovery
+    // emitted observation hints which carry no registration authority.
+    // The old inline Claude credential is also accepted for migration only.
+    // Wire reads that credential from its separate native key source.
+    let (text, pid): (&[&str], bool) = match &route {
+        VendorRoute::Claude { .. } => (
+            &["session_id", "socket_path", "key_path", "cwd", "peer_token"],
+            true,
+        ),
+        VendorRoute::Agy { .. } => (
+            &[
+                "conversation_id",
+                "ls_address",
+                "csrf_token",
+                "agentapi_exe",
+                "cwd",
+            ],
+            false,
+        ),
+        VendorRoute::Codex { .. } => (
+            &[
+                "thread_id",
+                "session_id",
+                "cwd",
+                "codex_exe",
+                "transcript_path",
+                "tmux_pane",
+                "tmux_target",
+                "tmux_session",
+            ],
+            true,
+        ),
+        VendorRoute::Muse { .. } => (
+            &[
+                "session_id",
+                "sessionId",
+                "cwd",
+                "tmux_target",
+                "tmux_pane",
+                "muse_exe",
+                "transcript_path",
+                "tmux_session",
+                "tmux_window",
+                "socket_path",
+            ],
+            true,
+        ),
+        VendorRoute::Grok { .. } => (
+            &[
+                "session_id",
+                "sessionId",
+                "cwd",
+                "tmux_target",
+                "tmux_pane",
+                "grok_exe",
+                "transcript_path",
+                "tmux_session",
+            ],
+            true,
+        ),
+        VendorRoute::HostCli { .. } => (
+            &["session_id", "sessionId", "cwd", "tmux_target", "tmux_pane"],
+            false,
+        ),
+        VendorRoute::Webhook { .. } => (&["socket_path"], false),
+    };
+    let valid_pid = |value: &Value| {
+        value.is_null() || value.as_u64().is_some_and(|pid| u32::try_from(pid).is_ok())
+    };
+    if !fields.iter().all(|(field, value)| match field.as_str() {
+        "persona" => true,
+        "kind" | "vendor" => value.is_string(),
+        "updated_at" => value.as_str().is_some_and(is_legacy_route_timestamp),
+        "pid" if pid => valid_pid(value),
+        "ls_pid" if matches!(route, VendorRoute::Agy { .. }) => valid_pid(value),
+        field => text.contains(&field) && (value.is_string() || value.is_null()),
+    }) {
+        return None;
+    }
+
+    let legacy_id_alias = match &route {
+        VendorRoute::Codex { .. } => Some("thread_id"),
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } | VendorRoute::HostCli { .. } => {
+            Some("sessionId")
+        }
+        _ => None,
+    };
+    if let Some(other) = legacy_id_alias.and_then(|alias| fields.get(alias))
+        && let Some(session) = fields.get("session_id")
+        && other != session
+    {
+        return None;
+    }
+    Some((persona, route))
+}
+
+fn is_legacy_route_timestamp(raw: &str) -> bool {
+    let raw = raw.trim();
+    let utc = raw
+        .strip_suffix(['Z', 'z'])
+        .or_else(|| raw.strip_suffix("+00:00"))
+        .or_else(|| raw.strip_suffix("-00:00"))
+        .unwrap_or(raw);
+    let valid_suffix = utc.get(19..).is_some_and(|rest| {
+        rest.is_empty()
+            || rest.strip_prefix('.').is_some_and(|fraction| {
+                !fraction.is_empty() && fraction.bytes().all(|digit| digit.is_ascii_digit())
+            })
+    });
+    valid_suffix && parse_flexible_at(raw).is_some()
 }
 
 fn parse_legacy_route_item(item: &serde_json::Value) -> Option<VendorRoute> {
