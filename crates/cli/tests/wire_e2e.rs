@@ -1300,6 +1300,9 @@ fn standalone_registration_checks_loose_agent_bus_claims_before_rewriting() {
         br#"{"ada":{"kind":"codex","thread_id":"a","persona":false}}"#,
         br#"{"ada":{"kind":"codex","thread_id":"a","identity_at":"2026-10-10T00:00:00.000Z"}}"#,
         br#"{"ada":{"kind":"codex","thread_id":"a","cwd":99}}"#,
+        br#"{"ada":{"kind":"codex","thread_id":"a","thread_name":99}}"#,
+        br#"{"ada":{"kind":"codex","thread_id":"a","thread_name":null}}"#,
+        br#"{"ada":{"kind":"grok","session_id":"a","thread_name":"Ada"}}"#,
         br#"{"ada":{"kind":"codex","thread_id":"a","session_id":"b"}}"#,
         br#"{"ada":{"kind":"codex","vendor":"muse","thread_id":"a"}}"#,
         br#"{"ada":{"kind":"codex","thread_id":"a","pid":4294967296}}"#,
@@ -1323,13 +1326,16 @@ fn standalone_registration_checks_loose_agent_bus_claims_before_rewriting() {
                 "cwd": null, "pid": 42, "socket_path": "/fixture/42.sock", "peer_token": "fixture"},
         "dee": {"kind": "grok", "sessionId": "d", "pid": 42, "grok_exe": "/fixture/grok"},
         "eve": {"kind": "agy", "vendor": "antigravity", "conversation_id": "e", "cwd": "/fixture"},
-        "fay": {"kind": "host_cli", "vendor": "ollama", "session_id": "f"}
+        "fay": {"kind": "host_cli", "vendor": "ollama", "session_id": "f"},
+        // Named Codex discovery from the old Agent Bus session index.
+        "gin": {"persona": "gin", "kind": "codex", "thread_id": "g",
+                "thread_name": "Gin", "codex_exe": "/fixture/codex"}
     });
     std::fs::write(&env.routes_file, serde_json::to_vec(&old).unwrap()).unwrap();
     let output = register();
     assert!(output.status.success(), "{output:?}");
     let saved = RouteTable::load_for_write(Some(&env.routes_file)).unwrap();
-    assert_eq!(saved.entries.len(), 7);
+    assert_eq!(saved.entries.len(), 8);
     assert_eq!(saved.get("ada").unwrap().persona, "ADA");
     assert_eq!(
         saved.get("ada").unwrap().updated_at.as_str(),
@@ -1350,6 +1356,9 @@ fn standalone_registration_checks_loose_agent_bus_claims_before_rewriting() {
     let local = &saved.get("fay").unwrap().route;
     assert_eq!(local.canonical_vendor(), "ollama");
     assert_eq!(local.session_identity(), Some(("host_cli", "f")));
+    let named = saved.get("gin").unwrap();
+    assert_eq!(named.persona, "gin");
+    assert_eq!(named.route.session_identity(), Some(("codex", "g")));
     assert!(saved.get("separate").is_some());
 }
 

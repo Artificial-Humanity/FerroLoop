@@ -4951,6 +4951,7 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
         "persona" => true,
         "kind" | "vendor" => value.is_string(),
         "updated_at" => value.as_str().is_some_and(is_legacy_route_timestamp),
+        "thread_name" if matches!(route, VendorRoute::Codex { .. }) => value.is_string(),
         "pid" if pid => valid_pid(value),
         "ls_pid" if matches!(route, VendorRoute::Agy { .. }) => valid_pid(value),
         field => text.contains(&field) && (value.is_string() || value.is_null()),
