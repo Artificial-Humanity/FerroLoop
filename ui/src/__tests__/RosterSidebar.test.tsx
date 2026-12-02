@@ -154,7 +154,7 @@ describe("RosterSidebar", () => {
     expect(alphaToggle).toHaveAttribute("title", "Lab / Alpha");
     expect(first.compareDocumentPosition(alphaToggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(labGroup).toContainElement(alphaToggle);
-    expect(toggle("Lab / Alpha / Mobile")).toHaveTextContent("Mobile");
+    expect(within(toggle("Lab / Alpha / Mobile")).getByText("Mobile")).toBeVisible();
 
     fireEvent.click(alphaToggle);
     expect(toggle("Lab")).toHaveAttribute("aria-expanded", "true");
@@ -168,6 +168,39 @@ describe("RosterSidebar", () => {
     expect(toggle("Lab / Alpha")).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(toggle("Lab / Alpha"));
     expect(screen.getByTestId("agent-row-second")).toBeInTheDocument();
+  });
+
+  it("shows the full slash label when the stored direct parent has an unrelated name", () => {
+    render(nestedRoster(
+      [
+        nestedProject("research", "Research"),
+        nestedProject("benchmarks", "Benchmarks", "research"),
+        nestedProject("model-eval", "Research / Model Eval", "benchmarks"),
+      ],
+      [nestedAgent("first", "model-eval")],
+    ));
+
+    const benchmarks = screen.getByTestId("project-group-benchmarks");
+    const toggle = within(benchmarks).getByRole("button", { name: "Research / Model Eval" });
+    expect(within(toggle).getByText("Research / Model Eval")).toBeVisible();
+    expect(toggle).toHaveAttribute("title", "Research / Model Eval");
+  });
+
+  it("matches slash prefixes with trimmed segments and NFC while preserving case", () => {
+    const matching = "Café/Research / Model Eval";
+    const differentCase = "CAFÉ / Research / Planning";
+    render(nestedRoster(
+      [
+        nestedProject("research", "Cafe\u0301 /  Research"),
+        nestedProject("model-eval", matching, "research"),
+        nestedProject("planning", differentCase, "research"),
+      ],
+      [nestedAgent("first", "model-eval"), nestedAgent("second", "planning")],
+    ));
+
+    const toggle = (label: string) => screen.getByRole("button", { name: label });
+    expect(within(toggle(matching)).getByText("Model Eval")).toBeVisible();
+    expect(within(toggle(differentCase)).getByText(differentCase)).toBeVisible();
   });
 
   it("nests 32 stored parent links and keeps an over-deep project visible at the root", () => {
@@ -192,7 +225,7 @@ describe("RosterSidebar", () => {
     expect(within(valid).getByTestId("agent-row-deep-agent")).toBeVisible();
     expect(within(overDeep).getByTestId("agent-row-too-deep-agent")).toBeVisible();
     expect(within(valid).getByRole("button", { name: "Roster / Tier 32" }))
-      .toContainElement(within(valid).getByText("Tier 32"));
+      .toHaveTextContent("Roster / Tier 32");
     expect(within(overDeep).getByRole("button", { name: "Roster / Tier 33" }))
       .toHaveTextContent("Roster / Tier 33");
 
