@@ -14,6 +14,7 @@ fn env(home: &TempDir) -> LifecycleEnv<'_> {
         runtime: &TmuxRuntime,
         key_probe: &ProvisionedKeys,
         workspace_root: None,
+        hydration_start: None,
         log_hydration_warnings: true,
         lifecycle_fence: None,
         blocker_evidence: None,

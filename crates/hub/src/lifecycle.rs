@@ -214,6 +214,8 @@ pub struct LifecycleEnv<'a> {
     /// Parent of the hub repository. A spin-up with no `cwd` may use a child directory
     /// whose name matches the project. `None` leaves an unresolved `cwd` unset.
     pub workspace_root: Option<&'a Path>,
+    /// The Hub's configured root, which may itself be a marked workspace.
+    pub(crate) hydration_start: Option<&'a Path>,
     /// Log guidance warnings independently of response consumption (the hub default).
     /// CLI callers disable this and render the returned warnings once in their output format.
     pub log_hydration_warnings: bool,
@@ -272,12 +274,19 @@ impl<'a> LifecycleEnv<'a> {
             runtime: &HostRuntime,
             key_probe: &HostKeyProbe,
             workspace_root: None,
+            hydration_start: None,
             log_hydration_warnings: true,
             direct_version_receipts: None,
             lifecycle_fence: None,
             blocker_evidence: None,
             vendor_catalogs: None,
         }
+    }
+
+    pub(crate) fn hydration_workspace(&self) -> Option<PathBuf> {
+        self.hydration_start
+            .or(self.workspace_root)
+            .and_then(fl_core::find_workspace_root)
     }
 
     /// Run a direct CLI operation, then record passive evidence from its exact launches
@@ -3006,6 +3015,7 @@ impl FakeRuntime {
             runtime: self,
             key_probe: &ProvisionedKeys,
             workspace_root: None,
+            hydration_start: None,
             log_hydration_warnings: true,
             lifecycle_fence: None,
             blocker_evidence: None,
@@ -5644,9 +5654,7 @@ pub(crate) fn registered_role_prompt_with_generation<S: StateStore + Catalog + A
     generation: Option<&str>,
 ) -> Result<crate::hydration::HydrationPrompt, LifecycleError> {
     let guidance = prepare_registered_role_guidance(store, role)?;
-    // workspace_root also supplies legacy runtime cwd defaults. Preserve that hint
-    // for launching, but require workspace markers before using it for guidance.
-    let workspace = env.workspace_root.and_then(fl_core::find_workspace_root);
+    let workspace = env.hydration_workspace();
     let context = crate::hydration::Context::resolve(
         store,
         env.home_override,
@@ -12781,6 +12789,7 @@ mod tests {
             runtime: &TmuxRuntime,
             key_probe: &ProvisionedKeys,
             workspace_root: None,
+            hydration_start: None,
             log_hydration_warnings: true,
             lifecycle_fence: None,
             blocker_evidence: None,

@@ -9039,6 +9039,7 @@ fn lifecycle_error_response(err: &LifecycleError) -> HttpResponse {
 pub(crate) fn lifecycle_env(state: &HubState) -> LifecycleEnv<'_> {
     let mut env = LifecycleEnv::new(state.config.home_override.as_deref());
     env.workspace_root = state.config.repo_root.parent();
+    env.hydration_start = Some(&state.config.repo_root);
     env.blocker_evidence = Some(&state.hosted_blocker_evidence);
     env.vendor_catalogs = Some(&state.vendor_catalogs);
     env
@@ -9920,7 +9921,7 @@ fn contextual_reforge_prompt(
         warnings,
     } = snapshot;
     let env = lifecycle_env(state);
-    let workspace = env.workspace_root.and_then(fl_core::find_workspace_root);
+    let workspace = env.hydration_workspace();
     let cwd = hosted
         .as_ref()
         .filter(|record| record.hosted)
@@ -12787,6 +12788,68 @@ mod council_guidance_tests {
                 by: "owner".into(),
             })
             .unwrap();
+    }
+
+    #[test]
+    fn hydration_hub_workspace_root_guides_a_pathless_child() {
+        use fl_core::agent::AreaRecord;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let parent = root.join(".agents/projects/portfolio");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir(root.join("Notes")).unwrap();
+        let file = parent.join("AGENTS.md");
+        std::fs::write(&file, "private parent contents").unwrap();
+        let state = HubState::new(HubServerConfig {
+            store_path: root.join("store.redb"),
+            repo_root: root.clone(),
+            home_override: Some(root.clone()),
+            owner_token: Some("owner-test-tok".into()),
+            ..HubServerConfig::default()
+        });
+        {
+            let store = state.open_store().unwrap();
+            store
+                .upsert_area(
+                    AreaRecord::new("portfolio", None, "parent", stamp::now(), "owner").unwrap(),
+                )
+                .unwrap();
+            let mut child =
+                AreaRecord::new("child-project", None, "child", stamp::now(), "owner").unwrap();
+            child.parent = Some("portfolio".into());
+            store.upsert_area(child).unwrap();
+        }
+        let post = |target, body: &Value| {
+            let request = HttpRequest::new("POST", target)
+                .with_header("Authorization", "Bearer owner-test-tok")
+                .with_json_body(body);
+            let response = handle_http_request(&state, &request);
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 200, "{body}");
+            body
+        };
+        let started = post(
+            "/api/v1/sessions/spin-up",
+            &json!({
+                "persona": "ada", "project": "child-project", "role": "assistant", "vendor": "claude"
+            }),
+        );
+        let restarted = post("/api/v1/hosted-sessions/claude%3Aada/restart", &json!({}));
+        assert_eq!(restarted["cwd"].as_str(), root.to_str());
+        assert_eq!(lifecycle_env(&state).workspace_root, root.parent());
+        let reforged =
+            build_reforge_prompt_with_hydrate(&state, "ada", || Some("EXTERNAL PROMPT".into()))
+                .unwrap();
+        let read = format!("Read `{}`.", file.display());
+        for (operation, prompt) in [
+            ("spin-up", started["prompt"].as_str().unwrap()),
+            ("restart", restarted["prompt"].as_str().unwrap()),
+            ("reforge", reforged.as_str()),
+        ] {
+            assert!(prompt.contains(&read), "{operation}: {prompt}");
+            assert!(!prompt.contains("private parent contents"));
+        }
     }
 
     #[test]
