@@ -64,28 +64,13 @@ pub(crate) fn slug_from_project_name(name: &str) -> Result<String, InitError> {
     checked_slug(&tokens.join("-")).map_err(|_| cannot_derive())
 }
 
-/// Return the verified root-to-parent chain. A malformed or incomplete linked area projects
-/// as a root. The walk is the shared, cycle-safe and depth-bounded
-/// [`fl_core::authority::parent_chain`]; for display each hop must also remove one name segment.
+/// Return the verified root-to-parent chain from the registry's stored links.
+/// Callers display areas with malformed or incomplete chains as roots.
 pub(crate) fn ancestors(
     areas: &BTreeMap<String, AreaRecord>,
     area: &AreaRecord,
 ) -> Option<Vec<String>> {
-    if area.parent.is_none() {
-        return Some(Vec::new());
-    }
     let mut links = parent_chain(areas, area).ok()?;
-    let mut expected = display_path(&area.name).ok()?;
-    for parent in &links {
-        let (prefix, _) = expected.rsplit_once('/')?;
-        if !matches_display_path(&areas.get(parent)?.name, prefix) {
-            return None;
-        }
-        expected.truncate(prefix.len());
-    }
-    if expected.contains('/') {
-        return None;
-    }
     links.reverse();
     Some(links)
 }
