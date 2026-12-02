@@ -2345,6 +2345,18 @@ impl RouteTable {
         Ok(recorded_diag)
     }
 
+    /// Serialize file-backed route read/modify/write operations.
+    pub fn lock_registration_file(path: &Path) -> std::io::Result<fs::File> {
+        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            fl_store::private::create_private_dir_all(parent)?;
+        }
+        let mut name = path.as_os_str().to_owned();
+        name.push(".registration.lock");
+        let guard = fl_store::private::open_private_lock(Path::new(&name))?;
+        guard.lock()?;
+        Ok(guard)
+    }
+
     pub fn save(&self, custom_path: Option<&Path>) -> std::io::Result<()> {
         #[cfg(test)]
         refuse_default_route_path(custom_path, "save");

@@ -8,7 +8,7 @@ use fl_core::store::StoreError;
 use serde::{Deserialize, Serialize};
 
 use crate::private::open_private_lock;
-use crate::{AnyStore, BackendKind};
+use crate::{AnyStore, BackendKind, StoreOptions};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryAuthorityError {
@@ -41,7 +41,16 @@ pub struct RegistryAuthorityGuard {
 
 impl RegistryAuthorityGuard {
     pub fn acquire(store: &AnyStore, exclusive: bool) -> Result<Self, RegistryAuthorityError> {
-        let store_path = store.registry_path()?;
+        Self::acquire_for_bound_file(store.registry_path()?, store.kind(), exclusive)
+    }
+
+    /// Use the physical path and engine of a previously opened local registry.
+    /// This lets a caller wait for authority without retaining a redb handle.
+    pub fn acquire_for_bound_file(
+        store_path: PathBuf,
+        store_kind: BackendKind,
+        exclusive: bool,
+    ) -> Result<Self, RegistryAuthorityError> {
         verify_registry_path(&store_path)?;
         let mut lock_path = store_path.as_os_str().to_owned();
         lock_path.push(".agent-authority.lock");
@@ -58,7 +67,7 @@ impl RegistryAuthorityGuard {
                     file,
                     identity: RegistryAuthorityIdentity {
                         store_path,
-                        store_kind: store.kind(),
+                        store_kind,
                     },
                 };
                 verify_registry_path(&guard.identity.store_path)?;
@@ -83,9 +92,25 @@ impl RegistryAuthorityGuard {
     }
 
     pub fn reopen_store(&self) -> Result<AnyStore, RegistryAuthorityError> {
+        self.reopen_store_with_redb_retries(StoreOptions::default().retries)
+    }
+
+    /// Reopen without waiting for an existing redb writer.
+    pub fn try_reopen_store(&self) -> Result<AnyStore, RegistryAuthorityError> {
+        self.reopen_store_with_redb_retries(0)
+    }
+
+    fn reopen_store_with_redb_retries(
+        &self,
+        redb_retries: u32,
+    ) -> Result<AnyStore, RegistryAuthorityError> {
         let path = &self.identity.store_path;
         verify_registry_path(path)?;
-        let store = AnyStore::reopen_registry_file(path, self.identity.store_kind)?;
+        let store = AnyStore::reopen_registry_file_with_redb_retries(
+            path,
+            self.identity.store_kind,
+            redb_retries,
+        )?;
         self.verify_store(&store)?;
         Ok(store)
     }

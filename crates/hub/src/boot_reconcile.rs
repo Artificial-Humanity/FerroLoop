@@ -811,6 +811,9 @@ fn remove_routes_of_pane(home: Option<&Path>, pane: &Pane) -> usize {
             if !path.is_file() {
                 continue;
             }
+            let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
+                continue;
+            };
             let mut table = RouteTable::load(Some(&path));
             let before = table.entries.len();
             table

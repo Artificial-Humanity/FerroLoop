@@ -66,7 +66,7 @@ impl HostedClaudeHook {
         {
             return Err(refused());
         }
-        // A member can use /clear in the same authenticated process. A
+        // A member can use /clear in the same process. A
         // supervisor must keep the native session selected by the Owner.
         if agent.role.has_review_authority()
             && value["vendor_session_id"].as_str() != Some(&self.native_session_id)
@@ -74,48 +74,67 @@ impl HostedClaudeHook {
             return Err(refused());
         }
 
-        let pid = value["pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok())
-            .filter(|pid| *pid > 0)
-            .ok_or_else(refused)?;
-        let start = value["pid_start_time"].as_u64().ok_or_else(refused)?;
-        if !identity::proc_alive_matching_start(pid, Some(start)) {
-            return Err(refused());
-        }
-        let vendor_pid = if identity::proc_is_shell_wrapper(pid) {
-            identity::resolve_vendor_cli_pid(pid).ok_or_else(refused)?
-        } else {
-            pid
-        };
-        let vendor_start = identity::proc_start_time_ticks(vendor_pid).ok_or_else(refused)?;
-        if !identity::pid_is_nearest_vendor_ancestor(caller_pid, vendor_pid, Some(vendor_start)) {
-            return Err(refused());
-        }
-        if let Some(route) = route {
-            let VendorRoute::Claude {
-                pid,
-                session_id,
-                socket_path,
-                key_path,
-            } = route
-            else {
-                return Err(refused());
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Preserve ordinary hosted hooks on platforms without the Linux
+            // process/socket probes. They still need the current generation.
+            let _ = (caller_pid, home);
+            return if !agent.role.has_review_authority()
+                && route.is_none_or(|route| {
+                    matches!(route, VendorRoute::Claude { session_id, .. }
+                        if session_id == &self.native_session_id)
+                }) {
+                Ok(())
+            } else {
+                Err(refused())
             };
-            if *pid != vendor_pid
-                || session_id != &self.native_session_id
-                || !socket_listens_in_process(socket_path, vendor_pid, vendor_start)
-                || *key_path
-                    != identity::resolve_claude_key_path(
-                        &home.join(".claude/sessions"),
-                        vendor_pid,
-                        socket_path,
-                    )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let pid = value["pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|pid| *pid > 0)
+                .ok_or_else(refused)?;
+            let start = value["pid_start_time"].as_u64().ok_or_else(refused)?;
+            if !identity::proc_alive_matching_start(pid, Some(start)) {
+                return Err(refused());
+            }
+            let vendor_pid = if identity::proc_is_shell_wrapper(pid) {
+                identity::resolve_vendor_cli_pid(pid).ok_or_else(refused)?
+            } else {
+                pid
+            };
+            let vendor_start = identity::proc_start_time_ticks(vendor_pid).ok_or_else(refused)?;
+            if !identity::pid_is_nearest_vendor_ancestor(caller_pid, vendor_pid, Some(vendor_start))
             {
                 return Err(refused());
             }
+            if let Some(route) = route {
+                let VendorRoute::Claude {
+                    pid,
+                    session_id,
+                    socket_path,
+                    key_path,
+                } = route
+                else {
+                    return Err(refused());
+                };
+                if *pid != vendor_pid
+                    || session_id != &self.native_session_id
+                    || !socket_listens_in_process(socket_path, vendor_pid, vendor_start)
+                    || *key_path
+                        != identity::resolve_claude_key_path(
+                            &home.join(".claude/sessions"),
+                            vendor_pid,
+                            socket_path,
+                        )
+                {
+                    return Err(refused());
+                }
+            }
+            Ok(())
         }
-        Ok(())
     }
 }
 
@@ -146,9 +165,4 @@ fn socket_listens_in_process(path: &Path, pid: u32, start: u64) -> bool {
     let stream = UnixStream::from(std::os::fd::OwnedFd::from(socket));
     let cred = crate::daemon::extract_peer_cred(&stream);
     cred.pid == Some(pid) && cred.start_time == Some(start)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn socket_listens_in_process(_: &Path, _: u32, _: u64) -> bool {
-    false
 }

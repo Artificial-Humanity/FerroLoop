@@ -600,6 +600,18 @@ fn claude_hosted_fixture(
     fl_hub::lifecycle::HostedSessionRecord,
     fl_core::ids::MessageId,
 ) {
+    claude_hosted_fixture_for(store, "feira", supervisor)
+}
+
+#[cfg(target_os = "linux")]
+fn claude_hosted_fixture_for(
+    store: &fl_store::AnyStore,
+    persona: &str,
+    supervisor: bool,
+) -> (
+    fl_hub::lifecycle::HostedSessionRecord,
+    fl_core::ids::MessageId,
+) {
     use fl_core::agent::{AgentRole, RegisterAgentArgs};
     use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
     use fl_core::{AgentRegistry, At, MessageStore};
@@ -612,7 +624,7 @@ fn claude_hosted_fixture(
     };
     store
         .register_agent(RegisterAgentArgs {
-            display_name: "Feira".into(),
+            display_name: persona.into(),
             email: None,
             project: "ferroloop".into(),
             role: role.clone(),
@@ -629,7 +641,7 @@ fn claude_hosted_fixture(
             sender_id: None,
             sender_name: "owner".into(),
             sender_host: None,
-            to: WireAddress::AgentName("feira".into()),
+            to: WireAddress::AgentName(persona.into()),
             kind: MessageKind::Mail,
             urgency: MessageUrgency::Normal,
             durable: true,
@@ -645,8 +657,8 @@ fn claude_hosted_fixture(
     let pid = std::process::id();
     (
         HostedSessionRecord {
-            session_id: "claude:feira".into(),
-            persona: "feira".into(),
+            session_id: format!("claude:{persona}"),
+            persona: persona.into(),
             project: "FerroLoop".into(),
             role: role.to_string(),
             vendor: "claude".into(),
@@ -661,7 +673,7 @@ fn claude_hosted_fixture(
             restart_policy: "on-failure".into(),
             restart_count: 0,
             tmux_target: None,
-            host_session_id: Some("Feira.claude".into()),
+            host_session_id: Some(format!("{persona}.claude")),
             cwd: None,
             context_window: None,
             posture: fl_core::permissions::Posture::Auto,
@@ -694,6 +706,18 @@ fn start_claude_hook(
     socket: Option<&std::path::Path>,
     database: Option<&std::path::Path>,
 ) -> std::process::Child {
+    start_claude_hook_for(env, "feira", generation, native_id, socket, database)
+}
+
+#[cfg(target_os = "linux")]
+fn start_claude_hook_for(
+    env: &TestEnv,
+    persona: &str,
+    generation: Option<&str>,
+    native_id: &str,
+    socket: Option<&std::path::Path>,
+    database: Option<&std::path::Path>,
+) -> std::process::Child {
     let mut cmd = env.fl();
     if let Some(db) = database {
         cmd.arg("--db").arg(db);
@@ -702,12 +726,12 @@ fn start_claude_hook(
         }
     }
     cmd.args(["wire", "hook", "claude"])
-        .env("AGENT_PERSONA", "feira")
+        .env("AGENT_PERSONA", persona)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(generation) = generation {
-        cmd.env("FL_HOSTED_ID", "claude:feira")
+        cmd.env("FL_HOSTED_ID", format!("claude:{persona}"))
             .env("AGENT_HYDRATION_GENERATION", generation);
     }
     if let Some(socket) = socket {
@@ -1026,6 +1050,111 @@ fn hosted_claude_hook_leaves_redb_available_while_waiting_for_owner() {
         store.list_wire_receipts(&message).unwrap()[0].status,
         DeliveryStatus::Acked
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hosted_claude_hook_does_not_outwait_its_deadline_for_a_redb_writer() {
+    use fl_core::MessageStore;
+    use fl_core::ferrowire::DeliveryStatus;
+    use fl_hub::lifecycle::persist_hosted_session;
+    use fl_store::registry_authority::RegistryAuthorityGuard;
+    use std::time::{Duration, Instant};
+
+    let env = TestEnv::new();
+    let db = env.data_dir.join("fl/fl.redb");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let store = fl_store::open_redb(&db).unwrap();
+    let (record, message) = claude_hosted_fixture(&store, false);
+    let owner = RegistryAuthorityGuard::acquire(&store, true).unwrap();
+    drop(store);
+    let started = Instant::now();
+    let mut child = start_claude_hook(
+        &env,
+        record.hydration_generation.as_deref(),
+        record.vendor_session_id.as_deref().unwrap(),
+        None,
+        Some(&db),
+    );
+    std::thread::sleep(Duration::from_millis(4600));
+    let before_deadline = child.try_wait().unwrap();
+    let store = owner.reopen_store().unwrap();
+    persist_hosted_session(&store, &record, "owner").unwrap();
+    drop(owner);
+    while started.elapsed() < Duration::from_millis(6250) && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let during_writer = child.try_wait().unwrap();
+    drop(store);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        before_deadline.is_none() && during_writer.is_some(),
+        "{output:?}"
+    );
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload, json!({}), "{output:?}");
+    let store = fl_store::open_redb(&db).unwrap();
+    assert_eq!(
+        store.list_wire_receipts(&message).unwrap()[0].status,
+        DeliveryStatus::Pending
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_hosted_claude_hooks_serialize_route_publication_and_receipts() {
+    use fl_core::MessageStore;
+    use fl_core::ferrowire::DeliveryStatus;
+    use fl_hub::lifecycle::persist_hosted_session;
+    use fl_wire::identity::RouteTable;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let env = TestEnv::new();
+    let store = fl_store::open_store(&env.data_dir.join("fl/fl.redb")).unwrap();
+    let (first, first_message) = claude_hosted_fixture_for(&store, "feira", false);
+    let (mut second, second_message) = claude_hosted_fixture_for(&store, "riva", false);
+    second.vendor_session_id = Some("01a1eb3a-351b-7000-8000-8225f982f972".into());
+    for record in [&first, &second] {
+        persist_hosted_session(&store, record, "owner").unwrap();
+    }
+    let socket = env.root.join(format!("{}.sock", std::process::id()));
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let lock = RouteTable::lock_registration_file(&env.routes_file).unwrap();
+    let run = |record: &fl_hub::lifecycle::HostedSessionRecord| {
+        start_claude_hook_for(
+            &env,
+            &record.persona,
+            record.hydration_generation.as_deref(),
+            record.vendor_session_id.as_deref().unwrap(),
+            Some(&socket),
+            None,
+        )
+    };
+    let mut first_hook = run(&first);
+    let second_hook = run(&second);
+    let duplicate_hook = run(&first);
+    std::thread::sleep(Duration::from_millis(250));
+    let early_exit = first_hook.try_wait().unwrap();
+    let wrote_route_while_locked = env.routes_file.exists();
+    drop(lock);
+    let mut counts = [0; 2];
+    for (idx, child) in [(0, first_hook), (1, second_hook), (0, duplicate_hook)] {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        counts[idx] += usize::from(payload["hookSpecificOutput"]["additionalContext"].is_string());
+    }
+    assert!(!wrote_route_while_locked && early_exit.is_none());
+    assert_eq!(counts, [1, 1]);
+    let routes = RouteTable::load(Some(&env.routes_file));
+    assert!(routes.get("feira").is_some() && routes.get("riva").is_some());
+    for message in [first_message, second_message] {
+        assert_eq!(
+            store.list_wire_receipts(&message).unwrap()[0].status,
+            DeliveryStatus::Acked
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

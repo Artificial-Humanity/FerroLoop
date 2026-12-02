@@ -552,6 +552,14 @@ pub(crate) fn save_route_scan(
     }
     let path = route_table_path(home_override);
     let saved = with_route_file_lock(|| {
+        let write_path = fl_wire::identity::resolve_routes_path(
+            path.as_deref(),
+            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
+            None,
+        );
+        let Ok(_lock) = RouteTable::lock_registration_file(&write_path) else {
+            return false;
+        };
         let mut live = RouteTable::load(path.as_deref());
         merge_route_scan(&mut live, base, scanned);
         live.save(path.as_deref()).is_ok()

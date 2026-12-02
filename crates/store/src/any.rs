@@ -188,6 +188,14 @@ pub fn open_store_with(path: &Path, options: &StoreOptions) -> Result<AnyStore, 
 
 /// Open a bound store file directly, without auto-migration or a server lookup.
 pub fn open_store_file(path: &Path, kind: BackendKind) -> Result<AnyStore, StoreError> {
+    open_store_file_with_redb_retries(path, kind, StoreOptions::default().retries)
+}
+
+fn open_store_file_with_redb_retries(
+    path: &Path,
+    kind: BackendKind,
+    redb_retries: u32,
+) -> Result<AnyStore, StoreError> {
     if !path.is_file() {
         return Err(backend("the bound store file is unavailable"));
     }
@@ -195,10 +203,7 @@ pub fn open_store_file(path: &Path, kind: BackendKind) -> Result<AnyStore, Store
         .map_err(|error| backend(error.to_string()))?;
     match kind {
         BackendKind::Redb => Ok(AnyStore {
-            backend: Backend::Redb(RedbStore::open_existing_with_retries(
-                path,
-                StoreOptions::default().retries,
-            )?),
+            backend: Backend::Redb(RedbStore::open_existing_with_retries(path, redb_retries)?),
             label: path.display().to_string(),
             file: Some(path.to_owned()),
         }),
@@ -993,6 +998,14 @@ impl AnyStore {
     /// path is already physical, so it must not undergo backend selection,
     /// extension changes, migrations or creation again.
     pub fn reopen_registry_file(path: &Path, kind: BackendKind) -> Result<Self, StoreError> {
+        Self::reopen_registry_file_with_redb_retries(path, kind, StoreOptions::default().retries)
+    }
+
+    pub(crate) fn reopen_registry_file_with_redb_retries(
+        path: &Path,
+        kind: BackendKind,
+        redb_retries: u32,
+    ) -> Result<Self, StoreError> {
         if kind == BackendKind::Ferro
             && let Some(store) = FerroStore::try_auto_remote(path)?
         {
@@ -1002,7 +1015,7 @@ impl AnyStore {
                 file: Some(path.to_owned()),
             });
         }
-        open_store_file(path, kind)
+        open_store_file_with_redb_retries(path, kind, redb_retries)
     }
 
     pub fn kind(&self) -> BackendKind {

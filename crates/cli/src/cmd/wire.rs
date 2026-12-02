@@ -406,6 +406,9 @@ fn record_registration_diagnostic(env: &StateEnv<'_>, diagnostic: RouteRegistrat
         }
         Err(_) => {
             let rpath = resolve_routes_path_for(env);
+            let Ok(_lock) = RouteTable::lock_registration_file(&rpath) else {
+                return;
+            };
             let mut table = RouteTable::load(Some(&rpath));
             table.push_registration_diagnostic(diagnostic);
             let _ = table.save(Some(&rpath));
@@ -976,20 +979,22 @@ fn record_caller_route_with_provenance_meta(
             response => return Err(format!("unexpected daemon response: {response:?}")),
         }
     } else {
+        if meta.hosted_claude_hook.is_some()
+            && let Err(error) = connection
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!(
+                "cannot connect to the selected Wire daemon: {error}"
+            ));
+        }
+        let rpath = resolve_routes_path_for(env);
+        let (_lock, mut table, incumbent_dead_override) =
+            lock_standalone_route_registration(&rpath, persona, explicit, &route, &meta)?;
         if let Some(claim) = meta.hosted_claude_hook {
-            if let Err(error) = connection
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(format!(
-                    "cannot connect to the selected Wire daemon: {error}"
-                ));
-            }
             let home =
                 std::env::var_os("HOME").ok_or("could not resolve the hosted Claude home")?;
             claim.verify(registry, std::process::id(), Some(&route), Path::new(&home))?;
         }
-        let rpath = resolve_routes_path_for(env);
-        let mut table = RouteTable::load(Some(&rpath));
         if !table.workspace_registration_needs_write(
             registry,
             persona,
@@ -1009,7 +1014,7 @@ fn record_caller_route_with_provenance_meta(
                 hosted_session_verified: meta.hosted_session_verified,
                 unverified_process: meta.unverified_process,
                 allow_host_probes: cli_host_probes_allowed(),
-                incumbent_dead_override: None,
+                incumbent_dead_override,
                 at: now_at(),
             }) {
                 let _ = table.save(Some(&rpath));
@@ -1028,6 +1033,52 @@ fn record_caller_route_with_provenance_meta(
         })?;
     }
     Ok(())
+}
+
+/// Probe outside the writer lock, then recheck that the probe still describes
+/// the incumbent we will make a route decision against.
+fn lock_standalone_route_registration(
+    path: &Path,
+    persona: &str,
+    explicit: bool,
+    route: &VendorRoute,
+    meta: &RouteRegistrationMeta<'_>,
+) -> Result<(std::fs::File, RouteTable, Option<bool>), String> {
+    let start = Instant::now();
+    for _ in 0..8 {
+        let snapshot = explicit.then(|| RouteTable::load(Some(path)));
+        let incumbent = snapshot.as_ref().and_then(|table| table.get(persona));
+        let dead = incumbent.filter(|entry| entry.explicit).and_then(|entry| {
+            fl_wire::identity::incumbent_conflict_reason(
+                entry,
+                route.canonical_vendor(),
+                route.session_identity(),
+                route.route_pid(),
+                meta.hosted_id,
+                meta.hydration_generation,
+            )
+            .map(|_| {
+                fl_wire::identity::explicit_route_entry_is_dead(
+                    entry,
+                    Some(persona),
+                    cli_host_probes_allowed(),
+                )
+            })
+        });
+        let lock = RouteTable::lock_registration_file(path).map_err(|error| error.to_string())?;
+        let table = RouteTable::load(Some(path));
+        if !explicit
+            || fl_wire::identity::same_opt_registration_identity(incumbent, table.get(persona))
+        {
+            return Ok((lock, table, dead));
+        }
+        if start.elapsed() >= Duration::from_secs(2) {
+            break;
+        }
+    }
+    Err(format!(
+        "route incumbent for `{persona}` changed during registration; retry"
+    ))
 }
 
 /// Remove just this persona from the external Muse restore list, preserving other entries.
@@ -1141,6 +1192,7 @@ fn remove_route_at(sock: &Path, paths: &[PathBuf], persona: &str) -> Result<(), 
         if !path.is_file() {
             continue;
         }
+        let _lock = RouteTable::lock_registration_file(path).map_err(|error| error.to_string())?;
         let mut routes = RouteTable::load(Some(path));
         if routes.entries.remove(persona).is_some() {
             routes.save(Some(path)).map_err(|error| error.to_string())?;
@@ -2542,6 +2594,9 @@ fn execute_hosted_claude_hook(
             response => Err(format!("unexpected daemon response: {response:?}")),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let _lock = RouteTable::lock_registration_file(&resolve_routes_path_for(env))
+                .map_err(|error| error.to_string())?;
+            claim.verify(&store, std::process::id(), None, Path::new(&home))?;
             read_from_workspace(&store, filter, true)
         }
         Err(error) => Err(format!(
@@ -2825,7 +2880,7 @@ fn open_registration_registry(
     const STARTUP_WAIT: Duration = Duration::from_secs(5);
     const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
-    let mut store = env
+    let store = env
         .open_for_scope(Some(&StateScope::Workspace))
         .map_err(|error| (1, error))?;
     let error = match RegistryAuthorityGuard::acquire(&store, false) {
@@ -2842,16 +2897,20 @@ fn open_registration_registry(
     // waiting, so the Owner can continue registration and publish the final hosted record.
     let path = store.registry_path().map_err(registration_error)?;
     let kind = store.kind();
+    drop(store);
     let deadline = Instant::now() + STARTUP_WAIT;
     loop {
-        drop(store);
         std::thread::sleep(RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
         if Instant::now() >= deadline {
             return Err((1, RegistryAuthorityError::Busy.to_string()));
         }
-        store = AnyStore::reopen_registry_file(&path, kind).map_err(registration_error)?;
-        match RegistryAuthorityGuard::acquire(&store, false) {
-            Ok(guard) => return Ok((store, guard)),
+        match RegistryAuthorityGuard::acquire_for_bound_file(path.clone(), kind, false) {
+            Ok(guard) => match guard.try_reopen_store() {
+                Ok(store) if Instant::now() < deadline => return Ok((store, guard)),
+                Ok(_) => return Err((1, RegistryAuthorityError::Busy.to_string())),
+                Err(RegistryAuthorityError::Store(error)) if fl_store::is_redb_busy(&error) => {}
+                Err(error) => return Err((1, error.to_string())),
+            },
             Err(RegistryAuthorityError::Busy) => {}
             Err(error) => return Err((1, error.to_string())),
         }
@@ -3049,7 +3108,7 @@ fn execute_register_with_hydration_env_output(
             let ack_pid = captured_route_pid.or_else(|| {
                 fl_wire::identity::find_nearest_vendor_cli_ancestor_pid(std::process::id())
             });
-            let hydration_ack = match fl_hub::lifecycle::record_hydration_ack_with_runtime(
+            let hydration_ack = match fl_hub::lifecycle::record_hydration_ack_with_shared_authority(
                 &store,
                 &rec.name_key,
                 replace && (reattachment.is_none() || hosted_reattachment),

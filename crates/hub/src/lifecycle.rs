@@ -5055,6 +5055,52 @@ pub fn record_hydration_ack_with_runtime<S: StateStore>(
     caller_pid: Option<u32>,
     runtime: Option<&dyn SessionRuntime>,
 ) -> Result<bool, LifecycleError> {
+    record_hydration_ack_inner(
+        store,
+        persona,
+        replace,
+        caller_generation,
+        hosted_id,
+        caller_pid,
+        runtime,
+        true,
+    )
+}
+
+/// Verify a startup receipt without changing the runtime identity while the
+/// Wire registration transaction holds shared workspace authority.
+pub fn record_hydration_ack_with_shared_authority<S: StateStore>(
+    store: &S,
+    persona: &str,
+    replace: bool,
+    caller_generation: Option<&str>,
+    hosted_id: Option<&str>,
+    caller_pid: Option<u32>,
+    runtime: Option<&dyn SessionRuntime>,
+) -> Result<bool, LifecycleError> {
+    record_hydration_ack_inner(
+        store,
+        persona,
+        replace,
+        caller_generation,
+        hosted_id,
+        caller_pid,
+        runtime,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_hydration_ack_inner<S: StateStore>(
+    store: &S,
+    persona: &str,
+    replace: bool,
+    caller_generation: Option<&str>,
+    hosted_id: Option<&str>,
+    caller_pid: Option<u32>,
+    runtime: Option<&dyn SessionRuntime>,
+    update_hosted_record: bool,
+) -> Result<bool, LifecycleError> {
     if !replace {
         return Ok(false);
     }
@@ -5106,7 +5152,7 @@ pub fn record_hydration_ack_with_runtime<S: StateStore>(
     if !session_id.trim().is_empty()
         && let Some(mut rec) = find_hosted_session(store, &[&session_id])?
     {
-        let mut dirty = false;
+        let saved_pids = (rec.pid, rec.pid_start_time, rec.runtime_leader_pid);
         if rec.pid.is_none()
             && let Some(runtime) = runtime
         {
@@ -5123,7 +5169,6 @@ pub fn record_hydration_ack_with_runtime<S: StateStore>(
                 rec.pid = Some(rpid);
                 rec.pid_start_time = fl_wire::identity::proc_start_time_ticks(rpid);
                 rec.runtime_leader_pid = leader_pid;
-                dirty = true;
             }
         }
         if let Some(cpid) = caller_pid.filter(|&p| p > 0)
@@ -5145,7 +5190,6 @@ pub fn record_hydration_ack_with_runtime<S: StateStore>(
                         && let Some(st) = fl_wire::identity::proc_start_time_ticks(rec_pid)
                     {
                         rec.pid_start_time = Some(st);
-                        dirty = true;
                     }
                 } else if fl_wire::identity::proc_alive_matching_start(rec_pid, rec.pid_start_time)
                     && fl_wire::identity::proc_is_shell_wrapper(rec_pid)
@@ -5156,20 +5200,20 @@ pub fn record_hydration_ack_with_runtime<S: StateStore>(
                     rec.runtime_leader_pid = Some(rec_pid);
                     rec.pid = Some(vendor_pid);
                     rec.pid_start_time = fl_wire::identity::proc_start_time_ticks(vendor_pid);
-                    dirty = true;
                 } else {
                     return Ok(false);
                 }
             }
             // Without an independently recorded runtime PID, the caller cannot establish it.
         }
-        if rec.hydration_generation.as_deref() == Some(g_caller)
-            && rec.hydration_status != HydrationStatus::Confirmed
-        {
+        let confirmed = rec.hydration_generation.as_deref() == Some(g_caller)
+            && rec.hydration_status != HydrationStatus::Confirmed;
+        if confirmed {
             rec.hydration_status = HydrationStatus::Confirmed;
-            dirty = true;
         }
-        if dirty {
+        if update_hosted_record
+            && (confirmed || (rec.pid, rec.pid_start_time, rec.runtime_leader_pid) != saved_pids)
+        {
             persist_hosted_session(store, &rec, &persona_lower)?;
         }
     }
@@ -6970,6 +7014,9 @@ fn remove_routes_locked(
         if !path.is_file() {
             continue;
         }
+        let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
+            continue;
+        };
         let mut table = RouteTable::load(Some(&path));
         let before = table.entries.len();
         table.entries.retain(|key, entry| {
@@ -7188,6 +7235,11 @@ fn with_background_lifecycle_fence<T>(
         }
     }
 }
+
+// Hub launch writers take the persona fence before opening the store.
+// Canonical authority is a try-lock, including against a CLI lifecycle writer.
+type LaunchAuthority<S> = Option<fn(&S) -> Result<RegistryAuthorityGuard, LifecycleError>>;
+type LaunchStoreReopen<'a, G> = &'a dyn Fn(&RegistryAuthorityGuard) -> Result<G, LifecycleError>;
 
 fn reload_background_session<S: StateStore>(
     store: &S,
@@ -8469,6 +8521,9 @@ fn purge_cross_vendor_routes<S: StateStore>(
             if !path.is_file() {
                 continue;
             }
+            let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
+                continue;
+            };
             let mut table = RouteTable::load(Some(&path));
             let Some(key) = table
                 .entries
@@ -8970,9 +9025,24 @@ pub fn reconcile_dead_hosted_sessions<S: StateStore>(
 
 pub fn reconcile_dead_hosted_sessions_with_store<S, G, F>(
     store_guard: G,
+    reopen_store: F,
+    env: &LifecycleEnv<'_>,
+    by: &str,
+) -> Result<(), LifecycleError>
+where
+    S: StateStore,
+    G: std::ops::Deref<Target = S>,
+    F: FnMut() -> Result<G, LifecycleError>,
+{
+    reconcile_dead_hosted_sessions_with_launch_guard(store_guard, reopen_store, env, by, None)
+}
+
+fn reconcile_dead_hosted_sessions_with_launch_guard<S, G, F>(
+    store_guard: G,
     mut reopen_store: F,
     env: &LifecycleEnv<'_>,
     by: &str,
+    launch_guard: LaunchAuthority<S>,
 ) -> Result<(), LifecycleError>
 where
     S: StateStore,
@@ -8984,6 +9054,7 @@ where
     for candidate in records {
         with_background_lifecycle_fence(env, &candidate, "dead-reconcile", |env| {
             let guard = reopen_store()?;
+            let _launch = launch_guard.map(|protect| protect(&*guard)).transpose()?;
             let Some(record) = reload_background_session(&*guard, env, &candidate.session_id)?
             else {
                 return Ok(());
@@ -8999,11 +9070,12 @@ pub fn reconcile_dead_hosted_sessions_in_hub(
     by: &str,
 ) -> Result<(), LifecycleError> {
     let guard = state.try_open_lifecycle_store()?;
-    reconcile_dead_hosted_sessions_with_store(
+    reconcile_dead_hosted_sessions_with_launch_guard(
         guard,
         || state.open_store().map_err(LifecycleError::from),
         &crate::api::lifecycle_env(state),
         by,
+        Some(protect_hosted_launch),
     )
 }
 
@@ -10865,26 +10937,28 @@ where
     G: std::ops::Deref<Target = S>,
     F: FnMut() -> Result<G, LifecycleError>,
 {
-    reconcile_and_respawn_with_launch_guard(store_guard, reopen_store, env, on_event, |_| Ok(()))
+    reconcile_and_respawn_with_launch_guard(store_guard, reopen_store, env, on_event, None, None)
 }
 
-fn reconcile_and_respawn_with_launch_guard<S, G, F, Guard>(
+fn reconcile_and_respawn_with_launch_guard<S, G, F>(
     store_guard: G,
     mut reopen_store: F,
     env: &LifecycleEnv<'_>,
     mut on_event: impl FnMut(&str, serde_json::Value),
-    launch_guard: impl Fn(&S) -> Result<Guard, LifecycleError>,
+    launch_guard: LaunchAuthority<S>,
+    bound_reopen: Option<LaunchStoreReopen<'_, G>>,
 ) -> Result<Vec<RestartResponse>, LifecycleError>
 where
     S: StateStore + AgentRegistry + Catalog + MessageStore,
     G: std::ops::Deref<Target = S>,
     F: FnMut() -> Result<G, LifecycleError>,
 {
-    reconcile_dead_hosted_sessions_with_store(
+    reconcile_dead_hosted_sessions_with_launch_guard(
         store_guard,
         &mut reopen_store,
         env,
         AUTO_RESPAWN_ACTOR,
+        launch_guard,
     )?;
     if !env.spawn_runtime {
         return Ok(Vec::new());
@@ -10897,6 +10971,7 @@ where
     for record in candidates {
         with_background_lifecycle_fence(env, &record, "auto-respawn", |env| {
             let guard = reopen_store()?;
+            let launch = launch_guard.map(|protect| protect(&*guard)).transpose()?;
             let Some(mut fresh) = reload_background_session(&*guard, env, &record.session_id)?
             else {
                 return Ok(());
@@ -10922,7 +10997,6 @@ where
             {
                 return Ok(());
             }
-            let _launch = launch_guard(&*guard)?;
             let now = current_respawn_clock_ms();
             let mut rstate = match load_hosted_respawn_state(&*guard, &record.session_id) {
                 Ok(state) => state,
@@ -11028,10 +11102,15 @@ where
             ) {
                 return Ok(());
             }
-            // Nested restart borrows this proof through launch, store reopen and final effects.
+            // The nested restart may release its store for startup. Reopen
+            // the registry bound by this launch's guard.
+            let mut reopen = || match (launch.as_ref(), bound_reopen) {
+                (Some(authority), Some(open)) => open(authority),
+                _ => reopen_store(),
+            };
             match restart_hosted_session_with_store(
                 guard,
-                &mut reopen_store,
+                &mut reopen,
                 env,
                 &record.session_id,
                 AUTO_RESPAWN_ACTOR,
@@ -11065,7 +11144,7 @@ where
                             bounded_prerequisite_detail(&detail)
                         );
                     }
-                    if let Ok(guard) = reopen_store()
+                    if let Ok(guard) = reopen()
                         && let Ok(Some(current)) =
                             reload_background_session(&*guard, env, &record.session_id)
                         && current.stop_reason.as_deref()
@@ -11108,7 +11187,8 @@ pub fn reconcile_and_respawn_hosted_sessions_in_hub(
         |event, payload| {
             state.broadcast("sessions", event, payload);
         },
-        protect_hosted_launch,
+        Some(protect_hosted_launch),
+        Some(&|authority| state.reopen_registry_store(authority)),
     )
 }
 
@@ -11170,8 +11250,22 @@ pub fn reconcile_running_session_pids_with_store<S: StateStore>(
 
 pub fn reconcile_running_session_pids_with_reopen<S, G, F>(
     store_guard: G,
+    reopen_store: F,
+    env: &LifecycleEnv<'_>,
+) -> Result<usize, LifecycleError>
+where
+    S: StateStore,
+    G: std::ops::Deref<Target = S>,
+    F: FnMut() -> Result<G, LifecycleError>,
+{
+    reconcile_running_session_pids_with_launch_guard(store_guard, reopen_store, env, None)
+}
+
+fn reconcile_running_session_pids_with_launch_guard<S, G, F>(
+    store_guard: G,
     mut reopen_store: F,
     env: &LifecycleEnv<'_>,
+    launch_guard: LaunchAuthority<S>,
 ) -> Result<usize, LifecycleError>
 where
     S: StateStore,
@@ -11184,6 +11278,7 @@ where
     for candidate in records {
         updated += with_background_lifecycle_fence(env, &candidate, "pid-reconcile", |env| {
             let guard = reopen_store()?;
+            let _launch = launch_guard.map(|protect| protect(&*guard)).transpose()?;
             let Some(record) = reload_background_session(&*guard, env, &candidate.session_id)?
             else {
                 return Ok(0);
@@ -11229,10 +11324,11 @@ pub fn reconcile_running_session_pids_in_hub(
     state: &crate::HubState,
 ) -> Result<usize, LifecycleError> {
     let guard = state.try_open_lifecycle_store()?;
-    reconcile_running_session_pids_with_reopen(
+    reconcile_running_session_pids_with_launch_guard(
         guard,
         || state.open_store().map_err(LifecycleError::from),
         &crate::api::lifecycle_env(state),
+        Some(protect_hosted_launch),
     )
 }
 
@@ -14460,6 +14556,69 @@ mod tests {
     }
 
     #[test]
+    fn background_launch_reconcilers_defer_to_shared_workspace_proof() {
+        let home = TempDir::new().unwrap();
+        let store = fl_store::open_store(&home.path().join("fl.fls")).unwrap();
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+        let record = hosted_record("claude", "ada", STATUS_RUNNING, true);
+        persist_hosted_session(&store, &record, "fixture").unwrap();
+        let before = get_hosted_session_by_id(&store, &record.session_id).unwrap();
+        fake.live.borrow_mut().insert("Ada".into());
+        fake.set_unit_pid("Ada", std::process::id());
+
+        let proof = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+        let authority = Some(protect_hosted_launch as fn(&_) -> _);
+        reconcile_dead_hosted_sessions_with_launch_guard(
+            &store,
+            || Ok(&store),
+            &env,
+            "fixture",
+            authority,
+        )
+        .unwrap();
+        let updated = reconcile_running_session_pids_with_launch_guard(
+            &store,
+            || Ok(&store),
+            &env,
+            authority,
+        )
+        .unwrap();
+        assert_eq!(updated, 0);
+        assert!(fake.presence_calls.borrow().is_empty());
+        assert_eq!(
+            get_hosted_session_by_id(&store, &record.session_id).unwrap(),
+            before
+        );
+
+        drop(proof);
+        reconcile_dead_hosted_sessions_with_launch_guard(
+            &store,
+            || Ok(&store),
+            &env,
+            "fixture",
+            authority,
+        )
+        .unwrap();
+        assert!(!fake.presence_calls.borrow().is_empty());
+        let updated = reconcile_running_session_pids_with_launch_guard(
+            &store,
+            || Ok(&store),
+            &env,
+            authority,
+        )
+        .unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(
+            get_hosted_session_by_id(&store, &record.session_id)
+                .unwrap()
+                .unwrap()
+                .pid,
+            Some(std::process::id())
+        );
+    }
+
+    #[test]
     fn background_borrowed_sweep_never_acquires_an_uncovered_persona() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
@@ -14500,11 +14659,19 @@ mod tests {
     }
 
     #[test]
-    fn background_auto_keeps_file_ownership_through_survival_reopen_and_event() {
+    fn background_auto_keeps_file_and_registry_ownership_through_survival_reopen_and_event() {
+        use std::os::unix::fs::symlink;
+
         let _reset = RecoveryFixtureReset;
         let home = TempDir::new().unwrap();
+        let store_path = home.path().join("fixture.fls");
+        let launch_store = home.path().join("launch.fls");
+        let other_store = home.path().join("other.fls");
+        drop(fl_store::open_store(&launch_store).unwrap());
+        drop(fl_store::open_store(&other_store).unwrap());
+        symlink(&launch_store, &store_path).unwrap();
         let hub = std::sync::Arc::new(crate::HubState::new(crate::HubServerConfig {
-            store_path: home.path().join("fixture.fls"),
+            store_path: store_path.clone(),
             repo_root: home.path().into(),
             home_override: Some(home.path().into()),
             ..Default::default()
@@ -14565,12 +14732,19 @@ mod tests {
                     Err(LifecycleError::Conflict(_))
                 ));
                 // The fence remains owned while the store is released for the watch.
-                assert!(watch_hub.try_open_lifecycle_store().is_ok());
+                let store = watch_hub.try_open_lifecycle_store().unwrap();
+                assert!(matches!(
+                    RegistryAuthorityGuard::acquire(&store, false),
+                    Err(fl_store::registry_authority::RegistryAuthorityError::Busy)
+                ));
+                drop(store);
+                std::fs::remove_file(&store_path).unwrap();
+                symlink(&other_store, &store_path).unwrap();
             }))
         });
         TEST_CLAUDE_RESUME_SURVIVAL_WINDOW.with(|v| v.set(Some(Duration::from_millis(10))));
         let mut restarted = false;
-        let result = reconcile_and_respawn_hosted_sessions_with_store(
+        let result = reconcile_and_respawn_with_launch_guard(
             hub.open_store().unwrap(),
             || hub.open_store().map_err(LifecycleError::from),
             &env,
@@ -14583,17 +14757,25 @@ mod tests {
                     ));
                 }
             },
+            Some(protect_hosted_launch),
+            Some(&|authority| hub.reopen_registry_store(authority)),
         );
         TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| *hook.borrow_mut() = None);
         TEST_CLAUDE_RESUME_SURVIVAL_WINDOW.with(|v| v.set(None));
         assert_eq!(result.unwrap().len(), 1);
         assert!(watched.get() && restarted);
-        let store = hub.open_store().unwrap();
+        let store = hub.open_store_at(&launch_store).unwrap();
         assert_eq!(
             load_hosted_respawn_state(&*store, "claude:ada")
                 .unwrap()
                 .recovery_attempts,
             2
+        );
+        drop(store);
+        assert!(
+            list_hosted_sessions(&*hub.open_store().unwrap())
+                .unwrap()
+                .is_empty()
         );
     }
 

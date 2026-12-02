@@ -3639,20 +3639,36 @@ where
         if assignments.identity() != registry {
             return Err("Wire daemon is bound to a different workspace registry".into());
         }
+        self.verify_hosted_claude_hook(claim, route, peer)?;
+        Ok(assignments)
+    }
+
+    fn verify_hosted_claude_hook(
+        &self,
+        claim: &HostedClaudeHook,
+        route: Option<&VendorRoute>,
+        peer: PeerCred,
+    ) -> Result<(), String> {
+        let store = self
+            .workspace_registry
+            .as_deref()
+            .ok_or("hosted Claude hooks require a Wire daemon bound to the workspace registry")?;
+        #[cfg(target_os = "linux")]
         let pid = peer
             .pid
             .zip(peer.start_time)
             .filter(|(pid, start)| crate::identity::proc_alive_matching_start(*pid, Some(*start)))
             .map(|(pid, _)| pid)
             .ok_or("could not authenticate hosted Claude hook process")?;
+        #[cfg(not(target_os = "linux"))]
+        let pid = peer.pid.unwrap_or(0);
         let home = self
             .config
             .home_override
             .clone()
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .ok_or("could not resolve the hosted Claude home")?;
-        claim.verify(store, pid, route, &home)?;
-        Ok(assignments)
+        claim.verify(store, pid, route, &home)
     }
 
     fn handle_local_request_with_peer(
@@ -3663,6 +3679,7 @@ where
         let report_route_write = matches!(&req, LocalRequest::RegisterRouteWithReceipt { .. });
         let hosted_claude_route = matches!(&req, LocalRequest::RegisterHostedClaudeRoute { .. });
         let _hosted_guard;
+        let mut hosted_claude_claim = None;
         let req = match req {
             LocalRequest::RegisterRouteWithReceipt { registration } => {
                 LocalRequest::RegisterRoute {
@@ -3690,6 +3707,7 @@ where
                     Ok(guard) => guard,
                     Err(message) => return (LocalResponse::Error { message }, None),
                 };
+                hosted_claude_claim = Some(claim.clone());
                 LocalRequest::RegisterRoute {
                     hosted_id: normalize_persona(&claim.persona)
                         .map(|name| format!("claude:{name}")),
@@ -3708,6 +3726,7 @@ where
                         Ok(guard) => guard,
                         Err(message) => return (LocalResponse::Error { message }, None),
                     };
+                hosted_claude_claim = Some(claim.clone());
                 LocalRequest::Read {
                     filter: WireFilter {
                         recipient: normalize_persona(&claim.persona),
@@ -3802,6 +3821,11 @@ where
             LocalRequest::Read { filter, ack } => {
                 if ack && let Some(ref rec) = filter.recipient {
                     let _order = lock(&self.enqueue_gate);
+                    if let Some(claim) = &hosted_claude_claim
+                        && let Err(message) = self.verify_hosted_claude_hook(claim, None, peer_cred)
+                    {
+                        return (LocalResponse::Error { message }, None);
+                    }
                     let mut items = match self.store.list_wire_inbox(&filter) {
                         Ok(items) => items,
                         Err(e) => {
@@ -4012,6 +4036,12 @@ where
                     // Publish a route only while ordered with persistence and backlog enqueue.
                     // Otherwise a concurrent send could overtake older pending messages.
                     let _order = lock(&self.enqueue_gate);
+                    if let Some(claim) = &hosted_claude_claim
+                        && let Err(message) =
+                            self.verify_hosted_claude_hook(claim, Some(&route), peer_cred)
+                    {
+                        return (LocalResponse::Error { message }, None);
+                    }
                     {
                         let mut routes = lock(&self.routes);
                         if let Some(registry) = self.workspace_registry.as_deref() {
