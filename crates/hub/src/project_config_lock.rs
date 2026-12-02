@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
+use crate::lifecycle::LifecycleError;
 use crate::project_init::{InitError, conflict, failed};
 
 static LOCAL_CONFIG_LOCKS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
@@ -135,6 +136,47 @@ pub(crate) fn acquire(config: &Path, wait_local: bool) -> Result<ProjectConfigGu
 /// when the two callers use different config paths. Take this before opening the store.
 pub(crate) fn acquire_topology(store: &Path) -> Result<ProjectConfigGuard, InitError> {
     acquire_for(&fl_store::store_identity(store), ".director.lock", false)
+}
+
+/// Excludes Owner assignment changes for the duration of a lifecycle decision and its effects.
+/// The lock keys on the opened store file, independent of the runtime endpoint or of whether
+/// FerroStore is opened through its server. Operations never wait for this guard while holding
+/// a Hub store or persona guard.
+///
+/// Runtime entry points hold it from the final assignment check through their effects.
+/// The Hub's assignment entry points (Recast and Owner Git import) take it exclusively before
+/// their first write. The registry transaction still checks the caller's policy at commit.
+#[derive(Debug)]
+pub struct RegistryAuthorityGuard(File);
+
+impl Drop for RegistryAuthorityGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn acquire_registry_authority(
+    store: &fl_store::AnyStore,
+    exclusive: bool,
+) -> Result<RegistryAuthorityGuard, LifecycleError> {
+    let path = store.registry_file().ok_or_else(|| {
+        LifecycleError::Store("registry authority requires a bound workspace store".into())
+    })?;
+    let io = |error| LifecycleError::Store(format!("registry authority fence: {error}"));
+    let lock_path = lock_path(path, ".agent-authority.lock").map_err(io)?;
+    let file = open_lock(&lock_path).map_err(io)?;
+    let result = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match result {
+        Ok(()) => Ok(RegistryAuthorityGuard(file)),
+        Err(TryLockError::WouldBlock) => Err(LifecycleError::Conflict(
+            "workspace registry assignment or lifecycle operation is in progress; retry".into(),
+        )),
+        Err(TryLockError::Error(error)) => Err(io(error)),
+    }
 }
 
 fn acquire_for(

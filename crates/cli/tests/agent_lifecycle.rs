@@ -320,6 +320,72 @@ fn direct_decommission_and_retire_preserve_an_existing_supervisor_and_route() {
 }
 
 #[test]
+fn direct_lifecycle_waits_for_owner_assignment_changes_without_touching_the_seat() {
+    let env = Env::new();
+    env.spin_up("ada", "assistant", "claude").assert().success();
+    env.write_webhook_route("ada");
+    let routes = std::fs::read(env.routes()).unwrap();
+    let records = env.hosted_records();
+    let agents = env.roster(true);
+    let store = fl_store::open_store(&env.store()).unwrap();
+    let assignments =
+        fl_hub::lifecycle::protect_registry_assignments(&store, fl_hub::lifecycle::Caller::Owner)
+            .unwrap();
+    drop(store);
+
+    for mode in ["prepare", "teardown"] {
+        env.fl()
+            .args([
+                "agent",
+                "decommission",
+                "claude:ada",
+                "--mode",
+                mode,
+                "--by",
+                "local",
+            ])
+            .assert()
+            .code(2)
+            .stderr(contains("registry assignment or lifecycle operation"));
+    }
+    env.spin_up("ada", "assistant", "claude")
+        .assert()
+        .code(2)
+        .stderr(contains("registry assignment or lifecycle operation"));
+    env.fl()
+        .args([
+            "agent",
+            "remodel",
+            "claude:ada",
+            "--vendor",
+            "grok",
+            "--by",
+            "local",
+        ])
+        .assert()
+        .code(2)
+        .stderr(contains("registry assignment or lifecycle operation"));
+    assert_eq!(env.hosted_records(), records);
+    assert_eq!(env.roster(true), agents);
+    assert_eq!(std::fs::read(env.routes()).unwrap(), routes);
+
+    drop(assignments);
+    env.fl()
+        .args([
+            "agent",
+            "decommission",
+            "claude:ada",
+            "--mode",
+            "teardown",
+            "--by",
+            "local",
+        ])
+        .assert()
+        .success();
+    assert_eq!(env.hosted_records()[0]["status"], "decommissioned");
+}
+
+#[test]
 fn spin_up_of_an_active_agent_in_another_role_conflicts_and_changes_nothing() {
     let env = Env::new();
     env.spin_up("felicity", "assistant", "claude")

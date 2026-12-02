@@ -725,7 +725,22 @@ pub fn run<S: AgentRegistry + Handles + StateStore + Catalog + fl_core::MessageS
     run_with_store_file(store, cmd, None)
 }
 
-pub fn run_with_store_file<
+pub fn run_for_workspace(store: &fl_store::AnyStore, cmd: AgentCmd) -> Result<(), (i32, String)> {
+    let _assignments = if matches!(
+        cmd,
+        AgentCmd::SpinUp { .. } | AgentCmd::Decommission { .. } | AgentCmd::Remodel { .. }
+    ) {
+        Some(
+            lifecycle::protect_registry_assignments(store, lifecycle::Caller::Local)
+                .map_err(lifecycle_failure)?,
+        )
+    } else {
+        None
+    };
+    run_with_store_file(store, cmd, store.ferro_file())
+}
+
+fn run_with_store_file<
     S: AgentRegistry + Handles + StateStore + Catalog + fl_core::MessageStore,
 >(
     store: &S,

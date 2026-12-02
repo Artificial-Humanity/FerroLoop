@@ -634,12 +634,19 @@ fn handle_apply(state: &HubState, authority: &HubAuthority, req: &HttpRequest) -
     let personas: Vec<String> = plan.switches.iter().map(|sw| sw.persona.clone()).collect();
     let run = lifecycle::with_lifecycle_fences(&env, &personas, "balance-apply", |env| {
         Ok((|| -> HttpResponse {
-            let snap = {
+            let (snap, _assignments) = {
                 let store = match state.open_store() {
                     Ok(store) => store,
                     Err(e) => return store_error(e),
                 };
-                crate::discovery::snapshot_discovery_store(&store)
+                let assignments = match lifecycle::protect_registry_assignments(&store, caller) {
+                    Ok(guard) => guard,
+                    Err(failure) => return error(failure.status(), failure.to_string()),
+                };
+                (
+                    crate::discovery::snapshot_discovery_store(&store),
+                    assignments,
+                )
             };
             let sessions = discover_route_sessions_without_model_info(&snap, home);
             let store = match state.open_store() {

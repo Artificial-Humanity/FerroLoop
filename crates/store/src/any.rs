@@ -193,9 +193,14 @@ pub fn open_store_file(path: &Path, kind: BackendKind) -> Result<AnyStore, Store
     crate::recovery::admission::check_restore_admission(path)
         .map_err(|error| backend(error.to_string()))?;
     match kind {
-        BackendKind::Redb => {
-            Ok(RedbStore::open_with_retries(path, StoreOptions::default().retries)?.into())
-        }
+        BackendKind::Redb => Ok(AnyStore {
+            backend: Backend::Redb(RedbStore::open_with_retries(
+                path,
+                StoreOptions::default().retries,
+            )?),
+            label: path.display().to_string(),
+            file: Some(path.to_owned()),
+        }),
         BackendKind::Ferro => Ok(AnyStore {
             backend: Backend::Ferro(Box::new(FerroStore::open_existing(path)?)),
             label: path.display().to_string(),

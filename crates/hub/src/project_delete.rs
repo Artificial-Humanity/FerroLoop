@@ -907,6 +907,19 @@ where
     // (including the setting and current parents) run again at the registry commit.
     let _topology = project_config_lock::acquire_topology(&paths.workspace_store)?;
     let ws = open_workspace()?;
+    let _assignments = if req.reassign_to.is_some() || req.decommission_agents {
+        Some(
+            lifecycle::protect_registry_assignments(&ws, caller).map_err(|error| {
+                if let lifecycle::LifecycleError::Conflict(detail) = error {
+                    conflict(detail)
+                } else {
+                    failed(error.to_string())
+                }
+            })?,
+        )
+    } else {
+        None
+    };
     recover_project_configuration(&paths.workspace_store, &ws, Some(&paths.config_path))?;
     let config = ConfigSnapshot::read(&paths.config_path)?;
     let CurrentBindings {

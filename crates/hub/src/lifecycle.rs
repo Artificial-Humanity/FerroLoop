@@ -8304,6 +8304,17 @@ impl Caller {
     }
 }
 
+pub use crate::project_config_lock::RegistryAuthorityGuard;
+
+/// Guard a lifecycle operation and the state it uses to authorize effects. An Owner operation
+/// can update supervising assignments and therefore takes exclusive ownership.
+pub fn protect_registry_assignments(
+    store: &fl_store::AnyStore,
+    caller: Caller,
+) -> Result<RegistryAuthorityGuard, LifecycleError> {
+    crate::project_config_lock::acquire_registry_authority(store, caller == Caller::Owner)
+}
+
 fn is_decommissioned(record: &HostedSessionRecord) -> bool {
     record.status == STATUS_DECOMMISSIONED
 }

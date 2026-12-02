@@ -172,6 +172,13 @@ fn handle_import(state: &HubState, authority: &HubAuthority, source_id: &str) ->
     let Ok(store) = open_store_file(&store_path, backend) else {
         return error(503, "workspace store is unavailable");
     };
+    let _assignments = match crate::lifecycle::protect_registry_assignments(
+        &store,
+        crate::lifecycle::Caller::Owner,
+    ) {
+        Ok(guard) => guard,
+        Err(failure) => return error(failure.status(), failure.to_string()),
+    };
     // Pin the tip first. Even a lost response or crash after the transaction
     // cannot let a branch rewrite replace an already imported history. Repeat
     // the sync if an earlier attempt renamed the file without syncing its directory.

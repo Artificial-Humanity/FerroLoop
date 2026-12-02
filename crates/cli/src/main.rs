@@ -1093,7 +1093,7 @@ fn run(cli: Cli) -> Result<i32> {
                     project_config.as_deref(),
                 )?;
             }
-            return match cmd::agent::run_with_store_file(&store, cmd, store.ferro_file()) {
+            return match cmd::agent::run_for_workspace(&store, cmd) {
                 Ok(()) => Ok(0),
                 Err((code, msg)) => {
                     eprintln!("error: {msg}");

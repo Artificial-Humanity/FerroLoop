@@ -25,10 +25,9 @@
 //! - Recast does not enforce LabManager uniqueness. The store has no such rule, and PR policy
 //!   uses the first active `lab_manager`.
 //!
-//! The checks and the write use one store guard. The guard holds the hub's `store_lock`, so no
-//! other hub request can write between the checks and the write. A separate process (the `fl`
-//! CLI) can still write to a FerroStore file in that gap. For that case the response reports the
-//! Lead that the write actually retired, read back after the write, not the one the checks saw.
+//! The checks and the write use one store guard and exclude concurrent lifecycle decisions across
+//! processes. The response reports the Lead that the write actually retired, read back after the
+//! write.
 //! The read-back runs only for a Lead recast. It checks the Lead that sat in the project before
 //! the write (by id). Only when no Lead sat there does it fall back to the store's mark for this
 //! call's `at` and `by`.
@@ -125,6 +124,13 @@ pub(crate) fn handle_post_agent_recast(
 
     let Ok(store) = state.open_store() else {
         return error_json(500, "failed to open store: store unavailable");
+    };
+    let _assignments = match crate::lifecycle::protect_registry_assignments(
+        &store,
+        crate::lifecycle::Caller::Owner,
+    ) {
+        Ok(guard) => guard,
+        Err(error) => return error_json(error.status(), &error.to_string()),
     };
 
     let existing = match store.agent_by_name(&name_key) {

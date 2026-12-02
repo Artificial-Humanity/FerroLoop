@@ -9091,6 +9091,8 @@ fn handle_post_session_spin_up(
     let persona = payload.persona.clone();
     match lifecycle::with_lifecycle_fence(&env, &persona, "spin-up", |env| {
         let store = state.open_store().map_err(LifecycleError::from)?;
+        let caller = caller_of(authority);
+        let _assignments = lifecycle::protect_registry_assignments(&store, caller)?;
         // Resolve bindings only after ownership, and repeat lifecycle validation under it.
         let mut payload = payload.with_default_cwd_for_home(
             &*store,
@@ -9106,7 +9108,7 @@ fn handle_post_session_spin_up(
             env,
             &payload,
             authority.actor_name(),
-            caller_of(authority),
+            caller,
         )
     }) {
         Ok(out) => {
@@ -9275,6 +9277,8 @@ fn handle_post_session_decommission(
             }
         });
         let (store, target) = owned_lifecycle_target(state, session_id, &persona)?;
+        let caller = caller_of(authority);
+        let _assignments = lifecycle::protect_registry_assignments(&store, caller)?;
         let discovered_id = target.discovered_id.clone();
         let (store, target, artifact_candidates) = if mode == DecommissionMode::Teardown {
             let snap = snapshot_discovery_store(&store);
@@ -9301,7 +9305,6 @@ fn handle_post_session_decommission(
             mode == DecommissionMode::Teardown,
         )?;
         Ok((|| {
-            let caller = caller_of(authority);
             let result = match mode {
                 DecommissionMode::Prepare => {
                     lifecycle::prepare_decommission(&*store, env, &target, by, caller)
@@ -9441,6 +9444,7 @@ pub(crate) fn handle_post_session_remodel_with_env(
         });
         let (store, target) = owned_lifecycle_target(state, session_id, &persona)?;
         let caller = caller_of(authority);
+        let _assignments = lifecycle::protect_registry_assignments(&store, caller)?;
         let mut observations = lifecycle::LaunchAuthObservations::new();
         let (store, target) = if let Some(auth_target) =
             lifecycle::remodel_auth_target(&*store, env, &target, &payload, caller)?
@@ -11207,6 +11211,96 @@ mod tests {
         );
         assert_eq!(status, 200, "{response}");
         assert_eq!(response["unregistered"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_recast_cannot_promote_during_an_authorized_local_teardown() {
+        let (_tmp, mut state) = roles_test_state();
+        state.store_backend = Some(fl_store::BackendKind::Ferro);
+        fs::create_dir_all(state.config.home_override.as_deref().unwrap()).unwrap();
+        let file = fl_store::physical_path(&state.config.store_path, fl_store::BackendKind::Ferro);
+        let _server = fl_store::FerroStoreServer::bind_unix(
+            fl_store::default_socket_path_for_store(&file),
+            fl_store::FerroStore::open(&file).unwrap(),
+        )
+        .unwrap();
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            "/api/v1/sessions/spin-up",
+            "owner-test-tok",
+            Some(
+                serde_json::to_vec(&json!({
+                    "persona": "ada", "project": "ferroloop",
+                    "role": "assistant", "vendor": "claude"
+                }))
+                .unwrap(),
+            ),
+        );
+        assert_eq!(status, 200, "{response}");
+
+        // The direct CLI holds this guard on its own store connection, without the Hub mutex.
+        let local_store = fl_store::open_store(&file).unwrap();
+        assert!(local_store.is_remote());
+        let assignments =
+            lifecycle::protect_registry_assignments(&local_store, lifecycle::Caller::Local)
+                .unwrap();
+        let target = lifecycle::SessionTarget::resolve(&local_store, "claude:ada", None).unwrap();
+        let mut tried_recast = false;
+        let out = lifecycle::teardown_session_with_queue_cleanup(
+            &local_store,
+            &lifecycle_env(&state),
+            &target,
+            "local",
+            lifecycle::Caller::Local,
+            |cleanup| {
+                if matches!(cleanup, lifecycle::TeardownQueueCleanup::Started { .. }) {
+                    // The membership check has already passed. Without a cross-process fence,
+                    // recast would succeed here and leave an active Lead with its runtime stopped.
+                    tried_recast = true;
+                    let (status, response) = roles_call(
+                        &state,
+                        "POST",
+                        "/api/v1/agents/ada/recast",
+                        "owner-test-tok",
+                        Some(
+                            serde_json::to_vec(&json!({"project": "ferroloop", "role": "lead"}))
+                                .unwrap(),
+                        ),
+                    );
+                    assert_eq!(status, 409, "{response}");
+                    assert!(
+                        response["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("registry assignment or lifecycle operation"),
+                        "{response}"
+                    );
+                }
+            },
+        )
+        .unwrap();
+        assert!(tried_recast);
+        assert_eq!(out.status, "decommissioned");
+        let agent = local_store.agent_by_name("ada").unwrap().unwrap();
+        assert_eq!(agent.status, fl_core::agent::AgentStatus::Retired);
+        assert_eq!(agent.role, AgentRole::Assistant);
+        drop(assignments);
+        // The Owner Git reader opens the backing file directly. Its guard must agree with the
+        // guards used by the remote lifecycle and Recast clients of this same store.
+        let file_store = fl_store::open_store_file(&file, fl_store::BackendKind::Ferro).unwrap();
+        let shared =
+            lifecycle::protect_registry_assignments(&local_store, lifecycle::Caller::Local)
+                .unwrap();
+        assert!(matches!(
+            lifecycle::protect_registry_assignments(&file_store, lifecycle::Caller::Owner),
+            Err(LifecycleError::Conflict(_))
+        ));
+        drop(shared);
+        assert!(
+            lifecycle::protect_registry_assignments(&file_store, lifecycle::Caller::Owner).is_ok()
+        );
     }
 
     fn role_body(slug: &str, label: &str, builtin: bool) -> Vec<u8> {
