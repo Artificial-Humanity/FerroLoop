@@ -291,6 +291,8 @@ export interface CreateProjectRequest {
   slug?: string;
   /** Explicitly allow missing ancestors to be created as virtual groups. */
   create_parent?: boolean;
+  /** Owner consent to upgrade the store format for the first parent link. */
+  raise_format?: boolean;
   /** Allow exact retries and reject unrelated collisions for projects and virtual groups. */
   create_only?: boolean;
   kind: ProjectKind;

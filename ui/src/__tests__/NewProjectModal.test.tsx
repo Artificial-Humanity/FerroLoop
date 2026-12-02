@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { HubApiClient } from "../api/client";
+import { HubApiClient, HubApiError } from "../api/client";
 import {
   NewProjectModal,
   deriveProjectSlug,
@@ -54,6 +54,33 @@ async function submit() {
 function fillProject() {
   type("new-project-name", "Alpha");
   type("new-project-path", "/work/alpha");
+}
+
+const FORMAT_CONSENT_LABEL =
+  "Every FerroLoop process that opens this store runs a compatible version";
+const FORMAT_CONSENT_MESSAGE = "Store format upgrade required.";
+
+function formatConsentRefusal() {
+  return Response.json(
+    { error: FORMAT_CONSENT_MESSAGE, needs_raise_format: true },
+    { status: 409 },
+  );
+}
+
+function formatConsentError(status: number, marker: boolean | string) {
+  return new HubApiError(status, FORMAT_CONSENT_MESSAGE, undefined, undefined, {
+    needs_raise_format: marker,
+  });
+}
+
+function fillNestedProject(kind: ProjectSummary["kind"] = "project") {
+  type("new-project-name", "Lab / Alpha");
+  if (kind === "virtual") {
+    fireEvent.click(screen.getByTestId("new-project-kind-virtual"));
+  } else {
+    type("new-project-path", "/work/alpha");
+  }
+  fireEvent.click(screen.getByRole("checkbox", { name: "Create missing parent groups" }));
 }
 
 describe("deriveProjectSlug", () => {
@@ -131,6 +158,111 @@ describe("NewProjectModal", () => {
       path: "/work/mobile",
       create_parent: true,
     });
+  });
+
+  it.each(["project", "virtual"] as const)(
+    "waits for explicit format consent and a second submit for a first linked %s",
+    async (kind) => {
+      const created = { ...CREATED, kind, path: kind === "project" ? "/work/alpha" : null };
+      const fetchImpl = vi
+        .fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+          Response.json(created, { status: 201 }),
+        )
+        .mockImplementationOnce(async () => formatConsentRefusal());
+      const client = new HubApiClient({ baseUrl: "http://hub.test", fetchImpl });
+      const { onClose, onCreated } = setup((req) => client.createProject(req));
+      fillNestedProject(kind);
+      expect(screen.queryByRole("checkbox", { name: FORMAT_CONSENT_LABEL })).toBeNull();
+      await submit();
+
+      const consent = screen.getByRole("checkbox", { name: FORMAT_CONSENT_LABEL });
+      expect(consent).not.toBeChecked();
+      expect(consent).toHaveAccessibleDescription(/store format/i);
+      expect(consent).toHaveFocus();
+      expect(screen.getByTestId("new-project-name")).toHaveValue("Lab / Alpha");
+      const createButton = screen.getByTestId("new-project-submit");
+      expect(createButton).toBeDisabled();
+      await act(async () => fireEvent.submit(createButton.closest("form")!));
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(onCreated).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+
+      fireEvent.click(consent);
+      expect(createButton).not.toBeDisabled();
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      await submit();
+
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      const [initial, confirmed] = fetchImpl.mock.calls.map(([, init]) =>
+        JSON.parse(String(init?.body)),
+      );
+      expect(initial).toEqual({
+        name: "Lab / Alpha",
+        kind,
+        create_parent: true,
+        create_only: true,
+        ...(kind === "project" ? { path: "/work/alpha" } : {}),
+      });
+      expect(confirmed).toEqual({ ...initial, raise_format: true });
+      expect(onCreated).toHaveBeenCalledExactlyOnceWith(created);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["project", "virtual"] as const)(
+    "can cancel required format consent for the first linked %s",
+    async (kind) => {
+      const { create, onClose, onCreated } = setup(() =>
+        Promise.reject(formatConsentError(409, true)),
+      );
+      fillNestedProject(kind);
+      await submit();
+      expect(screen.getByRole("checkbox", { name: FORMAT_CONSENT_LABEL })).not.toBeChecked();
+
+      fireEvent.click(screen.getByTestId("new-project-cancel"));
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(onCreated).not.toHaveBeenCalled();
+    },
+  );
+
+  it("drops pending or confirmed format consent when the project details change", async () => {
+    const { create } = setup(() => Promise.reject(formatConsentError(409, true)));
+    fillNestedProject();
+    await submit();
+    expect(screen.getByRole("checkbox", { name: FORMAT_CONSENT_LABEL })).not.toBeChecked();
+
+    type("new-project-name", "Lab / Beta");
+    expect(screen.queryByRole("checkbox", { name: FORMAT_CONSENT_LABEL })).toBeNull();
+    await submit();
+    fireEvent.click(screen.getByRole("checkbox", { name: FORMAT_CONSENT_LABEL }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Create missing parent groups" }));
+    expect(screen.queryByRole("checkbox", { name: FORMAT_CONSENT_LABEL })).toBeNull();
+    await submit();
+
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(create.mock.calls.map(([req]) => req)).toEqual([
+      { kind: "project", name: "Lab / Alpha", path: "/work/alpha", create_only: true, create_parent: true },
+      { kind: "project", name: "Lab / Beta", path: "/work/alpha", create_only: true, create_parent: true },
+      { kind: "project", name: "Lab / Beta", path: "/work/alpha", create_only: true },
+    ]);
+    expect(screen.getByRole("checkbox", { name: FORMAT_CONSENT_LABEL })).not.toBeChecked();
+  });
+
+  it.each([
+    new Error(FORMAT_CONSENT_MESSAGE),
+    formatConsentError(409, "true"),
+    formatConsentError(403, true),
+  ])("keeps ordinary failures in the existing error flow", async (error) => {
+    const { create } = setup(() => Promise.reject(error));
+    fillNestedProject();
+    await submit();
+
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alert")).toHaveTextContent(error.message);
+    expect(screen.queryByRole("checkbox", { name: FORMAT_CONSENT_LABEL })).toBeNull();
+    expect(screen.getByTestId("new-project-submit")).toHaveFocus();
   });
 
   it("requires an explicit slug if part of a name uses untranslatable letters", async () => {
