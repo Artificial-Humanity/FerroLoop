@@ -25,11 +25,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Most files one commit may hold for a source build.
+/// Most files the source build may read across its commits.
 pub const MAX_SOURCE_FILES: usize = 50_000;
 /// Most bytes one source file may hold.
 pub const MAX_SOURCE_FILE_BYTES: u64 = 256 * 1024 * 1024;
-/// Most bytes a whole source tree may hold.
+/// Most bytes the source build may extract across its trees.
 pub const MAX_SOURCE_TREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -272,6 +272,10 @@ impl Git {
 
     /// Open the checkout at (or above) `dir`: a work tree, not a bare repository.
     pub fn open(&self, dir: &Path) -> Result<Repo> {
+        self.open_checkout(dir, false)
+    }
+
+    fn open_checkout(&self, dir: &Path, exact_root: bool) -> Result<Repo> {
         let o = self.run(dir, &["rev-parse", "--show-toplevel"], 4096)?;
         if !o.success() {
             return Err(InstallError::refused(format!(
@@ -282,6 +286,11 @@ impl Git {
         }
         let top = PathBuf::from(o.text().trim_end_matches('\n'));
         let top = fs::canonicalize(&top).ctx(|| format!("cannot resolve {}", top.display()))?;
+        if exact_root && top != dir {
+            return Err(InstallError::refused(
+                "Git did not report the submodule directory as the checkout root",
+            ));
+        }
         let o = self.run(
             &top,
             &[
@@ -312,6 +321,117 @@ impl Git {
 impl Repo {
     fn run(&self, args: &[&str], cap: usize) -> Result<process::Outcome> {
         self.git.run(&self.top, args, cap)
+    }
+
+    fn metadata_dir(&self, option: &str) -> Result<PathBuf> {
+        let out = self.run(&["rev-parse", "--path-format=absolute", option], 4096)?;
+        if !out.success() {
+            return Err(git_err(option, &out));
+        }
+        let path = PathBuf::from(out.text().trim_end_matches('\n'));
+        if !path.is_absolute() {
+            return Err(InstallError::refused(
+                "Git did not name an absolute superproject metadata directory",
+            ));
+        }
+        path.canonicalize()
+            .ctx(|| "cannot resolve the superproject's metadata directory".to_string())
+    }
+
+    fn managed_submodule_git_dir(&self, path: &str, marker: &Path) -> Result<PathBuf> {
+        const MAX_GITFILE_BYTES: usize = 4096;
+        let mut gitfile = String::new();
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(marker)
+            .and_then(|file| {
+                file.take((MAX_GITFILE_BYTES + 1) as u64)
+                    .read_to_string(&mut gitfile)
+            })
+            .ctx(|| "cannot read the submodule's .git file".to_string())?;
+        let target = gitfile
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("gitdir: ")
+            .filter(|target| {
+                gitfile.len() <= MAX_GITFILE_BYTES
+                    && !target.is_empty()
+                    && !target.contains(['\r', '\n', '\0'])
+            })
+            .ok_or_else(|| InstallError::refused("the submodule's .git file is invalid"))?;
+        let git_dir = marker
+            .with_file_name(target)
+            .canonicalize()
+            .ctx(|| "cannot resolve the submodule's .git file target".to_string())?;
+        let modules_path = Path::new("modules").join(path);
+        // A linked superproject worktree can have its own modules directory under its gitdir.
+        if git_dir != self.metadata_dir("--git-dir")?.join(&modules_path)
+            && git_dir != self.metadata_dir("--git-common-dir")?.join(modules_path)
+        {
+            return Err(InstallError::refused(
+                "the .git file must name the exact parent-managed submodule metadata directory",
+            ));
+        }
+        Ok(git_dir)
+    }
+
+    /// Open one exact checkout under this repository, without following path symlinks
+    /// or allowing Git to discover the superproject in an empty submodule directory.
+    pub(super) fn open_submodule(&self, path: &str) -> Result<Repo> {
+        if let Some(why) = tree_path_problem(path) {
+            return Err(InstallError::refused(format!("the submodule path {why}")));
+        }
+        let mut dir = self.top.clone();
+        for segment in path.split('/') {
+            dir.push(segment);
+            let kind = fs::symlink_metadata(&dir)
+                .ctx(|| format!("cannot inspect {}", shown(&dir.to_string_lossy(), 120)))?
+                .file_type();
+            if !kind.is_dir() {
+                return Err(InstallError::refused(
+                    "the submodule path must contain directories, without symlinks",
+                ));
+            }
+        }
+        let marker = dir.join(".git");
+        let marker_type = fs::symlink_metadata(&marker)
+            .ctx(|| "the submodule has no .git checkout marker".to_string())?
+            .file_type();
+        let git_dir = if marker_type.is_dir() {
+            marker
+        } else if marker_type.is_file() {
+            self.managed_submodule_git_dir(path, &marker)?
+        } else {
+            return Err(InstallError::refused(
+                "the submodule .git marker must be a regular file or directory, without symlinks",
+            ));
+        };
+        if !fs::symlink_metadata(git_dir.join("commondir"))
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(InstallError::refused(
+                "the submodule metadata must keep its own object directory",
+            ));
+        }
+        let objects = git_dir.join("objects");
+        if !fs::symlink_metadata(&objects)
+            .ctx(|| "cannot inspect the submodule object directory".to_string())?
+            .file_type()
+            .is_dir()
+        {
+            return Err(InstallError::refused(
+                "the submodule object directory must be a real directory, without symlinks",
+            ));
+        }
+        let child = self.git.open_checkout(&dir, true)?;
+        let child_objects = fs::canonicalize(&child.objects)
+            .ctx(|| "cannot resolve the submodule's object directory".to_string())?;
+        if child_objects != objects {
+            return Err(InstallError::refused(
+                "Git did not report the submodule's own object directory",
+            ));
+        }
+        Ok(Repo { objects, ..child })
     }
 
     /// The commit `rev` names, as 40 lowercase hex digits.
@@ -586,17 +706,21 @@ pub struct Extracted {
     pub bytes: u64,
     /// Symlinks in the commit: never written.
     pub symlinks_skipped: Vec<String>,
-    /// Submodule paths: an empty directory is made for each.
-    pub submodules: Vec<String>,
 }
 
 /// Write the commit's files under `dest` (an existing empty directory). Every path is checked
 /// first; a bad one refuses the whole extraction. Nothing the commit says (attributes,
 /// filters, hooks, symlinks) is acted on: a blob's bytes are the file's bytes.
-pub fn extract_tree(repo: &Repo, entries: &[TreeEntry], dest: &Path) -> Result<Extracted> {
+pub fn extract_tree(
+    repo: &Repo,
+    entries: &[TreeEntry],
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<Extracted> {
     use std::os::unix::fs::DirBuilderExt;
     let mut out = Extracted::default();
     let mut blobs: Vec<&TreeEntry> = Vec::new();
+    let mut submodules = Vec::new();
     for e in entries {
         if let Some(why) = tree_path_problem(&e.path) {
             return Err(InstallError::refused(format!(
@@ -609,7 +733,7 @@ pub fn extract_tree(repo: &Repo, entries: &[TreeEntry], dest: &Path) -> Result<E
         } else if e.is_symlink() {
             out.symlinks_skipped.push(e.path.clone());
         } else if e.is_submodule() {
-            out.submodules.push(e.path.clone());
+            submodules.push(&e.path);
         } else {
             return Err(InstallError::refused(format!(
                 "the commit holds `{}` with mode {:o}, which is not a file, symlink or submodule",
@@ -630,20 +754,23 @@ pub fn extract_tree(repo: &Repo, entries: &[TreeEntry], dest: &Path) -> Result<E
             .create(dir)
             .ctx(|| format!("cannot create {}", dir.display()))
     };
-    for s in &out.submodules {
+    for s in submodules {
         mkdirs(&dest.join(s))?;
     }
     let oids: Vec<String> = blobs.iter().map(|b| b.oid.clone()).collect();
     let mut idx = 0usize;
-    let mut total = 0u64;
     let mut err: Option<InstallError> = None;
     repo.cat_blobs(&oids, MAX_SOURCE_FILE_BYTES, &mut |_oid, size, r| {
         let e = blobs[idx];
         idx += 1;
-        total += size;
-        if total > MAX_SOURCE_TREE_BYTES {
+        if out.bytes + size > max_bytes {
+            let subject = if max_bytes == MAX_SOURCE_TREE_BYTES {
+                "commit"
+            } else {
+                "source build"
+            };
             return Err(InstallError::refused(format!(
-                "the commit holds more than {MAX_SOURCE_TREE_BYTES} bytes"
+                "the {subject} holds more than {MAX_SOURCE_TREE_BYTES} bytes"
             )));
         }
         let target = dest.join(&e.path);

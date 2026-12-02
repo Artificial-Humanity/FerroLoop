@@ -572,6 +572,39 @@ pub(super) fn run_public_writes_over<G>(fresh: impl Fn() -> (FerroStore, G)) {
             .unwrap();
     }
 
+    // Both Owner edit forms stage their change and audit in one retryable body.
+    {
+        use crate::director::DirectorEdit;
+        use fl_core::agent::AreaRecord;
+        use fl_core::{AgentRegistry, At};
+
+        let at = At::from_unix_millis(10);
+        for key in ["a", "b"] {
+            store
+                .upsert_area(AreaRecord::new(key, None, "retry test", at.clone(), "owner").unwrap())
+                .unwrap();
+        }
+        let setting = json!({"workspace_node": "a"});
+        store
+            .edit_director(
+                &DirectorEdit::Setting(setting.as_object().unwrap().clone()),
+                &at,
+                "owner",
+            )
+            .unwrap();
+        store
+            .edit_director(
+                &DirectorEdit::Parent {
+                    area: "b".into(),
+                    parent: Some("a".into()),
+                    raise_format: true,
+                },
+                &at,
+                "owner",
+            )
+            .unwrap();
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let redb = crate::RedbStore::open(&dir.path().join("src.redb")).unwrap();
     fl_core::store::Catalog::add_project(&redb, "/migrated").unwrap();

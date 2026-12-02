@@ -210,12 +210,10 @@ impl DirectorSetting {
 }
 
 fn runtime_value(
-    store: &(impl StateStore + ?Sized),
+    entry: Option<crate::state::StateEntry>,
     slug: &str,
 ) -> Result<Option<Value>, StoreError> {
-    let Some(entry) =
-        store.get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, slug)?
-    else {
+    let Some(entry) = entry else {
         return Ok(None);
     };
     match entry.payload {
@@ -226,16 +224,11 @@ fn runtime_value(
     }
 }
 
-fn write_runtime(
-    store: &(impl StateStore + ?Sized),
-    slug: &str,
-    value: Value,
-    at: At,
-    by: &str,
-) -> Result<(), StoreError> {
-    store.upsert_state(UpsertStateArgs {
+/// Build the workspace runtime mutation for an authority setting or audit entry.
+pub fn authority_runtime_args(slug: String, value: Value, at: At, by: &str) -> UpsertStateArgs {
+    UpsertStateArgs {
         scope: StateScope::Workspace,
-        slug: slug.to_string(),
+        slug,
         sensitivity: SensitivityPatch::Inherit,
         payload: StatePayload::Runtime(RuntimeEntry {
             value,
@@ -243,7 +236,17 @@ fn write_runtime(
         }),
         at,
         by: by.to_string(),
-    })?;
+    }
+}
+
+fn write_runtime(
+    store: &(impl StateStore + ?Sized),
+    slug: &str,
+    value: Value,
+    at: At,
+    by: &str,
+) -> Result<(), StoreError> {
+    store.upsert_state(authority_runtime_args(slug.to_owned(), value, at, by))?;
     Ok(())
 }
 
@@ -252,7 +255,18 @@ fn write_runtime(
 pub fn read_director_setting(
     store: &(impl StateStore + ?Sized),
 ) -> Result<DirectorSetting, StoreError> {
-    let Some(value) = runtime_value(store, DIRECTOR_SETTING_SLUG)? else {
+    director_setting_from_entry(store.get_state_by_key(
+        &StateScope::Workspace,
+        StateConcern::Runtime,
+        DIRECTOR_SETTING_SLUG,
+    )?)
+}
+
+/// Decode the staged setting from a state entry retrieved within a store transaction.
+pub fn director_setting_from_entry(
+    entry: Option<crate::state::StateEntry>,
+) -> Result<DirectorSetting, StoreError> {
+    let Some(value) = runtime_value(entry, DIRECTOR_SETTING_SLUG)? else {
         return Ok(DirectorSetting::default());
     };
     serde_json::from_value::<DirectorSetting>(value)
@@ -310,17 +324,30 @@ pub fn write_authority_audit(
     audit: &AuthorityAudit,
     at: At,
 ) -> Result<String, StoreError> {
-    let value = serde_json::to_value(audit).map_err(|e| StoreError::InvalidState(e.to_string()))?;
-    let mut n = 0u32;
-    let slug = loop {
-        let slug = format!("{AUTHORITY_AUDIT_PREFIX}{}-{n}", audit.at_ms);
-        if runtime_value(store, &slug)?.is_none() {
-            break slug;
-        }
-        n += 1;
-    };
-    write_runtime(store, &slug, value, at, &audit.by)?;
+    let args = authority_audit_args(audit, at, |slug| {
+        store.get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, slug)
+    })?;
+    let slug = args.slug.clone();
+    store.upsert_state(args)?;
     Ok(slug)
+}
+
+/// Build an audit mutation with the first free key according to `entry_for_slug`.
+pub fn authority_audit_args(
+    audit: &AuthorityAudit,
+    at: At,
+    mut entry_for_slug: impl FnMut(&str) -> Result<Option<crate::state::StateEntry>, StoreError>,
+) -> Result<UpsertStateArgs, StoreError> {
+    let value = serde_json::to_value(audit).map_err(|e| StoreError::InvalidState(e.to_string()))?;
+    for n in 0..=u32::MAX {
+        let slug = format!("{AUTHORITY_AUDIT_PREFIX}{}-{n}", audit.at_ms);
+        if runtime_value(entry_for_slug(&slug)?, &slug)?.is_none() {
+            return Ok(authority_runtime_args(slug, value, at, &audit.by));
+        }
+    }
+    Err(StoreError::InvalidState(
+        "authority audit keys exhausted".into(),
+    ))
 }
 
 /// One level of the authority tree: a project area, or the Workspace at the top.

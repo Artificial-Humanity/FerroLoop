@@ -30,7 +30,10 @@ use crate::engine::{
 };
 use crate::error::{Ctx, InstallError, Result};
 use crate::fsprobe::read_bounded;
-use crate::git::{Git, Repo, Review, TreeEntry, extract_tree, init_stamp_repo};
+use crate::git::{
+    Git, MAX_SOURCE_FILES, MAX_SOURCE_TREE_BYTES, Repo, Review, TreeEntry, extract_tree,
+    init_stamp_repo, shown, tree_path_problem,
+};
 use crate::lock::pid_alive;
 use crate::process::{self, Spec};
 use crate::safe::{Safe, make_dir};
@@ -59,6 +62,7 @@ const MARKER_MAGIC: &str = "fl-install build directory v1";
 const NOT_BUILT: &str = "(determined when built)";
 const MAX_BINARY_BYTES: u64 = 1024 * 1024 * 1024;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
+const FERROHOST_PATH: &str = "submodules/FerroHost";
 
 /// What `fl install --from-git` was asked.
 pub struct FromGitArgs<'a> {
@@ -148,6 +152,7 @@ pub enum FromGitResult {
 struct Prepared {
     repo: Repo,
     entries: Vec<TreeEntry>,
+    ferrohost: Option<PinnedSubmodule>,
     sha: String,
     review: Review,
     commit_time: u64,
@@ -157,6 +162,52 @@ struct Prepared {
     prefix: PathBuf,
     manifest: ReleaseManifest,
     notes: Vec<String>,
+}
+
+struct PinnedSubmodule {
+    repo: Repo,
+    entries: Vec<TreeEntry>,
+    sha: String,
+}
+
+fn pinned_ferrohost(repo: &Repo, parent_entries: &[TreeEntry]) -> Result<Option<PinnedSubmodule>> {
+    let Some(link) = parent_entries
+        .iter()
+        .find(|entry| entry.is_submodule() && entry.path == FERROHOST_PATH)
+    else {
+        return Ok(None);
+    };
+    let unavailable = |why: InstallError| {
+        InstallError::refused(format!(
+            "{FERROHOST_PATH} requires local commit {}: {why}; initialize or update it from a \
+             trusted checkout of the selected revision with \
+             `git submodule update --init -- {FERROHOST_PATH}`",
+            link.oid,
+        ))
+    };
+    let repo = repo.open_submodule(FERROHOST_PATH).map_err(unavailable)?;
+    let sha = repo.resolve(&link.oid).map_err(unavailable)?;
+    if sha != link.oid {
+        return Err(unavailable(InstallError::refused(
+            "the gitlink must name a commit object directly",
+        )));
+    }
+    let entries = repo.list_tree(&sha).map_err(unavailable)?;
+    if parent_entries.len() + entries.len() > MAX_SOURCE_FILES {
+        return Err(InstallError::refused(format!(
+            "the source holds more than {MAX_SOURCE_FILES} files"
+        )));
+    }
+    for entry in &entries {
+        let path = format!("{FERROHOST_PATH}/{}", entry.path);
+        if let Some(why) = tree_path_problem(&path) {
+            return Err(InstallError::refused(format!(
+                "the commit holds the path `{}` which {why}; it is not built",
+                shown(&path, 120),
+            )));
+        }
+    }
+    Ok(Some(PinnedSubmodule { repo, entries, sha }))
 }
 
 fn path_var(env: &[(OsString, OsString)]) -> OsString {
@@ -308,7 +359,11 @@ fn prepare(env: &Env, args: &FromGitArgs<'_>) -> Result<Prepared> {
         ));
     }
 
+    let ferrohost = pinned_ferrohost(&repo, &entries)?;
     let mut notes = review.notes.clone();
+    if let Some(host) = &ferrohost {
+        notes.push(format!("{FERROHOST_PATH} source is pinned at {}", host.sha));
+    }
     let prov = BuildProvenance {
         reviewed: review.reviewed,
         rustc: NOT_BUILT.into(),
@@ -323,6 +378,7 @@ fn prepare(env: &Env, args: &FromGitArgs<'_>) -> Result<Prepared> {
     Ok(Prepared {
         repo,
         entries,
+        ferrohost,
         sha,
         review,
         commit_time,
@@ -913,8 +969,19 @@ pub fn install(
 
     let result = (|| -> Result<ApplyReport> {
         let src = dir.join("src");
-        let written = extract_tree(&p.repo, &p.entries, &src)?;
+        let written = extract_tree(&p.repo, &p.entries, &src, MAX_SOURCE_TREE_BYTES)?;
         links_skipped = written.symlinks_skipped.len();
+        if let Some(host) = &p.ferrohost {
+            let child = src.join(FERROHOST_PATH);
+            let written = extract_tree(
+                &host.repo,
+                &host.entries,
+                &child,
+                MAX_SOURCE_TREE_BYTES - written.bytes,
+            )?;
+            links_skipped += written.symlinks_skipped.len();
+            init_stamp_repo(&host.repo, &child, &host.sha, &written.symlinks_skipped)?;
+        }
         init_stamp_repo(&p.repo, &src, &p.sha, &written.symlinks_skipped)?;
         let benv = sandbox_env(args.parent_env, &dir, p.commit_time);
         let ctx = BuildCtx {
