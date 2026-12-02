@@ -366,7 +366,14 @@ fn warn_if_fls_beside(redb: &Path, sink: &dyn Fn(&str)) {
 /// matches `*.redb` / `*.fls` exactly) do not see it. A process on the redb
 /// engine does not take it.
 pub struct MigrationLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for MigrationLock {
+    fn drop(&mut self) {
+        // Closing alone could leave a fork-inherited descriptor holding the lock until exec.
+        let _ = self.file.unlock();
+    }
 }
 
 impl MigrationLock {
@@ -441,7 +448,7 @@ impl MigrationLock {
         let deadline = std::time::Instant::now() + wait;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Some(Self { _file: file })),
+                Ok(()) => return Ok(Some(Self { file })),
                 Err(TryLockError::Error(err)) if err.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(TryLockError::Error(err)) => return Err(err),
                 Err(TryLockError::WouldBlock) => {
@@ -2780,6 +2787,27 @@ mod tests {
         let again = MigrationLock::acquire_within(&fls, std::time::Duration::ZERO).unwrap();
         drop(again);
         assert!(lock_path.exists());
+    }
+
+    #[test]
+    fn dropping_migration_guard_unlocks_with_a_descriptor_still_open() {
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let fls = dir.path().join("s.fls");
+        let guard = MigrationLock::acquire_within(&fls, Duration::ZERO).unwrap();
+        // A child between fork and exec can retain a descriptor to the same open file.
+        let inherited = guard.file.try_clone().unwrap();
+
+        let err = MigrationLock::acquire_within(&fls, Duration::ZERO)
+            .err()
+            .expect("the live guard must exclude a second taker");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        drop(guard);
+        let new_guard = MigrationLock::acquire_within(&fls, Duration::ZERO).unwrap();
+        drop(inherited);
+        drop(new_guard);
     }
 
     #[test]
