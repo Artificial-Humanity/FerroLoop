@@ -372,6 +372,32 @@ Builds one commit of a git checkout and installs the result through the same tra
 `--artifact-dir`; the two differ only in where the artifact tree comes from. It is the source
 route: the one that works before signed releases exist.
 
+### Upgrading to the first FerroHost gitlink
+
+An installer built before #707 leaves the FerroHost gitlink empty even when the local checkout
+has the pinned commit. In the checkout of the reviewed layout revision, run
+`git submodule update --init -- submodules/FerroHost` before using either route below.
+
+First install or use an `fl` built from a reviewed pre-layout revision that includes #707.
+Check that `fl --version --json` reports that revision and `"dirty": false`. Use it for
+`fl install --from-git` on the layout revision.
+
+You can also build a compatible installer directly from the initialized layout checkout.
+Set `layout_rev` to the full SHA of that revision, then run:
+
+```sh
+git status --porcelain
+cargo build --locked --release -p fl-cli --bin fl
+target/release/fl --version --json
+target/release/fl install --from-git "$layout_rev" --dry-run
+```
+
+`git status --porcelain` should be empty. The built CLI should report the layout SHA and
+`"dirty": false`. Use that same CLI with `--yes` and your normal install options after the
+dry run succeeds.
+
+### Source-build details
+
 **The reviewed-commit rule.** `REV` must resolve to one commit
 (`git rev-parse --verify REV^{commit}`) of `--repo` (default: the checkout holding the current
 directory; a bare repository or a non-checkout is refused). That commit must be an ancestor of

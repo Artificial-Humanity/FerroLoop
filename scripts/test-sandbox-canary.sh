@@ -94,7 +94,7 @@ def checkout_fingerprint():
         digest.update(raw + b'\0')
         try:
             if os.path.islink(path): digest.update(b'link' + os.readlink(path))
-            elif os.path.isdir(path): digest.update(b'directory')  # gitlink; snapshot omits submodules
+            elif os.path.isdir(path): digest.update(b'directory')  # gitlink; child snapshot uses Git objects
             else:
                 with open(path, 'rb') as f:
                     for chunk in iter(lambda: f.read(1024 * 1024), b''): digest.update(chunk)

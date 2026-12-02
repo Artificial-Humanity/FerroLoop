@@ -96,15 +96,22 @@ title = "Host Protocol"
 kind = "crate"
 description = "Typed host IPC messages, bounded framing, and authenticated platform transport"
 package = "fl-host-proto"
-paths = ["crates/host-proto/**"]
+paths = ["submodules/FerroHost/proto/**"]
 
 [[components]]
 id = "fl_host"
 title = "Native Agent Host"
 kind = "service"
-description = "Standalone pipe-child daemon: per-session supervision, survivor registry, and platform containment"
+description = "Standalone pipe-child daemon: per-session supervision, survivor registry, platform containment, and the FerroHost workspace files and host build stamp"
 package = "fl-host"
-paths = ["crates/host/**"]
+paths = [
+    "submodules/FerroHost/host/**",
+    "submodules/FerroHost/build/stamp.rs",
+    "submodules/FerroHost/.gitignore",
+    "submodules/FerroHost/Cargo.lock",
+    "submodules/FerroHost/Cargo.toml",
+    "submodules/FerroHost/LICENSE",
+]
 
 [[components]]
 id = "fl_vendor_adapters"
@@ -120,7 +127,7 @@ title = "FerroHost Contracts"
 kind = "crate"
 description = "Vendor adapter contracts and their data types; depends on no FerroLoop crate"
 package = "ferrohost-contracts"
-paths = ["ferrohost/contracts/**"]
+paths = ["submodules/FerroHost/contracts/**"]
 
 [[components]]
 id = "fl_cli"

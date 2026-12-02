@@ -2492,7 +2492,7 @@ export interface WatchUsageReport {
 // Vendor catalogs (#635): `GET /api/v1/vendors` and `GET /api/v1/vendors/{id}/catalog`.
 // The field names, `null`s and enum spellings match the Hub's JSON as
 // `crates/hub/src/vendors_api_tests.rs` (`golden_json_of_both_endpoints`) pins it, and the
-// `Catalog` contract in `ferrohost/contracts/src/catalog.rs`. List order is display order.
+// `Catalog` contract in `submodules/FerroHost/contracts/src/catalog.rs`. List order is display order.
 // `parseVendorsResponse` and `parseVendorCatalogResponse` (src/api/vendors.ts) build these
 // values from untrusted JSON.
 
@@ -2581,15 +2581,15 @@ export interface PermissionModeOption {
   is_default: boolean;
 }
 
-/** The sandbox axis (`SandboxChoice` in ferrohost/contracts/src/permissions.rs). */
+/** The sandbox axis (`SandboxChoice` in submodules/FerroHost/contracts/src/permissions.rs). */
 export type SandboxChoice = "off" | "vendor-default";
 
-/** A named rule set (`RulePreset` in ferrohost/contracts/src/permissions.rs). */
+/** A named rule set (`RulePreset` in submodules/FerroHost/contracts/src/permissions.rs). */
 export type RulePreset = "read-only" | "workspace" | "workspace-web" | "custom";
 
 /**
  * What a compile does with a canonical default the vendor cannot enforce
- * (`UnenforcedDefaults` in ferrohost/contracts/src/permissions.rs).
+ * (`UnenforcedDefaults` in submodules/FerroHost/contracts/src/permissions.rs).
  */
 export type UnenforcedDefaults = "refuse" | "acknowledge";
 

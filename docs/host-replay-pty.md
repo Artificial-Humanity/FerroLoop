@@ -192,7 +192,7 @@ journal/adoption guarantee is provided by this slice. Foundation survivor cleanu
 rules still apply, including macOS/Linux detached-descendant limitations. Neither
 an empty new session list nor an old PID proves arbitrary descendants died.
 
-`crates/host/tests/reliable_events.rs` runs real isolated hosts and synthetic
+`submodules/FerroHost/host/tests/reliable_events.rs` runs real isolated hosts and synthetic
 controller subprocesses. Its bounded application snapshot commits the applied
 records, exact ownership mapping and cursor together before Ack. Tests kill that
 controller before commit, after commit/before Ack, and after independently observed

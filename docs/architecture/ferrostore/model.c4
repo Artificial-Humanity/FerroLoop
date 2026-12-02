@@ -38,7 +38,7 @@ model {
     }
     host = service 'ferroloop-host.service' {
       description 'Runs fl host serve, which opens no store; the fl-host crate has no fl-store dependency. The fl host client subcommands open the workspace store like any other fl CLI invocation.'
-      technology 'crates/host'
+      technology 'submodules/FerroHost/host'
     }
 
     // ---- Short-lived callers --------------------------------------------

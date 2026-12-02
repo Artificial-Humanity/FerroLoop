@@ -30,6 +30,7 @@ whatever program you point a gate at actually exists on your machine before you 
 From a checkout of this repository:
 
 ```
+$ git submodule update --init -- submodules/FerroHost
 $ cargo build --release
    Compiling fl-cli v0.1.0 (/path/to/FerroLoop/crates/cli)
     Finished `release` profile [optimized] target(s) in 0.82s
@@ -1032,27 +1033,25 @@ For the `my-vllm` example, `fl vault set VLLM_API_KEY --stdin --host 127.0.0.1
 
 ## Submodules
 
-Six repositories hold standalone extractions of parts of FerroLoop: FerroDeck, FerroStore,
-FerroState, FerroWire, FerroTrack and FerroGate. Each is mounted as a git submodule under
-`submodules/<Name>`, pinned to a commit of that repository's `main` branch (`.gitmodules` lists
-the `https` URLs).
+The FerroLoop build uses the host daemon, protocol and adapter contracts from the pinned
+`submodules/FerroHost` checkout. Each repository has its own Cargo workspace and lockfile.
+FerroLoop consumes those crates through relative path dependencies. Its architecture scan
+includes FerroHost when present.
 
-The submodules are optional and the build does not use them. The workspace in `Cargo.toml`
-lists `submodules` under `exclude` (so `cargo` run inside one treats it as its own workspace),
-`fl arch check` and `fl arch init` skip every path that `exclude` lists (plain paths relative
-to the workspace root, as cargo reads them; no globs), and a clone that did not fetch them
-builds and tests the same. The crates in `crates/` are the code that is built here; the
-submodules only pin the standalone repositories next to it.
+Six other repositories hold standalone extractions of FerroDeck, FerroStore, FerroState,
+FerroWire, FerroTrack and FerroGate. Their submodules are optional. The build uses the
+implementations in the FerroLoop tree, and the default architecture scan skips these submodules.
+`.gitmodules` lists the HTTPS URLs for all seven repositories.
 
 ```
-$ git clone --recurse-submodules https://github.com/Artificial-Humanity/FerroLoop.git
-$ git submodule update --init --recursive              # in a clone made without the flag
-$ git submodule update --remote submodules/FerroGate   # move one pin to its latest main
+$ git clone https://github.com/Artificial-Humanity/FerroLoop.git
+$ cd FerroLoop
+$ git submodule update --init -- submodules/FerroHost
 $ git submodule status                                 # the pinned commits
 ```
 
-`git submodule update --remote` changes the pinned commit in your working tree. Commit the
-changed `submodules/<Name>` entry to record the new pin.
+To propose a different pin, check out the intended child commit, run the parent and child
+checks, then commit the changed `submodules/<Name>` entry in FerroLoop.
 
 ## Project Director role
 
