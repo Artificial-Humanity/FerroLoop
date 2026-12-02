@@ -2613,7 +2613,7 @@ impl RemoteControl for MemRemote {
 }
 
 /// How many cases [`agent_registry`] runs. Update deliberately — see [`run_suite`].
-const AGENT_REGISTRY_CASES: usize = 12;
+const AGENT_REGISTRY_CASES: usize = 13;
 /// How many cases [`state_store`] runs. Update deliberately — see [`run_suite`].
 const STATE_STORE_CASES: usize = 11;
 /// How many cases [`message_store`] runs. Update deliberately — see [`run_suite`].
@@ -2637,6 +2637,7 @@ pub fn agent_registry<S: AgentRegistry + Catalog + Handles + StateStore, G>(
         ordinary_registry_import_preserves_area_authority_and_allows_metadata::<S>,
         ordinary_registry_import_refuses_cross_kind_aliases::<S>,
         ordinary_registry_import_preserves_order_for_trusted_replay::<S>,
+        state_revision_import_preserves_occupied_ids::<S>,
     ];
     run_suite("agent-registry", AGENT_REGISTRY_CASES, cases, make);
 }
@@ -4262,7 +4263,7 @@ fn offline_same_key_collision_aliases_unpublished_local_id_to_remote<S: StateSto
         at: At::from_unix_millis(20),
         by: "ferris".into(),
     };
-    s.import_state_revisions(&[remote_rev], At::from_unix_millis(25))
+    s.import_state_revisions(std::slice::from_ref(&remote_rev), At::from_unix_millis(25))
         .unwrap();
 
     // `local.id` now resolves via `aliases` to `remote_id`, and numeric handle is preserved.
@@ -4270,8 +4271,170 @@ fn offline_same_key_collision_aliases_unpublished_local_id_to_remote<S: StateSto
     assert_eq!(by_old_id.id, remote_id);
     assert_eq!(
         s.resolve_handle(Kind::State, local_handle).unwrap(),
+        Some(remote_id.0.clone())
+    );
+
+    let mut through_alias = remote_rev;
+    through_alias.parent_revisions = vec![through_alias.revision_id.clone()];
+    through_alias.revision_id = crate::ids::RevisionId(seq_iri(952));
+    through_alias.entry_id = local.id.clone();
+    through_alias.at = At::from_unix_millis(30);
+    let revisions = std::slice::from_ref(&through_alias);
+    s.import_state_revisions(revisions, At::from_unix_millis(35))
+        .unwrap();
+    let log = s.state_revisions_after(0).unwrap();
+    s.import_state_revisions(revisions, At::from_unix_millis(40))
+        .unwrap();
+    assert_eq!(s.state_revisions_after(0).unwrap(), log);
+    assert_eq!(s.get_state(&local.id).unwrap().unwrap().id, remote_id);
+    assert_eq!(s.get_state(&remote_id).unwrap().unwrap().id, remote_id);
+    assert_eq!(
+        s.resolve_handle(Kind::State, local_handle).unwrap(),
         Some(remote_id.0)
     );
+}
+
+fn state_revision_import_preserves_occupied_ids<
+    S: StateStore + AgentRegistry + Catalog + Handles,
+>(
+    s: &S,
+) {
+    use crate::agent::{AgentRole, RegisterAgentArgs, RegistryEventKind};
+    use crate::authority::{
+        DIRECTOR_SETTING_SLUG, DirectorSetting, read_director_setting, write_director_setting,
+    };
+    use crate::ids::{AgentId, RevisionId, StateId};
+    use crate::state::{
+        MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
+        UpsertStateArgs,
+    };
+
+    let at = At::from_unix_millis(10);
+    let local = s
+        .upsert_state(UpsertStateArgs {
+            scope: StateScope::Workspace,
+            slug: "ordinary".into(),
+            sensitivity: SensitivityPatch::Inherit,
+            payload: StatePayload::Runtime(RuntimeEntry {
+                value: serde_json::json!(1),
+                merge_mode: MergeMode::LastWriter,
+            }),
+            at: at.clone(),
+            by: "member".into(),
+        })
+        .unwrap();
+    let setting = write_director_setting(
+        s,
+        &DirectorSetting {
+            workspace_node: Some("workspace".into()),
+            ..Default::default()
+        },
+        at.clone(),
+        "owner",
+    )
+    .unwrap();
+    let original_setting = s
+        .get_state_by_key(
+            &StateScope::Workspace,
+            StateConcern::Runtime,
+            DIRECTOR_SETTING_SLUG,
+        )
+        .unwrap()
+        .unwrap();
+    let mut setting_revision = s.state_revisions(&original_setting.id).unwrap().remove(0);
+    setting_revision.parent_revisions = vec![setting_revision.revision_id.clone()];
+    setting_revision.revision_id = RevisionId(seq_iri(2_100));
+    setting_revision.entry_id = StateId(seq_iri(2_101));
+    s.import_state_revisions(&[setting_revision], at.clone())
+        .unwrap();
+    let protected = s.get_state(&original_setting.id).unwrap().unwrap();
+    assert_ne!(original_setting.id, protected.id);
+
+    let original_director = s
+        .register_agent(RegisterAgentArgs {
+            display_name: "Director".into(),
+            email: None,
+            project: "workspace".into(),
+            role: AgentRole::Director,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: at.clone(),
+            by: "owner".into(),
+        })
+        .unwrap();
+    let mut director = original_director.clone();
+    director.id = AgentId(seq_iri(2_102));
+    s.import_registry_events(&[registry_event(
+        1,
+        RegistryEventKind::AgentUpsert(director.clone()),
+    )])
+    .unwrap();
+
+    let revision = s.state_revisions(&local.id).unwrap().remove(0);
+    let state_log = s.state_revisions_after(0).unwrap();
+    let registry_log = s.registry_events_after(0).unwrap();
+    let handles = [
+        (Kind::State, local.id.iri(), local.id.iri()),
+        (Kind::State, original_setting.id.iri(), protected.id.iri()),
+        (Kind::State, protected.id.iri(), protected.id.iri()),
+        (Kind::Agent, original_director.id.iri(), director.id.iri()),
+        (Kind::Agent, director.id.iri(), director.id.iri()),
+    ]
+    .map(|(kind, id, canonical)| {
+        (
+            kind,
+            id,
+            canonical,
+            s.handle_of(kind, canonical).unwrap().unwrap(),
+        )
+    });
+
+    for (kind, id, canonical, _) in &handles[1..] {
+        let mut incoming = revision.clone();
+        incoming.revision_id = RevisionId(seq_iri(2_103));
+        incoming.entry_id = StateId((*id).clone());
+        let result = s.import_state_revisions(&[incoming], at.clone());
+        match kind {
+            Kind::State => {
+                assert!(matches!(result, Err(StoreError::Tampered { id, .. }) if &id == *canonical))
+            }
+            Kind::Agent => assert!(matches!(
+                result,
+                Err(StoreError::WrongKind {
+                    expected: Kind::State,
+                    found: Kind::Agent,
+                    ..
+                })
+            )),
+            _ => unreachable!(),
+        }
+
+        assert_eq!(s.state_revisions_after(0).unwrap(), state_log);
+        assert_eq!(s.registry_events_after(0).unwrap(), registry_log);
+        assert!(s.list_conflicts().unwrap().is_empty());
+        assert_eq!(s.get_state(&local.id).unwrap(), Some(local.clone()));
+        assert_eq!(
+            s.get_state_by_key(&local.scope, local.concern, &local.slug)
+                .unwrap(),
+            Some(local.clone())
+        );
+        assert_eq!(
+            s.get_state(&original_setting.id).unwrap(),
+            Some(protected.clone())
+        );
+        assert_eq!(s.get_state(&protected.id).unwrap(), Some(protected.clone()));
+        assert_eq!(read_director_setting(s).unwrap(), setting);
+        assert_eq!(s.agent_by_name("director").unwrap(), Some(director.clone()));
+        for (kind, id, canonical, handle) in &handles {
+            assert_eq!(s.kind_of(id).unwrap(), *kind);
+            assert_eq!(s.handle_of(*kind, canonical).unwrap(), Some(*handle));
+            assert_eq!(
+                s.resolve_handle(*kind, *handle).unwrap().as_ref(),
+                Some(*canonical)
+            );
+        }
+    }
 }
 
 fn direct_and_unregistered_persona_addressing_round_trips_across_registration<

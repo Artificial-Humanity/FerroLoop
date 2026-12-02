@@ -305,7 +305,7 @@ impl Inner {
 
     fn apply_imported_state_revision(
         &mut self,
-        rev: StateRevision,
+        mut rev: StateRevision,
         merge_at: At,
     ) -> Result<(), StoreError> {
         rev.payload
@@ -333,6 +333,21 @@ impl Inner {
             }
         }
 
+        let resolved_entry_id = StateId(self.resolve_if_kind(rev.entry_id.iri(), Kind::State)?);
+        rev.entry_id = resolved_entry_id.clone();
+        let mut existing_entry = self.state_entries.get(&resolved_entry_id).cloned();
+        if let Some(ref existing) = existing_entry
+            && (existing.scope != rev.scope
+                || existing.concern != rev.concern
+                || existing.slug != rev.slug)
+        {
+            return Err(StoreError::Tampered {
+                id: resolved_entry_id.0,
+                detail: "revision changed immutable (scope, concern, slug) of existing state entry"
+                    .into(),
+            });
+        }
+
         let key = (
             rev.scope.as_wire(),
             rev.concern.as_wire().to_string(),
@@ -346,7 +361,9 @@ impl Inner {
             self.alias_unpublished_id(Kind::State, existing_id.iri(), rev.entry_id.iri())?;
             if let Some(mut local_entry) = self.state_entries.remove(&existing_id) {
                 local_entry.id = rev.entry_id.clone();
-                self.state_entries.insert(rev.entry_id.clone(), local_entry);
+                self.state_entries
+                    .insert(rev.entry_id.clone(), local_entry.clone());
+                existing_entry = Some(local_entry);
             }
             if let Some(mut conflict) = self.state_conflicts.remove(&existing_id) {
                 conflict.entry_id = rev.entry_id.clone();
@@ -360,27 +377,10 @@ impl Inner {
             self.state_by_key.insert(key.clone(), rev.entry_id.clone());
         }
 
-        let resolved_entry_id = StateId(self.resolve(rev.entry_id.iri()));
-        let mut rev = rev;
-        rev.entry_id = resolved_entry_id.clone();
         self.index_imported(Kind::State, rev.entry_id.iri())?;
-
-        // Check immutability if entry already exists.
-        if let Some(existing) = self.state_entries.get(&resolved_entry_id)
-            && (existing.scope != rev.scope
-                || existing.concern != rev.concern
-                || existing.slug != rev.slug)
-        {
-            return Err(StoreError::Tampered {
-                id: resolved_entry_id.0,
-                detail: "revision changed immutable (scope, concern, slug) of existing state entry"
-                    .into(),
-            });
-        }
-
         self.append_state_revision(rev.clone());
 
-        let Some(existing) = self.state_entries.get(&resolved_entry_id).cloned() else {
+        let Some(existing) = existing_entry else {
             let entry = StateEntry {
                 id: resolved_entry_id.clone(),
                 scope: rev.scope,

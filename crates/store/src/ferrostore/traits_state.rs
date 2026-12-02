@@ -102,7 +102,7 @@ fn revision_at(txn: &super::Txn, rev_id: &RevisionId) -> Result<StateRevision, S
 fn apply_imported_state_revision(
     txn: &mut super::Txn,
     label: &str,
-    rev: StateRevision,
+    mut rev: StateRevision,
     merge_at: At,
 ) -> Result<(), StoreError> {
     rev.payload
@@ -132,6 +132,27 @@ fn apply_imported_state_revision(
         }
     }
 
+    let resolved_entry_id = StateId(doc::resolve_if_kind(
+        txn,
+        label,
+        rev.entry_id.iri(),
+        Kind::State,
+    )?);
+    rev.entry_id = resolved_entry_id.clone();
+    let mut existing_entry =
+        doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_entry_id.as_str())?;
+    if let Some(ref existing) = existing_entry
+        && (existing.scope != rev.scope
+            || existing.concern != rev.concern
+            || existing.slug != rev.slug)
+    {
+        return Err(StoreError::Tampered {
+            id: resolved_entry_id.0,
+            detail: "revision changed immutable (scope, concern, slug) of existing state entry"
+                .into(),
+        });
+    }
+
     let scope_wire = rev.scope.as_wire();
     let concern_wire = rev.concern.as_wire();
     let slug = rev.slug.clone();
@@ -146,6 +167,7 @@ fn apply_imported_state_revision(
             {
                 local_entry.id = rev.entry_id.clone();
                 doc::put_json(txn, STATE_ENTRIES, rev.entry_id.as_str(), &local_entry)?;
+                existing_entry = Some(local_entry);
             }
             if let Some(mut conflict) =
                 doc::take_json::<StateConflict>(txn, STATE_CONFLICTS, existing_id.as_str())?
@@ -167,25 +189,7 @@ fn apply_imported_state_revision(
         }
     }
 
-    let resolved_entry_id = StateId(doc::resolve_iri(txn, label, rev.entry_id.iri())?);
-    let mut rev = rev;
-    rev.entry_id = resolved_entry_id.clone();
     doc::index_imported(txn, Kind::State, rev.entry_id.iri())?;
-
-    let existing_entry =
-        doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_entry_id.as_str())?;
-    if let Some(ref existing) = existing_entry
-        && (existing.scope != rev.scope
-            || existing.concern != rev.concern
-            || existing.slug != rev.slug)
-    {
-        return Err(StoreError::Tampered {
-            id: resolved_entry_id.0,
-            detail: "revision changed immutable (scope, concern, slug) of existing state entry"
-                .into(),
-        });
-    }
-
     append_state_revision(txn, &rev)?;
 
     let Some(existing) = existing_entry else {

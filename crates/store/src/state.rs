@@ -27,8 +27,8 @@ use redb::{ReadableTable, TableDefinition};
 use crate::director::{DirectorChange, DirectorEdit, DirectorEditError};
 use crate::{
     ALIASES, FORMAT_KEY, FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE,
-    HANDLE_OF, HANDLES, IDS, META, RedbStore, additive, backend, decode, index_new, locate_in,
-    mint, raise_format,
+    HANDLE_OF, HANDLES, IDS, META, RedbStore, additive, backend, decode, index_new, json_at,
+    locate_in, mint, raise_format,
 };
 
 pub(crate) const STATE_ENTRIES: TableDefinition<&str, &str> = TableDefinition::new("state_entries");
@@ -254,7 +254,7 @@ impl RedbStore {
     fn apply_imported_state_revision_in(
         &self,
         tx: &redb::WriteTransaction,
-        rev: StateRevision,
+        mut rev: StateRevision,
         merge_at: At,
     ) -> Result<(), StoreError> {
         rev.payload
@@ -299,6 +299,25 @@ impl RedbStore {
             }
         }
 
+        let resolved_entry_id =
+            StateId(self.resolve_if_kind_in_wtx(tx, rev.entry_id.iri(), Kind::State)?);
+        rev.entry_id = resolved_entry_id.clone();
+        let mut existing_entry: Option<StateEntry> = json_at(
+            &tx.open_table(STATE_ENTRIES).map_err(backend)?,
+            resolved_entry_id.iri(),
+        )?;
+        if let Some(ref existing) = existing_entry
+            && (existing.scope != rev.scope
+                || existing.concern != rev.concern
+                || existing.slug != rev.slug)
+        {
+            return Err(StoreError::Tampered {
+                id: resolved_entry_id.0,
+                detail: "revision changed immutable (scope, concern, slug) of existing state entry"
+                    .into(),
+            });
+        }
+
         let scope_wire = rev.scope.as_wire();
         let concern_wire = rev.concern.as_wire();
         let slug = rev.slug.clone();
@@ -333,6 +352,7 @@ impl RedbStore {
                         entries
                             .insert(rev.entry_id.as_str(), updated_json.as_str())
                             .map_err(backend)?;
+                        existing_entry = Some(local_entry);
                     }
                 }
                 {
@@ -381,35 +401,7 @@ impl RedbStore {
             }
         }
 
-        let resolved_entry_id = StateId(self.resolve_in_wtx(tx, rev.entry_id.iri())?);
-        let mut rev = rev;
-        rev.entry_id = resolved_entry_id.clone();
         self.index_imported_in(tx, Kind::State, rev.entry_id.iri())?;
-
-        let existing_entry: Option<StateEntry> = {
-            let entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
-            let raw = entries
-                .get(resolved_entry_id.as_str())
-                .map_err(backend)?
-                .map(|g| g.value().to_owned());
-            match raw {
-                Some(json) => Some(serde_json::from_str(&json).map_err(decode)?),
-                None => None,
-            }
-        };
-
-        if let Some(ref existing) = existing_entry
-            && (existing.scope != rev.scope
-                || existing.concern != rev.concern
-                || existing.slug != rev.slug)
-        {
-            return Err(StoreError::Tampered {
-                id: resolved_entry_id.0,
-                detail: "revision changed immutable (scope, concern, slug) of existing state entry"
-                    .into(),
-            });
-        }
-
         self.append_state_revision_in(tx, &rev)?;
 
         let Some(existing) = existing_entry else {

@@ -55,7 +55,7 @@ impl RedbStore {
         }
     }
 
-    fn resolve_if_kind_in_wtx(
+    pub(crate) fn resolve_if_kind_in_wtx(
         &self,
         tx: &redb::WriteTransaction,
         id: &Iri,
