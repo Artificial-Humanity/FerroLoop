@@ -8304,7 +8304,20 @@ impl Caller {
     }
 }
 
-pub use crate::project_config_lock::RegistryAuthorityGuard;
+pub use fl_store::registry_authority::RegistryAuthorityGuard;
+
+impl From<fl_store::registry_authority::RegistryAuthorityError> for LifecycleError {
+    fn from(error: fl_store::registry_authority::RegistryAuthorityError) -> Self {
+        use fl_store::registry_authority::RegistryAuthorityError;
+        match error {
+            RegistryAuthorityError::IdentityChanged | RegistryAuthorityError::Busy => {
+                Self::Conflict(error.to_string())
+            }
+            RegistryAuthorityError::Store(error) => error.into(),
+            RegistryAuthorityError::Lock(_) => Self::Store(error.to_string()),
+        }
+    }
+}
 
 /// Guard a lifecycle operation and the state it uses to authorize effects. An Owner operation
 /// can update supervising assignments and therefore takes exclusive ownership.
@@ -8312,7 +8325,10 @@ pub fn protect_registry_assignments(
     store: &fl_store::AnyStore,
     caller: Caller,
 ) -> Result<RegistryAuthorityGuard, LifecycleError> {
-    crate::project_config_lock::acquire_registry_authority(store, caller == Caller::Owner)
+    Ok(RegistryAuthorityGuard::acquire(
+        store,
+        caller == Caller::Owner,
+    )?)
 }
 
 fn is_decommissioned(record: &HostedSessionRecord) -> bool {

@@ -24,7 +24,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fl_core::agent::RegistryEvent;
+use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RegistryEvent};
 use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, SendWireArgs, WireFilter, WireImportReport, WireInboxItem,
@@ -33,6 +33,8 @@ use fl_core::ferrowire::{
 use fl_core::ids::MessageId;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
 use fl_core::store::{AgentRegistry, MessageStore, StateStore};
+use fl_store::AnyStore;
+use fl_store::registry_authority::{RegistryAuthorityGuard, RegistryAuthorityIdentity};
 use serde::{Deserialize, Serialize};
 
 pub use crate::codex_control::{
@@ -287,6 +289,12 @@ pub enum LocalRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unverified_process: bool,
     },
+    RegisterWorkspaceRoute {
+        registry: RegistryAuthorityIdentity,
+        expected_agent: Option<AgentRecord>,
+        #[serde(flatten)]
+        registration: WorkspaceRouteRegistration,
+    },
     RecordRegistrationDiagnostic {
         diagnostic: RouteRegistrationDiagnostic,
     },
@@ -304,6 +312,19 @@ pub enum LocalRequest {
         include_codex_queues: bool,
     },
     Shutdown,
+}
+
+/// Local route publication paired with an agent registration in the same workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceRouteRegistration {
+    pub persona: String,
+    pub route: VendorRoute,
+    pub explicit: bool,
+    pub replace: bool,
+    pub hosted_id: Option<String>,
+    pub hydration_generation: Option<String>,
+    pub hosted_session_verified: bool,
+    pub unverified_process: bool,
 }
 
 impl LocalRequest {
@@ -1423,6 +1444,7 @@ struct AwaitingDaemonEntry {
 
 struct DaemonInner<S> {
     store: Arc<S>,
+    workspace_registry: Option<Arc<AnyStore>>,
     hosted_lookup: HostedLookup<S>,
     attach_recovery_excerpts: fn(&S, &WireFilter, &mut [WireInboxItem]),
     recovery_host_lookup: RecoveryHostLookup<S>,
@@ -3472,12 +3494,140 @@ where
         self.handle_local_request_with_peer(req, PeerCred::default())
     }
 
+    fn protect_workspace_route(
+        &self,
+        registry: &RegistryAuthorityIdentity,
+        expected_agent: Option<&AgentRecord>,
+        registration: &WorkspaceRouteRegistration,
+    ) -> Result<(RegistryAuthorityGuard, bool), String> {
+        // Acquire before any daemon route or enqueue locks. Owner operations hold the exclusive
+        // guard while calling Wire, so waiting for it here would deadlock against those operations.
+        if !registration.explicit {
+            return Err("workspace route registration must be explicit".into());
+        }
+        let store = self.workspace_registry.as_deref().ok_or_else(|| {
+            "workspace route registration requires a Wire daemon bound to the workspace registry"
+                .to_owned()
+        })?;
+        let assignments =
+            RegistryAuthorityGuard::acquire(store, false).map_err(|error| error.to_string())?;
+        if assignments.identity() != registry {
+            return Err("Wire daemon is bound to a different workspace registry".into());
+        }
+        let persona =
+            normalize_persona(&registration.persona).ok_or_else(|| "invalid persona".to_owned())?;
+        let agent = store
+            .agent_by_name(&persona)
+            .map_err(|error| error.to_string())?;
+        let supervisor = agent
+            .as_ref()
+            .filter(|agent| agent.role.has_review_authority());
+        if agent.as_ref() != expected_agent {
+            return Err(format!(
+                "workspace registry assignment for `{persona}` changed; retry"
+            ));
+        }
+        if let Some(agent) = supervisor {
+            Self::verify_supervisor_route(store, agent, registration)?;
+        }
+        Ok((assignments, supervisor.is_some()))
+    }
+
+    fn verify_supervisor_route(
+        store: &AnyStore,
+        agent: &AgentRecord,
+        registration: &WorkspaceRouteRegistration,
+    ) -> Result<(), String> {
+        let refused = || {
+            format!(
+                "workspace route for supervisor `{}` must match the verified hosted assignment",
+                agent.name_key
+            )
+        };
+        if agent.status != AgentStatus::Active
+            || !registration.replace
+            || !registration.hosted_session_verified
+        {
+            return Err(refused());
+        }
+        let vendor = registration.route.canonical_vendor();
+        let hosted_id = format!("{vendor}:{}", agent.name_key);
+        let Some(generation) = registration
+            .hydration_generation
+            .as_deref()
+            .filter(|g| !g.is_empty())
+        else {
+            return Err(refused());
+        };
+        if registration.hosted_id.as_deref() != Some(hosted_id.as_str()) {
+            return Err(refused());
+        }
+        let slug = format!("hosted-session-{vendor}-{}", agent.name_key);
+        let entry = store
+            .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(refused)?;
+        let StatePayload::Runtime(runtime) = entry.payload else {
+            return Err(refused());
+        };
+        let value = runtime.value;
+        let session = registration
+            .route
+            .session_identity()
+            .map(|(_, id)| id)
+            .filter(|id| crate::identity::is_native_session_id(id))
+            .ok_or_else(refused)?;
+        if value["session_id"].as_str() != Some(hosted_id.as_str())
+            || !value["persona"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&agent.name_key))
+            || value["vendor"]
+                .as_str()
+                .map(crate::identity::canonical_vendor_id)
+                != Some(vendor)
+            || value["status"].as_str() != Some("running")
+            || value["hosted"].as_bool() != Some(true)
+            || value["project"].as_str() != Some(agent.project.as_str())
+            || value["role"]
+                .as_str()
+                .and_then(|role| AgentRole::from_wire(role).ok())
+                .as_ref()
+                != Some(&agent.role)
+            || value["hydration_generation"].as_str() != Some(generation)
+            || value["vendor_session_id"].as_str() != Some(session)
+        {
+            return Err(refused());
+        }
+        if let VendorRoute::Codex { cwd, .. } = &registration.route
+            && value["cwd"].as_str().map(Path::new) != cwd.as_deref()
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
     fn handle_local_request_with_peer(
         self: &Arc<Self>,
         req: LocalRequest,
         peer_cred: PeerCred,
     ) -> (LocalResponse, Option<Receiver<LocalEvent>>) {
         let now = now_at();
+        // The client may have timed out or disconnected before this handler publishes. Its
+        // own fence cannot cover this thread, so keep this guard through the whole request.
+        let (_assignments, supervisor_route) = match &req {
+            LocalRequest::RegisterWorkspaceRoute {
+                registry,
+                expected_agent,
+                registration,
+            } => {
+                match self.protect_workspace_route(registry, expected_agent.as_ref(), registration)
+                {
+                    Ok((guard, supervisor)) => (Some(guard), supervisor),
+                    Err(message) => return (LocalResponse::Error { message }, None),
+                }
+            }
+            _ => (None, false),
+        };
         match req {
             LocalRequest::Send { mut args } => {
                 let mut first_holds = Vec::new();
@@ -3627,6 +3777,20 @@ where
                 hydration_generation,
                 hosted_session_verified,
                 unverified_process,
+            }
+            | LocalRequest::RegisterWorkspaceRoute {
+                registration:
+                    WorkspaceRouteRegistration {
+                        persona,
+                        route,
+                        explicit,
+                        replace,
+                        hosted_id,
+                        hydration_generation,
+                        hosted_session_verified,
+                        unverified_process,
+                    },
+                ..
             } => {
                 let Some(norm) = normalize_persona(&persona) else {
                     return (
@@ -3760,6 +3924,19 @@ where
                                 LocalResponse::Error {
                                     message: "registration_contention: incumbent route changed concurrently; retry registration"
                                         .into(),
+                                },
+                                None,
+                            );
+                        }
+                        if supervisor_route
+                            && !matches!(route, VendorRoute::Codex { .. })
+                            && routes.get(&norm).is_none_or(|entry| entry.route != route)
+                        {
+                            return (
+                                LocalResponse::Error {
+                                    message: format!(
+                                        "workspace route for supervisor `{norm}` must match the installed route"
+                                    ),
                                 },
                                 None,
                             );
@@ -4540,7 +4717,83 @@ impl Drop for DaemonHandle {
     }
 }
 
-pub fn spawn_daemon<S>(store: Arc<S>, mut config: DaemonConfig) -> io::Result<DaemonHandle>
+fn handle_local_connection<S>(stream: UnixStream, inner: &Arc<DaemonInner<S>>)
+where
+    S: MessageStore + AgentRegistry + StateStore + Send + Sync + 'static,
+{
+    // A listener in non-blocking mode can hand out non-blocking streams
+    // (BSD and macOS do); the reads below expect blocking ones.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(DEFAULT_LOCAL_RPC_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DEFAULT_LOCAL_RPC_TIMEOUT));
+    let peer_cred = extract_peer_cred(&stream);
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream).take(MAX_LOCAL_REQUEST_BYTES);
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    };
+    if !line.ends_with('\n') && line.len() as u64 >= MAX_LOCAL_REQUEST_BYTES {
+        let err = LocalResponse::Error {
+            message: format!("request line exceeds {MAX_LOCAL_REQUEST_BYTES} bytes"),
+        };
+        let _ = writeln!(writer, "{}", serde_json::to_string(&err).unwrap());
+        return;
+    }
+    let req: LocalRequest = match serde_json::from_str(&line) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = LocalResponse::Error {
+                message: format!("invalid request JSON: {e}"),
+            };
+            let _ = writeln!(writer, "{}", serde_json::to_string(&err).unwrap());
+            return;
+        }
+    };
+    let (resp, sub_rx) = inner.handle_local_request_with_peer(req, peer_cred);
+    if writeln!(writer, "{}", serde_json::to_string(&resp).unwrap()).is_err() {
+        return;
+    }
+    let _ = writer.flush();
+
+    if let Some(rx) = sub_rx {
+        while !inner.shutdown.load(Ordering::SeqCst) {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(ev) => {
+                    if writeln!(writer, "{}", serde_json::to_string(&ev).unwrap()).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+}
+
+pub fn spawn_daemon<S>(store: Arc<S>, config: DaemonConfig) -> io::Result<DaemonHandle>
+where
+    S: MessageStore + AgentRegistry + StateStore + Send + Sync + 'static,
+{
+    spawn_daemon_inner(store, config, None)
+}
+
+/// Serve workspace route registration using the daemon's actual registry handle.
+pub fn spawn_workspace_daemon(
+    store: Arc<AnyStore>,
+    config: DaemonConfig,
+) -> io::Result<DaemonHandle> {
+    spawn_daemon_inner(Arc::clone(&store), config, Some(store))
+}
+
+fn spawn_daemon_inner<S>(
+    store: Arc<S>,
+    mut config: DaemonConfig,
+    workspace_registry: Option<Arc<AnyStore>>,
+) -> io::Result<DaemonHandle>
 where
     S: MessageStore + AgentRegistry + StateStore + Send + Sync + 'static,
 {
@@ -4630,6 +4883,7 @@ where
     let initial_pending = seed_pending_map_from_store(store.as_ref());
     let inner = Arc::new(DaemonInner {
         store,
+        workspace_registry,
         hosted_lookup: hosted_reference::<S>,
         attach_recovery_excerpts: crate::hosted_recovery_notice::attach_to_local_inbox,
         recovery_host_lookup: recovery_host_session::<S>,
@@ -4727,63 +4981,7 @@ where
             if let Ok((stream, _)) = unix_listener.accept() {
                 did_work = true;
                 let inner_conn = Arc::clone(&inner_main);
-                std::thread::spawn(move || {
-                    // A listener in non-blocking mode can hand out non-blocking streams
-                    // (BSD and macOS do); the reads below expect blocking ones.
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(DEFAULT_LOCAL_RPC_TIMEOUT));
-                    let _ = stream.set_write_timeout(Some(DEFAULT_LOCAL_RPC_TIMEOUT));
-                    let peer_cred = extract_peer_cred(&stream);
-                    let Ok(mut writer) = stream.try_clone() else {
-                        return;
-                    };
-                    let mut reader = BufReader::new(stream).take(MAX_LOCAL_REQUEST_BYTES);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        return;
-                    };
-                    if !line.ends_with('\n') && line.len() as u64 >= MAX_LOCAL_REQUEST_BYTES {
-                        let err = LocalResponse::Error {
-                            message: format!(
-                                "request line exceeds {MAX_LOCAL_REQUEST_BYTES} bytes"
-                            ),
-                        };
-                        let _ = writeln!(writer, "{}", serde_json::to_string(&err).unwrap());
-                        return;
-                    }
-                    let req: LocalRequest = match serde_json::from_str(&line) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let err = LocalResponse::Error {
-                                message: format!("invalid request JSON: {e}"),
-                            };
-                            let _ = writeln!(writer, "{}", serde_json::to_string(&err).unwrap());
-                            return;
-                        }
-                    };
-                    let (resp, sub_rx) = inner_conn.handle_local_request_with_peer(req, peer_cred);
-                    if writeln!(writer, "{}", serde_json::to_string(&resp).unwrap()).is_err() {
-                        return;
-                    }
-                    let _ = writer.flush();
-
-                    if let Some(rx) = sub_rx {
-                        while !inner_conn.shutdown.load(Ordering::SeqCst) {
-                            match rx.recv_timeout(Duration::from_millis(100)) {
-                                Ok(ev) => {
-                                    if writeln!(writer, "{}", serde_json::to_string(&ev).unwrap())
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                    let _ = writer.flush();
-                                }
-                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            }
-                        }
-                    }
-                });
+                std::thread::spawn(move || handle_local_connection(stream, &inner_conn));
             }
 
             if let Some(ref tcp) = tcp_listener
@@ -4828,6 +5026,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use fl_store::registry_authority::RegistryAuthorityError;
+
     use super::*;
     use crate::peer::handshake_peer;
     use fl_core::ferrowire::{MessageKind, MessageUrgency, WireAddress};
@@ -4878,6 +5078,116 @@ mod tests {
         source: RedbStore,
     }
 
+    #[test]
+    fn workspace_registration_remains_fenced_after_local_client_disconnects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(fl_store::open_store(&tmp.path().join("registry.fls")).unwrap());
+        let mut inner = rig_inner(&tmp, Arc::clone(&store), hosted_reference, |_, _, _| {});
+        Arc::get_mut(&mut inner).unwrap().workspace_registry = Some(Arc::clone(&store));
+        let route = VendorRoute::Webhook {
+            socket_path: tmp.path().join("recipient.sock"),
+        };
+        let caller_guard = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+        let request = LocalRequest::RegisterWorkspaceRoute {
+            registry: caller_guard.identity().clone(),
+            expected_agent: None,
+            registration: WorkspaceRouteRegistration {
+                persona: "leslie".into(),
+                route: route.clone(),
+                explicit: true,
+                replace: false,
+                hosted_id: None,
+                hydration_generation: None,
+                hosted_session_verified: false,
+                unverified_process: false,
+            },
+        };
+        let (entered, inside) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        *lock(&inner.registration_locked_hook) = Some((entered, blocked));
+        let (server, mut client) = UnixStream::pair().unwrap();
+        std::thread::scope(|scope| {
+            let service = scope.spawn(|| handle_local_connection(server, &inner));
+            writeln!(client, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+            inside.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(client);
+            drop(caller_guard);
+            // No CLI guard survives the disconnection. The actual socket handler must
+            // hold its own until it finishes publishing and releases the assignment fence.
+            assert!(matches!(
+                RegistryAuthorityGuard::acquire(&store, true),
+                Err(RegistryAuthorityError::Busy)
+            ));
+            resume.send(()).unwrap();
+            service.join().unwrap();
+        });
+        let persisted = RouteTable::load(inner.config.routes_path.as_deref());
+        assert_eq!(persisted.get("leslie").unwrap().route, route);
+        assert!(RegistryAuthorityGuard::acquire(&store, true).is_ok());
+    }
+
+    #[test]
+    fn workspace_registration_rejects_registry_mismatch_and_stale_assignment() {
+        use fl_core::agent::RegisterAgentArgs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(fl_store::open_store(&tmp.path().join("registry.fls")).unwrap());
+        let different_store = fl_store::open_store(&tmp.path().join("different.fls")).unwrap();
+        let mut inner = rig_inner(&tmp, Arc::clone(&store), hosted_reference, |_, _, _| {});
+        let registration = WorkspaceRouteRegistration {
+            persona: "leslie".into(),
+            route: VendorRoute::Webhook {
+                socket_path: tmp.path().join("recipient.sock"),
+            },
+            explicit: true,
+            replace: false,
+            hosted_id: None,
+            hydration_generation: None,
+            hosted_session_verified: false,
+            unverified_process: false,
+        };
+        let request = |registry: &AnyStore| LocalRequest::RegisterWorkspaceRoute {
+            registry: RegistryAuthorityGuard::acquire(registry, false)
+                .unwrap()
+                .identity()
+                .clone(),
+            expected_agent: None,
+            registration: registration.clone(),
+        };
+        let response = inner.handle_local_request(request(&store)).0;
+        assert!(matches!(response, LocalResponse::Error { message }
+            if message.contains("requires a Wire daemon bound to the workspace registry")));
+
+        Arc::get_mut(&mut inner).unwrap().workspace_registry = Some(Arc::clone(&store));
+        let response = inner.handle_local_request(request(&different_store)).0;
+        assert!(matches!(response, LocalResponse::Error { message }
+            if message.contains("bound to a different workspace registry")));
+
+        let stale = request(&store);
+        let owner = RegistryAuthorityGuard::acquire(&store, true).unwrap();
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Leslie".into(),
+                email: None,
+                project: "ferroloop".into(),
+                role: AgentRole::Director,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: now_at(),
+                by: "owner".into(),
+            })
+            .unwrap();
+        let response = inner.handle_local_request(stale.clone()).0;
+        assert!(matches!(response, LocalResponse::Error { message }
+            if message.contains("operation is in progress")));
+        drop(owner);
+        let response = inner.handle_local_request(stale).0;
+        assert!(matches!(response, LocalResponse::Error { message }
+            if message.contains("workspace registry assignment for `leslie` changed")));
+        assert!(lock(&inner.routes).get("leslie").is_none());
+    }
+
     fn rig_inner<S>(
         tmp: &TempDir,
         store: Arc<S>,
@@ -4886,6 +5196,7 @@ mod tests {
     ) -> Arc<DaemonInner<S>> {
         Arc::new(DaemonInner {
             store,
+            workspace_registry: None,
             hosted_lookup,
             attach_recovery_excerpts,
             recovery_host_lookup: |_, _, _| Ok(None),

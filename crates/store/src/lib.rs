@@ -43,6 +43,7 @@ pub mod migrate;
 mod owner_registry;
 pub mod private;
 pub mod recovery;
+pub mod registry_authority;
 pub mod rollup;
 pub mod state;
 mod wire_delivery;

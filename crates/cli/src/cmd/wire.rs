@@ -21,7 +21,7 @@ use fl_core::state::{StateScope, validate_slug};
 use fl_core::store::{AgentRegistry, MessageStore, StoreError};
 use fl_wire::daemon::{
     DEFAULT_LOCAL_RPC_TIMEOUT, DaemonConfig, LocalClient, LocalEvent, LocalRequest, LocalResponse,
-    default_socket_path, spawn_daemon,
+    WorkspaceRouteRegistration, default_socket_path, spawn_workspace_daemon,
 };
 use fl_wire::dispatch_diagnostics::{
     RegistrationConflictReason, RegistrationDiagnosticOutcome, RouteAdapter,
@@ -369,6 +369,10 @@ struct RouteRegistrationMeta<'a> {
     hydration_generation: Option<&'a str>,
     hosted_session_verified: bool,
     unverified_process: bool,
+    workspace_assignment: Option<(
+        &'a fl_hub::lifecycle::RegistryAuthorityGuard,
+        Option<&'a AgentRecord>,
+    )>,
 }
 
 fn cli_host_probes_allowed() -> bool {
@@ -897,16 +901,36 @@ fn record_caller_route_with_provenance_meta(
     let prune_roster = explicit && !matches!(route, VendorRoute::Muse { .. });
     let sock = resolve_socket_path(env, None);
     if let Ok(mut client) = LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT) {
-        let response = client.request(&LocalRequest::RegisterRoute {
-            persona: persona.to_string(),
-            route,
-            explicit,
-            replace: meta.replace,
-            hosted_id: meta.hosted_id.map(str::to_string),
-            hydration_generation: meta.hydration_generation.map(str::to_string),
-            hosted_session_verified: meta.hosted_session_verified,
-            unverified_process: meta.unverified_process,
-        })?;
+        let hosted_id = meta.hosted_id.map(str::to_string);
+        let hydration_generation = meta.hydration_generation.map(str::to_string);
+        let request = if let Some((assignments, expected_agent)) = meta.workspace_assignment {
+            LocalRequest::RegisterWorkspaceRoute {
+                registry: assignments.identity().clone(),
+                expected_agent: expected_agent.cloned(),
+                registration: WorkspaceRouteRegistration {
+                    persona: persona.to_string(),
+                    route,
+                    explicit,
+                    replace: meta.replace,
+                    hosted_id,
+                    hydration_generation,
+                    hosted_session_verified: meta.hosted_session_verified,
+                    unverified_process: meta.unverified_process,
+                },
+            }
+        } else {
+            LocalRequest::RegisterRoute {
+                persona: persona.to_string(),
+                route,
+                explicit,
+                replace: meta.replace,
+                hosted_id,
+                hydration_generation,
+                hosted_session_verified: meta.hosted_session_verified,
+                unverified_process: meta.unverified_process,
+            }
+        };
+        let response = client.request(&request)?;
         if !matches!(response, LocalResponse::RouteRegistered) {
             return Err(format!("unexpected daemon response: {response:?}"));
         }
@@ -1966,7 +1990,7 @@ pub fn run(env: &StateEnv<'_>, cmd: WireCmd) -> Result<i32, (i32, String)> {
             let host = std::env::var("HOSTNAME")
                 .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
                 .unwrap_or_else(|_| "localhost".into());
-            let handle = spawn_daemon(
+            let handle = spawn_workspace_daemon(
                 Arc::new(store),
                 DaemonConfig {
                     node_id: host.clone(),
@@ -2304,6 +2328,7 @@ fn vendor_hook_response(
                 hydration_generation: verdict.effective_generation.as_deref(),
                 hosted_session_verified: verdict.hosted_session_verified,
                 unverified_process: verdict.unverified_process,
+                workspace_assignment: None,
             },
         )
     {
@@ -2690,7 +2715,7 @@ fn execute_register_with_hydration_env_output(
         .map_err(|e| (1, e))?;
     // Route publication is an external effect of the checked assignment. Hold the
     // workspace guard until publication, registration and hydration acknowledgement finish.
-    let _assignments =
+    let assignments =
         fl_hub::lifecycle::protect_registry_assignments(&store, fl_hub::lifecycle::Caller::Local)
             .map_err(|error| (1, error.to_string()))?;
 
@@ -2797,6 +2822,7 @@ fn execute_register_with_hydration_env_output(
                 hydration_generation: verdict.effective_generation.as_deref(),
                 hosted_session_verified: verdict.hosted_session_verified,
                 unverified_process: verdict.unverified_process,
+                workspace_assignment: Some((&assignments, existing.as_ref())),
             },
         )
         .map_err(|error| (1, format!("route registration failed: {error}")))?;

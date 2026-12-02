@@ -225,9 +225,11 @@ fn registry_authority_is_held_during_wire_route_publication() {
             drop(stream);
 
             let (mut stream, request) = receive();
-            assert!(
-                matches!(request, LocalRequest::RegisterRoute { persona, .. } if persona == "ada")
-            );
+            assert!(matches!(
+                request,
+                LocalRequest::RegisterWorkspaceRoute { registration, .. }
+                    if registration.persona == "ada"
+            ));
             // The CLI has admitted the member and is waiting for publication to finish.
             // Recast and Owner Git import must wait for this workspace guard.
             let owner_store = fl_store::open_store(&store_path).unwrap();
@@ -331,7 +333,7 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(supervisor: boo
         decommission_prepared_at_ms: None,
     };
     persist_hosted_session(&*store, &hosted, "owner").unwrap();
-    let mut daemon = fl_wire::daemon::spawn_daemon(
+    let mut daemon = fl_wire::daemon::spawn_workspace_daemon(
         Arc::clone(&store),
         fl_wire::daemon::DaemonConfig {
             node_id: "node-generation-only".into(),
@@ -2083,7 +2085,7 @@ fn daemon_hosted_replace_operator_replace_and_foreign_child_replace_e2e() {
     };
     fl_hub::lifecycle::persist_hosted_session(&*store, &hosted_agy, "owner").unwrap();
 
-    let mut daemon = fl_wire::daemon::spawn_daemon(
+    let mut daemon = fl_wire::daemon::spawn_workspace_daemon(
         std::sync::Arc::clone(&store),
         fl_wire::daemon::DaemonConfig {
             node_id: "node-rep".into(),
