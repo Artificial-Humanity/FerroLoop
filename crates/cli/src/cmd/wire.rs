@@ -1044,7 +1044,7 @@ fn lock_standalone_route_registration(
     route: &VendorRoute,
     meta: &RouteRegistrationMeta<'_>,
 ) -> Result<(std::fs::File, RouteTable, Option<bool>), String> {
-    let start = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(2);
     for _ in 0..8 {
         let snapshot = explicit.then(|| RouteTable::load(Some(path)));
         let incumbent = snapshot.as_ref().and_then(|table| table.get(persona));
@@ -1065,14 +1065,15 @@ fn lock_standalone_route_registration(
                 )
             })
         });
-        let lock = RouteTable::lock_registration_file(path).map_err(|error| error.to_string())?;
+        let lock = RouteTable::lock_registration_file_until(path, deadline)
+            .map_err(|error| error.to_string())?;
         let table = RouteTable::load(Some(path));
         if !explicit
             || fl_wire::identity::same_opt_registration_identity(incumbent, table.get(persona))
         {
             return Ok((lock, table, dead));
         }
-        if start.elapsed() >= Duration::from_secs(2) {
+        if Instant::now() >= deadline {
             break;
         }
     }

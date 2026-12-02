@@ -2347,14 +2347,60 @@ impl RouteTable {
 
     /// Serialize file-backed route read/modify/write operations.
     pub fn lock_registration_file(path: &Path) -> std::io::Result<fs::File> {
+        Self::lock_registration_file_until(path, Instant::now() + Duration::from_secs(2))
+    }
+
+    pub fn lock_registration_file_until(
+        path: &Path,
+        deadline: Instant,
+    ) -> std::io::Result<fs::File> {
         if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             fl_store::private::create_private_dir_all(parent)?;
         }
         let mut name = path.as_os_str().to_owned();
         name.push(".registration.lock");
         let guard = fl_store::private::open_private_lock(Path::new(&name))?;
-        guard.lock()?;
-        Ok(guard)
+        loop {
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "route table writer is busy; retry",
+                ));
+            }
+            match guard.try_lock() {
+                Ok(()) if Instant::now() < deadline => return Ok(guard),
+                Ok(()) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "route table writer is busy; retry",
+                    ));
+                }
+                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(
+                    Duration::from_millis(25)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                ),
+                Err(fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// Apply just the durable changes made between two snapshots. Preserve
+    /// all unrelated routes and the receiver's local discovery state.
+    pub(crate) fn apply_persisted_delta(&mut self, before: &Self, after: &Self) {
+        for key in before.entries.keys() {
+            if !after.entries.contains_key(key) {
+                self.entries.remove(key);
+            }
+        }
+        for (key, entry) in &after.entries {
+            if before.entries.get(key) != Some(entry) {
+                self.entries.insert(key.clone(), entry.clone());
+            }
+        }
+        if before.registration_diagnostics != after.registration_diagnostics {
+            self.registration_diagnostics
+                .clone_from(&after.registration_diagnostics);
+        }
     }
 
     pub fn save(&self, custom_path: Option<&Path>) -> std::io::Result<()> {

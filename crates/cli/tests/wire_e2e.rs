@@ -1159,6 +1159,114 @@ fn standalone_hosted_claude_hooks_serialize_route_publication_and_receipts() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn hosted_claude_route_lock_times_out_without_route_or_receipt_effects() {
+    use fl_core::MessageStore;
+    use fl_core::ferrowire::DeliveryStatus;
+    use fl_hub::lifecycle::persist_hosted_session;
+    use fl_wire::identity::RouteTable;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    for via_daemon in [false, true] {
+        let env = TestEnv::new();
+        let store = Arc::new(fl_store::open_store(&env.data_dir.join("fl/fl.redb")).unwrap());
+        let (record, message) = claude_hosted_fixture(&store, false);
+        persist_hosted_session(&*store, &record, "owner").unwrap();
+        let socket = env.root.join(format!("{}.sock", std::process::id()));
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let mut daemon = via_daemon.then(|| claude_hook_store_daemon(&env, &store));
+        let guard = RouteTable::lock_registration_file(&env.routes_file).unwrap();
+        let mut child = start_claude_hook(
+            &env,
+            record.hydration_generation.as_deref(),
+            record.vendor_session_id.as_deref().unwrap(),
+            Some(&socket),
+            None,
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let before_release = child.try_wait().unwrap();
+        drop(guard);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            before_release.is_some() && output.status.success(),
+            "{output:?}"
+        );
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(payload, json!({}), "{output:?}");
+        assert!(!env.routes_file.exists());
+        assert_eq!(
+            store.list_wire_receipts(&message).unwrap()[0].status,
+            DeliveryStatus::Pending
+        );
+        if let Some(daemon) = daemon.as_mut() {
+            daemon.stop();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_rebases_route_changes_after_other_process_publication() {
+    use fl_wire::daemon::{LocalClient, LocalRequest, LocalResponse};
+    use fl_wire::identity::{RouteTable, VendorRoute};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let env = TestEnv::new();
+    let store = Arc::new(fl_store::open_store(&env.data_dir.join("fl/fl.redb")).unwrap());
+    let mut daemon = claude_hook_store_daemon(&env, &store);
+    let mut client = LocalClient::connect(&env.sock_file, Duration::from_secs(3)).unwrap();
+    let hook_route = |name: &str| VendorRoute::Webhook {
+        socket_path: env.root.join(format!("{name}.sock")),
+    };
+    assert!(matches!(
+        client
+            .request(&LocalRequest::register("stale", hook_route("stale"), true))
+            .unwrap(),
+        LocalResponse::RouteRegistered
+    ));
+    {
+        let _writer = RouteTable::lock_registration_file(&env.routes_file).unwrap();
+        let mut routes = RouteTable::load(Some(&env.routes_file));
+        assert!(routes.entries.remove("stale").is_some());
+        routes.save(Some(&env.routes_file)).unwrap();
+    }
+
+    let out = env
+        .fl()
+        .env("FL_WIRE_SOCKET", env.root.join("offline.sock"))
+        .env("CLAUDE_CODE_MESSAGING_SOCKET", env.root.join("4812.sock"))
+        .env("CLAUDE_SESSION_ID", "01a1eb3a-351b-7000-8000-8225f982f971")
+        .args(["wire", "register", "separate", "--project", "ferroloop"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let before = RouteTable::load(Some(&env.routes_file));
+    assert!(before.get("separate").is_some() && before.get("stale").is_none());
+    let mut client = LocalClient::connect(&env.sock_file, Duration::from_secs(3)).unwrap();
+    assert!(matches!(
+        client
+            .request(&LocalRequest::register(
+                "online",
+                hook_route("online"),
+                true
+            ))
+            .unwrap(),
+        LocalResponse::RouteRegistered
+    ));
+    let after = RouteTable::load(Some(&env.routes_file));
+    assert!(after.get("stale").is_none());
+    assert_eq!(after.get("separate"), before.get("separate"));
+    assert!(after.get("online").is_some());
+    daemon.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn supervisor_route_noop_in_another_registry_preserves_muse_roster() {
     use fl_core::At;
     use fl_wire::identity::{RouteTable, VendorRoute};

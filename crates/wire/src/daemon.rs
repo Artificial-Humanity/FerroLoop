@@ -1469,6 +1469,7 @@ struct DaemonInner<S> {
     fence_recovery_probe_hook: Mutex<Option<FenceRecoveryProbeHook>>,
     config: DaemonConfig,
     routes: Mutex<RouteTable>,
+    routes_disk: Mutex<RouteTable>,
     /// Serializes only persistence and enqueue, never vendor execution.
     enqueue_gate: Mutex<()>,
     dispatch_queues: Mutex<BTreeMap<String, RecipientDispatchQueue>>,
@@ -1739,6 +1740,35 @@ where
         Ok((outcome, route))
     }
 
+    /// A writer may enter with the enqueue gate held. All route writers take
+    /// the shared file lock before the in-memory table and its disk snapshot.
+    fn lock_route_writer(&self) -> io::Result<(fs::File, MutexGuard<'_, RouteTable>)> {
+        let routes_path = self.config.routes_path.as_deref();
+        let path = crate::identity::resolve_routes_path(
+            routes_path,
+            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
+            None,
+        );
+        let writer = RouteTable::lock_registration_file(&path)?;
+        let mut live = lock(&self.routes);
+        let mut previous_disk = lock(&self.routes_disk);
+        let latest = RouteTable::load(routes_path);
+        live.apply_persisted_delta(&previous_disk, &latest);
+        *previous_disk = latest;
+        Ok((writer, live))
+    }
+
+    /// The caller holds the writer file and the live table. Write the change
+    /// to the latest disk snapshot without persisting unrelated cached routes.
+    fn persist_route_change(&self, before: &RouteTable, live: &RouteTable) -> io::Result<()> {
+        let mut previous_disk = lock(&self.routes_disk);
+        let mut disk = previous_disk.clone();
+        disk.apply_persisted_delta(before, live);
+        disk.save(self.config.routes_path.as_deref())?;
+        *previous_disk = disk;
+        Ok(())
+    }
+
     fn dispatch_and_refresh_route(
         self: &Arc<Self>,
         msg: &WireMessage,
@@ -1765,13 +1795,20 @@ where
         // carry both back, and persist them so a restart starts from the refreshed table.
         let attempted_route = working.get(recipient).cloned();
         let changed = !working.same_routes(&base);
-        let mut live = lock(&self.routes);
+        let Ok((writer, mut live)) = self.lock_route_writer() else {
+            return (updated, attempted, attempted_route);
+        };
+        let before = live.clone();
+        // Dispatch discovery has no new registration diagnostics of its own.
+        working.registration_diagnostics.clear();
         live.merge_daemon_dispatch_result(&base, working);
-        if changed {
-            let _ = live.save(self.config.routes_path.as_deref());
+        if changed && let Err(error) = self.persist_route_change(&before, &live) {
+            *live = before;
+            warn(&format!("cannot save route discovery: {error}"));
         }
         let winning_after_merge = live.get(recipient).map(|e| e.route.clone());
         drop(live);
+        drop(writer);
         if let Some(winning) = winning_after_merge {
             // Passive discovery: vendor change alone satisfies the S2 gate.
             let gone = base.get(recipient).is_none();
@@ -4036,6 +4073,17 @@ where
                     // Publish a route only while ordered with persistence and backlog enqueue.
                     // Otherwise a concurrent send could overtake older pending messages.
                     let _order = lock(&self.enqueue_gate);
+                    let (writer, mut routes) = match self.lock_route_writer() {
+                        Ok(writer) => writer,
+                        Err(error) => {
+                            return (
+                                LocalResponse::Error {
+                                    message: format!("cannot lock route table: {error}"),
+                                },
+                                None,
+                            );
+                        }
+                    };
                     if let Some(claim) = &hosted_claude_claim
                         && let Err(message) =
                             self.verify_hosted_claude_hook(claim, Some(&route), peer_cred)
@@ -4043,7 +4091,6 @@ where
                         return (LocalResponse::Error { message }, None);
                     }
                     {
-                        let mut routes = lock(&self.routes);
                         if let Some(registry) = self.workspace_registry.as_deref() {
                             match routes.workspace_registration_needs_write(
                                 registry,
@@ -4096,8 +4143,9 @@ where
                                 unverified_process,
                             }
                             .sanitized();
+                            let before = routes.clone();
                             routes.push_registration_diagnostic(diag);
-                            let _ = routes.save(self.config.routes_path.as_deref());
+                            let _ = self.persist_route_change(&before, &routes);
                             return (
                                 LocalResponse::Error {
                                     message: "registration_contention: incumbent route changed concurrently; retry registration"
@@ -4169,7 +4217,7 @@ where
                                     at: now.clone(),
                                 },
                             ) {
-                                let _ = routes.save(self.config.routes_path.as_deref());
+                                let _ = self.persist_route_change(&before, &routes);
                                 return (
                                     LocalResponse::Error {
                                         message: refusal.message,
@@ -4180,7 +4228,7 @@ where
                         } else {
                             routes.upsert(&persona, route, now.clone());
                         }
-                        if let Err(error) = routes.save(self.config.routes_path.as_deref()) {
+                        if let Err(error) = self.persist_route_change(&before, &routes) {
                             *routes = before;
                             return (
                                 LocalResponse::Error {
@@ -4221,6 +4269,8 @@ where
                             &mut first_holds,
                         );
                     }
+                    drop(routes);
+                    drop(writer);
                     drop(_order);
                     break;
                 }
@@ -4237,9 +4287,20 @@ where
                 unreachable!("request normalized above")
             }
             LocalRequest::RecordRegistrationDiagnostic { diagnostic } => {
-                let mut routes = lock(&self.routes);
+                let (_writer, mut routes) = match self.lock_route_writer() {
+                    Ok(writer) => writer,
+                    Err(error) => {
+                        return (
+                            LocalResponse::Error {
+                                message: error.to_string(),
+                            },
+                            None,
+                        );
+                    }
+                };
+                let before = routes.clone();
                 routes.push_registration_diagnostic(diagnostic);
-                let _ = routes.save(self.config.routes_path.as_deref());
+                let _ = self.persist_route_change(&before, &routes);
                 (LocalResponse::RegistrationDiagnosticRecorded, None)
             }
             LocalRequest::UnregisterRoute { persona } => {
@@ -4251,10 +4312,20 @@ where
                         None,
                     );
                 };
-                let mut routes = lock(&self.routes);
+                let (_writer, mut routes) = match self.lock_route_writer() {
+                    Ok(writer) => writer,
+                    Err(error) => {
+                        return (
+                            LocalResponse::Error {
+                                message: error.to_string(),
+                            },
+                            None,
+                        );
+                    }
+                };
                 let before = routes.clone();
                 routes.entries.remove(&persona);
-                if let Err(error) = routes.save(self.config.routes_path.as_deref()) {
+                if let Err(error) = self.persist_route_change(&before, &routes) {
                     *routes = before;
                     return (
                         LocalResponse::Error {
@@ -5075,7 +5146,8 @@ where
         #[cfg(test)]
         fence_recovery_probe_hook: Mutex::new(None),
         config: config.clone(),
-        routes: Mutex::new(initial_routes),
+        routes: Mutex::new(initial_routes.clone()),
+        routes_disk: Mutex::new(initial_routes),
         enqueue_gate: Mutex::new(()),
         dispatch_queues: Mutex::new(BTreeMap::new()),
         overflow_recipients: Mutex::new(BTreeSet::new()),
@@ -5482,6 +5554,7 @@ mod tests {
         hosted_lookup: HostedLookup<S>,
         attach_recovery_excerpts: fn(&S, &WireFilter, &mut [WireInboxItem]),
     ) -> Arc<DaemonInner<S>> {
+        let initial_routes = RouteTable::load(Some(&tmp.path().join("routes-b.json")));
         Arc::new(DaemonInner {
             store,
             workspace_registry: None,
@@ -5503,7 +5576,8 @@ mod tests {
             },
             // The table of this rig's own `routes_path`: `load(None)` would read the machine's
             // real route table (and panics under test, see `refuse_default_route_path`).
-            routes: Mutex::new(RouteTable::load(Some(&tmp.path().join("routes-b.json")))),
+            routes: Mutex::new(initial_routes.clone()),
+            routes_disk: Mutex::new(initial_routes),
             enqueue_gate: Mutex::new(()),
             dispatch_queues: Mutex::new(BTreeMap::new()),
             overflow_recipients: Mutex::new(BTreeSet::new()),

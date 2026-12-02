@@ -627,14 +627,8 @@ pub(crate) fn merge_route_scan(live: &mut RouteTable, base: &RouteTable, scanned
 /// removal saved between another writer's load and its save is overwritten and the route comes
 /// back.
 ///
-/// The lock is held in this process only. The `fl wire daemon` and the `fl wire` CLI fallback
-/// write the same file from other processes, and nothing serializes them with the hub. Every
-/// write is a whole-file rename ([`RouteTable::save`]), so no reader sees a torn file, but a
-/// change one process saves between another's load and its rename is lost. The daemon is the
-/// wider window: it keeps its table in memory, never re-reads the file, and saves that whole
-/// table only on a `RegisterRoute` request or a dispatch whose scan changed a route. Such a save
-/// drops any route the hub saved that the daemon does not hold, and brings back a route a
-/// teardown removed while the daemon still holds it, until the next scan learns or prunes it again.
+/// This lock also keeps multi-file Hub operations together. Each individual file transaction
+/// takes the sidecar lock shared with the Wire daemon and CLI.
 static ROUTE_FILE_WRITE: Mutex<()> = Mutex::new(());
 
 /// Run `write` (a load, change and save of the route table file) holding [`ROUTE_FILE_WRITE`].
