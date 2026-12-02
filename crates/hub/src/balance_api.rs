@@ -639,7 +639,7 @@ fn handle_apply(state: &HubState, authority: &HubAuthority, req: &HttpRequest) -
                     Ok(store) => store,
                     Err(e) => return store_error(e),
                 };
-                let assignments = match lifecycle::protect_registry_assignments(&store, caller) {
+                let assignments = match lifecycle::protect_hosted_launch(&store) {
                     Ok(guard) => guard,
                     Err(failure) => return error(failure.status(), failure.to_string()),
                 };

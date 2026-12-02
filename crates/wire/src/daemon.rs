@@ -52,6 +52,7 @@ use crate::dispatcher::{
     RecoveryReadiness, RecoveryTarget, dispatch_message_for_recipient_on_recovery_target,
     dispatch_message_for_recipient_with_report, probe_retained_fence_readiness,
 };
+use crate::hosted_claude_hook::HostedClaudeHook;
 use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona};
 use crate::peer::{PeerFrame, handshake_peer_with_cursors};
 use crate::ws::{MAX_FRAME_PAYLOAD, WsError, WsStream};
@@ -295,6 +296,19 @@ pub enum LocalRequest {
         #[serde(flatten)]
         registration: WorkspaceRouteRegistration,
     },
+    RegisterRouteWithReceipt {
+        #[serde(flatten)]
+        registration: WorkspaceRouteRegistration,
+    },
+    RegisterHostedClaudeRoute {
+        registry: RegistryAuthorityIdentity,
+        claim: HostedClaudeHook,
+        route: VendorRoute,
+    },
+    ReadHostedClaudeInbox {
+        registry: RegistryAuthorityIdentity,
+        claim: HostedClaudeHook,
+    },
     RecordRegistrationDiagnostic {
         diagnostic: RouteRegistrationDiagnostic,
     },
@@ -349,7 +363,7 @@ pub struct PeerCred {
     pub start_time: Option<u64>,
 }
 
-fn extract_peer_cred(stream: &UnixStream) -> PeerCred {
+pub(crate) fn extract_peer_cred(stream: &UnixStream) -> PeerCred {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -603,6 +617,7 @@ pub enum LocalResponse {
         receipts: Vec<DeliveryReceipt>,
     },
     RouteRegistered,
+    RouteAlreadyRegistered,
     RegistrationDiagnosticRecorded,
     RouteUnregistered,
     Subscribed,
@@ -3587,7 +3602,9 @@ where
                 != Some(vendor)
             || value["status"].as_str() != Some("running")
             || value["hosted"].as_bool() != Some(true)
-            || value["project"].as_str() != Some(agent.project.as_str())
+            || !value["project"]
+                .as_str()
+                .is_some_and(|project| project.eq_ignore_ascii_case(&agent.project))
             || value["role"]
                 .as_str()
                 .and_then(|role| AgentRole::from_wire(role).ok())
@@ -3606,15 +3623,109 @@ where
         Ok(())
     }
 
+    fn protect_hosted_claude_hook(
+        &self,
+        registry: &RegistryAuthorityIdentity,
+        claim: &HostedClaudeHook,
+        route: Option<&VendorRoute>,
+        peer: PeerCred,
+    ) -> Result<RegistryAuthorityGuard, String> {
+        let store = self
+            .workspace_registry
+            .as_deref()
+            .ok_or("hosted Claude hooks require a Wire daemon bound to the workspace registry")?;
+        let assignments =
+            RegistryAuthorityGuard::acquire(store, false).map_err(|error| error.to_string())?;
+        if assignments.identity() != registry {
+            return Err("Wire daemon is bound to a different workspace registry".into());
+        }
+        let pid = peer
+            .pid
+            .zip(peer.start_time)
+            .filter(|(pid, start)| crate::identity::proc_alive_matching_start(*pid, Some(*start)))
+            .map(|(pid, _)| pid)
+            .ok_or("could not authenticate hosted Claude hook process")?;
+        let home = self
+            .config
+            .home_override
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .ok_or("could not resolve the hosted Claude home")?;
+        claim.verify(store, pid, route, &home)?;
+        Ok(assignments)
+    }
+
     fn handle_local_request_with_peer(
         self: &Arc<Self>,
         req: LocalRequest,
         peer_cred: PeerCred,
     ) -> (LocalResponse, Option<Receiver<LocalEvent>>) {
+        let report_route_write = matches!(&req, LocalRequest::RegisterRouteWithReceipt { .. });
+        let hosted_claude_route = matches!(&req, LocalRequest::RegisterHostedClaudeRoute { .. });
+        let _hosted_guard;
+        let req = match req {
+            LocalRequest::RegisterRouteWithReceipt { registration } => {
+                LocalRequest::RegisterRoute {
+                    persona: registration.persona,
+                    route: registration.route,
+                    explicit: registration.explicit,
+                    replace: registration.replace,
+                    hosted_id: registration.hosted_id,
+                    hydration_generation: registration.hydration_generation,
+                    hosted_session_verified: registration.hosted_session_verified,
+                    unverified_process: registration.unverified_process,
+                }
+            }
+            LocalRequest::RegisterHostedClaudeRoute {
+                registry,
+                claim,
+                route,
+            } => {
+                _hosted_guard = match self.protect_hosted_claude_hook(
+                    &registry,
+                    &claim,
+                    Some(&route),
+                    peer_cred,
+                ) {
+                    Ok(guard) => guard,
+                    Err(message) => return (LocalResponse::Error { message }, None),
+                };
+                LocalRequest::RegisterRoute {
+                    hosted_id: normalize_persona(&claim.persona)
+                        .map(|name| format!("claude:{name}")),
+                    hydration_generation: Some(claim.generation),
+                    persona: claim.persona,
+                    route,
+                    explicit: true,
+                    replace: false,
+                    hosted_session_verified: true,
+                    unverified_process: false,
+                }
+            }
+            LocalRequest::ReadHostedClaudeInbox { registry, claim } => {
+                _hosted_guard =
+                    match self.protect_hosted_claude_hook(&registry, &claim, None, peer_cred) {
+                        Ok(guard) => guard,
+                        Err(message) => return (LocalResponse::Error { message }, None),
+                    };
+                LocalRequest::Read {
+                    filter: WireFilter {
+                        recipient: normalize_persona(&claim.persona),
+                        unread_only: true,
+                        thread_id: None,
+                        correlation_id: None,
+                        limit: None,
+                    },
+                    ack: true,
+                }
+            }
+            request => request,
+        };
         let now = now_at();
         // The client may have timed out or disconnected before this handler publishes. Its
         // own fence cannot cover this thread, so keep this guard through the whole request.
-        let assignment_checked = matches!(&req, LocalRequest::RegisterWorkspaceRoute { .. });
+        let assignment_checked =
+            hosted_claude_route || matches!(&req, LocalRequest::RegisterWorkspaceRoute { .. });
         let (_assignments, supervisor_route) = match &req {
             LocalRequest::RegisterWorkspaceRoute {
                 registry,
@@ -3627,6 +3738,7 @@ where
                     Err(message) => return (LocalResponse::Error { message }, None),
                 }
             }
+            LocalRequest::RegisterRoute { .. } if hosted_claude_route => (None, false),
             LocalRequest::RegisterRoute { .. } => match &self.workspace_registry {
                 Some(store) => match RegistryAuthorityGuard::acquire(store, false) {
                     Ok(guard) => (Some(guard), false),
@@ -3858,26 +3970,28 @@ where
                             ));
                         }
                     }
-                    let peer_matches =
-                        if explicit && (hosted_id.is_some() || hydration_generation.is_some()) {
-                            verify_peer_cred_for_hosted_claim(
-                                peer_cred,
-                                (self.hosted_lookup)(
-                                    self.store.as_ref(),
-                                    &norm,
-                                    route.canonical_vendor(),
-                                    hosted_id.as_deref(),
-                                    hydration_generation.as_deref(),
-                                ),
-                                replace,
-                                &route,
+                    let peer_matches = if !hosted_claude_route
+                        && explicit
+                        && (hosted_id.is_some() || hydration_generation.is_some())
+                    {
+                        verify_peer_cred_for_hosted_claim(
+                            peer_cred,
+                            (self.hosted_lookup)(
+                                self.store.as_ref(),
+                                &norm,
+                                route.canonical_vendor(),
+                                hosted_id.as_deref(),
                                 hydration_generation.as_deref(),
-                                current_incumbent.as_ref(),
-                                current_dead.unwrap_or(false),
-                            )
-                        } else {
-                            true
-                        };
+                            ),
+                            replace,
+                            &route,
+                            hydration_generation.as_deref(),
+                            current_incumbent.as_ref(),
+                            current_dead.unwrap_or(false),
+                        )
+                    } else {
+                        true
+                    };
                     if !peer_matches {
                         return (
                             LocalResponse::Error {
@@ -3908,7 +4022,14 @@ where
                                 assignment_checked,
                             ) {
                                 Ok(true) => {}
-                                Ok(false) => return (LocalResponse::RouteRegistered, None),
+                                Ok(false) => {
+                                    let response = if report_route_write {
+                                        LocalResponse::RouteAlreadyRegistered
+                                    } else {
+                                        LocalResponse::RouteRegistered
+                                    };
+                                    return (response, None);
+                                }
                                 Err(message) => return (LocalResponse::Error { message }, None),
                             }
                         }
@@ -4079,6 +4200,11 @@ where
                 }
                 self.drain_awaiting_daemon_messages(true);
                 (LocalResponse::RouteRegistered, None)
+            }
+            LocalRequest::RegisterRouteWithReceipt { .. }
+            | LocalRequest::RegisterHostedClaudeRoute { .. }
+            | LocalRequest::ReadHostedClaudeInbox { .. } => {
+                unreachable!("request normalized above")
             }
             LocalRequest::RecordRegistrationDiagnostic { diagnostic } => {
                 let mut routes = lock(&self.routes);

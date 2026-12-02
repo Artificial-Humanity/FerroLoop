@@ -9092,7 +9092,7 @@ fn handle_post_session_spin_up(
     match lifecycle::with_lifecycle_fence(&env, &persona, "spin-up", |env| {
         let store = state.open_store().map_err(LifecycleError::from)?;
         let caller = caller_of(authority);
-        let assignments = lifecycle::protect_registry_assignments(&store, caller)?;
+        let assignments = lifecycle::protect_hosted_launch(&store)?;
         // Resolve bindings only after ownership, and repeat lifecycle validation under it.
         let mut payload = payload.with_default_cwd_for_home(
             &*store,
@@ -9279,7 +9279,7 @@ fn handle_post_session_decommission(
         });
         let store = state.open_store().map_err(LifecycleError::from)?;
         let caller = caller_of(authority);
-        let assignments = lifecycle::protect_registry_assignments(&store, caller)?;
+        let assignments = lifecycle::protect_hosted_launch(&store)?;
         let (store, target) =
             owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
         let discovered_id = target.discovered_id.clone();
@@ -9449,7 +9449,7 @@ pub(crate) fn handle_post_session_remodel_with_env(
         });
         let store = state.open_store().map_err(LifecycleError::from)?;
         let caller = caller_of(authority);
-        let assignments = lifecycle::protect_registry_assignments(&store, caller)?;
+        let assignments = lifecycle::protect_hosted_launch(&store)?;
         let (store, target) =
             owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
         let mut observations = lifecycle::LaunchAuthObservations::new();
@@ -9740,6 +9740,7 @@ fn handle_post_hosted_session_restart(
     let env = lifecycle_env(state);
     let result = lifecycle::with_lifecycle_fence(&env, &selected.persona, "restart", |env| {
         let store = state.open_store().map_err(LifecycleError::from)?;
+        let assignments = lifecycle::protect_hosted_launch(&store)?;
         let current = lifecycle::find_hosted_session(&*store, &[id])?
             .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))?;
         if current.session_id != selected.session_id
@@ -9753,7 +9754,7 @@ fn handle_post_hosted_session_restart(
             (current.vendor == "claude").then(|| state.queued_prompt_admission_watermark());
         let out = lifecycle::restart_hosted_session_with_store(
             store,
-            || state.open_store().map_err(LifecycleError::from),
+            || state.reopen_registry_store(&assignments),
             env,
             &current.session_id,
             authority.actor_name(),
@@ -13037,6 +13038,52 @@ mod council_guidance_tests {
             assert!(prompt.contains(&read), "{operation}: {prompt}");
             assert!(!prompt.contains("private parent contents"));
         }
+    }
+
+    #[test]
+    fn owner_restart_requires_exclusive_registry_authority_before_changing_generation() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let state = HubState::new(HubServerConfig {
+            store_path: root.join("store.redb"),
+            repo_root: root.clone(),
+            home_override: Some(root),
+            owner_token: Some("owner-test-tok".into()),
+            ..HubServerConfig::default()
+        });
+        let post = |target, body: &Value| {
+            handle_http_request(
+                &state,
+                &HttpRequest::new("POST", target)
+                    .with_header("Authorization", "Bearer owner-test-tok")
+                    .with_json_body(body),
+            )
+        };
+        let started = post(
+            "/api/v1/sessions/spin-up",
+            &json!({
+                "persona": "ada", "project": "ferroloop", "role": "assistant", "vendor": "claude"
+            }),
+        );
+        assert_eq!(started.status, 200);
+        let (guard, before) = {
+            let store = state.open_store().unwrap();
+            let guard =
+                lifecycle::protect_registry_assignments(&store, lifecycle::Caller::Local).unwrap();
+            let before = lifecycle::find_hosted_session(&*store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            (guard, before)
+        };
+        let restart = "/api/v1/hosted-sessions/claude%3Aada/restart";
+        assert_eq!(post(restart, &json!({})).status, 409);
+        let after = lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.hydration_generation, before.hydration_generation);
+        assert_eq!(after.restart_count, before.restart_count);
+        drop(guard);
+        assert_eq!(post(restart, &json!({})).status, 200);
     }
 
     #[test]

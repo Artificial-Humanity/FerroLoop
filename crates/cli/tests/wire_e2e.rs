@@ -355,7 +355,7 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
     let mut hosted = HostedSessionRecord {
         session_id: "codex:feira".into(),
         persona: "feira".into(),
-        project: "ferroloop".into(),
+        project: "FerroLoop".into(),
         role: role.into(),
         vendor: "codex".into(),
         model: None,
@@ -425,7 +425,7 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
         .env("CODEX_THREAD_ID", thread);
         cmd
     };
-    if supervisor {
+    if supervisor && !owner_overlap {
         let unbound = register("hosted-native-thread")
             .env("AGENT_HYDRATION_GENERATION", &generation)
             .env("FL_HOSTED_ID", "codex:feira")
@@ -478,6 +478,19 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
                 .unwrap()
                 .is_none()
         );
+        assert!(
+            store
+                .get_state_by_key(
+                    &StateScope::Workspace,
+                    StateConcern::Runtime,
+                    "hosted-session-codex-feira",
+                )
+                .unwrap()
+                .is_none()
+        );
+        if supervisor {
+            hosted.vendor_session_id = Some("hosted-native-thread".into());
+        }
         persist_hosted_session(&*store, &hosted, "owner").unwrap();
         drop(owner_guard);
         let output = child.wait_with_output().unwrap();
@@ -576,6 +589,487 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
         VendorRoute::Codex { thread_id, .. } if thread_id == "external-native-thread"
     ));
     assert_eq!(external.registered_hosted_launch("feira"), None);
+    daemon.stop();
+}
+
+#[cfg(target_os = "linux")]
+fn claude_hosted_fixture(
+    store: &fl_store::AnyStore,
+    supervisor: bool,
+) -> (
+    fl_hub::lifecycle::HostedSessionRecord,
+    fl_core::ids::MessageId,
+) {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
+    use fl_core::{AgentRegistry, At, MessageStore};
+    use fl_hub::lifecycle::{HostedSessionRecord, HydrationStatus, STATUS_RUNNING};
+
+    let role = if supervisor {
+        AgentRole::Lead
+    } else {
+        AgentRole::Assistant
+    };
+    store
+        .register_agent(RegisterAgentArgs {
+            display_name: "Feira".into(),
+            email: None,
+            project: "ferroloop".into(),
+            role: role.clone(),
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: At::from_unix_millis(1),
+            by: "owner".into(),
+        })
+        .unwrap();
+    let (message, _) = store
+        .send_wire(SendWireArgs {
+            id: None,
+            sender_id: None,
+            sender_name: "owner".into(),
+            sender_host: None,
+            to: WireAddress::AgentName("feira".into()),
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: true,
+            subject: "Hosted inbox marker".into(),
+            body: "Current launch only".into(),
+            reply_to: None,
+            thread_id: None,
+            deadline_at: None,
+            at: At::from_unix_millis(2),
+        })
+        .unwrap();
+
+    let pid = std::process::id();
+    (
+        HostedSessionRecord {
+            session_id: "claude:feira".into(),
+            persona: "feira".into(),
+            project: "FerroLoop".into(),
+            role: role.to_string(),
+            vendor: "claude".into(),
+            model: None,
+            thinking_level: None,
+            node_id: "local".into(),
+            hosted: true,
+            status: STATUS_RUNNING.into(),
+            block: None,
+            stop_reason: None,
+            launch_prerequisite_detail: None,
+            restart_policy: "on-failure".into(),
+            restart_count: 0,
+            tmux_target: None,
+            host_session_id: Some("Feira.claude".into()),
+            cwd: None,
+            context_window: None,
+            posture: fl_core::permissions::Posture::Auto,
+            launch_permission: None,
+            permission_preset: None,
+            permission_preset_confirmed: false,
+            confirmed_permission: None,
+            hydration_dispatched: true,
+            hydration_status: HydrationStatus::Unconfirmed,
+            hydration_generation: Some(fl_hub::lifecycle::next_hydration_generation()),
+            runtime_spawned: true,
+            tombstone_ids: Vec::new(),
+            vendor_session_id: Some("01a1eb3a-351b-7000-8000-8225f982f971".into()),
+            pid: Some(pid),
+            pid_start_time: fl_wire::identity::proc_start_time_ticks(pid),
+            runtime_leader_pid: Some(pid),
+            created_at_ms: 3,
+            updated_at_ms: 3,
+            decommission_prepared_at_ms: None,
+        },
+        message.id,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn start_claude_hook(
+    env: &TestEnv,
+    generation: Option<&str>,
+    native_id: &str,
+    socket: Option<&std::path::Path>,
+    database: Option<&std::path::Path>,
+) -> std::process::Child {
+    let mut cmd = env.fl();
+    if let Some(db) = database {
+        cmd.arg("--db").arg(db);
+        if db.extension().is_some_and(|extension| extension == "redb") {
+            cmd.env("FL_STORE_BACKEND", "redb");
+        }
+    }
+    cmd.args(["wire", "hook", "claude"])
+        .env("AGENT_PERSONA", "feira")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(generation) = generation {
+        cmd.env("FL_HOSTED_ID", "claude:feira")
+            .env("AGENT_HYDRATION_GENERATION", generation);
+    }
+    if let Some(socket) = socket {
+        cmd.env("CLAUDE_CODE_MESSAGING_SOCKET", socket);
+    }
+    let mut child = cmd.spawn().unwrap();
+    serde_json::to_writer(
+        child.stdin.take().unwrap(),
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": native_id,
+            "cwd": env.work_dir,
+        }),
+    )
+    .unwrap();
+    child
+}
+
+#[cfg(target_os = "linux")]
+fn claude_hook_store_daemon(
+    env: &TestEnv,
+    store: &std::sync::Arc<fl_store::AnyStore>,
+) -> fl_wire::daemon::DaemonHandle {
+    fl_wire::daemon::spawn_workspace_daemon(
+        std::sync::Arc::clone(store),
+        fl_wire::daemon::DaemonConfig {
+            node_id: "node-claude-hook".into(),
+            host: "local".into(),
+            socket_path: env.sock_file.clone(),
+            routes_path: Some(env.routes_file.clone()),
+            home_override: Some(env.root.clone()),
+            listen_addr: None,
+            peers: vec![],
+            psk: vec![],
+        },
+    )
+    .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn write_muse_roster(env: &TestEnv) -> PathBuf {
+    let roster = env.root.join(".config/muse/active-sessions.json");
+    std::fs::create_dir_all(roster.parent().unwrap()).unwrap();
+    std::fs::write(
+        &roster,
+        r#"{"feira": {"session_id": "old-muse"}, "other": {}}"#,
+    )
+    .unwrap();
+    roster
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hosted_claude_hook_waits_for_exact_owner_launch_and_acks_once() {
+    use fl_core::ferrowire::DeliveryStatus;
+    use fl_core::state::{StateConcern, StateScope};
+    use fl_core::{At, MessageStore, StateStore};
+    use fl_hub::lifecycle::{hydration_ack_slug, persist_hosted_session};
+    use fl_store::registry_authority::RegistryAuthorityGuard;
+    use fl_wire::identity::{RouteTable, VendorRoute};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    for (network, supervisor, resumed) in [
+        (true, false, false),
+        (true, true, true),
+        (false, true, false),
+    ] {
+        let env = TestEnv::new();
+        let store = Arc::new(fl_store::open_store(&env.data_dir.join("fl/fl.redb")).unwrap());
+        let (record, message) = claude_hosted_fixture(&store, supervisor);
+        let generation = record.hydration_generation.as_deref().unwrap();
+        let native_id = record.vendor_session_id.as_deref().unwrap();
+        let current_socket = env.root.join(format!("{}.sock", std::process::id()));
+        let _listener = UnixListener::bind(&current_socket).unwrap();
+        let roster = write_muse_roster(&env);
+        let mut table = RouteTable::default();
+        if resumed {
+            table.upsert_explicit_with_meta(
+                "feira",
+                VendorRoute::Claude {
+                    pid: u32::MAX,
+                    session_id: native_id.into(),
+                    socket_path: env.root.join("old.sock"),
+                    key_path: None,
+                },
+                At::from_unix_millis(1),
+                Some("claude:feira".into()),
+                Some(fl_hub::lifecycle::next_hydration_generation()),
+                true,
+            );
+            table.save(Some(&env.routes_file)).unwrap();
+        }
+        let before = std::fs::read(&env.routes_file).ok();
+        let mut daemon = network.then(|| claude_hook_store_daemon(&env, &store));
+        let owner = RegistryAuthorityGuard::acquire(&store, true).unwrap();
+        let mut child = start_claude_hook(
+            &env,
+            Some(generation),
+            native_id,
+            Some(&current_socket),
+            None,
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        let early_exit = child.try_wait().unwrap();
+        assert_eq!(std::fs::read(&env.routes_file).ok(), before);
+        assert_eq!(
+            store.list_wire_receipts(&message).unwrap()[0].status,
+            DeliveryStatus::Pending
+        );
+        assert!(
+            store
+                .get_state_by_key(
+                    &StateScope::Workspace,
+                    StateConcern::Runtime,
+                    "hosted-session-claude-feira",
+                )
+                .unwrap()
+                .is_none()
+        );
+        persist_hosted_session(&*store, &record, "owner").unwrap();
+        drop(owner);
+
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            early_exit.is_none() && output.status.success(),
+            "{output:?}"
+        );
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            payload["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .is_some_and(|text| text.contains("Hosted inbox marker")),
+            "{output:?}",
+        );
+        let route = RouteTable::load(Some(&env.routes_file));
+        let entry = route.get("feira").unwrap();
+        assert_eq!(
+            entry.route,
+            VendorRoute::Claude {
+                pid: std::process::id(),
+                session_id: native_id.into(),
+                socket_path: current_socket.clone(),
+                key_path: None,
+            }
+        );
+        assert_eq!(
+            entry.registered_hosted_launch("feira"),
+            Some(("claude:feira", generation))
+        );
+        let receipt = store.list_wire_receipts(&message).unwrap().remove(0);
+        assert_eq!(receipt.status, DeliveryStatus::Acked);
+        assert!(
+            store
+                .get_state_by_key(
+                    &StateScope::Workspace,
+                    StateConcern::Runtime,
+                    &hydration_ack_slug(generation),
+                )
+                .unwrap()
+                .is_none(),
+            "hook inbox ACK is distinct from startup hydration"
+        );
+
+        let repeat = start_claude_hook(
+            &env,
+            Some(generation),
+            native_id,
+            Some(&current_socket),
+            None,
+        )
+        .wait_with_output()
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&repeat.stdout).unwrap(),
+            json!({}),
+            "{repeat:?}"
+        );
+        assert_eq!(store.list_wire_receipts(&message).unwrap()[0], receipt);
+        let roster: Value = serde_json::from_slice(&std::fs::read(roster).unwrap()).unwrap();
+        assert_eq!(roster, json!({"other": {}}));
+        if let Some(daemon) = daemon.as_mut() {
+            daemon.stop();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hosted_claude_hook_refuses_cancelled_launch_and_wrong_evidence() {
+    use fl_core::MessageStore;
+    use fl_core::ferrowire::DeliveryStatus;
+    use fl_hub::lifecycle::{STATUS_DECOMMISSIONING, persist_hosted_session};
+    use fl_store::registry_authority::RegistryAuthorityGuard;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    for network in [false, true] {
+        let env = TestEnv::new();
+        let store = Arc::new(fl_store::open_store(&env.data_dir.join("fl/fl.redb")).unwrap());
+        let (mut record, message) = claude_hosted_fixture(&store, true);
+        let generation = record.hydration_generation.clone().unwrap();
+        let native_id = record.vendor_session_id.clone().unwrap();
+        let current_socket = env.root.join(format!("{}.sock", std::process::id()));
+        let _listener = UnixListener::bind(&current_socket).unwrap();
+        let wrong_socket = env
+            .root
+            .join("other")
+            .join(current_socket.file_name().unwrap());
+        std::fs::create_dir(wrong_socket.parent().unwrap()).unwrap();
+        let roster = write_muse_roster(&env);
+        let before = std::fs::read(&roster).unwrap();
+        let mut daemon = network.then(|| claude_hook_store_daemon(&env, &store));
+        persist_hosted_session(&*store, &record, "owner").unwrap();
+
+        for (token, id, socket) in [
+            (
+                fl_hub::lifecycle::next_hydration_generation(),
+                native_id.as_str(),
+                Some(current_socket.as_path()),
+            ),
+            (
+                generation.clone(),
+                "foreign-native-thread",
+                Some(current_socket.as_path()),
+            ),
+            (
+                generation.clone(),
+                native_id.as_str(),
+                Some(wrong_socket.as_path()),
+            ),
+        ] {
+            let output = start_claude_hook(&env, Some(&token), id, socket, None)
+                .wait_with_output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                json!({})
+            );
+        }
+
+        let owner = RegistryAuthorityGuard::acquire(&store, true).unwrap();
+        let child = start_claude_hook(&env, Some(&generation), &native_id, None, None);
+        std::thread::sleep(Duration::from_millis(250));
+        record.status = STATUS_DECOMMISSIONING.into();
+        record.hydration_generation = None;
+        persist_hosted_session(&*store, &record, "owner").unwrap();
+        drop(owner);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            store.list_wire_receipts(&message).unwrap()[0].status,
+            DeliveryStatus::Pending
+        );
+        assert!(!env.routes_file.exists());
+        assert_eq!(std::fs::read(&roster).unwrap(), before);
+        if let Some(daemon) = daemon.as_mut() {
+            daemon.stop();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hosted_claude_hook_leaves_redb_available_while_waiting_for_owner() {
+    use fl_core::MessageStore;
+    use fl_core::ferrowire::DeliveryStatus;
+    use fl_hub::lifecycle::persist_hosted_session;
+    use fl_store::registry_authority::RegistryAuthorityGuard;
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    let env = TestEnv::new();
+    let db = env.data_dir.join("fl/fl.redb");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let store = fl_store::open_redb(&db).unwrap();
+    let (record, message) = claude_hosted_fixture(&store, false);
+    let generation = record.hydration_generation.as_deref().unwrap();
+    let native_id = record.vendor_session_id.as_deref().unwrap();
+    let socket = env.root.join(format!("{}.sock", std::process::id()));
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let owner = RegistryAuthorityGuard::acquire(&store, true).unwrap();
+    drop(store);
+
+    let mut child = start_claude_hook(&env, Some(generation), native_id, Some(&socket), Some(&db));
+    std::thread::sleep(Duration::from_millis(250));
+    let early_exit = child.try_wait().unwrap();
+    let start = Instant::now();
+    let store = owner.reopen_store().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "hook kept the redb writer open"
+    );
+    persist_hosted_session(&store, &record, "owner").unwrap();
+    drop(store);
+    drop(owner);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        early_exit.is_none() && output.status.success(),
+        "{output:?}"
+    );
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        payload["hookSpecificOutput"]["hookEventName"], "SessionStart",
+        "{output:?}"
+    );
+    let store = fl_store::open_redb(&db).unwrap();
+    assert_eq!(
+        store.list_wire_receipts(&message).unwrap()[0].status,
+        DeliveryStatus::Acked
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_route_noop_in_another_registry_preserves_muse_roster() {
+    use fl_core::At;
+    use fl_wire::identity::{RouteTable, VendorRoute};
+    use std::sync::Arc;
+
+    let env = TestEnv::new();
+    let store = Arc::new(fl_store::open_store(&env.data_dir.join("fl/fl.redb")).unwrap());
+    let (record, _) = claude_hosted_fixture(&store, true);
+    let native_id = record.vendor_session_id.unwrap();
+    let socket = env.root.join(format!("{}.sock", std::process::id()));
+    let roster = write_muse_roster(&env);
+    let roster_before = std::fs::read(&roster).unwrap();
+    let mut routes = RouteTable::default();
+    routes.upsert_explicit_with_meta(
+        "feira",
+        VendorRoute::Claude {
+            pid: std::process::id(),
+            session_id: native_id.clone(),
+            socket_path: socket.clone(),
+            key_path: None,
+        },
+        At::from_unix_millis(1),
+        None,
+        None,
+        false,
+    );
+    routes.save(Some(&env.routes_file)).unwrap();
+    let routes_before = std::fs::read(&env.routes_file).unwrap();
+    let mut daemon = claude_hook_store_daemon(&env, &store);
+    let other_database = env.data_dir.join("fl/other.fls");
+    let output = start_claude_hook(&env, None, &native_id, Some(&socket), Some(&other_database))
+        .wait_with_output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("without publishing"),
+        "{output:?}"
+    );
+    assert_eq!(std::fs::read(&roster).unwrap(), roster_before);
+    assert_eq!(std::fs::read(&env.routes_file).unwrap(), routes_before);
     daemon.stop();
 }
 

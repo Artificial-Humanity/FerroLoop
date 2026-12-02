@@ -728,12 +728,12 @@ pub fn run<S: AgentRegistry + Handles + StateStore + Catalog + fl_core::MessageS
 pub fn run_for_workspace(store: &fl_store::AnyStore, cmd: AgentCmd) -> Result<(), (i32, String)> {
     let _assignments = if matches!(
         cmd,
-        AgentCmd::SpinUp { .. } | AgentCmd::Decommission { .. } | AgentCmd::Remodel { .. }
+        AgentCmd::SpinUp { .. }
+            | AgentCmd::Decommission { .. }
+            | AgentCmd::Remodel { .. }
+            | AgentCmd::Restart { .. }
     ) {
-        Some(
-            lifecycle::protect_registry_assignments(store, lifecycle::Caller::Local)
-                .map_err(lifecycle_failure)?,
-        )
+        Some(lifecycle::protect_hosted_launch(store).map_err(lifecycle_failure)?)
     } else {
         None
     };

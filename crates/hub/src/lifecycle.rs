@@ -8331,6 +8331,13 @@ pub fn protect_registry_assignments(
     )?)
 }
 
+/// Serialize launch generation changes against hosted hooks and route publication.
+pub fn protect_hosted_launch(
+    store: &fl_store::AnyStore,
+) -> Result<RegistryAuthorityGuard, LifecycleError> {
+    Ok(RegistryAuthorityGuard::acquire(store, true)?)
+}
+
 fn is_decommissioned(record: &HostedSessionRecord) -> bool {
     record.status == STATUS_DECOMMISSIONED
 }
@@ -10849,9 +10856,24 @@ where
 
 pub fn reconcile_and_respawn_hosted_sessions_with_store<S, G, F>(
     store_guard: G,
+    reopen_store: F,
+    env: &LifecycleEnv<'_>,
+    on_event: impl FnMut(&str, serde_json::Value),
+) -> Result<Vec<RestartResponse>, LifecycleError>
+where
+    S: StateStore + AgentRegistry + Catalog + MessageStore,
+    G: std::ops::Deref<Target = S>,
+    F: FnMut() -> Result<G, LifecycleError>,
+{
+    reconcile_and_respawn_with_launch_guard(store_guard, reopen_store, env, on_event, |_| Ok(()))
+}
+
+fn reconcile_and_respawn_with_launch_guard<S, G, F, Guard>(
+    store_guard: G,
     mut reopen_store: F,
     env: &LifecycleEnv<'_>,
     mut on_event: impl FnMut(&str, serde_json::Value),
+    launch_guard: impl Fn(&S) -> Result<Guard, LifecycleError>,
 ) -> Result<Vec<RestartResponse>, LifecycleError>
 where
     S: StateStore + AgentRegistry + Catalog + MessageStore,
@@ -10900,6 +10922,7 @@ where
             {
                 return Ok(());
             }
+            let _launch = launch_guard(&*guard)?;
             let now = current_respawn_clock_ms();
             let mut rstate = match load_hosted_respawn_state(&*guard, &record.session_id) {
                 Ok(state) => state,
@@ -11074,7 +11097,7 @@ pub fn reconcile_and_respawn_hosted_sessions_in_hub(
 ) -> Result<Vec<RestartResponse>, LifecycleError> {
     let store_guard = state.try_open_lifecycle_store()?;
     let env = crate::api::lifecycle_env(state);
-    reconcile_and_respawn_hosted_sessions_with_store(
+    reconcile_and_respawn_with_launch_guard(
         store_guard,
         || {
             state
@@ -11085,6 +11108,7 @@ pub fn reconcile_and_respawn_hosted_sessions_in_hub(
         |event, payload| {
             state.broadcast("sessions", event, payload);
         },
+        protect_hosted_launch,
     )
 }
 
