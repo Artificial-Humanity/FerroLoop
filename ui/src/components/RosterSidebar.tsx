@@ -372,8 +372,8 @@ export function hasTrailingIncompleteWork(turns: TranscriptTurn[]): boolean {
 interface ProjectGroup {
   key: string;
   label: string;
+  displayLabel: string;
   parent: string | null;
-  linked: boolean;
   virtual: boolean;
   listed: boolean;
   unassigned: boolean;
@@ -388,16 +388,32 @@ function legacyProjectPreferenceLabel(
   return group.unassigned || references.isAmbiguousLabel(group.label) ? null : group.label;
 }
 
+// Matches MAX_AREA_DEPTH in crates/core/src/authority.rs.
+const MAX_ROSTER_PARENT_DEPTH = 32;
+
 function rosterProjectParent(group: ProjectGroup, groups: ReadonlyMap<string, ProjectGroup>) {
   let ancestor = group.parent;
-  // Every valid path from a leaf has at most three ancestors. A stale link,
-  // cycle, or excessively deep path leaves each affected group visible as a root.
-  for (let depth = 0; ancestor && depth < 3; depth += 1) {
+  if (!ancestor) return null;
+  const seen = new Set([group.key]);
+  // A stale link, cycle, or excessively deep path leaves the group visible as a root.
+  for (let depth = 0; ancestor && depth < MAX_ROSTER_PARENT_DEPTH; depth += 1) {
+    if (seen.has(ancestor)) return null;
     const parent = groups.get(ancestor);
     if (!parent || parent.unassigned) return null;
+    seen.add(ancestor);
     ancestor = parent.parent;
   }
   return ancestor ? null : group.parent;
+}
+
+function nestedProjectLabel(label: string, parentLabel: string): string {
+  const separator = label.lastIndexOf("/");
+  if (separator === -1) return label;
+  const canonicalPath = (path: string) =>
+    path.split("/").map((segment) => segment.trim()).join("/").normalize("NFC");
+  return canonicalPath(label.slice(0, separator)) === canonicalPath(parentLabel)
+    ? label.slice(separator + 1).trim() || label
+    : label;
 }
 
 function summarizeProjectUnread(group: ProjectGroup, includeChildren: boolean): AgentUnreadSummary {
@@ -990,11 +1006,11 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
         group = {
           key,
           label,
+          displayLabel: label,
           virtual,
           listed,
           unassigned,
           parent: typeof parent === "string" ? parent.trim().toLowerCase() || null : null,
-          linked: false,
           agents: [],
           children: [],
         };
@@ -1011,6 +1027,19 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
       addGroup(slug, label, virtual, Boolean(project) || parent !== undefined, parent);
     }
 
+    // Only a stored project can be a parent. Agent assignments can add fallback roots below.
+    const roots: ProjectGroup[] = [];
+    for (const group of groups.values()) {
+      const parentKey = rosterProjectParent(group, groups);
+      const parent = parentKey ? groups.get(parentKey) : undefined;
+      if (parent) {
+        parent.children.push(group);
+        group.displayLabel = nestedProjectLabel(group.label, parent.label);
+      } else {
+        roots.push(group);
+      }
+    }
+
     for (const item of enrichedAgents) {
       const { record, adapter } = item;
       const agentGroups = new Set(
@@ -1020,7 +1049,9 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
           if (known) return known;
           const label = rawProject.trim();
           const unassigned = areaReferences.isAmbiguousLabel(label);
-          return addGroup(slug, unassigned ? `${label} (unassigned)` : label, false, false, null, unassigned);
+          const group = addGroup(slug, unassigned ? `${label} (unassigned)` : label, false, false, null, unassigned);
+          roots.push(group);
+          return group;
         }),
       );
       const matches = !query ||
@@ -1048,16 +1079,6 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
       if (aIdx !== bIdx) return aIdx - bIdx;
       return a.label.localeCompare(b.label);
     };
-    const roots: ProjectGroup[] = [];
-    for (const group of groups.values()) {
-      const parent = rosterProjectParent(group, groups);
-      if (parent) {
-        groups.get(parent)?.children.push(group);
-        group.linked = true;
-      } else {
-        roots.push(group);
-      }
-    }
     const visible = (nodes: ProjectGroup[]): ProjectGroup[] => nodes
       .filter((group) => {
         group.children = visible(group.children);
@@ -1303,7 +1324,7 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
           </div>
         ) : (
           groupedByProject.map(function renderProject(group): React.ReactNode {
-            const { key, label: project, agents: items, children, linked, virtual, unassigned } = group;
+            const { key, label: project, displayLabel, agents: items, children, virtual, unassigned } = group;
             const projectLower = projectReferenceKey(project);
             const legacyLabel = legacyProjectPreferenceLabel(group, areaReferences);
             const collapseKey = unassigned ? `unassigned:${key}` : key;
@@ -1312,7 +1333,6 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
             const virtualBadgeId = virtual ? `${virtualBadgePrefix}-${encodeURIComponent(key)}` : undefined;
             const { count: projectUnread, severity: projectSeverity } =
               summarizeProjectUnread(group, isGroupCollapsed);
-            const displayName = linked ? project.split("/").at(-1)?.trim() || project : project;
 
             return (
               <div
@@ -1387,7 +1407,7 @@ export const RosterSidebar: React.FC<RosterSidebarProps> = ({
                         whiteSpace: "nowrap",
                       }}
                     >
-                      {displayName}
+                      {displayLabel}
                     </span>
                     {virtual && (
                       <span id={virtualBadgeId} className="fd-badge" style={{ borderStyle: "dashed" }}>
