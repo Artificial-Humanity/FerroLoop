@@ -2505,6 +2505,42 @@ mod route_lookup {
     }
 
     #[test]
+    fn hub_route_scan_preserves_a_partially_decodable_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let path = crate::discovery::route_table_path(Some(home.path())).unwrap();
+        let mut base = RouteTable::default();
+        base.upsert(
+            "unrelated",
+            VendorRoute::Codex {
+                thread_id: "before-scan".into(),
+                cwd: None,
+            },
+            At::from_unix_millis(100),
+        );
+        base.save(Some(&path)).unwrap();
+        let mut scanned = base.clone();
+        scanned.upsert(
+            "other",
+            VendorRoute::Codex {
+                thread_id: "from-scan".into(),
+                cwd: None,
+            },
+            At::from_unix_millis(200),
+        );
+        let damaged =
+            br#"{"unrelated":{"vendor":"codex","thread_id":"before-scan"},"missing":null}"#;
+        std::fs::write(&path, damaged).unwrap();
+        crate::discovery::save_route_scan(Some(home.path()), &base, &scanned, Instant::now());
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+
+        base.save(Some(&path)).unwrap();
+        crate::discovery::save_route_scan(Some(home.path()), &base, &scanned, Instant::now());
+        let saved = RouteTable::load(Some(&path));
+        assert_eq!(saved.get("unrelated"), base.get("unrelated"));
+        assert_eq!(saved.get("other"), scanned.get("other"));
+    }
+
+    #[test]
     fn hub_save_route_scan_performs_zero_writes_across_advancing_active_same_session_mtimes() {
         use crate::discovery::cost_counters::ROUTE_CACHE_INVALIDATIONS;
 

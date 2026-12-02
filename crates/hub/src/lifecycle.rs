@@ -7017,7 +7017,13 @@ fn remove_routes_locked(
         let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
             continue;
         };
-        let mut table = RouteTable::load(Some(&path));
+        let mut table = match RouteTable::load_for_write(Some(&path)) {
+            Ok(table) => table,
+            Err(error) => {
+                eprintln!("hub: cannot remove hosted routes: {error}");
+                continue;
+            }
+        };
         let before = table.entries.len();
         table.entries.retain(|key, entry| {
             let by_key = personas.iter().any(|p| key.eq_ignore_ascii_case(p.trim()));
@@ -8524,7 +8530,13 @@ fn purge_cross_vendor_routes<S: StateStore>(
             let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
                 continue;
             };
-            let mut table = RouteTable::load(Some(&path));
+            let mut table = match RouteTable::load_for_write(Some(&path)) {
+                Ok(table) => table,
+                Err(error) => {
+                    eprintln!("hub: cannot prune old hosted routes: {error}");
+                    continue;
+                }
+            };
             let Some(key) = table
                 .entries
                 .keys()

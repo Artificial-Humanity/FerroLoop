@@ -560,7 +560,13 @@ pub(crate) fn save_route_scan(
         let Ok(_lock) = RouteTable::lock_registration_file(&write_path) else {
             return false;
         };
-        let mut live = RouteTable::load(path.as_deref());
+        let mut live = match RouteTable::load_for_write(path.as_deref()) {
+            Ok(table) => table,
+            Err(error) => {
+                eprintln!("hub: cannot update route discovery: {error}");
+                return false;
+            }
+        };
         merge_route_scan(&mut live, base, scanned);
         live.save(path.as_deref()).is_ok()
     });

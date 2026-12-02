@@ -30,7 +30,7 @@ use fl_wire::dispatch_diagnostics::{
     RouteRegistrationDiagnostic, sanitize_generation_token,
 };
 use fl_wire::dispatcher::dispatch_message_for_store;
-use fl_wire::hosted_claude_hook::HostedClaudeHook;
+use fl_wire::hosted_socket_hook::HostedClaudeHook;
 use fl_wire::identity::{
     PersonaSource, RegisterRouteCheckArgs, RouteEntry, RouteTable, VendorRoute,
     canonical_vendor_id, capture_current_env_route, grok_session_is_headless, host_probes_allowed,
@@ -409,7 +409,13 @@ fn record_registration_diagnostic(env: &StateEnv<'_>, diagnostic: RouteRegistrat
             let Ok(_lock) = RouteTable::lock_registration_file(&rpath) else {
                 return;
             };
-            let mut table = RouteTable::load(Some(&rpath));
+            let mut table = match RouteTable::load_for_write(Some(&rpath)) {
+                Ok(table) => table,
+                Err(error) => {
+                    eprintln!("fl wire: cannot update route diagnostics: {error}");
+                    return;
+                }
+            };
             table.push_registration_diagnostic(diagnostic);
             let _ = table.save(Some(&rpath));
         }
@@ -1067,7 +1073,7 @@ fn lock_standalone_route_registration(
         });
         let lock = RouteTable::lock_registration_file_until(path, deadline)
             .map_err(|error| error.to_string())?;
-        let table = RouteTable::load(Some(path));
+        let table = RouteTable::load_for_write(Some(path)).map_err(|error| error.to_string())?;
         if !explicit
             || fl_wire::identity::same_opt_registration_identity(incumbent, table.get(persona))
         {
@@ -1190,11 +1196,13 @@ fn remove_route_at(sock: &Path, paths: &[PathBuf], persona: &str) -> Result<(), 
         }
     }
     for path in paths {
-        if !path.is_file() {
+        if matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
             continue;
         }
         let _lock = RouteTable::lock_registration_file(path).map_err(|error| error.to_string())?;
-        let mut routes = RouteTable::load(Some(path));
+        let mut routes =
+            RouteTable::load_for_write(Some(path)).map_err(|error| error.to_string())?;
         if routes.entries.remove(persona).is_some() {
             routes.save(Some(path)).map_err(|error| error.to_string())?;
         }

@@ -1153,36 +1153,60 @@ fn hydration_status_delayed_start_remains_unconfirmed_after_initialization() {
 }
 
 #[test]
+fn hosted_claude_resume_hook_child() {
+    let Some(root) = std::env::var_os("FL_TEST_CLAUDE_RESUME_ROOT").map(std::path::PathBuf::from)
+    else {
+        return;
+    };
+    let socket = root.join(format!("{}.sock", std::process::id()));
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_fl"))
+        .arg("--db")
+        .arg(root.join("fl.fls"))
+        .args(["wire", "hook", "claude"])
+        .env("CLAUDE_CODE_MESSAGING_SOCKET", socket)
+        .env("FL_WIRE_ROUTES", root.join(".cache/agent-bus/routes.json"))
+        .stdin(File::open(root.join("hook_payload.json")).unwrap())
+        .output()
+        .unwrap();
+    std::fs::write(root.join("hook_stdout"), output.stdout).unwrap();
+    std::fs::write(root.join("hook_stderr"), output.stderr).unwrap();
+    std::fs::write(
+        root.join("hook_status"),
+        output.status.code().unwrap().to_string(),
+    )
+    .unwrap();
+    let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+}
+
+#[test]
 fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacking_foreign_persona()
 {
     let f = Fixture::new();
-    let fl_bin = env!("CARGO_BIN_EXE_fl");
     let routes_path = f.root.path().join(".cache/agent-bus/routes.json");
-    let ada_sock = f.root.path().join("42424.sock");
     let db_path = f.root.path().join("fl.fls");
+    std::os::unix::fs::symlink(
+        std::env::current_exe().unwrap(),
+        f.root.path().join("claude"),
+    )
+    .unwrap();
     std::fs::write(
         f.root.path().join("vendor"),
-        format!(
-            "#!/bin/sh\n\
+        "#!/bin/sh\n\
              root=$(dirname \"$0\")\n\
              printf '%s\\n' \"$@\" > \"$root/arguments\"\n\
              printf 'AGENT_PERSONA=%s\\nAGENT_NAME=%s\\nFL_HOSTED_ID=%s\\nAGENT_HYDRATION_GENERATION=%s\\nDISABLE_AUTOUPDATER=%s\\n' \\\n\
-               \"${{AGENT_PERSONA:-<unset>}}\" \"${{AGENT_NAME:-<unset>}}\" \"${{FL_HOSTED_ID:-<unset>}}\" \"${{AGENT_HYDRATION_GENERATION:-<unset>}}\" \"${{DISABLE_AUTOUPDATER:-<unset>}}\" \\\n\
+               \"${AGENT_PERSONA:-<unset>}\" \"${AGENT_NAME:-<unset>}\" \"${FL_HOSTED_ID:-<unset>}\" \"${AGENT_HYDRATION_GENERATION:-<unset>}\" \"${DISABLE_AUTOUPDATER:-<unset>}\" \\\n\
                > \"$root/child_env\"\n\
              case \" $* \" in\n\
                *\" --resume \"*)\n\
                  if [ -f \"$root/hook_payload.json\" ]; then\n\
-                   FL_WIRE_ROUTES=\"{}\" CLAUDE_CODE_MESSAGING_SOCKET=\"{}\" \"{}\" --db \"{}\" wire hook claude < \"$root/hook_payload.json\" > \"$root/hook_stdout\" 2> \"$root/hook_stderr\"\n\
-                   echo $? > \"$root/hook_status\"\n\
+                   export FL_TEST_CLAUDE_RESUME_ROOT=\"$root\"\n\
+                   exec \"$root/claude\" --exact hosted_claude_resume_hook_child --nocapture\n\
                  fi\n\
                  ;;\n\
              esac\n\
              exec /bin/cat\n",
-            routes_path.display(),
-            ada_sock.display(),
-            fl_bin,
-            db_path.display()
-        ),
     )
     .unwrap();
 
@@ -1422,7 +1446,11 @@ fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacki
         Some(fl_wire::identity::VendorRoute::Claude { session_id, .. }) => {
             assert_eq!(session_id, &ada_sid);
         }
-        other => panic!("expected Claude route for ada with {ada_sid}, got {other:?}"),
+        other => panic!(
+            "expected Claude route for ada with {ada_sid}, got {other:?}\nstdout: {}\nstderr: {}",
+            std::fs::read_to_string(f.root.path().join("hook_stdout")).unwrap_or_default(),
+            std::fs::read_to_string(f.root.path().join("hook_stderr")).unwrap_or_default()
+        ),
     }
 }
 

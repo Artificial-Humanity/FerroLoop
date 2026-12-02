@@ -52,7 +52,7 @@ use crate::dispatcher::{
     RecoveryReadiness, RecoveryTarget, dispatch_message_for_recipient_on_recovery_target,
     dispatch_message_for_recipient_with_report, probe_retained_fence_readiness,
 };
-use crate::hosted_claude_hook::HostedClaudeHook;
+use crate::hosted_socket_hook::HostedClaudeHook;
 use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona};
 use crate::peer::{PeerFrame, handshake_peer_with_cursors};
 use crate::ws::{MAX_FRAME_PAYLOAD, WsError, WsStream};
@@ -1742,17 +1742,20 @@ where
 
     /// A writer may enter with the enqueue gate held. All route writers take
     /// the shared file lock before the in-memory table and its disk snapshot.
-    fn lock_route_writer(&self) -> io::Result<(fs::File, MutexGuard<'_, RouteTable>)> {
+    fn lock_route_writer(
+        &self,
+        deadline: Instant,
+    ) -> io::Result<(fs::File, MutexGuard<'_, RouteTable>)> {
         let routes_path = self.config.routes_path.as_deref();
         let path = crate::identity::resolve_routes_path(
             routes_path,
             std::env::var_os("FL_WIRE_ROUTES").as_deref(),
             None,
         );
-        let writer = RouteTable::lock_registration_file(&path)?;
+        let writer = RouteTable::lock_registration_file_until(&path, deadline)?;
+        let latest = RouteTable::load_for_write(routes_path)?;
         let mut live = lock(&self.routes);
         let mut previous_disk = lock(&self.routes_disk);
-        let latest = RouteTable::load(routes_path);
         live.apply_persisted_delta(&previous_disk, &latest);
         *previous_disk = latest;
         Ok((writer, live))
@@ -1760,11 +1763,14 @@ where
 
     /// The caller holds the writer file and the live table. Write the change
     /// to the latest disk snapshot without persisting unrelated cached routes.
-    fn persist_route_change(&self, before: &RouteTable, live: &RouteTable) -> io::Result<()> {
+    fn persist_route_change(&self, before: RouteTable, live: &mut RouteTable) -> io::Result<()> {
         let mut previous_disk = lock(&self.routes_disk);
         let mut disk = previous_disk.clone();
-        disk.apply_persisted_delta(before, live);
-        disk.save(self.config.routes_path.as_deref())?;
+        disk.apply_persisted_delta(&before, live);
+        if let Err(error) = disk.save(self.config.routes_path.as_deref()) {
+            *live = before;
+            return Err(error);
+        }
         *previous_disk = disk;
         Ok(())
     }
@@ -1795,15 +1801,19 @@ where
         // carry both back, and persist them so a restart starts from the refreshed table.
         let attempted_route = working.get(recipient).cloned();
         let changed = !working.same_routes(&base);
-        let Ok((writer, mut live)) = self.lock_route_writer() else {
-            return (updated, attempted, attempted_route);
-        };
+        let (writer, mut live) =
+            match self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE) {
+                Ok(writer) => writer,
+                Err(error) => {
+                    warn(&format!("cannot update route discovery: {error}"));
+                    return (updated, attempted, attempted_route);
+                }
+            };
         let before = live.clone();
         // Dispatch discovery has no new registration diagnostics of its own.
         working.registration_diagnostics.clear();
         live.merge_daemon_dispatch_result(&base, working);
-        if changed && let Err(error) = self.persist_route_change(&before, &live) {
-            *live = before;
+        if changed && let Err(error) = self.persist_route_change(before, &mut live) {
             warn(&format!("cannot save route discovery: {error}"));
         }
         let winning_after_merge = live.get(recipient).map(|e| e.route.clone());
@@ -4006,7 +4016,7 @@ where
                 let mut fence_release = None;
                 let allow_probes =
                     crate::identity::host_probes_allowed(self.config.home_override.as_deref());
-                let started_at = Instant::now();
+                let deadline = Instant::now() + REGISTER_ROUTE_DEADLINE;
                 for attempt in 0..MAX_REGISTER_ROUTE_ATTEMPTS {
                     let current_incumbent = lock(&self.routes).get(&norm).cloned();
                     let mut current_dead = None;
@@ -4073,12 +4083,12 @@ where
                     // Publish a route only while ordered with persistence and backlog enqueue.
                     // Otherwise a concurrent send could overtake older pending messages.
                     let _order = lock(&self.enqueue_gate);
-                    let (writer, mut routes) = match self.lock_route_writer() {
+                    let (writer, mut routes) = match self.lock_route_writer(deadline) {
                         Ok(writer) => writer,
                         Err(error) => {
                             return (
                                 LocalResponse::Error {
-                                    message: format!("cannot lock route table: {error}"),
+                                    message: format!("cannot update route table: {error}"),
                                 },
                                 None,
                             );
@@ -4117,7 +4127,7 @@ where
                             )
                         {
                             if attempt + 1 < MAX_REGISTER_ROUTE_ATTEMPTS
-                                && started_at.elapsed() < REGISTER_ROUTE_DEADLINE
+                                && Instant::now() < deadline
                             {
                                 continue;
                             }
@@ -4145,7 +4155,9 @@ where
                             .sanitized();
                             let before = routes.clone();
                             routes.push_registration_diagnostic(diag);
-                            let _ = self.persist_route_change(&before, &routes);
+                            if let Err(error) = self.persist_route_change(before, &mut routes) {
+                                warn(&format!("cannot save route diagnostic: {error}"));
+                            }
                             return (
                                 LocalResponse::Error {
                                     message: "registration_contention: incumbent route changed concurrently; retry registration"
@@ -4217,7 +4229,9 @@ where
                                     at: now.clone(),
                                 },
                             ) {
-                                let _ = self.persist_route_change(&before, &routes);
+                                if let Err(error) = self.persist_route_change(before, &mut routes) {
+                                    warn(&format!("cannot save route diagnostic: {error}"));
+                                }
                                 return (
                                     LocalResponse::Error {
                                         message: refusal.message,
@@ -4228,8 +4242,8 @@ where
                         } else {
                             routes.upsert(&persona, route, now.clone());
                         }
-                        if let Err(error) = self.persist_route_change(&before, &routes) {
-                            *routes = before;
+                        let route_gone_before = !before.entries.contains_key(&norm);
+                        if let Err(error) = self.persist_route_change(before, &mut routes) {
                             return (
                                 LocalResponse::Error {
                                     message: format!("cannot save route: {error}"),
@@ -4245,7 +4259,7 @@ where
                         // keeps the fence, since the unconfirmed delivery may have
                         // reached that same session.
                         if let Some(new_entry) = routes.get(&norm) {
-                            let gone = !before.entries.contains_key(&norm);
+                            let gone = route_gone_before;
                             if self.should_release_fence_for(
                                 &norm,
                                 &new_entry.route,
@@ -4287,20 +4301,28 @@ where
                 unreachable!("request normalized above")
             }
             LocalRequest::RecordRegistrationDiagnostic { diagnostic } => {
-                let (_writer, mut routes) = match self.lock_route_writer() {
-                    Ok(writer) => writer,
-                    Err(error) => {
-                        return (
-                            LocalResponse::Error {
-                                message: error.to_string(),
-                            },
-                            None,
-                        );
-                    }
-                };
+                let (_writer, mut routes) =
+                    match self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE) {
+                        Ok(writer) => writer,
+                        Err(error) => {
+                            return (
+                                LocalResponse::Error {
+                                    message: error.to_string(),
+                                },
+                                None,
+                            );
+                        }
+                    };
                 let before = routes.clone();
                 routes.push_registration_diagnostic(diagnostic);
-                let _ = self.persist_route_change(&before, &routes);
+                if let Err(error) = self.persist_route_change(before, &mut routes) {
+                    return (
+                        LocalResponse::Error {
+                            message: format!("cannot save route diagnostic: {error}"),
+                        },
+                        None,
+                    );
+                }
                 (LocalResponse::RegistrationDiagnosticRecorded, None)
             }
             LocalRequest::UnregisterRoute { persona } => {
@@ -4312,21 +4334,21 @@ where
                         None,
                     );
                 };
-                let (_writer, mut routes) = match self.lock_route_writer() {
-                    Ok(writer) => writer,
-                    Err(error) => {
-                        return (
-                            LocalResponse::Error {
-                                message: error.to_string(),
-                            },
-                            None,
-                        );
-                    }
-                };
+                let (_writer, mut routes) =
+                    match self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE) {
+                        Ok(writer) => writer,
+                        Err(error) => {
+                            return (
+                                LocalResponse::Error {
+                                    message: error.to_string(),
+                                },
+                                None,
+                            );
+                        }
+                    };
                 let before = routes.clone();
                 routes.entries.remove(&persona);
-                if let Err(error) = self.persist_route_change(&before, &routes) {
-                    *routes = before;
+                if let Err(error) = self.persist_route_change(before, &mut routes) {
                     return (
                         LocalResponse::Error {
                             message: format!("cannot save route removal: {error}"),
@@ -10254,6 +10276,172 @@ mod tests {
         assert!(matches!(reply, LocalResponse::RouteUnregistered));
         assert!(lock(&rig.inner.routes).get("ada").is_none());
         assert!(RouteTable::load(Some(&path)).get("ada").is_none());
+    }
+
+    #[test]
+    fn daemon_route_writers_preserve_live_routes_until_a_damaged_snapshot_is_restored() {
+        let rig = rig();
+        let path = rig._tmp.path().join("routes-b.json");
+        let register = |persona: &str| {
+            LocalRequest::register(
+                persona,
+                VendorRoute::Webhook {
+                    socket_path: rig._tmp.path().join(format!("{persona}.sock")),
+                },
+                true,
+            )
+        };
+        assert!(matches!(
+            rig.inner.handle_local_request(register("ada")).0,
+            LocalResponse::RouteRegistered
+        ));
+        let original = fs::read(&path).unwrap();
+        let ada = lock(&rig.inner.routes).get("ada").unwrap().clone();
+        let damaged =
+            br#"{"unrelated":{"vendor":"codex","thread_id":"saved"},"ada":{"route":null}}"#;
+        fs::write(&path, damaged).unwrap();
+        for request in [
+            register("grace"),
+            LocalRequest::UnregisterRoute {
+                persona: "unrelated".into(),
+            },
+        ] {
+            let reply = rig.inner.handle_local_request(request).0;
+            assert!(
+                matches!(&reply, LocalResponse::Error { message }
+                if message.contains("restore a valid route file")
+                    && message.contains("routes-b.json")),
+                "{reply:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+            assert_eq!(lock(&rig.inner.routes).get("ada"), Some(&ada));
+            assert_eq!(lock(&rig.inner.routes_disk).get("ada"), Some(&ada));
+            assert!(lock(&rig.inner.routes).get("grace").is_none());
+        }
+
+        fs::write(&path, &original).unwrap();
+        let mut restored = RouteTable::load(Some(&path));
+        restored.upsert(
+            "other-writer",
+            VendorRoute::Codex {
+                thread_id: "other-thread".into(),
+                cwd: None,
+            },
+            now_at(),
+        );
+        restored.save(Some(&path)).unwrap();
+        assert!(matches!(
+            rig.inner.handle_local_request(register("grace")).0,
+            LocalResponse::RouteRegistered
+        ));
+        let saved = RouteTable::load(Some(&path));
+        assert_eq!(saved.get("ada"), Some(&ada));
+        assert_eq!(saved.get("other-writer"), restored.get("other-writer"));
+        assert!(saved.get("grace").is_some());
+        assert_eq!(lock(&rig.inner.routes).entries, saved.entries);
+    }
+
+    #[test]
+    fn daemon_route_writer_rolls_back_failed_save_and_can_retry() {
+        let rig = rig();
+        let path = rig._tmp.path().join("routes-b.json");
+        let register = |persona: &str| {
+            LocalRequest::register(
+                persona,
+                VendorRoute::Webhook {
+                    socket_path: rig._tmp.path().join(format!("{persona}.sock")),
+                },
+                true,
+            )
+        };
+        assert!(matches!(
+            rig.inner.handle_local_request(register("ada")).0,
+            LocalResponse::RouteRegistered
+        ));
+        let original = fs::read(&path).unwrap();
+        let ada = lock(&rig.inner.routes).get("ada").unwrap().clone();
+        let (entered, inside) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        *lock(&rig.inner.registration_locked_hook) = Some((entered, blocked));
+        let backup = path.with_extension("backup");
+        let reply = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| rig.inner.handle_local_request(register("grace")).0);
+            inside.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Force the atomic rename to fail after a successful snapshot read.
+            fs::rename(&path, &backup).unwrap();
+            fs::create_dir(&path).unwrap();
+            resume.send(()).unwrap();
+            worker.join().unwrap()
+        });
+        assert!(
+            matches!(&reply, LocalResponse::Error { message }
+            if message.contains("cannot save route")),
+            "{reply:?}"
+        );
+        assert_eq!(lock(&rig.inner.routes).get("ada"), Some(&ada));
+        assert_eq!(lock(&rig.inner.routes_disk).get("ada"), Some(&ada));
+        assert!(lock(&rig.inner.routes).get("grace").is_none());
+        assert!(lock(&rig.inner.routes_disk).get("grace").is_none());
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+        assert!(matches!(
+            rig.inner.handle_local_request(register("grace")).0,
+            LocalResponse::RouteRegistered
+        ));
+        let saved = RouteTable::load(Some(&path));
+        assert_eq!(saved.get("ada"), Some(&ada));
+        assert!(saved.get("grace").is_some());
+        assert_eq!(lock(&rig.inner.routes).entries, saved.entries);
+    }
+
+    #[test]
+    fn daemon_incumbent_retry_shares_the_route_writer_deadline() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rig = rig();
+        let path = rig._tmp.path().join("routes-b.json");
+        let route = |id: &str| VendorRoute::Codex {
+            thread_id: id.into(),
+            cwd: None,
+        };
+        assert!(matches!(
+            rig.inner
+                .handle_local_request(LocalRequest::register("ada", route("initial"), true))
+                .0,
+            LocalResponse::RouteRegistered
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&calls);
+        let held_writer = Arc::new(Mutex::new(None));
+        let hook_writer = Arc::clone(&held_writer);
+        *lock(&rig.inner.registration_probe_hook) = Some(Box::new(move |table| {
+            if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(1400));
+                table.upsert_explicit("ada", route("incumbent"), now_at());
+            } else {
+                *lock(&hook_writer) = Some(RouteTable::lock_registration_file(&path).unwrap());
+            }
+        }));
+        let started = Instant::now();
+        let result = rig
+            .inner
+            .handle_local_request(LocalRequest::register("ada", route("challenger"), true))
+            .0;
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&result, LocalResponse::Error { message } if message.contains("route table writer is busy")),
+            "{result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "writer retry took {elapsed:?}"
+        );
+        assert_eq!(
+            lock(&rig.inner.routes).get("ada").unwrap().route,
+            route("incumbent")
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -1828,16 +1828,110 @@ impl RouteTable {
             std::env::var_os("FL_WIRE_ROUTES").as_deref(),
             None,
         );
-        let legacy = if !cfg!(test)
+        let legacy = (!primary.exists())
+            .then(|| Self::legacy_fallback_path(custom_path))
+            .flatten();
+        Self::load_with_legacy(&primary, legacy.as_deref())
+    }
+
+    fn legacy_fallback_path(custom_path: Option<&Path>) -> Option<PathBuf> {
+        if !cfg!(test)
             && (custom_path.is_none() || custom_path == Some(default_routes_path().as_path()))
-            && !primary.exists()
             && std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() != Ok("1")
         {
             legacy_routes_path()
         } else {
             None
+        }
+    }
+
+    /// Read the latest snapshot under the route writer lock. Missing files can start a
+    /// new table, but an existing file must decode in full before a writer can replace it.
+    pub fn load_for_write(custom_path: Option<&Path>) -> io::Result<Self> {
+        #[cfg(test)]
+        refuse_default_route_path(custom_path, "load_for_write");
+        let primary = resolve_routes_path(
+            custom_path,
+            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
+            None,
+        );
+        if let Some(table) = Self::read_writer_file(&primary)? {
+            return Ok(table);
+        }
+        let legacy = Self::legacy_fallback_path(custom_path);
+        Ok(legacy
+            .as_deref()
+            .map(Self::read_writer_file)
+            .transpose()?
+            .flatten()
+            .unwrap_or_default())
+    }
+
+    fn read_writer_file(path: &Path) -> io::Result<Option<Self>> {
+        let read_error = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot read route snapshot at {}: {error}; restore access and retry",
+                    path.display()
+                ),
+            )
         };
-        Self::load_with_legacy(&primary, legacy.as_deref())
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(read_error(error)),
+        };
+        let metadata = if metadata.is_symlink() {
+            path.metadata().map_err(read_error)?
+        } else {
+            metadata
+        };
+        if !metadata.is_file() {
+            return Err(read_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular file",
+            )));
+        }
+        let raw = fs::read(path).map_err(read_error)?;
+        let table = crate::unique_json::from_slice(&raw)
+            .ok()
+            .and_then(|value| Self::decode_writer_table(&value))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid route snapshot at {}; restore a valid route file and retry",
+                        path.display()
+                    ),
+                )
+            })?;
+        Ok(Some(table))
+    }
+
+    fn decode_writer_table(value: &serde_json::Value) -> Option<Self> {
+        let object = value.as_object()?;
+        if let Ok(mut table) = Self::deserialize(value) {
+            table.sanitize_loaded_diagnostics();
+            return Some(table);
+        }
+        if let Ok(entries) = BTreeMap::<String, RouteEntry>::deserialize(value) {
+            return Some(Self {
+                entries,
+                ..Self::default()
+            });
+        }
+        let mut entries = BTreeMap::new();
+        for (persona, item) in object {
+            let (norm, entry) = Self::legacy_entry(persona, item)?;
+            if entries.insert(norm, entry).is_some() {
+                return None;
+            }
+        }
+        Some(Self {
+            entries,
+            ..Self::default()
+        })
     }
 
     /// The table in `primary`, falling back to `legacy` (`~/.cache/agent-bus/routes.json`) only
@@ -2098,15 +2192,7 @@ impl RouteTable {
     fn load_file(path: &Path) -> Option<Self> {
         let raw = fs::read_to_string(path).ok()?;
         if let Ok(mut table) = serde_json::from_str::<RouteTable>(&raw) {
-            table.registration_diagnostics = table
-                .registration_diagnostics
-                .into_iter()
-                .map(RouteRegistrationDiagnostic::sanitized)
-                .collect();
-            if table.registration_diagnostics.len() > MAX_REGISTRATION_DIAGNOSTICS {
-                let excess = table.registration_diagnostics.len() - MAX_REGISTRATION_DIAGNOSTICS;
-                table.registration_diagnostics.drain(0..excess);
-            }
+            table.sanitize_loaded_diagnostics();
             return Some(table);
         }
         // Also support flat map `{ "<persona>": RouteEntry }` or legacy agent-bus route map
@@ -2121,33 +2207,10 @@ impl RouteTable {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
             && let Some(obj) = val.as_object()
         {
-            let mut entries = BTreeMap::new();
-            for (persona, item) in obj {
-                let Some(norm) = normalize_persona(persona) else {
-                    continue;
-                };
-                if let Some(route) = parse_legacy_route_item(item) {
-                    let updated_at = item
-                        .get("updated_at")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_flexible_at)
-                        .unwrap_or_else(|| At::from_unix_millis(0));
-                    entries.insert(
-                        norm.clone(),
-                        RouteEntry {
-                            persona: norm,
-                            pid_start_time: route.route_pid().and_then(proc_start_time_ticks),
-                            route,
-                            updated_at,
-                            identity_at: None,
-                            explicit: false,
-                            hosted_id: None,
-                            hydration_generation: None,
-                            registered_hosted_native_id: None,
-                        },
-                    );
-                }
-            }
+            let entries: BTreeMap<_, _> = obj
+                .iter()
+                .filter_map(|(persona, item)| Self::legacy_entry(persona, item))
+                .collect();
             if !entries.is_empty() {
                 return Some(RouteTable {
                     entries,
@@ -2158,6 +2221,41 @@ impl RouteTable {
             }
         }
         None
+    }
+
+    fn sanitize_loaded_diagnostics(&mut self) {
+        self.registration_diagnostics = std::mem::take(&mut self.registration_diagnostics)
+            .into_iter()
+            .map(RouteRegistrationDiagnostic::sanitized)
+            .collect();
+        if self.registration_diagnostics.len() > MAX_REGISTRATION_DIAGNOSTICS {
+            let excess = self.registration_diagnostics.len() - MAX_REGISTRATION_DIAGNOSTICS;
+            self.registration_diagnostics.drain(0..excess);
+        }
+    }
+
+    fn legacy_entry(persona: &str, item: &serde_json::Value) -> Option<(String, RouteEntry)> {
+        let persona = normalize_persona(persona)?;
+        let route = parse_legacy_route_item(item)?;
+        let updated_at = item
+            .get("updated_at")
+            .and_then(|v| v.as_str())
+            .and_then(parse_flexible_at)
+            .unwrap_or_else(|| At::from_unix_millis(0));
+        Some((
+            persona.clone(),
+            RouteEntry {
+                persona,
+                pid_start_time: route.route_pid().and_then(proc_start_time_ticks),
+                route,
+                updated_at,
+                identity_at: None,
+                explicit: false,
+                hosted_id: None,
+                hydration_generation: None,
+                registered_hosted_native_id: None,
+            },
+        ))
     }
 
     pub fn push_registration_diagnostic(&mut self, diagnostic: RouteRegistrationDiagnostic) {
@@ -6416,6 +6514,78 @@ mod tests {
             primary.get("sonya").map(|e| &e.route),
             Some(VendorRoute::Claude { session_id, .. }) if session_id == "sess-newer"
         ));
+    }
+
+    #[test]
+    fn writer_snapshot_accepts_complete_route_formats_and_refuses_partial_data() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        assert!(
+            RouteTable::load_for_write(Some(&path))
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        for empty in ["{}", r#"{"entries":{}}"#] {
+            fs::write(&path, empty).unwrap();
+            assert!(
+                RouteTable::load_for_write(Some(&path))
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+        }
+
+        let mut typed = RouteTable::default();
+        typed.upsert_explicit(
+            "ada",
+            VendorRoute::Codex {
+                thread_id: "native-id".into(),
+                cwd: None,
+            },
+            At::from_unix_millis(100),
+        );
+        for bytes in [
+            serde_json::to_vec(&typed).unwrap(),
+            serde_json::to_vec(&typed.entries).unwrap(),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                RouteTable::load_for_write(Some(&path)).unwrap().entries,
+                typed.entries
+            );
+        }
+        fs::write(
+            &path,
+            r#"{"Ada":{"vendor":"codex","session_id":"native-id"}}"#,
+        )
+        .unwrap();
+        let legacy = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert_eq!(
+            legacy.get("ada").unwrap().route,
+            typed.get("ada").unwrap().route
+        );
+
+        for damaged in [
+            "",
+            "[]",
+            r#"{"entries":{"ada":null}}"#,
+            r#"{"ada":{"vendor":"codex","session_id":"id"},"other":{"vendor":"unknown"}}"#,
+            r#"{"ada":{"vendor":"codex","session_id":"id"},"Ada":{"vendor":"codex","session_id":"other"}}"#,
+            r#"{"entries":{},"entries":{}}"#,
+        ] {
+            fs::write(&path, damaged).unwrap();
+            let error = RouteTable::load_for_write(Some(&path)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{damaged}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+        }
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(
+            RouteTable::load_for_write(Some(&path)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

@@ -796,10 +796,10 @@ fn hosted_claude_hook_waits_for_exact_owner_launch_and_acks_once() {
     use std::sync::Arc;
     use std::time::Duration;
 
-    for (network, supervisor, resumed) in [
-        (true, false, false),
-        (true, true, true),
-        (false, true, false),
+    for (network, supervisor, resumed, staged_pid) in [
+        (true, false, false, false),
+        (true, true, true, true),
+        (false, true, false, true),
     ] {
         let env = TestEnv::new();
         let store = Arc::new(fl_store::open_store(&env.data_dir.join("fl/fl.redb")).unwrap());
@@ -829,6 +829,13 @@ fn hosted_claude_hook_waits_for_exact_owner_launch_and_acks_once() {
         let before = std::fs::read(&env.routes_file).ok();
         let mut daemon = network.then(|| claude_hook_store_daemon(&env, &store));
         let owner = RegistryAuthorityGuard::acquire(&store, true).unwrap();
+        if staged_pid {
+            let mut staged = record.clone();
+            staged.pid = None;
+            staged.pid_start_time = None;
+            staged.runtime_leader_pid = None;
+            persist_hosted_session(&*store, &staged, "owner").unwrap();
+        }
         let mut child = start_claude_hook(
             &env,
             Some(generation),
@@ -843,16 +850,14 @@ fn hosted_claude_hook_waits_for_exact_owner_launch_and_acks_once() {
             store.list_wire_receipts(&message).unwrap()[0].status,
             DeliveryStatus::Pending
         );
-        assert!(
-            store
-                .get_state_by_key(
-                    &StateScope::Workspace,
-                    StateConcern::Runtime,
-                    "hosted-session-claude-feira",
-                )
-                .unwrap()
-                .is_none()
-        );
+        let staged_launch =
+            fl_hub::lifecycle::find_hosted_session(&*store, &["claude:feira"]).unwrap();
+        assert_eq!(staged_launch.is_some(), staged_pid);
+        if let Some(staged) = staged_launch {
+            assert_eq!(staged.hydration_generation.as_deref(), Some(generation));
+            assert_eq!(staged.vendor_session_id.as_deref(), Some(native_id));
+            assert!(staged.pid.is_none());
+        }
         persist_hosted_session(&*store, &record, "owner").unwrap();
         drop(owner);
 
@@ -1206,6 +1211,40 @@ fn hosted_claude_route_lock_times_out_without_route_or_receipt_effects() {
             daemon.stop();
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_registration_refuses_a_partially_decodable_route_snapshot() {
+    use fl_wire::identity::RouteTable;
+
+    let env = TestEnv::new();
+    let complete = br#"{"unrelated":{"vendor":"codex","thread_id":"saved"}}"#;
+    let damaged = br#"{"unrelated":{"vendor":"codex","thread_id":"saved"},"partial":null}"#;
+    let register = || {
+        env.fl()
+            .env("FL_WIRE_SOCKET", env.root.join("offline.sock"))
+            .env("CODEX_THREAD_ID", "separate-thread")
+            .args(["wire", "register", "separate", "--project", "ferroloop"])
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&env.routes_file, damaged).unwrap();
+    let output = register();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("restore a valid route file"),
+        "{output:?}"
+    );
+    assert_eq!(std::fs::read(&env.routes_file).unwrap(), damaged);
+
+    std::fs::write(&env.routes_file, complete).unwrap();
+    let before = RouteTable::load(Some(&env.routes_file));
+    let output = register();
+    assert!(output.status.success(), "{output:?}");
+    let after = RouteTable::load(Some(&env.routes_file));
+    assert_eq!(after.get("unrelated"), before.get("unrelated"));
+    assert!(after.get("separate").is_some());
 }
 
 #[cfg(target_os = "linux")]
