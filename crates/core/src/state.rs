@@ -189,7 +189,10 @@ pub enum StateConcern {
     Runtime,
 }
 
-/// Whether the state key belongs to local-only hosted lifecycle data.
+/// Whether the state key belongs to local-only internal data: hosted lifecycle data, or a
+/// reserved authority key ([`crate::authority::AUTHORITY_SLUG_PREFIX`]) that only the Hub's
+/// Owner-only endpoints write. The generic state writers refuse these keys, and `fl state sync`
+/// neither exports nor imports them.
 pub fn is_internal_hosted_runtime_key(
     scope: &StateScope,
     concern: StateConcern,
@@ -199,7 +202,8 @@ pub fn is_internal_hosted_runtime_key(
         && concern == StateConcern::Runtime
         && (slug.starts_with(HOSTED_RESPAWN_STATE_SLUG_PREFIX)
             || slug.starts_with(NOTICE_STATE_SLUG_PREFIX)
-            || is_hosted_version_state_slug(slug))
+            || is_hosted_version_state_slug(slug)
+            || crate::authority::is_reserved_authority_slug(slug))
 }
 
 crate::wire::wire_names!(StateConcern as state_concern_wire {

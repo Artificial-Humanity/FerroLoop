@@ -1867,6 +1867,33 @@ mod tests {
     use fl_core::agent::{AgentRole, RegisterAgentArgs};
 
     #[test]
+    fn the_reserved_authority_keys_are_refused_and_hidden() {
+        for key in [
+            fl_core::authority::DIRECTOR_SETTING_SLUG,
+            "fl-authority-audit-1-0",
+        ] {
+            assert!(
+                validate_runtime_key(&StateScope::Workspace, key).is_err(),
+                "{key}"
+            );
+        }
+        assert!(validate_runtime_key(&StateScope::Workspace, "director-notes").is_ok());
+        let store = MemStore::default();
+        fl_core::authority::write_director_setting(
+            &store,
+            &fl_core::authority::DirectorSetting::default(),
+            fl_core::at::At::from_unix_millis(1),
+            "lmcfarlin",
+        )
+        .unwrap();
+        assert!(
+            list_visible_state(&store, Some(&StateScope::Workspace), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn ref_index_local_scan_exact_counts() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
