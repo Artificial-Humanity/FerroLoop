@@ -56,8 +56,8 @@ mod manifest_conformance;
 pub use any::{
     AnyStats, AnyStore, BACKEND_ENV, BackendKind, COMPACT_FERRO_ONLY, DEFAULT_BACKEND,
     MigrationLock, StoreOptions, Unmigrated, choose_backend, ferro_stats_at, forget_fallback,
-    is_redb_busy, migrate_locked, open_redb, open_store, open_store_for_scan, open_store_with,
-    physical_path, store_exists, store_identity,
+    is_redb_busy, migrate_locked, open_redb, open_store, open_store_file, open_store_for_scan,
+    open_store_with, physical_path, store_exists, store_identity,
 };
 pub use code_knowledge::{
     CodeSession, CodeSidecar, CodeSidecarCache, DEFAULT_CODE_SYNC_BUDGET, RankedCode, search_code,

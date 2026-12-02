@@ -147,12 +147,13 @@ fn owner_import_refuses_out_of_order_known_authority_changes() {
             .import_ordinary_registry_events(&[clear.clone(), demote.clone()])
             .unwrap();
 
+        let mut normalized_link = area(1, "child", Some("parent"));
+        let RegistryEventKind::AreaUpsert(link) = &mut normalized_link.kind else {
+            unreachable!("area fixture")
+        };
+        link.area_key.clear();
         for events in [
-            vec![
-                area(5, "parent", None),
-                area(1, "child", Some("parent")),
-                clear,
-            ],
+            vec![area(5, "parent", None), normalized_link, clear],
             vec![event(3, RegistryEventKind::AgentUpsert(supervisor)), demote],
         ] {
             assert!(matches!(
@@ -167,6 +168,56 @@ fn owner_import_refuses_out_of_order_known_authority_changes() {
             AgentRole::Assistant
         );
         assert_eq!(store.registry_events_after(0).unwrap().len(), 2);
+        assert!(audits(store).is_empty());
+    });
+}
+
+#[test]
+fn owner_import_fences_a_known_lead_appointments_implicit_retirement() {
+    for_each_engine(|store| {
+        let origin = MemStore::default();
+        let register = |name: &str| {
+            origin
+                .register_agent(RegisterAgentArgs {
+                    display_name: name.into(),
+                    project: "project".into(),
+                    role: AgentRole::Lead,
+                    email: None,
+                    extra_areas: vec![],
+                    replace: true,
+                    create_area: true,
+                    at: At::from_unix_millis(1),
+                    by: "source-author".into(),
+                })
+                .unwrap()
+        };
+        let earlier = register("earlier");
+        let later = register("later");
+        let retire = event(
+            3,
+            RegistryEventKind::AgentRetire {
+                id: later.id.clone(),
+            },
+        );
+        let appoint_later = event(2, RegistryEventKind::AgentUpsert(later));
+        store
+            .import_registry_events(&[appoint_later.clone(), retire.clone()])
+            .unwrap();
+
+        let events = [
+            event(1, RegistryEventKind::AgentUpsert(earlier)),
+            appoint_later,
+            retire,
+        ];
+        assert!(matches!(
+            store.import_owner_git_registry(&import(&events, true)),
+            Err(StoreError::InvalidState(message)) if message == EVENT_ORDER_CONFLICT
+        ));
+        assert!(store.agent_by_name("earlier").unwrap().is_none());
+        assert_eq!(
+            store.agent_by_name("later").unwrap().unwrap().status,
+            AgentStatus::Retired
+        );
         assert!(audits(store).is_empty());
     });
 }

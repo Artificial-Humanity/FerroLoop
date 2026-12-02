@@ -1258,8 +1258,8 @@ impl RedbStore {
                     }
                 }
                 RegistryEventKind::AgentUpsert(rec) => {
-                    if !allow_authority {
-                        if deferrals.defer_agent_upsert(
+                    if !allow_authority
+                        && deferrals.defer_agent_upsert(
                             &ev.event_id,
                             rec,
                             |name| Self::registry_agent_id_by_name_in(&tx, name),
@@ -1268,9 +1268,9 @@ impl RedbStore {
                                 Ok(Self::registry_agent_in(&tx, id)?
                                     .is_some_and(|rec| rec.role.requires_registry_authority()))
                             },
-                        )? {
-                            continue;
-                        }
+                        )?
+                    {
+                        continue;
                     }
                     if !allow_authority || owner.is_some() {
                         self.check_registry_import_agent_id_in(&tx, rec.id.iri())?;

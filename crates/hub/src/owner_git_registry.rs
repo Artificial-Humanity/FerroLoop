@@ -253,7 +253,7 @@ fn valid_ssh_address(address: &str) -> bool {
     port.is_empty()
         || port.strip_prefix(':').is_some_and(|port| {
             port.parse::<u16>()
-                .is_ok_and(|number| number != 0 && number.to_string() == port)
+                .is_ok_and(|number| number != 0 && number != 22 && number.to_string() == port)
         })
 }
 

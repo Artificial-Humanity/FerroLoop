@@ -281,6 +281,7 @@ fn production_source_rejects_transport_and_ref_aliases() {
         "file:///protected/registry.git",
         "ssh://git.example.invalid/registry.git",
         "ssh://git@Git.example.invalid/registry.git",
+        "ssh://git@git.example.invalid:22/registry.git",
         "ssh://git@git.example.invalid/%72egistry.git",
         "ssh://git@git.example.invalid/a/../registry.git",
         "ssh://git@git.example.invalid/registry.git?mirror=1",

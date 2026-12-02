@@ -1075,6 +1075,7 @@ parent directories root-owned and writable only by root. Use a dedicated branch
 whose push and force-push permissions are controlled by the Owner. The Hub uses
 a read-only SSH deploy key and a pinned host key. Supply the canonical store
 file path and a reviewed format-1 commit on the branch's first-parent history.
+Omit the port for SSH's default port 22.
 
 ```toml
 [[source]]
@@ -1098,7 +1099,7 @@ opens the store. A parent link can raise the store format.
 Authenticate to the Hub as the Owner and send
 `POST /api/v1/registry/git/import` with
 `{"source_id":"workspace-registry"}`. Use the Owner bearer token in the
-`Authorization` header or an authenticated Owner session cookie. The response
+`Authorization` header. The response
 identifies the verified tip and counts verified and newly applied events.
 The workspace audit records successful imports that applied events. If local
 event order conflicts with the source, the transaction rolls back. Pause

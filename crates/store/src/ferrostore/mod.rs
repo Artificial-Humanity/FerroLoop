@@ -1883,6 +1883,10 @@ impl FerroStore {
         Self::open_with(&RealFs, path.as_ref())
     }
 
+    pub(crate) fn open_existing(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with_mode(&RealFs, path, false, None)
+    }
+
     /// [`Self::open`] through `fs`. Production passes [`RealFs`]; the crash
     /// harness passes its simulated disk.
     ///

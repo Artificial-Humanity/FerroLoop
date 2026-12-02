@@ -181,6 +181,25 @@ pub fn open_store_with(path: &Path, options: &StoreOptions) -> Result<AnyStore, 
     open_store_sink(path, options, &warn)
 }
 
+/// Open a bound store file directly, without auto-migration or a server lookup.
+pub fn open_store_file(path: &Path, kind: BackendKind) -> Result<AnyStore, StoreError> {
+    if !path.is_file() {
+        return Err(backend("the bound store file is unavailable"));
+    }
+    crate::recovery::admission::check_restore_admission(path)
+        .map_err(|error| backend(error.to_string()))?;
+    match kind {
+        BackendKind::Redb => {
+            Ok(RedbStore::open_with_retries(path, StoreOptions::default().retries)?.into())
+        }
+        BackendKind::Ferro => Ok(AnyStore {
+            backend: Backend::Ferro(Box::new(FerroStore::open_existing(path)?)),
+            label: path.display().to_string(),
+            file: Some(path.to_owned()),
+        }),
+    }
+}
+
 /// [`open_store_with`] with the stderr lines it prints (warnings, the
 /// migration notice) handed to `sink` instead, so a test can read them.
 pub(crate) fn open_store_sink(
@@ -1134,6 +1153,11 @@ impl AnyStore {
         &self,
         import: &crate::OwnerRegistryImport<'_>,
     ) -> Result<usize, StoreError> {
+        if self.is_remote() {
+            return Err(backend(
+                "Owner Git registry import requires a bound store file",
+            ));
+        }
         match &self.backend {
             Backend::Ferro(s) => s.import_owner_git_registry(import),
             Backend::Redb(s) => s.import_owner_git_registry(import),

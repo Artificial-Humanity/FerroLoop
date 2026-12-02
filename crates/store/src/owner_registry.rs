@@ -2,10 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use fl_core::agent::{RegistryEvent, RegistryEventKind};
+use fl_core::agent::{AgentRole, AgentStatus, RegistryEvent, RegistryEventKind};
 use fl_core::at::At;
 use fl_core::authority::AuthorityAudit;
 use fl_core::iri::Iri;
+use fl_core::state::validate_slug;
 use fl_core::store::StoreError;
 use serde_json::json;
 
@@ -69,6 +70,7 @@ pub(crate) struct RegistryReplayOrder {
     areas: BTreeSet<String>,
     agents: BTreeSet<Iri>,
     names: BTreeSet<String>,
+    lead_projects: BTreeSet<String>,
 }
 
 impl RegistryReplayOrder {
@@ -80,9 +82,27 @@ impl RegistryReplayOrder {
         resolve: impl Fn(&Iri) -> Result<Iri, StoreError>,
     ) -> Result<(), StoreError> {
         match &event.kind {
-            RegistryEventKind::AreaUpsert(area) => self.area(&area.area_key, known),
-            RegistryEventKind::AreaDelete { area_key } => self.area(area_key, known),
+            RegistryEventKind::AreaUpsert(area) => {
+                let area = area
+                    .normalized()
+                    .map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                self.area(area.area_key, known)
+            }
+            RegistryEventKind::AreaDelete { area_key } => {
+                let key =
+                    validate_slug(area_key).map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                self.area(key, known)
+            }
             RegistryEventKind::AgentUpsert(agent) => {
+                if agent.role == AgentRole::Lead && agent.status == AgentStatus::Active {
+                    // A Lead upsert can retire another identity in this project.
+                    if known && self.lead_projects.contains(&agent.project) {
+                        return Err(order_conflict());
+                    }
+                    if !known {
+                        self.lead_projects.insert(agent.project.clone());
+                    }
+                }
                 let raw = agent.id.iri();
                 let resolved = resolve(raw)?;
                 if let Some(mapped) = name_id(&agent.name_key)? {
@@ -102,8 +122,7 @@ impl RegistryReplayOrder {
         }
     }
 
-    fn area(&mut self, key: &str, known: bool) -> Result<(), StoreError> {
-        let key = key.trim().to_ascii_lowercase();
+    fn area(&mut self, key: String, known: bool) -> Result<(), StoreError> {
         if known {
             if self.areas.contains(&key) {
                 return Err(order_conflict());

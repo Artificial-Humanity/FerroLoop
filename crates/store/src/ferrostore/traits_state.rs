@@ -815,8 +815,8 @@ impl FerroStore {
                         doc::put_json(txn, AREAS, &norm.area_key, &norm)?;
                     }
                     RegistryEventKind::AgentUpsert(rec) => {
-                        if !allow_authority {
-                            if deferrals.defer_agent_upsert(
+                        if !allow_authority
+                            && deferrals.defer_agent_upsert(
                                 &ev.event_id,
                                 rec,
                                 |name| Self::registry_agent_id_by_name_in(txn, name),
@@ -825,9 +825,9 @@ impl FerroStore {
                                     Ok(doc::get_json::<AgentRecord>(txn, AGENTS, id.as_str())?
                                         .is_some_and(|rec| rec.role.requires_registry_authority()))
                                 },
-                            )? {
-                                continue;
-                            }
+                            )?
+                        {
+                            continue;
                         }
                         if !allow_authority || owner.is_some() {
                             doc::resolve_if_kind(txn, &self.label, rec.id.iri(), Kind::Agent)?;

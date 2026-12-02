@@ -24,20 +24,19 @@ pub(crate) fn route(state: &HubState, request: &HttpRequest) -> Option<HttpRespo
             "registry import requires credentials in a header",
         ));
     }
-    let mut headers = request.headers.clone();
-    headers.remove("tailscale-user-login");
-    let authority = match crate::api::authenticate_headers(state, &headers, &request.query) {
-        crate::api::AuthLookup::Authorized(authority) if authority.is_owner() => authority,
-        crate::api::AuthLookup::Authorized(_) => {
+    let authority = match request
+        .headers
+        .get("authorization")
+        .and_then(|header| state.auth.configured_bearer_authority(header))
+    {
+        Some(authority) if authority.is_owner() => authority,
+        Some(_) => {
             return Some(error(
                 403,
                 "only Owner authority may import an Owner Git registry",
             ));
         }
-        crate::api::AuthLookup::Rejected => return Some(error(401, "unauthorized")),
-        crate::api::AuthLookup::StoreUnavailable => {
-            return Some(error(503, "workspace store is unavailable"));
-        }
+        None => return Some(error(401, "unauthorized")),
     };
     if request.method != "POST" {
         return Some(error(405, "this route takes POST").with_header("Allow", "POST"));
@@ -70,8 +69,8 @@ fn handle_import(_state: &HubState, _authority: &HubAuthority, _source_id: &str)
 fn handle_import(state: &HubState, authority: &HubAuthority, source_id: &str) -> HttpResponse {
     use fl_core::store::StoreError;
     use fl_store::{
-        BACKEND_ENV, BackendKind, EVENT_ORDER_CONFLICT, FORMAT_CONSENT_REQUIRED,
-        OwnerRegistryImport, choose_backend, default_socket_path_for_store, physical_path,
+        BACKEND_ENV, EVENT_ORDER_CONFLICT, FORMAT_CONSENT_REQUIRED, OwnerRegistryImport,
+        choose_backend, open_store_file, physical_path,
     };
 
     use crate::owner_git_registry::{OwnerGitRegistrySource, read_verified_registry};
@@ -166,17 +165,13 @@ fn handle_import(state: &HubState, authority: &HubAuthority, source_id: &str) ->
     if protected_store_path(&physical_store).as_ref() != Some(&store_path) {
         return error(409, "workspace store identity changed during verification");
     }
-    if backend == BackendKind::Ferro
-        && !protected_or_absent_socket(&default_socket_path_for_store(&store_path))
-    {
-        return error(503, "workspace store socket is unsafe");
-    }
-    let Ok(store) = state.open_store_at(&store_path) else {
+    let _guard = state
+        .store_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Ok(store) = open_store_file(&store_path, backend) else {
         return error(503, "workspace store is unavailable");
     };
-    if store.kind() != backend || std::path::Path::new(store.label()) != store_path {
-        return error(409, "workspace store identity changed during verification");
-    }
     // Pin the tip first. Even a lost response or crash after the transaction
     // cannot let a branch rewrite replace an already imported history. Repeat
     // the sync if an earlier attempt renamed the file without syncing its directory.
@@ -236,20 +231,4 @@ fn protected_store_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
         }
     }
     Some(path)
-}
-
-#[cfg(target_os = "linux")]
-fn protected_or_absent_socket(path: &std::path::Path) -> bool {
-    use std::fs;
-    use std::io::ErrorKind;
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            meta.file_type().is_socket()
-                && (meta.uid() == 0 || meta.uid() == unsafe { libc::geteuid() })
-                && meta.mode() & 0o022 == 0
-        }
-        Err(error) => error.kind() == ErrorKind::NotFound,
-    }
 }
