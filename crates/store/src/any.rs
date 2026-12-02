@@ -1033,11 +1033,6 @@ impl AnyStore {
         }
     }
 
-    /// The selected store pathname used for existing naming and route matching.
-    pub fn registry_file(&self) -> Option<&Path> {
-        self.file.as_deref()
-    }
-
     /// The file namespace the backend actually bound when it opened. A local
     /// FerroStore client asks the authenticated server on its own connection.
     pub fn registry_path(&self) -> Result<PathBuf, StoreError> {

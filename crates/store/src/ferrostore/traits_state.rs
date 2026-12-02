@@ -71,15 +71,6 @@ fn state_by_key(
     doc::get_json(txn, STATE_ENTRIES, target.as_str())
 }
 
-fn authority_state(
-    txn: &super::Txn,
-    label: &str,
-    slug: &str,
-) -> Result<Option<StateEntry>, StoreError> {
-    let key = state_key(&StateScope::Workspace, StateConcern::Runtime, slug)?;
-    state_by_key(txn, label, &key)
-}
-
 fn load_revisions(
     txn: &super::Txn,
     entry_id: &StateId,
@@ -835,11 +826,8 @@ impl FerroStore {
     ) -> Result<bool, StoreError> {
         let current: Option<AreaRecord> = doc::get_json(txn, AREAS, key)?;
         deferrals.defer_area(event_id, key, current.as_ref(), next, || {
-            let setting = director_setting_from_entry(authority_state(
-                txn,
-                &self.label,
-                DIRECTOR_SETTING_SLUG,
-            )?)?;
+            let setting =
+                director_setting_from_entry(self.authority_state_in(txn, DIRECTOR_SETTING_SLUG)?)?;
             Ok(setting.workspace_node.as_deref() == Some(key)
                 || doc::scan_json::<AreaRecord>(txn, AREAS)?
                     .iter()
@@ -1057,18 +1045,12 @@ impl FerroStore {
             if let Some(owner) = owner.filter(|_| accepted != 0) {
                 if topology_changed {
                     let areas = doc::scan_json(txn, AREAS)?;
-                    let setting = director_setting_from_entry(authority_state(
-                        txn,
-                        &self.label,
-                        DIRECTOR_SETTING_SLUG,
-                    )?)?;
+                    let setting = director_setting_from_entry(
+                        self.authority_state_in(txn, DIRECTOR_SETTING_SLUG)?,
+                    )?;
                     crate::director::validate_registry_import_tree(areas, &setting)?;
                 }
-                let audit = owner.audit(accepted);
-                let args = authority_audit_args(&audit, owner.at.clone(), |slug| {
-                    authority_state(txn, &self.label, slug)
-                })?;
-                self.upsert_state_in(txn, &args, None)?;
+                self.append_authority_audit_in(txn, &owner.audit(accepted), owner.at.clone())?;
             }
             Ok((deferrals.into_report(), accepted))
         })

@@ -1529,11 +1529,7 @@ impl RedbStore {
                 )?;
                 crate::director::validate_registry_import_tree(areas, &setting)?;
             }
-            let audit = owner.audit(accepted);
-            let args = authority_audit_args(&audit, owner.at.clone(), |slug| {
-                self.authority_state_in(&tx, slug)
-            })?;
-            self.upsert_state_in(&tx, args, None)?;
+            self.append_authority_audit_in(&tx, &owner.audit(accepted), owner.at.clone())?;
         }
         if legacy || accepted != 0 {
             tx.commit().map_err(backend)?;
