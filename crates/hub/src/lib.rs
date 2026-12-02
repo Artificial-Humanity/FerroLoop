@@ -26,6 +26,8 @@ pub mod lifecycle;
 mod mcp_api;
 pub mod nodes;
 mod operators;
+#[cfg(target_os = "linux")]
+mod owner_git_registry;
 mod owner_git_registry_api;
 #[cfg(target_os = "linux")]
 mod owner_git_registry_checkpoint;

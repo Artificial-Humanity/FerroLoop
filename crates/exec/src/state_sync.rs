@@ -204,6 +204,26 @@ fn parse_segment_path(path: &str) -> Option<(String, u32)> {
     Some((hash.to_owned(), n))
 }
 
+/// Decode one format-1 registry event log. The caller verifies the history and the path.
+pub fn decode_registry_jsonl(path: &str, raw: &[u8]) -> Result<Vec<RegistryEvent>, StateSyncError> {
+    let text = std::str::from_utf8(raw).map_err(|error| StateSyncError::CorruptJsonl {
+        path: path.into(),
+        line: 1,
+        reason: error.to_string(),
+    })?;
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(idx, line)| {
+            serde_json::from_str(line).map_err(|error| StateSyncError::CorruptJsonl {
+                path: path.into(),
+                line: idx + 1,
+                reason: error.to_string(),
+            })
+        })
+        .collect()
+}
+
 fn load_snapshot(
     repo_dir: &std::path::Path,
     commit: &str,
@@ -225,45 +245,13 @@ fn load_snapshot(
             }
             "README" => {}
             "areas.jsonl" => {
-                let text =
-                    String::from_utf8(raw.clone()).map_err(|e| StateSyncError::CorruptJsonl {
-                        path: entry.path.clone(),
-                        line: 1,
-                        reason: e.to_string(),
-                    })?;
-                for (idx, line) in text.lines().enumerate() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let ev: RegistryEvent =
-                        serde_json::from_str(line).map_err(|e| StateSyncError::CorruptJsonl {
-                            path: entry.path.clone(),
-                            line: idx + 1,
-                            reason: e.to_string(),
-                        })?;
-                    snap.registry_events.push(ev);
-                }
+                snap.registry_events
+                    .extend(decode_registry_jsonl(&entry.path, &raw)?);
                 snap.areas_events_raw = raw;
             }
             "agents.jsonl" => {
-                let text =
-                    String::from_utf8(raw.clone()).map_err(|e| StateSyncError::CorruptJsonl {
-                        path: entry.path.clone(),
-                        line: 1,
-                        reason: e.to_string(),
-                    })?;
-                for (idx, line) in text.lines().enumerate() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let ev: RegistryEvent =
-                        serde_json::from_str(line).map_err(|e| StateSyncError::CorruptJsonl {
-                            path: entry.path.clone(),
-                            line: idx + 1,
-                            reason: e.to_string(),
-                        })?;
-                    snap.registry_events.push(ev);
-                }
+                snap.registry_events
+                    .extend(decode_registry_jsonl(&entry.path, &raw)?);
                 snap.registry_events_raw = raw;
             }
             other => {
