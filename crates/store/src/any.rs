@@ -23,6 +23,7 @@
 //!   this module existed, that fallback can repair a crash-damaged redb or
 //!   initialise an empty file). It never migrates.
 
+use crate::director::{DirectorChange, DirectorEdit, DirectorEditError};
 use crate::manifest::{Manifest, ManifestError};
 use crate::{FerroStore, ImportReport, RedbStore, backend};
 use fl_core::{
@@ -1111,6 +1112,19 @@ impl AnyStore {
                     dead_bytes: None,
                 })
             }
+        }
+    }
+
+    /// Commit an Owner edit and its audit together, using the same snapshot for validation.
+    pub fn edit_director(
+        &self,
+        edit: &DirectorEdit,
+        at: At,
+        by: &str,
+    ) -> Result<(DirectorChange, String), DirectorEditError> {
+        match &self.backend {
+            Backend::Ferro(s) => s.edit_director(edit, &at, by),
+            Backend::Redb(s) => s.edit_director(edit, &at, by),
         }
     }
 

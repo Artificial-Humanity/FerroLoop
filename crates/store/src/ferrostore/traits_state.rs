@@ -9,12 +9,17 @@ use super::doc::{
     NEXT_STATE_REV, STATE_CONFLICTS, STATE_ENTRIES, STATE_KEYS, STATE_REVISION_IDS,
     STATE_REVISIONS, STATE_SYNC_CURSORS,
 };
+use crate::director::{DirectorChange, DirectorEdit, DirectorEditError};
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
     AgentRecord, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs, RegistryEvent,
     RegistryEventKind, validate_agent_identity,
 };
 use fl_core::at::At;
+use fl_core::authority::{
+    DIRECTOR_SETTING_SLUG, authority_audit_args, authority_runtime_args,
+    director_setting_from_entry,
+};
 use fl_core::ids::{AgentId, Kind, RevisionId, StateId};
 use fl_core::iri::Iri;
 use fl_core::state::{
@@ -308,28 +313,85 @@ fn apply_imported_state_revision(
     Ok(())
 }
 
+fn upsert_area_in(txn: &mut super::Txn, normalized: &AreaRecord) -> Result<(), StoreError> {
+    let format = if normalized.parent.is_some() {
+        FORMAT_WITH_AREA_PARENT
+    } else {
+        FORMAT_WITH_STATE
+    };
+    doc::raise_format(txn, format)?;
+    let ev = RegistryEvent {
+        event_id: mint()?,
+        at: normalized.updated_at.clone(),
+        by: normalized.by.clone(),
+        kind: RegistryEventKind::AreaUpsert(normalized.clone()),
+    };
+    doc::put_json(txn, AREAS, &normalized.area_key, normalized)?;
+    append_registry_event(txn, &ev)?;
+    Ok(())
+}
+
+impl FerroStore {
+    pub(crate) fn edit_director(
+        &self,
+        edit: &DirectorEdit,
+        at: &At,
+        by: &str,
+    ) -> Result<(DirectorChange, String), DirectorEditError> {
+        self.with_write(|txn| {
+            let authority_state = |txn: &super::Txn, slug: &str| {
+                let key = state_key(&StateScope::Workspace, StateConcern::Runtime, slug)?;
+                state_by_key(txn, &self.label, &key)
+            };
+            let plan = match edit.plan(
+                at,
+                by,
+                || director_setting_from_entry(authority_state(txn, DIRECTOR_SETTING_SLUG)?),
+                |key| doc::get_json(txn, AREAS, key),
+                || doc::scan_json(txn, AREAS),
+                || doc::schema_version(txn),
+            ) {
+                Ok(plan) => plan,
+                // Domain validation rejected the edit before staging any writes.
+                Err(DirectorEditError::Store(error)) => return Err(error),
+                Err(error) => return Ok(Err(error)),
+            };
+
+            let change = match plan.change {
+                DirectorChange::Setting(setting) => {
+                    self.upsert_state_in(
+                        txn,
+                        &authority_runtime_args(
+                            DIRECTOR_SETTING_SLUG.to_owned(),
+                            plan.audit.after.clone(),
+                            at.clone(),
+                            by,
+                        ),
+                        None,
+                    )?;
+                    DirectorChange::Setting(setting)
+                }
+                DirectorChange::Parent(area) => {
+                    upsert_area_in(txn, &area)?;
+                    DirectorChange::Parent(area)
+                }
+            };
+            let args =
+                authority_audit_args(&plan.audit, at.clone(), |slug| authority_state(txn, slug))?;
+            let slug = args.slug.clone();
+            self.upsert_state_in(txn, &args, None)?;
+            Ok(Ok((change, slug)))
+        })?
+    }
+}
+
 impl AgentRegistry for FerroStore {
     fn upsert_area(&self, area: AreaRecord) -> Result<AreaRecord, StoreError> {
         let normalized = area
             .normalized()
             .map_err(|err| StoreError::InvalidState(err.to_string()))?;
-        self.with_write(|txn| {
-            let format = if normalized.parent.is_some() {
-                FORMAT_WITH_AREA_PARENT
-            } else {
-                FORMAT_WITH_STATE
-            };
-            doc::raise_format(txn, format)?;
-            let ev = RegistryEvent {
-                event_id: mint()?,
-                at: normalized.updated_at.clone(),
-                by: normalized.by.clone(),
-                kind: RegistryEventKind::AreaUpsert(normalized.clone()),
-            };
-            doc::put_json(txn, AREAS, &normalized.area_key, &normalized)?;
-            append_registry_event(txn, &ev)?;
-            Ok(normalized.clone())
-        })
+        self.with_write(|txn| upsert_area_in(txn, &normalized))?;
+        Ok(normalized)
     }
 
     fn get_area(&self, area_key: &str) -> Result<Option<AreaRecord>, StoreError> {
@@ -741,104 +803,113 @@ impl FerroStore {
     ) -> Result<Option<StateEntry>, StoreError> {
         let slug =
             validate_slug(&args.slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
+        let args = UpsertStateArgs { slug, ..args };
+        self.with_write(|txn| self.upsert_state_in(txn, &args, expected))
+    }
+
+    fn upsert_state_in(
+        &self,
+        txn: &mut super::Txn,
+        args: &UpsertStateArgs,
+        expected: Option<Option<&RevisionId>>,
+    ) -> Result<Option<StateEntry>, StoreError> {
+        let slug = &args.slug;
         let concern = args.payload.concern();
         let scope_wire = args.scope.as_wire();
         let concern_wire = concern.as_wire();
-        self.with_write(|txn| {
-            let key = doc::triple(&scope_wire, concern_wire, &slug);
-            let existing = match doc::get_json::<String>(txn, STATE_KEYS, &key)? {
-                Some(id_str) => doc::get_json::<StateEntry>(txn, STATE_ENTRIES, &id_str)?,
-                None => None,
-            };
-            if let Some(expected) = expected
-                && existing.as_ref().map(|entry| &entry.head_revision) != expected
-            {
-                return Ok(None);
+        let key = doc::triple(&scope_wire, concern_wire, slug);
+        let existing = match doc::get_json::<String>(txn, STATE_KEYS, &key)? {
+            Some(id_str) => doc::get_json::<StateEntry>(txn, STATE_ENTRIES, &id_str)?,
+            None => None,
+        };
+        if let Some(expected) = expected
+            && existing.as_ref().map(|entry| &entry.head_revision) != expected
+        {
+            return Ok(None);
+        }
+        doc::raise_format(txn, FORMAT_WITH_STATE)?;
+        if let Some(ref existing) = existing
+            && let Some(conflict) =
+                doc::get_json::<StateConflict>(txn, STATE_CONFLICTS, existing.id.as_str())?
+        {
+            return Err(StoreError::StateConflict {
+                entry_id: existing.id.clone(),
+                local_head: conflict.local_head,
+                remote_head: conflict.remote_head,
+            });
+        }
+        let entry_id = match existing {
+            Some(ref existing) => existing.id.clone(),
+            None => {
+                let iri = mint()?;
+                doc::index_new(txn, &iri, Kind::State)?;
+                StateId(iri)
             }
-            doc::raise_format(txn, FORMAT_WITH_STATE)?;
-            if let Some(ref existing) = existing
-                && let Some(conflict) =
-                    doc::get_json::<StateConflict>(txn, STATE_CONFLICTS, existing.id.as_str())?
-            {
-                return Err(StoreError::StateConflict {
-                    entry_id: existing.id.clone(),
-                    local_head: conflict.local_head,
-                    remote_head: conflict.remote_head,
-                });
-            }
-            let entry_id = match existing {
-                Some(ref existing) => existing.id.clone(),
-                None => {
-                    let iri = mint()?;
-                    doc::index_new(txn, &iri, Kind::State)?;
-                    StateId(iri)
-                }
-            };
-            args.payload
-                .validate(&entry_id)
-                .map_err(|err| StoreError::InvalidState(err.to_string()))?;
-            if let StatePayload::Memory(ref memory) = args.payload
-                && let Some(ref target_id) = memory.superseded_by
-            {
-                let resolved_target = doc::resolve_iri(txn, &self.label, target_id.iri())?;
-                match doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_target.as_str())? {
-                    Some(target) if target.concern == StateConcern::Memory => {}
-                    _ => {
-                        return Err(StoreError::InvalidState(format!(
-                            "superseded_by target `{target_id}` does not exist as a Memory entry"
-                        )));
-                    }
+        };
+        args.payload
+            .validate(&entry_id)
+            .map_err(|err| StoreError::InvalidState(err.to_string()))?;
+        if let StatePayload::Memory(ref memory) = args.payload
+            && let Some(ref target_id) = memory.superseded_by
+        {
+            let resolved_target = doc::resolve_iri(txn, &self.label, target_id.iri())?;
+            match doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_target.as_str())? {
+                Some(target) if target.concern == StateConcern::Memory => {}
+                _ => {
+                    return Err(StoreError::InvalidState(format!(
+                        "superseded_by target `{target_id}` does not exist as a Memory entry"
+                    )));
                 }
             }
-            let (sensitive, ever_sensitive, parent_revisions) = match existing {
-                Some(ref existing) => {
-                    let sensitive = match args.sensitivity {
-                        SensitivityPatch::Inherit => existing.sensitive,
-                        SensitivityPatch::SetSensitive => true,
-                        SensitivityPatch::ClearSensitive => false,
-                    };
-                    (
-                        sensitive,
-                        existing.ever_sensitive || sensitive,
-                        vec![existing.head_revision.clone()],
-                    )
-                }
-                None => {
-                    let sensitive = matches!(args.sensitivity, SensitivityPatch::SetSensitive);
-                    (sensitive, sensitive, Vec::new())
-                }
-            };
-            let rev_id = RevisionId(mint()?);
-            let rev = StateRevision {
-                revision_id: rev_id.clone(),
-                entry_id: entry_id.clone(),
-                parent_revisions,
-                scope: args.scope.clone(),
-                concern,
-                slug: slug.clone(),
-                sensitive,
-                ever_sensitive,
-                payload: args.payload.clone(),
-                at: args.at.clone(),
-                by: args.by.trim().to_string(),
-            };
-            let entry = StateEntry {
-                id: entry_id.clone(),
-                scope: args.scope.clone(),
-                concern,
-                slug: slug.clone(),
-                sensitive,
-                ever_sensitive,
-                payload: args.payload.clone(),
-                head_revision: rev_id,
-                updated_at: args.at.clone(),
-                by: args.by.trim().to_string(),
-            };
-            append_state_revision(txn, &rev)?;
-            doc::put_json(txn, STATE_ENTRIES, entry_id.as_str(), &entry)?;
-            doc::put_json(txn, STATE_KEYS, &key, &entry_id.as_str())?;
-            Ok(Some(entry))
-        })
+        }
+        let (sensitive, ever_sensitive, parent_revisions) = match existing {
+            Some(ref existing) => {
+                let sensitive = match args.sensitivity {
+                    SensitivityPatch::Inherit => existing.sensitive,
+                    SensitivityPatch::SetSensitive => true,
+                    SensitivityPatch::ClearSensitive => false,
+                };
+                (
+                    sensitive,
+                    existing.ever_sensitive || sensitive,
+                    vec![existing.head_revision.clone()],
+                )
+            }
+            None => {
+                let sensitive = matches!(args.sensitivity, SensitivityPatch::SetSensitive);
+                (sensitive, sensitive, Vec::new())
+            }
+        };
+        let rev_id = RevisionId(mint()?);
+        let rev = StateRevision {
+            revision_id: rev_id.clone(),
+            entry_id: entry_id.clone(),
+            parent_revisions,
+            scope: args.scope.clone(),
+            concern,
+            slug: slug.clone(),
+            sensitive,
+            ever_sensitive,
+            payload: args.payload.clone(),
+            at: args.at.clone(),
+            by: args.by.trim().to_string(),
+        };
+        let entry = StateEntry {
+            id: entry_id.clone(),
+            scope: args.scope.clone(),
+            concern,
+            slug: slug.clone(),
+            sensitive,
+            ever_sensitive,
+            payload: args.payload.clone(),
+            head_revision: rev_id,
+            updated_at: args.at.clone(),
+            by: args.by.trim().to_string(),
+        };
+        append_state_revision(txn, &rev)?;
+        doc::put_json(txn, STATE_ENTRIES, entry_id.as_str(), &entry)?;
+        doc::put_json(txn, STATE_KEYS, &key, &entry_id.as_str())?;
+        Ok(Some(entry))
     }
 }
 

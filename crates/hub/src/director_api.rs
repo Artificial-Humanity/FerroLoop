@@ -5,7 +5,7 @@
 //! reserved `fl-authority-*` keys.
 //!
 //! - `GET  /api/v1/director-model/setting`: `{ "setting": { "director_model", "workspace_node" } }`,
-//!   the staged [`DirectorSetting`] (model `disabled` and no Workspace area by default).
+//!   the staged [`DirectorSetting`](fl_core::authority::DirectorSetting) (model `disabled` and no Workspace area by default).
 //!   Any authenticated caller.
 //! - `POST /api/v1/director-model/setting`: Owner only (403 otherwise). The body is a full or
 //!   partial setting, `{ "director_model"?: "disabled", "workspace_node"?: "<area>" | null }`.
@@ -23,19 +23,14 @@
 //!   the `projects` channel.
 //!
 //! Each change writes one workspace runtime entry `fl-authority-audit-<ms>-<n>` holding
-//! [`AuthorityAudit`] (the change, who made it, the value before and after). A parent link
+//! [`AuthorityAudit`](fl_core::authority::AuthorityAudit) (the change, who made it, the value before and after). A parent link
 //! change also logs the store's own `AreaUpsert` registry event. Any other method on these
 //! paths is a 405 with an `Allow` header, and any query key but `token` a 400.
 
-use std::collections::BTreeMap;
-
-use fl_core::agent::AreaRecord;
-use fl_core::authority::{
-    AuthorityAudit, DirectorSetting, ParentLinkError, read_director_setting, relink_area,
-    write_authority_audit, write_director_setting,
-};
-use fl_core::store::{AgentRegistry, StoreError};
+use fl_core::authority::{ParentLinkError, read_director_setting};
+use fl_core::store::StoreError;
 use fl_exec::stamp;
+use fl_store::director::{DirectorChange, DirectorEdit, DirectorEditError};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -116,63 +111,7 @@ fn handle_post_setting(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let Ok(store) = state.open_store() else {
-        return store_open_failure();
-    };
-    // A stored setting that no longer reads is replaced from the default, so the Owner can
-    // always repair it here.
-    let before = read_director_setting(&*store).ok();
-    let mut value = serde_json::to_value(before.clone().unwrap_or_default()).unwrap_or_default();
-    if let Some(obj) = value.as_object_mut() {
-        for (k, v) in patch {
-            obj.insert(k, v);
-        }
-    }
-    let setting = match serde_json::from_value::<DirectorSetting>(value)
-        .map_err(|e| format!("invalid Director setting: {e}"))
-        .and_then(DirectorSetting::validated)
-    {
-        Ok(s) => s,
-        Err(e) => return error(400, e),
-    };
-    if setting.enabled() {
-        return error(
-            409,
-            "Director review activation is unavailable in this release",
-        );
-    }
-    if let Some(key) = setting.workspace_node.as_deref() {
-        match store.get_area(key) {
-            Ok(Some(area)) if area.parent.is_some() => {
-                return error(409, format!("Workspace area `{key}` must have no parent"));
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => return error(400, format!("`workspace_node`: unknown area `{key}`")),
-            Err(e) => return store_error(e),
-        }
-    }
-    let at = stamp::now();
-    let by = authority.actor_name().to_string();
-    let saved = match write_director_setting(&*store, &setting, at.clone(), &by) {
-        Ok(s) => s,
-        Err(e) => return store_error(e),
-    };
-    let audit = AuthorityAudit {
-        change: "director_setting".into(),
-        by,
-        at_ms: at.unix_millis(),
-        area: None,
-        before: before.map_or(Value::Null, |b| serde_json::to_value(b).unwrap_or_default()),
-        after: serde_json::to_value(&saved).unwrap_or_default(),
-    };
-    let audit_key = match write_authority_audit(&*store, &audit, at) {
-        Ok(k) => k,
-        Err(e) => return store_error(e),
-    };
-    drop(store);
-    let body = json!({ "setting": saved, "audit": audit_key });
-    state.broadcast("projects", "director_model.setting_changed", body.clone());
-    HttpResponse::json(200, body)
+    apply_edit(state, authority, DirectorEdit::Setting(patch))
 }
 
 #[derive(Deserialize)]
@@ -193,15 +132,37 @@ fn present_or_null<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(d).map(Some)
 }
 
-fn parent_link_error(e: &ParentLinkError) -> HttpResponse {
-    let status = match e {
-        ParentLinkError::UnknownArea(_) => 404,
-        ParentLinkError::UnknownParent(_) => 400,
-        ParentLinkError::SelfParent(_)
-        | ParentLinkError::Cycle { .. }
-        | ParentLinkError::Broken { .. } => 409,
-    };
-    error(status, e.to_string())
+fn edit_error(e: DirectorEditError) -> HttpResponse {
+    match e {
+        DirectorEditError::InvalidSetting(_) | DirectorEditError::UnknownWorkspace(_) => {
+            error(400, e.to_string())
+        }
+        DirectorEditError::ActivationUnavailable | DirectorEditError::WorkspaceHasParent(_) => {
+            error(409, e.to_string())
+        }
+        DirectorEditError::ParentLink(link) => {
+            let status = match link {
+                ParentLinkError::UnknownArea(_) => 404,
+                ParentLinkError::UnknownParent(_) => 400,
+                ParentLinkError::SelfParent(_)
+                | ParentLinkError::Cycle { .. }
+                | ParentLinkError::Broken { .. } => 409,
+            };
+            error(status, link.to_string())
+        }
+        DirectorEditError::FormatConsent(found) => HttpResponse::json(
+            409,
+            json!({
+                "error": format!(
+                    "a parent link raises the store to format {} (now {}); older fl builds then refuse the store. Upgrade every fl binary that opens it, then send `raise_format: true`",
+                    fl_store::FORMAT_WITH_AREA_PARENT,
+                    found.map_or_else(|| "unversioned".to_string(), |v| v.to_string()),
+                ),
+                "needs_raise_format": true,
+            }),
+        ),
+        DirectorEditError::Store(error) => store_error(error),
+    }
 }
 
 fn handle_post_parent(
@@ -222,71 +183,36 @@ fn handle_post_parent(
             "`parent` is required: an area key, or null to clear the link",
         );
     };
+    apply_edit(
+        state,
+        authority,
+        DirectorEdit::Parent {
+            area: body.area,
+            parent,
+            raise_format: body.raise_format,
+        },
+    )
+}
+
+fn apply_edit(state: &HubState, authority: &HubAuthority, edit: DirectorEdit) -> HttpResponse {
     let Ok(store) = state.open_store() else {
         return store_open_failure();
     };
-    let areas: BTreeMap<String, AreaRecord> = match store.list_areas() {
-        Ok(list) => list.into_iter().map(|a| (a.area_key.clone(), a)).collect(),
-        Err(e) => return store_error(e),
-    };
-    let mut rec = match relink_area(&areas, &body.area, parent.as_deref()) {
-        Ok(r) => r,
-        Err(e) => return parent_link_error(&e),
-    };
-    if rec.parent.is_some() {
-        let setting = match read_director_setting(&*store) {
-            Ok(s) => s,
-            Err(e) => return store_error(e),
-        };
-        if setting.workspace_node.as_deref() == Some(rec.area_key.as_str()) {
-            return error(
-                409,
-                format!("Workspace area `{}` must have no parent", rec.area_key),
-            );
-        }
-    }
-    if rec.parent.is_some() && !body.raise_format {
-        match store.format_version() {
-            Ok(Some(v)) if v >= fl_store::FORMAT_WITH_AREA_PARENT => {}
-            Ok(found) => {
-                return HttpResponse::json(
-                    409,
-                    json!({
-                        "error": format!(
-                            "a parent link raises the store to format {} (now {}); older fl builds then refuse the store. Upgrade every fl binary that opens it, then send `raise_format: true`",
-                            fl_store::FORMAT_WITH_AREA_PARENT,
-                            found.map_or_else(|| "unversioned".to_string(), |v| v.to_string()),
-                        ),
-                        "needs_raise_format": true,
-                    }),
-                );
-            }
-            Err(e) => return store_error(e),
-        }
-    }
-    let before = areas.get(&rec.area_key).and_then(|a| a.parent.clone());
-    let at = stamp::now();
-    let by = authority.actor_name().to_string();
-    rec.updated_at = at.clone();
-    rec.by = by.clone();
-    let saved = match store.upsert_area(rec) {
-        Ok(s) => s,
-        Err(e) => return store_error(e),
-    };
-    let audit = AuthorityAudit {
-        change: "area_parent".into(),
-        by,
-        at_ms: at.unix_millis(),
-        area: Some(saved.area_key.clone()),
-        before: before.map_or(Value::Null, Value::String),
-        after: saved.parent.clone().map_or(Value::Null, Value::String),
-    };
-    let audit_key = match write_authority_audit(&*store, &audit, at) {
-        Ok(k) => k,
-        Err(e) => return store_error(e),
+    let (change, audit) = match store.edit_director(&edit, stamp::now(), authority.actor_name()) {
+        Ok(saved) => saved,
+        Err(e) => return edit_error(e),
     };
     drop(store);
-    let body = json!({ "area": saved, "audit": audit_key });
-    state.broadcast("projects", "area.parent_changed", body.clone());
+    let (event, body) = match change {
+        DirectorChange::Setting(setting) => (
+            "director_model.setting_changed",
+            json!({ "setting": setting, "audit": audit }),
+        ),
+        DirectorChange::Parent(area) => (
+            "area.parent_changed",
+            json!({ "area": area, "audit": audit }),
+        ),
+    };
+    state.broadcast("projects", event, body.clone());
     HttpResponse::json(200, body)
 }
