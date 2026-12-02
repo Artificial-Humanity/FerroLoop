@@ -1579,3 +1579,29 @@ fn recovery_controls_require_local_owner_transport_in_addition_to_admin_scope() 
         server.shutdown().unwrap();
     }
 }
+
+#[test]
+fn registry_file_binding_cannot_escape_its_local_owner_connection() {
+    let method = auth::REGISTRY_STORE_PATH_METHOD;
+    assert!(auth::authorize_transport(Scope::Admin, method, true).is_ok());
+    for scope in [Scope::Read, Scope::Write] {
+        assert!(auth::authorize_transport(scope, method, true).is_err());
+    }
+    for net in NETS {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = net.serve(
+            FerroStore::open(tmp.path().join("workspace.fls")).unwrap(),
+            psk_auth(),
+        );
+        let client = net.psk_client(server.local_addr());
+        let err = remote(&client).call(method, json!({})).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("local owner administrative principal")
+        );
+        assert!(client.registry_path().is_err());
+        client.put_doc("test", "after", &json!(1)).unwrap();
+        drop(client);
+        server.shutdown().unwrap();
+    }
+}

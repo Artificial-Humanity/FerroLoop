@@ -194,7 +194,7 @@ pub fn open_store_file(path: &Path, kind: BackendKind) -> Result<AnyStore, Store
         .map_err(|error| backend(error.to_string()))?;
     match kind {
         BackendKind::Redb => Ok(AnyStore {
-            backend: Backend::Redb(RedbStore::open_with_retries(
+            backend: Backend::Redb(RedbStore::open_existing_with_retries(
                 path,
                 StoreOptions::default().retries,
             )?),
@@ -981,6 +981,22 @@ impl AnyStore {
         FerroStore::in_memory().into()
     }
 
+    /// Reopen a previously bound registry file with its original engine. The
+    /// path is already physical, so it must not undergo backend selection,
+    /// extension changes, migrations or creation again.
+    pub fn reopen_registry_file(path: &Path, kind: BackendKind) -> Result<Self, StoreError> {
+        if kind == BackendKind::Ferro
+            && let Some(store) = FerroStore::try_auto_remote(path)?
+        {
+            return Ok(Self {
+                backend: Backend::Ferro(Box::new(store)),
+                label: path.display().to_string(),
+                file: Some(path.to_owned()),
+            });
+        }
+        open_store_file(path, kind)
+    }
+
     pub fn kind(&self) -> BackendKind {
         match self.backend {
             Backend::Redb(_) => BackendKind::Redb,
@@ -1011,7 +1027,27 @@ impl AnyStore {
     /// with no file of its own (in memory, or converted with
     /// `From<FerroStore>`, as a `unix://` or `ws://` client is).
     pub fn ferro_file(&self) -> Option<&Path> {
+        match self.backend {
+            Backend::Ferro(_) => self.file.as_deref(),
+            Backend::Redb(_) => None,
+        }
+    }
+
+    /// The selected store pathname used for existing naming and route matching.
+    pub fn registry_file(&self) -> Option<&Path> {
         self.file.as_deref()
+    }
+
+    /// The file namespace the backend actually bound when it opened. A local
+    /// FerroStore client asks the authenticated server on its own connection.
+    pub fn registry_path(&self) -> Result<PathBuf, StoreError> {
+        match &self.backend {
+            Backend::Ferro(store) => store.registry_path(),
+            Backend::Redb(store) => store
+                .registry_path
+                .clone()
+                .ok_or_else(|| backend("registry authority requires a bound workspace store")),
+        }
     }
 
     pub fn as_redb(&self) -> Option<&RedbStore> {

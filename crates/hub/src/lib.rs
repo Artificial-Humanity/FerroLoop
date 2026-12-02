@@ -1996,6 +1996,20 @@ impl HubState {
         self.open_store_at(&self.config.store_path)
     }
 
+    pub(crate) fn reopen_registry_store(
+        &self,
+        assignments: &lifecycle::RegistryAuthorityGuard,
+    ) -> Result<HubStoreGuard<'_>, lifecycle::LifecycleError> {
+        #[cfg(test)]
+        discovery::cost_counters::bump(&discovery::cost_counters::STORE_OPENS);
+        let guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let store = assignments.reopen_store()?;
+        Ok(HubStoreGuard {
+            store: Some(store),
+            _guard: Some(guard),
+        })
+    }
+
     /// [`HubState::open_store`] for another `.redb` file (a per-project store): the same retry
     /// loop and the same `store_lock`, so every open the hub makes stays serialized.
     pub fn open_store_at(&self, path: &Path) -> Result<HubStoreGuard<'_>, StoreError> {

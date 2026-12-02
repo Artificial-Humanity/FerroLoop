@@ -11,7 +11,7 @@ use fl_core::split::{CachedSegment, LedgerCache, Outbox, Pending};
 use fl_core::store::{Bindings, Catalog, Handles, Ledger, StoreError, Tracker};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(feature = "wire-test-isolation")]
 #[doc(hidden)]
@@ -251,6 +251,7 @@ const NEXT_ATTEMPT: &str = "next_attempt";
 pub struct RedbStore {
     pub(crate) db: Db,
     pub(crate) label: String,
+    pub(crate) registry_path: Option<PathBuf>,
 }
 
 /// The redb database behind a [`RedbStore`]: opened for writing, or, for a
@@ -677,14 +678,34 @@ impl RedbStore {
     /// it retries an "already open" file `retries` times, 15 ms apart, then fails. `open` is
     /// this with 200 retries (about 3 s).
     pub fn open_with_retries(path: &Path, retries: u32) -> Result<Self, StoreError> {
+        Self::open_write(path, retries, true)
+    }
+
+    pub(crate) fn open_existing_with_retries(
+        path: &Path,
+        retries: u32,
+    ) -> Result<Self, StoreError> {
+        Self::open_write(path, retries, false)
+    }
+
+    fn open_write(path: &Path, retries: u32, create: bool) -> Result<Self, StoreError> {
         let label = path.display().to_string();
         // A new store file is private from its first byte: create it empty with mode 0600 so
         // `Database::create` finds a file it already accepts as a new database. An existing file
         // is never touched, and any error here is left to `Database::create` to report.
-        let _ = private::create_private_file(path);
+        if create {
+            let _ = private::create_private_file(path);
+        }
+        let registry_path = path.canonicalize().ok();
+        let opened_path = registry_path.as_deref().unwrap_or(path);
         let mut attempts = 0u32;
         let db = loop {
-            match Database::create(path) {
+            let opened = if create {
+                Database::create(opened_path)
+            } else {
+                Database::open(opened_path)
+            };
+            match opened {
                 Ok(db) => break db,
                 Err(e)
                     if attempts < retries
@@ -696,7 +717,8 @@ impl RedbStore {
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
                 Err(e) => {
-                    let cause = frozen_by_migration(path, &e).unwrap_or_else(|| e.to_string());
+                    let cause =
+                        frozen_by_migration(opened_path, &e).unwrap_or_else(|| e.to_string());
                     return Err(StoreError::Unreachable {
                         store: label.clone(),
                         cause,
@@ -726,6 +748,7 @@ impl RedbStore {
         Ok(Self {
             db: Db::Write(db),
             label,
+            registry_path,
         })
     }
 
@@ -737,9 +760,11 @@ impl RedbStore {
     /// ordinary [`RedbStore::open`] decides what to do with it).
     pub fn open_read_only(path: &Path, retries: u32) -> Result<Self, StoreError> {
         let label = path.display().to_string();
+        let registry_path = path.canonicalize().ok();
+        let opened_path = registry_path.as_deref().unwrap_or(path);
         let mut attempts = 0u32;
         let db = loop {
-            match redb::ReadOnlyDatabase::open(path) {
+            match redb::ReadOnlyDatabase::open(opened_path) {
                 Ok(db) => break db,
                 Err(e)
                     if attempts < retries
@@ -771,6 +796,7 @@ impl RedbStore {
         Ok(Self {
             db: Db::Read(db),
             label,
+            registry_path,
         })
     }
 
@@ -2458,6 +2484,7 @@ mod tests {
         let store = RedbStore {
             db: Db::Write(db),
             label: path.display().to_string(),
+            registry_path: path.canonicalize().ok(),
         };
 
         // The gate needs a project this store owns, or `add_gate` would be

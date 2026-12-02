@@ -147,23 +147,66 @@ pub(crate) fn acquire_topology(store: &Path) -> Result<ProjectConfigGuard, InitE
 /// The Hub's assignment entry points (Recast and Owner Git import) take it exclusively before
 /// their first write. The registry transaction still checks the caller's policy at commit.
 #[derive(Debug)]
-pub struct RegistryAuthorityGuard(File);
+pub struct RegistryAuthorityGuard {
+    file: File,
+    store_path: PathBuf,
+    store_kind: fl_store::BackendKind,
+}
+
+impl RegistryAuthorityGuard {
+    fn verify_store(&self, store: &fl_store::AnyStore) -> Result<(), LifecycleError> {
+        if store.kind() != self.store_kind || store.registry_path()? != self.store_path {
+            return Err(registry_path_changed());
+        }
+        verify_registry_path(&self.store_path)
+    }
+
+    pub(crate) fn reopen_store(&self) -> Result<fl_store::AnyStore, LifecycleError> {
+        verify_registry_path(&self.store_path)?;
+        let store = fl_store::AnyStore::reopen_registry_file(&self.store_path, self.store_kind)?;
+        self.verify_store(&store)?;
+        Ok(store)
+    }
+}
 
 impl Drop for RegistryAuthorityGuard {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = self.file.unlock();
     }
+}
+
+fn registry_path_changed() -> LifecycleError {
+    LifecycleError::Conflict("workspace registry file identity changed; retry".into())
+}
+
+fn verify_registry_path(path: &Path) -> Result<(), LifecycleError> {
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|_| registry_path_changed())?;
+    if !metadata.is_file() || path.canonicalize().as_deref().ok() != Some(path) {
+        return Err(registry_path_changed());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Independent pathnames for one file would create independent locks.
+        if metadata.nlink() != 1 {
+            return Err(registry_path_changed());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn acquire_registry_authority(
     store: &fl_store::AnyStore,
     exclusive: bool,
 ) -> Result<RegistryAuthorityGuard, LifecycleError> {
-    let path = store.registry_file().ok_or_else(|| {
-        LifecycleError::Store("registry authority requires a bound workspace store".into())
-    })?;
+    let store_path = store.registry_path()?;
+    verify_registry_path(&store_path)?;
     let io = |error| LifecycleError::Store(format!("registry authority fence: {error}"));
-    let lock_path = lock_path(path, ".agent-authority.lock").map_err(io)?;
+    let mut lock_path = store_path.as_os_str().to_owned();
+    lock_path.push(".agent-authority.lock");
+    let lock_path = PathBuf::from(lock_path);
     let file = open_lock(&lock_path).map_err(io)?;
     let result = if exclusive {
         file.try_lock()
@@ -171,7 +214,14 @@ pub(crate) fn acquire_registry_authority(
         file.try_lock_shared()
     };
     match result {
-        Ok(()) => Ok(RegistryAuthorityGuard(file)),
+        Ok(()) => {
+            verify_registry_path(&store_path)?;
+            Ok(RegistryAuthorityGuard {
+                file,
+                store_path,
+                store_kind: store.kind(),
+            })
+        }
         Err(TryLockError::WouldBlock) => Err(LifecycleError::Conflict(
             "workspace registry assignment or lifecycle operation is in progress; retry".into(),
         )),
@@ -221,5 +271,74 @@ mod tests {
         drop(original);
         let _next = acquire(&path, false).unwrap();
         drop(inherited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_guard_and_reopen_stay_on_the_file_opened_before_alias_retarget() {
+        use fl_store::BackendKind;
+        use std::os::unix::fs::symlink;
+
+        for (kind, extension) in [(BackendKind::Ferro, "fls"), (BackendKind::Redb, "redb")] {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("original").with_extension(extension);
+            let other = dir.path().join("other").with_extension(extension);
+            let alias = dir.path().join("alias").with_extension(extension);
+            let opts = fl_store::StoreOptions {
+                backend: Some(kind),
+                ..fl_store::StoreOptions::default()
+            };
+            drop(fl_store::open_store_with(&real, &opts).unwrap());
+            drop(fl_store::open_store_with(&other, &opts).unwrap());
+            symlink(&real, &alias).unwrap();
+            let opened = fl_store::open_store_with(&alias, &opts).unwrap();
+
+            fs::remove_file(&alias).unwrap();
+            symlink(&other, &alias).unwrap();
+            let shared = acquire_registry_authority(&opened, false).unwrap();
+            drop(opened);
+
+            let same = shared.reopen_store().unwrap();
+            assert_eq!(same.registry_path().unwrap(), real.canonicalize().unwrap());
+            assert!(matches!(
+                acquire_registry_authority(&same, true),
+                Err(LifecycleError::Conflict(_))
+            ));
+            let changed = fl_store::open_store_with(&alias, &opts).unwrap();
+            assert!(matches!(
+                shared.verify_store(&changed),
+                Err(LifecycleError::Conflict(_))
+            ));
+            assert!(acquire_registry_authority(&changed, true).is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_guard_rejects_a_replaced_pinned_file_and_hardlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("original.fls");
+        let other = dir.path().join("other.fls");
+        let moved = dir.path().join("moved.fls");
+        let store = fl_store::open_store(&real).unwrap();
+        drop(fl_store::open_store(&other).unwrap());
+        let guard = acquire_registry_authority(&store, false).unwrap();
+        fs::rename(&real, &moved).unwrap();
+        std::os::unix::fs::symlink(&other, &real).unwrap();
+        assert!(matches!(
+            guard.reopen_store(),
+            Err(LifecycleError::Conflict(_))
+        ));
+        assert!(matches!(
+            acquire_registry_authority(&store, false),
+            Err(LifecycleError::Conflict(_))
+        ));
+        fs::remove_file(&real).unwrap();
+        fs::rename(&moved, &real).unwrap();
+        fs::hard_link(&real, &moved).unwrap();
+        assert!(matches!(
+            acquire_registry_authority(&store, false),
+            Err(LifecycleError::Conflict(_))
+        ));
     }
 }

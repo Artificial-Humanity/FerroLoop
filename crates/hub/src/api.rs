@@ -9092,7 +9092,7 @@ fn handle_post_session_spin_up(
     match lifecycle::with_lifecycle_fence(&env, &persona, "spin-up", |env| {
         let store = state.open_store().map_err(LifecycleError::from)?;
         let caller = caller_of(authority);
-        let _assignments = lifecycle::protect_registry_assignments(&store, caller)?;
+        let assignments = lifecycle::protect_registry_assignments(&store, caller)?;
         // Resolve bindings only after ownership, and repeat lifecycle validation under it.
         let mut payload = payload.with_default_cwd_for_home(
             &*store,
@@ -9104,7 +9104,7 @@ fn handle_post_session_spin_up(
         }
         lifecycle::spin_up_with_store(
             store,
-            || state.open_store().map_err(LifecycleError::from),
+            || state.reopen_registry_store(&assignments),
             env,
             &payload,
             authority.actor_name(),
@@ -9193,10 +9193,11 @@ fn lifecycle_candidate(
 
 pub(crate) fn owned_lifecycle_target<'a>(
     state: &'a HubState,
+    store: HubStoreGuard<'a>,
+    assignments: &lifecycle::RegistryAuthorityGuard,
     session_id: &str,
     persona: &str,
 ) -> Result<(crate::HubStoreGuard<'a>, SessionTarget), LifecycleError> {
-    let store = state.open_store().map_err(LifecycleError::from)?;
     let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
     let discovered = if let Some(record) = saved {
         (record.session_id, Some(record.persona))
@@ -9204,7 +9205,7 @@ pub(crate) fn owned_lifecycle_target<'a>(
         let snap = snapshot_discovery_store(&store);
         drop(store);
         let discovered = resolve_session_target_from_snapshot(state, &snap, session_id);
-        let store = state.open_store().map_err(LifecycleError::from)?;
+        let store = state.reopen_registry_store(assignments)?;
         return checked_owned_target(store, session_id, persona, discovered);
     };
     checked_owned_target(store, session_id, persona, discovered)
@@ -9276,9 +9277,11 @@ fn handle_post_session_decommission(
                 f();
             }
         });
-        let (store, target) = owned_lifecycle_target(state, session_id, &persona)?;
+        let store = state.open_store().map_err(LifecycleError::from)?;
         let caller = caller_of(authority);
-        let _assignments = lifecycle::protect_registry_assignments(&store, caller)?;
+        let assignments = lifecycle::protect_registry_assignments(&store, caller)?;
+        let (store, target) =
+            owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
         let discovered_id = target.discovered_id.clone();
         let (store, target, artifact_candidates) = if mode == DecommissionMode::Teardown {
             let snap = snapshot_discovery_store(&store);
@@ -9289,7 +9292,9 @@ fn handle_post_session_decommission(
                 session_id,
                 &discovered_id,
             );
-            let (store, target) = owned_lifecycle_target(state, session_id, &persona)?;
+            let store = state.reopen_registry_store(&assignments)?;
+            let (store, target) =
+                owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
             if target.discovered_id != discovered_id {
                 return Err(LifecycleError::Conflict(
                     "lifecycle discovery changed during selection".into(),
@@ -9442,9 +9447,11 @@ pub(crate) fn handle_post_session_remodel_with_env(
                 f();
             }
         });
-        let (store, target) = owned_lifecycle_target(state, session_id, &persona)?;
+        let store = state.open_store().map_err(LifecycleError::from)?;
         let caller = caller_of(authority);
-        let _assignments = lifecycle::protect_registry_assignments(&store, caller)?;
+        let assignments = lifecycle::protect_registry_assignments(&store, caller)?;
+        let (store, target) =
+            owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
         let mut observations = lifecycle::LaunchAuthObservations::new();
         let (store, target) = if let Some(auth_target) =
             lifecycle::remodel_auth_target(&*store, env, &target, &payload, caller)?
@@ -9452,7 +9459,8 @@ pub(crate) fn handle_post_session_remodel_with_env(
             drop(store);
             let issue = auth_target.probe(env);
             observations.insert(auth_target, issue);
-            owned_lifecycle_target(state, session_id, &persona)?
+            let store = state.reopen_registry_store(&assignments)?;
+            owned_lifecycle_target(state, store, &assignments, session_id, &persona)?
         } else {
             (store, target)
         };
@@ -11220,9 +11228,14 @@ mod tests {
         state.store_backend = Some(fl_store::BackendKind::Ferro);
         fs::create_dir_all(state.config.home_override.as_deref().unwrap()).unwrap();
         let file = fl_store::physical_path(&state.config.store_path, fl_store::BackendKind::Ferro);
+        let alias = file.with_file_name("alias.fls");
+        let other = file.with_file_name("other.fls");
+        drop(fl_store::FerroStore::open(&file).unwrap());
+        drop(fl_store::FerroStore::open(&other).unwrap());
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
         let _server = fl_store::FerroStoreServer::bind_unix(
-            fl_store::default_socket_path_for_store(&file),
-            fl_store::FerroStore::open(&file).unwrap(),
+            fl_store::default_socket_path_for_store(&alias),
+            fl_store::FerroStore::open(&alias).unwrap(),
         )
         .unwrap();
         let (status, response) = roles_call(
@@ -11240,9 +11253,12 @@ mod tests {
         );
         assert_eq!(status, 200, "{response}");
 
-        // The direct CLI holds this guard on its own store connection, without the Hub mutex.
-        let local_store = fl_store::open_store(&file).unwrap();
+        // The CLI connects to the server while the Hub opens the same store directly. Changing
+        // the alias cannot change the store already served over this connection.
+        let local_store = fl_store::open_store(&alias).unwrap();
         assert!(local_store.is_remote());
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
         let assignments =
             lifecycle::protect_registry_assignments(&local_store, lifecycle::Caller::Local)
                 .unwrap();

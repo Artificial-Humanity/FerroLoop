@@ -19,9 +19,11 @@ use fl_core::ids::{GateId, ProjectId};
 use fl_core::iri::Iri;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -1305,6 +1307,12 @@ fn dispatch(
     match method {
         "recovery_start" => dispatch_recovery(state, "recovery_start", params),
         "recovery_status" => dispatch_recovery(state, "recovery_status", params),
+        auth::REGISTRY_STORE_PATH_METHOD => {
+            let path = store
+                .bound_disk_path()
+                .map(|path| path.as_os_str().as_bytes());
+            Ok(json!(path))
+        }
         "open_session" => {
             let pinned = store.read_state()?;
             let base_seq = pinned.last_seq;
@@ -2286,9 +2294,27 @@ impl RemoteShared {
 pub(super) struct RemoteClient {
     shared: Arc<RemoteShared>,
     reader: Mutex<Option<JoinHandle<()>>>,
+    local_owner_unix: bool,
 }
 
 impl RemoteClient {
+    pub(super) fn registry_path(&self) -> Result<PathBuf, StoreError> {
+        if !self.local_owner_unix {
+            return Err(backend(
+                "registry authority requires a local owner Unix store connection",
+            ));
+        }
+        let reply = self.call(auth::REGISTRY_STORE_PATH_METHOD, json!({})).map_err(|err| {
+            backend(format!("cannot bind registry authority to the local FerroStore daemon's workspace file: {err}"))
+        })?;
+        let bytes: Option<Vec<u8>> = serde_json::from_value(reply).map_err(|_| {
+            backend("invalid registry authority path from the local FerroStore daemon")
+        })?;
+        let path = bytes.map(|bytes| PathBuf::from(OsString::from_vec(bytes)));
+        path.filter(|path| path.is_absolute())
+            .ok_or_else(|| backend("registry authority requires a bound workspace store"))
+    }
+
     pub(super) fn call(&self, method: &str, params: Value) -> Result<Value, StoreError> {
         self.shared.call(method, params)
     }
@@ -2725,6 +2751,7 @@ pub(super) fn client_from_unix(
     stream: UnixStream,
     cred: &auth::ClientCred,
 ) -> Result<RemoteClient, StoreError> {
+    let local_owner_unix = auth::peer_uid(&stream).ok() == Some(auth::own_uid());
     let writer = stream
         .try_clone()
         .map_err(|err| backend(format!("clone unix stream: {err}")))?;
@@ -2734,6 +2761,7 @@ pub(super) fn client_from_unix(
         Box::new(UnixIo::new(writer, counter.clone())),
         counter,
         cred,
+        local_owner_unix,
     )
 }
 
@@ -2767,6 +2795,7 @@ pub(super) fn connect_tcp(
         Box::new(WsIo::client(write)),
         FrameCounter::default(),
         cred,
+        false,
     )
 }
 
@@ -2820,6 +2849,7 @@ fn finish_client(
     mut write: Box<dyn JsonIo>,
     counter: FrameCounter,
     cred: &auth::ClientCred,
+    local_owner_unix: bool,
 ) -> Result<RemoteClient, StoreError> {
     read.set_read_timeout(Some(auth::HANDSHAKE_TIMEOUT))?;
     if let Err(err) = auth::client_handshake(&mut *read, &mut *write, cred) {
@@ -2842,6 +2872,7 @@ fn finish_client(
     Ok(RemoteClient {
         shared,
         reader: Mutex::new(Some(reader)),
+        local_owner_unix,
     })
 }
 
@@ -3577,6 +3608,51 @@ mod tests {
         worker.join().unwrap();
         let requests: Vec<_> = seen_rx.try_iter().collect();
         assert_eq!(requests, ["publish_mq_v2"]);
+    }
+
+    #[test]
+    fn old_unix_servers_only_refuse_registry_file_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("old.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut wire = UnixIo::new(stream, FrameCounter::default());
+            wire.write_value(&json!({"auth":"ok","scope":"admin"}))
+                .unwrap();
+            for (expected, ok) in [
+                ("get_doc", true),
+                (auth::REGISTRY_STORE_PATH_METHOD, false),
+                ("get_doc", true),
+            ] {
+                let Incoming::Value(request) = wire.read_value(MAX_FRAME_BYTES as usize).unwrap()
+                else {
+                    panic!("expected request");
+                };
+                assert_eq!(request["method"], expected);
+                let reply = if ok {
+                    json!({"id":request["id"],"ok":true,"result":{"doc":"legacy"}})
+                } else {
+                    json!({"id":request["id"],"ok":false,"error":format!("no such method `{expected}`")})
+                };
+                wire.write_value(&reply).unwrap();
+            }
+        });
+        let client = FerroStore::connect_uri(&format!("unix://{}", sock.display())).unwrap();
+        assert_eq!(
+            client.get_doc("test", "row").unwrap(),
+            Some(json!("legacy"))
+        );
+        let error = client.registry_path().unwrap_err();
+        assert!(error.to_string().contains("no such method"), "{error}");
+        assert_eq!(
+            client.get_doc("test", "row").unwrap(),
+            Some(json!("legacy"))
+        );
+        worker.join().unwrap();
     }
 
     #[test]
