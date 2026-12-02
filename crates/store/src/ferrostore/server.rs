@@ -1307,7 +1307,7 @@ fn dispatch(
     match method {
         "recovery_start" => dispatch_recovery(state, "recovery_start", params),
         "recovery_status" => dispatch_recovery(state, "recovery_status", params),
-        auth::REGISTRY_STORE_PATH_METHOD => {
+        "registry_store_path" => {
             let path = store
                 .bound_disk_path()
                 .map(|path| path.as_os_str().as_bytes());
