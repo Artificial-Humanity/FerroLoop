@@ -70,7 +70,7 @@ use std::time::{Duration, Instant, SystemTime};
 use fl_core::VendorAdapterError;
 use fl_core::vendor_adapter::{
     Catalog, CatalogContext, CatalogError, CatalogRegistry, CatalogSource, MAX_ID_BYTES,
-    Provenance, VendorCatalog,
+    ModelContextLookup, Provenance, VendorCatalog,
 };
 use serde_json::{Value, json};
 
@@ -140,6 +140,45 @@ pub(crate) fn built_in_catalog(vendor: &str) -> Option<VendorCatalog> {
     };
     catalog.validate().ok()?;
     Some(catalog)
+}
+
+pub(crate) fn built_in_model_ids(vendor: &str) -> Vec<String> {
+    built_in_catalog(vendor)
+        .into_iter()
+        .flat_map(|catalog| catalog.models.into_iter().map(|model| model.id))
+        .collect()
+}
+
+pub(crate) fn lookup_model_context(
+    vendor: &str,
+    model_id: &str,
+    read_cache: &dyn Fn(&str) -> Option<String>,
+) -> ModelContextLookup {
+    with_catalog_registry(|registry| registry.lookup(vendor))
+        .map_or(ModelContextLookup::Unreadable, |adapter| {
+            adapter.lookup_model_context(model_id, read_cache)
+        })
+}
+
+#[cfg(test)]
+pub(crate) struct TestCatalogRegistry(Option<CatalogRegistry>);
+
+#[cfg(test)]
+impl TestCatalogRegistry {
+    pub(crate) fn install(registry: CatalogRegistry) -> Self {
+        Self(TEST_CATALOG_REGISTRY.replace(Some(registry)))
+    }
+
+    pub(crate) fn install_defaults() -> Self {
+        Self::install(fl_vendor_adapters::default_catalog_registry())
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestCatalogRegistry {
+    fn drop(&mut self) {
+        TEST_CATALOG_REGISTRY.set(self.0.take());
+    }
 }
 
 pub(crate) fn route(

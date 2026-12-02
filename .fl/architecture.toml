@@ -368,6 +368,26 @@ to = "fl_core"
 label = "implements VendorHostAdapter and RuntimePort domain contracts"
 
 [[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_adapter_antigravity"
+label = "composes the native catalog and Doctor evidence"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_adapter_grok"
+label = "composes the native catalog, model context lookup, and Doctor evidence"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_adapter_muse"
+label = "composes native Doctor evidence"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_adapter_support"
+label = "reuses bounded readers and catalog parse primitives"
+
+[[edges]]
 from = "ferrohost_adapter_antigravity"
 to = "ferrohost_contracts"
 label = "implements the Catalog and Doctor contracts"

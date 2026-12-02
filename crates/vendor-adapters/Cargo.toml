@@ -8,6 +8,10 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
+ferrohost-adapter-antigravity = { path = "../../submodules/FerroHost/adapters/antigravity" }
+ferrohost-adapter-grok = { path = "../../submodules/FerroHost/adapters/grok" }
+ferrohost-adapter-muse = { path = "../../submodules/FerroHost/adapters/muse" }
+ferrohost-adapter-support = { path = "../../submodules/FerroHost/adapters/support" }
 fl-core = { path = "../core" }
 libc.workspace = true
 ring.workspace = true
@@ -15,7 +19,6 @@ semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2 = "0.6"
-thiserror.workspace = true
 toml.workspace = true
 ureq.workspace = true
 

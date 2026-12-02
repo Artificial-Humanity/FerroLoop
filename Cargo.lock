@@ -391,6 +391,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "ferrohost-adapter-antigravity"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-adapter-grok"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-support",
+ "ferrohost-contracts",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "ferrohost-adapter-muse"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-support",
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-adapter-support"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "libc",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "ferrohost-contracts"
 version = "0.1.0"
 dependencies = [
@@ -649,6 +685,10 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "ferrohost-adapter-antigravity",
+ "ferrohost-adapter-grok",
+ "ferrohost-adapter-muse",
+ "ferrohost-adapter-support",
  "fl-core",
  "flate2",
  "libc",
@@ -658,7 +698,6 @@ dependencies = [
  "serde_json",
  "socket2",
  "tempfile",
- "thiserror",
  "toml",
  "ureq",
 ]

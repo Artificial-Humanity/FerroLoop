@@ -44,9 +44,12 @@ use fl_core::arch::{
     check_architecture_conformance,
 };
 use fl_core::store::{AgentRegistry, Catalog, Ledger};
+use fl_core::telemetry::AdapterKind;
+use fl_core::vendor_adapter::ModelContextLookup;
 use fl_exec::stamp;
 use fl_store::AnyStore;
 use fl_wire::identity::{RouteTable, VendorRoute, is_native_session_id};
+use fl_wire::vendor_adapter::split_agy_thinking_suffix;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use walkdir::WalkDir;
@@ -1208,13 +1211,6 @@ fn discover_sessions_from_routes(
 // Live model discovery (per-adapter model, thinking level, and selectable models)
 // ---------------------------------------------------------------------------
 
-const AGY_DEFAULT_MODELS: [&str; 5] = [
-    "gemini-4-argon",
-    "gemini-3.8-flash",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "gpt-oss-120b",
-];
 const CLAUDE_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"];
 const CODEX_DEFAULT_MODELS: [&str; 5] = [
     "gpt-6.1-terra",
@@ -1223,7 +1219,6 @@ const CODEX_DEFAULT_MODELS: [&str; 5] = [
     "gpt-6-sol",
     "gpt-6-luna",
 ];
-const GROK_DEFAULT_MODELS: [&str; 4] = ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"];
 
 const AGY_LS_SERVICE: &str = "/exa.language_server_pb.LanguageServerService";
 /// Connect and per-read timeout for each language-server call.
@@ -1461,14 +1456,14 @@ fn normalize_agy_base_model_name(raw: &str) -> String {
     if tokens.is_empty() {
         return String::new();
     }
-    for &default_id in &AGY_DEFAULT_MODELS {
+    for default_id in crate::vendors_api::built_in_model_ids(AdapterKind::Antigravity.vendor_id()) {
         let default_tokens: Vec<String> = default_id
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase)
             .collect();
         if tokens == default_tokens {
-            return default_id.to_string();
+            return default_id;
         }
     }
     let slug = raw
@@ -1704,19 +1699,6 @@ fn parse_agy_complete_generator_model(body: &str) -> Option<String> {
     trajectory_model_from_json(&serde_json::from_str::<Value>(body).ok()?)
 }
 
-/// Split a trailing `-low`, `-medium` or `-high` off a model id. An id with no such suffix
-/// is returned whole with no thinking level.
-pub(crate) fn split_agy_thinking_suffix(model_id: &str) -> (String, Option<String>) {
-    for level in ["low", "medium", "high"] {
-        if let Some(base) = model_id.strip_suffix(&format!("-{level}"))
-            && !base.is_empty()
-        {
-            return (base.to_string(), Some(level.to_string()));
-        }
-    }
-    (model_id.to_string(), None)
-}
-
 /// Match `wanted` against `config.models` by `modelId`, `placeholder`, or `label`. When
 /// multiple configured entries with different thinking suffixes share one `MODEL_PLACEHOLDER_*`
 /// or base label without an explicit level in `wanted`, return `(base, None)` rather than
@@ -1827,7 +1809,9 @@ fn offline_agy_model_info() -> SessionModelInfo {
     SessionModelInfo {
         model: None,
         thinking_level: None,
-        available_models: owned_strings(&AGY_DEFAULT_MODELS),
+        available_models: crate::vendors_api::built_in_model_ids(
+            AdapterKind::Antigravity.vendor_id(),
+        ),
         model_is_default: false,
     }
 }
@@ -2595,7 +2579,7 @@ fn grok_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessio
         .map(|cache| grok_visible_models(&cache))
         .unwrap_or_default();
     if available_models.is_empty() {
-        available_models = owned_strings(&GROK_DEFAULT_MODELS);
+        available_models = crate::vendors_api::built_in_model_ids(AdapterKind::Grok.vendor_id());
     }
     let config_model = config_str("default");
     // The config default stands in when summary.json names no model; it is no live report.
@@ -4173,51 +4157,13 @@ fn grok_catalog_windows(tpath: &Path, model_id: &str) -> Option<(Option<u64>, Ve
     grok_catalog_windows_in(grok_dir, model_id)
 }
 
-/// What Grok's `models_cache.json` says about one model id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum GrokCatalogLookup {
-    /// The cache is missing, cannot be parsed, has no `models` table, or the model's entry has
-    /// no `info`.
-    Unreadable,
-    /// The cache was read and has no model with exactly this id.
-    Absent,
-    /// The model's own `context_window` and its sorted, de-duplicated `context_windows`.
-    Found {
-        window: Option<u64>,
-        offered: Vec<u64>,
-    },
-}
-
-/// Look `model_id` up in `<grok_dir>/models_cache.json`. The match is exact: case-sensitive, no
-/// alias.
-pub(crate) fn grok_catalog_lookup_in(grok_dir: &Path, model_id: &str) -> GrokCatalogLookup {
+/// Look `model_id` up in the native catalog using the discovery file reader.
+pub(crate) fn grok_catalog_lookup_in(grok_dir: &Path, model_id: &str) -> ModelContextLookup {
     #[cfg(test)]
     cost_counters::bump(&cost_counters::GROK_CATALOG_READS);
-    let Some(cache) = read_json_file(&grok_dir.join("models_cache.json")) else {
-        return GrokCatalogLookup::Unreadable;
-    };
-    let Some(models) = cache.get("models") else {
-        return GrokCatalogLookup::Unreadable;
-    };
-    let Some(entry) = models.get(model_id) else {
-        return GrokCatalogLookup::Absent;
-    };
-    let Some(info) = entry.get("info") else {
-        return GrokCatalogLookup::Unreadable;
-    };
-    let window = info
-        .get("context_window")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0);
-    let offered = info
-        .get("context_windows")
-        .and_then(Value::as_array)
-        .map(|list| list.iter().filter_map(Value::as_u64).collect())
-        .unwrap_or_default();
-    GrokCatalogLookup::Found {
-        window,
-        offered: normalized_windows(offered),
-    }
+    crate::vendors_api::lookup_model_context(AdapterKind::Grok.vendor_id(), model_id, &|name| {
+        read_capped_string(&grok_dir.join(name), MODEL_FILE_MAX_BYTES)
+    })
 }
 
 /// [`grok_catalog_windows`] for a known Grok data directory (`<home>/.grok`).
@@ -4226,7 +4172,7 @@ pub(crate) fn grok_catalog_windows_in(
     model_id: &str,
 ) -> Option<(Option<u64>, Vec<u64>)> {
     match grok_catalog_lookup_in(grok_dir, model_id) {
-        GrokCatalogLookup::Found { window, offered } => Some((window, offered)),
+        ModelContextLookup::Found { window, offered } => Some((window, offered)),
         _ => None,
     }
 }
@@ -6793,6 +6739,7 @@ pub fn scan_cargo_architecture_conformance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vendors_api::TestCatalogRegistry;
     use tempfile::TempDir;
 
     #[test]
@@ -8753,6 +8700,7 @@ mod tests {
 
     #[test]
     fn agy_user_settings_change_parses_model_selection_and_follows_step_recency() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let change_to_argon_low = "<USER_REQUEST>\nContinue\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Gemini 3.8 Flash (High) to Gemini 4 Argon (Low). No need to comment on this change; just continue fulfilling the user's request.\n</USER_SETTINGS_CHANGE>";
         assert_eq!(
             parse_agy_user_settings_change_model(change_to_argon_low).as_deref(),
@@ -8991,11 +8939,59 @@ mod tests {
     }
 
     #[test]
+    fn agy_offline_models_come_from_the_installed_catalog() {
+        use std::sync::Arc;
+
+        use fl_core::vendor_adapter::{
+            Adapter, AdapterDescriptor, Catalog, CatalogRegistry, ColourToken, VendorCatalog,
+        };
+
+        #[derive(Debug)]
+        struct AgyCatalog;
+
+        impl Adapter for AgyCatalog {
+            fn vendor_id(&self) -> &'static str {
+                "antigravity"
+            }
+        }
+
+        impl Catalog for AgyCatalog {
+            fn descriptor(&self) -> AdapterDescriptor {
+                AdapterDescriptor {
+                    label: "Antigravity fixture".into(),
+                    colour: ColourToken::Violet,
+                }
+            }
+
+            fn built_in(&self) -> VendorCatalog {
+                crate::effort_check::test_catalog(&[("fixture-z", &[]), ("fixture-3.8", &[])])
+            }
+        }
+
+        let mut registry = CatalogRegistry::default();
+        registry.register(Arc::new(AgyCatalog));
+        let _registry = TestCatalogRegistry::install(registry);
+        assert_eq!(
+            offline_agy_model_info().available_models,
+            ["fixture-z", "fixture-3.8"]
+        );
+        assert_eq!(normalize_agy_base_model_name("Fixture 3 8"), "fixture-3.8");
+    }
+
+    #[test]
     fn agy_without_a_reachable_language_server_lists_the_default_models() {
+        let _catalog = TestCatalogRegistry::install_defaults();
+        let models = strings(&[
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "gpt-oss-120b",
+        ]);
         let offline = offline_agy_model_info();
         assert_eq!(offline.model, None);
         assert_eq!(offline.thinking_level, None);
-        assert_eq!(offline.available_models, strings(&AGY_DEFAULT_MODELS));
+        assert_eq!(offline.available_models, models);
         // No address, no csrf token, a dead port, and an unusable token all stay offline.
         assert_eq!(agy_live_model_info(None, None, "c1", false), offline);
         assert_eq!(
@@ -9023,7 +9019,7 @@ mod tests {
         assert_eq!(agy.adapter, "antigravity");
         assert_eq!(agy.model, None);
         assert_eq!(agy.thinking_level, None);
-        assert_eq!(agy.available_models, strings(&AGY_DEFAULT_MODELS));
+        assert_eq!(agy.available_models, models);
     }
 
     /// Serve canned Antigravity language-server replies on a loopback port. Records each
@@ -11004,12 +11000,16 @@ mod tests {
 
     #[test]
     fn grok_model_falls_back_when_files_are_missing_or_malformed() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         let missing = grok_model_info(None, Some(home));
         assert_eq!(missing.model, None);
         assert_eq!(missing.thinking_level, None);
-        assert_eq!(missing.available_models, strings(&GROK_DEFAULT_MODELS));
+        assert_eq!(
+            missing.available_models,
+            strings(&["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"])
+        );
 
         let grok = home.join(".grok");
         let session = grok.join("sessions").join("p").join("s1");
@@ -14689,6 +14689,7 @@ mod tests {
 
     #[test]
     fn grok_window_from_signals_or_summary_is_reported_and_lists_the_models_sizes() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let home = TempDir::new().unwrap();
         let chat = grok_session_files(
             home.path(),
@@ -14720,6 +14721,7 @@ mod tests {
 
     #[test]
     fn grok_without_a_reported_window_takes_the_models_cache_as_catalog() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let home = TempDir::new().unwrap();
         let chat = grok_session_files(
             home.path(),
@@ -14752,6 +14754,7 @@ mod tests {
 
     #[test]
     fn grok_with_no_evidence_is_assumed_at_the_registry_default() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let home = TempDir::new().unwrap();
         let signals = || Some(serde_json::json!({"contextTokensUsed": 10}));
         let assumed = SessionContextUsage {
@@ -14893,6 +14896,7 @@ mod tests {
 
     #[test]
     fn grok_without_token_usage_never_reads_the_models_cache() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let home = TempDir::new().unwrap();
         // A cache that is not even JSON: reading it would be visible as a count.
         let chat = grok_session_files(

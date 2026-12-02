@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::lifecycle;
+use crate::vendors_api::TestCatalogRegistry;
 use crate::{HttpRequest, HttpResponse, HubServerConfig, HubState, handle_http_request};
 
 const OWNER: &str = "owner-tok-secret";
@@ -41,6 +42,7 @@ fn send(
     if let Some(body) = body {
         req = req.with_json_body(body);
     }
+    let _catalog = TestCatalogRegistry::install_defaults();
     handle_http_request(state, &req)
 }
 

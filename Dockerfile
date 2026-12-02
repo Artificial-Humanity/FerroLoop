@@ -13,6 +13,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY submodules/FerroHost/Cargo.toml submodules/FerroHost/Cargo.lock ./submodules/FerroHost/
+COPY submodules/FerroHost/adapters ./submodules/FerroHost/adapters
 COPY submodules/FerroHost/build ./submodules/FerroHost/build
 COPY submodules/FerroHost/contracts ./submodules/FerroHost/contracts
 COPY submodules/FerroHost/host ./submodules/FerroHost/host

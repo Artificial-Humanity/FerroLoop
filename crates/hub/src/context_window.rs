@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use fl_core::vendor_adapter::ModelContextLookup;
+
 /// A validated window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedWindow {
@@ -51,7 +53,7 @@ pub(crate) fn validate_default(vendor: &str, tokens: u64) -> Result<(), String> 
 /// is valid). A model that is absent from the cache and a cache that cannot be read are
 /// different refusals.
 fn grok_window(model: Option<&str>, tokens: u64, home: Option<&Path>) -> Result<u64, String> {
-    use crate::discovery::{GrokCatalogLookup, grok_catalog_lookup_in};
+    use crate::discovery::grok_catalog_lookup_in;
     let Some(model) = model else {
         return Err(
             "the offered sizes for grok's default model are not available: name a model"
@@ -61,9 +63,9 @@ fn grok_window(model: Option<&str>, tokens: u64, home: Option<&Path>) -> Result<
     let unavailable = || format!("the offered sizes for {model} are not available");
     let grok_dir = grok_dir(home).ok_or_else(unavailable)?;
     let (window, mut offered) = match grok_catalog_lookup_in(&grok_dir, model) {
-        GrokCatalogLookup::Unreadable => return Err(unavailable()),
-        GrokCatalogLookup::Absent => return Err(format!("{model} is not in Grok's model list")),
-        GrokCatalogLookup::Found { window, offered } => (window, offered),
+        ModelContextLookup::Unreadable => return Err(unavailable()),
+        ModelContextLookup::Absent => return Err(format!("{model} is not in Grok's model list")),
+        ModelContextLookup::Found { window, offered } => (window, offered),
     };
     offered.extend(window);
     offered.sort_unstable();
@@ -256,6 +258,7 @@ pub(crate) fn claude_resume_active_token_cap(window_tokens: u64, ceiling: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vendors_api::TestCatalogRegistry;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -285,7 +288,24 @@ mod tests {
         tokens: u64,
         home: &TempDir,
     ) -> Result<ValidatedWindow, String> {
+        let _catalog = TestCatalogRegistry::install_defaults();
         validate_context_window(vendor, model, tokens, Some(home.path()))
+    }
+
+    #[test]
+    fn grok_validation_requires_the_configured_catalog() {
+        let home = grok_home(Some(cache()));
+        let _defaults = TestCatalogRegistry::install_defaults();
+        let validate =
+            || validate_context_window("grok", Some("grok-x"), 500_000, Some(home.path()));
+        {
+            let _empty = TestCatalogRegistry::install(Default::default());
+            assert_eq!(
+                validate().unwrap_err(),
+                "the offered sizes for grok-x are not available"
+            );
+        }
+        assert_eq!(validate().unwrap().tokens, 500_000);
     }
 
     #[test]
@@ -397,6 +417,7 @@ mod tests {
 
     #[test]
     fn a_stale_default_is_ignored_not_an_error() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let home = grok_home(Some(cache()));
         let defaults =
             BTreeMap::from([("grok".to_string(), 500_000), ("claude".into(), 1_000_000)]);

@@ -12,7 +12,6 @@ mod codex_catalog;
 mod doctor;
 mod grok;
 mod local;
-mod muse;
 mod muse_catalog;
 
 pub use claude::{ClaudeHostAdapter, ClaudePostCompactionContext};
@@ -91,11 +90,11 @@ pub fn default_vendor_host_adapter_registry() -> VendorHostAdapterRegistry {
 /// Compose the version adapters separately from the hosted session operation adapters.
 pub fn default_vendor_version_registry() -> VendorVersionRegistry {
     let mut registry = VendorVersionRegistry::default();
-    registry.register(antigravity::AntigravityVersionAdapter);
+    registry.register(ferrohost_adapter_antigravity::AntigravityVersionAdapter);
     registry.register(claude::ClaudeHostAdapter::new());
     registry.register(codex::CodexHostAdapter::new());
-    registry.register(grok::GrokVersionAdapter);
-    registry.register(muse::MuseVersionAdapter);
+    registry.register(ferrohost_adapter_grok::GrokVersionAdapter);
+    registry.register(ferrohost_adapter_muse::MuseVersionAdapter);
     registry
 }
 
@@ -105,7 +104,7 @@ pub fn default_catalog_registry() -> CatalogRegistry {
     registry.register(Arc::new(antigravity::AntigravityCatalogAdapter));
     registry.register(Arc::new(claude::ClaudeHostAdapter::new()));
     registry.register(Arc::new(codex_catalog::CodexCatalogAdapter));
-    registry.register(Arc::new(grok::GrokCatalogAdapter));
+    registry.register(Arc::new(grok::GrokCatalogAdapter::default()));
     registry.register(Arc::new(local::LocalCatalogAdapter));
     registry.register(Arc::new(muse_catalog::MuseCatalogAdapter));
     registry
