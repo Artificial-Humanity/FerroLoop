@@ -154,7 +154,7 @@ describe("RosterSidebar", () => {
     expect(alphaToggle).toHaveAttribute("title", "Lab / Alpha");
     expect(first.compareDocumentPosition(alphaToggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(labGroup).toContainElement(alphaToggle);
-    expect(toggle("Lab / Alpha / Mobile")).toHaveTextContent("Mobile");
+    expect(within(toggle("Lab / Alpha / Mobile")).getByText("Mobile")).toBeVisible();
 
     fireEvent.click(alphaToggle);
     expect(toggle("Lab")).toHaveAttribute("aria-expanded", "true");
@@ -168,6 +168,78 @@ describe("RosterSidebar", () => {
     expect(toggle("Lab / Alpha")).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(toggle("Lab / Alpha"));
     expect(screen.getByTestId("agent-row-second")).toBeInTheDocument();
+  });
+
+  it("shows the full slash label when the stored direct parent has an unrelated name", () => {
+    render(nestedRoster(
+      [
+        nestedProject("research", "Research"),
+        nestedProject("benchmarks", "Benchmarks", "research"),
+        nestedProject("model-eval", "Research / Model Eval", "benchmarks"),
+      ],
+      [nestedAgent("first", "model-eval")],
+    ));
+
+    const benchmarks = screen.getByTestId("project-group-benchmarks");
+    const toggle = within(benchmarks).getByRole("button", { name: "Research / Model Eval" });
+    expect(within(toggle).getByText("Research / Model Eval")).toBeVisible();
+    expect(toggle).toHaveAttribute("title", "Research / Model Eval");
+  });
+
+  it("matches slash prefixes with trimmed segments and NFC while preserving case", () => {
+    const matching = "Café/Research / Model Eval";
+    const differentCase = "CAFÉ / Research / Planning";
+    render(nestedRoster(
+      [
+        nestedProject("research", "Cafe\u0301 /  Research"),
+        nestedProject("model-eval", matching, "research"),
+        nestedProject("planning", differentCase, "research"),
+      ],
+      [nestedAgent("first", "model-eval"), nestedAgent("second", "planning")],
+    ));
+
+    const toggle = (label: string) => screen.getByRole("button", { name: label });
+    expect(within(toggle(matching)).getByText("Model Eval")).toBeVisible();
+    expect(within(toggle(differentCase)).getByText(differentCase)).toBeVisible();
+  });
+
+  it("nests 32 stored parent links and keeps an over-deep project visible at the root", () => {
+    const projects = Array.from({ length: 34 }, (_, depth) => nestedProject(
+      `tier-${depth}`,
+      depth === 0 ? "Roster" : `Roster / Tier ${depth}`,
+      depth === 0 ? null : `tier-${depth - 1}`,
+    ));
+    render(nestedRoster(projects, [
+      nestedAgent("deep-agent", "tier-32"),
+      nestedAgent("too-deep-agent", "tier-33"),
+    ]));
+
+    const root = screen.getByTestId("project-group-roster");
+    const valid = screen.getByTestId("project-group-roster / tier 32");
+    const overDeep = screen.getByTestId("project-group-roster / tier 33");
+    expect(valid.parentElement?.closest(".fd-roster-project-group")).toBe(
+      screen.getByTestId("project-group-roster / tier 31"),
+    );
+    expect(root).toContainElement(valid);
+    expect(overDeep.parentElement).toBe(root.parentElement);
+    expect(within(valid).getByTestId("agent-row-deep-agent")).toBeVisible();
+    expect(within(overDeep).getByTestId("agent-row-too-deep-agent")).toBeVisible();
+    expect(within(valid).getByRole("button", { name: "Roster / Tier 32" }))
+      .toHaveTextContent("Roster / Tier 32");
+    expect(within(overDeep).getByRole("button", { name: "Roster / Tier 33" }))
+      .toHaveTextContent("Roster / Tier 33");
+
+    const branchToggle = screen.getByRole("button", { name: "Roster / Tier 4" });
+    fireEvent.click(branchToggle);
+    expect(branchToggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("agent-row-deep-agent")).toBeNull();
+    expect(screen.getByTestId("agent-row-too-deep-agent")).toBeVisible();
+    fireEvent.click(branchToggle);
+
+    const search = screen.getByPlaceholderText("Search agents, projects, adapters...");
+    fireEvent.change(search, { target: { value: "tier-32" } });
+    expect(root).toContainElement(screen.getByTestId("agent-row-deep-agent"));
+    expect(screen.queryByTestId("agent-row-too-deep-agent")).toBeNull();
   });
 
   it("rolls unread counts and highest severity up only for hidden groups and counts each persona once", () => {
@@ -193,12 +265,17 @@ describe("RosterSidebar", () => {
     window.localStorage.setItem(PINNED_PROJECTS_STORAGE_KEY, JSON.stringify(["shared research"]));
     window.localStorage.setItem(PINNED_PROJECT_OVERRIDES_KEY, JSON.stringify({ first: true }));
     render(nestedRoster(
-      [nestedProject("first", "Shared Research"), nestedProject("second", "Shared Research")],
+      [
+        nestedProject("first", "Shared Research"),
+        nestedProject("second", "Shared Research"),
+        nestedProject("shared-child", "Shared Research / Child", "shared research"),
+      ],
       [
         nestedAgent("primary-first", "FIRST", ["Shared Research"]),
         nestedAgent("primary-second", "second"),
         nestedAgent("legacy", "Shared Research"),
       ],
+      true,
     ));
 
     const sections = screen.getAllByTestId("project-group-shared research");
@@ -213,6 +290,8 @@ describe("RosterSidebar", () => {
     expect(second).toHaveAttribute("data-pinned", "false");
     const unassigned = screen.getByTestId("project-group-shared research (unassigned)");
     expect(unassigned).toContainElement(legacy);
+    expect(screen.getByTestId("project-group-shared research / child").parentElement)
+      .toBe(unassigned.parentElement);
     expect(unassigned).toHaveAttribute("data-pinned", "false");
     expect(within(unassigned).queryByRole("button", { name: /project settings/i })).toBeNull();
   });
@@ -306,21 +385,24 @@ describe("RosterSidebar", () => {
   it("keeps an empty ancestor for a matching descendant and tolerates old and malformed links", () => {
     const legacy = nestedProject("old-lab", "Lab / Old");
     const stale = nestedProject("missing-area", "Elsewhere / Missing", "departed");
+    const inferred = nestedProject("inferred-area", "Elsewhere / Inferred", "unknown");
     const cyclic = nestedProject("circle", "Circle", "ring");
     const ring = nestedProject("ring", "Ring", "circle");
     render(nestedRoster(
-      [elsewhere, lab, alpha, legacy, stale, cyclic, ring],
-      [nestedAgent("matching-agent", "lab-alpha")],
+      [elsewhere, lab, alpha, legacy, stale, inferred, cyclic, ring],
+      [nestedAgent("matching-agent", "lab-alpha"), nestedAgent("unregistered-agent", "unknown")],
       true,
     ));
     expect(screen.getByTestId("project-group-lab")).toContainElement(
       screen.getByTestId("project-group-lab / alpha"),
     );
-    for (const label of ["Lab / Old", "Elsewhere / Missing", "Circle", "Ring"]) {
+    for (const label of ["Lab / Old", "Elsewhere / Missing", "Elsewhere / Inferred", "Circle", "Ring"]) {
       const toggle = screen.getByRole("button", { name: label });
       expect(toggle).toHaveTextContent(label);
       expect(screen.getByTestId("project-group-lab")).not.toContainElement(toggle);
     }
+    expect(screen.getByTestId("project-group-elsewhere / inferred").parentElement)
+      .toBe(screen.getByTestId("project-group-unknown").parentElement);
     const search = screen.getByPlaceholderText("Search agents, projects, adapters...");
     fireEvent.change(search, { target: { value: "matching-agent" } });
     expect(screen.getByRole("button", { name: "Lab" })).toBeInTheDocument();

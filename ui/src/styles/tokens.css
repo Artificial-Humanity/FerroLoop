@@ -1247,6 +1247,11 @@ button.fd-badge:hover:not(:disabled) {
   min-width: 0;
 }
 
+/* Cap the total indent at three levels to keep room for deep roster rows. */
+.fd-roster-project-children .fd-roster-project-children .fd-roster-project-children .fd-roster-project-children {
+  margin-inline-start: 0;
+}
+
 .fd-roster-project-group .fd-roster-agent-identity .fd-badge {
   min-width: 0;
   overflow-wrap: anywhere;

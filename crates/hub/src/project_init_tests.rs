@@ -3731,6 +3731,66 @@ fn nested_project_routes_agree_and_protect_parent_links() {
 }
 
 #[test]
+fn project_and_roster_reads_follow_stored_parent_links_for_flat_names() {
+    let hub = Hub::new();
+    for (slug, name, path) in [
+        ("training-lab", "Training Lab", hub.work("training-lab")),
+        (
+            "model-registry",
+            "Model Registry",
+            hub.work("model-registry"),
+        ),
+        (
+            "benchmarks",
+            "Benchmark Suite",
+            hub.base.join("external/benchmarks"),
+        ),
+    ] {
+        let created = hub.post(OWNER, &json!({"slug": slug, "name": name, "path": path}));
+        assert_eq!(created.status, 201, "{}", text_of(&created));
+    }
+
+    for (area, parent) in [
+        ("model-registry", "training-lab"),
+        ("benchmarks", "model-registry"),
+    ] {
+        let linked = hub.send(
+            "POST",
+            crate::director_api::PARENT,
+            Some(OWNER),
+            Some(&json!({"area": area, "parent": parent, "raise_format": true})),
+        );
+        assert_eq!(linked.status, 200, "{}", text_of(&linked));
+    }
+
+    let roster = hub.get("/api/v1/agents");
+    assert_eq!(roster.status, 200, "{}", text_of(&roster));
+    let roster = body_of(&roster);
+    let areas = roster["areas"].as_array().unwrap();
+    for (slug, parent, ancestors) in [
+        ("training-lab", Value::Null, json!([])),
+        (
+            "model-registry",
+            json!("training-lab"),
+            json!(["training-lab"]),
+        ),
+        (
+            "benchmarks",
+            json!("model-registry"),
+            json!(["training-lab", "model-registry"]),
+        ),
+    ] {
+        let project = hub.entry(slug);
+        assert_eq!(project["slug"], slug);
+        let area = areas.iter().find(|a| a["area_key"] == slug).unwrap();
+        for row in [&project, area] {
+            assert_eq!(row.get("parent"), Some(&parent), "{slug}");
+            assert_eq!(row["ancestors"], ancestors, "{slug}");
+        }
+    }
+}
+
+#[test]
 fn nested_project_creation_preflights_names_and_slug_collisions() {
     let hub = Hub::new();
     let root = hub.work("must-not-exist");
