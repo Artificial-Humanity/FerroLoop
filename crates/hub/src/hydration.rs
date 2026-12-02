@@ -81,15 +81,14 @@ fn anchored_ancestor_dir(path: &Path) -> Option<PathBuf> {
     same_registered_path(path, &canonical).then_some(canonical)
 }
 
+#[cfg(not(windows))]
 fn same_registered_path(path: &Path, canonical: &Path) -> bool {
-    if path == canonical {
-        return true;
-    }
-    #[cfg(windows)]
-    if same_windows_path_spelling(path, canonical) {
-        return true;
-    }
-    false
+    path == canonical
+}
+
+#[cfg(windows)]
+fn same_registered_path(path: &Path, canonical: &Path) -> bool {
+    path == canonical || same_windows_path_spelling(path, canonical)
 }
 
 #[cfg(windows)]
