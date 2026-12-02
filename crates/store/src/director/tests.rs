@@ -9,6 +9,102 @@ use super::*;
 use crate::any::{AnyStore, open_store};
 use crate::{FerroStore, RedbStore};
 
+fn registry_import_area(key: &str, parent: Option<&str>) -> AreaRecord {
+    let mut area = AreaRecord::new(key, None, "test", At::from_unix_millis(1), "seed").unwrap();
+    area.parent = parent.map(str::to_owned);
+    area
+}
+
+fn assert_registry_import_tree_error(
+    areas: Vec<AreaRecord>,
+    setting: &DirectorSetting,
+    expected: &str,
+) {
+    match validate_registry_import_tree(areas, setting).unwrap_err() {
+        StoreError::InvalidState(message) => assert_eq!(message, expected),
+        error => panic!("expected invalid registry tree, got {error}"),
+    }
+}
+
+#[test]
+fn registry_import_tree_accepts_a_valid_final_snapshot() {
+    validate_registry_import_tree(Vec::new(), &DirectorSetting::default()).unwrap();
+    let setting = DirectorSetting {
+        workspace_node: Some("workspace".to_owned()),
+        ..DirectorSetting::default()
+    };
+    validate_registry_import_tree(
+        vec![
+            registry_import_area("child", Some("workspace")),
+            registry_import_area("workspace", None),
+        ],
+        &setting,
+    )
+    .unwrap();
+}
+
+#[test]
+fn registry_import_tree_rejects_dangling_links_and_cycles() {
+    let setting = DirectorSetting::default();
+    assert_registry_import_tree_error(
+        vec![registry_import_area("a", Some("missing"))],
+        &setting,
+        "registry import leaves an area with an unknown parent",
+    );
+    assert_registry_import_tree_error(
+        vec![
+            registry_import_area("a", Some("b")),
+            registry_import_area("b", Some("a")),
+        ],
+        &setting,
+        "registry import leaves an area parent cycle",
+    );
+}
+
+#[test]
+fn registry_import_tree_enforces_the_parent_depth_limit() {
+    use fl_core::authority::MAX_AREA_DEPTH;
+
+    let setting = DirectorSetting::default();
+    let mut areas: Vec<_> = (0..=MAX_AREA_DEPTH)
+        .map(|index| {
+            let parent = index.checked_sub(1).map(|parent| format!("area-{parent}"));
+            registry_import_area(&format!("area-{index}"), parent.as_deref())
+        })
+        .collect();
+    validate_registry_import_tree(areas.clone(), &setting).unwrap();
+    areas.push(registry_import_area(
+        "too-deep",
+        Some(&format!("area-{MAX_AREA_DEPTH}")),
+    ));
+    assert_registry_import_tree_error(
+        areas,
+        &setting,
+        "registry import exceeds the area parent depth limit",
+    );
+}
+
+#[test]
+fn registry_import_tree_requires_a_parentless_workspace() {
+    let setting = DirectorSetting {
+        workspace_node: Some("workspace".to_owned()),
+        ..DirectorSetting::default()
+    };
+    assert_registry_import_tree_error(
+        vec![registry_import_area("other", None)],
+        &setting,
+        "registry import leaves the configured Workspace area missing",
+    );
+    assert_registry_import_tree_error(
+        vec![
+            registry_import_area("workspace", Some("other")),
+            registry_import_area("other", None),
+        ],
+        &setting,
+        "registry import leaves the configured Workspace area with a parent",
+    );
+}
+
 fn for_each_engine(run: impl Fn(&AnyStore)) {
     let dir = TempDir::new().unwrap();
     let redb = RedbStore::open(&dir.path().join("test.redb")).unwrap();
