@@ -3750,6 +3750,167 @@ fn nested_project_routes_agree_and_protect_parent_links() {
 }
 
 #[test]
+fn reparented_project_child_placement_reuses_the_stable_parent_key() {
+    let hub = Hub::new();
+    for (slug, name) in [
+        ("lab", "Lab"),
+        ("kaggle", "Kaggle"),
+        ("kaggle-gemma4", "Gemma4-SWE"),
+    ] {
+        let created = hub.post(
+            OWNER,
+            &json!({"kind": "virtual", "name": name, "slug": slug}),
+        );
+        assert_eq!(created.status, 201, "{}", text_of(&created));
+    }
+    for (area, parent) in [("kaggle", "lab"), ("kaggle-gemma4", "kaggle")] {
+        let linked = hub.send(
+            "POST",
+            crate::director_api::PARENT,
+            Some(OWNER),
+            Some(&json!({"area": area, "parent": parent, "raise_format": true})),
+        );
+        assert_eq!(linked.status, 200, "{}", text_of(&linked));
+    }
+
+    let directory = hub.post(
+        OWNER,
+        &json!({"name": "Lab/Kaggle/Gemma4-SWE/Bench", "path": hub.work("bench")}),
+    );
+    let virtual_child = hub.post(
+        OWNER,
+        &json!({
+            "kind": "virtual", "name": "Lab/Kaggle/Gemma4-SWE/Notes", "create_parent": true,
+        }),
+    );
+    for result in [directory, virtual_child] {
+        assert_eq!(result.status, 201, "{}", text_of(&result));
+        let row = body_of(&result);
+        assert_eq!(row["parent"], "kaggle-gemma4");
+        assert_eq!(row["ancestors"], json!(["lab", "kaggle", "kaggle-gemma4"]));
+    }
+    assert_eq!(hub.entry("kaggle-gemma4")["name"], "Gemma4-SWE");
+    assert!(hub.entry("lab-kaggle-gemma4-swe").is_null());
+    assert!(hub.entry("lab-kaggle").is_null());
+}
+
+#[test]
+fn reparented_project_child_placement_refuses_projected_sibling_ambiguity() {
+    let hub = Hub::new();
+    for (slug, name) in [("lab", "Lab"), ("one", "Démo"), ("two", "De\u{301}mo")] {
+        let created = hub.post(
+            OWNER,
+            &json!({"kind": "virtual", "name": name, "slug": slug}),
+        );
+        assert_eq!(created.status, 201, "{}", text_of(&created));
+        if slug != "lab" {
+            let linked = hub.send(
+                "POST",
+                crate::director_api::PARENT,
+                Some(OWNER),
+                Some(&json!({"area": slug, "parent": "lab", "raise_format": true})),
+            );
+            assert_eq!(linked.status, 200, "{}", text_of(&linked));
+        }
+    }
+    let child = hub.post(
+        OWNER,
+        &json!({"kind": "virtual", "name": "Lab/Démo/Bench", "create_parent": true}),
+    );
+    assert_eq!(child.status, 409, "{}", text_of(&child));
+    assert!(error_of(&child).contains("ambiguous"));
+    assert!(hub.entry("lab-demo").is_null());
+    assert!(hub.entry("lab-demo-bench").is_null());
+}
+
+#[test]
+fn reparented_project_child_placement_uses_the_current_ancestry_for_prefixed_names() {
+    let hub = Hub::new();
+    for (slug, name) in [("old", "Old"), ("new", "New"), ("reparented", "Old/Démo")] {
+        let created = hub.post(
+            OWNER,
+            &json!({"kind": "virtual", "name": name, "slug": slug, "raise_format": true}),
+        );
+        assert_eq!(created.status, 201, "{}", text_of(&created));
+    }
+    assert_eq!(hub.entry("reparented")["parent"], "old");
+    let linked = hub.send(
+        "POST",
+        crate::director_api::PARENT,
+        Some(OWNER),
+        Some(&json!({"area": "reparented", "parent": "new"})),
+    );
+    assert_eq!(linked.status, 200, "{}", text_of(&linked));
+
+    let stale = hub.post(OWNER, &json!({"kind": "virtual", "name": "Old/Démo/Bench"}));
+    assert_eq!(stale.status, 400, "{}", text_of(&stale));
+    assert!(error_of(&stale).contains("does not exist"));
+    assert!(hub.entry("old-demo").is_null());
+
+    let replacement = hub.post(
+        OWNER,
+        &json!({"kind": "virtual", "name": "Old/Démo", "slug": "replacement"}),
+    );
+    assert_eq!(replacement.status, 201, "{}", text_of(&replacement));
+    let old_path = hub.post(
+        OWNER,
+        &json!({"kind": "virtual", "name": "Old/Démo/Bench", "create_parent": true}),
+    );
+    assert_eq!(old_path.status, 201, "{}", text_of(&old_path));
+    assert_eq!(body_of(&old_path)["parent"], "replacement");
+    assert_eq!(
+        body_of(&old_path)["ancestors"],
+        json!(["old", "replacement"])
+    );
+
+    let current = hub.post(
+        OWNER,
+        &json!({"kind": "virtual", "name": "New / De\u{301}mo / Bench"}),
+    );
+    assert_eq!(current.status, 201, "{}", text_of(&current));
+    let row = body_of(&current);
+    assert_eq!(row["parent"], "reparented");
+    assert_eq!(row["ancestors"], json!(["new", "reparented"]));
+    assert_eq!(hub.entry("reparented")["name"], "Old/Démo");
+}
+
+#[test]
+fn reparented_project_child_placement_keeps_legacy_and_dangling_names_reserved() {
+    let hub = Hub::new();
+    let lab = hub.post(OWNER, &json!({"kind": "virtual", "name": "Lab"}));
+    assert_eq!(lab.status, 201, "{}", text_of(&lab));
+    let ws = hub.workspace();
+    for (key, name, parent) in [
+        ("historical", "Lab/Reserved", None),
+        ("dangling", "Orphan", Some("lab-new")),
+    ] {
+        ws.upsert_area(fl_core::agent::AreaRecord {
+            area_key: key.into(),
+            name: name.into(),
+            path: None,
+            parent: parent.map(str::to_string),
+            purpose: "existing".into(),
+            updated_at: fl_exec::stamp::now(),
+            by: "tester".into(),
+        })
+        .unwrap();
+    }
+    drop(ws);
+    for (name, would_create) in [
+        ("Lab/Reserved/Bench", "lab-reserved"),
+        ("Lab/New/Orphan/Bench", "lab-new"),
+    ] {
+        let child = hub.post(
+            OWNER,
+            &json!({"kind": "virtual", "name": name, "create_parent": true, "raise_format": true}),
+        );
+        assert_eq!(child.status, 409, "{}", text_of(&child));
+        assert!(error_of(&child).contains("incompatible parent chain"));
+        assert!(hub.entry(would_create).is_null());
+    }
+}
+
+#[test]
 fn project_and_roster_reads_follow_stored_parent_links_for_flat_names() {
     let hub = Hub::new();
     for (slug, name, path) in [

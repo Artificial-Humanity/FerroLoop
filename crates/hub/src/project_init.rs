@@ -36,7 +36,9 @@ use std::sync::Mutex;
 
 use crate::project_config_lock;
 pub use crate::project_config_lock::ProjectConfigGuard;
-use crate::project_hierarchy::{display_path, matches_display_path, slug_from_project_name};
+use crate::project_hierarchy::{
+    display_path, matches_display_path, placement_parent, slug_from_project_name,
+};
 use crate::project_list::{StoreHint, is_project_slug};
 use fl_core::agent::AreaRecord;
 use fl_core::routing::{Routes, RoutingMap, Tier};
@@ -1299,18 +1301,7 @@ fn plan_placement(
 
     for (split, _) in name.match_indices('/') {
         let prefix = &name[..split];
-        let mut matches = areas
-            .values()
-            .filter(|area| matches_display_path(&area.name, prefix));
-        let key = if let Some(area) = matches.next() {
-            if matches.next().is_some() {
-                return Err(conflict(format!("project parent `{prefix}` is ambiguous")));
-            }
-            if area.parent != parent {
-                return Err(conflict(format!(
-                    "project parent `{prefix}` has an incompatible parent chain"
-                )));
-            }
+        let key = if let Some(area) = placement_parent(areas, parent.as_deref(), prefix)? {
             area.area_key.clone()
         } else {
             if !create_parent {
