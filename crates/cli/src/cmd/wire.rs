@@ -1052,7 +1052,10 @@ fn lock_standalone_route_registration(
 ) -> Result<(std::fs::File, RouteTable, Option<bool>), String> {
     let deadline = Instant::now() + Duration::from_secs(2);
     for _ in 0..8 {
-        let snapshot = explicit.then(|| RouteTable::load(Some(path)));
+        let snapshot = explicit
+            .then(|| RouteTable::load_for_write(Some(path)))
+            .transpose()
+            .map_err(|error| error.to_string())?;
         let incumbent = snapshot.as_ref().and_then(|table| table.get(persona));
         let dead = incumbent.filter(|entry| entry.explicit).and_then(|entry| {
             fl_wire::identity::incumbent_conflict_reason(

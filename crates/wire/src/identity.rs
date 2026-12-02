@@ -1914,8 +1914,9 @@ impl RouteTable {
         }
     }
 
-    /// Read the latest snapshot under the route writer lock. Missing files can start a
-    /// new table, but an existing file must decode in full before a writer can replace it.
+    /// Read a checked writer snapshot. Missing files can start a new table, but an existing
+    /// file must decode in full before a writer can replace it. Re-read under the route
+    /// writer lock before using the snapshot to publish a change.
     pub fn load_for_write(custom_path: Option<&Path>) -> io::Result<Self> {
         #[cfg(test)]
         refuse_default_route_path(custom_path, "load_for_write");

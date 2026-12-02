@@ -1252,6 +1252,35 @@ fn standalone_registration_refuses_a_partially_decodable_route_snapshot() {
     assert!(after.get("separate").is_some());
 }
 
+#[test]
+fn standalone_explicit_registration_finds_a_mixed_case_route_key() {
+    let env = TestEnv::new();
+    let register = |extra: &[&str]| {
+        env.fl()
+            .env("CODEX_THREAD_ID", "ada-thread")
+            .args(["wire", "register", "Ada", "--project", "ferroloop"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    let output = register(&[]);
+    assert!(output.status.success(), "{output:?}");
+    let raw = std::fs::read(&env.routes_file).unwrap();
+    let original: Value = serde_json::from_slice(&raw).unwrap();
+    let entry = &original["entries"]["ada"];
+    assert_eq!(entry["explicit"], true);
+    let legacy = json!({"entries": {"Ada": entry}});
+    std::fs::write(&env.routes_file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+    let output = register(&["--replace"]);
+    assert!(output.status.success(), "{output:?}");
+    let raw = std::fs::read(&env.routes_file).unwrap();
+    let persisted: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(persisted["entries"].as_object().unwrap().len(), 1);
+    assert_eq!(persisted["entries"]["ada"]["route"], entry["route"]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn daemon_rebases_route_changes_after_other_process_publication() {
