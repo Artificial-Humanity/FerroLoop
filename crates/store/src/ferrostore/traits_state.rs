@@ -676,6 +676,16 @@ impl AgentRegistry for FerroStore {
     }
 
     fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError> {
+        self.retire_agent_with_policy(id, at, by, AgentRegistrationPolicy::Trusted)
+    }
+
+    fn retire_agent_with_policy(
+        &self,
+        id: &AgentId,
+        at: At,
+        by: &str,
+        policy: AgentRegistrationPolicy,
+    ) -> Result<AgentRecord, StoreError> {
         let id = id.clone();
         let at = at.clone();
         let by = by.to_string();
@@ -694,6 +704,7 @@ impl AgentRegistry for FerroStore {
             else {
                 return Err(StoreError::NoSuchAgent(resolved.to_string()));
             };
+            policy.check_retirement(&rec)?;
             rec.status = AgentStatus::Retired;
             rec.updated_at = at.clone();
             rec.by = by.trim().to_string();

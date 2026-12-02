@@ -2613,7 +2613,7 @@ impl RemoteControl for MemRemote {
 }
 
 /// How many cases [`agent_registry`] runs. Update deliberately — see [`run_suite`].
-const AGENT_REGISTRY_CASES: usize = 13;
+const AGENT_REGISTRY_CASES: usize = 14;
 /// How many cases [`state_store`] runs. Update deliberately — see [`run_suite`].
 const STATE_STORE_CASES: usize = 11;
 /// How many cases [`message_store`] runs. Update deliberately — see [`run_suite`].
@@ -2631,6 +2631,7 @@ pub fn agent_registry<S: AgentRegistry + Catalog + Handles + StateStore, G>(
         agent_resolves_by_case_insensitive_name_and_numeric_handle::<S>,
         agent_collision_refuses_active_and_retired_without_replace_and_preserves_iri_on_replace::<S>,
         one_lead_per_project_refuses_second_lead_and_retires_previous_on_replace::<S>,
+        member_registry_writes_check_the_current_assignment::<S>,
         reports_to_tracks_active_project_lead_or_owner::<S>,
         registry_event_import_deduplicates_detects_tamper_and_aliases_offline_collision::<S>,
         ordinary_registry_import_protects_supervisors_and_preserves_replay::<S>,
@@ -2949,6 +2950,52 @@ fn agent_collision_refuses_active_and_retired_without_replace_and_preserves_iri_
     assert_eq!(resumed.id, first.id);
     assert_eq!(resumed.status, crate::agent::AgentStatus::Active);
     assert_eq!(resumed.role, crate::agent::AgentRole::Lead);
+}
+
+fn member_registry_writes_check_the_current_assignment<S: AgentRegistry>(s: &S) {
+    use crate::agent::{
+        AgentRegistrationPolicy::MemberOnly, AgentRole, AgentStatus, RegisterAgentArgs,
+    };
+
+    let mut args = RegisterAgentArgs {
+        display_name: "Ferris".into(),
+        email: None,
+        project: "ferroloop".into(),
+        role: AgentRole::Assistant,
+        extra_areas: vec![],
+        create_area: true,
+        replace: false,
+        at: At::from_unix_millis(10),
+        by: "owner".into(),
+    };
+    let member = s
+        .register_agent_with_policy(args.clone(), MemberOnly)
+        .unwrap();
+    args.replace = true;
+    args.role = AgentRole::Director;
+    let promoted = s.register_agent(args.clone()).unwrap();
+    let events = s.registry_events_after(0).unwrap();
+
+    let at = At::from_unix_millis(11);
+    let denied = s.retire_agent_with_policy(&member.id, at.clone(), "owner", MemberOnly);
+    assert!(
+        matches!(denied, Err(StoreError::SupervisorRetirementRequiresOwner)),
+        "{denied:?}"
+    );
+    args.role = AgentRole::Assistant;
+    let denied = s.register_agent_with_policy(args.clone(), MemberOnly);
+    assert!(
+        matches!(denied, Err(StoreError::SupervisorRegistrationRequiresOwner)),
+        "{denied:?}"
+    );
+    assert_eq!(s.get_agent(&member.id).unwrap(), Some(promoted));
+    assert_eq!(s.registry_events_after(0).unwrap(), events);
+
+    s.register_agent(args).unwrap();
+    let retired = s
+        .retire_agent_with_policy(&member.id, at, "member", MemberOnly)
+        .unwrap();
+    assert_eq!(retired.status, AgentStatus::Retired);
 }
 
 fn one_lead_per_project_refuses_second_lead_and_retires_previous_on_replace<S: AgentRegistry>(

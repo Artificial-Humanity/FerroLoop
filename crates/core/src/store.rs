@@ -31,6 +31,10 @@ pub enum StoreError {
         "supervisor registration requires an authenticated Owner; register a member first and use the Hub's Recast action, or have the Owner spin up the seat in the Hub"
     )]
     SupervisorRegistrationRequiresOwner,
+    #[error(
+        "supervisor retirement requires an authenticated Owner; decommission the seat in the Hub"
+    )]
+    SupervisorRetirementRequiresOwner,
     #[error("no such gate: {0}")]
     NoSuchGate(GateId),
     #[error("no such record: {0}")]
@@ -940,6 +944,23 @@ pub trait AgentRegistry {
         }
     }
     fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError>;
+
+    /// Check the policy against the agent's current role in the retirement transaction.
+    fn retire_agent_with_policy(
+        &self,
+        id: &AgentId,
+        at: At,
+        by: &str,
+        policy: AgentRegistrationPolicy,
+    ) -> Result<AgentRecord, StoreError> {
+        match policy {
+            AgentRegistrationPolicy::Trusted => self.retire_agent(id, at, by),
+            AgentRegistrationPolicy::MemberOnly => Err(StoreError::Backend(
+                "store does not support transactional member retirement".into(),
+            )),
+        }
+    }
+
     fn get_agent(&self, id: &AgentId) -> Result<Option<AgentRecord>, StoreError>;
     fn agent_by_name(&self, name_key: &str) -> Result<Option<AgentRecord>, StoreError>;
     fn list_agents(

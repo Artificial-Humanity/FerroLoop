@@ -1359,6 +1359,7 @@ delegate! {
         fn register_agent(&self, args: RegisterAgentArgs) -> Result<AgentRecord, StoreError>;
         fn register_agent_with_policy(&self, args: RegisterAgentArgs, policy: AgentRegistrationPolicy) -> Result<AgentRecord, StoreError>;
         fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError>;
+        fn retire_agent_with_policy(&self, id: &AgentId, at: At, by: &str, policy: AgentRegistrationPolicy) -> Result<AgentRecord, StoreError>;
         fn get_agent(&self, id: &AgentId) -> Result<Option<AgentRecord>, StoreError>;
         fn agent_by_name(&self, name_key: &str) -> Result<Option<AgentRecord>, StoreError>;
         fn list_agents(&self, project: Option<&str>, include_retired: bool) -> Result<Vec<AgentRecord>, StoreError>;

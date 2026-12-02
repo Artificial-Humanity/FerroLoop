@@ -2453,7 +2453,12 @@ pub fn run_agent_msg(env: &StateEnv<'_>, cli: AgentMsgCli) -> Result<i32, (i32, 
             let target = resolve_agent(&store, &name).map_err(|e| (1, e))?;
             let by = target.name_key.clone();
             let retired = store
-                .retire_agent(&target.id, now_at(), &by)
+                .retire_agent_with_policy(
+                    &target.id,
+                    now_at(),
+                    &by,
+                    AgentRegistrationPolicy::MemberOnly,
+                )
                 .map_err(|e| (1, e.to_string()))?;
             sync_store_retired_personas(&store);
             remove_caller_route(env, &by)

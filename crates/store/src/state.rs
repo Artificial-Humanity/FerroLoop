@@ -1037,6 +1037,16 @@ impl AgentRegistry for RedbStore {
     }
 
     fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError> {
+        self.retire_agent_with_policy(id, at, by, AgentRegistrationPolicy::Trusted)
+    }
+
+    fn retire_agent_with_policy(
+        &self,
+        id: &AgentId,
+        at: At,
+        by: &str,
+        policy: AgentRegistrationPolicy,
+    ) -> Result<AgentRecord, StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
         raise_format(&tx, FORMAT_WITH_STATE)?;
         let (resolved_iri, kind) = self.locate_for_write(&tx, id.iri())?;
@@ -1055,6 +1065,7 @@ impl AgentRegistry for RedbStore {
             };
             serde_json::from_str(raw.value()).map_err(decode)?
         };
+        policy.check_retirement(&rec)?;
         rec.status = AgentStatus::Retired;
         rec.updated_at = at.clone();
         rec.by = by.trim().to_string();

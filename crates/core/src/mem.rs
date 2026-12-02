@@ -1393,12 +1393,23 @@ impl AgentRegistry for MemStore {
     }
 
     fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError> {
+        self.retire_agent_with_policy(id, at, by, AgentRegistrationPolicy::Trusted)
+    }
+
+    fn retire_agent_with_policy(
+        &self,
+        id: &AgentId,
+        at: At,
+        by: &str,
+        policy: AgentRegistrationPolicy,
+    ) -> Result<AgentRecord, StoreError> {
         let mut s = self.inner.borrow_mut();
         s.check_kind(id.iri(), Kind::Agent)?;
         let resolved = AgentId(s.resolve(id.iri()));
         let Some(mut rec) = s.agents.get(&resolved).cloned() else {
             return Err(StoreError::NoSuchAgent(resolved.to_string()));
         };
+        policy.check_retirement(&rec)?;
         rec.status = AgentStatus::Retired;
         rec.updated_at = at.clone();
         rec.by = by.trim().to_string();

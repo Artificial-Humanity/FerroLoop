@@ -881,6 +881,61 @@ fn mcp_server_exposes_and_executes_all_ferrowire_tools() {
 }
 
 #[test]
+fn agent_msg_unregister_cannot_retire_a_supervisor_or_remove_its_route() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_core::{AgentRegistry, At};
+    use fl_wire::identity::{RouteTable, VendorRoute};
+
+    let env = TestEnv::new();
+    let store_path = env.data_dir.join("fl/fl.redb");
+    let store = fl_store::open_store(&store_path).unwrap();
+    let agent = store
+        .register_agent(RegisterAgentArgs {
+            display_name: "Ferris".into(),
+            email: None,
+            project: "ferroloop".into(),
+            role: AgentRole::Lead,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: At::from_unix_millis(1),
+            by: "owner".into(),
+        })
+        .unwrap();
+    drop(store);
+    let mut table = RouteTable::default();
+    table.upsert(
+        "ferris",
+        VendorRoute::Webhook {
+            socket_path: env.root.join("absent.sock"),
+        },
+        At::from_unix_millis(1),
+    );
+    table.save(Some(&env.routes_file)).unwrap();
+    let route = std::fs::read(&env.routes_file).unwrap();
+
+    let out = env
+        .cmd_for(&env.symlink_bin("agent-msg"))
+        .env("AGENT_PERSONA", "owner")
+        .args(["unregister", "ferris"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("supervisor retirement requires an authenticated Owner")
+    );
+    assert_eq!(
+        fl_store::open_store(&store_path)
+            .unwrap()
+            .get_agent(&agent.id)
+            .unwrap(),
+        Some(agent)
+    );
+    assert_eq!(std::fs::read(&env.routes_file).unwrap(), route);
+}
+
+#[test]
 fn agent_msg_register_and_unregister_update_the_workspace_registry_from_a_subdirectory() {
     let env = TestEnv::new();
     let agent_msg_bin = env.symlink_bin("agent-msg");

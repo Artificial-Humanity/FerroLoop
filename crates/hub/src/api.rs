@@ -9311,7 +9311,7 @@ fn handle_post_session_decommission(
                     // teardown's own gate first means a refused caller archives nothing. Best effort:
                     // archive_session_artifacts logs and swallows its failures, so the teardown and its
                     // status never depend on it.
-                    if lifecycle::authorize_teardown(&*store, &target, caller).is_ok() {
+                    if lifecycle::authorize_teardown(&*store, env, &target, caller).is_ok() {
                         archive_session_artifacts(
                             state,
                             &target,
@@ -11133,6 +11133,80 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.cwd.as_deref(), umbrella.to_str());
+    }
+
+    #[test]
+    fn supervisor_lifecycle_registry_writes_require_authenticated_owner() {
+        let (_tmp, state) = roles_test_state();
+        fs::create_dir_all(state.config.home_override.as_deref().unwrap()).unwrap();
+        let spin = "/api/v1/sessions/spin-up";
+        let request = |persona| {
+            serde_json::to_vec(&json!({
+                "persona": persona, "project": "ferroloop", "role": "lead", "vendor": "claude"
+            }))
+            .unwrap()
+        };
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            spin,
+            "peer-test-tok",
+            Some(request("ferris")),
+        );
+        assert_eq!(status, 403, "{response}");
+        {
+            let store = state.open_store().unwrap();
+            assert!(store.agent_by_name("ferris").unwrap().is_none());
+            assert!(lifecycle::list_hosted_sessions(&*store).unwrap().is_empty());
+            assert!(store.get_area("ferroloop").unwrap().is_none());
+        }
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            spin,
+            "owner-test-tok",
+            Some(request("ferris")),
+        );
+        assert_eq!(status, 200, "{response}");
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            spin,
+            "owner-test-tok",
+            Some(request("another")),
+        );
+        assert_eq!(status, 409, "{response}");
+
+        let decommission = "/api/v1/sessions/claude%3Aferris/decommission";
+        let teardown = || serde_json::to_vec(&json!({"mode": "teardown"})).unwrap();
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            decommission,
+            "peer-test-tok",
+            Some(teardown()),
+        );
+        assert_eq!(status, 403, "{response}");
+        {
+            let store = state.open_store().unwrap();
+            assert_eq!(
+                store.agent_by_name("ferris").unwrap().unwrap().status,
+                fl_core::agent::AgentStatus::Active
+            );
+            assert_eq!(
+                lifecycle::list_hosted_sessions(&*store).unwrap()[0].status,
+                "running"
+            );
+        }
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            decommission,
+            "owner-test-tok",
+            Some(teardown()),
+        );
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["unregistered"], true);
     }
 
     fn role_body(slug: &str, label: &str, builtin: bool) -> Vec<u8> {

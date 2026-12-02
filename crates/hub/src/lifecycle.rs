@@ -13,7 +13,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fl_core::agent::{
-    AgentRecord, AgentRole, AgentStatus, RegisterAgentArgs, get_role, normalize_role_slug,
+    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs, get_role,
+    normalize_role_slug,
 };
 use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
 use fl_core::state::{
@@ -195,6 +196,8 @@ impl From<StoreError> for LifecycleError {
             StoreError::LeadTaken { .. } | StoreError::AgentCollision { .. } => {
                 Self::Conflict(e.to_string())
             }
+            StoreError::SupervisorRegistrationRequiresOwner
+            | StoreError::SupervisorRetirementRequiresOwner => Self::Forbidden(e.to_string()),
             other => Self::Store(other.to_string()),
         }
     }
@@ -5781,8 +5784,11 @@ fn check_registration<S: AgentRegistry>(
     store: &S,
     v: &ValidSpinUp,
     own: OwnAgent,
+    policy: AgentRegistrationPolicy,
 ) -> Result<Registration, LifecycleError> {
     let role = agent_role_from_label(&v.role);
+    let existing = store.agent_by_name(&v.persona)?;
+    policy.check_registration(&role, existing.is_some(), existing.as_ref())?;
     let project_key = validate_slug(&v.project)
         .map_err(|_| invalid_field("project", "must be a valid area slug"))?;
     // The persona's own record never counts against it, so a sitting Lead may be spun up (or
@@ -5802,7 +5808,7 @@ fn check_registration<S: AgentRegistry>(
     // An existing agent keeps its email and extra areas. Only a retired agent, or an active one
     // with the same project and role (a repeat spin-up), may be registered over: otherwise a
     // spin-up under a resident's persona would re-home or de-role that resident.
-    Ok(match store.agent_by_name(&v.persona)? {
+    Ok(match existing {
         None => Registration {
             email: None,
             extra_areas: Vec::new(),
@@ -5834,25 +5840,29 @@ fn register_spun_up_agent<S: AgentRegistry>(
     store: &S,
     v: &ValidSpinUp,
     by: &str,
+    policy: AgentRegistrationPolicy,
 ) -> Result<AgentRecord, LifecycleError> {
     let Registration {
         email,
         extra_areas,
         replace,
-    } = check_registration(store, v, OwnAgent::AsIs)?;
+    } = check_registration(store, v, OwnAgent::AsIs, policy)?;
     let project_key = validate_slug(&v.project)
         .map_err(|_| invalid_field("project", "must be a valid area slug"))?;
-    Ok(store.register_agent(RegisterAgentArgs {
-        display_name: capitalize(&v.persona),
-        email,
-        project: project_key,
-        role: agent_role_from_label(&v.role),
-        extra_areas,
-        create_area: true,
-        replace,
-        at: stamp::now(),
-        by: by.to_string(),
-    })?)
+    Ok(store.register_agent_with_policy(
+        RegisterAgentArgs {
+            display_name: capitalize(&v.persona),
+            email,
+            project: project_key,
+            role: agent_role_from_label(&v.role),
+            extra_areas,
+            create_area: true,
+            replace,
+            at: stamp::now(),
+            by: by.to_string(),
+        },
+        policy,
+    )?)
 }
 
 /// Longest a `tmux` call may run. Lifecycle calls run while the caller holds the store guard, so
@@ -7326,6 +7336,15 @@ where
         previous.as_ref(),
         OwnerGate::SpinUp,
     )?;
+    let policy = caller.registry_policy();
+    if matches!(policy, AgentRegistrationPolicy::MemberOnly) {
+        let existing = store.agent_by_name(&v.persona)?;
+        policy.check_registration(
+            &agent_role_from_label(&v.role),
+            existing.is_some(),
+            existing.as_ref(),
+        )?;
+    }
     let mut respawn_state = HostedRespawnState::default();
     if let Some(record) = &previous {
         respawn_state = load_hosted_respawn_state_policy(store, &record.session_id, true)?;
@@ -7333,7 +7352,7 @@ where
     let config_home = prepare_vendor_launch(env, &v.vendor, v.hosted, &mut v.cwd)?;
     let auth_target = launch_auth_target(env, &v.vendor, config_home.as_deref(), v.cwd.as_deref());
     if let (LaunchAuth::Observe, Some(target)) = (&launch_auth, auth_target.as_ref()) {
-        check_registration(store, &v, OwnAgent::AsIs)?;
+        check_registration(store, &v, OwnAgent::AsIs, policy)?;
         drop(store_guard);
         let issue = target.probe(env);
         return spin_up_fenced(
@@ -7498,7 +7517,7 @@ where
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
     );
-    register_spun_up_agent(store, &v, by)?;
+    register_spun_up_agent(store, &v, by, policy)?;
 
     let now = now_ms();
     let mut record = HostedSessionRecord {
@@ -8142,14 +8161,14 @@ fn has_live_route(env: &LifecycleEnv<'_>, target: &SessionTarget) -> bool {
     .is_some()
 }
 
-/// Whether a decommissioned hosted record may be treated as absent: only for the Owner, and
-/// only when the persona has a live route (issue #485). A Peer keeps the 403/409 it had.
+/// A caller with local runtime management can treat a decommissioned record as absent
+/// when the persona has a live route (issue #485).
 fn may_adopt_over_decommissioned(
     env: &LifecycleEnv<'_>,
     target: &SessionTarget,
     caller: Caller,
 ) -> bool {
-    caller == Caller::Owner
+    caller.can_manage_local_runtime()
         && target.hosted.as_ref().is_some_and(is_decommissioned)
         && has_live_route(env, target)
 }
@@ -8205,13 +8224,7 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     // gate runs before the decommissioned 409 below. A Peer is refused with 403 when the agent
     // is Active and unmanaged (no record, or only a stale decommissioned one), which reveals
     // nothing; the 409 is reached only by the Owner, or by a Peer when no Active agent exists.
-    require_owner_for_unmanaged(
-        store,
-        caller,
-        &target.persona,
-        target.hosted.as_ref(),
-        OwnerGate::Decommission,
-    )?;
+    authorize_teardown(store, env, target, caller)?;
     // A decommissioned record is history: for the Owner, a persona that is live again via a
     // route outside fl-host is adopted as a new hosted record, as when no record exists
     // (issue #485). The 409 stays when there is no live route.
@@ -8268,14 +8281,27 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     })
 }
 
-/// Who asks for a spin-up or teardown. A session with no live hosted record is adopted by a
-/// teardown, which retires whatever agent its id names, and an Active agent with no live hosted
-/// record is adopted by a spin-up, so only the owner may adopt one
-/// (see `require_owner_for_unmanaged`).
+/// Which authority the entry point has established for a lifecycle operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
+    /// The Hub authenticated Owner authority.
     Owner,
     Peer,
+    /// A direct local operation can manage runtime state and write member assignments.
+    Local,
+}
+
+impl Caller {
+    pub(crate) fn registry_policy(self) -> AgentRegistrationPolicy {
+        match self {
+            Self::Owner => AgentRegistrationPolicy::Trusted,
+            Self::Peer | Self::Local => AgentRegistrationPolicy::MemberOnly,
+        }
+    }
+
+    fn can_manage_local_runtime(self) -> bool {
+        matches!(self, Self::Owner | Self::Local)
+    }
 }
 
 fn is_decommissioned(record: &HostedSessionRecord) -> bool {
@@ -8314,7 +8340,7 @@ fn require_owner_for_unmanaged<S: AgentRegistry>(
     hosted: Option<&HostedSessionRecord>,
     gate: OwnerGate,
 ) -> Result<(), LifecycleError> {
-    if caller == Caller::Owner || hosted.is_some_and(is_live_hosted) {
+    if caller.can_manage_local_runtime() || hosted.is_some_and(is_live_hosted) {
         return Ok(());
     }
     let active = store
@@ -9169,7 +9195,26 @@ fn vendor_route_live_for_record(
 /// The gate `teardown_session` runs before its first effect. A caller that wants to act on a
 /// teardown's behalf (such as archiving the session's artifacts) asks this first, so a refused
 /// teardown never causes a side effect and the decision stays in one place.
-pub fn authorize_teardown<S: AgentRegistry>(
+pub(crate) fn authorize_teardown<S: AgentRegistry + StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    target: &SessionTarget,
+    caller: Caller,
+) -> Result<(), LifecycleError> {
+    authorize_unmanaged_teardown(store, target, caller)?;
+    let policy = caller.registry_policy();
+    if matches!(policy, AgentRegistrationPolicy::MemberOnly)
+        && let Some(agent) = store.agent_by_name(&target.persona)?
+        && agent.status == AgentStatus::Active
+        && let Err(denied) = policy.check_retirement(&agent)
+        && !preflight_teardown_runtime(store, env, target, caller)?.persona_still_running
+    {
+        return Err(denied.into());
+    }
+    Ok(())
+}
+
+fn authorize_unmanaged_teardown<S: AgentRegistry>(
     store: &S,
     target: &SessionTarget,
     caller: Caller,
@@ -9245,7 +9290,7 @@ fn preflight_teardown_runtime<S: AgentRegistry + StateStore>(
                 env.runtime
                     .preflight_stop(env.runtime.unit(target), &runtime_owner_id, true)?;
             }
-        } else if caller == Caller::Owner
+        } else if caller.can_manage_local_runtime()
             && !persona_still_running
             && vendor_has_runtime(&record.vendor)
         {
@@ -9327,7 +9372,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     caller: Caller,
     mut cleanup_queue: impl FnMut(TeardownQueueCleanup<'_>),
 ) -> Result<DecommissionResponse, LifecycleError> {
-    authorize_teardown(store, target, caller)?;
+    authorize_unmanaged_teardown(store, target, caller)?;
     let TeardownRuntimePlan {
         mut record,
         same_vendor_siblings,
@@ -9336,7 +9381,14 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
         shared_runtime,
         persona_still_running,
     } = preflight_teardown_runtime(store, env, target, caller)?;
+    let policy = caller.registry_policy();
     let agent = store.agent_by_name(&target.persona)?;
+    let agent_to_retire = agent
+        .as_ref()
+        .filter(|agent| agent.status == AgentStatus::Active && !persona_still_running);
+    if let Some(agent) = agent_to_retire {
+        policy.check_retirement(agent)?;
+    }
     if shared_runtime {
         // The runtime stays up for the other sessions, so ownership of it moves to them: the
         // last one torn down then stops it.
@@ -9425,7 +9477,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
             None => false,
         }
     } else if env.spawn_runtime
-        && caller == Caller::Owner
+        && caller.can_manage_local_runtime()
         && !shared_runtime
         && !persona_still_running
         && record.tmux_target.is_none()
@@ -9446,7 +9498,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
         // A stale flag is not proof that the native unit is foreign. Require ownership
         // of the recorded target before using the owner cleanup path; this also keeps
         // legacy tmux's unmarked owner-adoption behavior out of this branch.
-        let stopped = caller == Caller::Owner
+        let stopped = caller.can_manage_local_runtime()
             && !shared_runtime
             && !persona_still_running
             && env.runtime.owns(&target, &runtime_owner_id)
@@ -9459,11 +9511,8 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     // Its routes are gone and its runtime may be: the next discovery must scan the host again.
     crate::discovery::invalidate_route_discovery_cache();
 
-    if let Some(agent) = agent
-        && agent.status == AgentStatus::Active
-        && !persona_still_running
-    {
-        store.retire_agent(&agent.id, stamp::now(), by)?;
+    if let Some(agent) = agent_to_retire {
+        store.retire_agent_with_policy(&agent.id, stamp::now(), by, policy)?;
     }
 
     let updated_ms = now_ms();
@@ -9606,7 +9655,7 @@ fn require_restartable_cli_record(record: &HostedSessionRecord) -> Result<(), Li
 }
 
 fn require_manual_restart_authority(caller: Caller, by: &str) -> Result<(), LifecycleError> {
-    if caller != Caller::Owner || by.trim() == AUTO_RESPAWN_ACTOR {
+    if !caller.can_manage_local_runtime() || by.trim() == AUTO_RESPAWN_ACTOR {
         return Err(LifecycleError::Forbidden(
             "saved-record restart requires Owner authority and a manual audit actor".into(),
         ));
@@ -11487,7 +11536,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     caller: Caller,
 ) -> Result<RemodelPlan, LifecycleError> {
     let mode = RemodelMode::parse(req.mode.as_deref())?;
-    authorize_teardown(store, target, caller)?;
+    authorize_teardown(store, env, target, caller)?;
     // Same adoption as Prepare (issue #485): a decommissioned record with a live route is
     // treated as no record for the Owner; without a live route the 409 stays.
     let adopted;
@@ -11595,7 +11644,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     check_api_key(env, &to.vendor)?;
     check_slug_free(store, &format!("{}:{}", to.vendor, to.persona))?;
     check_runtime_cwd(&to)?;
-    check_registration(store, &to, OwnAgent::Retiring)?;
+    check_registration(store, &to, OwnAgent::Retiring, caller.registry_policy())?;
     // The restore puts back what was there: a session with no record was not hosted, and a
     // restore must not turn it into a managed one.
     let restore = if lookup_vendor(&from_vendor).is_some() {
@@ -11631,7 +11680,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     };
     // With no restore, a failed spin-up leaves the persona down; only the Owner may take that
     // risk (the remodel then warns that no restore is possible).
-    if restore.is_none() && caller != Caller::Owner {
+    if restore.is_none() && !caller.can_manage_local_runtime() {
         return Err(LifecycleError::Conflict(format!(
             "`{}` runs on vendor `{from_vendor}`, which spin-up cannot start, so a failed remodel \
              could not be restored; only Owner authority may remodel it",
@@ -12109,8 +12158,8 @@ fn remodel_fenced<S: AgentRegistry + StateStore + Catalog + MessageStore>(
     }
 
     // The persona may now be down and retired: put the old session back. The restore spins up
-    // exactly what the caller was allowed to tear down, nothing the request chose, so it runs
-    // with Owner authority: a half-registered new session must not lock its own restore out.
+    // the old session. Allow recovery of its runtime if the new session registered without
+    // persisting a hosted record. The original caller's registry policy still applies.
     // The key check is skipped (see [`RestoreKeys`]): the restore must not fail on a key that
     // vanished since the session first ran, which would leave the persona down for nothing.
     let restore_env = LifecycleEnv {
@@ -12123,7 +12172,10 @@ fn remodel_fenced<S: AgentRegistry + StateStore + Catalog + MessageStore>(
             &restore_env,
             restore,
             by,
-            Caller::Owner,
+            match caller {
+                Caller::Owner => Caller::Owner,
+                Caller::Local | Caller::Peer => Caller::Local,
+            },
             LaunchAuth::Skip,
         )
         .and_then(|out| require_runtime(env, out))
@@ -16545,6 +16597,99 @@ mod tests {
         assert_eq!(after.email, before.email);
         assert_eq!(after.extra_areas, before.extra_areas);
         assert_eq!(list_hosted_sessions(&store).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn peer_supervisor_spin_up_requires_owner_before_any_writes() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        let request = req("jarvis", "lab-manager", "claude");
+
+        let err = spin_up(&store, &env, &request, "owner", Caller::Peer).unwrap_err();
+        assert_eq!(err.status(), 403, "{err}");
+        assert!(store.agent_by_name("jarvis").unwrap().is_none());
+        assert!(list_hosted_sessions(&store).unwrap().is_empty());
+
+        let out = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+        assert_eq!(out.session_id, "claude:jarvis");
+        let before = store.agent_by_name("jarvis").unwrap().unwrap();
+        assert_eq!(before.role, AgentRole::LabManager);
+        let events = store.registry_events_after(0).unwrap();
+        let err = spin_up(&store, &env, &request, "owner", Caller::Peer).unwrap_err();
+        assert_eq!(err.status(), 403, "{err}");
+
+        let restored = restart_hosted_session(&store, &env, "claude:jarvis", "recovery").unwrap();
+        assert_eq!(restored.record.status, STATUS_RUNNING);
+        assert_eq!(store.agent_by_name("jarvis").unwrap().unwrap(), before);
+        assert_eq!(store.registry_events_after(0).unwrap(), events);
+    }
+
+    #[test]
+    fn peer_supervisor_decommission_requires_owner_before_any_writes() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        spin_up(
+            &store,
+            &env,
+            &req("jarvis", "lab-manager", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let target = SessionTarget::resolve(&store, "claude:jarvis", None).unwrap();
+        let before = store.agent_by_name("jarvis").unwrap().unwrap();
+        let events = store.registry_events_after(0).unwrap();
+
+        let err = prepare_decommission(&store, &env, &target, "owner", Caller::Peer).unwrap_err();
+        assert_eq!(err.status(), 403, "{err}");
+        let err = teardown_session(&store, &env, &target, "owner", Caller::Peer, |_| {
+            panic!("a denied teardown must not clear queued prompts")
+        })
+        .unwrap_err();
+        assert_eq!(err.status(), 403, "{err}");
+        assert_eq!(store.agent_by_name("jarvis").unwrap().unwrap(), before);
+        assert_eq!(store.registry_events_after(0).unwrap(), events);
+        assert_eq!(
+            list_hosted_sessions(&store).unwrap()[0].status,
+            STATUS_RUNNING
+        );
+
+        let out = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
+        assert!(out.unregistered);
+        assert_eq!(
+            store.agent_by_name("jarvis").unwrap().unwrap().status,
+            AgentStatus::Retired
+        );
+    }
+
+    #[test]
+    fn peer_can_teardown_one_supervisor_session_that_keeps_a_running_sibling() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        for vendor in ["claude", "grok"] {
+            spin_up(
+                &store,
+                &env,
+                &req("jarvis", "lab-manager", vendor),
+                "owner",
+                Caller::Owner,
+            )
+            .unwrap();
+        }
+        let target = SessionTarget::resolve(&store, "claude:jarvis", None).unwrap();
+        let before = store.agent_by_name("jarvis").unwrap().unwrap();
+        let events = store.registry_events_after(0).unwrap();
+        let out = teardown_session(&store, &env, &target, "peer", Caller::Peer, |_| {}).unwrap();
+        assert_eq!(out.status, STATUS_DECOMMISSIONED);
+        let sibling = find_hosted_session(&store, &["grok:jarvis"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(sibling.status, STATUS_RUNNING);
+        assert_eq!(store.agent_by_name("jarvis").unwrap().unwrap(), before);
+        assert_eq!(store.registry_events_after(0).unwrap(), events);
     }
 
     #[test]

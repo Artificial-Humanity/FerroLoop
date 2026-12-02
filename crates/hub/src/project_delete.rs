@@ -888,9 +888,11 @@ fn delete_project_fenced<W>(
 where
     W: Deref<Target = AnyStore>,
 {
-    let by = match actor {
-        DeleteActor::Local(by) | DeleteActor::Owner(by) => by,
+    let (by, caller) = match actor {
+        DeleteActor::Local(by) => (by, lifecycle::Caller::Local),
+        DeleteActor::Owner(by) => (by, lifecycle::Caller::Owner),
     };
+    let registry_policy = caller.registry_policy();
     let paths = ctx.paths;
     let slug = checked_slug(slug)?;
     if by.trim().is_empty() {
@@ -992,6 +994,17 @@ where
         .into());
     }
 
+    // Validate every affected assignment before creating a destination or decommissioning
+    // the first seat. The registry also checks each write against the current record.
+    for agent in &agents {
+        if req.reassign_to.is_some() {
+            registry_policy.check_registration(&agent.role, true, Some(agent))
+        } else {
+            registry_policy.check_retirement(agent)
+        }
+        .map_err(|err| failed(err.to_string()))?;
+    }
+
     // The workspace store's own rows for this project (`fl project add`, the Hub's records):
     // they go with it, or the list would keep it. A row that holds data stops the deletion.
     let held_ids: Vec<fl_core::ids::ProjectId> = held
@@ -1064,17 +1077,20 @@ where
         }
         for agent in &agents {
             let (project, extra_areas) = moved(agent, &t.slug, &hit);
-            ws.register_agent(RegisterAgentArgs {
-                display_name: agent.display_name.clone(),
-                email: Some(agent.email.clone()),
-                project,
-                role: agent.role.clone(),
-                extra_areas,
-                create_area: false,
-                replace: true,
-                at: at.clone(),
-                by: by.to_string(),
-            })
+            ws.register_agent_with_policy(
+                RegisterAgentArgs {
+                    display_name: agent.display_name.clone(),
+                    email: Some(agent.email.clone()),
+                    project,
+                    role: agent.role.clone(),
+                    extra_areas,
+                    create_area: false,
+                    replace: true,
+                    at: at.clone(),
+                    by: by.to_string(),
+                },
+                registry_policy,
+            )
             .map_err(|e| {
                 failed(format!(
                     "could not reassign {}: {e} ({} of {} agents were reassigned; the project is \
@@ -1094,7 +1110,7 @@ where
                     ctx.lifecycle,
                     &target,
                     by,
-                    lifecycle::Caller::Owner,
+                    caller,
                     &mut clear_queue,
                 )
             });

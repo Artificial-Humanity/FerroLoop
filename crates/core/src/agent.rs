@@ -291,11 +291,27 @@ impl AgentRegistrationPolicy {
         args: &RegisterAgentArgs,
         existing: Option<&AgentRecord>,
     ) -> Result<(), StoreError> {
+        self.check_registration(&args.role, args.replace, existing)
+    }
+
+    pub fn check_registration(
+        self,
+        role: &AgentRole,
+        replace: bool,
+        existing: Option<&AgentRecord>,
+    ) -> Result<(), StoreError> {
         if matches!(self, Self::MemberOnly)
-            && (args.role.has_review_authority()
-                || (args.replace && existing.is_some_and(|a| a.role.has_review_authority())))
+            && (role.requires_registry_authority()
+                || (replace && existing.is_some_and(|a| a.role.requires_registry_authority())))
         {
             return Err(StoreError::SupervisorRegistrationRequiresOwner);
+        }
+        Ok(())
+    }
+
+    pub fn check_retirement(self, agent: &AgentRecord) -> Result<(), StoreError> {
+        if matches!(self, Self::MemberOnly) && agent.role.requires_registry_authority() {
+            return Err(StoreError::SupervisorRetirementRequiresOwner);
         }
         Ok(())
     }

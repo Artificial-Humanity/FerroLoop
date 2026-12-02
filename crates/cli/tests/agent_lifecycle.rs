@@ -2,7 +2,9 @@
 //! store and route table, with real `tmux` spawning switched off.
 
 use assert_cmd::Command;
+use fl_core::agent::{AgentRole, RegisterAgentArgs};
 use fl_core::at::At;
+use fl_core::store::AgentRegistry;
 use fl_wire::identity::{RouteTable, VendorRoute};
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
@@ -241,15 +243,80 @@ kimi-api, lemonade, muse, ollama, openai-api, openrouter-api, xai-api",
 }
 
 #[test]
-fn spin_up_of_a_second_lead_conflicts_and_changes_nothing() {
+fn direct_spin_up_cannot_make_a_supervisor_even_when_by_says_owner() {
     let env = Env::new();
-    env.spin_up("ferris", "lead", "claude").assert().success();
-    env.spin_up("felix", "lead", "claude")
+    for role in ["lead", "lab-manager", "director"] {
+        env.spin_up("ferris", role, "claude")
+            .assert()
+            .code(1)
+            .stderr(contains(
+                "supervisor registration requires an authenticated Owner",
+            ));
+    }
+    assert!(env.roster(true).is_empty());
+    assert!(env.hosted_records().is_empty());
+}
+
+#[test]
+fn direct_decommission_and_retire_preserve_an_existing_supervisor_and_route() {
+    let env = Env::new();
+    env.spin_up("ferris", "assistant", "claude")
         .assert()
-        .code(2)
-        .stderr(contains("already has an active Lead"));
-    assert_eq!(env.roster(true).len(), 1);
-    assert_eq!(env.hosted_records().len(), 1);
+        .success();
+    let store = fl_store::open_store(&env.store()).unwrap();
+    store
+        .register_agent(RegisterAgentArgs {
+            display_name: "Ferris".into(),
+            email: None,
+            project: "ferroloop".into(),
+            role: AgentRole::Lead,
+            extra_areas: vec![],
+            create_area: false,
+            replace: true,
+            at: At::from_unix_millis(1),
+            by: "owner".into(),
+        })
+        .unwrap();
+    let events = store.registry_events_after(0).unwrap();
+    drop(store);
+    env.write_webhook_route("ferris");
+    let routes = std::fs::read(env.routes()).unwrap();
+
+    for args in [
+        vec!["agent", "retire", "ferris", "--by", "owner"],
+        vec![
+            "agent",
+            "decommission",
+            "claude:ferris",
+            "--mode",
+            "prepare",
+            "--by",
+            "owner",
+        ],
+        vec![
+            "agent",
+            "decommission",
+            "claude:ferris",
+            "--mode",
+            "teardown",
+            "--by",
+            "owner",
+        ],
+    ] {
+        env.fl().args(args).assert().code(1).stderr(contains(
+            "supervisor retirement requires an authenticated Owner",
+        ));
+    }
+    assert_eq!(env.roster(false)[0]["role"], "lead");
+    assert_eq!(env.hosted_records()[0]["status"], "running");
+    assert_eq!(std::fs::read(env.routes()).unwrap(), routes);
+    assert_eq!(
+        fl_store::open_store(&env.store())
+            .unwrap()
+            .registry_events_after(0)
+            .unwrap(),
+        events
+    );
 }
 
 #[test]

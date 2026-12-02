@@ -761,6 +761,52 @@ fn delete_store_and_dir_remove_exactly_those() {
 }
 
 #[test]
+fn local_project_delete_leaves_supervisory_assignments_and_other_agents_untouched() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+
+    let env = Env::new();
+    for name in ["busy", "target"] {
+        env.run_json("create", &[name, "--path", env.dir(name).to_str().unwrap()]);
+    }
+    env.register_agent("ada", "busy");
+    let store_path = env.home.path().join("data/fl/fl.fls");
+    let store = fl_store::FerroStore::open(&store_path).unwrap();
+    store
+        .register_agent(RegisterAgentArgs {
+            display_name: "Ferris".into(),
+            email: None,
+            project: "busy".into(),
+            role: AgentRole::Lead,
+            extra_areas: vec![],
+            create_area: false,
+            replace: false,
+            at: fl_core::At::from_unix_millis(1),
+            by: "owner".into(),
+        })
+        .unwrap();
+    let before = store.list_agents(Some("busy"), true).unwrap();
+    let events = store.registry_events_after(0).unwrap();
+    drop(store);
+    let config = env.config();
+
+    for (options, expected) in [
+        (&["--decommission-agents"][..], "supervisor retirement"),
+        (&["--reassign-to", "target"][..], "supervisor registration"),
+    ] {
+        env.fl(env.work.path())
+            .args(["project", "delete", "busy", "--by", "owner"])
+            .args(options)
+            .assert()
+            .failure()
+            .stderr(contains(expected).and(contains("authenticated Owner")));
+    }
+    let store = fl_store::FerroStore::open(&store_path).unwrap();
+    assert_eq!(store.list_agents(Some("busy"), true).unwrap(), before);
+    assert_eq!(store.registry_events_after(0).unwrap(), events);
+    assert_eq!(env.config(), config);
+}
+
+#[test]
 fn delete_refuses_a_project_with_active_agents_until_they_are_reassigned_or_retired() {
     let env = Env::new();
     for name in ["busy", "target", "third"] {

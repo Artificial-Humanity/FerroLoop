@@ -861,7 +861,12 @@ pub fn run_with_store_file<
         AgentCmd::Retire { agent, by, json } => {
             let target = resolve_agent(store, &agent).map_err(|e| (1, e))?;
             let retired = store
-                .retire_agent(&target.id, now_at(), &by)
+                .retire_agent_with_policy(
+                    &target.id,
+                    now_at(),
+                    &by,
+                    fl_core::agent::AgentRegistrationPolicy::MemberOnly,
+                )
                 .map_err(|e| (1, e.to_string()))?;
             crate::cmd::wire::sync_store_retired_personas(store);
             crate::cmd::wire::evict_persona_route(&retired.name_key);
@@ -908,7 +913,7 @@ pub fn run_with_store_file<
             env.log_hydration_warnings = false;
             let out = env
                 .with_direct_launch_versions(store, ferro_file, |env| {
-                    lifecycle::spin_up(store, env, &req, &by, lifecycle::Caller::Owner)
+                    lifecycle::spin_up(store, env, &req, &by, lifecycle::Caller::Local)
                 })
                 .map_err(lifecycle_failure)?;
             if json {
@@ -942,7 +947,7 @@ pub fn run_with_store_file<
                         env,
                         &session,
                         &by,
-                        lifecycle::Caller::Owner,
+                        lifecycle::Caller::Local,
                     )
                 })
                 .map_err(lifecycle_failure)?;
@@ -986,14 +991,14 @@ pub fn run_with_store_file<
                     &env,
                     &target,
                     &by,
-                    lifecycle::Caller::Owner,
+                    lifecycle::Caller::Local,
                 ),
                 DecommissionMode::Teardown => lifecycle::teardown_session(
                     store,
                     &env,
                     &target,
                     &by,
-                    lifecycle::Caller::Owner,
+                    lifecycle::Caller::Local,
                     |_| {},
                 ),
             }
@@ -1062,7 +1067,7 @@ pub fn run_with_store_file<
                         &target,
                         &req,
                         &by,
-                        lifecycle::Caller::Owner,
+                        lifecycle::Caller::Local,
                         |_| {},
                     )
                 })
