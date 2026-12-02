@@ -1576,6 +1576,14 @@ impl Inner {
                     self.agents.insert(rec.id.clone(), rec.clone());
                 }
                 RegistryEventKind::AreaDelete { area_key } => {
+                    let normalized;
+                    let area_key = if allow_authority {
+                        area_key.as_str()
+                    } else {
+                        normalized = validate_slug(area_key)
+                            .map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                        normalized.as_str()
+                    };
                     if !allow_authority
                         && deferrals.defer_area(
                             &ev.event_id,

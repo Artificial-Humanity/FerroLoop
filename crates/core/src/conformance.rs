@@ -3295,6 +3295,13 @@ fn ordinary_registry_import_preserves_area_authority_and_allows_metadata<
     let delete = |area_key: &str| AreaDelete {
         area_key: area_key.into(),
     };
+    let noncanonical_delete = registry_event(17, delete(" CHILD "));
+    assert_eq!(
+        s.import_ordinary_registry_events(std::slice::from_ref(&noncanonical_delete))
+            .unwrap()
+            .deferred_event_ids,
+        vec![noncanonical_delete.event_id],
+    );
     let deferred = [
         registry_event(2, AreaUpsert(new_link)),
         registry_event(3, AreaUpsert(clear)),
@@ -3319,7 +3326,7 @@ fn ordinary_registry_import_preserves_area_authority_and_allows_metadata<
         registry_event(13, AreaUpsert(workspace_metadata)),
         registry_event(14, AreaUpsert(area("flat"))),
         registry_event(15, AreaUpsert(area("removable"))),
-        registry_event(16, delete("removable")),
+        registry_event(16, delete(" REMOVABLE ")),
     ];
     let cursor = s.registry_events_after(0).unwrap().last().unwrap().0;
     let batch: Vec<_> = accepted[..2]

@@ -881,6 +881,14 @@ impl FerroStore {
                         doc::put_json(txn, AGENTS, rec.id.as_str(), rec)?;
                     }
                     RegistryEventKind::AreaDelete { area_key } => {
+                        let normalized;
+                        let area_key = if legacy {
+                            area_key.as_str()
+                        } else {
+                            normalized = validate_slug(area_key)
+                                .map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                            normalized.as_str()
+                        };
                         if !allow_authority
                             && self.defer_registry_area_in(
                                 txn,
@@ -892,18 +900,10 @@ impl FerroStore {
                         {
                             continue;
                         }
-                        let normalized;
-                        let area_key = if owner.is_some() {
-                            normalized = validate_slug(area_key)
-                                .map_err(|e| StoreError::InvalidState(e.to_string()))?;
-                            if !topology_changed {
-                                topology_changed =
-                                    doc::get_json::<AreaRecord>(txn, AREAS, &normalized)?.is_some();
-                            }
-                            normalized.as_str()
-                        } else {
-                            area_key.as_str()
-                        };
+                        if owner.is_some() && !topology_changed {
+                            topology_changed =
+                                doc::get_json::<AreaRecord>(txn, AREAS, area_key)?.is_some();
+                        }
                         doc::raise_format(txn, FORMAT_WITH_AREA_DELETE)?;
                         txn.delete(AREAS, area_key);
                     }

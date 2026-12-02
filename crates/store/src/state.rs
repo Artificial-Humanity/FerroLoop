@@ -1337,6 +1337,14 @@ impl RedbStore {
                         .map_err(backend)?;
                 }
                 RegistryEventKind::AreaDelete { area_key } => {
+                    let normalized;
+                    let area_key = if legacy {
+                        area_key.as_str()
+                    } else {
+                        normalized = validate_slug(area_key)
+                            .map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                        normalized.as_str()
+                    };
                     if !allow_authority
                         && self.defer_registry_area_in(
                             &tx,
@@ -1348,14 +1356,6 @@ impl RedbStore {
                     {
                         continue;
                     }
-                    let normalized;
-                    let area_key = if owner.is_some() {
-                        normalized = validate_slug(area_key)
-                            .map_err(|e| StoreError::InvalidState(e.to_string()))?;
-                        normalized.as_str()
-                    } else {
-                        area_key.as_str()
-                    };
                     raise_format(&tx, FORMAT_WITH_AREA_DELETE)?;
                     let mut areas = tx.open_table(AREAS).map_err(backend)?;
                     let removed = areas.remove(area_key).map_err(backend)?.is_some();
