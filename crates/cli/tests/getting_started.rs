@@ -144,17 +144,18 @@ fn normalize(line: &str, demo_root: &str) -> String {
     out.trim_end().to_string()
 }
 
-/// Pull the fenced blocks out of the page, and each block into steps.
+/// Track labeled references and unlabeled transcripts, replaying only the transcripts.
 fn parse(doc: &str) -> (Vec<Step>, usize) {
     let mut steps = Vec::new();
     let mut skipped = 0;
-    let mut in_block = false;
+    let mut fence = None;
     let mut block: Vec<&str> = Vec::new();
 
     for line in doc.lines() {
-        if line == "```" {
-            if in_block {
-                if block.first().is_some_and(|l| l.starts_with("$ ")) {
+        match (fence, line.trim_end().strip_prefix("```")) {
+            (None, Some(info)) => fence = Some(info),
+            (Some(info), Some("")) => {
+                if info.is_empty() && block.first().is_some_and(|l| l.starts_with("$ ")) {
                     let text = block.join("\n");
                     if SKIPPED.iter().any(|s| text.contains(s)) {
                         skipped += 1;
@@ -163,12 +164,10 @@ fn parse(doc: &str) -> (Vec<Step>, usize) {
                     }
                 }
                 block.clear();
+                fence = None;
             }
-            in_block = !in_block;
-            continue;
-        }
-        if in_block {
-            block.push(line);
+            (Some(""), _) => block.push(line),
+            _ => {}
         }
     }
     (steps, skipped)
@@ -233,6 +232,44 @@ fn parse_block(lines: &[&str]) -> Vec<Step> {
         i += 1;
     }
     steps
+}
+
+#[test]
+fn parse_preserves_transcripts_between_labeled_fences() {
+    let doc = r#"
+```
+$ first
+first output
+```
+
+```sh
+$ shell example
+```
+
+```
+$ second
+second output
+```
+
+```json
+{ "name": "Kaggle/Pokémon" }
+```
+
+```
+$ third
+third output
+```
+
+```console
+$ git clone https://example.com/example.git
+```
+"#;
+
+    let (steps, skipped) = parse(doc);
+    let commands: Vec<_> = steps.iter().map(|step| step.command.as_str()).collect();
+    assert_eq!(commands, ["first", "second", "third"]);
+    assert_eq!(steps[1].expected, ["second output"]);
+    assert_eq!(skipped, 0);
 }
 
 #[test]

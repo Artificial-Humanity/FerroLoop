@@ -1045,7 +1045,7 @@ FerroWire, FerroTrack and FerroGate. Their submodules are optional. The build us
 implementations in the FerroLoop tree, and the default architecture scan skips these submodules.
 `.gitmodules` lists the HTTPS URLs for all seven repositories.
 
-```
+```console
 $ git clone https://github.com/Artificial-Humanity/FerroLoop.git
 $ cd FerroLoop
 $ git submodule update --init -- submodules/FerroHost
