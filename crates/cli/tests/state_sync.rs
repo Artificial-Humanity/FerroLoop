@@ -1050,26 +1050,42 @@ fn mcp_stdio_round_trip_and_releases_redb_lock_between_calls() {
         );
     }
 
-    let reg_resp = rpc(serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-            "name": "agent_register",
-            "arguments": {
-                "name": "Ferris",
-                "project": "ferroloop",
-                "role": "lead",
-                "create_area": true,
-                "by": "owner"
+    let register = |id, role| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_register",
+                "arguments": {
+                    "name": "Ferris",
+                    "project": "ferroloop",
+                    "role": role,
+                    "create_area": true,
+                    "by": "fixture"
+                }
             }
-        }
-    }));
+        })
+    };
+    let refused = rpc(register(3, "director"));
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(
+        refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("authenticated Owner")
+    );
+
+    // The refusal left the identity available for ordinary member registration.
+    let reg_resp = rpc(register(4, "assistant"));
     assert_eq!(reg_resp["result"]["isError"], false);
+    let registered: Value =
+        serde_json::from_str(reg_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(registered["role"], "assistant");
 
     let mem_resp = rpc(serde_json::json!({
         "jsonrpc": "2.0",
-        "id": 4,
+        "id": 5,
         "method": "tools/call",
         "params": {
             "name": "state_set_memory",
@@ -1096,7 +1112,7 @@ fn mcp_stdio_round_trip_and_releases_redb_lock_between_calls() {
 
     let render_resp = rpc(serde_json::json!({
         "jsonrpc": "2.0",
-        "id": 5,
+        "id": 6,
         "method": "tools/call",
         "params": {
             "name": "state_render",

@@ -6,7 +6,7 @@
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
-use fl_core::agent::{AgentRole, RegisterAgentArgs, reports_to};
+use fl_core::agent::{AgentRegistrationPolicy, AgentRole, RegisterAgentArgs, reports_to};
 use fl_core::at::At;
 use fl_core::code_index::{CodeSearchKind, load_token_gain, scan_code_index};
 use fl_core::ferrostate::create_state_checkpoint;
@@ -606,17 +606,20 @@ fn dispatch_tool(env: &StateEnv<'_>, name: &str, args: &Value) -> Result<String,
 
             let store = env.open_for_scope(Some(&StateScope::Workspace))?;
             let rec = store
-                .register_agent(RegisterAgentArgs {
-                    display_name,
-                    email,
-                    project,
-                    role,
-                    extra_areas,
-                    create_area,
-                    replace,
-                    at: now_at(),
-                    by,
-                })
+                .register_agent_with_policy(
+                    RegisterAgentArgs {
+                        display_name,
+                        email,
+                        project,
+                        role,
+                        extra_areas,
+                        create_area,
+                        replace,
+                        at: now_at(),
+                        by,
+                    },
+                    AgentRegistrationPolicy::MemberOnly,
+                )
                 .map_err(|e| e.to_string())?;
             crate::cmd::wire::sync_store_retired_personas(&store);
             let all_active = store.list_agents(None, false).unwrap_or_default();
@@ -1396,7 +1399,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "agent_register",
-            "description": "Register or resume an agent identity in the workspace state store.",
+            "description": "Register or resume a member identity in the workspace state store. Supervisor registration requires the authenticated Owner.",
             "inputSchema": {
                 "type": "object",
                 "required": ["name", "project", "role", "by"],
