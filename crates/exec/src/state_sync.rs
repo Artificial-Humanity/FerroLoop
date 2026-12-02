@@ -55,6 +55,8 @@ pub struct StateSyncReport {
     pub previous_commit: Option<String>,
     pub committed_oid: Option<String>,
     pub imported_registry_events: usize,
+    /// Remote registry events that need an Owner-designated Git import.
+    pub deferred_registry_events: usize,
     pub imported_revisions: usize,
     pub imported_wire_messages: usize,
     pub imported_wire_receipts: usize,
@@ -202,6 +204,26 @@ fn parse_segment_path(path: &str) -> Option<(String, u32)> {
     Some((hash.to_owned(), n))
 }
 
+/// Decode one format-1 registry event log. The caller verifies the history and the path.
+pub fn decode_registry_jsonl(path: &str, raw: &[u8]) -> Result<Vec<RegistryEvent>, StateSyncError> {
+    let text = std::str::from_utf8(raw).map_err(|error| StateSyncError::CorruptJsonl {
+        path: path.into(),
+        line: 1,
+        reason: error.to_string(),
+    })?;
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(idx, line)| {
+            serde_json::from_str(line).map_err(|error| StateSyncError::CorruptJsonl {
+                path: path.into(),
+                line: idx + 1,
+                reason: error.to_string(),
+            })
+        })
+        .collect()
+}
+
 fn load_snapshot(
     repo_dir: &std::path::Path,
     commit: &str,
@@ -223,45 +245,13 @@ fn load_snapshot(
             }
             "README" => {}
             "areas.jsonl" => {
-                let text =
-                    String::from_utf8(raw.clone()).map_err(|e| StateSyncError::CorruptJsonl {
-                        path: entry.path.clone(),
-                        line: 1,
-                        reason: e.to_string(),
-                    })?;
-                for (idx, line) in text.lines().enumerate() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let ev: RegistryEvent =
-                        serde_json::from_str(line).map_err(|e| StateSyncError::CorruptJsonl {
-                            path: entry.path.clone(),
-                            line: idx + 1,
-                            reason: e.to_string(),
-                        })?;
-                    snap.registry_events.push(ev);
-                }
+                snap.registry_events
+                    .extend(decode_registry_jsonl(&entry.path, &raw)?);
                 snap.areas_events_raw = raw;
             }
             "agents.jsonl" => {
-                let text =
-                    String::from_utf8(raw.clone()).map_err(|e| StateSyncError::CorruptJsonl {
-                        path: entry.path.clone(),
-                        line: 1,
-                        reason: e.to_string(),
-                    })?;
-                for (idx, line) in text.lines().enumerate() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let ev: RegistryEvent =
-                        serde_json::from_str(line).map_err(|e| StateSyncError::CorruptJsonl {
-                            path: entry.path.clone(),
-                            line: idx + 1,
-                            reason: e.to_string(),
-                        })?;
-                    snap.registry_events.push(ev);
-                }
+                snap.registry_events
+                    .extend(decode_registry_jsonl(&entry.path, &raw)?);
                 snap.registry_events_raw = raw;
             }
             other => {
@@ -877,11 +867,13 @@ where
         }
 
         // Step 3: Import unseen remote registry events, state revisions, and wire records.
-        let imported_registry_events = if target.sync_registry {
-            store.import_registry_events(&base_snapshot.registry_events)?;
-            base_snapshot.registry_events.len()
+        let (imported_registry_events, deferred_registry_events) = if target.sync_registry {
+            let admission =
+                store.import_ordinary_registry_events(&base_snapshot.registry_events)?;
+            let deferred = admission.deferred_event_ids.len();
+            (base_snapshot.registry_events.len() - deferred, deferred)
         } else {
-            0
+            (0, 0)
         };
         let mut ordered_remote_revs = topo_sort_revisions(&base_snapshot.revisions);
         if !target.private {
@@ -1133,6 +1125,7 @@ where
                 previous_commit: remote_tip.clone(),
                 committed_oid: remote_tip,
                 imported_registry_events,
+                deferred_registry_events,
                 imported_revisions,
                 imported_wire_messages,
                 imported_wire_receipts,
@@ -1229,6 +1222,7 @@ where
                     previous_commit: remote_tip,
                     committed_oid: Some(commit_oid),
                     imported_registry_events,
+                    deferred_registry_events,
                     imported_revisions,
                     imported_wire_messages,
                     imported_wire_receipts,
@@ -1417,7 +1411,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_core::agent::{AgentRole, AreaRecord, RegisterAgentArgs};
     use fl_core::mem::MemStore;
     use fl_core::state::{
         HOSTED_RESPAWN_STATE_SLUG_PREFIX, HOSTED_VERSION_QUEUE_PREFIX,
@@ -1469,10 +1463,10 @@ mod tests {
 
         store_a
             .register_agent(RegisterAgentArgs {
-                display_name: "Ferris".into(),
+                display_name: "Engineer".into(),
                 email: None,
                 project: "ferroloop".into(),
-                role: AgentRole::Lead,
+                role: AgentRole::Assistant,
                 extra_areas: vec![],
                 create_area: true,
                 replace: false,
@@ -1480,6 +1474,29 @@ mod tests {
                 by: "owner".into(),
             })
             .unwrap();
+        store_a
+            .register_agent(RegisterAgentArgs {
+                display_name: "Ferris".into(),
+                email: None,
+                project: "ferroloop".into(),
+                role: AgentRole::Lead,
+                extra_areas: vec![],
+                create_area: false,
+                replace: false,
+                at: At::from_unix_millis(10),
+                by: "owner".into(),
+            })
+            .unwrap();
+        let mut child = AreaRecord::new(
+            "ferrohost",
+            None,
+            "FerroHost",
+            At::from_unix_millis(10),
+            "owner",
+        )
+        .unwrap();
+        child.parent = Some("ferroloop".into());
+        store_a.upsert_area(child).unwrap();
         let entry = store_a
             .upsert_state(UpsertStateArgs {
                 scope: StateScope::Workspace,
@@ -1510,7 +1527,7 @@ mod tests {
         };
         let rep_a = sync_state(&store_a, &target_a, At::from_unix_millis(12)).unwrap();
         assert_eq!(rep_a.published_revisions, 1);
-        assert_eq!(rep_a.published_registry_events, 2);
+        assert_eq!(rep_a.published_registry_events, 4);
 
         let target_b = StateSyncTarget {
             repo_dir: clone_b,
@@ -1525,12 +1542,22 @@ mod tests {
         let rep_b = sync_state(&store_b, &target_b, At::from_unix_millis(13)).unwrap();
         assert_eq!(rep_b.imported_revisions, 1);
         assert_eq!(rep_b.imported_registry_events, 2);
+        assert_eq!(rep_b.deferred_registry_events, 2);
+        assert_eq!(rep_b.published_registry_events, 0);
         assert_eq!(store_b.get_state(&entry.id).unwrap(), Some(entry));
-        assert!(store_b.agent_by_name("ferris").unwrap().is_some());
+        assert!(store_b.agent_by_name("engineer").unwrap().is_some());
+        assert!(store_b.agent_by_name("ferris").unwrap().is_none());
+        assert!(store_b.get_area("ferrohost").unwrap().is_none());
+        assert_eq!(store_b.registry_events_after(0).unwrap().len(), 2);
+
+        let replay = sync_state(&store_b, &target_b, At::from_unix_millis(14)).unwrap();
+        assert_eq!(replay.deferred_registry_events, 2);
+        assert_eq!(replay.committed_oid, rep_b.committed_oid);
 
         let ver = verify_state(&store_b, &target_b).unwrap();
         assert_eq!(ver.verified_commits, 1);
         assert_eq!(ver.verified_revisions, 1);
+        assert_eq!(ver.verified_registry_events, 4);
     }
 
     #[test]

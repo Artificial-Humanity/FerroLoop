@@ -28,7 +28,10 @@ use fl_core::state::{
     compute_append_merge, compute_last_writer_merge, is_ancestor_in_dag,
     lowest_common_ancestor_in_dag, sorted_parents, validate_slug,
 };
-use fl_core::store::{AgentRegistry, StateStore, StoreError};
+use fl_core::store::{
+    AgentRegistry, RegistryImportDeferrals, RegistryImportReport, StateStore, StoreError,
+    check_state_revision_key, check_state_revision_relocation_source,
+};
 
 fn append_registry_event(txn: &mut super::Txn, ev: &RegistryEvent) -> Result<u64, StoreError> {
     let seq = doc::bump_meta(txn, NEXT_AGENT_EVENT)?;
@@ -65,6 +68,15 @@ fn state_by_key(
     doc::get_json(txn, STATE_ENTRIES, target.as_str())
 }
 
+fn authority_state(
+    txn: &super::Txn,
+    label: &str,
+    slug: &str,
+) -> Result<Option<StateEntry>, StoreError> {
+    let key = state_key(&StateScope::Workspace, StateConcern::Runtime, slug)?;
+    state_by_key(txn, label, &key)
+}
+
 fn load_revisions(
     txn: &super::Txn,
     entry_id: &StateId,
@@ -91,7 +103,7 @@ fn revision_at(txn: &super::Txn, rev_id: &RevisionId) -> Result<StateRevision, S
 fn apply_imported_state_revision(
     txn: &mut super::Txn,
     label: &str,
-    rev: StateRevision,
+    mut rev: StateRevision,
     merge_at: At,
 ) -> Result<(), StoreError> {
     rev.payload
@@ -121,6 +133,19 @@ fn apply_imported_state_revision(
         }
     }
 
+    let resolved_entry_id = StateId(doc::resolve_if_kind(
+        txn,
+        label,
+        rev.entry_id.iri(),
+        Kind::State,
+    )?);
+    rev.entry_id = resolved_entry_id.clone();
+    let mut existing_entry =
+        doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_entry_id.as_str())?;
+    if let Some(existing) = &existing_entry {
+        check_state_revision_key(&rev, existing)?;
+    }
+
     let scope_wire = rev.scope.as_wire();
     let concern_wire = rev.concern.as_wire();
     let slug = rev.slug.clone();
@@ -129,13 +154,18 @@ fn apply_imported_state_revision(
     if let Some(existing_id_str) = doc::get_json::<String>(txn, STATE_KEYS, &key)? {
         let existing_id = StateId(Iri::parse(&existing_id_str).map_err(decode)?);
         if existing_id != rev.entry_id {
+            let primary = doc::resolve_if_kind(txn, label, existing_id.iri(), Kind::State)?;
+            let mut local_entry = check_state_revision_relocation_source(
+                &rev,
+                &existing_id,
+                &primary,
+                doc::get_json(txn, STATE_ENTRIES, existing_id.as_str())?,
+            )?;
             doc::alias_unpublished(txn, Kind::State, existing_id.iri(), rev.entry_id.iri())?;
-            if let Some(mut local_entry) =
-                doc::take_json::<StateEntry>(txn, STATE_ENTRIES, existing_id.as_str())?
-            {
-                local_entry.id = rev.entry_id.clone();
-                doc::put_json(txn, STATE_ENTRIES, rev.entry_id.as_str(), &local_entry)?;
-            }
+            txn.delete(STATE_ENTRIES, existing_id.as_str());
+            local_entry.id = rev.entry_id.clone();
+            doc::put_json(txn, STATE_ENTRIES, rev.entry_id.as_str(), &local_entry)?;
+            existing_entry = Some(local_entry);
             if let Some(mut conflict) =
                 doc::take_json::<StateConflict>(txn, STATE_CONFLICTS, existing_id.as_str())?
             {
@@ -156,25 +186,7 @@ fn apply_imported_state_revision(
         }
     }
 
-    let resolved_entry_id = StateId(doc::resolve_iri(txn, label, rev.entry_id.iri())?);
-    let mut rev = rev;
-    rev.entry_id = resolved_entry_id.clone();
     doc::index_imported(txn, Kind::State, rev.entry_id.iri())?;
-
-    let existing_entry =
-        doc::get_json::<StateEntry>(txn, STATE_ENTRIES, resolved_entry_id.as_str())?;
-    if let Some(ref existing) = existing_entry
-        && (existing.scope != rev.scope
-            || existing.concern != rev.concern
-            || existing.slug != rev.slug)
-    {
-        return Err(StoreError::Tampered {
-            id: resolved_entry_id.0,
-            detail: "revision changed immutable (scope, concern, slug) of existing state entry"
-                .into(),
-        });
-    }
-
     append_state_revision(txn, &rev)?;
 
     let Some(existing) = existing_entry else {
@@ -339,14 +351,16 @@ impl FerroStore {
         by: &str,
     ) -> Result<(DirectorChange, String), DirectorEditError> {
         self.with_write(|txn| {
-            let authority_state = |txn: &super::Txn, slug: &str| {
-                let key = state_key(&StateScope::Workspace, StateConcern::Runtime, slug)?;
-                state_by_key(txn, &self.label, &key)
-            };
             let plan = match edit.plan(
                 at,
                 by,
-                || director_setting_from_entry(authority_state(txn, DIRECTOR_SETTING_SLUG)?),
+                || {
+                    director_setting_from_entry(authority_state(
+                        txn,
+                        &self.label,
+                        DIRECTOR_SETTING_SLUG,
+                    )?)
+                },
                 |key| doc::get_json(txn, AREAS, key),
                 || doc::scan_json(txn, AREAS),
                 || doc::schema_version(txn),
@@ -376,8 +390,9 @@ impl FerroStore {
                     DirectorChange::Parent(area)
                 }
             };
-            let args =
-                authority_audit_args(&plan.audit, at.clone(), |slug| authority_state(txn, slug))?;
+            let args = authority_audit_args(&plan.audit, at.clone(), |slug| {
+                authority_state(txn, &self.label, slug)
+            })?;
             let slug = args.slug.clone();
             self.upsert_state_in(txn, &args, None)?;
             Ok(Ok((change, slug)))
@@ -655,10 +670,96 @@ impl AgentRegistry for FerroStore {
     }
 
     fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError> {
-        let events = events.to_vec();
+        self.import_registry_events_in_transaction(
+            events,
+            crate::owner_registry::RegistryImportMode::Trusted,
+        )
+        .map(|_| ())
+    }
+
+    fn import_ordinary_registry_events(
+        &self,
+        events: &[RegistryEvent],
+    ) -> Result<RegistryImportReport, StoreError> {
+        self.import_registry_events_in_transaction(
+            events,
+            crate::owner_registry::RegistryImportMode::Ordinary,
+        )
+        .map(|(report, _)| report)
+    }
+}
+
+impl FerroStore {
+    pub(crate) fn import_owner_git_registry(
+        &self,
+        import: &crate::OwnerRegistryImport<'_>,
+    ) -> Result<usize, StoreError> {
+        self.import_registry_events_in_transaction(
+            import.events,
+            crate::owner_registry::RegistryImportMode::Owner(import),
+        )
+        .map(|(_, count)| count)
+    }
+
+    fn registry_agent_id_by_name_in(
+        txn: &super::Txn,
+        name: &str,
+    ) -> Result<Option<Iri>, StoreError> {
+        let raw = doc::get_json::<String>(txn, AGENT_BY_NAME, name)?;
+        raw.map(|raw| Iri::parse(&raw).map_err(decode)).transpose()
+    }
+
+    fn defer_registry_area_in(
+        &self,
+        txn: &super::Txn,
+        deferrals: &mut RegistryImportDeferrals<'_>,
+        event_id: &Iri,
+        key: &str,
+        next: Option<&AreaRecord>,
+    ) -> Result<bool, StoreError> {
+        let current: Option<AreaRecord> = doc::get_json(txn, AREAS, key)?;
+        deferrals.defer_area(event_id, key, current.as_ref(), next, || {
+            let setting = director_setting_from_entry(authority_state(
+                txn,
+                &self.label,
+                DIRECTOR_SETTING_SLUG,
+            )?)?;
+            Ok(setting.workspace_node.as_deref() == Some(key)
+                || doc::scan_json::<AreaRecord>(txn, AREAS)?
+                    .iter()
+                    .any(|area| area.parent.as_deref() == Some(key)))
+        })
+    }
+
+    fn import_registry_events_in_transaction(
+        &self,
+        events: &[RegistryEvent],
+        mode: crate::owner_registry::RegistryImportMode<'_>,
+    ) -> Result<(RegistryImportReport, usize), StoreError> {
+        use crate::owner_registry::{
+            FORMAT_CONSENT_REQUIRED, RegistryImportMode, RegistryReplayOrder,
+        };
+
         self.with_write(|txn| {
-            doc::raise_format(txn, FORMAT_WITH_STATE)?;
-            for ev in &events {
+            let allow_authority = mode.allows_authority();
+            let owner = mode.owner();
+            let legacy = matches!(mode, RegistryImportMode::Trusted);
+            if legacy {
+                doc::raise_format(txn, FORMAT_WITH_STATE)?;
+            }
+            let mut accepted = 0;
+            let mut topology_changed = false;
+            let mut replay_order = RegistryReplayOrder::default();
+            let mut deferrals = RegistryImportDeferrals::default();
+            let check_order = |order: &mut RegistryReplayOrder, txn: &super::Txn, ev, known| {
+                order.event(
+                    ev,
+                    known,
+                    |name| Self::registry_agent_id_by_name_in(txn, name),
+                    |id| doc::resolve_iri(txn, &self.label, id),
+                )
+            };
+            for ev in events {
                 if let Some(seq) = doc::get_json::<u64>(txn, AGENT_EVENT_IDS, ev.event_id.as_str())?
                 {
                     let existing =
@@ -670,33 +771,87 @@ impl AgentRegistry for FerroStore {
                             detail: "registry event payload differs from stored copy".into(),
                         });
                     }
+                    if owner.is_some() {
+                        check_order(&mut replay_order, txn, ev, true)?;
+                    }
                     continue;
+                }
+                if !allow_authority && deferrals.is_pending_replay(ev)? {
+                    continue;
+                }
+                if owner.is_some() {
+                    check_order(&mut replay_order, txn, ev, false)?;
                 }
                 match &ev.kind {
                     RegistryEventKind::AreaUpsert(area) => {
                         let norm = area
                             .normalized()
                             .map_err(|err| StoreError::InvalidState(err.to_string()))?;
+                        if !allow_authority
+                            && self.defer_registry_area_in(
+                                txn,
+                                &mut deferrals,
+                                &ev.event_id,
+                                &norm.area_key,
+                                Some(&norm),
+                            )?
+                        {
+                            continue;
+                        }
                         if norm.parent.is_some() {
+                            if owner.is_some_and(|import| !import.raise_format)
+                                && doc::schema_version(txn)?
+                                    .is_none_or(|version| version < FORMAT_WITH_AREA_PARENT)
+                            {
+                                return Err(StoreError::InvalidState(
+                                    FORMAT_CONSENT_REQUIRED.into(),
+                                ));
+                            }
                             doc::raise_format(txn, FORMAT_WITH_AREA_PARENT)?;
+                        }
+                        if owner.is_some() && !topology_changed {
+                            let before = doc::get_json::<AreaRecord>(txn, AREAS, &norm.area_key)?;
+                            topology_changed = before.is_none_or(|area| area.parent != norm.parent);
                         }
                         doc::put_json(txn, AREAS, &norm.area_key, &norm)?;
                     }
                     RegistryEventKind::AgentUpsert(rec) => {
-                        if let Some(existing_id_str) =
-                            doc::get_json::<String>(txn, AGENT_BY_NAME, &rec.name_key)?
+                        if !allow_authority
+                            && deferrals.defer_agent_upsert(
+                                &ev.event_id,
+                                rec,
+                                |name| Self::registry_agent_id_by_name_in(txn, name),
+                                |id| doc::resolve_iri(txn, &self.label, id),
+                                |id| {
+                                    Ok(doc::get_json::<AgentRecord>(txn, AGENTS, id.as_str())?
+                                        .is_some_and(|rec| rec.role.requires_registry_authority()))
+                                },
+                            )?
                         {
-                            let existing_id =
-                                AgentId(Iri::parse(&existing_id_str).map_err(decode)?);
-                            if existing_id != rec.id {
-                                doc::alias_unpublished(
+                            continue;
+                        }
+                        if !allow_authority || owner.is_some() {
+                            doc::resolve_if_kind(txn, &self.label, rec.id.iri(), Kind::Agent)?;
+                        }
+                        if let Some(existing_id) =
+                            Self::registry_agent_id_by_name_in(txn, &rec.name_key)?.map(AgentId)
+                            && existing_id != rec.id
+                        {
+                            if !allow_authority || owner.is_some() {
+                                doc::resolve_if_kind(
                                     txn,
-                                    Kind::Agent,
+                                    &self.label,
                                     existing_id.iri(),
-                                    rec.id.iri(),
+                                    Kind::Agent,
                                 )?;
-                                txn.delete(AGENTS, existing_id.as_str());
                             }
+                            doc::alias_unpublished(
+                                txn,
+                                Kind::Agent,
+                                existing_id.iri(),
+                                rec.id.iri(),
+                            )?;
+                            txn.delete(AGENTS, existing_id.as_str());
                         }
                         if rec.role == AgentRole::Lead && rec.status == AgentStatus::Active {
                             let mut to_retire = Vec::new();
@@ -706,6 +861,13 @@ impl AgentRegistry for FerroStore {
                                     && agent.status == AgentStatus::Active
                                     && agent.id != rec.id
                                 {
+                                    if owner.is_some() {
+                                        replay_order.agent(
+                                            &[agent.id.iri()],
+                                            &[&agent.name_key],
+                                            false,
+                                        )?;
+                                    }
                                     let mut other = agent;
                                     other.status = AgentStatus::Retired;
                                     to_retire.push(other);
@@ -720,14 +882,49 @@ impl AgentRegistry for FerroStore {
                         doc::put_json(txn, AGENTS, rec.id.as_str(), rec)?;
                     }
                     RegistryEventKind::AreaDelete { area_key } => {
+                        let normalized;
+                        let area_key = if legacy {
+                            area_key.as_str()
+                        } else {
+                            normalized = validate_slug(&area_key.trim().to_ascii_lowercase())
+                                .map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                            normalized.as_str()
+                        };
+                        if !allow_authority
+                            && self.defer_registry_area_in(
+                                txn,
+                                &mut deferrals,
+                                &ev.event_id,
+                                area_key,
+                                None,
+                            )?
+                        {
+                            continue;
+                        }
+                        if owner.is_some() && !topology_changed {
+                            topology_changed =
+                                doc::get_json::<AreaRecord>(txn, AREAS, area_key)?.is_some();
+                        }
                         doc::raise_format(txn, FORMAT_WITH_AREA_DELETE)?;
                         txn.delete(AREAS, area_key);
                     }
                     RegistryEventKind::AgentRetire { id } => {
+                        if owner.is_some() {
+                            doc::resolve_if_kind(txn, &self.label, id.iri(), Kind::Agent)?;
+                        }
                         let resolved = AgentId(doc::resolve_iri(txn, &self.label, id.iri())?);
-                        if let Some(mut rec) =
-                            doc::get_json::<AgentRecord>(txn, AGENTS, resolved.as_str())?
+                        let current = doc::get_json::<AgentRecord>(txn, AGENTS, resolved.as_str())?;
+                        if !allow_authority
+                            && deferrals.defer_agent_retirement(
+                                &ev.event_id,
+                                id,
+                                &resolved,
+                                current.as_ref(),
+                            )
                         {
+                            continue;
+                        }
+                        if let Some(mut rec) = current {
                             rec.status = AgentStatus::Retired;
                             rec.updated_at = ev.at.clone();
                             rec.by = ev.by.clone();
@@ -735,9 +932,29 @@ impl AgentRegistry for FerroStore {
                         }
                     }
                 }
+                if !legacy && accepted == 0 {
+                    doc::raise_format(txn, FORMAT_WITH_STATE)?;
+                }
                 append_registry_event(txn, ev)?;
+                accepted += 1;
             }
-            Ok(())
+            if let Some(owner) = owner.filter(|_| accepted != 0) {
+                if topology_changed {
+                    let areas = doc::scan_json(txn, AREAS)?;
+                    let setting = director_setting_from_entry(authority_state(
+                        txn,
+                        &self.label,
+                        DIRECTOR_SETTING_SLUG,
+                    )?)?;
+                    crate::director::validate_registry_import_tree(areas, &setting)?;
+                }
+                let audit = owner.audit(accepted);
+                let args = authority_audit_args(&audit, owner.at.clone(), |slug| {
+                    authority_state(txn, &self.label, slug)
+                })?;
+                self.upsert_state_in(txn, &args, None)?;
+            }
+            Ok((deferrals.into_report(), accepted))
         })
     }
 }
@@ -1190,6 +1407,24 @@ impl StateStore for FerroStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_revision_import_rejects_stale_collision_source() {
+        let store = FerroStore::in_memory();
+        fl_core::conformance::state_revision_import_rejects_stale_collision_source(
+            &store,
+            |scope, concern, slug, id| {
+                store
+                    .put_doc_unchecked(
+                        STATE_KEYS,
+                        &doc::triple(&scope.as_wire(), concern.as_wire(), slug),
+                        &serde_json::json!(id.as_str()),
+                        false,
+                    )
+                    .unwrap();
+            },
+        );
+    }
 
     #[test]
     fn conditional_miss_leaves_pre_state_schema_unchanged() {

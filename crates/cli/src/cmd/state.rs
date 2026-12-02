@@ -1581,6 +1581,7 @@ pub fn run(env: &StateEnv<'_>, cmd: StateCmd) -> Result<(), String> {
                     "previous_commit": report.previous_commit,
                     "committed_oid": report.committed_oid,
                     "imported_registry_events": report.imported_registry_events,
+                    "deferred_registry_events": report.deferred_registry_events,
                     "imported_revisions": report.imported_revisions,
                     "imported_wire_messages": report.imported_wire_messages,
                     "imported_wire_receipts": report.imported_wire_receipts,
@@ -1601,6 +1602,12 @@ pub fn run(env: &StateEnv<'_>, cmd: StateCmd) -> Result<(), String> {
                     report.published_wire_messages,
                     report.active_conflicts
                 );
+                if report.deferred_registry_events != 0 {
+                    println!(
+                        "deferred_registry_events={} (requires an Owner-designated Git import)",
+                        report.deferred_registry_events,
+                    );
+                }
             }
             Ok(())
         }

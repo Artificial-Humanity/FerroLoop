@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use fl_core::agent::AreaRecord;
 use fl_core::at::At;
-use fl_core::authority::{AuthorityAudit, DirectorSetting, ParentLinkError, relink_area};
+use fl_core::authority::{
+    AreaTreeError, AuthorityAudit, DirectorSetting, ParentLinkError, parent_chain, relink_area,
+};
 use fl_core::store::StoreError;
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -149,6 +151,42 @@ impl DirectorEdit {
             },
         })
     }
+}
+
+/// Check the final area snapshot before committing an Owner registry import.
+pub(crate) fn validate_registry_import_tree(
+    areas: Vec<AreaRecord>,
+    setting: &DirectorSetting,
+) -> Result<(), StoreError> {
+    let areas: BTreeMap<_, _> = areas
+        .into_iter()
+        .map(|area| (area.area_key.clone(), area))
+        .collect();
+    if let Some(key) = &setting.workspace_node {
+        let workspace = areas.get(key).ok_or_else(|| {
+            StoreError::InvalidState(
+                "registry import leaves the configured Workspace area missing".into(),
+            )
+        })?;
+        if workspace.parent.is_some() {
+            return Err(StoreError::InvalidState(
+                "registry import leaves the configured Workspace area with a parent".into(),
+            ));
+        }
+    }
+    for area in areas.values() {
+        parent_chain(&areas, area).map_err(|error| {
+            let message = match error {
+                AreaTreeError::Cycle(_) => "registry import leaves an area parent cycle",
+                AreaTreeError::UnknownParent { .. } => {
+                    "registry import leaves an area with an unknown parent"
+                }
+                AreaTreeError::TooDeep(_) => "registry import exceeds the area parent depth limit",
+            };
+            StoreError::InvalidState(message.into())
+        })?;
+    }
+    Ok(())
 }
 
 fn encode(value: impl serde::Serialize) -> Result<Value, StoreError> {

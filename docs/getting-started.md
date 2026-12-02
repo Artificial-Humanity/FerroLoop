@@ -1061,3 +1061,46 @@ normalize to `director`. Use `@role:director` to reach directors across the
 workspace, or `@area:<project>/director` to reach directors covering an area,
 including their extra areas. A project's lead remains its first contact; the
 role does not grant additional review authority.
+
+### Restore a registry from an Owner-controlled Git branch
+
+An ordinary `fl state sync` imports registry changes that leave project ancestry
+and supervising roles intact. It reports any deferred registry events and
+preserves the remote log for later replay.
+
+On Linux, an administrator can designate a Git source for the Hub's existing
+workspace store in `/etc/ferroloop/registry-sources.toml`. Keep the catalog and its
+parent directories root-owned and writable only by root. Use a dedicated branch
+whose push and force-push permissions are controlled by the Owner. The Hub uses
+a read-only SSH deploy key and a pinned host key. Supply the canonical store
+file path and a reviewed format-1 commit on the branch's first-parent history.
+Omit the port for SSH's default port 22.
+
+```toml
+[[source]]
+id = "workspace-registry"
+store = "/var/lib/ferroloop/workspace.fls"
+endpoint = "ssh://git@github.com/ORG/REGISTRY.git"
+branch_ref = "refs/heads/owner-registry"
+known_hosts = "/etc/ferroloop/registry-known-hosts"
+deploy_key = "/etc/ferroloop/registry-read-key"
+bootstrap_oid = "0123456789abcdef0123456789abcdef01234567"
+raise_format = false
+```
+
+Provision `/var/lib/ferroloop/registry-sync` as a mode-0700 directory owned by
+the Hub service account beneath root-controlled parents. Keep its files with
+the store when restoring the service. The Hub records the verified tip there
+before applying events so a retry requires the same commit or a first-parent
+descendant. Use `raise_format = true` only after upgrading every `fl` binary that
+opens the store. A parent link can raise the store format.
+
+Authenticate to the Hub as the Owner and send
+`POST /api/v1/registry/git/import` with
+`{"source_id":"workspace-registry"}`. Use the Owner bearer token in the
+`Authorization` header. The response
+identifies the verified tip and counts verified and newly applied events.
+The workspace audit records successful imports that applied events. If local
+event order conflicts with the source, the transaction rolls back. Pause
+imports and let in-flight requests finish before changing a designation or
+rotating its credentials.

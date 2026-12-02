@@ -31,11 +31,11 @@ use fl_core::{
     Decision, DeliveryReceipt, DeliveryStatus, Escalations, Finding, FindingId, Flushed,
     ForeignRecord, GateDef, GateId, GateKind, GateRun, Handles, Iri, Kind, Ledger, LedgerCache,
     Mark, MemoryLifecycle, MessageId, MessageStore, Outbox, Pending, Project, ProjectId, Record,
-    RecordId, RegisterAgentArgs, RegistryEvent, RevisionId, Routes, RoutingMap, Selector,
-    SendWireArgs, State, StateConcern, StateConflict, StateEntry, StateId, StateRevision,
-    StateScope, StateStore, StateSyncCursor, StoreError, ThreadId, Tombstone, Tracker, Transition,
-    UpsertStateArgs, WireFilter, WireImportReport, WireInboxItem, WireMessage, WorkflowDef,
-    WorkflowId, WorkflowRun, WorkflowRunId, WorkflowStore,
+    RecordId, RegisterAgentArgs, RegistryEvent, RegistryImportReport, RevisionId, Routes,
+    RoutingMap, Selector, SendWireArgs, State, StateConcern, StateConflict, StateEntry, StateId,
+    StateRevision, StateScope, StateStore, StateSyncCursor, StoreError, ThreadId, Tombstone,
+    Tracker, Transition, UpsertStateArgs, WireFilter, WireImportReport, WireInboxItem, WireMessage,
+    WorkflowDef, WorkflowId, WorkflowRun, WorkflowRunId, WorkflowStore,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -179,6 +179,25 @@ pub fn open_store_for_scan(path: &Path) -> Result<AnyStore, StoreError> {
 /// Open the store named `path`.
 pub fn open_store_with(path: &Path, options: &StoreOptions) -> Result<AnyStore, StoreError> {
     open_store_sink(path, options, &warn)
+}
+
+/// Open a bound store file directly, without auto-migration or a server lookup.
+pub fn open_store_file(path: &Path, kind: BackendKind) -> Result<AnyStore, StoreError> {
+    if !path.is_file() {
+        return Err(backend("the bound store file is unavailable"));
+    }
+    crate::recovery::admission::check_restore_admission(path)
+        .map_err(|error| backend(error.to_string()))?;
+    match kind {
+        BackendKind::Redb => {
+            Ok(RedbStore::open_with_retries(path, StoreOptions::default().retries)?.into())
+        }
+        BackendKind::Ferro => Ok(AnyStore {
+            backend: Backend::Ferro(Box::new(FerroStore::open_existing(path)?)),
+            label: path.display().to_string(),
+            file: Some(path.to_owned()),
+        }),
+    }
 }
 
 /// [`open_store_with`] with the stderr lines it prints (warnings, the
@@ -1128,6 +1147,23 @@ impl AnyStore {
         }
     }
 
+    /// Apply registry events from a verified Owner Git source and write the
+    /// audit entry in the same store transaction.
+    pub fn import_owner_git_registry(
+        &self,
+        import: &crate::OwnerRegistryImport<'_>,
+    ) -> Result<usize, StoreError> {
+        if self.is_remote() {
+            return Err(backend(
+                "Owner Git registry import requires a bound store file",
+            ));
+        }
+        match &self.backend {
+            Backend::Ferro(s) => s.import_owner_git_registry(import),
+            Backend::Redb(s) => s.import_owner_git_registry(import),
+        }
+    }
+
     /// The format version the store file records.
     pub fn format_version(&self) -> Result<Option<u64>, StoreError> {
         match &self.backend {
@@ -1266,6 +1302,7 @@ delegate! {
         fn list_agents(&self, project: Option<&str>, include_retired: bool) -> Result<Vec<AgentRecord>, StoreError>;
         fn registry_events_after(&self, after_seq: u64) -> Result<Vec<(u64, RegistryEvent)>, StoreError>;
         fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError>;
+        fn import_ordinary_registry_events(&self, events: &[RegistryEvent]) -> Result<RegistryImportReport, StoreError>;
     }
     StateStore {
         fn upsert_state(&self, args: UpsertStateArgs) -> Result<StateEntry, StoreError>;

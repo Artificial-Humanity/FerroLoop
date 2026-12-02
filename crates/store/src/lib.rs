@@ -40,6 +40,7 @@ pub mod health;
 pub mod knowledge;
 pub mod manifest;
 pub mod migrate;
+mod owner_registry;
 pub mod private;
 pub mod recovery;
 pub mod rollup;
@@ -55,8 +56,8 @@ mod manifest_conformance;
 pub use any::{
     AnyStats, AnyStore, BACKEND_ENV, BackendKind, COMPACT_FERRO_ONLY, DEFAULT_BACKEND,
     MigrationLock, StoreOptions, Unmigrated, choose_backend, ferro_stats_at, forget_fallback,
-    is_redb_busy, migrate_locked, open_redb, open_store, open_store_for_scan, open_store_with,
-    physical_path, store_exists, store_identity,
+    is_redb_busy, migrate_locked, open_redb, open_store, open_store_file, open_store_for_scan,
+    open_store_with, physical_path, store_exists, store_identity,
 };
 pub use code_knowledge::{
     CodeSession, CodeSidecar, CodeSidecarCache, DEFAULT_CODE_SYNC_BUDGET, RankedCode, search_code,
@@ -78,6 +79,7 @@ pub use knowledge::{
     default_embedder, rank_bm25, rank_state_entries, rank_state_entries_mode,
     rank_state_entries_read_only, rank_state_entries_with,
 };
+pub use owner_registry::{EVENT_ORDER_CONFLICT, FORMAT_CONSENT_REQUIRED, OwnerRegistryImport};
 pub use rollup::{
     AttemptTotals, GateRunTotals, TotalsSource, attempt_totals, attempt_totals_from_rows,
     gate_run_totals, gate_run_totals_from_rows,
@@ -3793,6 +3795,105 @@ mod tests {
             |path| crate::ferrostore::FerroStore::open(path).unwrap(),
             crate::ferrostore::FerroStore::format_version,
             FORMAT_WITH_WORKFLOW,
+        );
+    }
+
+    fn ordinary_registry_import_preserves_format<
+        S: fl_core::store::AgentRegistry + fl_core::store::StateStore,
+    >(
+        open: impl Fn(&std::path::Path) -> S,
+        format_version: impl Fn(&S) -> Result<Option<u64>, StoreError>,
+    ) {
+        use fl_core::agent::{RegistryEvent, RegistryEventKind};
+        use fl_core::authority::{DirectorSetting, write_director_setting};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace");
+        let at = fl_core::At::from_unix_millis(20);
+        let event = |n, kind| RegistryEvent {
+            event_id: seq_iri(n),
+            at: at.clone(),
+            by: "remote".into(),
+            kind,
+        };
+        let ordinary = event(1000, RegistryEventKind::AreaUpsert(area("parent")));
+        let mut child = area("child");
+        child.parent = Some("parent".into());
+        let held = [
+            event(1001, RegistryEventKind::AreaUpsert(child)),
+            event(
+                1002,
+                RegistryEventKind::AreaDelete {
+                    area_key: "workspace".into(),
+                },
+            ),
+        ];
+        let format = {
+            let store = open(&path);
+            let base_format = format_version(&store).unwrap();
+            assert_eq!(
+                store
+                    .import_ordinary_registry_events(&held[..1])
+                    .unwrap()
+                    .deferred_event_ids
+                    .as_slice(),
+                std::slice::from_ref(&held[0].event_id),
+            );
+            assert_eq!(format_version(&store).unwrap(), base_format);
+            assert!(store.registry_events_after(0).unwrap().is_empty());
+
+            write_director_setting(
+                &store,
+                &DirectorSetting {
+                    workspace_node: Some("workspace".into()),
+                    ..Default::default()
+                },
+                at.clone(),
+                "owner",
+            )
+            .unwrap();
+            let format = format_version(&store).unwrap();
+            let batch = [ordinary.clone(), held[0].clone(), held[1].clone()];
+            assert_eq!(
+                store
+                    .import_ordinary_registry_events(&batch)
+                    .unwrap()
+                    .deferred_event_ids,
+                [held[0].event_id.clone(), held[1].event_id.clone()],
+            );
+            assert_eq!(format_version(&store).unwrap(), format);
+            format
+        };
+
+        let store = open(&path);
+        assert_eq!(format_version(&store).unwrap(), format);
+        assert_eq!(store.registry_events_after(0).unwrap(), vec![(1, ordinary)]);
+        assert_eq!(store.get_area("parent").unwrap(), Some(area("parent")));
+        assert!(store.get_area("child").unwrap().is_none());
+        store.import_registry_events(&held[..1]).unwrap();
+        assert_eq!(
+            format_version(&store).unwrap(),
+            Some(FORMAT_WITH_AREA_PARENT)
+        );
+        assert_eq!(
+            store.registry_events_after(1).unwrap(),
+            vec![(2, held[0].clone())]
+        );
+    }
+
+    #[test]
+    fn ordinary_registry_import_preserves_format_in_redb() {
+        ordinary_registry_import_preserves_format(
+            |path| RedbStore::open(path).unwrap(),
+            RedbStore::format_version,
+        );
+    }
+
+    #[test]
+    fn ordinary_registry_import_preserves_format_in_ferrostore() {
+        ordinary_registry_import_preserves_format(
+            |path| FerroStore::open(path).unwrap(),
+            FerroStore::format_version,
         );
     }
 

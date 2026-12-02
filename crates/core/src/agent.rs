@@ -108,6 +108,18 @@ pub enum AgentRole {
 }
 
 impl AgentRole {
+    /// Supervising roles and their serialized equivalents require authority to import.
+    pub fn requires_registry_authority(&self) -> bool {
+        match self {
+            Self::Director | Self::Lead | Self::LabManager => true,
+            Self::Custom(_) => matches!(
+                Self::from_wire(&self.as_wire()),
+                Ok(Self::Director | Self::Lead | Self::LabManager)
+            ),
+            _ => false,
+        }
+    }
+
     /// Parse a role from its wire form (case-insensitive, trimmed). Legacy
     /// spellings normalize to the built-in variant: `lab-manager`,
     /// underscore forms of the hyphenated roles, `custom:<built-in>`, and

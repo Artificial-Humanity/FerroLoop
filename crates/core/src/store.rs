@@ -21,6 +21,7 @@ use crate::state::{
     StateSyncCursor, UpsertStateArgs,
 };
 use crate::workflow::{WorkflowDef, WorkflowRun};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -750,6 +751,162 @@ impl Handles for KindRouted<'_> {
     }
 }
 
+/// Outcome of an ordinary-only registry import.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RegistryImportReport {
+    /// Event IDs withheld for authority or replay ordering, in input order.
+    pub deferred_event_ids: Vec<Iri>,
+}
+
+/// Identities affected by withheld registry events in one import transaction.
+/// Later events that depend on them must wait so a trusted replay can keep source order.
+#[derive(Default)]
+pub struct RegistryImportDeferrals<'a> {
+    batch_events: BTreeMap<&'a Iri, &'a RegistryEvent>,
+    areas: BTreeSet<String>,
+    agent_ids: BTreeSet<Iri>,
+    agent_names: BTreeSet<String>,
+    report: RegistryImportReport,
+}
+
+impl<'a> RegistryImportDeferrals<'a> {
+    /// Check pending event IDs after checking the accepted log, including IDs still on hold.
+    pub fn is_pending_replay(&mut self, event: &'a RegistryEvent) -> Result<bool, StoreError> {
+        let Some(previous) = self.batch_events.insert(&event.event_id, event) else {
+            return Ok(false);
+        };
+        if previous != event {
+            return Err(StoreError::Tampered {
+                id: event.event_id.clone(),
+                detail: "registry event payload differs from earlier copy in the batch".into(),
+            });
+        }
+        self.report.deferred_event_ids.push(event.event_id.clone());
+        Ok(true)
+    }
+
+    pub fn into_report(self) -> RegistryImportReport {
+        self.report
+    }
+
+    /// `current` and `next` are normalized. Read Workspace and references in the write transaction.
+    pub fn defer_area(
+        &mut self,
+        event_id: &Iri,
+        key: &str,
+        current: Option<&AreaRecord>,
+        next: Option<&AreaRecord>,
+        is_workspace_or_referenced: impl FnOnce() -> Result<bool, StoreError>,
+    ) -> Result<bool, StoreError> {
+        let key = key.trim().to_ascii_lowercase();
+        if !self.areas.contains(&key)
+            && !registry_area_change_requires_authority(current, next, is_workspace_or_referenced)?
+        {
+            return Ok(false);
+        }
+        self.areas.insert(key);
+        let old_parent = current.and_then(|area| area.parent.as_deref());
+        let new_parent = next.and_then(|area| area.parent.as_deref());
+        if old_parent != new_parent {
+            self.areas.extend(
+                [old_parent, new_parent]
+                    .into_iter()
+                    .flatten()
+                    .map(str::to_owned),
+            );
+        }
+        self.report.deferred_event_ids.push(event_id.clone());
+        Ok(true)
+    }
+
+    /// Inspect both ordinary collision endpoints and their current aliases.
+    pub fn defer_agent_upsert(
+        &mut self,
+        event_id: &Iri,
+        record: &AgentRecord,
+        mut id_by_name: impl FnMut(&str) -> Result<Option<Iri>, StoreError>,
+        mut resolve_id: impl FnMut(&Iri) -> Result<Iri, StoreError>,
+        mut is_supervisor: impl FnMut(&Iri) -> Result<bool, StoreError>,
+    ) -> Result<bool, StoreError> {
+        let name = record.name_key.trim().to_ascii_lowercase();
+        let mut ids = BTreeSet::from([record.id.iri().clone()]);
+        ids.extend(id_by_name(&record.name_key)?);
+        if name != record.name_key {
+            ids.extend(id_by_name(&name)?);
+        }
+        let resolved = ids
+            .iter()
+            .map(&mut resolve_id)
+            .collect::<Result<Vec<_>, _>>()?;
+        ids.extend(resolved);
+
+        let mut defer = record.role.requires_registry_authority()
+            || self.agent_names.contains(&name)
+            || ids.iter().any(|id| self.agent_ids.contains(id));
+        if !defer {
+            for id in &ids {
+                if is_supervisor(id)? {
+                    defer = true;
+                    break;
+                }
+            }
+        }
+        if defer {
+            self.agent_names.insert(name);
+            self.agent_ids.extend(ids);
+            self.report.deferred_event_ids.push(event_id.clone());
+        }
+        Ok(defer)
+    }
+
+    pub fn defer_agent_retirement(
+        &mut self,
+        event_id: &Iri,
+        id: &AgentId,
+        resolved: &AgentId,
+        current: Option<&AgentRecord>,
+    ) -> bool {
+        let name = current.map(|record| record.name_key.trim().to_ascii_lowercase());
+        if !current.is_some_and(|record| record.role.requires_registry_authority())
+            && !self.agent_ids.contains(id.iri())
+            && !self.agent_ids.contains(resolved.iri())
+            && !name
+                .as_ref()
+                .is_some_and(|name| self.agent_names.contains(name))
+        {
+            return false;
+        }
+        self.agent_names.extend(name);
+        self.agent_ids
+            .extend([id.iri().clone(), resolved.iri().clone()]);
+        self.report.deferred_event_ids.push(event_id.clone());
+        true
+    }
+}
+
+fn registry_area_change_requires_authority(
+    current: Option<&AreaRecord>,
+    next: Option<&AreaRecord>,
+    is_workspace_or_referenced: impl FnOnce() -> Result<bool, StoreError>,
+) -> Result<bool, StoreError> {
+    let current_parent = current.and_then(|area| area.parent.as_deref());
+    let next_parent = next.and_then(|area| area.parent.as_deref());
+    if current_parent != next_parent {
+        return Ok(true);
+    }
+    if let (Some(current), Some(next)) = (current, next)
+        && current.area_key == next.area_key
+        && current.name == next.name
+        && current.path == next.path
+    {
+        return Ok(false);
+    }
+    if current_parent.is_some() {
+        return Ok(true);
+    }
+    is_workspace_or_referenced()
+}
+
 /// Centralized agent and coverage-area registry (spec §2, identity spec §6a).
 pub trait AgentRegistry {
     fn upsert_area(&self, area: AreaRecord) -> Result<AreaRecord, StoreError>;
@@ -775,9 +932,55 @@ pub trait AgentRegistry {
         &self,
         after_seq: u64,
     ) -> Result<Vec<(u64, RegistryEvent)>, StoreError>;
-    /// Import remote `RegistryEvent`s during `fl state sync`, deduplicating by `event_id`
-    /// with byte-for-byte tamper verification and resolving offline `name_key` collisions.
+    /// Import trusted `RegistryEvent`s, rejecting changed payloads for known event IDs
+    /// and resolving offline `name_key` collisions.
     fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError>;
+
+    /// Import ordinary registry events. Withhold authority changes without logging them as
+    /// accepted. Also withhold later events that depend on them in this batch. Exact replays
+    /// and tamper checks on accepted IDs take precedence.
+    fn import_ordinary_registry_events(
+        &self,
+        _events: &[RegistryEvent],
+    ) -> Result<RegistryImportReport, StoreError> {
+        Err(StoreError::Backend(
+            "this store does not support ordinary-only registry import".into(),
+        ))
+    }
+}
+
+/// Reject changing the key of an existing entry during state revision import.
+pub fn check_state_revision_key(
+    revision: &StateRevision,
+    entry: &StateEntry,
+) -> Result<(), StoreError> {
+    if (&entry.scope, entry.concern, entry.slug.as_str())
+        != (&revision.scope, revision.concern, revision.slug.as_str())
+    {
+        return Err(StoreError::Tampered {
+            id: entry.id.0.clone(),
+            detail: "revision changed immutable (scope, concern, slug) of existing state entry"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+/// A same-key collision may relocate only the live primary row named by the key index.
+pub fn check_state_revision_relocation_source(
+    revision: &StateRevision,
+    indexed_id: &StateId,
+    primary: &Iri,
+    entry: Option<StateEntry>,
+) -> Result<StateEntry, StoreError> {
+    let entry = entry
+        .filter(|entry| &entry.id == indexed_id && indexed_id.iri() == primary)
+        .ok_or_else(|| StoreError::Tampered {
+            id: indexed_id.0.clone(),
+            detail: "state key index does not name its live primary entry".into(),
+        })?;
+    check_state_revision_key(revision, &entry)?;
+    Ok(entry)
 }
 
 /// Durable project/agent memory, handoff snapshots, and workflow runtime state (spec §1, §3).

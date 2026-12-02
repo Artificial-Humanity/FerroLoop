@@ -414,6 +414,9 @@ fn route_http_request(state: &HubState, req: &HttpRequest) -> HttpResponse {
 
     // 4. Authenticate `/api/v1/*`. Owner and peer bearer tokens compare in memory.
     // Session tokens open the store only for that lookup, then the guard drops.
+    if let Some(resp) = crate::owner_git_registry_api::route(state, req) {
+        return resp;
+    }
     let authority = match authenticate_api_request(state, req) {
         Ok(authority) => authority,
         Err(resp) => return resp,

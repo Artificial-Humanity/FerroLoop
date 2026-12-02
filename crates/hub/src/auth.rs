@@ -493,7 +493,7 @@ pub fn extract_session_cookie(cookie_header: &str) -> Option<String> {
 /// Extract bearer token from an `Authorization: Bearer <token>` header.
 pub fn extract_bearer_token(auth_header: &str) -> Option<String> {
     let trimmed = auth_header.trim();
-    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+    if trimmed.get(..7)?.eq_ignore_ascii_case("bearer ") {
         let tok = trimmed[7..].trim();
         if !tok.is_empty() {
             return Some(tok.to_string());
@@ -937,6 +937,28 @@ impl AuthManager {
             }
         }
         revoked.len()
+    }
+
+    /// Check the configured bearer credentials without session or proxy lookup.
+    pub(crate) fn configured_bearer_authority(&self, header: &str) -> Option<HubAuthority> {
+        let token = extract_bearer_token(header)?;
+        if self
+            .owner_token
+            .as_ref()
+            .is_some_and(|owner| constant_time_eq(&token, owner))
+        {
+            return Some(HubAuthority::Owner {
+                login: self.owner_login.clone(),
+            });
+        }
+        if self
+            .peer_token
+            .as_ref()
+            .is_some_and(|peer| constant_time_eq(&token, peer))
+        {
+            return Some(HubAuthority::Peer { agent: None });
+        }
+        None
     }
 
     /// Authenticate an HTTP or WebSocket request following the 5-step priority order in Spec §2.2:

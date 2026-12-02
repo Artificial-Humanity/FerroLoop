@@ -2613,7 +2613,7 @@ impl RemoteControl for MemRemote {
 }
 
 /// How many cases [`agent_registry`] runs. Update deliberately — see [`run_suite`].
-const AGENT_REGISTRY_CASES: usize = 8;
+const AGENT_REGISTRY_CASES: usize = 13;
 /// How many cases [`state_store`] runs. Update deliberately — see [`run_suite`].
 const STATE_STORE_CASES: usize = 11;
 /// How many cases [`message_store`] runs. Update deliberately — see [`run_suite`].
@@ -2621,7 +2621,9 @@ const MESSAGE_STORE_CASES: usize = 11;
 /// How many cases [`workflow_store`] runs. Update deliberately — see [`run_suite`].
 const WORKFLOW_STORE_CASES: usize = 3;
 
-pub fn agent_registry<S: AgentRegistry + Catalog + Handles, G>(make: impl Fn() -> (S, G)) {
+pub fn agent_registry<S: AgentRegistry + Catalog + Handles + StateStore, G>(
+    make: impl Fn() -> (S, G),
+) {
     let cases: &[fn(&S)] = &[
         area_round_trips_and_normalizes_key::<S>,
         area_delete_removes_the_area_logs_one_event_and_is_idempotent::<S>,
@@ -2631,6 +2633,11 @@ pub fn agent_registry<S: AgentRegistry + Catalog + Handles, G>(make: impl Fn() -
         one_lead_per_project_refuses_second_lead_and_retires_previous_on_replace::<S>,
         reports_to_tracks_active_project_lead_or_owner::<S>,
         registry_event_import_deduplicates_detects_tamper_and_aliases_offline_collision::<S>,
+        ordinary_registry_import_protects_supervisors_and_preserves_replay::<S>,
+        ordinary_registry_import_preserves_area_authority_and_allows_metadata::<S>,
+        ordinary_registry_import_refuses_cross_kind_aliases::<S>,
+        ordinary_registry_import_preserves_order_for_trusted_replay::<S>,
+        state_revision_import_preserves_occupied_ids::<S>,
     ];
     run_suite("agent-registry", AGENT_REGISTRY_CASES, cases, make);
 }
@@ -3077,6 +3084,421 @@ fn registry_event_import_deduplicates_detects_tamper_and_aliases_offline_collisi
     let resolved = s.get_agent(&local.id).unwrap().unwrap();
     assert_eq!(resolved.id, remote_id);
     assert_eq!(resolved.display_name, "Ferris Remote");
+}
+
+fn registry_event(n: u64, kind: crate::agent::RegistryEventKind) -> crate::agent::RegistryEvent {
+    crate::agent::RegistryEvent {
+        event_id: seq_iri(9_000_000 + n),
+        at: At::from_unix_millis(20),
+        by: "remote".into(),
+        kind,
+    }
+}
+
+fn ordinary_registry_import_protects_supervisors_and_preserves_replay<S: AgentRegistry>(s: &S) {
+    use crate::agent::{AgentRole, AgentStatus, RegisterAgentArgs, RegistryEventKind::*};
+    use crate::ids::AgentId;
+
+    let lead = s
+        .register_agent(RegisterAgentArgs {
+            display_name: "Ferris".into(),
+            email: None,
+            project: "ferroloop".into(),
+            role: AgentRole::Lead,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: At::from_unix_millis(10),
+            by: "owner".into(),
+        })
+        .unwrap();
+    let mut canonical = lead.clone();
+    canonical.id = AgentId(seq_iri(1000));
+    let replay = registry_event(1, AgentUpsert(canonical.clone()));
+    s.import_registry_events(std::slice::from_ref(&replay))
+        .unwrap();
+    let retired = s
+        .retire_agent(&canonical.id, At::from_unix_millis(11), "owner")
+        .unwrap();
+    let mut member = canonical.clone();
+    member.id = AgentId(seq_iri(1001));
+    member.name_key = "member".into();
+    member.display_name = "Member".into();
+    member.email = "member@artificialhumanity.io".into();
+    member.role = AgentRole::Assistant;
+    let mut member_replacement = member.clone();
+    member_replacement.id = AgentId(seq_iri(1002));
+    let accepted = [
+        registry_event(2, AgentUpsert(member.clone())),
+        registry_event(3, AgentUpsert(member_replacement.clone())),
+        registry_event(
+            4,
+            AgentRetire {
+                id: member.id.clone(),
+            },
+        ),
+    ];
+
+    let promotions = [
+        AgentRole::Director,
+        AgentRole::Lead,
+        AgentRole::LabManager,
+        AgentRole::Custom("director".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, role)| {
+        let mut rec = member.clone();
+        rec.id = AgentId(seq_iri(1100 + i as u64));
+        rec.name_key = format!("promotion-{i}");
+        rec.role = role;
+        if i == 2 {
+            rec.status = AgentStatus::Retired;
+        }
+        registry_event(5 + i as u64, AgentUpsert(rec))
+    });
+    let mut same_name = member.clone();
+    same_name.id = AgentId(seq_iri(1200));
+    same_name.name_key.clone_from(&canonical.name_key);
+    let mut case_variant = same_name.clone();
+    case_variant.id = AgentId(seq_iri(1201));
+    case_variant.name_key.make_ascii_uppercase();
+    let mut same_id = member.clone();
+    same_id.id.clone_from(&canonical.id);
+    same_id.name_key = "overwrite-by-id".into();
+    let mut aliased_id = member.clone();
+    aliased_id.id.clone_from(&lead.id);
+    aliased_id.name_key = "overwrite-by-alias".into();
+    let deferred: Vec<_> = promotions
+        .chain([
+            registry_event(9, AgentUpsert(same_name.clone())),
+            registry_event(10, AgentUpsert(case_variant)),
+            registry_event(11, AgentUpsert(same_id)),
+            registry_event(12, AgentUpsert(aliased_id)),
+            registry_event(
+                13,
+                AgentRetire {
+                    id: lead.id.clone(),
+                },
+            ),
+        ])
+        .collect();
+
+    let log = s.registry_events_after(0).unwrap();
+    let cursor = log.last().unwrap().0;
+    let batch: Vec<_> = std::iter::once(replay.clone())
+        .chain(accepted[..1].iter().cloned())
+        .chain(deferred.iter().cloned())
+        .chain(accepted[1..].iter().cloned())
+        .collect();
+    assert_eq!(
+        s.import_ordinary_registry_events(&batch)
+            .unwrap()
+            .deferred_event_ids,
+        deferred
+            .iter()
+            .map(|ev| ev.event_id.clone())
+            .collect::<Vec<_>>(),
+    );
+    let logged: Vec<_> = s
+        .registry_events_after(cursor)
+        .unwrap()
+        .into_iter()
+        .map(|(_, ev)| ev)
+        .collect();
+    assert_eq!(logged, accepted);
+    assert_eq!(s.get_agent(&lead.id).unwrap(), Some(retired.clone()));
+    assert_eq!(s.agent_by_name("ferris").unwrap(), Some(retired));
+    assert!(matches!(
+        s.get_agent(&same_name.id),
+        Ok(None) | Err(StoreError::NotOwned { .. })
+    ));
+    let saved_member = s.agent_by_name("member").unwrap().unwrap();
+    assert_eq!(saved_member.id, member_replacement.id);
+    assert_eq!(saved_member.status, AgentStatus::Retired);
+
+    let mut tampered = replay;
+    tampered.by = "other".into();
+    let mut earlier = member_replacement;
+    earlier.display_name = "Earlier update".into();
+    let earlier = registry_event(14, AgentUpsert(earlier));
+    assert!(matches!(
+        s.import_ordinary_registry_events(&[earlier, tampered]),
+        Err(StoreError::Tampered { .. })
+    ));
+    assert_eq!(
+        s.registry_events_after(cursor).unwrap().len(),
+        accepted.len()
+    );
+    assert_eq!(s.agent_by_name("member").unwrap(), Some(saved_member));
+    let held = &deferred[0];
+    s.import_registry_events(std::slice::from_ref(held))
+        .unwrap();
+    assert!(s.agent_by_name("promotion-0").unwrap().is_some());
+    assert!(
+        s.import_ordinary_registry_events(std::slice::from_ref(held))
+            .unwrap()
+            .deferred_event_ids
+            .is_empty()
+    );
+}
+
+fn ordinary_registry_import_preserves_area_authority_and_allows_metadata<
+    S: AgentRegistry + StateStore,
+>(
+    s: &S,
+) {
+    use crate::agent::{AreaRecord, RegistryEventKind::*};
+    use crate::authority::{DirectorSetting, write_director_setting};
+
+    let at = At::from_unix_millis(10);
+    let area = |name| AreaRecord::new(name, None, "purpose", at.clone(), "owner").unwrap();
+    write_director_setting(
+        s,
+        &DirectorSetting {
+            workspace_node: Some("workspace".into()),
+            ..Default::default()
+        },
+        at.clone(),
+        "owner",
+    )
+    .unwrap();
+    let workspace_new = registry_event(1, AreaUpsert(area("workspace")));
+    assert_eq!(
+        s.import_ordinary_registry_events(std::slice::from_ref(&workspace_new))
+            .unwrap()
+            .deferred_event_ids
+            .as_slice(),
+        std::slice::from_ref(&workspace_new.event_id),
+    );
+    assert!(s.get_area("workspace").unwrap().is_none());
+    s.import_registry_events(&[workspace_new]).unwrap();
+    let parent = s.upsert_area(area("parent")).unwrap();
+    let mut linked = area("child");
+    linked.parent = Some("parent".into());
+    let linked = s.upsert_area(linked).unwrap();
+    let mut dangling = area("dangling");
+    dangling.parent = Some("missing".into());
+    s.upsert_area(dangling).unwrap();
+
+    let mut new_link = area("new-child");
+    new_link.parent = Some(" PARENT ".into());
+    let mut clear = linked.clone();
+    clear.parent = None;
+    let mut reparent = linked.clone();
+    reparent.parent = Some("workspace".into());
+    let mut rename = linked.clone();
+    rename.name = "new child name".into();
+    let mut redirect = parent.clone();
+    redirect.path = Some("/other-root/parent".into());
+    let mut workspace_redirect = area("workspace");
+    workspace_redirect.name = "different workspace".into();
+    let delete = |area_key: &str| AreaDelete {
+        area_key: area_key.into(),
+    };
+    let noncanonical_delete = registry_event(17, delete(" CHILD "));
+    assert_eq!(
+        s.import_ordinary_registry_events(std::slice::from_ref(&noncanonical_delete))
+            .unwrap()
+            .deferred_event_ids,
+        vec![noncanonical_delete.event_id],
+    );
+    let deferred = [
+        registry_event(2, AreaUpsert(new_link)),
+        registry_event(3, AreaUpsert(clear)),
+        registry_event(4, AreaUpsert(reparent)),
+        registry_event(5, AreaUpsert(rename)),
+        registry_event(6, AreaUpsert(redirect)),
+        registry_event(7, AreaUpsert(workspace_redirect)),
+        registry_event(8, AreaUpsert(area("missing"))),
+        registry_event(9, delete("parent")),
+        registry_event(10, delete("child")),
+        registry_event(11, delete("workspace")),
+    ];
+
+    let mut metadata = linked;
+    metadata.area_key = " CHILD ".into();
+    metadata.parent = Some(" PARENT ".into());
+    metadata.purpose = "new purpose".into();
+    let mut workspace_metadata = area("workspace");
+    workspace_metadata.purpose = "new workspace purpose".into();
+    let accepted = [
+        registry_event(12, AreaUpsert(metadata)),
+        registry_event(13, AreaUpsert(workspace_metadata)),
+        registry_event(14, AreaUpsert(area("flat"))),
+        registry_event(15, AreaUpsert(area("removable"))),
+        registry_event(16, delete(" REMOVABLE ")),
+    ];
+    let cursor = s.registry_events_after(0).unwrap().last().unwrap().0;
+    let batch: Vec<_> = accepted[..2]
+        .iter()
+        .chain(&deferred)
+        .chain(&accepted[2..])
+        .cloned()
+        .collect();
+    assert_eq!(
+        s.import_ordinary_registry_events(&batch)
+            .unwrap()
+            .deferred_event_ids,
+        deferred
+            .iter()
+            .map(|ev| ev.event_id.clone())
+            .collect::<Vec<_>>(),
+    );
+    let logged: Vec<_> = s
+        .registry_events_after(cursor)
+        .unwrap()
+        .into_iter()
+        .map(|(_, ev)| ev)
+        .collect();
+    assert_eq!(logged, accepted);
+    let child = s.get_area("child").unwrap().unwrap();
+    assert_eq!(child.parent.as_deref(), Some("parent"));
+    assert_eq!(child.purpose, "new purpose");
+    assert_eq!(s.get_area("parent").unwrap(), Some(parent));
+    let workspace = s.get_area("workspace").unwrap().unwrap();
+    assert_eq!(workspace.name, "workspace");
+    assert_eq!(workspace.purpose, "new workspace purpose");
+    for absent in ["new-child", "missing", "removable"] {
+        assert!(s.get_area(absent).unwrap().is_none(), "{absent}");
+    }
+    assert!(s.get_area("flat").unwrap().is_some());
+    s.import_registry_events(&deferred[7..8]).unwrap();
+    assert!(s.get_area("parent").unwrap().is_none());
+}
+
+fn ordinary_registry_import_refuses_cross_kind_aliases<S: AgentRegistry + StateStore>(s: &S) {
+    use crate::agent::{AgentRole, RegisterAgentArgs, RegistryEventKind};
+    use crate::authority::{
+        DIRECTOR_SETTING_SLUG, DirectorSetting, read_director_setting, write_director_setting,
+    };
+    use crate::state::{StateConcern, StateScope};
+
+    let at = At::from_unix_millis(10);
+    let setting = write_director_setting(
+        s,
+        &DirectorSetting {
+            workspace_node: Some("workspace".into()),
+            ..Default::default()
+        },
+        at.clone(),
+        "owner",
+    )
+    .unwrap();
+    let state_id = s
+        .get_state_by_key(
+            &StateScope::Workspace,
+            StateConcern::Runtime,
+            DIRECTOR_SETTING_SLUG,
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+    let member = s
+        .register_agent(RegisterAgentArgs {
+            display_name: "Member".into(),
+            email: None,
+            project: "workspace".into(),
+            role: AgentRole::Assistant,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at,
+            by: "owner".into(),
+        })
+        .unwrap();
+    let log = s.registry_events_after(0).unwrap();
+    let mut replacement = member.clone();
+    replacement.id = crate::ids::AgentId(state_id.0.clone());
+    let event = registry_event(1, RegistryEventKind::AgentUpsert(replacement));
+    assert!(matches!(
+        s.import_ordinary_registry_events(&[event]),
+        Err(StoreError::WrongKind { id, expected: Kind::Agent, found: Kind::State })
+            if &id == state_id.iri()
+    ));
+    assert_eq!(s.registry_events_after(0).unwrap(), log);
+    assert_eq!(s.agent_by_name("member").unwrap(), Some(member));
+    assert_eq!(read_director_setting(s).unwrap(), setting);
+}
+
+fn ordinary_registry_import_preserves_order_for_trusted_replay<S: AgentRegistry>(s: &S) {
+    use crate::agent::{AgentRecord, AgentRole, AgentStatus, AreaRecord, RegistryEventKind::*};
+    use crate::ids::AgentId;
+
+    let at = At::from_unix_millis(10);
+    let director = AgentRecord {
+        id: AgentId(seq_iri(2_001)),
+        name_key: "director".into(),
+        display_name: "Director".into(),
+        email: "director@artificialhumanity.io".into(),
+        project: "child".into(),
+        role: AgentRole::Director,
+        extra_areas: vec![],
+        status: AgentStatus::Active,
+        updated_at: at.clone(),
+        by: "owner".into(),
+    };
+    let mut member = director.clone();
+    member.id = AgentId(seq_iri(2_002));
+    member.role = AgentRole::Assistant;
+    let area = |key| AreaRecord::new(key, None, "purpose", at.clone(), "owner").unwrap();
+    let mut linked = area("child");
+    linked.parent = Some("parent".into());
+    let mut unlinked = area("child");
+    unlinked.area_key = " CHILD ".into();
+    let held = [
+        registry_event(1, AgentUpsert(director.clone())),
+        registry_event(2, AgentUpsert(member.clone())),
+        registry_event(3, AgentRetire { id: member.id }),
+        registry_event(4, AreaUpsert(linked)),
+        registry_event(5, AreaUpsert(unlinked)),
+        registry_event(6, AreaUpsert(area("parent"))),
+    ];
+    let independent = registry_event(7, AreaUpsert(area("ordinary")));
+    let mut substitution = independent.clone();
+    substitution.event_id.clone_from(&held[0].event_id);
+    let conflicting_ids = [independent.clone(), held[0].clone(), substitution];
+    assert!(matches!(
+        s.import_ordinary_registry_events(&conflicting_ids),
+        Err(StoreError::Tampered { id, .. }) if id == held[0].event_id
+    ));
+    assert!(s.registry_events_after(0).unwrap().is_empty());
+    assert!(s.list_areas().unwrap().is_empty());
+    let batch: Vec<_> = held
+        .iter()
+        .cloned()
+        .chain([held[0].clone(), independent.clone()])
+        .collect();
+
+    assert_eq!(
+        s.import_ordinary_registry_events(&batch)
+            .unwrap()
+            .deferred_event_ids,
+        held.iter()
+            .chain(&held[..1])
+            .map(|ev| ev.event_id.clone())
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(s.registry_events_after(0).unwrap(), vec![(1, independent)]);
+    assert_eq!(s.list_areas().unwrap(), vec![area("ordinary")]);
+    assert!(s.list_agents(None, true).unwrap().is_empty());
+
+    let cold = crate::mem::MemStore::default();
+    cold.import_registry_events(&batch).unwrap();
+    s.import_registry_events(&batch).unwrap();
+    assert_eq!(s.list_areas().unwrap(), cold.list_areas().unwrap());
+    assert_eq!(
+        s.list_agents(None, true).unwrap(),
+        cold.list_agents(None, true).unwrap()
+    );
+    assert_eq!(
+        s.get_agent(&director.id).unwrap(),
+        cold.get_agent(&director.id).unwrap()
+    );
+    assert_eq!(s.get_area("child").unwrap().unwrap().parent, None);
+    let member = s.agent_by_name("director").unwrap().unwrap();
+    assert_eq!(member.role, AgentRole::Assistant);
+    assert_eq!(member.status, AgentStatus::Retired);
 }
 
 fn memory_handoff_and_runtime_crud_and_key_lookup<S: StateStore>(s: &S) {
@@ -3841,7 +4263,7 @@ fn offline_same_key_collision_aliases_unpublished_local_id_to_remote<S: StateSto
         at: At::from_unix_millis(20),
         by: "ferris".into(),
     };
-    s.import_state_revisions(&[remote_rev], At::from_unix_millis(25))
+    s.import_state_revisions(std::slice::from_ref(&remote_rev), At::from_unix_millis(25))
         .unwrap();
 
     // `local.id` now resolves via `aliases` to `remote_id`, and numeric handle is preserved.
@@ -3849,8 +4271,259 @@ fn offline_same_key_collision_aliases_unpublished_local_id_to_remote<S: StateSto
     assert_eq!(by_old_id.id, remote_id);
     assert_eq!(
         s.resolve_handle(Kind::State, local_handle).unwrap(),
+        Some(remote_id.0.clone())
+    );
+
+    let mut through_alias = remote_rev;
+    through_alias.parent_revisions = vec![through_alias.revision_id.clone()];
+    through_alias.revision_id = crate::ids::RevisionId(seq_iri(952));
+    through_alias.entry_id = local.id.clone();
+    through_alias.at = At::from_unix_millis(30);
+    let revisions = std::slice::from_ref(&through_alias);
+    s.import_state_revisions(revisions, At::from_unix_millis(35))
+        .unwrap();
+    let log = s.state_revisions_after(0).unwrap();
+    s.import_state_revisions(revisions, At::from_unix_millis(40))
+        .unwrap();
+    assert_eq!(s.state_revisions_after(0).unwrap(), log);
+    assert_eq!(s.get_state(&local.id).unwrap().unwrap().id, remote_id);
+    assert_eq!(s.get_state(&remote_id).unwrap().unwrap().id, remote_id);
+    assert_eq!(
+        s.resolve_handle(Kind::State, local_handle).unwrap(),
         Some(remote_id.0)
     );
+}
+
+fn state_revision_import_preserves_occupied_ids<
+    S: StateStore + AgentRegistry + Catalog + Handles,
+>(
+    s: &S,
+) {
+    use crate::agent::{AgentRole, RegisterAgentArgs, RegistryEventKind};
+    use crate::authority::{
+        DIRECTOR_SETTING_SLUG, DirectorSetting, read_director_setting, write_director_setting,
+    };
+    use crate::ids::{AgentId, RevisionId, StateId};
+    use crate::state::{
+        MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
+        UpsertStateArgs,
+    };
+
+    let at = At::from_unix_millis(10);
+    let local = s
+        .upsert_state(UpsertStateArgs {
+            scope: StateScope::Workspace,
+            slug: "ordinary".into(),
+            sensitivity: SensitivityPatch::Inherit,
+            payload: StatePayload::Runtime(RuntimeEntry {
+                value: serde_json::json!(1),
+                merge_mode: MergeMode::LastWriter,
+            }),
+            at: at.clone(),
+            by: "member".into(),
+        })
+        .unwrap();
+    let setting = write_director_setting(
+        s,
+        &DirectorSetting {
+            workspace_node: Some("workspace".into()),
+            ..Default::default()
+        },
+        at.clone(),
+        "owner",
+    )
+    .unwrap();
+    let original_setting = s
+        .get_state_by_key(
+            &StateScope::Workspace,
+            StateConcern::Runtime,
+            DIRECTOR_SETTING_SLUG,
+        )
+        .unwrap()
+        .unwrap();
+    let mut setting_revision = s.state_revisions(&original_setting.id).unwrap().remove(0);
+    setting_revision.parent_revisions = vec![setting_revision.revision_id.clone()];
+    setting_revision.revision_id = RevisionId(seq_iri(2_100));
+    setting_revision.entry_id = StateId(seq_iri(2_101));
+    s.import_state_revisions(&[setting_revision], at.clone())
+        .unwrap();
+    let protected = s.get_state(&original_setting.id).unwrap().unwrap();
+    assert_ne!(original_setting.id, protected.id);
+
+    let original_director = s
+        .register_agent(RegisterAgentArgs {
+            display_name: "Director".into(),
+            email: None,
+            project: "workspace".into(),
+            role: AgentRole::Director,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: at.clone(),
+            by: "owner".into(),
+        })
+        .unwrap();
+    let mut director = original_director.clone();
+    director.id = AgentId(seq_iri(2_102));
+    s.import_registry_events(&[registry_event(
+        1,
+        RegistryEventKind::AgentUpsert(director.clone()),
+    )])
+    .unwrap();
+
+    let revision = s.state_revisions(&local.id).unwrap().remove(0);
+    let state_log = s.state_revisions_after(0).unwrap();
+    let registry_log = s.registry_events_after(0).unwrap();
+    let handles = [
+        (Kind::State, local.id.iri(), local.id.iri()),
+        (Kind::State, original_setting.id.iri(), protected.id.iri()),
+        (Kind::State, protected.id.iri(), protected.id.iri()),
+        (Kind::Agent, original_director.id.iri(), director.id.iri()),
+        (Kind::Agent, director.id.iri(), director.id.iri()),
+    ]
+    .map(|(kind, id, canonical)| {
+        (
+            kind,
+            id,
+            canonical,
+            s.handle_of(kind, canonical).unwrap().unwrap(),
+        )
+    });
+
+    for (kind, id, canonical, _) in &handles[1..] {
+        let mut incoming = revision.clone();
+        incoming.revision_id = RevisionId(seq_iri(2_103));
+        incoming.entry_id = StateId((*id).clone());
+        let result = s.import_state_revisions(&[incoming], at.clone());
+        match kind {
+            Kind::State => {
+                assert!(matches!(result, Err(StoreError::Tampered { id, .. }) if &id == *canonical))
+            }
+            Kind::Agent => assert!(matches!(
+                result,
+                Err(StoreError::WrongKind {
+                    expected: Kind::State,
+                    found: Kind::Agent,
+                    ..
+                })
+            )),
+            _ => unreachable!(),
+        }
+
+        assert_eq!(s.state_revisions_after(0).unwrap(), state_log);
+        assert_eq!(s.registry_events_after(0).unwrap(), registry_log);
+        assert!(s.list_conflicts().unwrap().is_empty());
+        assert_eq!(s.get_state(&local.id).unwrap(), Some(local.clone()));
+        assert_eq!(
+            s.get_state_by_key(&local.scope, local.concern, &local.slug)
+                .unwrap(),
+            Some(local.clone())
+        );
+        assert_eq!(
+            s.get_state(&original_setting.id).unwrap(),
+            Some(protected.clone())
+        );
+        assert_eq!(s.get_state(&protected.id).unwrap(), Some(protected.clone()));
+        assert_eq!(read_director_setting(s).unwrap(), setting);
+        assert_eq!(s.agent_by_name("director").unwrap(), Some(director.clone()));
+        for (kind, id, canonical, handle) in &handles {
+            assert_eq!(s.kind_of(id).unwrap(), *kind);
+            assert_eq!(s.handle_of(*kind, canonical).unwrap(), Some(*handle));
+            assert_eq!(
+                s.resolve_handle(*kind, *handle).unwrap().as_ref(),
+                Some(*canonical)
+            );
+        }
+    }
+}
+
+/// Exercise a stale key from a store written before collision sources were checked.
+pub fn state_revision_import_rejects_stale_collision_source<S: StateStore + Catalog + Handles>(
+    store: &S,
+    point_key_to: impl Fn(
+        &crate::state::StateScope,
+        crate::state::StateConcern,
+        &str,
+        &crate::ids::StateId,
+    ),
+) {
+    use crate::authority::{
+        DIRECTOR_SETTING_SLUG, DirectorSetting, read_director_setting, write_director_setting,
+    };
+    use crate::ids::{RevisionId, StateId};
+    use crate::state::{StateConcern, StateScope};
+
+    let at = At::from_unix_millis(10);
+    let setting = write_director_setting(
+        store,
+        &DirectorSetting {
+            workspace_node: Some("workspace".into()),
+            ..Default::default()
+        },
+        at.clone(),
+        "owner",
+    )
+    .unwrap();
+    let original = store
+        .get_state_by_key(
+            &StateScope::Workspace,
+            StateConcern::Runtime,
+            DIRECTOR_SETTING_SLUG,
+        )
+        .unwrap()
+        .unwrap();
+
+    // A valid offline import gives the protected entry a canonical ID and an old alias.
+    let mut revision = store.state_revisions(&original.id).unwrap().remove(0);
+    revision.parent_revisions = vec![revision.revision_id.clone()];
+    revision.revision_id = RevisionId(seq_iri(2_200));
+    revision.entry_id = StateId(seq_iri(2_201));
+    store
+        .import_state_revisions(std::slice::from_ref(&revision), at.clone())
+        .unwrap();
+    let protected = store.get_state(&original.id).unwrap().unwrap();
+    assert_ne!(protected.id, original.id);
+    let handle = store
+        .handle_of(Kind::State, protected.id.iri())
+        .unwrap()
+        .unwrap();
+    let log = store.state_revisions_after(0).unwrap();
+
+    revision.parent_revisions = vec![revision.revision_id.clone()];
+    revision.revision_id = RevisionId(seq_iri(2_202));
+    revision.entry_id = StateId(seq_iri(2_203));
+    revision.slug = "ordinary".into();
+
+    for indexed_id in [&protected.id, &original.id] {
+        point_key_to(
+            &revision.scope,
+            revision.concern,
+            &revision.slug,
+            indexed_id,
+        );
+        assert!(matches!(
+            store.import_state_revisions(std::slice::from_ref(&revision), at.clone()),
+            Err(StoreError::Tampered { id, .. }) if id == *indexed_id.iri()
+        ));
+        assert_eq!(
+            store.get_state(&original.id).unwrap(),
+            Some(protected.clone())
+        );
+        assert_eq!(
+            store.get_state(&protected.id).unwrap(),
+            Some(protected.clone())
+        );
+        assert_eq!(read_director_setting(store).unwrap(), setting);
+        assert_eq!(store.state_revisions_after(0).unwrap(), log);
+        assert_eq!(
+            store.resolve_handle(Kind::State, handle).unwrap().as_ref(),
+            Some(protected.id.iri())
+        );
+        assert!(matches!(
+            store.kind_of(revision.entry_id.iri()),
+            Err(StoreError::NotOwned { .. })
+        ));
+    }
 }
 
 fn direct_and_unregistered_persona_addressing_round_trips_across_registration<
