@@ -31,11 +31,11 @@ use fl_core::{
     Decision, DeliveryReceipt, DeliveryStatus, Escalations, Finding, FindingId, Flushed,
     ForeignRecord, GateDef, GateId, GateKind, GateRun, Handles, Iri, Kind, Ledger, LedgerCache,
     Mark, MemoryLifecycle, MessageId, MessageStore, Outbox, Pending, Project, ProjectId, Record,
-    RecordId, RegisterAgentArgs, RegistryEvent, RevisionId, Routes, RoutingMap, Selector,
-    SendWireArgs, State, StateConcern, StateConflict, StateEntry, StateId, StateRevision,
-    StateScope, StateStore, StateSyncCursor, StoreError, ThreadId, Tombstone, Tracker, Transition,
-    UpsertStateArgs, WireFilter, WireImportReport, WireInboxItem, WireMessage, WorkflowDef,
-    WorkflowId, WorkflowRun, WorkflowRunId, WorkflowStore,
+    RecordId, RegisterAgentArgs, RegistryEvent, RegistryImportReport, RevisionId, Routes,
+    RoutingMap, Selector, SendWireArgs, State, StateConcern, StateConflict, StateEntry, StateId,
+    StateRevision, StateScope, StateStore, StateSyncCursor, StoreError, ThreadId, Tombstone,
+    Tracker, Transition, UpsertStateArgs, WireFilter, WireImportReport, WireInboxItem, WireMessage,
+    WorkflowDef, WorkflowId, WorkflowRun, WorkflowRunId, WorkflowStore,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -1266,6 +1266,7 @@ delegate! {
         fn list_agents(&self, project: Option<&str>, include_retired: bool) -> Result<Vec<AgentRecord>, StoreError>;
         fn registry_events_after(&self, after_seq: u64) -> Result<Vec<(u64, RegistryEvent)>, StoreError>;
         fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError>;
+        fn import_ordinary_registry_events(&self, events: &[RegistryEvent]) -> Result<RegistryImportReport, StoreError>;
     }
     StateStore {
         fn upsert_state(&self, args: UpsertStateArgs) -> Result<StateEntry, StoreError>;

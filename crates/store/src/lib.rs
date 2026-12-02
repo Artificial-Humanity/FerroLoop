@@ -3796,6 +3796,104 @@ mod tests {
         );
     }
 
+    fn ordinary_registry_import_preserves_format<
+        S: fl_core::store::AgentRegistry + fl_core::store::StateStore,
+    >(
+        open: impl Fn(&std::path::Path) -> S,
+        format_version: impl Fn(&S) -> Result<Option<u64>, StoreError>,
+    ) {
+        use fl_core::agent::{RegistryEvent, RegistryEventKind};
+        use fl_core::authority::{DirectorSetting, write_director_setting};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace");
+        let at = fl_core::At::from_unix_millis(20);
+        let event = |n, kind| RegistryEvent {
+            event_id: seq_iri(n),
+            at: at.clone(),
+            by: "remote".into(),
+            kind,
+        };
+        let ordinary = event(1000, RegistryEventKind::AreaUpsert(area("parent")));
+        let mut child = area("child");
+        child.parent = Some("parent".into());
+        let held = [
+            event(1001, RegistryEventKind::AreaUpsert(child)),
+            event(
+                1002,
+                RegistryEventKind::AreaDelete {
+                    area_key: "workspace".into(),
+                },
+            ),
+        ];
+        let format = {
+            let store = open(&path);
+            let base_format = format_version(&store).unwrap();
+            assert_eq!(
+                store
+                    .import_ordinary_registry_events(&held[..1])
+                    .unwrap()
+                    .deferred_event_ids,
+                [held[0].event_id.clone()],
+            );
+            assert_eq!(format_version(&store).unwrap(), base_format);
+            assert!(store.registry_events_after(0).unwrap().is_empty());
+
+            write_director_setting(
+                &store,
+                &DirectorSetting {
+                    workspace_node: Some("workspace".into()),
+                    ..Default::default()
+                },
+                at.clone(),
+                "owner",
+            )
+            .unwrap();
+            let format = format_version(&store).unwrap();
+            let batch = [ordinary.clone(), held[0].clone(), held[1].clone()];
+            assert_eq!(
+                store
+                    .import_ordinary_registry_events(&batch)
+                    .unwrap()
+                    .deferred_event_ids,
+                [held[0].event_id.clone(), held[1].event_id.clone()],
+            );
+            assert_eq!(format_version(&store).unwrap(), format);
+            format
+        };
+
+        let store = open(&path);
+        assert_eq!(format_version(&store).unwrap(), format);
+        assert_eq!(store.registry_events_after(0).unwrap(), vec![(1, ordinary)]);
+        assert_eq!(store.get_area("parent").unwrap(), Some(area("parent")));
+        assert!(store.get_area("child").unwrap().is_none());
+        store.import_registry_events(&held[..1]).unwrap();
+        assert_eq!(
+            format_version(&store).unwrap(),
+            Some(FORMAT_WITH_AREA_PARENT)
+        );
+        assert_eq!(
+            store.registry_events_after(1).unwrap(),
+            vec![(2, held[0].clone())]
+        );
+    }
+
+    #[test]
+    fn ordinary_registry_import_preserves_format_in_redb() {
+        ordinary_registry_import_preserves_format(
+            |path| RedbStore::open(path).unwrap(),
+            RedbStore::format_version,
+        );
+    }
+
+    #[test]
+    fn ordinary_registry_import_preserves_format_in_ferrostore() {
+        ordinary_registry_import_preserves_format(
+            |path| FerroStore::open(path).unwrap(),
+            FerroStore::format_version,
+        );
+    }
+
     // An older fl cannot decode an `area_delete` registry event, so the first deletion raises
     // the store to format 9 in the same write and the older fl refuses the store.
     #[test]

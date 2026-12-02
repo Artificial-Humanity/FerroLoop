@@ -3,6 +3,7 @@ use crate::agent::{
     RegistryEventKind, validate_agent_identity,
 };
 use crate::at::At;
+use crate::authority::{DIRECTOR_SETTING_SLUG, director_setting_from_entry};
 use crate::escalation::{EscalationFault, Escalations, Mark, Tombstone, escalate_command};
 use crate::ferrowire::{
     DeliveryReceipt, DeliveryStatus, MessageKind, SendWireArgs, ThreadId, WireFilter,
@@ -26,8 +27,8 @@ use crate::state::{
     lowest_common_ancestor_in_dag, sorted_parents, validate_slug,
 };
 use crate::store::{
-    AgentRegistry, Catalog, Handles, Ledger, MessageStore, StateStore, StoreError, Tracker,
-    WorkflowStore,
+    AgentRegistry, Catalog, Handles, Ledger, MessageStore, RegistryImportDeferrals,
+    RegistryImportReport, StateStore, StoreError, Tracker, WorkflowStore,
 };
 use crate::workflow::{WorkflowDef, WorkflowRun, validate_workflow_def};
 use std::cell::RefCell;
@@ -45,7 +46,7 @@ pub struct MemStore {
 
 const LABEL: &str = "memory";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Inner {
     next_id: u64,
     /// Every id this store ever minted, with its kind. Append-only: nothing
@@ -1455,10 +1456,53 @@ impl AgentRegistry for MemStore {
     }
 
     fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError> {
-        let mut s = self.inner.borrow_mut();
+        self.inner
+            .borrow_mut()
+            .import_registry_events(events, true)
+            .map(|_| ())
+    }
+
+    fn import_ordinary_registry_events(
+        &self,
+        events: &[RegistryEvent],
+    ) -> Result<RegistryImportReport, StoreError> {
+        let mut inner = self.inner.borrow_mut();
+        let mut staged = inner.clone();
+        let report = staged.import_registry_events(events, false)?;
+        *inner = staged;
+        Ok(report)
+    }
+}
+
+impl Inner {
+    fn workspace_or_referenced_registry_area(&self, key: &str) -> Result<bool, StoreError> {
+        let setting = director_setting_from_entry(self.state_at_key((
+            StateScope::Workspace.as_wire(),
+            StateConcern::Runtime.as_wire().to_owned(),
+            DIRECTOR_SETTING_SLUG.to_owned(),
+        )))?;
+        Ok(setting.workspace_node.as_deref() == Some(key)
+            || self
+                .areas
+                .values()
+                .any(|area| area.parent.as_deref() == Some(key)))
+    }
+
+    fn state_at_key(&self, key: (String, String, String)) -> Option<StateEntry> {
+        let id = self.state_by_key.get(&key)?;
+        let resolved = StateId(self.resolve(id.iri()));
+        self.state_entries.get(&resolved).cloned()
+    }
+
+    fn import_registry_events(
+        &mut self,
+        events: &[RegistryEvent],
+        allow_authority: bool,
+    ) -> Result<RegistryImportReport, StoreError> {
+        let mut deferrals = RegistryImportDeferrals::default();
         for ev in events {
-            if let Some(&seq) = s.registry_event_ids.get(&ev.event_id) {
-                let existing = s.registry_events.get(&seq).unwrap();
+            if let Some(&seq) = self.registry_event_ids.get(&ev.event_id) {
+                let existing = self.registry_events.get(&seq).unwrap();
                 if existing != ev {
                     return Err(StoreError::Tampered {
                         id: ev.event_id.clone(),
@@ -1467,22 +1511,56 @@ impl AgentRegistry for MemStore {
                 }
                 continue;
             }
+            if !allow_authority && deferrals.is_pending_replay(ev)? {
+                continue;
+            }
             match &ev.kind {
                 RegistryEventKind::AreaUpsert(area) => {
                     let norm = area
                         .normalized()
                         .map_err(|e| StoreError::InvalidState(e.to_string()))?;
-                    s.areas.insert(norm.area_key.clone(), norm);
+                    if !allow_authority
+                        && deferrals.defer_area(
+                            &ev.event_id,
+                            &norm.area_key,
+                            self.areas.get(&norm.area_key),
+                            Some(&norm),
+                            || self.workspace_or_referenced_registry_area(&norm.area_key),
+                        )?
+                    {
+                        continue;
+                    }
+                    self.areas.insert(norm.area_key.clone(), norm);
                 }
                 RegistryEventKind::AgentUpsert(rec) => {
-                    if let Some(existing_id) = s.agent_by_name.get(&rec.name_key).cloned()
+                    if !allow_authority {
+                        if deferrals.defer_agent_upsert(
+                            &ev.event_id,
+                            rec,
+                            |name| Ok(self.agent_by_name.get(name).map(|id| id.iri().clone())),
+                            |id| Ok(self.resolve(id)),
+                            |id| {
+                                Ok(self
+                                    .agents
+                                    .get(&AgentId(id.clone()))
+                                    .is_some_and(|rec| rec.role.requires_registry_authority()))
+                            },
+                        )? {
+                            continue;
+                        }
+                        self.resolve_if_kind(rec.id.iri(), Kind::Agent)?;
+                    }
+                    if let Some(existing_id) = self.agent_by_name.get(&rec.name_key).cloned()
                         && existing_id != rec.id
                     {
-                        s.alias_unpublished_id(Kind::Agent, existing_id.iri(), rec.id.iri())?;
-                        s.agents.remove(&existing_id);
+                        if !allow_authority {
+                            self.resolve_if_kind(existing_id.iri(), Kind::Agent)?;
+                        }
+                        self.alias_unpublished_id(Kind::Agent, existing_id.iri(), rec.id.iri())?;
+                        self.agents.remove(&existing_id);
                     }
                     if rec.role == AgentRole::Lead && rec.status == AgentStatus::Active {
-                        for other in s.agents.values_mut() {
+                        for other in self.agents.values_mut() {
                             if other.project == rec.project
                                 && other.role == AgentRole::Lead
                                 && other.status == AgentStatus::Active
@@ -1492,26 +1570,48 @@ impl AgentRegistry for MemStore {
                             }
                         }
                     }
-                    s.index_imported(Kind::Agent, rec.id.iri())?;
-                    s.agent_by_name.insert(rec.name_key.clone(), rec.id.clone());
-                    s.agents.insert(rec.id.clone(), rec.clone());
+                    self.index_imported(Kind::Agent, rec.id.iri())?;
+                    self.agent_by_name
+                        .insert(rec.name_key.clone(), rec.id.clone());
+                    self.agents.insert(rec.id.clone(), rec.clone());
                 }
                 RegistryEventKind::AreaDelete { area_key } => {
-                    s.areas.remove(area_key);
+                    if !allow_authority
+                        && deferrals.defer_area(
+                            &ev.event_id,
+                            area_key,
+                            self.areas.get(area_key),
+                            None,
+                            || self.workspace_or_referenced_registry_area(area_key),
+                        )?
+                    {
+                        continue;
+                    }
+                    self.areas.remove(area_key);
                 }
                 RegistryEventKind::AgentRetire { id } => {
-                    let resolved = AgentId(s.resolve(id.iri()));
-                    if let Some(mut rec) = s.agents.get(&resolved).cloned() {
+                    let resolved = AgentId(self.resolve(id.iri()));
+                    let current = self.agents.get_mut(&resolved);
+                    if !allow_authority
+                        && deferrals.defer_agent_retirement(
+                            &ev.event_id,
+                            id,
+                            &resolved,
+                            current.as_deref(),
+                        )
+                    {
+                        continue;
+                    }
+                    if let Some(rec) = current {
                         rec.status = AgentStatus::Retired;
                         rec.updated_at = ev.at.clone();
                         rec.by = ev.by.clone();
-                        s.agents.insert(resolved, rec);
                     }
                 }
             }
-            s.append_registry_event(ev.clone());
+            self.append_registry_event(ev.clone());
         }
-        Ok(())
+        Ok(deferrals.into_report())
     }
 }
 
@@ -1699,12 +1799,7 @@ impl StateStore for MemStore {
     ) -> Result<Option<StateEntry>, StoreError> {
         let slug = validate_slug(slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
         let key = (scope.as_wire(), concern.as_wire().to_string(), slug);
-        let s = self.inner.borrow();
-        let Some(id) = s.state_by_key.get(&key).cloned() else {
-            return Ok(None);
-        };
-        let resolved = StateId(s.resolve(id.iri()));
-        Ok(s.state_entries.get(&resolved).cloned())
+        Ok(self.inner.borrow().state_at_key(key))
     }
 
     fn delete_state_by_key(
@@ -2997,7 +3092,7 @@ mod tests {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ManagedMemory {
     records: BTreeMap<crate::wire_delivery::DeliveryKey, crate::wire_delivery::DeliveryRecord>,
     reservations: BTreeMap<MessageId, crate::wire_delivery::IdReservation>,
@@ -3015,7 +3110,7 @@ struct ManagedMemory {
         BTreeMap<crate::wire_delivery::Digest, crate::wire_delivery::LifetimeRegistration>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DeliveryAccess {
     #[cfg(test)]
     reads: Vec<(&'static str, bool)>,

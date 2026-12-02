@@ -19,7 +19,9 @@ use fl_core::state::{
     compute_append_merge, compute_last_writer_merge, is_ancestor_in_dag,
     lowest_common_ancestor_in_dag, sorted_parents, validate_slug,
 };
-use fl_core::store::{AgentRegistry, StateStore, StoreError};
+use fl_core::store::{
+    AgentRegistry, RegistryImportDeferrals, RegistryImportReport, StateStore, StoreError,
+};
 use redb::{ReadableTable, TableDefinition};
 
 use crate::director::{DirectorChange, DirectorEdit, DirectorEditError};
@@ -1051,8 +1053,100 @@ impl AgentRegistry for RedbStore {
     }
 
     fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError> {
+        self.import_registry_events_in_transaction(events, true)
+            .map(|_| ())
+    }
+
+    fn import_ordinary_registry_events(
+        &self,
+        events: &[RegistryEvent],
+    ) -> Result<RegistryImportReport, StoreError> {
+        self.import_registry_events_in_transaction(events, false)
+    }
+}
+
+impl RedbStore {
+    fn check_registry_import_agent_id_in(
+        &self,
+        tx: &redb::WriteTransaction,
+        id: &Iri,
+    ) -> Result<(), StoreError> {
+        let ids = tx.open_table(IDS).map_err(backend)?;
+        match locate_in(&self.label, id, &ids, || {
+            tx.open_table(ALIASES).map_err(backend)
+        }) {
+            Ok((_, Kind::Agent)) | Err(StoreError::NotOwned { .. }) => Ok(()),
+            Ok((_, found)) => Err(StoreError::WrongKind {
+                id: id.clone(),
+                expected: Kind::Agent,
+                found,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn registry_agent_in(
+        tx: &redb::WriteTransaction,
+        id: &Iri,
+    ) -> Result<Option<AgentRecord>, StoreError> {
+        let agents = tx.open_table(AGENTS).map_err(backend)?;
+        let raw = agents.get(id.as_str()).map_err(backend)?;
+        raw.map(|raw| serde_json::from_str(raw.value()).map_err(decode))
+            .transpose()
+    }
+
+    fn registry_agent_id_by_name_in(
+        tx: &redb::WriteTransaction,
+        name: &str,
+    ) -> Result<Option<Iri>, StoreError> {
+        let by_name = tx.open_table(AGENT_BY_NAME).map_err(backend)?;
+        let raw = by_name.get(name).map_err(backend)?;
+        raw.map(|raw| Iri::parse(raw.value()).map_err(decode))
+            .transpose()
+    }
+
+    fn defer_registry_area_in(
+        &self,
+        tx: &redb::WriteTransaction,
+        deferrals: &mut RegistryImportDeferrals<'_>,
+        event_id: &Iri,
+        key: &str,
+        next: Option<&AreaRecord>,
+    ) -> Result<bool, StoreError> {
+        let areas = tx.open_table(AREAS).map_err(backend)?;
+        let current = areas
+            .get(key)
+            .map_err(backend)?
+            .map(|raw| serde_json::from_str(raw.value()).map_err(decode))
+            .transpose()?;
+        deferrals.defer_area(event_id, key, current.as_ref(), next, || {
+            let setting =
+                director_setting_from_entry(self.authority_state_in(tx, DIRECTOR_SETTING_SLUG)?)?;
+            if setting.workspace_node.as_deref() == Some(key) {
+                return Ok(true);
+            }
+            for row in areas.iter().map_err(backend)? {
+                let (_, raw) = row.map_err(backend)?;
+                let area: AreaRecord = serde_json::from_str(raw.value()).map_err(decode)?;
+                if area.parent.as_deref() == Some(key) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    fn import_registry_events_in_transaction(
+        &self,
+        events: &[RegistryEvent],
+        allow_authority: bool,
+    ) -> Result<RegistryImportReport, StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
-        raise_format(&tx, FORMAT_WITH_STATE)?;
+        if allow_authority {
+            raise_format(&tx, FORMAT_WITH_STATE)?;
+        }
+        let mut accepted = false;
+        let mut deferrals = RegistryImportDeferrals::default();
         for ev in events {
             let existing_seq = {
                 let by_id = tx.open_table(AGENT_EVENT_IDS).map_err(backend)?;
@@ -1077,11 +1171,25 @@ impl AgentRegistry for RedbStore {
                 continue;
             }
 
+            if !allow_authority && deferrals.is_pending_replay(ev)? {
+                continue;
+            }
             match &ev.kind {
                 RegistryEventKind::AreaUpsert(area) => {
                     let norm = area
                         .normalized()
                         .map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                    if !allow_authority
+                        && self.defer_registry_area_in(
+                            &tx,
+                            &mut deferrals,
+                            &ev.event_id,
+                            &norm.area_key,
+                            Some(&norm),
+                        )?
+                    {
+                        continue;
+                    }
                     if norm.parent.is_some() {
                         raise_format(&tx, FORMAT_WITH_AREA_PARENT)?;
                     }
@@ -1092,16 +1200,28 @@ impl AgentRegistry for RedbStore {
                         .map_err(backend)?;
                 }
                 RegistryEventKind::AgentUpsert(rec) => {
-                    let existing_id_opt = {
-                        let by_name = tx.open_table(AGENT_BY_NAME).map_err(backend)?;
-                        by_name
-                            .get(rec.name_key.as_str())
-                            .map_err(backend)?
-                            .map(|g| g.value().to_owned())
-                    };
-                    if let Some(existing_id_str) = existing_id_opt {
-                        let existing_id = AgentId(Iri::parse(&existing_id_str).map_err(decode)?);
+                    if !allow_authority {
+                        if deferrals.defer_agent_upsert(
+                            &ev.event_id,
+                            rec,
+                            |name| Self::registry_agent_id_by_name_in(&tx, name),
+                            |id| self.resolve_in_wtx(&tx, id),
+                            |id| {
+                                Ok(Self::registry_agent_in(&tx, id)?
+                                    .is_some_and(|rec| rec.role.requires_registry_authority()))
+                            },
+                        )? {
+                            continue;
+                        }
+                        self.check_registry_import_agent_id_in(&tx, rec.id.iri())?;
+                    }
+                    if let Some(existing_id) =
+                        Self::registry_agent_id_by_name_in(&tx, &rec.name_key)?.map(AgentId)
+                    {
                         if existing_id != rec.id {
+                            if !allow_authority {
+                                self.check_registry_import_agent_id_in(&tx, existing_id.iri())?;
+                            }
                             self.alias_unpublished_id_in(
                                 &tx,
                                 Kind::Agent,
@@ -1151,6 +1271,17 @@ impl AgentRegistry for RedbStore {
                         .map_err(backend)?;
                 }
                 RegistryEventKind::AreaDelete { area_key } => {
+                    if !allow_authority
+                        && self.defer_registry_area_in(
+                            &tx,
+                            &mut deferrals,
+                            &ev.event_id,
+                            area_key,
+                            None,
+                        )?
+                    {
+                        continue;
+                    }
                     raise_format(&tx, FORMAT_WITH_AREA_DELETE)?;
                     tx.open_table(AREAS)
                         .map_err(backend)?
@@ -1159,27 +1290,39 @@ impl AgentRegistry for RedbStore {
                 }
                 RegistryEventKind::AgentRetire { id } => {
                     let resolved = AgentId(self.resolve_in_wtx(&tx, id.iri())?);
-                    let mut agents = tx.open_table(AGENTS).map_err(backend)?;
-                    let raw = agents
-                        .get(resolved.as_str())
-                        .map_err(backend)?
-                        .map(|g| g.value().to_owned());
-                    if let Some(json) = raw {
-                        let mut rec: AgentRecord = serde_json::from_str(&json).map_err(decode)?;
+                    let current = Self::registry_agent_in(&tx, resolved.iri())?;
+                    if !allow_authority
+                        && deferrals.defer_agent_retirement(
+                            &ev.event_id,
+                            id,
+                            &resolved,
+                            current.as_ref(),
+                        )
+                    {
+                        continue;
+                    }
+                    if let Some(mut rec) = current {
                         rec.status = AgentStatus::Retired;
                         rec.updated_at = ev.at.clone();
                         rec.by = ev.by.clone();
                         let updated_json = serde_json::to_string(&rec).map_err(backend)?;
-                        agents
+                        tx.open_table(AGENTS)
+                            .map_err(backend)?
                             .insert(resolved.as_str(), updated_json.as_str())
                             .map_err(backend)?;
                     }
                 }
             }
+            if !allow_authority && !accepted {
+                raise_format(&tx, FORMAT_WITH_STATE)?;
+            }
             self.append_registry_event_in(&tx, ev)?;
+            accepted = true;
         }
-        tx.commit().map_err(backend)?;
-        Ok(())
+        if allow_authority || accepted {
+            tx.commit().map_err(backend)?;
+        }
+        Ok(deferrals.into_report())
     }
 }
 
