@@ -3266,8 +3266,9 @@ fn ordinary_registry_import_preserves_area_authority_and_allows_metadata<
     assert_eq!(
         s.import_ordinary_registry_events(std::slice::from_ref(&workspace_new))
             .unwrap()
-            .deferred_event_ids,
-        [workspace_new.event_id.clone()],
+            .deferred_event_ids
+            .as_slice(),
+        std::slice::from_ref(&workspace_new.event_id),
     );
     assert!(s.get_area("workspace").unwrap().is_none());
     s.import_registry_events(&[workspace_new]).unwrap();

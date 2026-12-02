@@ -416,6 +416,9 @@ impl IsolatedRepo {
                 break;
             }
         }
+        if history.first() != Some(&tip_oid.as_str()) {
+            return Err(RegistryReadError::GitFailed("rev-list"));
+        }
         if history.last() != Some(&bootstrap) {
             return Err(RegistryReadError::BootstrapNotFirstParent);
         }

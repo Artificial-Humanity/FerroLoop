@@ -669,19 +669,37 @@ impl AgentRegistry for FerroStore {
     }
 
     fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError> {
-        self.import_registry_events_in_transaction(events, true)
-            .map(|_| ())
+        self.import_registry_events_in_transaction(
+            events,
+            crate::owner_registry::RegistryImportMode::Trusted,
+        )
+        .map(|_| ())
     }
 
     fn import_ordinary_registry_events(
         &self,
         events: &[RegistryEvent],
     ) -> Result<RegistryImportReport, StoreError> {
-        self.import_registry_events_in_transaction(events, false)
+        self.import_registry_events_in_transaction(
+            events,
+            crate::owner_registry::RegistryImportMode::Ordinary,
+        )
+        .map(|(report, _)| report)
     }
 }
 
 impl FerroStore {
+    pub(crate) fn import_owner_git_registry(
+        &self,
+        import: &crate::OwnerRegistryImport<'_>,
+    ) -> Result<usize, StoreError> {
+        self.import_registry_events_in_transaction(
+            import.events,
+            crate::owner_registry::RegistryImportMode::Owner(import),
+        )
+        .map(|(_, count)| count)
+    }
+
     fn registry_agent_id_by_name_in(
         txn: &super::Txn,
         name: &str,
@@ -715,14 +733,31 @@ impl FerroStore {
     fn import_registry_events_in_transaction(
         &self,
         events: &[RegistryEvent],
-        allow_authority: bool,
-    ) -> Result<RegistryImportReport, StoreError> {
+        mode: crate::owner_registry::RegistryImportMode<'_>,
+    ) -> Result<(RegistryImportReport, usize), StoreError> {
+        use crate::owner_registry::{
+            FORMAT_CONSENT_REQUIRED, RegistryImportMode, RegistryReplayOrder,
+        };
+
         self.with_write(|txn| {
-            if allow_authority {
+            let allow_authority = mode.allows_authority();
+            let owner = mode.owner();
+            let legacy = matches!(mode, RegistryImportMode::Trusted);
+            if legacy {
                 doc::raise_format(txn, FORMAT_WITH_STATE)?;
             }
-            let mut has_state_format = allow_authority;
+            let mut accepted = 0;
+            let mut topology_changed = false;
+            let mut replay_order = RegistryReplayOrder::default();
             let mut deferrals = RegistryImportDeferrals::default();
+            let check_order = |order: &mut RegistryReplayOrder, txn: &super::Txn, ev, known| {
+                order.event(
+                    ev,
+                    known,
+                    |name| Self::registry_agent_id_by_name_in(txn, name),
+                    |id| doc::resolve_iri(txn, &self.label, id),
+                )
+            };
             for ev in events {
                 if let Some(seq) = doc::get_json::<u64>(txn, AGENT_EVENT_IDS, ev.event_id.as_str())?
                 {
@@ -735,10 +770,16 @@ impl FerroStore {
                             detail: "registry event payload differs from stored copy".into(),
                         });
                     }
+                    if owner.is_some() {
+                        check_order(&mut replay_order, txn, ev, true)?;
+                    }
                     continue;
                 }
                 if !allow_authority && deferrals.is_pending_replay(ev)? {
                     continue;
+                }
+                if owner.is_some() {
+                    check_order(&mut replay_order, txn, ev, false)?;
                 }
                 match &ev.kind {
                     RegistryEventKind::AreaUpsert(area) => {
@@ -757,7 +798,19 @@ impl FerroStore {
                             continue;
                         }
                         if norm.parent.is_some() {
+                            if owner.is_some_and(|import| !import.raise_format)
+                                && doc::schema_version(txn)?
+                                    .is_none_or(|version| version < FORMAT_WITH_AREA_PARENT)
+                            {
+                                return Err(StoreError::InvalidState(
+                                    FORMAT_CONSENT_REQUIRED.into(),
+                                ));
+                            }
                             doc::raise_format(txn, FORMAT_WITH_AREA_PARENT)?;
+                        }
+                        if owner.is_some() && !topology_changed {
+                            let before = doc::get_json::<AreaRecord>(txn, AREAS, &norm.area_key)?;
+                            topology_changed = before.is_none_or(|area| area.parent != norm.parent);
                         }
                         doc::put_json(txn, AREAS, &norm.area_key, &norm)?;
                     }
@@ -775,28 +828,29 @@ impl FerroStore {
                             )? {
                                 continue;
                             }
+                        }
+                        if !allow_authority || owner.is_some() {
                             doc::resolve_if_kind(txn, &self.label, rec.id.iri(), Kind::Agent)?;
                         }
                         if let Some(existing_id) =
                             Self::registry_agent_id_by_name_in(txn, &rec.name_key)?.map(AgentId)
+                            && existing_id != rec.id
                         {
-                            if existing_id != rec.id {
-                                if !allow_authority {
-                                    doc::resolve_if_kind(
-                                        txn,
-                                        &self.label,
-                                        existing_id.iri(),
-                                        Kind::Agent,
-                                    )?;
-                                }
-                                doc::alias_unpublished(
+                            if !allow_authority || owner.is_some() {
+                                doc::resolve_if_kind(
                                     txn,
-                                    Kind::Agent,
+                                    &self.label,
                                     existing_id.iri(),
-                                    rec.id.iri(),
+                                    Kind::Agent,
                                 )?;
-                                txn.delete(AGENTS, existing_id.as_str());
                             }
+                            doc::alias_unpublished(
+                                txn,
+                                Kind::Agent,
+                                existing_id.iri(),
+                                rec.id.iri(),
+                            )?;
+                            txn.delete(AGENTS, existing_id.as_str());
                         }
                         if rec.role == AgentRole::Lead && rec.status == AgentStatus::Active {
                             let mut to_retire = Vec::new();
@@ -806,6 +860,13 @@ impl FerroStore {
                                     && agent.status == AgentStatus::Active
                                     && agent.id != rec.id
                                 {
+                                    if owner.is_some() {
+                                        replay_order.agent(
+                                            &[agent.id.iri()],
+                                            &[&agent.name_key],
+                                            false,
+                                        )?;
+                                    }
                                     let mut other = agent;
                                     other.status = AgentStatus::Retired;
                                     to_retire.push(other);
@@ -831,10 +892,25 @@ impl FerroStore {
                         {
                             continue;
                         }
+                        let normalized;
+                        let area_key = if owner.is_some() {
+                            normalized = validate_slug(area_key)
+                                .map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                            if !topology_changed {
+                                topology_changed =
+                                    doc::get_json::<AreaRecord>(txn, AREAS, &normalized)?.is_some();
+                            }
+                            normalized.as_str()
+                        } else {
+                            area_key.as_str()
+                        };
                         doc::raise_format(txn, FORMAT_WITH_AREA_DELETE)?;
                         txn.delete(AREAS, area_key);
                     }
                     RegistryEventKind::AgentRetire { id } => {
+                        if owner.is_some() {
+                            doc::resolve_if_kind(txn, &self.label, id.iri(), Kind::Agent)?;
+                        }
                         let resolved = AgentId(doc::resolve_iri(txn, &self.label, id.iri())?);
                         let current = doc::get_json::<AgentRecord>(txn, AGENTS, resolved.as_str())?;
                         if !allow_authority
@@ -855,13 +931,29 @@ impl FerroStore {
                         }
                     }
                 }
-                if !has_state_format {
+                if !legacy && accepted == 0 {
                     doc::raise_format(txn, FORMAT_WITH_STATE)?;
-                    has_state_format = true;
                 }
                 append_registry_event(txn, ev)?;
+                accepted += 1;
             }
-            Ok(deferrals.into_report())
+            if let Some(owner) = owner.filter(|_| accepted != 0) {
+                if topology_changed {
+                    let areas = doc::scan_json(txn, AREAS)?;
+                    let setting = director_setting_from_entry(authority_state(
+                        txn,
+                        &self.label,
+                        DIRECTOR_SETTING_SLUG,
+                    )?)?;
+                    crate::director::validate_registry_import_tree(areas, &setting)?;
+                }
+                let audit = owner.audit(accepted);
+                let args = authority_audit_args(&audit, owner.at.clone(), |slug| {
+                    authority_state(txn, &self.label, slug)
+                })?;
+                self.upsert_state_in(txn, &args, None)?;
+            }
+            Ok((deferrals.into_report(), accepted))
         })
     }
 }

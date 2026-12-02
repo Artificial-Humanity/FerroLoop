@@ -154,13 +154,6 @@ impl DirectorEdit {
 }
 
 /// Check the final area snapshot before committing an Owner registry import.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the Owner registry importer is integrated separately"
-    )
-)]
 pub(crate) fn validate_registry_import_tree(
     areas: Vec<AreaRecord>,
     setting: &DirectorSetting,

@@ -24,11 +24,19 @@ pub(crate) enum CheckpointError {
 pub(crate) struct Checkpoint {
     path: PathBuf,
     dir: File,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        // A concurrent child may briefly inherit the descriptor until exec.
+        // Release the lock now, independently of its last file reference.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Checkpoint {
-    pub(crate) fn open(store: &Path, source: [&str; 4]) -> Result<Self, CheckpointError> {
+    pub(crate) fn open(store: &Path, source: [&str; 3]) -> Result<Self, CheckpointError> {
         let directory = Path::new(STATE_DIR);
         // The system administrator controls every ancestor. Check them from
         // the root down so an untrusted user cannot redirect later lookups.
@@ -43,7 +51,7 @@ impl Checkpoint {
         Self::open_at(directory, store, source)
     }
 
-    fn open_at(directory: &Path, store: &Path, source: [&str; 4]) -> Result<Self, CheckpointError> {
+    fn open_at(directory: &Path, store: &Path, source: [&str; 3]) -> Result<Self, CheckpointError> {
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -64,11 +72,7 @@ impl Checkpoint {
         }
         let source_key = digest(source.map(str::as_bytes));
         let path = directory.join(format!("{store_key}-{source_key}.oid"));
-        Ok(Self {
-            path,
-            dir,
-            _lock: lock,
-        })
+        Ok(Self { path, dir, lock })
     }
 
     pub(crate) fn floor(&self) -> Result<Option<String>, CheckpointError> {
@@ -88,6 +92,14 @@ impl Checkpoint {
     }
 
     pub(crate) fn advance(&self, verified_tip: &str) -> Result<(), CheckpointError> {
+        self.advance_with_sync(verified_tip, File::sync_all)
+    }
+
+    fn advance_with_sync(
+        &self,
+        verified_tip: &str,
+        sync_directory: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(), CheckpointError> {
         if !valid_oid(verified_tip) {
             return Err(CheckpointError::Unavailable);
         }
@@ -98,7 +110,7 @@ impl Checkpoint {
         staged
             .persist(&self.path)
             .map_err(|error| unavailable(error.error))?;
-        self.dir.sync_all().map_err(unavailable)
+        sync_directory(&self.dir).map_err(unavailable)
     }
 }
 
@@ -146,12 +158,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    const SOURCE: [&str; 4] = [
-        "replica",
-        "ssh://git@example.com/repo",
-        "refs/heads/registry",
-        OID,
-    ];
+    const SOURCE: [&str; 3] = ["ssh://git@example.com/repo", "refs/heads/registry", OID];
     const OID: &str = "0123456789abcdef0123456789abcdef01234567";
 
     fn tempdir() -> tempfile::TempDir {
@@ -169,7 +176,7 @@ mod tests {
         assert_eq!(first.floor().unwrap(), None);
         first.advance(OID).unwrap();
         let mut other = SOURCE;
-        other[0] = "another";
+        other[1] = "refs/heads/another";
         assert!(matches!(
             Checkpoint::open_at(dir.path(), store, other),
             Err(CheckpointError::Busy),
@@ -194,5 +201,26 @@ mod tests {
         checkpoint.advance(OID).unwrap();
         fs::write(&checkpoint.path, format!("{OID}\nextra")).unwrap();
         assert_eq!(checkpoint.floor(), Err(CheckpointError::Unavailable));
+    }
+
+    #[test]
+    fn equal_tip_retry_syncs_snapshot_after_a_visible_rename_failed_durability() {
+        let dir = tempdir();
+        let checkpoint =
+            Checkpoint::open_at(dir.path(), Path::new("/workspace.fls"), SOURCE).unwrap();
+        assert_eq!(
+            checkpoint.advance_with_sync(OID, |_| Err(io::Error::other("fsync failed"))),
+            Err(CheckpointError::Unavailable)
+        );
+        assert_eq!(checkpoint.floor().unwrap().as_deref(), Some(OID));
+        let mut synced = false;
+        checkpoint
+            .advance_with_sync(OID, |directory| {
+                directory.sync_all()?;
+                synced = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(synced);
     }
 }

@@ -61,10 +61,20 @@ fn post(state: &HubState, path: &str, token: &str, body: Value) -> (u16, Value) 
 fn owner_git_registry_import_refuses_peer_and_caller_supplied_trust() {
     const IMPORT: &str = "/api/v1/registry/git/import";
     let tmp = TempDir::new().unwrap();
-    let state = hub(&tmp);
+    let state = HubState::new(HubServerConfig {
+        trust_tailscale_headers: true,
+        ..hub(&tmp).config
+    });
     let input = json!({ "source_id": "workspace-registry" });
     assert_eq!(post(&state, IMPORT, PEER, input).0, 403);
     assert_eq!(call(&state, "GET", IMPORT, OWNER, None).0, 405);
+    let tailscale = HttpRequest::new("POST", IMPORT)
+        .with_header("Tailscale-User-Login", "lmcfarlin")
+        .with_json_body(&json!({ "source_id": "workspace-registry" }));
+    assert_eq!(handle_http_request(&state, &tailscale).status, 401);
+    let url_token = HttpRequest::new("POST", format!("{IMPORT}?token={OWNER}"))
+        .with_json_body(&json!({ "source_id": "workspace-registry" }));
+    assert_eq!(handle_http_request(&state, &url_token).status, 400);
     for key in [
         "endpoint",
         "branch_ref",

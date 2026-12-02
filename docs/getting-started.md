@@ -1097,6 +1097,10 @@ opens the store. A parent link can raise the store format.
 
 Authenticate to the Hub as the Owner and send
 `POST /api/v1/registry/git/import` with
-`{"source_id":"workspace-registry"}`. The response identifies the verified tip
-and the number of verified registry events. Pause imports while editing or
-revoking a designation, and let in-flight requests finish before rotating it.
+`{"source_id":"workspace-registry"}`. Use the Owner bearer token in the
+`Authorization` header or an authenticated Owner session cookie. The response
+identifies the verified tip and counts verified and newly applied events.
+The workspace audit records successful imports that applied events. If local
+event order conflicts with the source, the transaction rolls back. Pause
+imports and let in-flight requests finish before changing a designation or
+rotating its credentials.

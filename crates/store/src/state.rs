@@ -1053,19 +1053,37 @@ impl AgentRegistry for RedbStore {
     }
 
     fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError> {
-        self.import_registry_events_in_transaction(events, true)
-            .map(|_| ())
+        self.import_registry_events_in_transaction(
+            events,
+            crate::owner_registry::RegistryImportMode::Trusted,
+        )
+        .map(|_| ())
     }
 
     fn import_ordinary_registry_events(
         &self,
         events: &[RegistryEvent],
     ) -> Result<RegistryImportReport, StoreError> {
-        self.import_registry_events_in_transaction(events, false)
+        self.import_registry_events_in_transaction(
+            events,
+            crate::owner_registry::RegistryImportMode::Ordinary,
+        )
+        .map(|(report, _)| report)
     }
 }
 
 impl RedbStore {
+    pub(crate) fn import_owner_git_registry(
+        &self,
+        import: &crate::OwnerRegistryImport<'_>,
+    ) -> Result<usize, StoreError> {
+        self.import_registry_events_in_transaction(
+            import.events,
+            crate::owner_registry::RegistryImportMode::Owner(import),
+        )
+        .map(|(_, count)| count)
+    }
+
     fn check_registry_import_agent_id_in(
         &self,
         tx: &redb::WriteTransaction,
@@ -1139,14 +1157,31 @@ impl RedbStore {
     fn import_registry_events_in_transaction(
         &self,
         events: &[RegistryEvent],
-        allow_authority: bool,
-    ) -> Result<RegistryImportReport, StoreError> {
+        mode: crate::owner_registry::RegistryImportMode<'_>,
+    ) -> Result<(RegistryImportReport, usize), StoreError> {
+        use crate::owner_registry::{
+            FORMAT_CONSENT_REQUIRED, RegistryImportMode, RegistryReplayOrder,
+        };
+
         let tx = self.db.begin_write().map_err(backend)?;
-        if allow_authority {
+        let allow_authority = mode.allows_authority();
+        let owner = mode.owner();
+        let legacy = matches!(mode, RegistryImportMode::Trusted);
+        if legacy {
             raise_format(&tx, FORMAT_WITH_STATE)?;
         }
-        let mut accepted = false;
+        let mut accepted = 0;
+        let mut topology_changed = false;
+        let mut replay_order = RegistryReplayOrder::default();
         let mut deferrals = RegistryImportDeferrals::default();
+        let check_order = |order: &mut RegistryReplayOrder, ev, known| {
+            order.event(
+                ev,
+                known,
+                |name| Self::registry_agent_id_by_name_in(&tx, name),
+                |id| self.resolve_in_wtx(&tx, id),
+            )
+        };
         for ev in events {
             let existing_seq = {
                 let by_id = tx.open_table(AGENT_EVENT_IDS).map_err(backend)?;
@@ -1168,11 +1203,17 @@ impl RedbStore {
                         detail: "registry event payload differs from stored copy".into(),
                     });
                 }
+                if owner.is_some() {
+                    check_order(&mut replay_order, ev, true)?;
+                }
                 continue;
             }
 
             if !allow_authority && deferrals.is_pending_replay(ev)? {
                 continue;
+            }
+            if owner.is_some() {
+                check_order(&mut replay_order, ev, false)?;
             }
             match &ev.kind {
                 RegistryEventKind::AreaUpsert(area) => {
@@ -1191,13 +1232,30 @@ impl RedbStore {
                         continue;
                     }
                     if norm.parent.is_some() {
+                        if owner.is_some_and(|import| !import.raise_format) {
+                            let meta = tx.open_table(META).map_err(backend)?;
+                            let format = meta.get(FORMAT_KEY).map_err(backend)?;
+                            if format.is_none_or(|value| value.value() < FORMAT_WITH_AREA_PARENT) {
+                                return Err(StoreError::InvalidState(
+                                    FORMAT_CONSENT_REQUIRED.into(),
+                                ));
+                            }
+                        }
                         raise_format(&tx, FORMAT_WITH_AREA_PARENT)?;
                     }
                     let json = serde_json::to_string(&norm).map_err(backend)?;
-                    tx.open_table(AREAS)
-                        .map_err(backend)?
+                    let mut areas = tx.open_table(AREAS).map_err(backend)?;
+                    let before = areas
                         .insert(norm.area_key.as_str(), json.as_str())
                         .map_err(backend)?;
+                    if owner.is_some() && !topology_changed {
+                        let area = before
+                            .map(|raw| {
+                                serde_json::from_str::<AreaRecord>(raw.value()).map_err(decode)
+                            })
+                            .transpose()?;
+                        topology_changed = area.is_none_or(|area| area.parent != norm.parent);
+                    }
                 }
                 RegistryEventKind::AgentUpsert(rec) => {
                     if !allow_authority {
@@ -1213,26 +1271,27 @@ impl RedbStore {
                         )? {
                             continue;
                         }
+                    }
+                    if !allow_authority || owner.is_some() {
                         self.check_registry_import_agent_id_in(&tx, rec.id.iri())?;
                     }
                     if let Some(existing_id) =
                         Self::registry_agent_id_by_name_in(&tx, &rec.name_key)?.map(AgentId)
+                        && existing_id != rec.id
                     {
-                        if existing_id != rec.id {
-                            if !allow_authority {
-                                self.check_registry_import_agent_id_in(&tx, existing_id.iri())?;
-                            }
-                            self.alias_unpublished_id_in(
-                                &tx,
-                                Kind::Agent,
-                                existing_id.iri(),
-                                rec.id.iri(),
-                            )?;
-                            tx.open_table(AGENTS)
-                                .map_err(backend)?
-                                .remove(existing_id.as_str())
-                                .map_err(backend)?;
+                        if !allow_authority || owner.is_some() {
+                            self.check_registry_import_agent_id_in(&tx, existing_id.iri())?;
                         }
+                        self.alias_unpublished_id_in(
+                            &tx,
+                            Kind::Agent,
+                            existing_id.iri(),
+                            rec.id.iri(),
+                        )?;
+                        tx.open_table(AGENTS)
+                            .map_err(backend)?
+                            .remove(existing_id.as_str())
+                            .map_err(backend)?;
                     }
                     if rec.role == AgentRole::Lead && rec.status == AgentStatus::Active {
                         let mut agents = tx.open_table(AGENTS).map_err(backend)?;
@@ -1246,6 +1305,13 @@ impl RedbStore {
                                 && other.status == AgentStatus::Active
                                 && other.id != rec.id
                             {
+                                if owner.is_some() {
+                                    replay_order.agent(
+                                        &[other.id.iri()],
+                                        &[&other.name_key],
+                                        false,
+                                    )?;
+                                }
                                 other.status = AgentStatus::Retired;
                                 to_retire.push((
                                     other.id.as_str().to_owned(),
@@ -1282,13 +1348,23 @@ impl RedbStore {
                     {
                         continue;
                     }
+                    let normalized;
+                    let area_key = if owner.is_some() {
+                        normalized = validate_slug(area_key)
+                            .map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                        normalized.as_str()
+                    } else {
+                        area_key.as_str()
+                    };
                     raise_format(&tx, FORMAT_WITH_AREA_DELETE)?;
-                    tx.open_table(AREAS)
-                        .map_err(backend)?
-                        .remove(area_key.as_str())
-                        .map_err(backend)?;
+                    let mut areas = tx.open_table(AREAS).map_err(backend)?;
+                    let removed = areas.remove(area_key).map_err(backend)?.is_some();
+                    topology_changed |= owner.is_some() && removed;
                 }
                 RegistryEventKind::AgentRetire { id } => {
+                    if owner.is_some() {
+                        self.check_registry_import_agent_id_in(&tx, id.iri())?;
+                    }
                     let resolved = AgentId(self.resolve_in_wtx(&tx, id.iri())?);
                     let current = Self::registry_agent_in(&tx, resolved.iri())?;
                     if !allow_authority
@@ -1313,16 +1389,38 @@ impl RedbStore {
                     }
                 }
             }
-            if !allow_authority && !accepted {
+            if !legacy && accepted == 0 {
                 raise_format(&tx, FORMAT_WITH_STATE)?;
             }
             self.append_registry_event_in(&tx, ev)?;
-            accepted = true;
+            accepted += 1;
         }
-        if allow_authority || accepted {
+        if let Some(owner) = owner.filter(|_| accepted != 0) {
+            if topology_changed {
+                let areas = tx.open_table(AREAS).map_err(backend)?;
+                let areas = areas
+                    .iter()
+                    .map_err(backend)?
+                    .map(|row| {
+                        let (_, raw) = row.map_err(backend)?;
+                        serde_json::from_str(raw.value()).map_err(decode)
+                    })
+                    .collect::<Result<Vec<_>, StoreError>>()?;
+                let setting = director_setting_from_entry(
+                    self.authority_state_in(&tx, DIRECTOR_SETTING_SLUG)?,
+                )?;
+                crate::director::validate_registry_import_tree(areas, &setting)?;
+            }
+            let audit = owner.audit(accepted);
+            let args = authority_audit_args(&audit, owner.at.clone(), |slug| {
+                self.authority_state_in(&tx, slug)
+            })?;
+            self.upsert_state_in(&tx, args, None)?;
+        }
+        if legacy || accepted != 0 {
             tx.commit().map_err(backend)?;
         }
-        Ok(deferrals.into_report())
+        Ok((deferrals.into_report(), accepted))
     }
 }
 

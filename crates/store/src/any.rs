@@ -1128,6 +1128,18 @@ impl AnyStore {
         }
     }
 
+    /// Apply registry events from a verified Owner Git source and write the
+    /// audit entry in the same store transaction.
+    pub fn import_owner_git_registry(
+        &self,
+        import: &crate::OwnerRegistryImport<'_>,
+    ) -> Result<usize, StoreError> {
+        match &self.backend {
+            Backend::Ferro(s) => s.import_owner_git_registry(import),
+            Backend::Redb(s) => s.import_owner_git_registry(import),
+        }
+    }
+
     /// The format version the store file records.
     pub fn format_version(&self) -> Result<Option<u64>, StoreError> {
         match &self.backend {

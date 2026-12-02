@@ -40,6 +40,7 @@ pub mod health;
 pub mod knowledge;
 pub mod manifest;
 pub mod migrate;
+mod owner_registry;
 pub mod private;
 pub mod recovery;
 pub mod rollup;
@@ -78,6 +79,7 @@ pub use knowledge::{
     default_embedder, rank_bm25, rank_state_entries, rank_state_entries_mode,
     rank_state_entries_read_only, rank_state_entries_with,
 };
+pub use owner_registry::{EVENT_ORDER_CONFLICT, FORMAT_CONSENT_REQUIRED, OwnerRegistryImport};
 pub use rollup::{
     AttemptTotals, GateRunTotals, TotalsSource, attempt_totals, attempt_totals_from_rows,
     gate_run_totals, gate_run_totals_from_rows,
@@ -3833,8 +3835,9 @@ mod tests {
                 store
                     .import_ordinary_registry_events(&held[..1])
                     .unwrap()
-                    .deferred_event_ids,
-                [held[0].event_id.clone()],
+                    .deferred_event_ids
+                    .as_slice(),
+                std::slice::from_ref(&held[0].event_id),
             );
             assert_eq!(format_version(&store).unwrap(), base_format);
             assert!(store.registry_events_after(0).unwrap().is_empty());
