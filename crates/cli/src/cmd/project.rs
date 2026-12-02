@@ -84,11 +84,11 @@ pub struct CreateArgs {
     /// Make a virtual group: an area with no path. No directory, store, config block or git.
     #[arg(long = "virtual", conflicts_with_all = ["path", "git_init", "github", "credential"])]
     virtual_group: bool,
-    /// The name shown for the project or group. Use '/' to separate nested project names.
-    /// Without it, use the positional name or the root's lowercase directory name.
+    /// The name shown for the project or group. Defaults to the positional name or directory.
+    /// Use the authenticated Hub project API to create a nested project.
     #[arg(long)]
     name: Option<String>,
-    /// Create any missing ancestors as virtual groups.
+    /// Retained for retries. Use `create_parent` in the authenticated Hub project API to add ancestors.
     #[arg(long)]
     create_parent: bool,
     /// Resume a historical flat project whose existing store already holds --path.

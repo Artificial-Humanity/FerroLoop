@@ -2,14 +2,18 @@
 
 use std::collections::BTreeMap;
 
-use fl_core::agent::AreaRecord;
+use fl_core::agent::{AgentRecord, AreaRecord};
 use fl_core::at::At;
 use fl_core::authority::{
-    AreaTreeError, AuthorityAudit, DirectorSetting, ParentLinkError, parent_chain, relink_area,
+    AreaTreeError, AuthorityAudit, DirectorSetting, ParentLinkError, authority_runtime_args,
+    parent_chain, relink_area,
 };
+use fl_core::state::{StateEntry, StatePayload, UpsertStateArgs};
 use fl_core::store::StoreError;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::FORMAT_WITH_AREA_PARENT;
 
@@ -42,6 +46,20 @@ pub enum DirectorEditError {
     UnknownWorkspace(String),
     #[error(transparent)]
     ParentLink(#[from] ParentLinkError),
+    #[error("project `{0}` changed while the operation was prepared; retry")]
+    ProjectChanged(String),
+    #[error("only an authenticated Owner can {0}; use the Owner's Hub project API")]
+    ProjectOwnerRequired(&'static str),
+    #[error(
+        "cannot change project `{0}`: it is the configured Workspace. Clear the Workspace setting first"
+    )]
+    ProjectWorkspace(String),
+    #[error(
+        "cannot change project `{area}`: it has child `{child}`. Clear or move the child's parent link first"
+    )]
+    ProjectHasChild { area: String, child: String },
+    #[error("project has active agents")]
+    ProjectHasAgents(Vec<String>),
     #[error("a parent link requires format consent")]
     FormatConsent(Option<u64>),
     #[error(transparent)]
@@ -111,12 +129,7 @@ impl DirectorEdit {
                     if read_setting()?.workspace_node.as_deref() == Some(&record.area_key) {
                         return Err(DirectorEditError::WorkspaceHasParent(record.area_key));
                     }
-                    if !raise_format {
-                        let found = format_version()?;
-                        if found.is_none_or(|v| v < FORMAT_WITH_AREA_PARENT) {
-                            return Err(DirectorEditError::FormatConsent(found));
-                        }
-                    }
+                    require_format_consent(*raise_format, format_version)?;
                 }
                 let before = encode(
                     areas
@@ -151,6 +164,308 @@ impl DirectorEdit {
             },
         })
     }
+}
+
+pub(crate) const PROJECT_AREA_RECEIPT_SLUG: &str = "fl-authority-project-area-receipt";
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectAreaResolution {
+    Committed,
+    Cancelled,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ProjectAreaReceipt {
+    id: Uuid,
+    resolution: ProjectAreaResolution,
+}
+
+impl ProjectAreaReceipt {
+    pub(crate) fn read(entry: Option<StateEntry>) -> Result<Option<Self>, StoreError> {
+        let Some(entry) = entry else { return Ok(None) };
+        let StatePayload::Runtime(value) = entry.payload else {
+            return Err(StoreError::InvalidState(
+                "invalid project area receipt".into(),
+            ));
+        };
+        serde_json::from_value(value.value)
+            .map(Some)
+            .map_err(|e| StoreError::InvalidState(format!("invalid project area receipt: {e}")))
+    }
+
+    pub(crate) fn id(self) -> Uuid {
+        self.id
+    }
+}
+
+/// The durable config intent and registry write share this ID. The last receipt fences
+/// delayed writes even after a newer operation supersedes it.
+#[derive(Serialize, Deserialize)]
+pub struct ProjectAreaOperation {
+    id: Uuid,
+    previous: Option<Uuid>,
+}
+
+impl ProjectAreaOperation {
+    pub(crate) fn new(previous: Option<ProjectAreaReceipt>) -> Self {
+        Self {
+            id: Uuid::now_v7(),
+            previous: previous.map(ProjectAreaReceipt::id),
+        }
+    }
+
+    /// An absent receipt for this ID does not prove its write failed. Resolving an
+    /// absent receipt must publish Cancelled against the same predecessor CAS.
+    pub(crate) fn resolution(
+        &self,
+        receipt: Option<StateEntry>,
+    ) -> Result<Option<ProjectAreaResolution>, StoreError> {
+        let receipt = ProjectAreaReceipt::read(receipt)?;
+        if let Some(receipt) = &receipt
+            && receipt.id == self.id
+        {
+            return Ok(Some(receipt.resolution));
+        }
+        if receipt.map(ProjectAreaReceipt::id) != self.previous {
+            return Err(StoreError::InvalidState(
+                "project area receipt was superseded; cannot reconcile the config intent".into(),
+            ));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn check_write(&self, receipt: Option<StateEntry>) -> Result<bool, StoreError> {
+        match self.resolution(receipt)? {
+            Some(ProjectAreaResolution::Cancelled) => Err(StoreError::InvalidState(
+                "the project area operation was cancelled".into(),
+            )),
+            Some(ProjectAreaResolution::Committed) => Ok(false),
+            None => Ok(true),
+        }
+    }
+
+    pub(crate) fn receipt(
+        &self,
+        resolution: ProjectAreaResolution,
+        at: At,
+        by: &str,
+    ) -> Result<UpsertStateArgs, StoreError> {
+        Ok(authority_runtime_args(
+            PROJECT_AREA_RECEIPT_SLUG.to_owned(),
+            encode(ProjectAreaReceipt {
+                id: self.id,
+                resolution,
+            })?,
+            at,
+            by,
+        ))
+    }
+}
+
+/// Registry mutations used by the project entrypoints. The Hub translates its authenticated
+/// authority to this store policy. A local audit actor is never evidence of Owner authority.
+pub enum ProjectAreaEdit<'a> {
+    Publish {
+        area: &'a AreaRecord,
+        before: Option<&'a AreaRecord>,
+        ancestors: &'a [AreaRecord],
+        /// Present only for an authenticated Owner. The bool is first-format consent.
+        owner_raise_format: Option<bool>,
+    },
+    Delete {
+        key: &'a str,
+        before: Option<&'a AreaRecord>,
+        owner: bool,
+        at: &'a At,
+        by: &'a str,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct ProjectAreaPlan {
+    pub upserts: Vec<AreaRecord>,
+    pub delete: Option<AreaRecord>,
+    pub audits: Vec<AuthorityAudit>,
+}
+
+impl ProjectAreaEdit<'_> {
+    pub(crate) fn actor(&self) -> (&At, &str) {
+        match self {
+            Self::Publish { area, .. } => (&area.updated_at, &area.by),
+            Self::Delete { at, by, .. } => (at, by),
+        }
+    }
+
+    pub(crate) fn plan(
+        &self,
+        list_areas: impl FnOnce() -> Result<Vec<AreaRecord>, StoreError>,
+        read_setting: impl FnOnce() -> Result<DirectorSetting, StoreError>,
+        format_version: impl FnOnce() -> Result<Option<u64>, StoreError>,
+        final_agents: Option<impl FnOnce() -> Result<Vec<AgentRecord>, StoreError>>,
+    ) -> Result<ProjectAreaPlan, DirectorEditError> {
+        let mut areas: BTreeMap<_, _> = list_areas()?
+            .into_iter()
+            .map(|area| (area.area_key.clone(), area))
+            .collect();
+        let mut plan = ProjectAreaPlan::default();
+        let (key, before) = match self {
+            Self::Publish { area, before, .. } => (area.area_key.as_str(), *before),
+            Self::Delete { key, before, .. } => (*key, *before),
+        };
+        if areas.get(key) != before {
+            return Err(DirectorEditError::ProjectChanged(key.to_owned()));
+        }
+
+        match self {
+            Self::Publish {
+                area,
+                before,
+                ancestors,
+                owner_raise_format,
+            } => {
+                if let Some(before) = before {
+                    if before.parent != area.parent || !ancestors.is_empty() {
+                        return Err(DirectorEditError::ProjectChanged(key.to_owned()));
+                    }
+                    if before.name != area.name
+                        || before.purpose != area.purpose
+                        || before.path != area.path
+                    {
+                        if area.parent.is_some() {
+                            require_format_consent(
+                                owner_raise_format.unwrap_or(false),
+                                format_version,
+                            )?;
+                        }
+                        plan.upserts.push(normalize_project_area(area)?);
+                    }
+                    return Ok(plan);
+                }
+
+                let writes_link =
+                    area.parent.is_some() || ancestors.iter().any(|area| area.parent.is_some());
+                if writes_link {
+                    let consent = owner_raise_format.ok_or(
+                        DirectorEditError::ProjectOwnerRequired("create a nested project"),
+                    )?;
+                    require_format_consent(consent, format_version)?;
+                }
+                let workspace = read_setting()?.workspace_node;
+                for new in ancestors.iter().chain(std::iter::once(*area)) {
+                    let saved = normalize_project_area(new)?;
+                    let key = saved.area_key.as_str();
+                    if areas.contains_key(key) {
+                        return Err(DirectorEditError::ProjectChanged(key.to_owned()));
+                    }
+                    refuse_reserved_area(&areas, workspace.as_deref(), key)?;
+                    let mut unlinked = saved.clone();
+                    unlinked.parent = None;
+                    areas.insert(key.to_owned(), unlinked);
+                    if let Some(parent) = &saved.parent {
+                        relink_area(&areas, key, Some(parent))?;
+                        plan.audits
+                            .push(project_audit(&saved, "area_parent", None, Some(parent))?);
+                        areas.insert(key.to_owned(), saved.clone());
+                    }
+                    plan.upserts.push(saved);
+                }
+            }
+            Self::Delete { owner, at, by, .. } => {
+                let workspace = read_setting()?.workspace_node;
+                refuse_reserved_area(&areas, workspace.as_deref(), key)?;
+                if let Some(before) = before {
+                    let mut deleted = before.clone();
+                    deleted.updated_at = (*at).clone();
+                    deleted.by = (*by).to_owned();
+                    if let Some(parent) = &before.parent {
+                        if !owner {
+                            return Err(DirectorEditError::ProjectOwnerRequired(
+                                "delete a linked project",
+                            ));
+                        }
+                        plan.audits.push(project_audit(
+                            &deleted,
+                            "area_parent",
+                            Some(parent),
+                            None,
+                        )?);
+                    }
+                    plan.delete = Some(deleted);
+                }
+                if let Some(list_agents) = final_agents {
+                    let mut active = list_agents()?
+                        .into_iter()
+                        .filter(|agent| {
+                            agent.active_in_project(key, before.map(|area| area.name.as_str()))
+                        })
+                        .collect::<Vec<_>>();
+                    if !active.is_empty() {
+                        active.sort_by(|a, b| a.name_key.cmp(&b.name_key));
+                        return Err(DirectorEditError::ProjectHasAgents(
+                            active.into_iter().map(|agent| agent.display_name).collect(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(plan)
+    }
+}
+
+fn refuse_reserved_area(
+    areas: &BTreeMap<String, AreaRecord>,
+    workspace: Option<&str>,
+    key: &str,
+) -> Result<(), DirectorEditError> {
+    if workspace == Some(key) {
+        return Err(DirectorEditError::ProjectWorkspace(key.to_owned()));
+    }
+    if let Some(child) = areas
+        .values()
+        .find(|area| area.parent.as_deref() == Some(key))
+    {
+        return Err(DirectorEditError::ProjectHasChild {
+            area: key.to_owned(),
+            child: child.area_key.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn project_audit(
+    record: &AreaRecord,
+    change: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Result<AuthorityAudit, StoreError> {
+    Ok(AuthorityAudit {
+        change: change.to_owned(),
+        by: record.by.clone(),
+        at_ms: record.updated_at.unix_millis(),
+        area: Some(record.area_key.clone()),
+        before: encode(before)?,
+        after: encode(after)?,
+    })
+}
+
+fn normalize_project_area(area: &AreaRecord) -> Result<AreaRecord, StoreError> {
+    area.clone()
+        .normalized()
+        .map_err(|e| StoreError::InvalidState(e.to_string()))
+}
+
+fn require_format_consent(
+    raised: bool,
+    format_version: impl FnOnce() -> Result<Option<u64>, StoreError>,
+) -> Result<(), DirectorEditError> {
+    if !raised {
+        let found = format_version()?;
+        if found.is_none_or(|v| v < FORMAT_WITH_AREA_PARENT) {
+            return Err(DirectorEditError::FormatConsent(found));
+        }
+    }
+    Ok(())
 }
 
 /// Check the final area snapshot before committing an Owner registry import.

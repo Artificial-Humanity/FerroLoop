@@ -1062,12 +1062,20 @@ fn run(cli: Cli) -> Result<i32> {
                 }
                 None => cfg.workspace_state_store(&default_store),
             };
-            let _project_config = match &cmd {
+            let project_config = match &cmd {
                 cmd::agent::AgentCmd::Area {
                     cmd: cmd::agent::AreaCmd::Set { .. },
-                } => config::path()
-                    .map(|path| fl_hub::project_init::lock_project_configuration(&path))
-                    .transpose()?,
+                } => config::path(),
+                _ => None,
+            };
+            let _project_config = project_config
+                .as_deref()
+                .map(fl_hub::project_init::lock_project_configuration)
+                .transpose()?;
+            let project_topology = match &cmd {
+                cmd::agent::AgentCmd::Area {
+                    cmd: cmd::agent::AreaCmd::Set { .. },
+                } => Some(fl_hub::project_init::lock_project_topology(&store_path)?),
                 _ => None,
             };
             if let Some(dir) = store_path.parent()
@@ -1078,6 +1086,13 @@ fn run(cli: Cli) -> Result<i32> {
             }
             let store = fl_store::open_store(&store_path)
                 .with_context(|| format!("could not open the store at {}", store_path.display()))?;
+            if project_topology.is_some() {
+                fl_hub::project_init::recover_project_configuration(
+                    &store_path,
+                    &store,
+                    project_config.as_deref(),
+                )?;
+            }
             return match cmd::agent::run_with_store_file(&store, cmd, store.ferro_file()) {
                 Ok(()) => Ok(0),
                 Err((code, msg)) => {

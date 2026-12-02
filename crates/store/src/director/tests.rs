@@ -217,10 +217,10 @@ fn assert_director_audit_rollback(store: &AnyStore) {
     assert_eq!(parent_audit.after, "a");
 }
 
-fn race_edits(
-    first: impl FnOnce() -> EditResult + Send,
-    second: impl FnOnce() -> EditResult + Send,
-) -> (EditResult, EditResult) {
+fn race_edits<A: Send, B: Send>(
+    first: impl FnOnce() -> A + Send,
+    second: impl FnOnce() -> B + Send,
+) -> (A, B) {
     let start = Barrier::new(2);
     std::thread::scope(|scope| {
         let start = &start;
@@ -235,8 +235,6 @@ fn race_edits(
         (first.join().unwrap(), second.join().unwrap())
     })
 }
-
-type EditResult = Result<(DirectorChange, String), DirectorEditError>;
 
 fn assert_director_edit_races(first: &AnyStore, second: &AnyStore) {
     let at = At::from_unix_millis(10);
@@ -340,4 +338,153 @@ fn director_owner_edits_use_remote_ferrostore_transactions() {
     let store = open_store(&path).unwrap();
     assert!(store.is_remote());
     assert_director_audit_rollback(&store);
+}
+
+#[test]
+fn project_link_plan_rolls_back_ancestors_events_and_format_when_any_audit_fails() {
+    for_each_engine(|store| {
+        let at = At::from_unix_millis(10);
+        seed_director_areas(store, &at, &["root"]);
+        let mut ancestor = AreaRecord::new("middle", None, "test", at.clone(), "owner").unwrap();
+        ancestor.parent = Some("root".into());
+        let mut child = AreaRecord::new("leaf", None, "test", at, "owner").unwrap();
+        child.parent = Some("middle".into());
+        child.by = "x".repeat(fl_core::state::MAX_BODY_BYTES);
+        let format = store.format_version().unwrap();
+        let events = store.registry_events_after(0).unwrap();
+
+        let edit = ProjectAreaEdit::Publish {
+            area: &child,
+            before: None,
+            ancestors: &[ancestor],
+            owner_raise_format: Some(true),
+        };
+        assert!(matches!(
+            store.edit_project_areas(&edit),
+            Err(DirectorEditError::Store(StoreError::InvalidState(message)))
+                if message.contains("runtime value")
+        ));
+        assert!(store.get_area("middle").unwrap().is_none());
+        assert!(store.get_area("leaf").unwrap().is_none());
+        assert_eq!(store.format_version().unwrap(), format);
+        assert_eq!(store.registry_events_after(0).unwrap(), events);
+        assert!(store.state_revisions_after(0).unwrap().is_empty());
+    });
+}
+
+#[test]
+fn project_removal_and_owner_edits_cannot_leave_dangling_authority_on_either_engine() {
+    for_each_engine(|store| {
+        let at = At::from_unix_millis(10);
+        seed_director_areas(store, &at, &["a", "b", "c"]);
+        for picked in ["a", "b"] {
+            let before = store.get_area(picked).unwrap().unwrap();
+            let delete = ProjectAreaEdit::Delete {
+                key: picked,
+                before: Some(&before),
+                owner: false,
+                at: &at,
+                by: "owner",
+            };
+            let (delete, change) = race_edits(
+                || store.edit_project_areas(&delete),
+                || match picked {
+                    "a" => store.edit_director(&select_workspace("a"), at.clone(), "owner"),
+                    _ => store.edit_director(&parent_edit("c", "b"), at.clone(), "owner"),
+                },
+            );
+            assert_ne!(delete.is_ok(), change.is_ok(), "{delete:?}; {change:?}");
+            assert_eq!(store.get_area(picked).unwrap().is_some(), change.is_ok());
+        }
+    });
+}
+
+#[test]
+fn project_removal_refuses_agents_registered_after_its_preflight() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+
+    for_each_engine(|store| {
+        let at = At::from_unix_millis(10);
+        seed_director_areas(store, &at, &["leaf", "other"]);
+        let leaf = store.get_area("leaf").unwrap().unwrap();
+        let delete = ProjectAreaEdit::Delete {
+            key: "leaf",
+            before: Some(&leaf),
+            owner: true,
+            at: &at,
+            by: "owner",
+        };
+        store.check_project_area_edit(&delete).unwrap();
+        for (name, project, extra_areas) in [
+            ("Principal", "leaf", vec![]),
+            ("Extra", "other", vec!["leaf".into()]),
+        ] {
+            store
+                .register_agent(RegisterAgentArgs {
+                    display_name: name.into(),
+                    email: None,
+                    project: project.into(),
+                    role: AgentRole::Assistant,
+                    extra_areas,
+                    create_area: false,
+                    replace: false,
+                    at: at.clone(),
+                    by: "test".into(),
+                })
+                .unwrap();
+        }
+        let events = store.registry_events_after(0).unwrap();
+        assert!(matches!(
+            store.edit_project_areas(&delete),
+            Err(DirectorEditError::ProjectHasAgents(agents)) if agents == ["Extra", "Principal"]
+        ));
+        assert_eq!(store.get_area("leaf").unwrap(), Some(leaf));
+        assert_eq!(store.registry_events_after(0).unwrap(), events);
+    });
+}
+
+#[test]
+fn project_area_cancellation_fences_delayed_writes_after_a_later_receipt() {
+    for_each_engine(|store| {
+        let at = At::from_unix_millis(10);
+        let one = AreaRecord::new("one", None, "test", at.clone(), "owner").unwrap();
+        let two = AreaRecord::new("two", None, "test", at.clone(), "owner").unwrap();
+        let publish = |area| ProjectAreaEdit::Publish {
+            area,
+            before: None,
+            ancestors: &[],
+            owner_raise_format: None,
+        };
+
+        let cancelled = store.prepare_project_area_operation().unwrap();
+        assert_eq!(
+            store
+                .resolve_project_area_operation(&cancelled, at.clone())
+                .unwrap(),
+            ProjectAreaResolution::Cancelled,
+        );
+        assert!(
+            store
+                .edit_project_areas_with_receipt(&publish(&one), &cancelled)
+                .is_err()
+        );
+
+        let committed = store.prepare_project_area_operation().unwrap();
+        store
+            .edit_project_areas_with_receipt(&publish(&two), &committed)
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_project_area_operation(&committed, at)
+                .unwrap(),
+            ProjectAreaResolution::Committed,
+        );
+        assert!(
+            store
+                .edit_project_areas_with_receipt(&publish(&one), &cancelled)
+                .is_err()
+        );
+        assert_eq!(store.get_area("one").unwrap(), None);
+        assert_eq!(store.get_area("two").unwrap(), Some(two));
+    });
 }

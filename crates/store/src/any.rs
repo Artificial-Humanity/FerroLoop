@@ -23,7 +23,10 @@
 //!   this module existed, that fallback can repair a crash-damaged redb or
 //!   initialise an empty file). It never migrates.
 
-use crate::director::{DirectorChange, DirectorEdit, DirectorEditError};
+use crate::director::{
+    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit,
+    ProjectAreaOperation, ProjectAreaReceipt, ProjectAreaResolution,
+};
 use crate::manifest::{Manifest, ManifestError};
 use crate::{FerroStore, ImportReport, RedbStore, backend};
 use fl_core::agent::AgentRegistrationPolicy;
@@ -1145,6 +1148,63 @@ impl AnyStore {
         match &self.backend {
             Backend::Ferro(s) => s.edit_director(edit, &at, by),
             Backend::Redb(s) => s.edit_director(edit, &at, by),
+        }
+    }
+
+    /// Check a project registry mutation before adjacent config or filesystem changes.
+    pub fn check_project_area_edit(
+        &self,
+        edit: &ProjectAreaEdit<'_>,
+    ) -> Result<(), DirectorEditError> {
+        self.run_project_area_edit(edit, false, None)
+    }
+
+    /// Validate and commit project registry events, format changes, and authority audits together.
+    pub fn edit_project_areas(&self, edit: &ProjectAreaEdit<'_>) -> Result<(), DirectorEditError> {
+        self.run_project_area_edit(edit, true, None)
+    }
+
+    /// Prepare a fenced operation for a config-bearing project edit.
+    pub fn prepare_project_area_operation(&self) -> Result<ProjectAreaOperation, StoreError> {
+        let entry = self.get_state_by_key(
+            &StateScope::Workspace,
+            StateConcern::Runtime,
+            PROJECT_AREA_RECEIPT_SLUG,
+        )?;
+        Ok(ProjectAreaOperation::new(ProjectAreaReceipt::read(entry)?))
+    }
+
+    /// Commit the registry change and the exact config intent's receipt together.
+    pub fn edit_project_areas_with_receipt(
+        &self,
+        edit: &ProjectAreaEdit<'_>,
+        operation: &ProjectAreaOperation,
+    ) -> Result<(), DirectorEditError> {
+        self.run_project_area_edit(edit, true, Some(operation))
+    }
+
+    /// Return a previously committed outcome or durably cancel a write that may
+    /// still be in flight. A mere read of an absent receipt cannot settle it.
+    pub fn resolve_project_area_operation(
+        &self,
+        operation: &ProjectAreaOperation,
+        at: At,
+    ) -> Result<ProjectAreaResolution, StoreError> {
+        match &self.backend {
+            Backend::Ferro(s) => s.resolve_project_area_operation(operation, at),
+            Backend::Redb(s) => s.resolve_project_area_operation(operation, at),
+        }
+    }
+
+    fn run_project_area_edit(
+        &self,
+        edit: &ProjectAreaEdit<'_>,
+        apply: bool,
+        operation: Option<&ProjectAreaOperation>,
+    ) -> Result<(), DirectorEditError> {
+        match &self.backend {
+            Backend::Ferro(s) => s.edit_project_areas(edit, apply, operation),
+            Backend::Redb(s) => s.edit_project_areas(edit, apply, operation),
         }
     }
 

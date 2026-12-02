@@ -402,3 +402,58 @@ fn other_methods_are_refused() {
     let (status, _) = call(&state, "DELETE", SETTING, OWNER, None);
     assert_eq!(status, 405);
 }
+
+#[test]
+fn authenticated_project_routes_preserve_workspace_and_audit_linked_leaf_deletion() {
+    let tmp = TempDir::new().unwrap();
+    let hub = hub(&tmp);
+    seed_areas(&hub, &["workspace"]);
+    assert_eq!(
+        post(&hub, SETTING, OWNER, json!({"workspace_node": "workspace"})).0,
+        200
+    );
+
+    let child = json!({"kind": "virtual", "name": "workspace/Child", "raise_format": true});
+    assert_eq!(post(&hub, "/api/v1/projects", PEER, child.clone()).0, 403);
+    let (status, body) = post(&hub, "/api/v1/projects", OWNER, child);
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(
+        parent_of(&hub, "workspace-child").as_deref(),
+        Some("workspace")
+    );
+    let linked = audits(&hub)
+        .into_iter()
+        .find(|entry| entry.area.as_deref() == Some("workspace-child"))
+        .unwrap();
+    assert_eq!(linked.by, "lmcfarlin");
+    assert_eq!(linked.before, Value::Null);
+    assert_eq!(linked.after, "workspace");
+
+    for (key, credential, status) in [
+        ("workspace", OWNER, 409),
+        ("workspace-child", PEER, 403),
+        ("workspace-child", OWNER, 200),
+        ("workspace", OWNER, 409),
+    ] {
+        let path = format!("/api/v1/projects/{key}");
+        let (actual, body) = call(&hub, "DELETE", &path, credential, Some(&json!({})));
+        assert_eq!(actual, status, "{body}");
+    }
+    let entries = audits(&hub);
+    let removed = entries
+        .iter()
+        .find(|entry| entry.area.as_deref() == Some("workspace-child") && entry.after.is_null())
+        .unwrap();
+    assert_eq!(removed.before, "workspace");
+    assert_eq!(removed.by, "lmcfarlin");
+    let store = hub.open_store().unwrap();
+    assert!(store.get_area("workspace-child").unwrap().is_none());
+    assert!(store.get_area("workspace").unwrap().is_some());
+    assert_eq!(
+        read_director_setting(&*store)
+            .unwrap()
+            .workspace_node
+            .as_deref(),
+        Some("workspace")
+    );
+}

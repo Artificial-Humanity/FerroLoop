@@ -249,6 +249,16 @@ impl AgentRecord {
         format!("Co-authored-by: {} <{}>", self.display_name, self.email)
     }
 
+    /// Active membership for a project registry entry, including legacy display names.
+    pub fn active_in_project(&self, slug: &str, area_name: Option<&str>) -> bool {
+        let names = |candidate: &str| {
+            candidate.trim().eq_ignore_ascii_case(slug)
+                || area_name.is_some_and(|name| candidate.trim().eq_ignore_ascii_case(name.trim()))
+        };
+        self.status == AgentStatus::Active
+            && (names(&self.project) || self.extra_areas.iter().any(|area| names(area)))
+    }
+
     pub fn covers_area(&self, slug: &str) -> bool {
         self.project == slug || self.extra_areas.iter().any(|a| a == slug)
     }

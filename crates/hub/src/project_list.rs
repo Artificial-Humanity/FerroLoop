@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use fl_core::agent::{AgentRecord, AgentStatus, AreaRecord};
+use fl_core::agent::{AgentRecord, AreaRecord};
 use fl_core::ids::ProjectId;
 use fl_core::model::Project;
 use fl_core::state::validate_slug;
@@ -172,9 +172,18 @@ pub fn list_projects<R: AgentRegistry + ?Sized>(
     held: &[Project],
     registry: &R,
 ) -> Result<Vec<ProjectSummary>, InitError> {
-    let st = |e: fl_core::store::StoreError| failed(format!("workspace store: {e}"));
     let doc = read_config(config_path)?;
     let entries = config_entries(&doc, config_path)?;
+    list_projects_from_entries(&entries, stores, held, registry)
+}
+
+pub(crate) fn list_projects_from_entries<R: AgentRegistry + ?Sized>(
+    entries: &[ConfigEntry],
+    stores: &[StoreHint],
+    held: &[Project],
+    registry: &R,
+) -> Result<Vec<ProjectSummary>, InitError> {
+    let st = |e: fl_core::store::StoreError| failed(format!("workspace store: {e}"));
     let areas: BTreeMap<String, AreaRecord> = registry
         .list_areas()
         .map_err(st)?
@@ -208,7 +217,7 @@ pub fn list_projects<R: AgentRegistry + ?Sized>(
     };
 
     let mut out: BTreeMap<String, ProjectSummary> = BTreeMap::new();
-    for e in &entries {
+    for e in entries {
         let Some(slug) = e.slug().filter(|s| validate_slug(s).is_ok()) else {
             continue;
         };
@@ -266,7 +275,7 @@ pub fn list_projects<R: AgentRegistry + ?Sized>(
         }
     }
     for (slug, area) in &areas {
-        if area.is_virtual() && !is_project_slug(slug, &entries, stores, held) {
+        if area.is_virtual() && !is_project_slug(slug, entries, stores, held) {
             out.insert(
                 slug.clone(),
                 make(slug, ProjectKind::Virtual, None, None, None),
@@ -281,12 +290,7 @@ pub fn list_projects<R: AgentRegistry + ?Sized>(
 /// case (`FerroLoop`, `FERROLOOP` and `ferroloop` are one project). This is the one matcher
 /// the active-agent count and the removal of a project use.
 pub fn agent_in_project(agent: &AgentRecord, slug: &str, area_name: Option<&str>) -> bool {
-    let names = |candidate: &str| {
-        candidate.trim().eq_ignore_ascii_case(slug)
-            || area_name.is_some_and(|n| candidate.trim().eq_ignore_ascii_case(n.trim()))
-    };
-    agent.status == AgentStatus::Active
-        && (names(&agent.project) || agent.extra_areas.iter().any(|a| names(a)))
+    agent.active_in_project(slug, area_name)
 }
 
 /// What to change in a project. A field that is `None` is left as it is.
@@ -419,6 +423,7 @@ where
     W: Deref<Target = AnyStore>,
 {
     let _one_at_a_time = lock_project_configuration(&paths.config_path)?;
+    let _topology = crate::project_config_lock::acquire_topology(&paths.workspace_store)?;
     if req.is_empty() {
         return Err(invalid(
             "nothing to change: pass `name`, `purpose`, `path`, `github` or `credential`",
@@ -437,6 +442,7 @@ where
     let st = |e: fl_core::store::StoreError| failed(format!("workspace store: {e}"));
 
     let ws = open_workspace()?;
+    crate::project_config_edit::recover(&paths.workspace_store, &ws, Some(&paths.config_path))?;
     let held = ws.list_projects().map_err(st)?;
     let listed = list_projects(&paths.config_path, stores, &held, &*ws)?;
     let Some(current) = listed.into_iter().find(|p| p.slug == slug) else {

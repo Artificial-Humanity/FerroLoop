@@ -1111,11 +1111,16 @@ fn a_virtual_group_writes_its_area_and_nothing_else() {
             .with_extension("toml.projects.lock")
             .is_file()
     );
-    let made: Vec<String> = fs::read_dir(&sb.paths.store_dir)
+    let mut made: Vec<String> = fs::read_dir(&sb.paths.store_dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(made, ["fl.fls"], "only the workspace store");
+    made.sort();
+    assert_eq!(
+        made,
+        ["fl.fls", "fl.fls.director.lock"],
+        "only workspace files"
+    );
     assert!(!sb.base.join("work").exists(), "no project directory");
 
     let listed = sb.list();
@@ -2823,7 +2828,7 @@ fn directory_create_only_retries_a_registered_linked_project_without_updates() {
     let seeded = hub.post(
         OWNER,
         &json!({
-            "name": "Lab/Child", "path": root, "create_parent": true,
+            "name": "Lab/Child", "path": root, "create_parent": true, "raise_format": true,
             "purpose": "original purpose", "github": "example/original",
         }),
     );
@@ -3688,7 +3693,21 @@ fn nested_project_routes_agree_and_protect_parent_links() {
             .unwrap()
             .is_none()
     );
-    let resp = hub.post(OWNER, &request);
+    let format = hub.workspace().format_version().unwrap();
+    let refused = hub.post(OWNER, &request);
+    assert_eq!(refused.status, 409, "{}", text_of(&refused));
+    assert_eq!(body_of(&refused)["needs_raise_format"], true);
+    assert_eq!(hub.workspace().format_version().unwrap(), format);
+    assert!(
+        hub.workspace()
+            .get_area("kaggle-pokemon")
+            .unwrap()
+            .is_none()
+    );
+
+    let mut approved = request.clone();
+    approved["raise_format"] = json!(true);
+    let resp = hub.post(OWNER, &approved);
     assert_eq!(resp.status, 201, "{}", error_of(&resp));
     assert_eq!(body_of(&resp)["name"], "Kaggle/Pokémon/Audit/結果");
     assert_eq!(body_of(&resp)["parent"], "kaggle-pokemon-audit");
@@ -3788,6 +3807,159 @@ fn project_and_roster_reads_follow_stored_parent_links_for_flat_names() {
             assert_eq!(row["ancestors"], ancestors, "{slug}");
         }
     }
+}
+
+#[test]
+fn nested_directory_creation_preflights_consent_and_leaves_no_link_on_config_failure() {
+    let hub = Hub::new();
+    let root = hub.work("child-checkout");
+    let mut request = json!({
+        "name": "Lab/Child", "path": root, "create_parent": true, "git_init": true
+    });
+    let format = hub.workspace().format_version().unwrap();
+    let denied = hub.post(OWNER, &request);
+    assert_eq!(denied.status, 409, "{}", text_of(&denied));
+    assert_eq!(body_of(&denied)["needs_raise_format"], true);
+    assert!(!root.exists());
+    assert!(!hub.data_file("lab-child.fls").exists());
+    assert!(!hub.config().exists());
+
+    request["raise_format"] = json!(true);
+    crate::project_delete::hooks::inject(crate::project_delete::hooks::Fault::WriteConfig);
+    let failed = hub.post(OWNER, &request);
+    crate::project_delete::hooks::reset();
+    assert_eq!(failed.status, 500, "{}", text_of(&failed));
+    assert!(!hub.config().exists());
+    {
+        let ws = hub.workspace();
+        assert!(ws.get_area("lab").unwrap().is_none());
+        assert!(ws.get_area("lab-child").unwrap().is_none());
+        assert_eq!(ws.format_version().unwrap(), format);
+    }
+    let approved = hub.post(OWNER, &request);
+    assert_eq!(approved.status, 201, "{}", text_of(&approved));
+    assert_eq!(body_of(&approved)["parent"], "lab");
+    assert_eq!(commit_count(&root), 1);
+}
+
+#[test]
+fn directory_project_rechecks_virtual_ancestors_after_opening_its_store() {
+    use crate::project_init::{InitPolicy, init_project_with_policy};
+
+    let sb = Sandbox::new();
+    let mut request = sb.request(&sb.dir("child"));
+    request.display_name = Some("Lab/Nested/Child".into());
+    request.create_parent = true;
+    request.git_init = false;
+    let block = format!(
+        "[[project]]\nname = \"lab-nested\"\nroot = {:?}\n",
+        sb.dir("other")
+    );
+    let result = init_project_with_policy(
+        &request,
+        &sb.paths,
+        InitPolicy {
+            owner_raise_format: Some(true),
+            ..InitPolicy::default()
+        },
+        || sb.open_ws(),
+        |resolved| {
+            fs::write(&sb.paths.config_path, &block).unwrap();
+            Sandbox::open_project(&resolved.store)
+        },
+    );
+    assert!(
+        matches!(result, Err(InitError::Conflict(ref msg)) if msg.contains("lab-nested") && msg.contains("directory-backed project")),
+        "{result:?}"
+    );
+    assert!(sb.workspace().list_areas().unwrap().is_empty());
+    assert_eq!(sb.config(), block);
+    assert!(!crate::project_config_edit::is_pending(&sb.paths.workspace_store).unwrap());
+}
+
+#[test]
+fn virtual_project_rechecks_its_leaf_and_ancestors_after_opening_the_workspace() {
+    use crate::project_init::{InitPolicy, create_virtual_with_policy};
+
+    for slug in ["lab", "lab-child"] {
+        let sb = Sandbox::new();
+        let mut request = sb.vrequest("Lab/Child");
+        request.create_parent = true;
+        let block = format!(
+            "[[project]]\nname = \"{slug}\"\nroot = {:?}\n",
+            sb.dir("other")
+        );
+        let result = create_virtual_with_policy(
+            &request,
+            &sb.paths,
+            InitPolicy {
+                owner_raise_format: Some(true),
+                ..InitPolicy::default()
+            },
+            || {
+                fs::write(&sb.paths.config_path, &block).unwrap();
+                sb.open_ws()
+            },
+        );
+        assert!(
+            matches!(result, Err(InitError::Conflict(ref msg)) if msg.contains(slug) && msg.contains("directory-backed project")),
+            "{result:?}"
+        );
+        assert!(sb.workspace().list_areas().unwrap().is_empty());
+        assert_eq!(sb.config(), block);
+    }
+}
+
+#[test]
+fn a_durable_nested_create_keeps_its_config_when_sync_delivery_fails() {
+    use fl_core::store::StoreError;
+    use fl_store::ferrostore::{SyncAdapter, SyncBatch, SyncMode};
+
+    struct Offline;
+    impl SyncAdapter for Offline {
+        fn name(&self) -> &str {
+            "offline"
+        }
+
+        fn on_commit(&self, _: &SyncBatch) -> Result<(), StoreError> {
+            Err(StoreError::Backend("test adapter is offline".into()))
+        }
+    }
+
+    let sb = Sandbox::new();
+    let store = fl_store::FerroStore::open(&sb.paths.workspace_store).unwrap();
+    store
+        .attach_sync_adapter(SyncMode::WriteThrough, std::sync::Arc::new(Offline))
+        .unwrap();
+    let mut request = sb.request(&sb.dir("child"));
+    request.display_name = Some("Lab/Child".into());
+    request.create_parent = true;
+    let result = crate::project_init::init_project_with_policy(
+        &request,
+        &sb.paths,
+        crate::project_init::InitPolicy {
+            create_only: false,
+            owner_raise_format: Some(true),
+        },
+        || Ok(Box::new(store.into())),
+        |resolved| Sandbox::open_project(&resolved.store),
+    );
+    assert!(matches!(
+        result,
+        Err(InitError::Topology(
+            fl_store::director::DirectorEditError::Store(StoreError::Undelivered { .. })
+        ))
+    ));
+    assert_eq!(sb.blocks()[0]["name"].as_str(), Some("lab-child"));
+    assert_eq!(
+        sb.workspace()
+            .get_area("lab-child")
+            .unwrap()
+            .unwrap()
+            .parent
+            .as_deref(),
+        Some("lab")
+    );
 }
 
 #[test]
@@ -3957,9 +4129,26 @@ fn legacy_project_retry_preserves_an_unbound_old_slug_and_its_existing_store() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["name"].as_str(), Some("kaggle-pok-mon"));
 
-    // The old spelling cannot redirect a legitimate creation at another root.
+    // A different root is a new nested creation even with the old display spelling.
     request.path = sb.dir("other-root");
-    let separate = sb.init(&request).unwrap();
+    assert!(matches!(
+        sb.init(&request),
+        Err(InitError::Topology(
+            fl_store::director::DirectorEditError::ProjectOwnerRequired(_)
+        ))
+    ));
+    assert!(!request.path.exists());
+    let separate = crate::project_init::init_project_with_policy(
+        &request,
+        &sb.paths,
+        crate::project_init::InitPolicy {
+            create_only: false,
+            owner_raise_format: Some(true),
+        },
+        || sb.open_ws(),
+        |resolved| Sandbox::open_project(&resolved.store),
+    )
+    .unwrap();
     assert_eq!(separate.slug, "kaggle-pokemon");
     assert_ne!(separate.project, original.project);
 }
@@ -4088,11 +4277,256 @@ fn nested_hub_honors_the_config_lock_but_list_does_not_create_it() {
     let held = options.open(lock).unwrap();
     held.try_lock().unwrap();
     let root = hub.work("busy");
-    let request = json!({"name": "Kaggle/Pokémon", "path": root, "create_parent": true});
+    let request = json!({
+        "name": "Kaggle/Pokémon", "path": root, "create_parent": true, "raise_format": true
+    });
     let rejected = hub.post(OWNER, &request);
     assert_eq!(rejected.status, 409, "{}", error_of(&rejected));
     assert!(error_of(&rejected).contains("busy"));
     assert!(!root.exists());
     drop(held);
     assert_eq!(hub.post(OWNER, &request).status, 201);
+}
+
+#[cfg(unix)]
+fn serve_project_fixture(hub: &Hub) -> fl_store::FerroStoreServer {
+    let path = hub.state.config.store_path.with_extension("fls");
+    let server = fl_store::FerroStoreServer::bind_unix(
+        fl_store::default_socket_path_for_store(&path),
+        fl_store::FerroStore::open(path).unwrap(),
+    )
+    .unwrap();
+    assert!(hub.workspace().is_remote());
+    server
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_project_create_recovers_the_config_after_a_lost_ferrostore_reply() {
+    use crate::project_delete::hooks::{self, Fault};
+
+    let mut hub = Hub::new();
+    let _server = serve_project_fixture(&hub);
+    let request = json!({
+        "name": "Lab/Child", "path": hub.work("child"), "create_parent": true,
+        "raise_format": true, "create_only": true,
+    });
+    hooks::inject(Fault::LoseCommitReplyAndDisconnect);
+    let uncertain = hub.post(OWNER, &request);
+    hooks::reset();
+    assert_eq!(uncertain.status, 500, "{}", text_of(&uncertain));
+    assert!(error_of(&uncertain).contains("outcome unconfirmed"));
+    assert!(!hub.config().exists());
+    assert!(crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+
+    let before = {
+        let ws = hub.workspace();
+        let area = ws.get_area("lab-child").unwrap().unwrap();
+        assert_eq!(area.parent.as_deref(), Some("lab"));
+        assert_eq!(
+            ws.format_version().unwrap(),
+            Some(fl_store::FORMAT_WITH_AREA_PARENT)
+        );
+        ws.registry_events_after(0).unwrap()
+    };
+    // A separate store can use the same config (as with an explicit CLI --db). It does
+    // not share the first store's pending intent.
+    let mut other = HubState::new(HubServerConfig {
+        store_path: hub.base.join("data/other.fls"),
+        ..hub.state.config.clone()
+    });
+    other.store_backend = Some(fl_store::BackendKind::Ferro);
+    let response = handle_http_request(
+        &other,
+        &HttpRequest::new("POST", "/api/v1/projects")
+            .with_header("Authorization", format!("Bearer {OWNER}"))
+            .with_json_body(&json!({ "path": hub.work("other") })),
+    );
+    assert_eq!(response.status, 201, "{}", text_of(&response));
+    let changed = format!(
+        "# independent project\n{}",
+        fs::read_to_string(hub.config()).unwrap()
+    );
+    fs::write(hub.config(), &changed).unwrap();
+
+    let config = hub.state.config.clone();
+    hub.state = HubState::new(config);
+    hub.state.store_backend = Some(fl_store::BackendKind::Ferro);
+    let retried = hub.post(OWNER, &request);
+    assert_eq!(retried.status, 200, "{}", text_of(&retried));
+    assert!(!crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+    let config = fs::read_to_string(hub.config()).unwrap();
+    assert!(config.starts_with(&changed));
+    assert_eq!(config.matches("name = \"lab-child\"").count(), 1);
+    assert_eq!(hub.workspace().registry_events_after(0).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_project_delete_recovers_the_config_after_a_lost_ferrostore_reply() {
+    use crate::project_delete::hooks::{self, Fault};
+
+    let mut hub = Hub::new();
+    let _server = serve_project_fixture(&hub);
+    let root = hub.work("child");
+    let created = hub.post(
+        OWNER,
+        &json!({
+            "name": "Lab/Child", "path": root, "create_parent": true, "raise_format": true
+        }),
+    );
+    assert_eq!(created.status, 201, "{}", text_of(&created));
+    let original = fs::read_to_string(hub.config()).unwrap();
+
+    hooks::inject(Fault::LoseCommitReplyAndDisconnect);
+    let uncertain = hub.delete(OWNER, "lab-child", Some(&json!({"delete_store": true})));
+    hooks::reset();
+    assert_eq!(uncertain.status, 500, "{}", text_of(&uncertain));
+    assert!(error_of(&uncertain).contains("outcome unconfirmed"));
+    assert_eq!(fs::read_to_string(hub.config()).unwrap(), original);
+    assert!(crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+    let events = {
+        let ws = hub.workspace();
+        assert!(ws.get_area("lab-child").unwrap().is_none());
+        ws.registry_events_after(0).unwrap()
+    };
+    let unrelated = "# keep this comment\nmanual_flag = true\n\n";
+    let changed = format!("{unrelated}{original}");
+    let conflicting = changed.replace(
+        "name = \"lab-child\"",
+        "name = \"lab-child\"\nowner_note = \"keep me\"",
+    );
+    fs::write(hub.config(), &conflicting).unwrap();
+    let rejected = hub.patch(OWNER, "lab", &json!({"purpose": "Recover the config"}));
+    assert_eq!(rejected.status, 409, "{}", text_of(&rejected));
+    assert!(error_of(&rejected).contains("restore the original project block"));
+    assert_eq!(fs::read_to_string(hub.config()).unwrap(), conflicting);
+    assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
+    assert!(crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+
+    // Resolve the target conflict, retaining the independent setting. A fresh Hub can
+    // finish the precise operation with the persisted receipt and intent.
+    fs::write(hub.config(), &changed).unwrap();
+    let config = hub.state.config.clone();
+    hub.state = HubState::new(config);
+    hub.state.store_backend = Some(fl_store::BackendKind::Ferro);
+    let edit = hub.patch(OWNER, "lab", &json!({"purpose": "Recover the config"}));
+    assert_eq!(edit.status, 200, "{}", text_of(&edit));
+    assert!(!crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+    let recovered = fs::read_to_string(hub.config()).unwrap();
+    assert!(recovered.starts_with(unrelated.trim_end()));
+    assert!(!recovered.contains("lab-child"));
+    let after = hub.workspace().registry_events_after(0).unwrap();
+    assert_eq!(after.len(), events.len() + 1);
+    assert_eq!(&after[..events.len()], &events);
+    assert!(root.is_dir());
+    assert!(hub.data_file("lab-child.fls").is_file());
+}
+
+#[test]
+fn linked_project_delete_checks_the_config_snapshot_used_for_preflight() {
+    use crate::project_delete::hooks;
+
+    let hub = Hub::new();
+    let created = hub.post(
+        OWNER,
+        &json!({
+            "name": "Lab/Child", "path": hub.work("child"),
+            "create_parent": true, "raise_format": true,
+        }),
+    );
+    assert_eq!(created.status, 201, "{}", text_of(&created));
+    let original = fs::read_to_string(hub.config()).unwrap();
+    let conflicting = original.replace(
+        "name = \"lab-child\"",
+        "name = \"lab-child\"\nowner_note = \"edited after preflight\"",
+    );
+    let config = hub.config();
+    let late_write = conflicting.clone();
+    hooks::before_unregister(move || fs::write(config, late_write).unwrap());
+
+    let response = hub.delete(OWNER, "lab-child", None);
+    assert_eq!(response.status, 409, "{}", text_of(&response));
+    assert_eq!(fs::read_to_string(hub.config()).unwrap(), conflicting);
+    assert!(hub.workspace().get_area("lab-child").unwrap().is_some());
+    assert!(!crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+
+    let config = hub.config();
+    hooks::before_unregister(move || {
+        fs::write(config, format!("# keep\nunrelated = 42\n\n{conflicting}")).unwrap();
+    });
+    let response = hub.delete(OWNER, "lab-child", None);
+    assert_eq!(response.status, 200, "{}", text_of(&response));
+    assert!(
+        fs::read_to_string(hub.config())
+            .unwrap()
+            .starts_with("# keep\nunrelated = 42")
+    );
+    assert!(hub.workspace().get_area("lab-child").unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_project_create_confirms_a_lost_reply_when_the_store_is_reachable() {
+    use crate::project_delete::hooks::{self, Fault};
+
+    let hub = Hub::new();
+    let _server = serve_project_fixture(&hub);
+    hooks::inject(Fault::LoseCommitReply);
+    let created = hub.post(
+        OWNER,
+        &json!({
+            "name": "Lab/Child", "path": hub.work("child"), "create_parent": true,
+            "raise_format": true,
+        }),
+    );
+    hooks::reset();
+    assert_eq!(created.status, 201, "{}", text_of(&created));
+    assert_eq!(body_of(&created)["parent"], "lab");
+    assert!(!crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+    assert!(
+        fs::read_to_string(hub.config())
+            .unwrap()
+            .contains("lab-child")
+    );
+}
+
+#[test]
+fn linked_delete_reports_new_active_membership_from_the_final_store_check() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+
+    let hub = Hub::new();
+    let created = hub.post(
+        OWNER,
+        &json!({
+            "name": "Lab/Child", "path": hub.work("child"), "create_parent": true, "raise_format": true
+        }),
+    );
+    assert_eq!(created.status, 201, "{}", text_of(&created));
+    let original = fs::read(hub.config()).unwrap();
+    let physical = hub.state.config.store_path.with_extension("fls");
+
+    crate::project_delete::hooks::before_unregister(move || {
+        let store = fl_store::open_store(&physical).unwrap();
+        store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Late".into(),
+                email: None,
+                project: "lab".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec!["lab-child".into()],
+                create_area: false,
+                replace: false,
+                at: fl_exec::stamp::now(),
+                by: "tester".into(),
+            })
+            .unwrap();
+    });
+    let response = hub.delete(OWNER, "lab-child", None);
+    assert_eq!(response.status, 409, "{}", text_of(&response));
+    assert_eq!(body_of(&response)["active_agents"], json!(["Late"]));
+    assert_eq!(body_of(&response)["active_agent_count"], 1);
+    assert_eq!(fs::read(hub.config()).unwrap(), original);
+    assert!(!crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+    assert!(hub.workspace().get_area("lab-child").unwrap().is_some());
 }

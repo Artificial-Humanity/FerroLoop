@@ -8,7 +8,7 @@ use fl_core::agent::{
 };
 use fl_core::at::At;
 use fl_core::authority::{
-    DIRECTOR_SETTING_SLUG, authority_audit_args, authority_runtime_args,
+    AuthorityAudit, DIRECTOR_SETTING_SLUG, authority_audit_args, authority_runtime_args,
     director_setting_from_entry,
 };
 use fl_core::ids::{AgentId, Kind, RevisionId, StateId};
@@ -25,7 +25,10 @@ use fl_core::store::{
 };
 use redb::{ReadableTable, TableDefinition};
 
-use crate::director::{DirectorChange, DirectorEdit, DirectorEditError};
+use crate::director::{
+    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit,
+    ProjectAreaOperation, ProjectAreaResolution,
+};
 use crate::{
     ALIASES, FORMAT_KEY, FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE,
     HANDLE_OF, HANDLES, IDS, META, RedbStore, additive, backend, decode, index_new, json_at,
@@ -610,21 +613,8 @@ impl RedbStore {
                 raw.map(|v| serde_json::from_str(v.value()).map_err(decode))
                     .transpose()
             },
-            || {
-                let areas = tx.open_table(AREAS).map_err(backend)?;
-                areas
-                    .iter()
-                    .map_err(backend)?
-                    .map(|row| {
-                        let (_, raw) = row.map_err(backend)?;
-                        serde_json::from_str(raw.value()).map_err(decode)
-                    })
-                    .collect()
-            },
-            || {
-                let meta = tx.open_table(META).map_err(backend)?;
-                Ok(meta.get(FORMAT_KEY).map_err(backend)?.map(|v| v.value()))
-            },
+            || Self::list_areas_in(&tx),
+            || Self::format_version_in(&tx),
         )?;
 
         let change = match plan.change {
@@ -646,13 +636,146 @@ impl RedbStore {
                 DirectorChange::Parent(area)
             }
         };
-        let args = authority_audit_args(&plan.audit, at.clone(), |slug| {
-            self.authority_state_in(&tx, slug)
-        })?;
-        let slug = args.slug.clone();
-        self.upsert_state_in(&tx, args, None)?;
+        let slug = self.append_authority_audit_in(&tx, &plan.audit, at.clone())?;
         tx.commit().map_err(backend)?;
         Ok((change, slug))
+    }
+
+    pub(crate) fn edit_project_areas(
+        &self,
+        edit: &ProjectAreaEdit<'_>,
+        apply: bool,
+        operation: Option<&ProjectAreaOperation>,
+    ) -> Result<(), DirectorEditError> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        if let Some(operation) = operation
+            && !operation.check_write(self.authority_state_in(&tx, PROJECT_AREA_RECEIPT_SLUG)?)?
+        {
+            return Ok(());
+        }
+        let plan = edit.plan(
+            || Self::list_areas_in(&tx),
+            || director_setting_from_entry(self.authority_state_in(&tx, DIRECTOR_SETTING_SLUG)?),
+            || Self::format_version_in(&tx),
+            apply.then_some(|| Self::list_project_agents_in(&tx)),
+        )?;
+        if !apply {
+            return Ok(());
+        }
+        for area in &plan.upserts {
+            self.upsert_area_in(&tx, area)?;
+        }
+        if let Some(area) = plan.delete {
+            self.delete_area_in(&tx, &area.area_key, area.updated_at, &area.by)?;
+        }
+        for audit in &plan.audits {
+            self.append_authority_audit_in(&tx, audit, At::from_unix_millis(audit.at_ms))?;
+        }
+        if let Some(operation) = operation {
+            let (at, by) = edit.actor();
+            self.upsert_state_in(
+                &tx,
+                operation.receipt(ProjectAreaResolution::Committed, at.clone(), by)?,
+                None,
+            )?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(())
+    }
+
+    pub(crate) fn resolve_project_area_operation(
+        &self,
+        operation: &ProjectAreaOperation,
+        at: At,
+    ) -> Result<ProjectAreaResolution, StoreError> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        if let Some(result) =
+            operation.resolution(self.authority_state_in(&tx, PROJECT_AREA_RECEIPT_SLUG)?)?
+        {
+            return Ok(result);
+        }
+        self.upsert_state_in(
+            &tx,
+            operation.receipt(
+                ProjectAreaResolution::Cancelled,
+                at,
+                "project-config-recovery",
+            )?,
+            None,
+        )?;
+        tx.commit().map_err(backend)?;
+        Ok(ProjectAreaResolution::Cancelled)
+    }
+
+    fn list_areas_in(tx: &redb::WriteTransaction) -> Result<Vec<AreaRecord>, StoreError> {
+        tx.open_table(AREAS)
+            .map_err(backend)?
+            .iter()
+            .map_err(backend)?
+            .map(|row| {
+                let (_, raw) = row.map_err(backend)?;
+                serde_json::from_str(raw.value()).map_err(decode)
+            })
+            .collect()
+    }
+
+    fn list_project_agents_in(tx: &redb::WriteTransaction) -> Result<Vec<AgentRecord>, StoreError> {
+        tx.open_table(AGENTS)
+            .map_err(backend)?
+            .iter()
+            .map_err(backend)?
+            .map(|row| {
+                let (_, raw) = row.map_err(backend)?;
+                serde_json::from_str(raw.value()).map_err(decode)
+            })
+            .collect()
+    }
+
+    fn format_version_in(tx: &redb::WriteTransaction) -> Result<Option<u64>, StoreError> {
+        let meta = tx.open_table(META).map_err(backend)?;
+        Ok(meta.get(FORMAT_KEY).map_err(backend)?.map(|v| v.value()))
+    }
+
+    fn append_authority_audit_in(
+        &self,
+        tx: &redb::WriteTransaction,
+        audit: &AuthorityAudit,
+        at: At,
+    ) -> Result<String, StoreError> {
+        let args = authority_audit_args(audit, at, |slug| self.authority_state_in(tx, slug))?;
+        let slug = args.slug.clone();
+        self.upsert_state_in(tx, args, None)?;
+        Ok(slug)
+    }
+
+    fn delete_area_in(
+        &self,
+        tx: &redb::WriteTransaction,
+        key: &str,
+        at: At,
+        by: &str,
+    ) -> Result<bool, StoreError> {
+        let removed = tx
+            .open_table(AREAS)
+            .map_err(backend)?
+            .remove(key)
+            .map_err(backend)?
+            .is_some();
+        if !removed {
+            return Ok(false);
+        }
+        // An older fl cannot decode the event below: it refuses the raised store instead.
+        raise_format(tx, FORMAT_WITH_AREA_DELETE)?;
+        let ev = RegistryEvent {
+            event_id: mint()?,
+            at,
+            by: by.to_string(),
+            kind: RegistryEventKind::AreaDelete {
+                area_key: key.to_owned(),
+            },
+        };
+        self.append_registry_event_in(tx, &ev)?;
+        Ok(true)
     }
 
     fn authority_state_in(
@@ -725,24 +848,10 @@ impl AgentRegistry for RedbStore {
     fn delete_area(&self, area_key: &str, at: At, by: &str) -> Result<bool, StoreError> {
         let key = validate_slug(area_key).map_err(|e| StoreError::InvalidState(e.to_string()))?;
         let tx = self.db.begin_write().map_err(backend)?;
-        let removed = tx
-            .open_table(AREAS)
-            .map_err(backend)?
-            .remove(key.as_str())
-            .map_err(backend)?
-            .is_some();
+        let removed = self.delete_area_in(&tx, &key, at, by)?;
         if !removed {
             return Ok(false);
         }
-        // An older fl cannot decode the event below: it refuses the raised store instead.
-        raise_format(&tx, FORMAT_WITH_AREA_DELETE)?;
-        let ev = RegistryEvent {
-            event_id: mint()?,
-            at,
-            by: by.to_string(),
-            kind: RegistryEventKind::AreaDelete { area_key: key },
-        };
-        self.append_registry_event_in(&tx, &ev)?;
         tx.commit().map_err(backend)?;
         Ok(true)
     }

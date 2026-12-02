@@ -17,23 +17,32 @@ fn busy() -> InitError {
 
 /// Lock the config namespace, whose file is replaced on each write. A config symlink uses
 /// its target's namespace. Keep the empty sidecar so separate openers always lock one inode.
-fn lock_path(config: &Path) -> io::Result<PathBuf> {
-    let target = match fs::symlink_metadata(config) {
-        Ok(_) => config.canonicalize()?,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => config.to_path_buf(),
-        Err(err) => return Err(err),
-    };
-    let dir = target
+pub(crate) fn target_path(path: &Path) -> io::Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => path.canonicalize(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let name = path
+                .file_name()
+                .ok_or_else(|| io::Error::other("path has no file name"))?;
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Ok(dir.canonicalize()?.join(name))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn lock_path(config: &Path, suffix: &str) -> io::Result<PathBuf> {
+    let dir = config
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| io::Error::other("config has no directory"))?;
+        .unwrap_or_else(|| Path::new("."));
     fl_store::private::create_private_dir_all(dir)?;
-    let mut name = target
-        .file_name()
-        .ok_or_else(|| io::Error::other("config has no file name"))?
-        .to_os_string();
-    name.push(".projects.lock");
-    Ok(dir.canonicalize()?.join(name))
+    let mut path = target_path(config)?.into_os_string();
+    path.push(suffix);
+    Ok(PathBuf::from(path))
 }
 
 fn open_lock(path: &Path) -> io::Result<File> {
@@ -119,13 +128,22 @@ impl Drop for ProjectConfigGuard {
 }
 
 pub(crate) fn acquire(config: &Path, wait_local: bool) -> Result<ProjectConfigGuard, InitError> {
-    let io = |err| {
-        failed(format!(
-            "project configuration lock for {}: {err}",
-            config.display()
-        ))
-    };
-    let lock_path = lock_path(config).map_err(io)?;
+    acquire_for(config, ".projects.lock", wait_local)
+}
+
+/// Serialize topology edits between the config-bearing flows and the Director API, even
+/// when the two callers use different config paths. Take this before opening the store.
+pub(crate) fn acquire_topology(store: &Path) -> Result<ProjectConfigGuard, InitError> {
+    acquire_for(&fl_store::store_identity(store), ".director.lock", false)
+}
+
+fn acquire_for(
+    path: &Path,
+    suffix: &str,
+    wait_local: bool,
+) -> Result<ProjectConfigGuard, InitError> {
+    let io = |err| failed(format!("project lock for {}: {err}", path.display()));
+    let lock_path = lock_path(path, suffix).map_err(io)?;
     let local = LocalConfigGuard::acquire(lock_path, wait_local)?;
     let file = open_lock(&local.0).map_err(io)?;
     match file.try_lock() {

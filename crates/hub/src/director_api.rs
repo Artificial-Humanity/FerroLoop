@@ -132,14 +132,16 @@ fn present_or_null<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(d).map(Some)
 }
 
-fn edit_error(e: DirectorEditError) -> HttpResponse {
+pub(crate) fn edit_error(e: &DirectorEditError) -> HttpResponse {
     match e {
         DirectorEditError::InvalidSetting(_) | DirectorEditError::UnknownWorkspace(_) => {
             error(400, e.to_string())
         }
-        DirectorEditError::ActivationUnavailable | DirectorEditError::WorkspaceHasParent(_) => {
-            error(409, e.to_string())
-        }
+        DirectorEditError::ActivationUnavailable
+        | DirectorEditError::WorkspaceHasParent(_)
+        | DirectorEditError::ProjectChanged(_)
+        | DirectorEditError::ProjectWorkspace(_)
+        | DirectorEditError::ProjectHasChild { .. } => error(409, e.to_string()),
         DirectorEditError::ParentLink(link) => {
             let status = match link {
                 ParentLinkError::UnknownArea(_) => 404,
@@ -161,7 +163,12 @@ fn edit_error(e: DirectorEditError) -> HttpResponse {
                 "needs_raise_format": true,
             }),
         ),
-        DirectorEditError::Store(error) => store_error(error),
+        DirectorEditError::ProjectHasAgents(agents) => HttpResponse::json(
+            409,
+            crate::project_delete::DeleteError::active_agents_body(agents),
+        ),
+        DirectorEditError::ProjectOwnerRequired(_) => error(403, e.to_string()),
+        DirectorEditError::Store(err) => error(500, err.to_string()),
     }
 }
 
@@ -195,12 +202,19 @@ fn handle_post_parent(
 }
 
 fn apply_edit(state: &HubState, authority: &HubAuthority, edit: DirectorEdit) -> HttpResponse {
+    let _topology = match crate::project_config_lock::acquire_topology(&state.config.store_path) {
+        Ok(guard) => guard,
+        Err(err) => return crate::projects_api::init_error_response(&err),
+    };
     let Ok(store) = state.open_store() else {
         return store_open_failure();
     };
+    if let Err(err) = crate::project_config_edit::recover(&state.config.store_path, &store, None) {
+        return crate::projects_api::init_error_response(&err);
+    }
     let (change, audit) = match store.edit_director(&edit, stamp::now(), authority.actor_name()) {
         Ok(saved) => saved,
-        Err(e) => return edit_error(e),
+        Err(e) => return edit_error(&e),
     };
     drop(store);
     let (event, body) = match change {

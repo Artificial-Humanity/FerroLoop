@@ -35,6 +35,7 @@ mod owner_git_registry_checkpoint;
 mod owner_git_registry_config;
 mod permissions_api;
 mod pr_feedback;
+mod project_config_edit;
 mod project_config_lock;
 pub mod project_delete;
 mod project_hierarchy;

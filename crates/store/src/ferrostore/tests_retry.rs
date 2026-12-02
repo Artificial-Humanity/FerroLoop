@@ -574,9 +574,12 @@ pub(super) fn run_public_writes_over<G>(fresh: impl Fn() -> (FerroStore, G)) {
 
     // Both Owner edit forms stage their change and audit in one retryable body.
     {
-        use crate::director::DirectorEdit;
+        use crate::director::{
+            DirectorEdit, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit, ProjectAreaOperation,
+            ProjectAreaReceipt, ProjectAreaResolution,
+        };
         use fl_core::agent::AreaRecord;
-        use fl_core::{AgentRegistry, At};
+        use fl_core::{AgentRegistry, At, StateConcern, StateScope, StateStore};
 
         let at = At::from_unix_millis(10);
         for key in ["a", "b"] {
@@ -601,6 +604,48 @@ pub(super) fn run_public_writes_over<G>(fresh: impl Fn() -> (FerroStore, G)) {
                 },
                 &at,
                 "owner",
+            )
+            .unwrap();
+        let abandoned = ProjectAreaOperation::new(None);
+        assert_eq!(
+            store
+                .resolve_project_area_operation(&abandoned, at.clone())
+                .unwrap(),
+            ProjectAreaResolution::Cancelled,
+        );
+        let latest = store
+            .get_state_by_key(
+                &StateScope::Workspace,
+                StateConcern::Runtime,
+                PROJECT_AREA_RECEIPT_SLUG,
+            )
+            .unwrap();
+        let operation = ProjectAreaOperation::new(ProjectAreaReceipt::read(latest).unwrap());
+        let mut child = AreaRecord::new("child", None, "retry test", at.clone(), "owner").unwrap();
+        child.parent = Some("b".into());
+        store
+            .edit_project_areas(
+                &ProjectAreaEdit::Publish {
+                    area: &child,
+                    before: None,
+                    ancestors: &[],
+                    owner_raise_format: Some(false),
+                },
+                true,
+                Some(&operation),
+            )
+            .unwrap();
+        store
+            .edit_project_areas(
+                &ProjectAreaEdit::Delete {
+                    key: "child",
+                    before: Some(&child),
+                    owner: true,
+                    at: &at,
+                    by: "owner",
+                },
+                true,
+                None,
             )
             .unwrap();
     }
@@ -645,4 +690,58 @@ fn every_remote_write_body_runs_twice_to_the_same_ops() {
         "{} write call sites, {runs} writes, each body run twice to the same ops",
         sites.len()
     );
+}
+
+#[test]
+fn a_remote_project_delete_rechecks_the_roster_when_registration_wins_the_cas() {
+    use crate::director::{DirectorEditError, ProjectAreaEdit};
+    use fl_core::agent::{AgentRole, AreaRecord, RegisterAgentArgs};
+    use fl_core::{AgentRegistry, At};
+
+    let served = served();
+    let writer = client(&served);
+    let registrar = client(&served);
+    let at = At::from_unix_millis(10);
+    let area = writer
+        .upsert_area(AreaRecord::new("leaf", None, "test", at.clone(), "seed").unwrap())
+        .unwrap();
+    let staged = Cell::new(false);
+    let register_at = at.clone();
+    let _hook = hook::install(
+        move |cas: &Cas<'_>| {
+            if cas.attempt == 1 && !staged.replace(true) {
+                registrar
+                    .register_agent(RegisterAgentArgs {
+                        display_name: "Racer".into(),
+                        email: None,
+                        project: "leaf".into(),
+                        role: AgentRole::Assistant,
+                        extra_areas: Vec::new(),
+                        create_area: false,
+                        replace: false,
+                        at: register_at.clone(),
+                        by: "test".into(),
+                    })
+                    .unwrap();
+            }
+            false
+        },
+        true,
+    );
+    let result = writer.edit_project_areas(
+        &ProjectAreaEdit::Delete {
+            key: "leaf",
+            before: Some(&area),
+            owner: true,
+            at: &at,
+            by: "owner",
+        },
+        true,
+        None,
+    );
+    assert!(matches!(
+        result,
+        Err(DirectorEditError::ProjectHasAgents(agents)) if agents == ["Racer"]
+    ));
+    assert_eq!(writer.get_area("leaf").unwrap(), Some(area));
 }

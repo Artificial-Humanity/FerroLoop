@@ -830,6 +830,104 @@ fn every_directory_check_runs_again_right_before_the_removal() {
 }
 
 #[test]
+fn a_late_nested_project_protects_its_directory() {
+    for before_unregister in [true, false] {
+        let fx = Fx::new();
+        let root = fx.project("alpha");
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
+        let data = child.join("precious");
+        fs::write(&data, "keep").unwrap();
+        let config = fx.paths.config_path.clone();
+        let late_write = move || {
+            let block = format!("\n[[project]]\nname = \"nested\"\nroot = {child:?}\n");
+            let existing = fs::read_to_string(&config).unwrap();
+            fs::write(config, existing + &block).unwrap();
+        };
+        let error = if before_unregister {
+            hooks::before_unregister(late_write);
+            refused(fx.call("alpha", &dir_req()))
+        } else {
+            hooks::after_unregister(late_write);
+            let out = fx.call("alpha", &dir_req()).unwrap();
+            assert!(!out.dir_deleted, "{out:?}");
+            out.error.unwrap()
+        };
+        assert!(
+            error.contains("contains another registered project"),
+            "{error}"
+        );
+        assert_eq!(
+            fx.ws().get_area("alpha").unwrap().is_some(),
+            before_unregister
+        );
+        assert_eq!(fs::read_to_string(data).unwrap(), "keep");
+        assert!(fx.config().contains("nested"));
+    }
+}
+
+#[test]
+fn a_workspace_project_registered_after_unregistration_protects_its_directory() {
+    let fx = Fx::new();
+    let root = fx.project("alpha");
+    let child = root.join("child");
+    fs::create_dir(&child).unwrap();
+    let data = child.join("precious");
+    fs::write(&data, "keep").unwrap();
+    let workspace = fx.paths.workspace_store.clone();
+    hooks::after_unregister(move || {
+        fl_store::open_store(&workspace)
+            .unwrap()
+            .add_project(child.to_str().unwrap())
+            .unwrap();
+    });
+    let out = fx.call("alpha", &dir_req()).unwrap();
+    assert!(!out.dir_deleted, "{out:?}");
+    let error = out.error.unwrap();
+    assert!(
+        error.contains("contains another registered project"),
+        "{error}"
+    );
+    assert!(fx.ws().get_area("alpha").unwrap().is_none());
+    assert_eq!(fs::read_to_string(data).unwrap(), "keep");
+}
+
+#[test]
+fn a_late_registration_or_bad_config_blocks_destructive_cleanup() {
+    for malformed in [false, true] {
+        let fx = Fx::new();
+        let root = fx.project("alpha");
+        let store = fx.store_file("alpha");
+        let data = root.join("precious");
+        fs::write(&data, "keep").unwrap();
+        let config = fx.paths.config_path.clone();
+        let replacement = if malformed {
+            "[[project".into()
+        } else {
+            fx.config()
+        };
+        hooks::after_unregister(move || fs::write(config, replacement).unwrap());
+        let request = DeleteRequest {
+            delete_dir: true,
+            delete_store: true,
+            ..DeleteRequest::default()
+        };
+        let out = fx.call("alpha", &request).unwrap();
+        assert!(!out.dir_deleted && !out.store_deleted, "{out:?}");
+        let error = out.error.unwrap();
+        let expected = if malformed {
+            "not valid TOML"
+        } else {
+            "registered again"
+        };
+        assert!(error.contains(expected), "{error}");
+        assert!(store.is_file());
+        assert_eq!(fs::read_to_string(data).unwrap(), "keep");
+        assert!(fx.ws().get_area("alpha").unwrap().is_none());
+    }
+}
+
+#[test]
 fn it_refuses_a_registered_path_that_is_not_its_own_canonical_form() {
     let fx = Fx::new();
     let work = fx.base.join("work");
@@ -1190,6 +1288,51 @@ fn a_legacy_redb_beside_the_workspace_store_is_refused_as_the_workspace_store() 
     let why = refused(fx.call("alpha", &store_req()));
     assert!(why.contains("workspace store"), "{why}");
     assert!(ws_redb.is_file() && fx.paths.workspace_store.is_file());
+}
+
+#[test]
+fn a_late_project_sharing_an_explicit_store_protects_both_files() {
+    for before_unregister in [true, false] {
+        let fx = Fx::new();
+        fx.project("alpha");
+        let external = fx.base.join("external");
+        fs::create_dir(&external).unwrap();
+        let store = external.join("alpha.fls");
+        let alias = external.join("alpha.redb");
+        drop(fl_store::open_store(&store).unwrap());
+        fx.make_redb(&alias);
+        let config_text = fx.config().replacen(
+            &fx.store_file("alpha").display().to_string(),
+            &store.display().to_string(),
+            1,
+        );
+        fs::write(&fx.paths.config_path, config_text).unwrap();
+        let config = fx.paths.config_path.clone();
+        let root = fx.base.join("work/other");
+        let shared = alias.clone();
+        let late_write = move || {
+            let block =
+                format!("\n[[project]]\nname = \"other\"\nroot = {root:?}\nstore = {shared:?}\n");
+            let existing = fs::read_to_string(&config).unwrap();
+            fs::write(config, existing + &block).unwrap();
+        };
+        let error = if before_unregister {
+            hooks::before_unregister(late_write);
+            refused(fx.call("alpha", &store_req()))
+        } else {
+            hooks::after_unregister(late_write);
+            let out = fx.call("alpha", &store_req()).unwrap();
+            assert!(!out.store_deleted, "{out:?}");
+            out.error.unwrap()
+        };
+        assert!(error.contains("another project's store"), "{error}");
+        assert_eq!(
+            fx.ws().get_area("alpha").unwrap().is_some(),
+            before_unregister
+        );
+        assert!(store.is_file() && alias.is_file());
+        assert!(fx.config().contains("other"));
+    }
 }
 
 #[test]

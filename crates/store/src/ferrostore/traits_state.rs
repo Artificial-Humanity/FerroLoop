@@ -9,7 +9,10 @@ use super::doc::{
     NEXT_STATE_REV, STATE_CONFLICTS, STATE_ENTRIES, STATE_KEYS, STATE_REVISION_IDS,
     STATE_REVISIONS, STATE_SYNC_CURSORS,
 };
-use crate::director::{DirectorChange, DirectorEdit, DirectorEditError};
+use crate::director::{
+    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit,
+    ProjectAreaOperation, ProjectAreaResolution,
+};
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
@@ -17,7 +20,7 @@ use fl_core::agent::{
 };
 use fl_core::at::At;
 use fl_core::authority::{
-    DIRECTOR_SETTING_SLUG, authority_audit_args, authority_runtime_args,
+    AuthorityAudit, DIRECTOR_SETTING_SLUG, authority_audit_args, authority_runtime_args,
     director_setting_from_entry,
 };
 use fl_core::ids::{AgentId, Kind, RevisionId, StateId};
@@ -343,6 +346,25 @@ fn upsert_area_in(txn: &mut super::Txn, normalized: &AreaRecord) -> Result<(), S
     Ok(())
 }
 
+fn delete_area_in(txn: &mut super::Txn, key: &str, at: At, by: &str) -> Result<bool, StoreError> {
+    if doc::get_json::<AreaRecord>(txn, AREAS, key)?.is_none() {
+        return Ok(false);
+    }
+    // An older fl cannot decode the event below: it refuses the raised store instead.
+    doc::raise_format(txn, FORMAT_WITH_AREA_DELETE)?;
+    txn.delete(AREAS, key);
+    let ev = RegistryEvent {
+        event_id: mint()?,
+        at,
+        by: by.to_string(),
+        kind: RegistryEventKind::AreaDelete {
+            area_key: key.to_owned(),
+        },
+    };
+    append_registry_event(txn, &ev)?;
+    Ok(true)
+}
+
 impl FerroStore {
     pub(crate) fn edit_director(
         &self,
@@ -355,11 +377,9 @@ impl FerroStore {
                 at,
                 by,
                 || {
-                    director_setting_from_entry(authority_state(
-                        txn,
-                        &self.label,
-                        DIRECTOR_SETTING_SLUG,
-                    )?)
+                    director_setting_from_entry(
+                        self.authority_state_in(txn, DIRECTOR_SETTING_SLUG)?,
+                    )
                 },
                 |key| doc::get_json(txn, AREAS, key),
                 || doc::scan_json(txn, AREAS),
@@ -390,13 +410,105 @@ impl FerroStore {
                     DirectorChange::Parent(area)
                 }
             };
-            let args = authority_audit_args(&plan.audit, at.clone(), |slug| {
-                authority_state(txn, &self.label, slug)
-            })?;
-            let slug = args.slug.clone();
-            self.upsert_state_in(txn, &args, None)?;
+            let slug = self.append_authority_audit_in(txn, &plan.audit, at.clone())?;
             Ok(Ok((change, slug)))
         })?
+    }
+
+    pub(crate) fn edit_project_areas(
+        &self,
+        edit: &ProjectAreaEdit<'_>,
+        apply: bool,
+        operation: Option<&ProjectAreaOperation>,
+    ) -> Result<(), DirectorEditError> {
+        self.with_write(|txn| {
+            if let Some(operation) = operation
+                && !operation
+                    .check_write(self.authority_state_in(txn, PROJECT_AREA_RECEIPT_SLUG)?)?
+            {
+                return Ok(Ok(()));
+            }
+            let plan = match edit.plan(
+                || doc::scan_json(txn, AREAS),
+                || {
+                    director_setting_from_entry(
+                        self.authority_state_in(txn, DIRECTOR_SETTING_SLUG)?,
+                    )
+                },
+                || doc::schema_version(txn),
+                apply.then_some(|| doc::scan_json(txn, AGENTS)),
+            ) {
+                Ok(plan) => plan,
+                Err(DirectorEditError::Store(error)) => return Err(error),
+                Err(error) => return Ok(Err(error)),
+            };
+            if !apply {
+                return Ok(Ok(()));
+            }
+            for area in &plan.upserts {
+                upsert_area_in(txn, area)?;
+            }
+            if let Some(area) = plan.delete {
+                delete_area_in(txn, &area.area_key, area.updated_at, &area.by)?;
+            }
+            for audit in &plan.audits {
+                self.append_authority_audit_in(txn, audit, At::from_unix_millis(audit.at_ms))?;
+            }
+            if let Some(operation) = operation {
+                let (at, by) = edit.actor();
+                self.upsert_state_in(
+                    txn,
+                    &operation.receipt(ProjectAreaResolution::Committed, at.clone(), by)?,
+                    None,
+                )?;
+            }
+            Ok(Ok(()))
+        })?
+    }
+
+    pub(crate) fn resolve_project_area_operation(
+        &self,
+        operation: &ProjectAreaOperation,
+        at: At,
+    ) -> Result<ProjectAreaResolution, StoreError> {
+        self.with_write(|txn| {
+            if let Some(result) =
+                operation.resolution(self.authority_state_in(txn, PROJECT_AREA_RECEIPT_SLUG)?)?
+            {
+                return Ok(result);
+            }
+            self.upsert_state_in(
+                txn,
+                &operation.receipt(
+                    ProjectAreaResolution::Cancelled,
+                    at.clone(),
+                    "project-config-recovery",
+                )?,
+                None,
+            )?;
+            Ok(ProjectAreaResolution::Cancelled)
+        })
+    }
+
+    fn authority_state_in(
+        &self,
+        txn: &super::Txn,
+        slug: &str,
+    ) -> Result<Option<StateEntry>, StoreError> {
+        let key = state_key(&StateScope::Workspace, StateConcern::Runtime, slug)?;
+        state_by_key(txn, &self.label, &key)
+    }
+
+    fn append_authority_audit_in(
+        &self,
+        txn: &mut super::Txn,
+        audit: &AuthorityAudit,
+        at: At,
+    ) -> Result<String, StoreError> {
+        let args = authority_audit_args(audit, at, |slug| self.authority_state_in(txn, slug))?;
+        let slug = args.slug.clone();
+        self.upsert_state_in(txn, &args, None)?;
+        Ok(slug)
     }
 }
 
@@ -426,24 +538,7 @@ impl AgentRegistry for FerroStore {
     fn delete_area(&self, area_key: &str, at: At, by: &str) -> Result<bool, StoreError> {
         let key =
             validate_slug(area_key).map_err(|err| StoreError::InvalidState(err.to_string()))?;
-        self.with_write(|txn| {
-            if doc::get_json::<AreaRecord>(txn, AREAS, &key)?.is_none() {
-                return Ok(false);
-            }
-            // An older fl cannot decode the event below: it refuses the raised store instead.
-            doc::raise_format(txn, FORMAT_WITH_AREA_DELETE)?;
-            txn.delete(AREAS, &key);
-            let ev = RegistryEvent {
-                event_id: mint()?,
-                at: at.clone(),
-                by: by.to_string(),
-                kind: RegistryEventKind::AreaDelete {
-                    area_key: key.clone(),
-                },
-            };
-            append_registry_event(txn, &ev)?;
-            Ok(true)
-        })
+        self.with_write(|txn| delete_area_in(txn, &key, at.clone(), by))
     }
 
     fn register_agent(&self, args: RegisterAgentArgs) -> Result<AgentRecord, StoreError> {

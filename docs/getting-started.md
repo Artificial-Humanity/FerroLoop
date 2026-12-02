@@ -136,10 +136,10 @@ named `all`. A send to `@<name>` that is not a virtual group is refused, naming 
 (`@area:<slug>` reaches the agents of a project with a path).
 
 ```
-fl project create (<name> | --name <name>) --path <dir> [--slug <slug>] [--create-parent] [--git-init]
+fl project create (<name> | --name <name>) --path <dir> [--slug <slug>] [--git-init]
                   [--github <owner/repo>] [--credential <app|env>] [--purpose <text>]
                   [--by <author>] [--json]
-fl project create (<name> | --name <name>) --virtual [--slug <slug>] [--create-parent]
+fl project create (<name> | --name <name>) --virtual [--slug <slug>]
                   [--purpose <text>] [--by <author>] [--json]
 fl project create --resume-flat --name <original-name> --slug <historical-slug> --path <dir>
 fl project init   <dir>  [--name <name>] ...    the same command; the argument is the directory
@@ -175,8 +175,12 @@ A directory-backed project is made in this order, leaving what is already right 
    exists.
 4. **Config.** A `[[project]]` block (`name` is the slug, `root`, `store`) is appended to
    `$XDG_CONFIG_HOME/fl/config.toml`, the rest of the file untouched. The block is written last,
-   by replacing the file whole, so a failure earlier leaves the project unregistered and a re-run
-   finishes it. If an older run left only the project store, use `--resume-flat` with its
+   by replacing the file whole after its workspace registration commits. If the store loses
+   its reply or the config cannot be written after commit, retry a project mutation after the
+   store is available. The retry checks the pending operation and completes the config write
+   for a confirmed commit, preserving changes to other settings and projects. If the affected
+   block changed, restore it to its prior contents or apply the intended change in the config,
+   then retry. If an older run left only the project store, use `--resume-flat` with its
    original `--name`, `--slug` and `--path`. The existing store must hold exactly that root.
    Recovery preserves the original flat name, even if it contains slashes, and creates no
    ancestors. A registered area must already match that name and root and have no parent.
@@ -215,32 +219,28 @@ projects with `POST`, update them with `PATCH`, and delete them with `DELETE`.
 
 #### Create nested projects
 
-Use `/` in a display name to create a project or virtual group under a parent. Each name can
-have up to four nonempty segments. A parent can be a directory-backed project or a virtual
-group. In this example, `Kaggle` is a virtual group and `Kaggle/Pokémon` has its own directory.
+An authenticated Owner creates nested projects and groups through
+[`POST /api/v1/projects`](hub-home-and-artifacts.md#get-apiv1projects-post-apiv1projects-patch-apiv1projectsslug-delete-apiv1projectsslug). Use `/` to separate up to four
+nonempty display-name segments. The parent can be a directory-backed project or a virtual group.
+For example, create the virtual group `Kaggle` with `fl project create --virtual --name Kaggle`,
+then submit the child to the Owner API:
 
-```sh
-fl project create --virtual --name Kaggle
-fl project create --name "Kaggle/Pokémon" --path ./pokemon
-fl project list
+```json
+{ "name": "Kaggle/Pokémon", "path": "/srv/code/pokemon", "raise_format": true }
 ```
 
-The default slug is flat ASCII. The project above is `kaggle-pokemon` because derivation folds
-Latin accents and joins the segments with hyphens. Supply `--slug` to choose a slug or to use
-a name with letters that cannot be converted to ASCII. If a parent is missing, pass
-`--create-parent` to create missing ancestors as virtual groups. If a missing ancestor needs
+The default slug is flat ASCII. Here it is `kaggle-pokemon` because derivation folds accents and
+joins segments with hyphens. Set `slug` explicitly for a name that cannot convert to ASCII. Set
+`create_parent: true` to create missing ancestors as virtual groups. If a missing ancestor needs
 its own explicit slug, create it first.
-
-```sh
-fl project create --virtual --name "Examples/東京" --slug examples-tokyo --create-parent
-```
 
 The JSON list reports the immediate parent's slug in `parent` and the chain from the root to
 that parent in `ancestors`. Existing projects without a saved parent appear at the top level,
 including names that already contain a slash.
 
-In FerroDeck, choose **Create Project / Group** in the Projects settings. Enable
-**Create missing parent groups** when needed. The roster shows a project's agents before
+After the workspace reaches schema 10, an Owner can also create children in FerroDeck.
+Choose **Create Project / Group** in Projects settings and enable **Create missing parent groups**
+when needed. The roster shows a project's agents before
 its children. Each row remembers its own collapse state. Collapsing a parent hides its
 subtree and rolls unread and attention badges into the parent row. The parent link organizes
 the display. Project configuration, agent membership, and access are resolved for each
@@ -248,8 +248,8 @@ project. Renaming a linked project and changing a project's parent are tracked s
 A directory-backed project's filesystem path remains editable in Projects settings.
 [Project hierarchy #310](https://github.com/Artificial-Humanity/FerroLoop/issues/310)
 
-Upgrade store readers, writers, and registry replicas before creating or importing the first
-linked project. At that point, affected stores move to schema 10. [Store schema and upgrade](ferrostore-spec.md#schema-version)
+Upgrade store readers, writers, and registry replicas before sending `raise_format: true`
+for the first parent link. That write raises the workspace store to schema 10. [Store schema and upgrade](ferrostore-spec.md#schema-version)
 
 ### Delete a project: `fl project delete`
 
@@ -257,7 +257,9 @@ linked project. At that point, affected stores move to schema 10. [Store schema 
 from the workspace store, and deletes no file. A virtual group loses its area only. A slug that
 names nothing is refused (exit 1).
 
-* **Child projects.** fl refuses to delete a project or group with registered children.
+* **Hierarchy.** Use the authenticated Hub API to delete a linked leaf. Clear the Workspace
+  setting or move the child links through the Owner API before deleting the configured Workspace
+  or a project with registered children.
 * **Agents.** A project whose active agents (project or extra areas equal the slug or the area's
   name, ignoring case) are not dealt with is refused with exit 2, naming them, and nothing
   changes. `--reassign-to <target_slug>` moves them to that project (a project or a virtual group
