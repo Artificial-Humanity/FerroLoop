@@ -1,7 +1,10 @@
 //! Lifecycle regressions against a private real host, never the resident daemon.
 #![cfg(unix)]
 
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -15,6 +18,54 @@ struct Fixture {
     daemon: Child,
     endpoint: HostEndpoint,
 }
+
+struct FixtureHub {
+    child: Child,
+    stdout: BufReader<File>,
+}
+
+impl FixtureHub {
+    fn spawn(command: &mut Command, root: &Path) -> Self {
+        // A regular file lets readiness polling return at EOF while the Hub is still running.
+        // Reopen it so the reader and child have independent file offsets.
+        let output = tempfile::NamedTempFile::new_in(root).unwrap();
+        let stdout = BufReader::new(output.reopen().unwrap());
+        let child = command.stdout(output.into_file()).spawn().unwrap();
+        Self { child, stdout }
+    }
+
+    fn wait_for_readiness(&mut self, timeout: Duration) -> io::Result<String> {
+        let deadline = Instant::now() + timeout;
+        let mut banner = String::new();
+        loop {
+            self.stdout.read_line(&mut banner)?;
+            if banner.ends_with('\n') {
+                return Ok(banner);
+            }
+            if let Some(status) = self.child.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "private Hub exited before its readiness banner ({status})"
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no readiness banner from the private Hub",
+                ));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+}
+
+impl Drop for FixtureHub {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -86,6 +137,42 @@ impl Fixture {
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).unwrap()
+    }
+    fn owner_spin_up(&self, mut command: Command, request: Value) -> Value {
+        let token = "private-host-fixture-owner-token";
+        let token_file = self.root.path().join("owner.token");
+        std::fs::write(&token_file, token).unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut hub = FixtureHub::spawn(
+            command
+                .args(["hub", "serve", "--listen", "127.0.0.1:0", "--no-terminal"])
+                .arg("--repo-root")
+                .arg(self.root.path())
+                .arg("--owner-token-file")
+                .arg(&token_file)
+                .stdin(Stdio::null())
+                .stderr(Stdio::inherit()),
+            self.root.path(),
+        );
+        let ready = hub.wait_for_readiness(Duration::from_secs(10)).unwrap();
+        let url = ready
+            .trim()
+            .strip_prefix("ferroloop-hub listening on ")
+            .unwrap_or_else(|| panic!("expected private Hub readiness banner: {ready:?}"));
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(15)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let mut reply = agent
+            .post(format!("{url}/api/v1/sessions/spin-up"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send_json(&request)
+            .unwrap();
+        let body: Value = reply.body_mut().read_json().unwrap();
+        assert_eq!(reply.status(), 200, "{request}: {body}");
+        body
     }
     fn spin(&self, vendor: &str, no_spawn: bool) -> Value {
         self.json(
@@ -169,6 +256,16 @@ impl Drop for Fixture {
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
     }
+}
+
+#[test]
+fn owner_hub_fixture_times_out_when_child_stays_silent() {
+    let root = tempfile::tempdir().unwrap();
+    let mut hub = FixtureHub::spawn(Command::new("/bin/sleep").arg("60"), root.path());
+    let error = hub
+        .wait_for_readiness(Duration::from_millis(50))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
 #[test]
@@ -1091,22 +1188,17 @@ fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacki
 
     // 1. Spin up both `feira` (antigravity, no_spawn) and `ada` (claude, spawned on private fl-host
     //    while parent caller environment is polluted with foreign `feira` identity vars).
-    f.json(
-        &[
-            "agent",
-            "spin-up",
-            "feira",
-            "--project",
-            "FerroLoop",
-            "--role",
-            "lead",
-            "--vendor",
-            "antigravity",
-            "--by",
-            "owner",
-            "--json",
-        ],
-        true,
+    let mut unspawned_supervisor = f.command();
+    unspawned_supervisor.env("FL_TEST_SPINUP_NO_SPAWN", "1");
+    f.owner_spin_up(
+        unspawned_supervisor,
+        serde_json::json!({
+            "persona": "feira",
+            "project": "ferroloop",
+            "role": "lead",
+            "vendor": "antigravity",
+            "cwd": f.root.path()
+        }),
     );
     let mut spin_cmd = f.command();
     spin_cmd
