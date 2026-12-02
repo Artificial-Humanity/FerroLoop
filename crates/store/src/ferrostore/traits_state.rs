@@ -885,7 +885,7 @@ impl FerroStore {
                         let area_key = if legacy {
                             area_key.as_str()
                         } else {
-                            normalized = validate_slug(area_key)
+                            normalized = validate_slug(&area_key.trim().to_ascii_lowercase())
                                 .map_err(|e| StoreError::InvalidState(e.to_string()))?;
                             normalized.as_str()
                         };

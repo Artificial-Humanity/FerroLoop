@@ -89,8 +89,8 @@ impl RegistryReplayOrder {
                 self.area(area.area_key, known)
             }
             RegistryEventKind::AreaDelete { area_key } => {
-                let key =
-                    validate_slug(area_key).map_err(|e| StoreError::InvalidState(e.to_string()))?;
+                let key = validate_slug(&area_key.trim().to_ascii_lowercase())
+                    .map_err(|e| StoreError::InvalidState(e.to_string()))?;
                 self.area(key, known)
             }
             RegistryEventKind::AgentUpsert(agent) => {
