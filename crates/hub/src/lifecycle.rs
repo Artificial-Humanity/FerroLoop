@@ -214,6 +214,8 @@ pub struct LifecycleEnv<'a> {
     /// Parent of the hub repository. A spin-up with no `cwd` may use a child directory
     /// whose name matches the project. `None` leaves an unresolved `cwd` unset.
     pub workspace_root: Option<&'a Path>,
+    /// The Hub's configured root, which may itself be a marked workspace.
+    pub(crate) hydration_start: Option<&'a Path>,
     /// Log guidance warnings independently of response consumption (the hub default).
     /// CLI callers disable this and render the returned warnings once in their output format.
     pub log_hydration_warnings: bool,
@@ -272,12 +274,19 @@ impl<'a> LifecycleEnv<'a> {
             runtime: &HostRuntime,
             key_probe: &HostKeyProbe,
             workspace_root: None,
+            hydration_start: None,
             log_hydration_warnings: true,
             direct_version_receipts: None,
             lifecycle_fence: None,
             blocker_evidence: None,
             vendor_catalogs: None,
         }
+    }
+
+    pub(crate) fn hydration_workspace(&self) -> Option<PathBuf> {
+        self.hydration_start
+            .or(self.workspace_root)
+            .and_then(fl_core::find_workspace_root)
     }
 
     /// Run a direct CLI operation, then record passive evidence from its exact launches
@@ -3006,6 +3015,7 @@ impl FakeRuntime {
             runtime: self,
             key_probe: &ProvisionedKeys,
             workspace_root: None,
+            hydration_start: None,
             log_hydration_warnings: true,
             lifecycle_fence: None,
             blocker_evidence: None,
@@ -5605,7 +5615,7 @@ pub(crate) fn prepare_registered_role_guidance<S: StateStore>(
 
 /// Catalog guidance for custom roles. Structural custom shadows may share a catalog slug,
 /// but must never inherit the builtin structural template or file.
-pub(crate) fn registered_role_prompt<S: StateStore + Catalog>(
+pub(crate) fn registered_role_prompt<S: StateStore + Catalog + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
     cwd: Option<&Path>,
@@ -5616,7 +5626,25 @@ pub(crate) fn registered_role_prompt<S: StateStore + Catalog>(
     registered_role_prompt_with_generation(store, env, cwd, display, project, role, None)
 }
 
-pub(crate) fn registered_role_prompt_with_generation<S: StateStore + Catalog>(
+fn finalize_launch_hydration(
+    mut guidance: crate::hydration::HydrationPrompt,
+    launch: Option<&mut LaunchSpec>,
+    warnings: &mut Vec<String>,
+) -> String {
+    use crate::hydration::ANCESTOR_BUDGET_WARNING;
+
+    if let Some(launch) = launch
+        && guidance.fit_launch_argv(&mut launch.argv, cfg!(windows))
+        && !warnings
+            .iter()
+            .any(|warning| warning == ANCESTOR_BUDGET_WARNING)
+    {
+        warnings.push(ANCESTOR_BUDGET_WARNING.into());
+    }
+    guidance.text
+}
+
+pub(crate) fn registered_role_prompt_with_generation<S: StateStore + Catalog + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
     cwd: Option<&Path>,
@@ -5626,9 +5654,7 @@ pub(crate) fn registered_role_prompt_with_generation<S: StateStore + Catalog>(
     generation: Option<&str>,
 ) -> Result<crate::hydration::HydrationPrompt, LifecycleError> {
     let guidance = prepare_registered_role_guidance(store, role)?;
-    // workspace_root also supplies legacy runtime cwd defaults. Preserve that hint
-    // for launching, but require workspace markers before using it for guidance.
-    let workspace = env.workspace_root.and_then(fl_core::find_workspace_root);
+    let workspace = env.hydration_workspace();
     let context = crate::hydration::Context::resolve(
         store,
         env.home_override,
@@ -7388,7 +7414,7 @@ where
             .clone()
             .unwrap_or_else(next_hydration_generation),
     };
-    let guidance = registered_role_prompt_with_generation(
+    let mut guidance = registered_role_prompt_with_generation(
         store,
         env,
         v.cwd.as_deref().map(Path::new),
@@ -7400,8 +7426,7 @@ where
     if env.log_hydration_warnings {
         crate::hydration::log_warnings(&v.persona, &session_id, &guidance.warnings);
     }
-    warnings.extend(guidance.warnings);
-    let mut prompt = guidance.text;
+    warnings.append(&mut guidance.warnings);
 
     let mut is_claude_resume = false;
     let (mut vendor_session_id, mut launch) = match resume_decision.take() {
@@ -7439,7 +7464,7 @@ where
                 v.model.as_deref(),
                 v.thinking_level.as_deref(),
                 &v.permission,
-                &prompt,
+                &guidance.text,
                 v.cwd.as_deref(),
                 fresh_sid.as_deref(),
                 Some(&hydration_generation),
@@ -7457,7 +7482,7 @@ where
                     v.model.as_deref(),
                     v.thinking_level.as_deref(),
                     &v.permission,
-                    &prompt,
+                    &guidance.text,
                     v.cwd.as_deref(),
                     sid.as_deref(),
                     Some(&hydration_generation),
@@ -7468,6 +7493,7 @@ where
             (sid, spec)
         }
     };
+    let mut prompt = finalize_launch_hydration(guidance, launch.as_mut(), &mut warnings);
     pin_launch_config(
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
@@ -7712,7 +7738,6 @@ where
                 &agent_role_from_label(&v.role),
                 Some(&hydration_generation),
             )?;
-            prompt = fresh_guidance.text;
             launch = launch_spec_for_with_session(
                 env,
                 &v.vendor,
@@ -7720,11 +7745,12 @@ where
                 v.model.as_deref(),
                 v.thinking_level.as_deref(),
                 &v.permission,
-                &prompt,
+                &fresh_guidance.text,
                 v.cwd.as_deref(),
                 vendor_session_id.as_deref(),
                 Some(&hydration_generation),
             )?;
+            prompt = finalize_launch_hydration(fresh_guidance, launch.as_mut(), &mut warnings);
             pin_launch_config(
                 &mut launch,
                 config_home.as_ref().map(|config| config.home.as_path()),
@@ -9973,7 +9999,7 @@ where
             .unwrap_or_else(next_hydration_generation),
     };
     let display = capitalize(&record.persona);
-    let guidance = registered_role_prompt_with_generation(
+    let mut guidance = registered_role_prompt_with_generation(
         store,
         env,
         record.cwd.as_deref().map(Path::new),
@@ -9985,8 +10011,7 @@ where
     if env.log_hydration_warnings {
         crate::hydration::log_warnings(&record.persona, &record.session_id, &guidance.warnings);
     }
-    warnings.extend(guidance.warnings);
-    let mut prompt = guidance.text;
+    warnings.append(&mut guidance.warnings);
 
     let mut is_claude_resume = false;
     let mut launch = match resume_decision.take() {
@@ -10025,7 +10050,7 @@ where
                 record.model.as_deref(),
                 record.thinking_level.as_deref(),
                 &record.launch_permission(),
-                &prompt,
+                &guidance.text,
                 record.cwd.as_deref(),
                 record.vendor_session_id.as_deref(),
                 Some(&hydration_generation),
@@ -10052,7 +10077,7 @@ where
                     record.model.as_deref(),
                     record.thinking_level.as_deref(),
                     &record.launch_permission(),
-                    &prompt,
+                    &guidance.text,
                     record.cwd.as_deref(),
                     record.vendor_session_id.as_deref(),
                     Some(&hydration_generation),
@@ -10062,6 +10087,7 @@ where
             }
         }
     };
+    let mut prompt = finalize_launch_hydration(guidance, launch.as_mut(), &mut warnings);
     pin_launch_config(
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
@@ -10269,7 +10295,6 @@ where
                 &agent_role_from_label(&record.role),
                 Some(&hydration_generation),
             )?;
-            prompt = fresh_guidance.text;
             launch = launch_spec_for_with_session(
                 env,
                 &record.vendor,
@@ -10277,11 +10302,12 @@ where
                 record.model.as_deref(),
                 record.thinking_level.as_deref(),
                 &record.launch_permission(),
-                &prompt,
+                &fresh_guidance.text,
                 record.cwd.as_deref(),
                 record.vendor_session_id.as_deref(),
                 Some(&hydration_generation),
             )?;
+            prompt = finalize_launch_hydration(fresh_guidance, launch.as_mut(), &mut warnings);
             pin_launch_config(
                 &mut launch,
                 config_home.as_ref().map(|config| config.home.as_path()),
@@ -12763,6 +12789,7 @@ mod tests {
             runtime: &TmuxRuntime,
             key_probe: &ProvisionedKeys,
             workspace_root: None,
+            hydration_start: None,
             log_hydration_warnings: true,
             lifecycle_fence: None,
             blocker_evidence: None,
@@ -13483,6 +13510,59 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("Missing guidance")
+            );
+        }
+    }
+
+    #[test]
+    fn hydration_launch_and_fresh_restart_dispatch_ancestor_paths() {
+        use fl_core::agent::AreaRecord;
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let directory = root.join(".agents/projects/kaggle");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::create_dir_all(root.join("Notes")).unwrap();
+        let file = directory.join("WORKFLOW.md");
+        std::fs::write(&file, "private parent text").unwrap();
+        let parent = AreaRecord::new("kaggle", None, "portfolio", stamp::now(), "owner").unwrap();
+        store.upsert_area(parent).unwrap();
+        let mut child =
+            AreaRecord::new("ferroloop", None, "child project", stamp::now(), "owner").unwrap();
+        child.parent = Some("kaggle".into());
+        store.upsert_area(child).unwrap();
+
+        let runtime = FakeRuntime::default();
+        let mut test_env = env(&home);
+        test_env.workspace_root = Some(&root);
+        test_env.runtime = &runtime;
+        test_env.spawn_runtime = true;
+        let started = spin_up(
+            &store,
+            &test_env,
+            &req("ada", "assistant", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        runtime.clear();
+        let restarted =
+            restart_hosted_session(&store, &test_env, &started.session_id, "owner").unwrap();
+        let read = format!("Read `{}`.", file.display());
+        for prompt in [started.prompt.unwrap(), restarted.prompt] {
+            assert!(prompt.contains(&read), "{prompt}");
+            assert!(!prompt.contains("private parent text"));
+        }
+        let launches = runtime.launches.borrow();
+        assert_eq!(launches.len(), 2);
+        for (_, launch) in launches.iter() {
+            assert!(
+                launch
+                    .as_ref()
+                    .unwrap()
+                    .argv
+                    .iter()
+                    .any(|arg| arg.contains(&read))
             );
         }
     }

@@ -8,9 +8,10 @@ use fl_store::{
     FerroStore,
     recovery::{
         CancelToken, CaptureBudget, OperationLimits, ProfileKind, ValidationProfile,
-        backup::{BackupRequest, PublicationOutcome, backup, reconcile_publication},
+        backup::{self as recovery_backup, BackupRequest, PublicationOutcome},
         fs::{Directory, Member, NativeRecoveryFs, RecoveryEvent, RecoveryFs, RecoveryIo},
         inventory::{BindingInput, InventoryInputs, collect_inventory},
+        manifest::SharedConfigReference,
     },
 };
 use serde_json::json;
@@ -19,9 +20,77 @@ use std::{
     fs, io,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    process::{Command, Output, Stdio},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     time::{Duration, Instant},
 };
+
+// A forked fixture child inherits open file descriptions until exec closes
+// CLOEXEC descriptors. That can keep a recovery flock alive after its parent
+// operation returned. Keep subprocess creation separate from lock-holding
+// operations while letting the operations run concurrently with one another.
+static FIXTURE_SPAWN: RwLock<()> = RwLock::new(());
+
+fn without_fixture_spawn<T>(operation: impl FnOnce() -> T) -> T {
+    let _guard = FIXTURE_SPAWN.read().unwrap_or_else(PoisonError::into_inner);
+    operation()
+}
+
+fn fixture_output(command: &mut Command) -> io::Result<Output> {
+    let child = {
+        let _guard = FIXTURE_SPAWN
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?
+    };
+    // On Linux, spawn reports the result of exec before returning.
+    child.wait_with_output()
+}
+
+fn backup(
+    owner: &FerroStore,
+    request: &BackupRequest,
+    filesystem: &dyn RecoveryFs,
+    cancel: &CancelToken,
+) -> Result<PublicationOutcome, RecoveryError> {
+    without_fixture_spawn(|| recovery_backup::backup(owner, request, filesystem, cancel))
+}
+
+fn backup_with_shared_config(
+    owner: &FerroStore,
+    request: &BackupRequest,
+    shared_config: Option<&SharedConfigReference>,
+    filesystem: &dyn RecoveryFs,
+    cancel: &CancelToken,
+) -> Result<PublicationOutcome, RecoveryError> {
+    without_fixture_spawn(|| {
+        recovery_backup::backup_with_shared_config(
+            owner,
+            request,
+            shared_config,
+            filesystem,
+            cancel,
+        )
+    })
+}
+
+fn publish_batch_configs(
+    request: &BackupRequest,
+    filesystem: &dyn RecoveryFs,
+) -> Result<SharedConfigReference, RecoveryError> {
+    without_fixture_spawn(|| recovery_backup::publish_batch_configs(request, filesystem))
+}
+
+fn reconcile_publication(
+    operation_id: &str,
+    filesystem: &dyn RecoveryFs,
+) -> Result<PublicationOutcome, RecoveryError> {
+    without_fixture_spawn(|| recovery_backup::reconcile_publication(operation_id, filesystem))
+}
 
 fn reconciliation_limits() -> OperationLimits {
     OperationLimits::new(
@@ -647,17 +716,18 @@ fn physical_store_lock_excludes_a_second_process() {
     );
     let token = uuid::Uuid::now_v7().to_string();
     fs::write(f._root.path().join("fixture-authority"), &token).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "backup_lock_contender_child", "--nocapture"])
-        .env_clear()
-        .env("FERRO_RECOVERY_FIXTURE_ROOT", f._root.path())
-        .env("FERRO_RECOVERY_FIXTURE_TOKEN", token)
-        .env_remove("AGENT_PERSONA")
-        .env_remove("AGENT_NAME")
-        .env_remove("FL_HOSTED_ID")
-        .env_remove("AGENT_HYDRATION_GENERATION")
-        .output()
-        .unwrap();
+    let output = fixture_output(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "backup_lock_contender_child", "--nocapture"])
+            .env_clear()
+            .env("FERRO_RECOVERY_FIXTURE_ROOT", f._root.path())
+            .env("FERRO_RECOVERY_FIXTURE_TOKEN", token)
+            .env_remove("AGENT_PERSONA")
+            .env_remove("AGENT_NAME")
+            .env_remove("FL_HOSTED_ID")
+            .env_remove("AGENT_HYDRATION_GENERATION"),
+    )
+    .unwrap();
     assert!(
         output.status.success(),
         "child failure: {} {}",
@@ -1041,19 +1111,20 @@ fn forced_termination_reconciles_only_complete_operation_without_source_reads() 
         let operation = request.operation_id.to_string();
         let token = uuid::Uuid::now_v7().to_string();
         fs::write(f._root.path().join("fixture-authority"), &token).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "backup_crash_child", "--nocapture"])
-            .env_clear()
-            .env("FERRO_RECOVERY_CRASH_ROOT", f._root.path())
-            .env("FERRO_RECOVERY_FIXTURE_TOKEN", token)
-            .env("FERRO_RECOVERY_OPERATION", &operation)
-            .env("FERRO_RECOVERY_CRASH_POINT", point)
-            .env_remove("AGENT_PERSONA")
-            .env_remove("AGENT_NAME")
-            .env_remove("FL_HOSTED_ID")
-            .env_remove("AGENT_HYDRATION_GENERATION")
-            .output()
-            .unwrap();
+        let output = fixture_output(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "backup_crash_child", "--nocapture"])
+                .env_clear()
+                .env("FERRO_RECOVERY_CRASH_ROOT", f._root.path())
+                .env("FERRO_RECOVERY_FIXTURE_TOKEN", token)
+                .env("FERRO_RECOVERY_OPERATION", &operation)
+                .env("FERRO_RECOVERY_CRASH_POINT", point)
+                .env_remove("AGENT_PERSONA")
+                .env_remove("AGENT_NAME")
+                .env_remove("FL_HOSTED_ID")
+                .env_remove("AGENT_HYDRATION_GENERATION"),
+        )
+        .unwrap();
         assert_eq!(
             output.status.signal(),
             Some(libc::SIGKILL),
@@ -1515,23 +1586,10 @@ fn publication_mutation_matrix(reconciliation: Option<bool>) {
             let request = f.request();
             if let Some(existing_receipt) = reconciliation {
                 if existing_receipt {
-                    // Retry only ConcurrentBackup for up to 5s: a sibling test's
-                    // forked child briefly holds the physical StoreLock fd between
-                    // fork and exec (the StoreLock file is O_CLOEXEC, fs.rs:595, so
-                    // never after exec). Not reproduced locally (15/15 exact, 6/6
-                    // full binary sandboxed).
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    let second = loop {
-                        match backup(&f.store, &request, &native, &CancelToken::new()) {
-                            Err(RecoveryError::ConcurrentBackup { .. })
-                                if Instant::now() < deadline =>
-                            {
-                                std::thread::sleep(Duration::from_millis(25));
-                            }
-                            result => break result,
-                        }
-                    };
-                    assert!(matches!(second.unwrap(), PublicationOutcome::Durable(_)));
+                    assert!(matches!(
+                        backup(&f.store, &request, &native, &CancelToken::new()).unwrap(),
+                        PublicationOutcome::Durable(_)
+                    ));
                 } else {
                     let fault = Arc::new(Fault::default());
                     *fault.failure.lock().unwrap() =
@@ -2430,9 +2488,7 @@ fn enospc_and_edquot_at_every_actual_entry_write_and_allocation_are_clean() {
 
 #[test]
 fn shared_batch_config_mutation_refuses_leaf_publication() {
-    use fl_store::recovery::backup::{
-        ApprovedConfig, ExcludedVaultKey, backup_with_shared_config, publish_batch_configs,
-    };
+    use fl_store::recovery::backup::{ApprovedConfig, ExcludedVaultKey};
     use fl_store::recovery::manifest::MemberKind;
     use std::os::unix::fs::MetadataExt;
     let f = Fixture::new();
@@ -2479,10 +2535,7 @@ fn shared_batch_config_mutation_refuses_leaf_publication() {
 
 #[test]
 fn shared_config_reference_is_once_per_batch_and_missing_or_cross_batch_is_refused() {
-    use fl_store::recovery::{
-        backup::{backup_with_shared_config, publish_batch_configs},
-        policy::{RecoveryLimits, RecoveryPolicy, select_retained},
-    };
+    use fl_store::recovery::policy::{RecoveryLimits, RecoveryPolicy, select_retained};
     let f = Fixture::new();
     let request = f.request();
     let filesystem = NativeRecoveryFs::new(f.destination.clone(), reconciliation_limits());
