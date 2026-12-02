@@ -7,6 +7,10 @@ use fl_core::agent::{
     RegistryEventKind, validate_agent_identity,
 };
 use fl_core::at::At;
+use fl_core::authority::{
+    DIRECTOR_SETTING_SLUG, authority_audit_args, authority_runtime_args,
+    director_setting_from_entry,
+};
 use fl_core::ids::{AgentId, Kind, RevisionId, StateId};
 use fl_core::iri::Iri;
 use fl_core::state::{
@@ -18,10 +22,11 @@ use fl_core::state::{
 use fl_core::store::{AgentRegistry, StateStore, StoreError};
 use redb::{ReadableTable, TableDefinition};
 
+use crate::director::{DirectorChange, DirectorEdit, DirectorEditError};
 use crate::{
-    ALIASES, FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE, HANDLE_OF,
-    HANDLES, IDS, META, RedbStore, additive, backend, decode, index_new, locate_in, mint,
-    raise_format,
+    ALIASES, FORMAT_KEY, FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE,
+    HANDLE_OF, HANDLES, IDS, META, RedbStore, additive, backend, decode, index_new, locate_in,
+    mint, raise_format,
 };
 
 pub(crate) const STATE_ENTRIES: TableDefinition<&str, &str> = TableDefinition::new("state_entries");
@@ -571,30 +576,128 @@ impl RedbStore {
     }
 }
 
-impl AgentRegistry for RedbStore {
-    fn upsert_area(&self, area: AreaRecord) -> Result<AreaRecord, StoreError> {
-        let normalized = area
-            .normalized()
-            .map_err(|e| StoreError::InvalidState(e.to_string()))?;
-        let tx = self.db.begin_write().map_err(backend)?;
+impl RedbStore {
+    fn upsert_area_in(
+        &self,
+        tx: &redb::WriteTransaction,
+        normalized: &AreaRecord,
+    ) -> Result<(), StoreError> {
         let format = if normalized.parent.is_some() {
             FORMAT_WITH_AREA_PARENT
         } else {
             FORMAT_WITH_STATE
         };
-        raise_format(&tx, format)?;
+        raise_format(tx, format)?;
         let ev = RegistryEvent {
             event_id: mint()?,
             at: normalized.updated_at.clone(),
             by: normalized.by.clone(),
             kind: RegistryEventKind::AreaUpsert(normalized.clone()),
         };
-        let json = serde_json::to_string(&normalized).map_err(backend)?;
+        let json = serde_json::to_string(normalized).map_err(backend)?;
         tx.open_table(AREAS)
             .map_err(backend)?
             .insert(normalized.area_key.as_str(), json.as_str())
             .map_err(backend)?;
-        self.append_registry_event_in(&tx, &ev)?;
+        self.append_registry_event_in(tx, &ev)?;
+        Ok(())
+    }
+
+    pub(crate) fn edit_director(
+        &self,
+        edit: &DirectorEdit,
+        at: &At,
+        by: &str,
+    ) -> Result<(DirectorChange, String), DirectorEditError> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        let plan = edit.plan(
+            at,
+            by,
+            || director_setting_from_entry(self.authority_state_in(&tx, DIRECTOR_SETTING_SLUG)?),
+            |key| {
+                let areas = tx.open_table(AREAS).map_err(backend)?;
+                let raw = areas.get(key).map_err(backend)?;
+                raw.map(|v| serde_json::from_str(v.value()).map_err(decode))
+                    .transpose()
+            },
+            || {
+                let areas = tx.open_table(AREAS).map_err(backend)?;
+                areas
+                    .iter()
+                    .map_err(backend)?
+                    .map(|row| {
+                        let (_, raw) = row.map_err(backend)?;
+                        serde_json::from_str(raw.value()).map_err(decode)
+                    })
+                    .collect()
+            },
+            || {
+                let meta = tx.open_table(META).map_err(backend)?;
+                Ok(meta.get(FORMAT_KEY).map_err(backend)?.map(|v| v.value()))
+            },
+        )?;
+
+        let change = match plan.change {
+            DirectorChange::Setting(setting) => {
+                self.upsert_state_in(
+                    &tx,
+                    authority_runtime_args(
+                        DIRECTOR_SETTING_SLUG.to_owned(),
+                        plan.audit.after.clone(),
+                        at.clone(),
+                        by,
+                    ),
+                    None,
+                )?;
+                DirectorChange::Setting(setting)
+            }
+            DirectorChange::Parent(area) => {
+                self.upsert_area_in(&tx, &area)?;
+                DirectorChange::Parent(area)
+            }
+        };
+        let args = authority_audit_args(&plan.audit, at.clone(), |slug| {
+            self.authority_state_in(&tx, slug)
+        })?;
+        let slug = args.slug.clone();
+        self.upsert_state_in(&tx, args, None)?;
+        tx.commit().map_err(backend)?;
+        Ok((change, slug))
+    }
+
+    fn authority_state_in(
+        &self,
+        tx: &redb::WriteTransaction,
+        slug: &str,
+    ) -> Result<Option<StateEntry>, StoreError> {
+        let by_key = tx.open_table(STATE_KEYS).map_err(backend)?;
+        let workspace = StateScope::Workspace.as_wire();
+        let key = (workspace.as_str(), StateConcern::Runtime.as_wire(), slug);
+        let Some(id) = by_key.get(key).map_err(backend)? else {
+            return Ok(None);
+        };
+        let id = Iri::parse(id.value()).map_err(decode)?;
+        let ids = tx.open_table(IDS).map_err(backend)?;
+        let (primary, kind) = locate_in(&self.label, &id, &ids, || {
+            tx.open_table(ALIASES).map_err(backend)
+        })?;
+        if kind != Kind::State {
+            return Ok(None);
+        }
+        let entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
+        let raw = entries.get(primary.as_str()).map_err(backend)?;
+        raw.map(|value| serde_json::from_str(value.value()).map_err(decode))
+            .transpose()
+    }
+}
+
+impl AgentRegistry for RedbStore {
+    fn upsert_area(&self, area: AreaRecord) -> Result<AreaRecord, StoreError> {
+        let normalized = area
+            .normalized()
+            .map_err(|e| StoreError::InvalidState(e.to_string()))?;
+        let tx = self.db.begin_write().map_err(backend)?;
+        self.upsert_area_in(&tx, &normalized)?;
         tx.commit().map_err(backend)?;
         Ok(normalized)
     }
@@ -1154,12 +1257,27 @@ impl RedbStore {
     ) -> Result<Option<StateEntry>, StoreError> {
         let slug =
             validate_slug(&args.slug).map_err(|e| StoreError::InvalidState(e.to_string()))?;
+        let args = UpsertStateArgs { slug, ..args };
+        let tx = self.db.begin_write().map_err(backend)?;
+        let result = self.upsert_state_in(&tx, args, expected)?;
+        if result.is_some() {
+            tx.commit().map_err(backend)?;
+        }
+        Ok(result)
+    }
+
+    fn upsert_state_in(
+        &self,
+        tx: &redb::WriteTransaction,
+        args: UpsertStateArgs,
+        expected: Option<Option<&RevisionId>>,
+    ) -> Result<Option<StateEntry>, StoreError> {
+        let slug = args.slug;
         let concern = args.payload.concern();
         let scope_wire = args.scope.as_wire();
         let concern_wire = concern.as_wire();
 
-        let tx = self.db.begin_write().map_err(backend)?;
-        raise_format(&tx, FORMAT_WITH_STATE)?;
+        raise_format(tx, FORMAT_WITH_STATE)?;
 
         let existing: Option<StateEntry> = {
             let by_key = tx.open_table(STATE_KEYS).map_err(backend)?;
@@ -1204,7 +1322,7 @@ impl RedbStore {
             Some(ref ex) => ex.id.clone(),
             None => {
                 let iri = mint()?;
-                index_new(&tx, &iri, Kind::State)?;
+                index_new(tx, &iri, Kind::State)?;
                 StateId(iri)
             }
         };
@@ -1216,7 +1334,7 @@ impl RedbStore {
         if let StatePayload::Memory(ref m) = args.payload
             && let Some(ref target_id) = m.superseded_by
         {
-            let resolved_target = self.resolve_in_wtx(&tx, target_id.iri())?;
+            let resolved_target = self.resolve_in_wtx(tx, target_id.iri())?;
             let entries = tx.open_table(STATE_ENTRIES).map_err(backend)?;
             let raw = entries
                 .get(resolved_target.as_str())
@@ -1282,7 +1400,7 @@ impl RedbStore {
             by: args.by.trim().to_string(),
         };
 
-        self.append_state_revision_in(&tx, &rev)?;
+        self.append_state_revision_in(tx, &rev)?;
         let entry_json = serde_json::to_string(&entry).map_err(backend)?;
         tx.open_table(STATE_ENTRIES)
             .map_err(backend)?
@@ -1295,7 +1413,6 @@ impl RedbStore {
                 entry_id.as_str(),
             )
             .map_err(backend)?;
-        tx.commit().map_err(backend)?;
         Ok(Some(entry))
     }
 }
