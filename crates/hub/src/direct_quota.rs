@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ferrohost_claude_quota_evidence::{self as claude_quota, OAuthEndpoint};
 use fl_core::telemetry::AdapterKind;
 use fl_exec::child_env::{child_env, helper_env};
 use serde_json::Value;
@@ -208,7 +209,7 @@ fn claude_quota_uncached(
     let auth = bin.and_then(|path| {
         let raw = command_stdout(
             path,
-            &["auth", "status", "--json"],
+            claude_quota::AUTH_STATUS_ARGS,
             Some(AdapterKind::Claude),
             PROBE_TIMEOUT,
         )?;
@@ -1134,7 +1135,7 @@ fn claude_json_plan(home_override: Option<&Path>) -> Option<String> {
     let home = home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
-    let raw = fs::read_to_string(home.join(".claude.json")).ok()?;
+    let raw = fs::read_to_string(claude_quota::local_account_path(&home)).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
     let account = value.get("oauthAccount")?;
     string_field(account, "organizationType")
@@ -1186,7 +1187,7 @@ fn credentials_path(home_override: Option<&Path>) -> Option<PathBuf> {
     let home = home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
-    Some(home.join(".claude").join(".credentials.json"))
+    Some(claude_quota::credentials_path(&home))
 }
 
 fn read_claude_credentials(path: &Path) -> Option<ClaudeCredentials> {
@@ -1214,14 +1215,14 @@ fn read_claude_credentials(path: &Path) -> Option<ClaudeCredentials> {
 }
 
 fn fetch_claude_oauth_usage(token: &str) -> Option<Value> {
-    fetch_claude_oauth_json(token, "usage")
+    fetch_claude_oauth_json(token, OAuthEndpoint::Usage)
 }
 
 fn fetch_claude_oauth_profile(token: &str) -> Option<Value> {
-    fetch_claude_oauth_json(token, "profile")
+    fetch_claude_oauth_json(token, OAuthEndpoint::Profile)
 }
 
-fn fetch_claude_oauth_json(token: &str, endpoint: &str) -> Option<Value> {
+fn fetch_claude_oauth_json(token: &str, endpoint: OAuthEndpoint) -> Option<Value> {
     if token.is_empty()
         || token
             .chars()
@@ -1241,7 +1242,7 @@ fn fetch_claude_oauth_json(token: &str, endpoint: &str) -> Option<Value> {
 }
 
 #[cfg(unix)]
-fn fetch_claude_oauth_unix(token: &str, endpoint: &str) -> Option<Value> {
+fn fetch_claude_oauth_unix(token: &str, endpoint: OAuthEndpoint) -> Option<Value> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1253,8 +1254,10 @@ fn fetch_claude_oauth_unix(token: &str, endpoint: &str) -> Option<Value> {
     );
     let path = std::env::temp_dir().join(name);
     let _cleanup = TempSecret(&path);
+    let curl_timeout = PROBE_TIMEOUT.as_secs().to_string();
     let body = format!(
-        "silent\nmax-time = 3\nurl = \"https://api.anthropic.com/api/oauth/{endpoint}\"\nheader = \"Accept: application/json\"\nheader = \"anthropic-beta: oauth-2025-04-20\"\nheader = \"User-Agent: claude-code/2.1.312\"\nheader = \"Authorization: Bearer {token}\"\n"
+        "silent\nmax-time = {curl_timeout}\n{}",
+        endpoint.curl_config_request(token)
     );
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -1270,7 +1273,7 @@ fn fetch_claude_oauth_unix(token: &str, endpoint: &str) -> Option<Value> {
             "--fail",
             "--silent",
             "--max-time",
-            "3",
+            &curl_timeout,
             "--config",
             &path.to_string_lossy(),
         ],
@@ -1409,6 +1412,109 @@ mod tests {
         let mut perms = fs::metadata(path).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claude_oauth_requests_use_a_private_config_and_scrubbed_curl() {
+        const CHILD: &str = "FL_TEST_CLAUDE_OAUTH_CURL_CHILD";
+        const CANARIES: &[&str] = &[
+            "ANTHROPIC_API_KEY",
+            "FL_HUB_CLAUDE_BIN",
+            "FL_VAULT_MASTER_KEY",
+            "GITHUB_TOKEN",
+            "HTTPS_PROXY",
+            "OPENAI_API_KEY",
+        ];
+        if let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let secrets = home.join("secrets");
+            let token = "mock-token+/=";
+            let argv = home.join("argv");
+            for (endpoint, fetch, expected) in [
+                (
+                    "usage",
+                    fetch_claude_oauth_usage as fn(&str) -> Option<Value>,
+                    Some(serde_json::json!({"ok": true})),
+                ),
+                (
+                    "profile",
+                    fetch_claude_oauth_profile,
+                    Some(serde_json::json!({"ok": true})),
+                ),
+                ("usage", fetch_claude_oauth_usage, None),
+            ] {
+                if expected.is_none() {
+                    fs::write(home.join("fail"), "").unwrap();
+                }
+                assert_eq!(fetch(token), expected);
+                let args = fs::read_to_string(&argv).unwrap();
+                let args: Vec<_> = args.lines().collect();
+                let [flags @ .., config_path] = args.as_slice() else {
+                    panic!("missing curl arguments");
+                };
+                assert_eq!(flags, ["--fail", "--silent", "--max-time", "3", "--config"]);
+                assert_eq!(Path::new(config_path).parent(), Some(secrets.as_path()));
+                assert!(!Path::new(config_path).exists());
+                assert_eq!(fs::read_to_string(home.join("mode")).unwrap(), "600\n");
+                assert_eq!(
+                    fs::read_to_string(home.join("config")).unwrap(),
+                    format!(
+                        "silent\nmax-time = 3\nurl = \"https://api.anthropic.com/api/oauth/{endpoint}\"\nheader = \"Accept: application/json\"\nheader = \"anthropic-beta: oauth-2025-04-20\"\nheader = \"User-Agent: claude-code/2.1.312\"\nheader = \"Authorization: Bearer mock-token+/=\"\n"
+                    )
+                );
+                fs::remove_file(&argv).unwrap();
+            }
+            for token in ["", "bad\"token", "bad\ntoken", "bad\rtoken", "bad\\token"] {
+                assert_eq!(fetch_claude_oauth_usage(token), None);
+                assert_eq!(fetch_claude_oauth_profile(token), None);
+            }
+            assert!(!argv.exists());
+            assert_eq!(fs::read_dir(&secrets).unwrap().count(), 0);
+            let auth = claude_quota_uncached(Some(&home), Some(&home.join("claude")), None);
+            assert_eq!(auth.and_then(|quota| quota.tier).as_deref(), Some("pro"));
+            return;
+        }
+
+        // A separate test process keeps PATH, TMPDIR and the canaries local to this fixture.
+        let home = tempfile::tempdir().unwrap();
+        let secrets = home.path().join("secrets");
+        fs::create_dir(&secrets).unwrap();
+        write_script(
+            &home.path().join("claude"),
+            "#!/bin/sh\nset -eu\ntest \"$#\" -eq 3\ntest \"$1\" = auth\ntest \"$2\" = status\ntest \"$3\" = --json\nprintf '%s\\n' '{\"subscriptionType\":\"pro\"}'\n",
+        );
+        write_script(
+            &home.path().join("curl"),
+            r#"#!/bin/sh
+set -eu
+test -z "${ANTHROPIC_API_KEY+x}${FL_HUB_CLAUDE_BIN+x}${FL_VAULT_MASTER_KEY+x}${GITHUB_TOKEN+x}${HTTPS_PROXY+x}${OPENAI_API_KEY+x}"
+printf '%s\n' "$@" > "$HOME/argv"
+/usr/bin/stat -c %a "$6" > "$HOME/mode"
+/usr/bin/cat "$6" > "$HOME/config"
+test ! -e "$HOME/fail"
+printf 'mock probe\n{"ok":true}\n'
+"#,
+        );
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "direct_quota::tests::claude_oauth_requests_use_a_private_config_and_scrubbed_curl",
+            ])
+            .env_clear()
+            .env(CHILD, home.path())
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .env("TMPDIR", secrets)
+            .envs(CANARIES.iter().map(|name| (name, "mock-canary")))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "child test failed: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+        assert!(home.path().join("config").is_file());
     }
 
     fn counter(path: &Path) -> u64 {

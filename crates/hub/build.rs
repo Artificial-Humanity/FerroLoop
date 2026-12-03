@@ -28,6 +28,7 @@ fn main() {
         "../../submodules/FerroHost/adapters/ollama/terminal",
         "../../submodules/FerroHost/adapters/antigravity/permission-syntax",
         "../../submodules/FerroHost/adapters/antigravity/route-evidence",
+        "../../submodules/FerroHost/adapters/claude/quota-evidence",
         "../../submodules/FerroHost/adapters/claude/route-evidence",
         "../../submodules/FerroHost/adapters/codex/route-evidence",
         "../../submodules/FerroHost/adapters/grok/route-evidence",

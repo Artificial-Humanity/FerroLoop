@@ -380,7 +380,12 @@ mod closure {
             closure(&ferrohost.join("host")),
             BTreeSet::from([ferrohost.join("host"), ferrohost.join("proto")])
         );
-        assert!(closure(&crates.join("cli")).contains(&crates.join("hub")));
-        assert!(closure(&crates.join("hub")).contains(&crates.join("store")));
+        let cli = closure(&crates.join("cli"));
+        let hub = closure(&crates.join("hub"));
+        let claude_quota_evidence = ferrohost.join("adapters/claude/quota-evidence");
+        assert!(cli.contains(&crates.join("hub")));
+        assert!(cli.contains(&claude_quota_evidence));
+        assert!(hub.contains(&crates.join("store")));
+        assert!(hub.contains(&claude_quota_evidence));
     }
 }
