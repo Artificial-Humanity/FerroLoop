@@ -13,8 +13,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fl_core::agent::{
-    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs, get_role,
-    normalize_role_slug,
+    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
+    get_role, normalize_role_slug,
 };
 use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
 use fl_core::state::{
@@ -217,6 +217,8 @@ pub struct LifecycleEnv<'a> {
     /// Parent of the hub repository. A spin-up with no `cwd` may use a child directory
     /// whose name matches the project. `None` leaves an unresolved `cwd` unset.
     pub workspace_root: Option<&'a Path>,
+    /// The Hub spin-up endpoint's discovered root for virtual scopes.
+    pub(crate) spin_up_scope_root: Option<&'a Path>,
     /// The Hub's configured root, which may itself be a marked workspace.
     pub(crate) hydration_start: Option<&'a Path>,
     /// Log guidance warnings independently of response consumption (the hub default).
@@ -277,6 +279,7 @@ impl<'a> LifecycleEnv<'a> {
             runtime: &HostRuntime,
             key_probe: &HostKeyProbe,
             workspace_root: None,
+            spin_up_scope_root: None,
             hydration_start: None,
             log_hydration_warnings: true,
             direct_version_receipts: None,
@@ -3018,6 +3021,7 @@ impl FakeRuntime {
             runtime: self,
             key_probe: &ProvisionedKeys,
             workspace_root: None,
+            spin_up_scope_root: None,
             hydration_start: None,
             log_hydration_warnings: true,
             lifecycle_fence: None,
@@ -7061,14 +7065,23 @@ fn resolve_project_cwd<S: AgentRegistry + Catalog>(
     workspace_root: Option<&Path>,
     home_override: Option<&Path>,
 ) -> Result<Option<String>, LifecycleError> {
+    let area = store.get_area(project)?;
+    resolve_project_cwd_for_area(store, project, area.as_ref(), workspace_root, home_override)
+}
+
+fn resolve_project_cwd_for_area<S: Catalog>(
+    store: &S,
+    project: &str,
+    area: Option<&AreaRecord>,
+    workspace_root: Option<&Path>,
+    home_override: Option<&Path>,
+) -> Result<Option<String>, LifecycleError> {
     use crate::hydration::{anchored_registered_dir, same_registered_path};
     use crate::project_init::{
         binding_config_entries, read_config, resolve_bound_project, user_config_path,
     };
 
-    let area = store.get_area(project)?;
     let linked_path = area
-        .as_ref()
         .filter(|area| area.parent.is_some())
         .and_then(|area| area.path.as_deref())
         .map(Path::new);
@@ -7158,6 +7171,39 @@ fn resolve_project_cwd<S: AgentRegistry + Catalog>(
         }
     }
     Ok(None)
+}
+
+fn resolve_spin_up_cwd<S: AgentRegistry + Catalog>(
+    store: &S,
+    project: &str,
+    env: &LifecycleEnv<'_>,
+) -> Result<Option<String>, LifecycleError> {
+    let area = store.get_area(project)?;
+    let virtual_scope = area.as_ref().is_none_or(AreaRecord::is_virtual);
+    let resolve = |workspace_root: Option<&Path>| {
+        resolve_project_cwd_for_area(
+            store,
+            project,
+            area.as_ref(),
+            workspace_root,
+            env.home_override,
+        )
+        .map(|cwd| {
+            cwd.or_else(|| {
+                workspace_root
+                    .filter(|root| virtual_scope && root.is_dir())
+                    .map(|root| root.to_string_lossy().into_owned())
+            })
+        })
+    };
+    if virtual_scope
+        && let Some(root) = env.spin_up_scope_root
+        && Some(root) != env.workspace_root
+        && let Some(cwd) = resolve(Some(root))?
+    {
+        return Ok(Some(cwd));
+    }
+    resolve(env.workspace_root)
 }
 
 type HostedSessionLockKey = (Option<PathBuf>, Option<PathBuf>, String);
@@ -7378,15 +7424,6 @@ where
     F: FnMut() -> Result<G, LifecycleError>,
 {
     let store: &S = &store_guard;
-    let current_request;
-    let req = if let Some(workspace) = env.workspace_root {
-        current_request =
-            req.clone()
-                .with_default_cwd_for_home(store, workspace, env.home_override);
-        &current_request
-    } else {
-        req
-    };
     let mut v = req.validate_with_permission(env)?;
     let recast_assignment = current_recast_assignment(store, &v.persona)?;
     let recast_staged_in_store = recast_assignment.is_some();
@@ -7408,7 +7445,7 @@ where
         .map_err(LifecycleError::Invalid)?;
     }
     if v.cwd.is_none() {
-        v.cwd = resolve_project_cwd(store, &v.project, env.workspace_root, env.home_override)?;
+        v.cwd = resolve_spin_up_cwd(store, &v.project, env)?;
     }
     // Before any side effect: an API vendor whose key is missing would register an agent that
     // can never run.
@@ -12537,7 +12574,6 @@ mod restore_source_tests;
 mod tests {
     use super::*;
     use fl_core::MemStore;
-    use fl_core::agent::AreaRecord;
     use fl_core::at::At;
     use tempfile::TempDir;
 
@@ -13039,6 +13075,7 @@ mod tests {
             runtime: &TmuxRuntime,
             key_probe: &ProvisionedKeys,
             workspace_root: None,
+            spin_up_scope_root: None,
             hydration_start: None,
             log_hydration_warnings: true,
             lifecycle_fence: None,
@@ -13510,10 +13547,16 @@ mod tests {
     fn recast_startup_and_restart_use_current_registration_over_stale_hosted_assignment() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
+        let child = home.path().join("Kaggle/Competition");
+        std::fs::create_dir_all(&child).unwrap();
+        let child = child.canonicalize().unwrap();
+        register_linked_project(&store, &child);
+        write_project_bindings(home.path(), std::slice::from_ref(&child));
         let runtime = FakeRuntime::default();
         let mut test_env = env(&home);
         test_env.runtime = &runtime;
         test_env.spawn_runtime = true;
+        test_env.workspace_root = Some(home.path());
         spin_up(
             &store,
             &test_env,
@@ -13530,7 +13573,7 @@ mod tests {
             RegisterAgentArgs {
                 display_name: old.display_name.clone(),
                 email: Some(old.email.clone()),
-                project: "sonora".into(),
+                project: "audio-suite".into(),
                 role: target_role.clone(),
                 extra_areas: vec![],
                 create_area: true,
@@ -13541,21 +13584,24 @@ mod tests {
         )
         .unwrap();
         let restarted = restart_hosted_session(&store, &test_env, "claude:ada", "owner").unwrap();
-        assert_eq!(restarted.record.project, "sonora");
+        assert_eq!(restarted.record.project, "audio-suite");
         assert!(
             restarted
                 .prompt
                 .contains("--role custom:council-chair --replace")
         );
-        let spun = spin_up(
-            &store,
-            &test_env,
-            &req("ada", "assistant", "claude"),
-            "owner",
-            Caller::Owner,
-        )
-        .unwrap();
-        assert!(spun.prompt.unwrap().contains("--project sonora"));
+        let explicit = home.path().join("explicit");
+        std::fs::create_dir(&explicit).unwrap();
+        for cwd in [None, explicit.to_str()] {
+            let mut request = req("ada", "assistant", "claude");
+            request.cwd = cwd.map(str::to_owned);
+            let spun = spin_up(&store, &test_env, &request, "owner", Caller::Owner).unwrap();
+            assert!(spun.prompt.unwrap().contains("--project audio-suite"));
+            let record = find_hosted_session(&store, &[&spun.session_id])
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.cwd.as_deref(), cwd.or(child.to_str()));
+        }
         assert_eq!(
             store.agent_by_name("ada").unwrap().unwrap().role,
             target_role

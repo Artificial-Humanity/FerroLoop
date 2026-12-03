@@ -227,6 +227,7 @@ fn teardown_that_stops_nothing_leaves_the_restore_source_alone() {
         runtime: &TmuxRuntime,
         key_probe: &ProvisionedKeys,
         workspace_root: None,
+        spin_up_scope_root: None,
         hydration_start: None,
     };
     let target = spun(&store, &off, "fiona");

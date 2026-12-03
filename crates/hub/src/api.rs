@@ -9061,7 +9061,7 @@ fn handle_post_session_spin_up(
     authority: &HubAuthority,
     req: &HttpRequest,
 ) -> HttpResponse {
-    let payload: SpinUpRequest = match req.json() {
+    let mut payload: SpinUpRequest = match req.json() {
         Ok(payload) => payload,
         Err(e) => return HttpResponse::json(400, json!({ "error": e })),
     };
@@ -9093,19 +9093,18 @@ fn handle_post_session_spin_up(
         let store = state.open_store().map_err(LifecycleError::from)?;
         let caller = caller_of(authority);
         let assignments = lifecycle::protect_hosted_launch(&store)?;
-        // Resolve bindings only after ownership, and repeat lifecycle validation under it.
-        let mut payload = payload.with_default_cwd_for_home(
-            &*store,
-            &resolve_workspace_root(&state.config.repo_root),
-            state.config.home_override.as_deref(),
-        );
+        let scope_root = resolve_workspace_root(&state.config.repo_root);
+        let env = LifecycleEnv {
+            spin_up_scope_root: Some(&scope_root),
+            ..*env
+        };
         if payload.context_window.is_none() {
             payload.context_window = default_context_window_for(state, &payload);
         }
         lifecycle::spin_up_with_store(
             store,
             || state.reopen_registry_store(&assignments),
-            env,
+            &env,
             &payload,
             authority.actor_name(),
             caller,
@@ -11146,6 +11145,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.cwd.as_deref(), umbrella.to_str());
+    }
+
+    #[test]
+    fn virtual_spin_up_uses_the_api_workspace_when_the_hub_repo_is_nested() {
+        for marked_workspace in [false, true] {
+            let (tmp, mut state) = roles_test_state();
+            let workspace = tmp.path().join("workspace");
+            let repo = workspace.join("portfolio/hub");
+            fs::create_dir_all(&repo).unwrap();
+            if marked_workspace {
+                fs::create_dir(workspace.join("Notes")).unwrap();
+            }
+            // The lifecycle's immediate parent hint must not take over the API's
+            // discovered workspace default via a same-name child directory.
+            fs::create_dir(repo.parent().unwrap().join("council")).unwrap();
+            state.config.repo_root = repo.clone();
+            let (status, response) = roles_call(
+                &state,
+                "POST",
+                "/api/v1/sessions/spin-up",
+                "owner-test-tok",
+                Some(
+                    serde_json::to_vec(&json!({
+                        "persona": "ada", "project": "council", "role": "assistant",
+                        "vendor": "claude"
+                    }))
+                    .unwrap(),
+                ),
+            );
+            assert_eq!(status, 200, "{response}");
+            let store = state.open_store().unwrap();
+            let record = lifecycle::find_hosted_session(&*store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            let expected = if marked_workspace { &workspace } else { &repo };
+            assert_eq!(record.cwd.as_deref(), expected.to_str());
+        }
     }
 
     #[test]
