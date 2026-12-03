@@ -221,22 +221,25 @@ fn claude_quota_uncached(
         )?;
         parse_json_document(&raw)
     });
-    let auth_tier = auth.as_ref().and_then(subscription_type);
+    let auth_tier = auth
+        .as_ref()
+        .and_then(claude_quota::subscription_type)
+        .map(ToOwned::to_owned);
     let creds = credentials_path(home_override).and_then(|path| read_claude_credentials(&path));
     let mut quota = if let Some((doc, observed_at_ms)) = override_json {
-        usage_windows(&doc).map(|mut q| {
+        quota_from_claude_usage(claude_quota::usage(&doc)).map(|mut q| {
             q.observed_at_ms = observed_at_ms;
             q
         })
     } else if let Some(creds) = creds.as_ref() {
         if let Some(embedded) = creds.embedded.clone() {
             Some(embedded)
-        } else if home_override.is_none() && creds.rate_limit_tier.is_some() {
+        } else if home_override.is_none() && creds.has_rate_limit_tier {
             creds
                 .token
                 .as_deref()
                 .and_then(fetch_claude_oauth_usage)
-                .and_then(|value| usage_windows(&value))
+                .and_then(|value| quota_from_claude_usage(claude_quota::usage(&value)))
                 .map(|mut q| {
                     q.observed_at_ms = Some(now_ms());
                     q
@@ -265,7 +268,7 @@ fn claude_quota_uncached(
                 .as_ref()
                 .and_then(|creds| creds.token.as_deref())
                 .and_then(fetch_claude_oauth_profile)
-                .and_then(|profile| plan_from_profile(&profile))
+                .and_then(|profile| claude_quota::plan_from_profile(&profile))
         },
         auth_tier,
     );
@@ -918,28 +921,8 @@ fn quota_from_allowance(
     })
 }
 
-fn usage_windows(value: &Value) -> Option<SessionQuotaUsage> {
-    let root = value.get("rate_limits").unwrap_or(value);
-    let five = root.get("five_hour");
-    let seven = root.get("seven_day");
-    let primary_window = five.and_then(|window| window_from_usage(window, Some(300)));
-    let secondary_window = seven.and_then(|window| window_from_usage(window, Some(10_080)));
-    let tier = root
-        .get("tier")
-        .or_else(|| value.get("tier"))
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
-    if tier.is_none() && primary_window.is_none() && secondary_window.is_none() {
-        return None;
-    }
-    Some(SessionQuotaUsage {
-        tier,
-        primary_window,
-        secondary_window,
-        exhausted_reason: None,
-        observed_at_ms: None,
-    })
+fn quota_from_claude_usage(usage: claude_quota::Usage<'_>) -> Option<SessionQuotaUsage> {
+    quota_from_allowance(usage.tier, usage.five_hour, usage.seven_day, Some(300))
 }
 
 fn window_from_usage(value: &Value, default_minutes: Option<u64>) -> Option<QuotaWindowUsage> {
@@ -997,91 +980,19 @@ fn json_u64(value: Option<&Value>) -> Option<u64> {
         })
 }
 
-fn subscription_type(value: &Value) -> Option<String> {
-    value
-        .get("subscriptionType")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-/// Plan name for an Anthropic `organization_type` such as `claude_max`.
-fn plan_from_org_type(text: &str) -> Option<String> {
-    let plan = text.trim().to_ascii_lowercase();
-    let plan = plan.strip_prefix("claude_").unwrap_or(&plan);
-    matches!(plan, "max" | "pro" | "team" | "enterprise").then(|| plan.to_owned())
-}
-
-/// Plan name for a rate-limit tier such as `default_claude_max_5x`. Only the
-/// paid consumer plans are named. Other tiers are not plan names.
-fn plan_from_rate_tier(text: &str) -> Option<String> {
-    let text = text.to_ascii_lowercase();
-    if text.contains("claude_max") {
-        Some("max".to_owned())
-    } else if text.contains("claude_pro") {
-        Some("pro".to_owned())
-    } else {
-        None
-    }
-}
-
-fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-}
-
-/// The plan from `<home>/.claude.json` `oauthAccount`. Claude Code refreshes it
-/// after an account change.
+/// Claude Code refreshes the local account document after an account change.
 fn claude_json_plan(home_override: Option<&Path>) -> Option<String> {
     let home = home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
     let raw = fs::read_to_string(claude_quota::local_account_path(&home)).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
-    let account = value.get("oauthAccount")?;
-    string_field(account, "organizationType")
-        .and_then(plan_from_org_type)
-        .or_else(|| {
-            ["organizationRateLimitTier", "userRateLimitTier"]
-                .into_iter()
-                .filter_map(|key| string_field(account, key))
-                .find_map(plan_from_rate_tier)
-        })
-}
-
-/// The plan from the `/api/oauth/profile` response.
-fn plan_from_profile(profile: &Value) -> Option<String> {
-    let account = profile.get("account");
-    let organization = profile.get("organization");
-    if account
-        .and_then(|a| a.get("has_claude_max"))
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return Some("max".to_owned());
-    }
-    organization
-        .and_then(|o| string_field(o, "organization_type"))
-        .and_then(plan_from_org_type)
-        .or_else(|| {
-            organization
-                .and_then(|o| string_field(o, "rate_limit_tier"))
-                .and_then(plan_from_rate_tier)
-        })
-        .or_else(|| {
-            (account
-                .and_then(|a| a.get("has_claude_pro"))
-                .and_then(Value::as_bool)
-                == Some(true))
-            .then(|| "pro".to_owned())
-        })
+    claude_quota::local_account_plan(&value)
 }
 
 struct ClaudeCredentials {
     tier: Option<String>,
-    rate_limit_tier: Option<String>,
+    has_rate_limit_tier: bool,
     token: Option<String>,
     embedded: Option<SessionQuotaUsage>,
 }
@@ -1096,24 +1007,15 @@ fn credentials_path(home_override: Option<&Path>) -> Option<PathBuf> {
 fn read_claude_credentials(path: &Path) -> Option<ClaudeCredentials> {
     let raw = fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
-    let oauth = value.get("claudeAiOauth")?;
-    let tier = subscription_type(oauth);
-    let rate_limit_tier = oauth
-        .get("rateLimitTier")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
-    let token = oauth
-        .get("accessToken")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
-    let embedded = usage_windows(oauth).or_else(|| usage_windows(&value));
+    let evidence = claude_quota::credentials(&value)?;
     Some(ClaudeCredentials {
-        tier,
-        rate_limit_tier,
-        token,
-        embedded,
+        tier: evidence.subscription_type.map(ToOwned::to_owned),
+        has_rate_limit_tier: evidence.has_rate_limit_tier,
+        token: evidence.access_token.map(ToOwned::to_owned),
+        embedded: evidence
+            .embedded_usage
+            .into_iter()
+            .find_map(quota_from_claude_usage),
     })
 }
 
@@ -1226,6 +1128,7 @@ fn is_rate_text(text: &str) -> bool {
 mod tests {
     use super::*;
     use crate::discovery::read_session_quota_usage_locked;
+    use claude_quota::plan_from_profile;
     use fl_core::At;
     use std::os::unix::fs::PermissionsExt;
 
@@ -1276,6 +1179,130 @@ mod tests {
         let mut perms = fs::metadata(path).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn claude_quota_document_grammar_fixture() {
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let claude_dir = home.path().join(".claude");
+        fs::create_dir(&claude_dir).unwrap();
+        let credentials = claude_dir.join(".credentials.json");
+        let account = home.path().join(".claude.json");
+        let auth = home.path().join("claude");
+        write_script(
+            &auth,
+            "#!/bin/sh\nprintf '%s\\n' 'status banner' '{\"subscriptionType\":\"auth-plan\"}'\n",
+        );
+
+        for (label, creds, local, auth_bin, override_usage, expected) in [
+            (
+                "legacy nested quota, projected aliases, and organization plan",
+                r#"{"claudeAiOauth":{"subscriptionType":"stale","rate_limits":{"tier":"embedded","five_hour":{"usedPercent":"bad","utilization":2.5,"resets_at":4100000000},"seven_day":{"used_percentage":3,"windowDurationMins":"bad","window_minutes":0,"resetsAtMs":4100000000010}}},"five_hour":{"utilization":80}}"#,
+                r#"{"oauthAccount":{"organizationType":" CLAUDE_TEAM ","organizationRateLimitTier":"default_claude_max"}}"#,
+                Some(auth.as_path()),
+                None,
+                json!({"tier":"team","primary_window":{"used_percent":2.5,"window_minutes":300,"resets_at_ms":4100000000000u64},"secondary_window":{"used_percent":3.0,"window_minutes":0,"resets_at_ms":4100000000010u64}}),
+            ),
+            (
+                "expired nested quota permits outer fallback",
+                r#"{"claudeAiOauth":{"subscriptionType":"stale","five_hour":{"utilization":2,"resetsAtMs":1}},"tier":"outer","seven_day":{"utilization":4}}"#,
+                "{}",
+                None,
+                None,
+                json!({"tier":"outer","secondary_window":{"used_percent":4.0,"window_minutes":10080}}),
+            ),
+            (
+                "nested tier alone prevents outer fallback",
+                r#"{"claudeAiOauth":{"tier":"embedded","five_hour":{"utilization":2,"resetsAtMs":1}},"seven_day":{"utilization":4}}"#,
+                "{}",
+                None,
+                None,
+                json!({"tier":"embedded"}),
+            ),
+            (
+                "present null credentials root still permits outer fallback",
+                r#"{"claudeAiOauth":null,"tier":"legacy","five_hour":{"utilization":0}}"#,
+                "{}",
+                None,
+                None,
+                json!({"tier":"legacy","primary_window":{"used_percent":0.0,"window_minutes":300}}),
+            ),
+            (
+                "absent credentials root rejects outer quota",
+                r#"{"tier":"legacy","five_hour":{"utilization":3}}"#,
+                "{}",
+                None,
+                None,
+                Value::Null,
+            ),
+            (
+                "present nontext nested tier shadows outer tier",
+                r#"{"claudeAiOauth":{"subscriptionType":12,"rateLimitTier":"default_claude_max","rate_limits":{"tier":null,"five_hour":{"utilization":0}},"tier":"outer"}}"#,
+                r#"{"oauthAccount":{"organizationType":null,"organizationRateLimitTier":"unknown","userRateLimitTier":"DEFAULT_CLAUDE_PRO"}}"#,
+                None,
+                None,
+                json!({"tier":"pro","primary_window":{"used_percent":0.0,"window_minutes":300}}),
+            ),
+            (
+                "present null rate_limits shadows windows while allowing absent-tier fallback",
+                r#"{"claudeAiOauth":{"rate_limits":null,"tier":"outer","five_hour":{"utilization":5}}}"#,
+                "{}",
+                None,
+                None,
+                json!({"tier":"outer"}),
+            ),
+            (
+                "nontext rate_limits shadows legacy fields and empty subscription is ignored",
+                r#"{"claudeAiOauth":{"subscriptionType":"","rate_limits":[],"five_hour":{"utilization":5}}}"#,
+                "{}",
+                Some(auth.as_path()),
+                None,
+                json!({"tier":"auth-plan"}),
+            ),
+            (
+                "override preserves source time and auth plan precedence",
+                r#"{"claudeAiOauth":{"subscriptionType":"stale","seven_day":{"utilization":8}}}"#,
+                "{}",
+                Some(auth.as_path()),
+                Some((
+                    json!({"rate_limits":{"five_hour":{"used_percent":7,"resets_at":null,"resetsAt":1}}}),
+                    Some(123),
+                )),
+                json!({"tier":"auth-plan","primary_window":{"used_percent":7.0,"window_minutes":300},"observed_at_ms":123}),
+            ),
+        ] {
+            fs::write(&credentials, creds).unwrap();
+            fs::write(&account, local).unwrap();
+            let actual = claude_quota_uncached(Some(home.path()), auth_bin, override_usage);
+            assert_eq!(serde_json::to_value(actual).unwrap(), expected, "{label}");
+        }
+
+        for (profile, expected) in [
+            (
+                json!({"account":{"has_claude_max":true},"organization":{"organization_type":"pro"}}),
+                Some("max"),
+            ),
+            (
+                json!({"account":{"has_claude_max":"true","has_claude_pro":true},"organization":{"organization_type":" CLAUDE_ENTERPRISE ","rate_limit_tier":"default_claude_max"}}),
+                Some("enterprise"),
+            ),
+            (
+                json!({"account":{"has_claude_pro":true},"organization":{"organization_type":null,"rate_limit_tier":"DEFAULT_CLAUDE_MAX_5X"}}),
+                Some("max"),
+            ),
+            (
+                json!({"account":{"has_claude_pro":true},"organization":{"organization_type":"unknown","rate_limit_tier":"unknown"}}),
+                Some("pro"),
+            ),
+            (
+                json!({"account":{"has_claude_pro":"true"},"organization":null}),
+                None,
+            ),
+        ] {
+            assert_eq!(plan_from_profile(&profile).as_deref(), expected);
+        }
     }
 
     #[cfg(target_os = "linux")]
