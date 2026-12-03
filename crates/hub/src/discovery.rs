@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
 use ferrohost_antigravity_model_evidence as agy_model;
 use ferrohost_antigravity_route_evidence::compact_transcript_path as agy_compact_transcript_path;
+use ferrohost_antigravity_transcript_evidence::{self as agy_transcript, WrapperKind};
 use ferrohost_claude_model_evidence::{
     ModelSettings, latest_transcript_signal as latest_claude_transcript_signal,
     settings_path as claude_settings_path,
@@ -53,6 +54,7 @@ use ferrohost_codex_model_evidence::{
 use ferrohost_codex_usage_evidence::{normalize_codex_plan, quota_records};
 use ferrohost_grok_model_evidence as grok_model_evidence;
 use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
+use ferrohost_grok_transcript_evidence::{UserText as GrokUserText, classify_user_text};
 use ferrohost_muse_model_evidence::session_catalog_context_limit as muse_catalog_context_limit;
 use ferrohost_muse_route_evidence::is_session_transcript as is_muse_session_transcript;
 use ferrohost_muse_transcript_evidence::{
@@ -2734,7 +2736,7 @@ fn hydrate_agy_truncated_turns(path: &Path, compact_raw: &str) -> std::io::Resul
         if !needs_content && !needs_thinking {
             continue;
         }
-        let step_index = val.get("step_index").and_then(Value::as_u64);
+        let step_index = agy_transcript::step_index(&val);
         let created_at = val
             .get("created_at")
             .and_then(Value::as_str)
@@ -2775,7 +2777,7 @@ fn hydrate_agy_truncated_turns(path: &Path, compact_raw: &str) -> std::io::Resul
                         || (p.created_at.is_none() && p.step_index.is_some()))
             });
             if candidate && let Ok(full_val) = serde_json::from_str::<Value>(trimmed) {
-                let full_step = full_val.get("step_index").and_then(Value::as_u64);
+                let full_step = agy_transcript::step_index(&full_val);
                 let full_ca = full_val.get("created_at").and_then(Value::as_str);
                 let full_type = full_val.get("type").and_then(Value::as_str);
                 if let Some(p) = pending.iter_mut().find(|p| {
@@ -2830,7 +2832,7 @@ fn hydrate_agy_truncated_turns(path: &Path, compact_raw: &str) -> std::io::Resul
 
 fn antigravity_context_from_transcript(raw: &str) -> Option<SessionContextUsage> {
     let lines: Vec<&str> = raw.lines().collect();
-    let mut last_step_index: Option<u64> = None;
+    let mut steps = agy_transcript::StepSequence::default();
     let mut segment_start = 0usize;
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
@@ -2840,13 +2842,8 @@ fn antigravity_context_from_transcript(raw: &str) -> Option<SessionContextUsage>
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        if let Some(step) = val.get("step_index").and_then(Value::as_u64)
-            && last_step_index.is_some_and(|prev| agy_step_is_rewind(step, prev))
-        {
+        if steps.observe(&val).is_some_and(|step| step.rewound) {
             segment_start = index;
-        }
-        if let Some(step) = val.get("step_index").and_then(Value::as_u64) {
-            last_step_index = Some(step);
         }
     }
 
@@ -3756,38 +3753,25 @@ pub(crate) fn read_session_transcript_observation_from_snapshot(
     )
 }
 
-/// A lower step rewinds. Step 0 or 1 also rewinds when it repeats.
-/// A repeat above 1 is the same step, such as a command moving to the background.
-/// `step < prev || step <= 1` is wrong: it rewinds the normal `0 -> 1` transition.
-fn agy_step_is_rewind(step: u64, prev: u64) -> bool {
-    step < prev || (step <= 1 && step <= prev)
-}
-
-/// Apply [`agy_step_is_rewind`]. `step_index` 0 drops any saved step 0 turn before
-/// the clear. A displayable step 0 line is saved again after it is pushed. A later
-/// rewind keeps that turn.
+/// Apply native rewind evidence to the assembled turns. Keep the last displayed
+/// step-zero turn when rewinding to a later index.
 fn apply_agy_step_rewind(
-    step_index: Option<u64>,
-    last_step_index: &mut Option<u64>,
+    step: agy_transcript::StepObservation,
     step_zero_turn: &mut Option<TranscriptTurn>,
     turns: &mut Vec<TranscriptTurn>,
 ) {
-    let Some(step) = step_index else {
-        return;
-    };
-    if step == 0 {
+    if step.index == 0 {
         *step_zero_turn = None;
     }
-    if last_step_index.is_some_and(|prev| agy_step_is_rewind(step, prev)) {
+    if step.rewound {
         turns.clear();
-        if step > 0
+        if step.index > 0
             && let Some(mut zero) = step_zero_turn.clone()
         {
             zero.index = 0;
             turns.push(zero);
         }
     }
-    *last_step_index = Some(step);
 }
 
 fn remember_agy_step_zero(
@@ -3808,7 +3792,7 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
     #[cfg(test)]
     cost_counters::bump(&cost_counters::TRANSCRIPT_PARSES);
     let mut turns = Vec::new();
-    let mut last_step_index: Option<u64> = None;
+    let mut steps = agy_transcript::StepSequence::default();
     let mut step_zero_turn: Option<TranscriptTurn> = None;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -3821,13 +3805,11 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
         let Some(obj) = val.as_object() else {
             continue;
         };
-        let step_index = obj.get("step_index").and_then(Value::as_u64);
-        apply_agy_step_rewind(
-            step_index,
-            &mut last_step_index,
-            &mut step_zero_turn,
-            &mut turns,
-        );
+        let step = steps.observe(&val);
+        if let Some(step) = step {
+            apply_agy_step_rewind(step, &mut step_zero_turn, &mut turns);
+        }
+        let step_index = step.map(|step| step.index);
 
         let created_at = obj
             .get("created_at")
@@ -3993,14 +3975,14 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
         let is_compact_summary = effective_role == "user"
             && obj.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
         if effective_role == "user" {
-            let trimmed_raw = raw_joined.trim();
-            if is_compact_summary
-                || obj.get("synthetic_reason").is_some()
-                || is_grok_scaffolding_turn(trimmed_raw)
-            {
+            if is_compact_summary || obj.get("synthetic_reason").is_some() {
                 effective_role = "system".to_string();
             } else {
-                raw_joined = strip_grok_user_query_wrapper(&raw_joined);
+                match classify_user_text(&raw_joined) {
+                    GrokUserText::Scaffolding => effective_role = "system".to_string(),
+                    GrokUserText::WrappedQuery(query) => raw_joined = query.to_owned(),
+                    GrokUserText::Plain => {}
+                }
             }
         }
         let (mut role, mut content) = if is_compact_summary {
@@ -4246,170 +4228,6 @@ fn handle_codex_rollout_line(
         }
         _ => true,
     }
-}
-
-/// Leading tags of the prompt scaffolding Grok writes as separate `user` rows: the
-/// `<user_info>` + `<rules>` preamble and `<system-reminder>` notices.
-const GROK_SCAFFOLDING_OPENERS: [&str; 4] =
-    ["<user_info>", "<rules>", "<user_rules", "<system-reminder>"];
-
-fn starts_with_grok_scaffolding(trimmed: &str) -> bool {
-    GROK_SCAFFOLDING_OPENERS
-        .iter()
-        .any(|tag| trimmed.starts_with(tag))
-}
-
-/// True for a Grok `user` row that is harness scaffolding, not an operator prompt: it opens
-/// with a scaffolding tag and carries no `<user_query>`. Only a leading tag counts, so a prompt
-/// that mentions `<rules>` mid-sentence is not scaffolding.
-fn is_grok_scaffolding_turn(trimmed: &str) -> bool {
-    !trimmed.contains("<user_query>") && starts_with_grok_scaffolding(trimmed)
-}
-
-fn strip_grok_user_query_wrapper(content: &str) -> String {
-    const OPEN: &str = "<user_query>";
-    const CLOSE: &str = "</user_query>";
-    let trimmed = content.trim();
-    let after_notice = trimmed
-        .strip_prefix("The user sent a message while you were working:\n")
-        .or_else(|| trimmed.strip_prefix("The user sent a message while you were working:\r\n"))
-        .unwrap_or(trimmed)
-        .trim_start();
-    // Scaffolding and the prompt can share one message. The prompt is then the last
-    // `<user_query>` block and everything around it is scaffolding.
-    let inner = if let Some(inner) = after_notice.strip_prefix(OPEN) {
-        inner
-    } else if starts_with_grok_scaffolding(after_notice)
-        && let Some(at) = after_notice.rfind(OPEN)
-    {
-        &after_notice[at + OPEN.len()..]
-    } else {
-        return content.to_string();
-    };
-    // A truncated block has no close tag and keeps the rest of the text.
-    let body = match inner.rfind(CLOSE) {
-        Some(at) => &inner[..at],
-        None => inner,
-    };
-    body.trim().to_string()
-}
-
-/// Wrapper tags Antigravity puts around operator and notice turns.
-const AGY_WRAPPER_TAGS: [&str; 5] = [
-    "user_request",
-    "additional_metadata",
-    "ephemeral_message",
-    "user_settings_change",
-    "context_summary",
-];
-
-/// Strip Antigravity `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<EPHEMERAL_MESSAGE>`,
-/// `<USER_SETTINGS_CHANGE>` and `<CONTEXT_SUMMARY>` wrappers from a user turn. Mirrors the UI's `stripAgyUserRequestWrapper`.
-///
-/// Content that does not start with one of these tags is returned unchanged, so a message
-/// that merely quotes a tag stays intact. Otherwise every `<ADDITIONAL_METADATA>`,
-/// `<USER_SETTINGS_CHANGE>` and `<CONTEXT_SUMMARY>` block is removed, every `<USER_REQUEST>` and `<EPHEMERAL_MESSAGE>` block is replaced by its trimmed
-/// inner text, runs of three or more newlines become two, and the result is trimmed.
-pub(crate) fn strip_agy_user_request_wrapper(content: &str) -> String {
-    if !starts_with_agy_wrapper_tag(content) {
-        return content.to_string();
-    }
-    let (without_metadata, _) =
-        replace_agy_blocks(content, "additional_metadata", |_| String::new());
-    // Settings notices and compaction summaries go before `<USER_REQUEST>` so a summary that
-    // quotes a request tag cannot be mistaken for one.
-    let (without_settings, _) =
-        replace_agy_blocks(&without_metadata, "user_settings_change", |_| String::new());
-    let (without_summary, _) =
-        replace_agy_blocks(&without_settings, "context_summary", |_| String::new());
-    let (without_request, _) = replace_agy_blocks(&without_summary, "user_request", |inner| {
-        inner.trim().to_string()
-    });
-    let (unwrapped, _) = replace_agy_blocks(&without_request, "ephemeral_message", |inner| {
-        inner.trim().to_string()
-    });
-    collapse_blank_runs(&unwrapped).trim().to_string()
-}
-
-/// True when `text` starts with `prefix`, ASCII case-insensitively. Only the leading bytes are
-/// compared: no copy of the text is made.
-fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
-    text.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
-/// True when `text` holds `needle` anywhere, ASCII case-insensitively, without a lowercase copy.
-fn contains_ignore_ascii_case(text: &str, needle: &str) -> bool {
-    let needle = needle.as_bytes();
-    !needle.is_empty()
-        && text
-            .as_bytes()
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
-fn starts_with_agy_wrapper_tag(content: &str) -> bool {
-    let head = content.trim_start();
-    AGY_WRAPPER_TAGS.iter().any(|tag| {
-        let bytes = head.as_bytes();
-        // `<tag>`: the tag name sits between a `<` and a `>`.
-        bytes.len() >= tag.len() + 2
-            && bytes[0] == b'<'
-            && bytes[1..=tag.len()].eq_ignore_ascii_case(tag.as_bytes())
-            && bytes[tag.len() + 1] == b'>'
-    })
-}
-
-/// True when the turn starts with an Antigravity wrapper tag and holds a complete
-/// `<EPHEMERAL_MESSAGE>` block: a system notice, not an operator message.
-fn is_agy_ephemeral_message(content: &str) -> bool {
-    starts_with_agy_wrapper_tag(content)
-        && replace_agy_blocks(content, "ephemeral_message", |_| String::new()).1
-}
-
-/// Replace each complete `<tag>...</tag>` block (ASCII case-insensitive, non-greedy) with
-/// `replace(inner)`. An opening tag with no closing tag is left as it is.
-fn replace_agy_blocks(text: &str, tag: &str, replace: impl Fn(&str) -> String) -> (String, bool) {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    // ASCII lowercasing keeps byte offsets, so indexes into `lowered` are valid in `text`.
-    let lowered = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    let mut found = false;
-    while let Some(rel_open) = lowered[cursor..].find(&open) {
-        let open_at = cursor + rel_open;
-        let inner_at = open_at + open.len();
-        let Some(rel_close) = lowered[inner_at..].find(&close) else {
-            break;
-        };
-        let close_at = inner_at + rel_close;
-        out.push_str(&text[cursor..open_at]);
-        out.push_str(&replace(&text[inner_at..close_at]));
-        cursor = close_at + close.len();
-        found = true;
-    }
-    out.push_str(&text[cursor..]);
-    (out, found)
-}
-
-/// Collapse every run of three or more newlines into exactly two.
-fn collapse_blank_runs(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut run = 0;
-    for ch in text.chars() {
-        if ch == '\n' {
-            run += 1;
-            if run <= 2 {
-                out.push(ch);
-            }
-        } else {
-            run = 0;
-            out.push(ch);
-        }
-    }
-    out
 }
 
 /// Return `true` when the latest turn in `turns` indicates the agent session is actively working
@@ -4836,19 +4654,13 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
     if let Some(turn) = normalize_hook_prompt_wire_turn(role, content) {
         return turn;
     }
-    let from_ephemeral = is_agy_ephemeral_message(content);
-    let unwrapped = strip_agy_user_request_wrapper(content);
-    // An Antigravity turn that is only metadata, a settings notice or a compaction summary
-    // holds no operator text. A summary may quote `<USER_REQUEST>`, so a leading
-    // `<CONTEXT_SUMMARY>` decides on its own unless the turn also has a closed request.
-    if starts_with_agy_wrapper_tag(content) {
-        let is_summary_only =
-            starts_with_ignore_ascii_case(content.trim_start(), "<context_summary>")
-                && !contains_ignore_ascii_case(content, "<user_request>");
-        if unwrapped.trim().is_empty() || is_summary_only {
-            return ("system".to_string(), unwrapped);
+    let (unwrapped, from_ephemeral) = match agy_transcript::inspect_wrapper(content) {
+        Some(wrapper) if wrapper.kind == WrapperKind::NoOperatorText => {
+            return ("system".to_string(), wrapper.content);
         }
-    }
+        Some(wrapper) => (wrapper.content, wrapper.kind == WrapperKind::Ephemeral),
+        None => (content.to_string(), false),
+    };
     let mut pasted_unwrapped = false;
     let unwrapped = if let Some(inner_paste) = strip_outer_pasted_content_wrapper(&unwrapped) {
         pasted_unwrapped = true;
@@ -4858,7 +4670,7 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
     };
     let content = unwrapped.as_str();
     let trimmed_content = content.trim();
-    let is_notice = trimmed_content.starts_with("[Notice] ");
+    let is_notice = agy_transcript::is_notice(trimmed_content);
     // A block in the middle of the text counts only after the harness's own preamble (or in a
     // `system` turn). An operator message that merely quotes the tag keeps its own text.
     let has_system_msg_block = trimmed_content.starts_with("<SYSTEM_MESSAGE>")
@@ -5040,7 +4852,7 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
 
     // An Antigravity `[Notice]` or `<EPHEMERAL_MESSAGE>` is a system notice, never an
     // operator message, even though the transcript labels it as a user turn.
-    if from_ephemeral || inner.starts_with("[Notice] ") {
+    if from_ephemeral || agy_transcript::is_notice(inner) {
         return ("system".to_string(), inner.to_string());
     }
 
@@ -6858,6 +6670,19 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_transcript_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
+    fn grok_transcript_evidence_is_dependency_free_and_hub_only() {
+        assert_hub_only_evidence_leaf(fl_core::install::GROK_TRANSCRIPT_EVIDENCE_PACKAGE, &[]);
+    }
+
+    #[test]
     fn claude_transcript_evidence_is_serde_json_only_and_hub_only() {
         assert_hub_only_evidence_leaf(
             fl_core::install::CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
@@ -7928,25 +7753,25 @@ inherited.workspace = true
     }
 
     #[test]
-    fn strip_agy_user_request_wrapper_mirrors_the_ui_twin() {
+    fn normalize_agy_user_request_wrapper_mirrors_the_ui_twin() {
         let raw = "<USER_REQUEST>\nPlease continue\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-10-29T18:44:28Z.\n</ADDITIONAL_METADATA>";
-        assert_eq!(strip_agy_user_request_wrapper(raw), "Please continue");
+        assert_eq!(normalize_system_turn("user", raw).1, "Please continue");
 
         // Metadata first, mixed case tags, and blank-line runs collapse to one blank line.
         let raw = "<additional_metadata>\nx\n</additional_metadata>\n\n\n<User_Request>\n a\n\n\n\nb \n</User_Request>";
-        assert_eq!(strip_agy_user_request_wrapper(raw), "a\n\nb");
+        assert_eq!(normalize_system_turn("user", raw).1, "a\n\nb");
 
         let raw = "<EPHEMERAL_MESSAGE>\n[Notice] stopped\n</EPHEMERAL_MESSAGE>";
-        assert_eq!(strip_agy_user_request_wrapper(raw), "[Notice] stopped");
+        assert_eq!(normalize_system_turn("user", raw).1, "[Notice] stopped");
 
         // A tag that is not at the start is quoted text and stays intact.
         let quoted = "Here is a snippet:\n<USER_REQUEST>\nhello\n</USER_REQUEST>";
-        assert_eq!(strip_agy_user_request_wrapper(quoted), quoted);
-        assert_eq!(strip_agy_user_request_wrapper(""), "");
+        assert_eq!(normalize_system_turn("user", quoted).1, quoted);
+        assert_eq!(normalize_system_turn("user", "").1, "");
 
         // An unclosed tag is left alone rather than swallowing the rest.
         assert_eq!(
-            strip_agy_user_request_wrapper("<USER_REQUEST>\nno close"),
+            normalize_system_turn("user", "<USER_REQUEST>\nno close").1,
             "<USER_REQUEST>\nno close"
         );
     }
@@ -8027,13 +7852,12 @@ inherited.workspace = true
         let two = format!(
             "{GROK_SKILLS}\n<user_query>\nold\n</user_query>\n<user_query>\nnew\n</user_query>"
         );
-        assert_eq!(strip_grok_user_query_wrapper(&two), "new");
+        assert_eq!(grok_roles_and_content(&[&two])[0].1, "new");
 
         // A truncated block keeps the rest of the text.
         let cut = format!("{GROK_SKILLS}\n<user_query>\nhalf a prompt");
-        assert_eq!(strip_grok_user_query_wrapper(&cut), "half a prompt");
         assert_eq!(
-            strip_grok_user_query_wrapper("<user_query>\nhalf a prompt"),
+            grok_roles_and_content(&["<user_query>\nhalf a prompt"])[0].1,
             "half a prompt"
         );
         let turns = grok_roles_and_content(&[&cut]);
@@ -8045,7 +7869,7 @@ inherited.workspace = true
         // A mid-run notice before the query is dropped too.
         let notice =
             "The user sent a message while you were working:\n<user_query>\nAlso x\n</user_query>";
-        assert_eq!(strip_grok_user_query_wrapper(notice), "Also x");
+        assert_eq!(grok_roles_and_content(&[notice])[0].1, "Also x");
     }
 
     #[test]
@@ -8062,8 +7886,31 @@ inherited.workspace = true
                 vec![("user".to_string(), text.to_string())],
                 "{text}"
             );
-            assert_eq!(strip_grok_user_query_wrapper(text), text);
         }
+    }
+
+    #[test]
+    fn native_wrappers_preserve_notice_and_prompt_precedence_in_mixed_rows() {
+        let rows = [
+            grok_user_line("<rules><user_query><EPHEMERAL_MESSAGE>status</EPHEMERAL_MESSAGE></user_query>"),
+            grok_user_line("<EPHEMERAL_MESSAGE>[Operator Prompt via FerroDeck — from owner]\n\noperator wins</EPHEMERAL_MESSAGE>"),
+            serde_json::json!({"type":"user", "isCompactSummary":true, "content":"<USER_REQUEST>compacted</USER_REQUEST>"}).to_string(),
+            serde_json::json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text","text":"<rules>Codex payload</rules>"}]}}).to_string(),
+        ];
+        let turns = parse_jsonl_transcript(&rows.join("\n"));
+        let roles_and_content: Vec<_> = turns
+            .iter()
+            .map(|turn| (turn.role.as_str(), turn.content.as_str()))
+            .collect();
+        assert_eq!(
+            roles_and_content,
+            [
+                ("system", "status"),
+                ("user", "operator wins"),
+                ("system", "<USER_REQUEST>compacted</USER_REQUEST>"),
+                ("user", "<rules>Codex payload</rules>"),
+            ]
+        );
     }
 
     #[test]
@@ -8090,7 +7937,6 @@ inherited.workspace = true
 
         // A real request with trailing metadata + settings change renders just the request.
         let raw = format!("<USER_REQUEST>\nPlease continue\n</USER_REQUEST>\n{meta}\n{settings}");
-        assert_eq!(strip_agy_user_request_wrapper(&raw), "Please continue");
         let (role, content) = normalize_system_turn("user", &raw);
         assert_eq!(
             (role.as_str(), content.as_str()),
@@ -8099,7 +7945,7 @@ inherited.workspace = true
 
         // Case-insensitive, as the other wrappers are.
         let lower = "<user_request>\nhi\n</user_request>\n<user_settings_change>\nx\n</user_settings_change>";
-        assert_eq!(strip_agy_user_request_wrapper(lower), "hi");
+        assert_eq!(normalize_system_turn("user", lower).1, "hi");
 
         // Metadata plus settings change and nothing else: system, empty.
         let raw = format!("{meta}\n{settings}");
@@ -14382,38 +14228,44 @@ inherited.workspace = true
     fn agy_wrappers_handle_unclosed_nested_mixed_case_and_multibyte_text() {
         // Unclosed: left as it is.
         assert_eq!(
-            strip_agy_user_request_wrapper("<USER_REQUEST>no close"),
+            normalize_system_turn("user", "<USER_REQUEST>no close").1,
             "<USER_REQUEST>no close"
         );
         // Mixed case and multibyte text around the tags keep the byte offsets right.
         assert_eq!(
-            strip_agy_user_request_wrapper(
+            normalize_system_turn(
+                "user",
                 "<User_Request>\u{130}\u{e9}\u{1f600} hi</USER_REQUEST>"
-            ),
+            )
+            .1,
             "\u{130}\u{e9}\u{1f600} hi"
         );
         assert_eq!(
-            strip_agy_user_request_wrapper(
+            normalize_system_turn(
+                "user",
                 "<USER_REQUEST>a</USER_REQUEST>\u{e9}<ADDITIONAL_METADATA>m</ADDITIONAL_METADATA>"
-            ),
+            )
+            .1,
             "a\u{e9}"
         );
         // Nested same-name tags: non-greedy, so the first close ends the block.
         assert_eq!(
-            strip_agy_user_request_wrapper(
+            normalize_system_turn(
+                "user",
                 "<USER_REQUEST><USER_REQUEST>a</USER_REQUEST>b</USER_REQUEST>"
-            ),
+            )
+            .1,
             "<USER_REQUEST>ab</USER_REQUEST>"
         );
         // Text that only quotes a tag is untouched.
         assert_eq!(
-            strip_agy_user_request_wrapper("say <USER_REQUEST>x</USER_REQUEST>"),
+            normalize_system_turn("user", "say <USER_REQUEST>x</USER_REQUEST>").1,
             "say <USER_REQUEST>x</USER_REQUEST>"
         );
         // A long run of opens with no close must stay linear.
         let many = "<user_request>".repeat(100_000);
         let started = std::time::Instant::now();
-        assert_eq!(strip_agy_user_request_wrapper(&many), many);
+        assert_eq!(normalize_system_turn("user", &many).1, many);
         assert!(started.elapsed() < Duration::from_secs(5));
         // A closed ephemeral block is a system notice.
         let (role, content) = normalize_system_turn(
