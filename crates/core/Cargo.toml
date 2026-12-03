@@ -31,6 +31,8 @@ globset.workspace = true
 tiktoken-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "3", features = ["full", "visit"] }
 tempfile.workspace = true
 
 [features]

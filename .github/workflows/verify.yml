@@ -46,6 +46,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Test the vendor-literal baseline comparison
+        run: python3 scripts/test-vendor-literal-baselines.py
+
+      - name: Reject increases in vendor-literal baselines
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && !github.event.created)
+        env:
+          VENDOR_LITERAL_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$VENDOR_LITERAL_BASE"
+          python3 scripts/check-vendor-literal-baselines.py "$VENDOR_LITERAL_BASE"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Check FerroDeck vendor literals
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts
+          test -f tests/vendorLiterals.test.ts
+          npm exec -- vitest run tests/vendorLiterals.test.ts
+
       - name: Initialize the pinned FerroHost checkout
         run: git submodule update --init -- submodules/FerroHost
 
