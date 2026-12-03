@@ -261,6 +261,14 @@ paths = [
 ]
 
 [[components]]
+id = "ferrohost_codex_app_server_protocol"
+title = "FerroHost Codex App-Server Protocol"
+kind = "crate"
+description = "WebSocket framing for the native Codex app-server control protocol"
+package = "ferrohost-codex-app-server-protocol"
+paths = ["submodules/FerroHost/adapters/codex/app-server-protocol/**"]
+
+[[components]]
 id = "ferrohost_codex_config_syntax"
 title = "Codex Config Syntax"
 kind = "crate"
@@ -832,6 +840,11 @@ label = "delegates Claude terminal launch and resume"
 
 [[edges]]
 from = "fl_wire"
+to = "ferrohost_codex_app_server_protocol"
+label = "uses native Codex app-server WebSocket framing"
+
+[[edges]]
+from = "fl_wire"
 to = "ferrohost_codex_terminal"
 label = "delegates embedded Codex terminal launch"
 
@@ -984,6 +997,11 @@ label = "reuses bounded readers, catalog parse primitives, and ordered MCP field
 from = "ferrohost_adapter_codex"
 to = "ferrohost_codex_mcp_target"
 label = "reports the renderer's native vendor id and project destination"
+
+[[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_codex_app_server_protocol"
+label = "uses native Codex app-server WebSocket framing"
 
 [[edges]]
 from = "ferrohost_adapter_codex"

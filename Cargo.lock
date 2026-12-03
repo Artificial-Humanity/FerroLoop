@@ -417,6 +417,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ferrohost-adapter-support",
+ "ferrohost-codex-app-server-protocol",
  "ferrohost-codex-mcp-target",
  "ferrohost-codex-terminal",
  "ferrohost-contracts",
@@ -588,6 +589,10 @@ version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
 ]
+
+[[package]]
+name = "ferrohost-codex-app-server-protocol"
+version = "0.1.0"
 
 [[package]]
 name = "ferrohost-codex-attempt"
@@ -1062,6 +1067,7 @@ dependencies = [
  "ferrohost-antigravity-route-evidence",
  "ferrohost-claude-route-evidence",
  "ferrohost-claude-terminal",
+ "ferrohost-codex-app-server-protocol",
  "ferrohost-codex-terminal",
  "ferrohost-contracts",
  "ferrohost-grok-terminal",

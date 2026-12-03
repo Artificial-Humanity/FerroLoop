@@ -39,6 +39,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_grok_permission_syntax",
     "ferrohost_muse_permission_syntax",
     "ferrohost_adapter_codex",
+    CODEX_APP_SERVER_PROTOCOL_COMPONENT,
     CODEX_CONFIG_SYNTAX_COMPONENT,
     CODEX_TERMINAL_COMPONENT,
     "ferrohost_adapter_grok",
@@ -127,6 +128,11 @@ const CLAUDE_TERMINAL_COMPONENT: &str = "ferrohost_claude_terminal";
 
 /// Workspace Cargo package name of the shared Claude terminal leaf.
 pub const CLAUDE_TERMINAL_PACKAGE: &str = "ferrohost-claude-terminal";
+
+const CODEX_APP_SERVER_PROTOCOL_COMPONENT: &str = "ferrohost_codex_app_server_protocol";
+
+/// Workspace Cargo package name of the native Codex app-server framing leaf.
+pub const CODEX_APP_SERVER_PROTOCOL_PACKAGE: &str = "ferrohost-codex-app-server-protocol";
 
 const CODEX_TERMINAL_COMPONENT: &str = "ferrohost_codex_terminal";
 
@@ -234,8 +240,11 @@ pub(crate) fn check_config_and_evidence_isolation(
         let allowed = match from {
             CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
             CLAUDE_ROUTE_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
-            CLAUDE_QUOTA_EVIDENCE_PACKAGE => to.is_empty(),
+            CLAUDE_QUOTA_EVIDENCE_PACKAGE | CODEX_APP_SERVER_PROTOCOL_PACKAGE => to.is_empty(),
             _ if to == CLAUDE_QUOTA_EVIDENCE_PACKAGE => from == "fl-hub",
+            _ if to == CODEX_APP_SERVER_PROTOCOL_PACKAGE => {
+                matches!(from, "ferrohost-adapter-codex" | "fl-wire")
+            }
             _ if ROUTE_EVIDENCE_PACKAGES.contains(&from) => to.is_empty(),
             _ if LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&from) => to == from || to == "serde_json",
             _ => continue,
@@ -248,13 +257,23 @@ pub(crate) fn check_config_and_evidence_isolation(
         }
     }
     for component in &model.components {
-        let is_claude_quota_evidence = component.id == CLAUDE_QUOTA_EVIDENCE_COMPONENT
-            || component.package.as_deref().map(str::trim) == Some(CLAUDE_QUOTA_EVIDENCE_PACKAGE);
-        if is_claude_quota_evidence {
+        let package = component.package.as_deref().map(str::trim);
+        let permitted_incoming: Option<&[&str]> = if component.id == CLAUDE_QUOTA_EVIDENCE_COMPONENT
+            || package == Some(CLAUDE_QUOTA_EVIDENCE_PACKAGE)
+        {
+            Some(&["fl_hub"])
+        } else if component.id == CODEX_APP_SERVER_PROTOCOL_COMPONENT
+            || package == Some(CODEX_APP_SERVER_PROTOCOL_PACKAGE)
+        {
+            Some(&["ferrohost_adapter_codex", "fl_wire"])
+        } else {
+            None
+        };
+        if let Some(permitted) = permitted_incoming {
             for edge in model
                 .edges
                 .iter()
-                .filter(|edge| edge.to == component.id && edge.from != "fl_hub")
+                .filter(|edge| edge.to == component.id && !permitted.contains(&edge.from.as_str()))
             {
                 problems.insert(format!(
                     "component `{}` must not depend on `{}`",
@@ -262,7 +281,7 @@ pub(crate) fn check_config_and_evidence_isolation(
                 ));
             }
         }
-        if is_claude_quota_evidence
+        if permitted_incoming.is_some()
             || matches!(
                 component.id.as_str(),
                 CODEX_CONFIG_SYNTAX_COMPONENT
@@ -270,15 +289,11 @@ pub(crate) fn check_config_and_evidence_isolation(
                     | OLLAMA_MODEL_EVIDENCE_COMPONENT
             )
             || ROUTE_EVIDENCE_COMPONENTS.contains(&component.id.as_str())
-            || component
-                .package
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|package| {
-                    package == CODEX_CONFIG_SYNTAX_PACKAGE
-                        || ROUTE_EVIDENCE_PACKAGES.contains(&package)
-                        || LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package)
-                })
+            || package.is_some_and(|package| {
+                package == CODEX_CONFIG_SYNTAX_PACKAGE
+                    || ROUTE_EVIDENCE_PACKAGES.contains(&package)
+                    || LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package)
+            })
         {
             for edge in model.edges.iter().filter(|edge| edge.from == component.id) {
                 problems.insert(format!(
