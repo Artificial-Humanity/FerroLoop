@@ -253,6 +253,7 @@ mod tests {
         std::fs::write(source, serde_json::to_vec(&table).unwrap()).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     fn envelope_entry(entry: &RouteEntry) -> Value {
         let VendorRoute::Claude {
             pid,
