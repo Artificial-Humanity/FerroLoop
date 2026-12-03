@@ -798,9 +798,11 @@ fn codex_trust(root: &Path, plan: &Plan) -> Option<String> {
     if !writes {
         return None;
     }
-    let config = match std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
-        Some(home) => Some(PathBuf::from(home).join("config.toml")),
-        None => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex/config.toml")),
+    let config = match std::env::var_os(vendor::CODEX_HOME_ENV).filter(|v| !v.is_empty()) {
+        Some(home) => Some(vendor::codex_config_path(Path::new(&home))),
+        None => {
+            std::env::var_os("HOME").map(|h| vendor::codex_default_home_config_path(Path::new(&h)))
+        }
     };
     let why = match config {
         Some(config) => vendor::check_codex_project_trust(root, &config)
@@ -810,7 +812,8 @@ fn codex_trust(root: &Path, plan: &Plan) -> Option<String> {
     };
     Some(format!(
         "Codex loads {} only in a project its user trusts, and {why}",
-        root.join(".codex/config.toml").display(),
+        root.join(vendor::vendor(VendorName::Codex).target())
+            .display(),
     ))
 }
 
