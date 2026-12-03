@@ -7082,7 +7082,10 @@ fn classify_normalized_screen_blocker(
         return Some(HostedScreenBlocker::VendorSignIn);
     }
     if ((include_ambiguous_markers
-        || (vendor == "claude" && claude_screen_is_workspace_trust_dialog(cleaned)))
+        || (vendor == "claude"
+            && ClaudeTerminalAdapter::is_workspace_trust_dialog(
+                cleaned.lines().map(strip_dialog_box_prefix),
+            )))
         && normalized_screen_has_dialog_or_menu_markers(cleaned, None, None, &[]))
         || (vendor == "muse" && ferrohost_muse_terminal::screen_is_hook_trust_dialog(cleaned))
     {
@@ -7142,27 +7145,6 @@ fn codex_screen_is_onboarding(cleaned: &str) -> bool {
     let lines: Vec<_> = cleaned.lines().collect();
     // A visible composer rules out onboarding, even with sign-in rows in scrollback.
     codex_screen::composer_range(&lines).is_none() && codex_screen::has_sign_in_rows(&lines)
-}
-
-fn claude_screen_is_workspace_trust_dialog(cleaned: &str) -> bool {
-    let mut lines = cleaned
-        .lines()
-        .rev()
-        .map(|line| {
-            strip_dialog_box_prefix(line)
-                .trim_end()
-                .trim_end_matches(['│', '┃'])
-                .trim_end()
-        })
-        .filter(|line| !line.is_empty())
-        .take(12);
-    lines.next() == Some("Enter to confirm · Esc to cancel")
-        && lines
-            .by_ref()
-            .take(2)
-            .map(|line| line.trim_start_matches('❯').trim_start())
-            .eq(["Yes, I trust this folder", "No, exit"])
-        && lines.any(|line| line.starts_with("Quick safety check:"))
 }
 
 fn retained_fence_submit_proven(
@@ -22529,6 +22511,88 @@ exit 1"#,
             Ok(())
         );
         assert_eq!(classify_hosted_screen_blocker("muse", &muse_idle), None);
+    }
+
+    #[test]
+    fn claude_workspace_trust_dialog_preserves_exact_terminal_rows() {
+        let heading = "Quick safety check: example workspace";
+        let no = "❯ No, exit";
+        let yes = "  Yes, I trust this folder";
+        let footer = "Enter to confirm · Esc to cancel";
+        let dialog = [heading, no, yes, footer].join("\n");
+        let at_limit = format!("{heading}\n{}{no}\n{yes}\n{footer}", "Details\n".repeat(8));
+        let past_limit = format!("{heading}\n{}{no}\n{yes}\n{footer}", "Details\n".repeat(9));
+        let boxed = format!(
+            "\x1b[1m\u{2003}│\t┃ {heading} │┃ \x1b[0m\r\n\
+             \u{2003}│   │\r\n\
+             │ ❯❯\u{a0}No, exit ┃\r\n\
+             ┃ {yes}\t││\u{2003}\r\n\
+             │\u{a0}{footer}\u{2003}┃│\t\r\n\
+             ┃\u{2003}┃"
+        );
+        for (screen, expected) in [
+            (dialog.clone(), true),
+            (at_limit, true),
+            (boxed.clone(), true),
+            (past_limit, false),
+            (dialog.replace(heading, "Obsolete workspace"), false),
+            (
+                dialog.replace("Quick safety check:", "Quick Safety check:"),
+                false,
+            ),
+            (
+                dialog.replace("Quick safety check:", "Quoted Quick safety check:"),
+                false,
+            ),
+            ([heading, yes, no, footer].join("\n"), false),
+            ([heading, no, footer].join("\n"), false),
+            (
+                [heading, no, yes, "Another choice", footer].join("\n"),
+                false,
+            ),
+            (dialog.replace("❯", ">"), false),
+            (dialog.replace("❯", "›"), false),
+            (dialog.replace("❯", "❯ ❯"), false),
+            (dialog.replace("Yes, I trust", "yes, I trust"), false),
+            (dialog.replace("Esc", "esc"), false),
+            (dialog.replace('·', "."), false),
+            (dialog.replace("confirm ·", "confirm\u{a0}·"), false),
+            (boxed.replace("│\u{a0}", "┃│\u{a0}"), false),
+            (boxed.replace("┃│\t", "┃ │\t"), false),
+            (format!("{dialog}\nApplication status"), false),
+            // Generic corroboration still examines the active region independently.
+            (format!("{dialog}\n{}", "│   │\n".repeat(12)), false),
+        ] {
+            assert_eq!(
+                classify_hosted_screen_blocker("claude", &screen),
+                expected.then_some(HostedScreenBlocker::BlockingDialog),
+                "{screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_retained_fence_keeps_generic_blockers_and_sign_in_precedence() {
+        let claude = VendorRoute::Claude {
+            pid: 0,
+            session_id: "session".into(),
+            socket_path: PathBuf::new(),
+            key_path: None,
+        };
+        let generic_dialog = "❯ 1. Allow once\n  2. Deny\nEnter to confirm · Esc to cancel";
+        assert_eq!(
+            classify_hosted_screen_blocker("claude", generic_dialog),
+            None
+        );
+        assert_eq!(
+            retained_fence_screen_readiness(&claude, generic_dialog, None),
+            Err(FenceRecoveryOutcome::DialogWaiting)
+        );
+        let sign_in = format!("Sign in to continue\n{generic_dialog}");
+        assert_eq!(
+            retained_fence_screen_readiness(&claude, &sign_in, None),
+            Err(FenceRecoveryOutcome::VendorSignIn)
+        );
     }
 
     #[test]
