@@ -634,17 +634,24 @@ fn handle_apply(state: &HubState, authority: &HubAuthority, req: &HttpRequest) -
     let personas: Vec<String> = plan.switches.iter().map(|sw| sw.persona.clone()).collect();
     let run = lifecycle::with_lifecycle_fences(&env, &personas, "balance-apply", |env| {
         Ok((|| -> HttpResponse {
-            let snap = {
+            let (snap, assignments) = {
                 let store = match state.open_store() {
                     Ok(store) => store,
                     Err(e) => return store_error(e),
                 };
-                crate::discovery::snapshot_discovery_store(&store)
+                let assignments = match lifecycle::protect_hosted_launch(&store) {
+                    Ok(guard) => guard,
+                    Err(failure) => return error(failure.status(), failure.to_string()),
+                };
+                (
+                    crate::discovery::snapshot_discovery_store(&store),
+                    assignments,
+                )
             };
             let sessions = discover_route_sessions_without_model_info(&snap, home);
-            let store = match state.open_store() {
+            let store = match state.reopen_registry_store(&assignments) {
                 Ok(store) => store,
-                Err(e) => return store_error(e),
+                Err(failure) => return error(failure.status(), failure.to_string()),
             };
             let current = match read_store_inputs(&store) {
                 Ok(v) => v,
@@ -713,8 +720,11 @@ fn handle_apply(state: &HubState, authority: &HubAuthority, req: &HttpRequest) -
                     &target.persona,
                     "balance-remodel",
                     |env| {
+                        let store = state.reopen_registry_store(&assignments)?;
                         let (store, target) = crate::api::owned_lifecycle_target(
                             state,
+                            store,
+                            &assignments,
                             &target.raw_id,
                             &target.persona,
                         )?;
@@ -830,8 +840,9 @@ fn handle_apply(state: &HubState, authority: &HubAuthority, req: &HttpRequest) -
                 results.push(result);
             }
 
-            let Ok(store) = state.open_store() else {
-                return store_open_failure();
+            let store = match state.reopen_registry_store(&assignments) {
+                Ok(store) => store,
+                Err(failure) => return error(failure.status(), failure.to_string()),
             };
             let mut history = match read_history(&*store) {
                 Ok(history) => history,

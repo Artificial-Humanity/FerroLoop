@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use fl_core::at::At;
 use fl_core::state::validate_slug;
 use fl_core::store::AgentRegistry;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::dispatch_diagnostics::{
@@ -353,6 +354,74 @@ pub struct RouteTable {
     /// invalidation or identity-age normalization survives snapshot reconciliation.
     #[serde(skip)]
     passive_agy_revalidation: BTreeMap<String, PassiveAgyRevalidation>,
+}
+
+pub(crate) fn validate_typed_route_entries(
+    entries: &serde_json::Map<String, Value>,
+) -> Result<(), &'static str> {
+    let mut aliases = BTreeSet::new();
+    let mut personas = BTreeSet::new();
+    for (key, entry) in entries {
+        let alias = normalize_persona(key)
+            .ok_or("invalid registration source; re-register and resubmit")?;
+        if !aliases.insert(alias) {
+            return Err("ambiguous registration source; re-register and resubmit");
+        }
+        // Modern typed entries only; never reconstruct explicit identity from legacy defaults.
+        if !entry.is_object() || entry.get("route").is_none() {
+            return Err("incomplete registration source; re-register and resubmit");
+        }
+        let persona = entry
+            .get("persona")
+            .and_then(Value::as_str)
+            .and_then(normalize_persona)
+            .ok_or("invalid registration source; re-register and resubmit")?;
+        if !personas.insert(persona) {
+            return Err("ambiguous registration source; re-register and resubmit");
+        }
+    }
+    Ok(())
+}
+
+fn writer_entry_fields_known(source: &Value, route: &VendorRoute) -> bool {
+    let Some(entry) = source.as_object() else {
+        return false;
+    };
+    let Some(route_object) = entry.get("route").and_then(Value::as_object) else {
+        return false;
+    };
+    let route_fields: &[&str] = match route {
+        VendorRoute::Claude { .. } => &["pid", "session_id", "socket_path", "key_path"],
+        VendorRoute::Agy { .. } => &[
+            "conversation_id",
+            "ls_pid",
+            "ls_address",
+            "csrf_token",
+            "agentapi_exe",
+        ],
+        VendorRoute::Codex { .. } => &["thread_id", "cwd"],
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => {
+            &["session_id", "cwd", "tmux_target", "tmux_pane"]
+        }
+        VendorRoute::HostCli { .. } => &["vendor", "session_id", "cwd", "tmux_target", "tmux_pane"],
+        VendorRoute::Webhook { .. } => &["socket_path"],
+    };
+    entry.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "persona"
+                | "route"
+                | "updated_at"
+                | "identity_at"
+                | "explicit"
+                | "hosted_id"
+                | "hydration_generation"
+                | "registered_hosted_native_id"
+                | "pid_start_time"
+        )
+    }) && route_object
+        .keys()
+        .all(|key| key == "kind" || route_fields.contains(&key.as_str()))
 }
 
 #[derive(Debug, Clone)]
@@ -1828,16 +1897,142 @@ impl RouteTable {
             std::env::var_os("FL_WIRE_ROUTES").as_deref(),
             None,
         );
-        let legacy = if !cfg!(test)
+        let legacy = (!primary.exists())
+            .then(|| Self::legacy_fallback_path(custom_path))
+            .flatten();
+        Self::load_with_legacy(&primary, legacy.as_deref())
+    }
+
+    fn legacy_fallback_path(custom_path: Option<&Path>) -> Option<PathBuf> {
+        if !cfg!(test)
             && (custom_path.is_none() || custom_path == Some(default_routes_path().as_path()))
-            && !primary.exists()
             && std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() != Ok("1")
         {
             legacy_routes_path()
         } else {
             None
+        }
+    }
+
+    /// Read a checked writer snapshot. Missing files can start a new table, but an existing
+    /// file must decode in full before a writer can replace it. Re-read under the route
+    /// writer lock before using the snapshot to publish a change.
+    pub fn load_for_write(custom_path: Option<&Path>) -> io::Result<Self> {
+        #[cfg(test)]
+        refuse_default_route_path(custom_path, "load_for_write");
+        let primary = resolve_routes_path(
+            custom_path,
+            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
+            None,
+        );
+        if let Some(table) = Self::read_writer_file(&primary)? {
+            return Ok(table);
+        }
+        let legacy = Self::legacy_fallback_path(custom_path);
+        Ok(legacy
+            .as_deref()
+            .map(Self::read_writer_file)
+            .transpose()?
+            .flatten()
+            .unwrap_or_default())
+    }
+
+    fn read_writer_file(path: &Path) -> io::Result<Option<Self>> {
+        let read_error = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot read route snapshot at {}: {error}; restore access and retry",
+                    path.display()
+                ),
+            )
         };
-        Self::load_with_legacy(&primary, legacy.as_deref())
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(read_error(error)),
+        };
+        let metadata = if metadata.is_symlink() {
+            path.metadata().map_err(read_error)?
+        } else {
+            metadata
+        };
+        if !metadata.is_file() {
+            return Err(read_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular file",
+            )));
+        }
+        let raw = fs::read(path).map_err(read_error)?;
+        let table = crate::unique_json::from_slice(&raw)
+            .ok()
+            .and_then(|value| Self::decode_writer_table(&value))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid route snapshot at {}; restore a valid route file and retry",
+                        path.display()
+                    ),
+                )
+            })?;
+        Ok(Some(table))
+    }
+
+    fn decode_writer_table(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        if let Ok(mut table) = Self::deserialize(value) {
+            if object
+                .keys()
+                .any(|key| !matches!(key.as_str(), "entries" | "registration_diagnostics"))
+            {
+                return None;
+            }
+            table.entries =
+                Self::checked_writer_entries(object.get("entries")?.as_object()?, table.entries)?;
+            table.sanitize_loaded_diagnostics();
+            return Some(table);
+        }
+        if let Ok(entries) = BTreeMap::<String, RouteEntry>::deserialize(value) {
+            return Some(Self {
+                entries: Self::checked_writer_entries(object, entries)?,
+                ..Self::default()
+            });
+        }
+        let mut entries = BTreeMap::new();
+        for (key, item) in object {
+            let alias = normalize_persona(key)?;
+            let (persona, route) = checked_legacy_route_item(&alias, item)?;
+            let entry = Self::legacy_entry_from_route(persona, route, item);
+            if entries.insert(alias, entry).is_some() {
+                return None;
+            }
+        }
+        Some(Self {
+            entries,
+            ..Self::default()
+        })
+    }
+
+    fn checked_writer_entries(
+        source: &serde_json::Map<String, Value>,
+        entries: BTreeMap<String, RouteEntry>,
+    ) -> Option<BTreeMap<String, RouteEntry>> {
+        validate_typed_route_entries(source).ok()?;
+        entries
+            .into_iter()
+            .map(|(key, entry)| {
+                let alias = normalize_persona(&key)?;
+                // Canonical keys let later upserts find a mixed-case legacy row.
+                // A different persona would make the row claim two identities.
+                if normalize_persona(&entry.persona)? != alias
+                    || !writer_entry_fields_known(source.get(&key)?, &entry.route)
+                {
+                    return None;
+                }
+                Some((alias, entry))
+            })
+            .collect()
     }
 
     /// The table in `primary`, falling back to `legacy` (`~/.cache/agent-bus/routes.json`) only
@@ -2098,15 +2293,7 @@ impl RouteTable {
     fn load_file(path: &Path) -> Option<Self> {
         let raw = fs::read_to_string(path).ok()?;
         if let Ok(mut table) = serde_json::from_str::<RouteTable>(&raw) {
-            table.registration_diagnostics = table
-                .registration_diagnostics
-                .into_iter()
-                .map(RouteRegistrationDiagnostic::sanitized)
-                .collect();
-            if table.registration_diagnostics.len() > MAX_REGISTRATION_DIAGNOSTICS {
-                let excess = table.registration_diagnostics.len() - MAX_REGISTRATION_DIAGNOSTICS;
-                table.registration_diagnostics.drain(0..excess);
-            }
+            table.sanitize_loaded_diagnostics();
             return Some(table);
         }
         // Also support flat map `{ "<persona>": RouteEntry }` or legacy agent-bus route map
@@ -2121,33 +2308,10 @@ impl RouteTable {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
             && let Some(obj) = val.as_object()
         {
-            let mut entries = BTreeMap::new();
-            for (persona, item) in obj {
-                let Some(norm) = normalize_persona(persona) else {
-                    continue;
-                };
-                if let Some(route) = parse_legacy_route_item(item) {
-                    let updated_at = item
-                        .get("updated_at")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_flexible_at)
-                        .unwrap_or_else(|| At::from_unix_millis(0));
-                    entries.insert(
-                        norm.clone(),
-                        RouteEntry {
-                            persona: norm,
-                            pid_start_time: route.route_pid().and_then(proc_start_time_ticks),
-                            route,
-                            updated_at,
-                            identity_at: None,
-                            explicit: false,
-                            hosted_id: None,
-                            hydration_generation: None,
-                            registered_hosted_native_id: None,
-                        },
-                    );
-                }
-            }
+            let entries: BTreeMap<_, _> = obj
+                .iter()
+                .filter_map(|(persona, item)| Self::legacy_entry(persona, item))
+                .collect();
             if !entries.is_empty() {
                 return Some(RouteTable {
                     entries,
@@ -2158,6 +2322,45 @@ impl RouteTable {
             }
         }
         None
+    }
+
+    fn sanitize_loaded_diagnostics(&mut self) {
+        self.registration_diagnostics = std::mem::take(&mut self.registration_diagnostics)
+            .into_iter()
+            .map(RouteRegistrationDiagnostic::sanitized)
+            .collect();
+        if self.registration_diagnostics.len() > MAX_REGISTRATION_DIAGNOSTICS {
+            let excess = self.registration_diagnostics.len() - MAX_REGISTRATION_DIAGNOSTICS;
+            self.registration_diagnostics.drain(0..excess);
+        }
+    }
+
+    fn legacy_entry(persona: &str, item: &Value) -> Option<(String, RouteEntry)> {
+        let persona = normalize_persona(persona)?;
+        let route = parse_legacy_route_item(item)?;
+        Some((
+            persona.clone(),
+            Self::legacy_entry_from_route(persona, route, item),
+        ))
+    }
+
+    fn legacy_entry_from_route(persona: String, route: VendorRoute, item: &Value) -> RouteEntry {
+        let updated_at = item
+            .get("updated_at")
+            .and_then(|v| v.as_str())
+            .and_then(parse_flexible_at)
+            .unwrap_or_else(|| At::from_unix_millis(0));
+        RouteEntry {
+            persona,
+            pid_start_time: route.route_pid().and_then(proc_start_time_ticks),
+            route,
+            updated_at,
+            identity_at: None,
+            explicit: false,
+            hosted_id: None,
+            hydration_generation: None,
+            registered_hosted_native_id: None,
+        }
     }
 
     pub fn push_registration_diagnostic(&mut self, diagnostic: RouteRegistrationDiagnostic) {
@@ -2199,6 +2402,51 @@ impl RouteTable {
             let excess = self.registration_diagnostics.len() - MAX_REGISTRATION_DIAGNOSTICS;
             self.registration_diagnostics.drain(0..excess);
         }
+    }
+
+    /// Check route ownership with the canonical workspace assignment guard held. An exact
+    /// observation of an installed supervisor route succeeds without changing the route table.
+    pub fn workspace_registration_needs_write(
+        &self,
+        registry: &impl AgentRegistry,
+        persona: &str,
+        route: &VendorRoute,
+        assignment_checked: bool,
+    ) -> Result<bool, String> {
+        let persona = normalize_persona(persona).ok_or_else(|| "invalid persona".to_owned())?;
+        if !assignment_checked
+            && let Some(agent) = registry
+                .agent_by_name(&persona)
+                .map_err(|e| e.to_string())?
+            && agent.role.has_review_authority()
+        {
+            if agent.status == AgentStatus::Active
+                && self
+                    .get(&persona)
+                    .is_some_and(|entry| entry.explicit && &entry.route == route)
+            {
+                return Ok(false);
+            }
+            return Err(format!(
+                "workspace route for supervisor `{persona}` must match the verified hosted assignment"
+            ));
+        }
+        if let Some(identity) = route.session_identity() {
+            for (name, entry) in &self.entries {
+                if name != &persona
+                    && entry.route.session_identity() == Some(identity)
+                    && registry
+                        .agent_by_name(name)
+                        .map_err(|error| error.to_string())?
+                        .is_some_and(|agent| agent.role.has_review_authority())
+                {
+                    return Err(format!(
+                        "session route belongs to workspace supervisor `{name}`"
+                    ));
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub fn register_route_checked(
@@ -2298,6 +2546,64 @@ impl RouteTable {
             clear_existing_meta,
         );
         Ok(recorded_diag)
+    }
+
+    /// Serialize file-backed route read/modify/write operations.
+    pub fn lock_registration_file(path: &Path) -> std::io::Result<fs::File> {
+        Self::lock_registration_file_until(path, Instant::now() + Duration::from_secs(2))
+    }
+
+    pub fn lock_registration_file_until(
+        path: &Path,
+        deadline: Instant,
+    ) -> std::io::Result<fs::File> {
+        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            fl_store::private::create_private_dir_all(parent)?;
+        }
+        let mut name = path.as_os_str().to_owned();
+        name.push(".registration.lock");
+        let guard = fl_store::private::open_private_lock(Path::new(&name))?;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "route table writer is busy; retry",
+                ));
+            }
+            match guard.try_lock() {
+                Ok(()) if Instant::now() < deadline => return Ok(guard),
+                Ok(()) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "route table writer is busy; retry",
+                    ));
+                }
+                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(
+                    Duration::from_millis(25)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                ),
+                Err(fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// Apply just the durable changes made between two snapshots. Preserve
+    /// all unrelated routes and the receiver's local discovery state.
+    pub(crate) fn apply_persisted_delta(&mut self, before: &Self, after: &Self) {
+        for key in before.entries.keys() {
+            if !after.entries.contains_key(key) {
+                self.entries.remove(key);
+            }
+        }
+        for (key, entry) in &after.entries {
+            if before.entries.get(key) != Some(entry) {
+                self.entries.insert(key.clone(), entry.clone());
+            }
+        }
+        if before.registration_diagnostics != after.registration_diagnostics {
+            self.registration_diagnostics
+                .clone_from(&after.registration_diagnostics);
+        }
     }
 
     pub fn save(&self, custom_path: Option<&Path>) -> std::io::Result<()> {
@@ -4542,6 +4848,149 @@ fn parse_flexible_at(raw: &str) -> Option<At> {
     At::parse(&format!("{date_time}.{millis_str}Z")).ok()
 }
 
+// Checked publication upgrades a loose Agent Bus row to RouteEntry. The
+// recovery reader is intentionally tolerant, so only use its projection
+// after checking the identity aliases and every field in the original row.
+fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, VendorRoute)> {
+    let fields = item.as_object()?;
+    let persona = match fields.get("persona") {
+        Some(value) => {
+            let persona = value.as_str()?;
+            // Historical writers use the map key as the delivery identity.
+            // A different embedded identity makes the row ambiguous even
+            // when the file has no other row with that name.
+            if normalize_persona(persona)?.as_str() != alias {
+                return None;
+            }
+            persona.to_owned()
+        }
+        None => alias.to_owned(),
+    };
+    let route = parse_legacy_route_item(item)?;
+    if let (Some(kind), Some(vendor)) = (fields.get("kind"), fields.get("vendor")) {
+        let kind = canonical_vendor_id(kind.as_str()?);
+        let vendor = canonical_vendor_id(vendor.as_str()?);
+        // An older generic host row could carry both its family and concrete adapter.
+        let generic_host = kind == "host_cli"
+            && matches!(&route, VendorRoute::HostCli { vendor: selected, .. } if selected == vendor);
+        if kind != vendor && !generic_host {
+            return None;
+        }
+    }
+
+    // In addition to fields consumed by the route, historical discovery
+    // emitted observation hints which carry no registration authority.
+    // The old inline Claude credential is also accepted for migration only.
+    // Wire reads that credential from its separate native key source.
+    let (text, pid): (&[&str], bool) = match &route {
+        VendorRoute::Claude { .. } => (
+            &["session_id", "socket_path", "key_path", "cwd", "peer_token"],
+            true,
+        ),
+        VendorRoute::Agy { .. } => (
+            &[
+                "conversation_id",
+                "ls_address",
+                "csrf_token",
+                "agentapi_exe",
+                "cwd",
+            ],
+            false,
+        ),
+        VendorRoute::Codex { .. } => (
+            &[
+                "thread_id",
+                "session_id",
+                "cwd",
+                "codex_exe",
+                "transcript_path",
+                "tmux_pane",
+                "tmux_target",
+                "tmux_session",
+            ],
+            true,
+        ),
+        VendorRoute::Muse { .. } => (
+            &[
+                "session_id",
+                "sessionId",
+                "cwd",
+                "tmux_target",
+                "tmux_pane",
+                "muse_exe",
+                "transcript_path",
+                "tmux_session",
+                "tmux_window",
+                "socket_path",
+            ],
+            true,
+        ),
+        VendorRoute::Grok { .. } => (
+            &[
+                "session_id",
+                "sessionId",
+                "cwd",
+                "tmux_target",
+                "tmux_pane",
+                "grok_exe",
+                "transcript_path",
+                "tmux_session",
+            ],
+            true,
+        ),
+        VendorRoute::HostCli { .. } => (
+            &["session_id", "sessionId", "cwd", "tmux_target", "tmux_pane"],
+            false,
+        ),
+        VendorRoute::Webhook { .. } => (&["socket_path"], false),
+    };
+    let valid_pid = |value: &Value| {
+        value.is_null() || value.as_u64().is_some_and(|pid| u32::try_from(pid).is_ok())
+    };
+    if !fields.iter().all(|(field, value)| match field.as_str() {
+        "persona" => true,
+        "kind" | "vendor" => value.is_string(),
+        "updated_at" => value.as_str().is_some_and(is_legacy_route_timestamp),
+        "thread_name" if matches!(route, VendorRoute::Codex { .. }) => value.is_string(),
+        "pid" if pid => valid_pid(value),
+        "ls_pid" if matches!(route, VendorRoute::Agy { .. }) => valid_pid(value),
+        field => text.contains(&field) && (value.is_string() || value.is_null()),
+    }) {
+        return None;
+    }
+
+    let legacy_id_alias = match &route {
+        VendorRoute::Codex { .. } => Some("thread_id"),
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } | VendorRoute::HostCli { .. } => {
+            Some("sessionId")
+        }
+        _ => None,
+    };
+    if let Some(other) = legacy_id_alias.and_then(|alias| fields.get(alias))
+        && let Some(session) = fields.get("session_id")
+        && other != session
+    {
+        return None;
+    }
+    Some((persona, route))
+}
+
+fn is_legacy_route_timestamp(raw: &str) -> bool {
+    let raw = raw.trim();
+    let utc = raw
+        .strip_suffix(['Z', 'z'])
+        .or_else(|| raw.strip_suffix("+00:00"))
+        .or_else(|| raw.strip_suffix("-00:00"))
+        .unwrap_or(raw);
+    let valid_suffix = utc.get(19..).is_some_and(|rest| {
+        rest.is_empty()
+            || rest.strip_prefix('.').is_some_and(|fraction| {
+                !fraction.is_empty() && fraction.bytes().all(|digit| digit.is_ascii_digit())
+            })
+    });
+    valid_suffix && parse_flexible_at(raw).is_some()
+}
+
 fn parse_legacy_route_item(item: &serde_json::Value) -> Option<VendorRoute> {
     let vendor = item
         .get("vendor")
@@ -6313,6 +6762,182 @@ mod tests {
             primary.get("sonya").map(|e| &e.route),
             Some(VendorRoute::Claude { session_id, .. }) if session_id == "sess-newer"
         ));
+    }
+
+    #[test]
+    fn writer_snapshot_accepts_complete_route_formats_and_refuses_partial_data() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        assert!(
+            RouteTable::load_for_write(Some(&path))
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        for empty in ["{}", r#"{"entries":{}}"#] {
+            fs::write(&path, empty).unwrap();
+            assert!(
+                RouteTable::load_for_write(Some(&path))
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+        }
+
+        let mut typed = RouteTable::default();
+        typed.upsert_explicit(
+            "ada",
+            VendorRoute::Codex {
+                thread_id: "native-id".into(),
+                cwd: None,
+            },
+            At::from_unix_millis(100),
+        );
+        for bytes in [
+            serde_json::to_vec(&typed).unwrap(),
+            serde_json::to_vec(&typed.entries).unwrap(),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                RouteTable::load_for_write(Some(&path)).unwrap().entries,
+                typed.entries
+            );
+        }
+        fs::write(
+            &path,
+            r#"{"Ada":{"vendor":"codex","session_id":"native-id"}}"#,
+        )
+        .unwrap();
+        let legacy = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert_eq!(
+            legacy.get("ada").unwrap().route,
+            typed.get("ada").unwrap().route
+        );
+
+        for damaged in [
+            "",
+            "[]",
+            r#"{"entries":{"ada":null}}"#,
+            r#"{"ada":{"vendor":"codex","session_id":"id"},"other":{"vendor":"unknown"}}"#,
+            r#"{"ada":{"vendor":"codex","session_id":"id"},"Ada":{"vendor":"codex","session_id":"other"}}"#,
+            r#"{"entries":{},"entries":{}}"#,
+        ] {
+            fs::write(&path, damaged).unwrap();
+            let error = RouteTable::load_for_write(Some(&path)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{damaged}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+        }
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(
+            RouteTable::load_for_write(Some(&path)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn writer_snapshot_preserves_flat_entries_persona_and_canonicalizes_aliases() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let mut typed_entry = serde_json::json!({
+            "persona": "Entries",
+            "route": {"kind": "codex", "thread_id": "native-id", "cwd": null},
+            "updated_at": At::from_unix_millis(100),
+            "identity_at": null,
+            "explicit": true,
+            "hosted_id": "codex:entries",
+            "hydration_generation": "hydration-1",
+            "registered_hosted_native_id": "native-id",
+            "pid_start_time": null,
+        });
+        let expected: RouteEntry = serde_json::from_value(typed_entry.clone()).unwrap();
+        for snapshot in [
+            serde_json::json!({"entries": typed_entry}),
+            serde_json::json!({"entries": {"Entries": typed_entry}}),
+        ] {
+            fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+            let mut table = RouteTable::load_for_write(Some(&path)).unwrap();
+            assert_eq!(table.get("entries"), Some(&expected));
+            table.upsert_explicit(
+                "ENTRIES",
+                VendorRoute::Codex {
+                    thread_id: "new-native-id".into(),
+                    cwd: None,
+                },
+                At::from_unix_millis(200),
+            );
+            table.save(Some(&path)).unwrap();
+            let saved = RouteTable::load_for_write(Some(&path)).unwrap();
+            assert_eq!(saved.entries.len(), 1);
+            assert!(matches!(
+                &saved.get("entries").unwrap().route,
+                VendorRoute::Codex { thread_id, .. } if thread_id == "new-native-id"
+            ));
+        }
+
+        fs::write(
+            &path,
+            br#"{"entries":{"vendor":"codex","session_id":"native-id","cwd":null}}"#,
+        )
+        .unwrap();
+        let legacy = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert_eq!(legacy.get("entries").unwrap().route, expected.route);
+        assert!(!legacy.get("entries").unwrap().explicit);
+
+        typed_entry["explicit"] = Value::Bool(false);
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"Entries": typed_entry})).unwrap(),
+        )
+        .unwrap();
+        let typed_flat = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert!(!typed_flat.get("entries").unwrap().explicit);
+    }
+
+    #[test]
+    fn writer_snapshot_refuses_unsupported_formats_and_ambiguous_typed_rows() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let ada = serde_json::json!({
+            "persona": "ada",
+            "route": {"kind": "codex", "thread_id": "ada-thread"},
+            "updated_at": At::from_unix_millis(100),
+        });
+        let mut grace = ada.clone();
+        grace["persona"] = Value::String("grace".into());
+        let mut same_persona = grace.clone();
+        same_persona["persona"] = Value::String("ADA".into());
+        let mut extra_entry_field = ada.clone();
+        extra_entry_field["new_registration_field"] = Value::Null;
+        let mut extra_route_field = ada.clone();
+        extra_route_field["route"]["new_route_field"] = Value::Bool(true);
+        let mut incomplete_typed = ada.clone();
+        incomplete_typed["route"] = Value::Null;
+        incomplete_typed["vendor"] = Value::String("codex".into());
+        incomplete_typed["thread_id"] = Value::String("legacy-thread".into());
+
+        for snapshot in [
+            serde_json::json!({
+                "entries": {"ada": ada},
+                "grace": {"vendor": "codex", "thread_id": "saved"},
+            }),
+            serde_json::json!({"entries": {"ada": ada}, "format_version": 2}),
+            serde_json::json!({"entries": {"ada": ada, "ADA": grace}}),
+            serde_json::json!({"ada": ada, "ADA": grace}),
+            serde_json::json!({"entries": {"ada": ada, "grace": same_persona}}),
+            serde_json::json!({"ada": ada, "grace": same_persona}),
+            serde_json::json!({"entries": {"other": ada}}),
+            serde_json::json!({"entries": {"ada": extra_entry_field}}),
+            serde_json::json!({"ada": extra_route_field}),
+            serde_json::json!({"ada": incomplete_typed}),
+        ] {
+            let bytes = serde_json::to_vec_pretty(&snapshot).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let error = RouteTable::load_for_write(Some(&path)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{snapshot}");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]

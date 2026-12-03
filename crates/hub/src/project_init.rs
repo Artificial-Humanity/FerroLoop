@@ -36,7 +36,9 @@ use std::sync::Mutex;
 
 use crate::project_config_lock;
 pub use crate::project_config_lock::ProjectConfigGuard;
-use crate::project_hierarchy::{display_path, matches_display_path, slug_from_project_name};
+use crate::project_hierarchy::{
+    display_path, matches_display_path, placement_parent, slug_from_project_name,
+};
 use crate::project_list::{StoreHint, is_project_slug};
 use fl_core::agent::AreaRecord;
 use fl_core::routing::{Routes, RoutingMap, Tier};
@@ -44,8 +46,11 @@ use fl_core::state::{validate_slug, validate_summary};
 use fl_core::store::{AgentRegistry, Catalog};
 use fl_exec::git::Git;
 use fl_store::AnyStore;
+use fl_store::director::{DirectorEditError, ProjectAreaEdit};
 use serde::Serialize;
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
+
+use crate::project_config_edit::{ConfigMutation, ConfigSnapshot};
 
 /// The message of the empty commit that gives a new repository a `HEAD`.
 pub const INITIAL_COMMIT_MESSAGE: &str = "chore: initial commit";
@@ -70,6 +75,20 @@ const RESERVED_GROUP_SLUGS: [&str; 2] = ["all", "fl"];
 /// Take the project configuration guard before opening a store for a local area edit.
 pub fn lock_project_configuration(path: &Path) -> Result<ProjectConfigGuard, InitError> {
     project_config_lock::acquire(path, true)
+}
+
+/// Take the workspace topology guard before opening a store for a local area edit.
+pub fn lock_project_topology(store: &Path) -> Result<ProjectConfigGuard, InitError> {
+    project_config_lock::acquire_topology(store)
+}
+
+/// Resume a pending project config write while holding the workspace topology lock.
+pub fn recover_project_configuration(
+    store_path: &Path,
+    store: &AnyStore,
+    locked_config: Option<&Path>,
+) -> Result<(), InitError> {
+    crate::project_config_edit::recover(store_path, store, locked_config)
 }
 
 // Independent fixtures still contend on the process-wide production config lock. Keep their
@@ -98,6 +117,8 @@ pub enum InitError {
     /// stops, and the message names the file and what is wrong with it.
     #[error("{0}")]
     ConfigInvalid(String),
+    #[error(transparent)]
+    Topology(#[from] DirectorEditError),
 }
 
 pub(crate) fn invalid(msg: impl Into<String>) -> InitError {
@@ -358,14 +379,18 @@ impl ConfigEntry {
     /// The name the config gives the project: `name`, else the root's directory name, in
     /// lowercase (`Entry::matches_slug`).
     pub(crate) fn slug(&self) -> Option<String> {
-        match &self.name {
-            Some(n) => Some(n.to_ascii_lowercase()),
-            None => Path::new(&self.root)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(str::to_ascii_lowercase),
-        }
+        config_slug(self.name.as_deref(), Some(&self.root))
     }
+}
+
+pub(crate) fn config_slug(name: Option<&str>, root: Option<&str>) -> Option<String> {
+    if let Some(name) = name {
+        return Some(name.to_ascii_lowercase());
+    }
+    Path::new(root?)
+        .file_name()?
+        .to_str()
+        .map(str::to_ascii_lowercase)
 }
 
 /// Resolve all bindings for a project as one canonical root and policy.
@@ -403,11 +428,11 @@ pub(crate) fn resolve_bound_project(
 }
 
 pub(crate) fn read_config(path: &Path) -> Result<DocumentMut, InitError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(failed(format!("could not read {}: {e}", path.display()))),
-    };
+    let text = crate::project_config_edit::read_config(path)?;
+    parse_config(path, text.as_deref().unwrap_or_default())
+}
+
+pub(crate) fn parse_config(path: &Path, text: &str) -> Result<DocumentMut, InitError> {
     text.parse::<DocumentMut>().map_err(|e| {
         InitError::ConfigInvalid(format!(
             "the config {} is not valid TOML: {e}",
@@ -420,8 +445,65 @@ pub(crate) fn config_entries(
     doc: &DocumentMut,
     path: &Path,
 ) -> Result<Vec<ConfigEntry>, InitError> {
+    Ok(config_project_tables(doc, path)?
+        .into_iter()
+        .flat_map(ArrayOfTables::iter)
+        .filter_map(entry_of)
+        .collect())
+}
+
+// The Hub's PR authority maps each repository to one slug and each slug to one repository.
+fn check_tracker_binding(
+    entries: &[ConfigEntry],
+    slug: &str,
+    github: &str,
+) -> Result<(), InitError> {
+    for entry in entries {
+        let (Some(other), Some((repo, _))) = (entry.slug(), &entry.tracker) else {
+            continue;
+        };
+        if validate_slug(&other).is_err() {
+            continue;
+        }
+        match (other == slug, repo.eq_ignore_ascii_case(github)) {
+            (false, true) => {
+                return Err(conflict(format!(
+                    "GitHub repository `{github}` is already bound to project `{other}`; project `{slug}` cannot also use it"
+                )));
+            }
+            (true, false) => {
+                return Err(conflict(format!(
+                    "project slug `{slug}` is bound to two GitHub repositories (`{repo}` and `{github}`)"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Check the edited project's bindings in the proposed config, including any other blocks
+/// that claim its slug or repository.
+pub(crate) fn check_project_tracker(
+    doc: &DocumentMut,
+    path: &Path,
+    slug: &str,
+) -> Result<(), InitError> {
+    let entries = config_entries(doc, path)?;
+    for entry in entries.iter().filter(|e| e.slug().as_deref() == Some(slug)) {
+        if let Some((repo, _)) = &entry.tracker {
+            check_tracker_binding(&entries, slug, repo)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn config_project_tables<'a>(
+    doc: &'a DocumentMut,
+    path: &Path,
+) -> Result<Option<&'a ArrayOfTables>, InitError> {
     let Some(item) = doc.get("project") else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let Some(blocks) = item.as_array_of_tables() else {
         return Err(InitError::ConfigInvalid(format!(
@@ -429,7 +511,7 @@ pub(crate) fn config_entries(
             path.display()
         )));
     };
-    Ok(blocks.iter().filter_map(entry_of).collect())
+    Ok(Some(blocks))
 }
 
 /// Preserve named malformed roots for binding resolution, so they cannot fall through
@@ -572,60 +654,22 @@ fn block_text(r: &Resolved) -> String {
     text
 }
 
-/// Adds the project's block to the config, or the tracker to the block it has. A new block is
-/// appended to the file's own text, so everything already there stays byte for byte; a tracker
-/// is added with `toml_edit`, which keeps the block's comments.
-fn upsert_config(paths: &InitPaths, r: &Resolved) -> Result<(), InitError> {
-    if !r.registers && !r.adds_tracker {
-        return Ok(());
-    }
-    let text = match std::fs::read_to_string(&paths.config_path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(failed(format!(
-                "could not read {}: {e}",
-                paths.config_path.display()
-            )));
-        }
-    };
-    let out = if r.registers {
-        let mut out = text;
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if !out.is_empty() && !out.ends_with("\n\n") {
-            out.push('\n');
-        }
-        out.push_str(&block_text(r));
-        out
-    } else {
-        let mut doc = read_config(&paths.config_path)?;
+fn planned_config(r: &Resolved) -> Result<Option<ConfigMutation>, InitError> {
+    if r.registers {
+        Ok(Some(ConfigMutation::Append(block_text(r))))
+    } else if r.adds_tracker {
         let tracker = r
             .tracker
             .as_ref()
             .ok_or_else(|| failed("a tracker was to be added and there is none"))?;
-        let block = doc
-            .get_mut("project")
-            .and_then(Item::as_array_of_tables_mut)
-            .and_then(|blocks| {
-                blocks.iter_mut().find(|b| {
-                    b.get("root")
-                        .and_then(Item::as_str)
-                        .is_some_and(|root| same_root(root, &r.root))
-                })
-            })
-            .ok_or_else(|| failed("the project's config block vanished while it was edited"))?;
-        let mut table = Table::new();
-        table.insert("github", value(tracker.github.as_str()));
-        table.insert("credential", value(tracker.credential.as_str()));
-        block.insert("tracker", Item::Table(table));
-        doc.to_string()
-    };
-    // Nothing is written that this module could not read back.
-    out.parse::<DocumentMut>()
-        .map_err(|e| failed(format!("the edited config is not valid TOML: {e}")))?;
-    write_atomic(&paths.config_path, &out)
+        Ok(Some(ConfigMutation::AddTracker {
+            root: r.root.clone(),
+            github: tracker.github.clone(),
+            credential: tracker.credential.as_str().to_owned(),
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 // --- the request ------------------------------------------------------------------------------
@@ -792,7 +836,9 @@ pub(crate) fn check_store_dir_overlap(root: &Path, paths: &InitPaths) -> Result<
 
 /// Checks `req` against the config and the places in `paths`. Changes nothing.
 pub fn resolve(req: &InitRequest, paths: &InitPaths) -> Result<Resolved, InitError> {
-    resolve_project(req, paths, false, |_, _, _| Ok(false))
+    let doc = read_config(&paths.config_path)?;
+    let entries = config_entries(&doc, &paths.config_path)?;
+    resolve_project(req, paths, &entries, false, |_, _, _| Ok(false))
 }
 
 /// An old flat name can bypass hierarchy parsing or derivation only when it still names
@@ -821,6 +867,7 @@ fn display_identity(
 fn resolve_project(
     req: &InitRequest,
     paths: &InitPaths,
+    entries: &[ConfigEntry],
     create_only: bool,
     matches_legacy: impl FnOnce(&str, &str, &Path) -> Result<bool, InitError>,
 ) -> Result<Resolved, InitError> {
@@ -838,8 +885,6 @@ fn resolve_project(
         ));
     }
 
-    let doc = read_config(&paths.config_path)?;
-    let entries = config_entries(&doc, &paths.config_path)?;
     let here = entries.iter().find(|e| same_root(&e.root, &root));
     let known_slug = match (&req.slug, here) {
         (Some(s), _) => Some(checked_slug(s)?),
@@ -938,6 +983,11 @@ fn resolve_project(
         ),
         (None, None) => (None, false),
     };
+    if (here.is_none() || adds_tracker)
+        && let Some(tracker) = &tracker
+    {
+        check_tracker_binding(entries, &slug, &tracker.github)?;
+    }
 
     Ok(Resolved {
         slug,
@@ -1167,48 +1217,71 @@ fn workspace_error(error: fl_core::store::StoreError) -> InitError {
     failed(format!("workspace store: {error}"))
 }
 
-/// Keep the same workspace guard and registry snapshot from the legacy lookup through
-/// placement. A legacy lookup must never create a workspace.
-struct InitWorkspace<W, F> {
-    opened: Option<(W, BTreeMap<String, AreaRecord>)>,
+struct WorkspaceRegistry<W> {
+    store: W,
+    areas: BTreeMap<String, AreaRecord>,
+    _topology: ProjectConfigGuard,
+}
+
+/// Keep the workspace and topology guards from the legacy lookup through publication.
+/// A legacy lookup must never create a workspace.
+struct InitWorkspace<'a, W, F> {
+    paths: &'a InitPaths,
+    opened: Option<WorkspaceRegistry<W>>,
     opener: Option<F>,
 }
 
-impl<W: Deref<Target = AnyStore>, F: FnOnce() -> Result<W, InitError>> InitWorkspace<W, F> {
-    fn new(opener: F) -> Self {
+impl<'a, W: Deref<Target = AnyStore>, F: FnOnce() -> Result<W, InitError>> InitWorkspace<'a, W, F> {
+    fn new(paths: &'a InitPaths, opener: F) -> Self {
         Self {
+            paths,
             opened: None,
             opener: Some(opener),
         }
     }
 
-    fn legacy_area(
-        &mut self,
-        path: &Path,
-        slug: &str,
-        name: &str,
-    ) -> Result<Option<&AreaRecord>, InitError> {
-        if !fl_store::store_exists(path) {
-            return Ok(None);
+    fn recover_before_resolution(&mut self) -> Result<(), InitError> {
+        if crate::project_config_edit::is_pending(&self.paths.workspace_store)? {
+            self.opened = Some(self.read_registry()?);
         }
-        let opened = self.read_registry()?;
-        let (_, areas) = self.opened.insert(opened);
-        Ok(areas
+        Ok(())
+    }
+
+    fn legacy_area(&mut self, slug: &str, name: &str) -> Result<Option<&AreaRecord>, InitError> {
+        if self.opened.is_none() {
+            if !fl_store::store_exists(&self.paths.workspace_store) {
+                return Ok(None);
+            }
+            self.opened = Some(self.read_registry()?);
+        }
+        let view = self.opened.as_ref().expect("workspace opened");
+        Ok(view
+            .areas
             .get(slug)
             .filter(|area| area.parent.is_none() && area.name == name))
     }
 
     fn cached_area(&self, slug: &str) -> Option<&AreaRecord> {
-        self.opened.as_ref()?.1.get(slug)
+        self.opened.as_ref()?.areas.get(slug)
     }
 
-    fn read_registry(&mut self) -> Result<(W, BTreeMap<String, AreaRecord>), InitError> {
+    fn read_registry(&mut self) -> Result<WorkspaceRegistry<W>, InitError> {
+        let topology = lock_project_topology(&self.paths.workspace_store)?;
         let store = self.opener.take().expect("workspace opened once")()?;
+        recover_project_configuration(
+            &self.paths.workspace_store,
+            &store,
+            Some(&self.paths.config_path),
+        )?;
         let areas = registry_areas(&store)?;
-        Ok((store, areas))
+        Ok(WorkspaceRegistry {
+            store,
+            areas,
+            _topology: topology,
+        })
     }
 
-    fn open(mut self) -> Result<(W, BTreeMap<String, AreaRecord>), InitError> {
+    fn open(mut self) -> Result<WorkspaceRegistry<W>, InitError> {
         match self.opened.take() {
             Some(workspace) => Ok(workspace),
             None => self.read_registry(),
@@ -1279,18 +1352,7 @@ fn plan_placement(
 
     for (split, _) in name.match_indices('/') {
         let prefix = &name[..split];
-        let mut matches = areas
-            .values()
-            .filter(|area| matches_display_path(&area.name, prefix));
-        let key = if let Some(area) = matches.next() {
-            if matches.next().is_some() {
-                return Err(conflict(format!("project parent `{prefix}` is ambiguous")));
-            }
-            if area.parent != parent {
-                return Err(conflict(format!(
-                    "project parent `{prefix}` has an incompatible parent chain"
-                )));
-            }
+        let key = if let Some(area) = placement_parent(areas, parent.as_deref(), prefix)? {
             area.area_key.clone()
         } else {
             if !create_parent {
@@ -1342,24 +1404,22 @@ fn check_held_project(slug: &str, held: &[fl_core::model::Project]) -> Result<()
     Ok(())
 }
 
-fn publish_area(
-    ws: &AnyStore,
-    area: AreaRecord,
-    missing: Vec<AreaRecord>,
-    existing: Option<&AreaRecord>,
-) -> Result<AreaRecord, InitError> {
-    if let Some(before) = existing
-        && before.name == area.name
-        && before.purpose == area.purpose
-        && before.path == area.path
-        && before.parent == area.parent
-    {
-        return Ok(before.clone());
+/// Only the authenticated project API supplies an Owner policy. The CLI uses the default.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InitPolicy {
+    pub create_only: bool,
+    pub owner_raise_format: Option<bool>,
+}
+
+fn require_owner_for_nested_creation(
+    policy: InitPolicy,
+    before: Option<&AreaRecord>,
+    name: &str,
+) -> Result<(), InitError> {
+    if before.is_none() && policy.owner_raise_format.is_none() && name.contains('/') {
+        return Err(DirectorEditError::ProjectOwnerRequired("create a nested project").into());
     }
-    for ancestor in missing {
-        ws.upsert_area(ancestor).map_err(workspace_error)?;
-    }
-    ws.upsert_area(area).map_err(workspace_error)
+    Ok(())
 }
 
 /// Writes the starter `.fl/mcp.toml` when the project has none. Whatever is there is left alone.
@@ -1380,10 +1440,10 @@ fn ensure_mcp_catalog(root: &Path) -> Result<bool, InitError> {
 ///
 /// `open_workspace` opens the workspace store and `open_project` the project's store, once the
 /// slug and the store path are known; the caller picks how (a CLI process opens them directly,
-/// the Hub through its locks). Order: nothing is changed until the request is checked against
-/// the config and the workspace registry; git runs only when `git_init` asks; the config block
-/// is written last, so a failure before it leaves the project unregistered and a re-run
-/// finishes the job.
+/// the Hub through its locks). After checking the config and workspace registry, prepare
+/// the directory (including Git on request), project store and catalog. Publish the registry
+/// only after the config is staged, then publish that config after the registry commits.
+/// A retry can reuse the prepared directory and store.
 pub fn init_project<P, W>(
     req: &InitRequest,
     paths: &InitPaths,
@@ -1394,14 +1454,20 @@ where
     P: Deref<Target = AnyStore>,
     W: Deref<Target = AnyStore>,
 {
-    init_project_with_policy(req, paths, false, open_workspace, open_project)
+    init_project_with_policy(
+        req,
+        paths,
+        InitPolicy::default(),
+        open_workspace,
+        open_project,
+    )
 }
 
 /// Create-only requests can finish a partial registration without replacing an existing area.
 pub(crate) fn init_project_with_policy<P, W>(
     req: &InitRequest,
     paths: &InitPaths,
-    create_only: bool,
+    policy: InitPolicy,
     open_workspace: impl FnOnce() -> Result<W, InitError>,
     open_project: impl FnOnce(&Resolved) -> Result<P, InitError>,
 ) -> Result<InitOutcome, InitError>
@@ -1410,9 +1476,13 @@ where
     W: Deref<Target = AnyStore>,
 {
     let _one_at_a_time = lock_project_configuration(&paths.config_path)?;
-    let mut workspace = InitWorkspace::new(open_workspace);
-    let resolved = resolve_project(req, paths, create_only, |slug, name, root| {
-        let area = workspace.legacy_area(&paths.workspace_store, slug, name)?;
+    let create_only = policy.create_only;
+    let mut workspace = InitWorkspace::new(paths, open_workspace);
+    workspace.recover_before_resolution()?;
+    let config = ConfigSnapshot::read(&paths.config_path)?;
+    let entries = config_entries(&config.document()?, &paths.config_path)?;
+    let resolved = resolve_project(req, paths, &entries, create_only, |slug, name, root| {
+        let area = workspace.legacy_area(slug, name)?;
         Ok(area
             .and_then(|area| area.path.as_deref())
             .is_some_and(|path| !path.trim().is_empty() && same_root(path, root)))
@@ -1449,7 +1519,9 @@ where
     } else if lone_redb {
         check_lone_redb_owner(&resolved)?;
     }
-    let (workspace_store, registry) = workspace.open()?;
+    let workspace = workspace.open()?;
+    let workspace_store = &workspace.store;
+    let registry = &workspace.areas;
     let before = registry.get(&resolved.slug);
     check_area_for_project(before, &resolved)?;
     let name = resolved
@@ -1500,15 +1572,14 @@ where
             missing: Vec::new(),
         }
     } else {
+        require_owner_for_nested_creation(policy, before, &name)?;
         plan_placement(
             &resolved.slug,
             name,
             req.create_parent,
             &req.by,
-            &registry,
+            registry,
             |parent| {
-                let doc = read_config(&paths.config_path)?;
-                let entries = config_entries(&doc, &paths.config_path)?;
                 check_virtual_slug(parent, paths, &entries)?;
                 check_held_project(
                     parent,
@@ -1522,6 +1593,26 @@ where
         (None, Some(area)) => area.purpose.clone(),
         (None, None) => default_purpose(ProjectKind::Project, &resolved.slug),
     };
+
+    let area = AreaRecord {
+        area_key: resolved.slug.clone(),
+        name: placement.name,
+        path: before
+            .filter(|_| preserve_area)
+            .and_then(|area| area.path.clone())
+            .or_else(|| Some(resolved.root.to_string_lossy().into_owned())),
+        parent: placement.parent,
+        purpose,
+        updated_at: fl_exec::stamp::now(),
+        by: req.by.trim().to_string(),
+    };
+    let edit = ProjectAreaEdit::Publish {
+        area: &area,
+        before,
+        ancestors: &placement.missing,
+        owner_raise_format: policy.owner_raise_format,
+    };
+    workspace_store.check_project_area_edit(&edit)?;
 
     let prepare_root = || {
         std::fs::create_dir_all(&resolved.root)
@@ -1554,24 +1645,23 @@ where
     }
     let (project, areas) =
         seed_project_store(&project_store, &resolved, req.resume_flat || lone_redb)?;
-    let area = AreaRecord {
-        area_key: resolved.slug.clone(),
-        name: placement.name,
-        path: before
-            .filter(|_| preserve_area)
-            .and_then(|area| area.path.clone())
-            .or_else(|| Some(resolved.root.to_string_lossy().into_owned())),
-        parent: placement.parent,
-        purpose,
-        updated_at: fl_exec::stamp::now(),
-        by: req.by.trim().to_string(),
-    };
-    let area = publish_area(&workspace_store, area, placement.missing, before)?;
     drop(project_store);
-    drop(workspace_store);
-
     let mcp_catalog_created = ensure_mcp_catalog(&resolved.root)?;
-    upsert_config(paths, &resolved)?;
+    crate::project_config_edit::apply(
+        &paths.workspace_store,
+        &config,
+        workspace_store,
+        &edit,
+        planned_config(&resolved)?,
+        |doc| {
+            check_virtual_projects(
+                placement.missing.iter().map(|area| area.area_key.as_str()),
+                paths,
+                workspace_store,
+                doc,
+            )
+        },
+    )??;
 
     Ok(InitOutcome {
         slug: resolved.slug.clone(),
@@ -1600,14 +1690,14 @@ pub fn create_virtual<W>(
 where
     W: Deref<Target = AnyStore>,
 {
-    create_virtual_with_policy(req, paths, false, open_workspace)
+    create_virtual_with_policy(req, paths, InitPolicy::default(), open_workspace)
 }
 
 /// A creation-only caller can retry the same resolved group without changing it.
 pub(crate) fn create_virtual_with_policy<W>(
     req: &VirtualRequest,
     paths: &InitPaths,
-    create_only: bool,
+    policy: InitPolicy,
     open_workspace: impl FnOnce() -> Result<W, InitError>,
 ) -> Result<InitOutcome, InitError>
 where
@@ -1618,16 +1708,19 @@ where
         return Err(invalid("`by` is empty"));
     }
     let purpose = req.purpose.as_deref().map(checked_purpose).transpose()?;
-    let doc = read_config(&paths.config_path)?;
-    let entries = config_entries(&doc, &paths.config_path)?;
+    let mut workspace = InitWorkspace::new(paths, open_workspace);
+    workspace.recover_before_resolution()?;
+    let config = ConfigSnapshot::read(&paths.config_path)?;
+    let entries = config_entries(&config.document()?, &paths.config_path)?;
     let known_slug = req.slug.as_deref().map(checked_slug).transpose()?;
-    let mut workspace = InitWorkspace::new(open_workspace);
     let (slug, display) = display_identity(&req.display_name, known_slug, |slug, name| {
-        let area = workspace.legacy_area(&paths.workspace_store, slug, name)?;
+        let area = workspace.legacy_area(slug, name)?;
         Ok(area.is_some_and(AreaRecord::is_virtual))
     })?;
     check_virtual_slug(&slug, paths, &entries)?;
-    let (ws, registry) = workspace.open()?;
+    let workspace = workspace.open()?;
+    let ws = &workspace.store;
+    let registry = &workspace.areas;
     let held = ws.list_projects().map_err(workspace_error)?;
     check_held_project(&slug, &held)?;
     let before = registry.get(&slug);
@@ -1636,7 +1729,9 @@ where
             "`{slug}` is already an area for the project at {path}, so it cannot also be a virtual group. Choose another slug"
         )));
     }
-    if create_only && let Some(area) = before {
+    if policy.create_only
+        && let Some(area) = before
+    {
         return if matches_display_path(&area.name, &display) {
             Ok(virtual_outcome(area.clone(), false))
         } else {
@@ -1645,12 +1740,13 @@ where
             )))
         };
     }
+    require_owner_for_nested_creation(policy, before, &display)?;
     let placement = plan_placement(
         &slug,
         display,
         req.create_parent,
         &req.by,
-        &registry,
+        registry,
         |parent| {
             check_virtual_slug(parent, paths, &entries)?;
             check_held_project(parent, &held)
@@ -1670,8 +1766,48 @@ where
         updated_at: fl_exec::stamp::now(),
         by: req.by.trim().to_string(),
     };
-    let saved = publish_area(&ws, area, placement.missing, before)?;
-    Ok(virtual_outcome(saved, before.is_none()))
+    let edit = ProjectAreaEdit::Publish {
+        area: &area,
+        before,
+        ancestors: &placement.missing,
+        owner_raise_format: policy.owner_raise_format,
+    };
+    crate::project_config_edit::apply(&paths.workspace_store, &config, ws, &edit, None, |doc| {
+        check_virtual_projects(
+            std::iter::once(area.area_key.as_str()).chain(
+                placement
+                    .missing
+                    .iter()
+                    .map(|parent| parent.area_key.as_str()),
+            ),
+            paths,
+            ws,
+            doc,
+        )
+    })??;
+    Ok(virtual_outcome(area, before.is_none()))
+}
+
+/// A config edit, workspace record, or store file can claim a virtual slug while
+/// the caller prepares the leaf project. Check each pending virtual area again
+/// against the actual config and workspace just before publishing the tree.
+fn check_virtual_projects<'a>(
+    slugs: impl IntoIterator<Item = &'a str>,
+    paths: &InitPaths,
+    store: &AnyStore,
+    doc: &DocumentMut,
+) -> Result<(), InitError> {
+    let mut slugs = slugs.into_iter().peekable();
+    if slugs.peek().is_none() {
+        return Ok(());
+    }
+    let entries = binding_config_entries(doc, &paths.config_path)?;
+    let held = store.list_projects().map_err(workspace_error)?;
+    for slug in slugs {
+        check_virtual_slug(slug, paths, &entries)?;
+        check_held_project(slug, &held)?;
+    }
+    Ok(())
 }
 
 fn check_virtual_slug(

@@ -5,13 +5,16 @@
 //! Socket paths must fit `sun_path` (108 bytes with the NUL), so every store
 //! here sits directly in a short temp directory.
 
-use fl_core::Catalog;
+use fl_core::agent::{AreaRecord, RegistryEvent, RegistryEventKind};
+use fl_core::at::At;
+use fl_core::iri::Iri;
+use fl_core::{AgentRegistry, Catalog};
 use fl_store::cli::{CompactReport, Wording};
 use fl_store::{
     AnyStore, BackendKind, ColumnDef, ColumnFilter, ColumnPredicate, ColumnType, ColumnValue,
-    FerroStore, FerroStoreServer, StoreOptions, Unmigrated, VectorMetric, VectorStorage,
-    choose_backend, default_socket_path_for_store, ferro_stats_at, migrate_locked, open_redb,
-    open_store_with, physical_path,
+    FerroStore, FerroStoreServer, OwnerRegistryImport, StoreOptions, Unmigrated, VectorMetric,
+    VectorStorage, choose_backend, default_socket_path_for_store, ferro_stats_at, migrate_locked,
+    open_redb, open_store_file, open_store_with, physical_path,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -272,6 +275,53 @@ fn every_write_goes_to_the_server_and_none_to_a_second_embedded_writer() {
     drop(store);
     drop(server);
     assert!(!fls.exists());
+}
+
+#[test]
+fn owner_registry_import_binds_the_file_even_if_its_socket_serves_another_store() {
+    let dir = short_dir();
+    let designated = dir.path().join("fl.fls");
+    let different = dir.path().join("other.fls");
+    drop(FerroStore::open(&designated).unwrap());
+    let mismatched = FerroStoreServer::bind_unix(
+        default_socket_path_for_store(&designated),
+        FerroStore::open(&different).unwrap(),
+    )
+    .unwrap();
+    let remote = open(&designated);
+    assert!(remote.is_remote());
+
+    let at = At::from_unix_millis(1);
+    let events = [RegistryEvent {
+        event_id: Iri::parse("urn:uuid:00000000-0000-4000-8000-000000000001").unwrap(),
+        at: at.clone(),
+        by: "source".into(),
+        kind: RegistryEventKind::AreaUpsert(
+            AreaRecord::new("restored", None, "test", at.clone(), "source").unwrap(),
+        ),
+    }];
+    let input = OwnerRegistryImport {
+        events: &events,
+        source_id: "owner-remote",
+        tip_oid: "0123456789abcdef0123456789abcdef01234567",
+        by: "owner",
+        at,
+        raise_format: false,
+    };
+    assert!(remote.import_owner_git_registry(&input).is_err());
+    let exact = open_store_file(&designated, BackendKind::Ferro).unwrap();
+    assert!(!exact.is_remote());
+    assert_eq!(exact.import_owner_git_registry(&input).unwrap(), 1);
+    assert!(remote.get_area("restored").unwrap().is_none());
+    drop(remote);
+    drop(mismatched);
+
+    let matching = serve_file(&designated);
+    let remote = open(&designated);
+    assert!(remote.is_remote());
+    assert!(remote.get_area("restored").unwrap().is_some());
+    drop(remote);
+    drop(matching);
 }
 
 /// `~/.config/fl/config.toml` names `<stem>.redb`. On the ferro engine that

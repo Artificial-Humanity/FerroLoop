@@ -2,7 +2,9 @@
 //! store and route table, with real `tmux` spawning switched off.
 
 use assert_cmd::Command;
+use fl_core::agent::{AgentRole, RegisterAgentArgs};
 use fl_core::at::At;
+use fl_core::store::AgentRegistry;
 use fl_wire::identity::{RouteTable, VendorRoute};
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
@@ -241,15 +243,146 @@ kimi-api, lemonade, muse, ollama, openai-api, openrouter-api, xai-api",
 }
 
 #[test]
-fn spin_up_of_a_second_lead_conflicts_and_changes_nothing() {
+fn direct_spin_up_cannot_make_a_supervisor_even_when_by_says_owner() {
     let env = Env::new();
-    env.spin_up("ferris", "lead", "claude").assert().success();
-    env.spin_up("felix", "lead", "claude")
+    for role in ["lead", "lab-manager", "director"] {
+        env.spin_up("ferris", role, "claude")
+            .assert()
+            .code(1)
+            .stderr(contains(
+                "supervisor registration requires an authenticated Owner",
+            ));
+    }
+    assert!(env.roster(true).is_empty());
+    assert!(env.hosted_records().is_empty());
+}
+
+#[test]
+fn direct_decommission_and_retire_preserve_an_existing_supervisor_and_route() {
+    let env = Env::new();
+    env.spin_up("ferris", "assistant", "claude")
+        .assert()
+        .success();
+    let store = fl_store::open_store(&env.store()).unwrap();
+    store
+        .register_agent(RegisterAgentArgs {
+            display_name: "Ferris".into(),
+            email: None,
+            project: "ferroloop".into(),
+            role: AgentRole::Lead,
+            extra_areas: vec![],
+            create_area: false,
+            replace: true,
+            at: At::from_unix_millis(1),
+            by: "owner".into(),
+        })
+        .unwrap();
+    let events = store.registry_events_after(0).unwrap();
+    drop(store);
+    env.write_webhook_route("ferris");
+    let routes = std::fs::read(env.routes()).unwrap();
+
+    for args in [
+        vec!["agent", "retire", "ferris", "--by", "owner"],
+        vec![
+            "agent",
+            "decommission",
+            "claude:ferris",
+            "--mode",
+            "prepare",
+            "--by",
+            "owner",
+        ],
+        vec![
+            "agent",
+            "decommission",
+            "claude:ferris",
+            "--mode",
+            "teardown",
+            "--by",
+            "owner",
+        ],
+    ] {
+        env.fl().args(args).assert().code(1).stderr(contains(
+            "supervisor retirement requires an authenticated Owner",
+        ));
+    }
+    assert_eq!(env.roster(false)[0]["role"], "lead");
+    assert_eq!(env.hosted_records()[0]["status"], "running");
+    assert_eq!(std::fs::read(env.routes()).unwrap(), routes);
+    assert_eq!(
+        fl_store::open_store(&env.store())
+            .unwrap()
+            .registry_events_after(0)
+            .unwrap(),
+        events
+    );
+}
+
+#[test]
+fn direct_lifecycle_waits_for_owner_assignment_changes_without_touching_the_seat() {
+    let env = Env::new();
+    env.spin_up("ada", "assistant", "claude").assert().success();
+    env.write_webhook_route("ada");
+    let routes = std::fs::read(env.routes()).unwrap();
+    let records = env.hosted_records();
+    let agents = env.roster(true);
+    let store = fl_store::open_store(&env.store()).unwrap();
+    let assignments =
+        fl_hub::lifecycle::protect_registry_assignments(&store, fl_hub::lifecycle::Caller::Owner)
+            .unwrap();
+    drop(store);
+
+    for mode in ["prepare", "teardown"] {
+        env.fl()
+            .args([
+                "agent",
+                "decommission",
+                "claude:ada",
+                "--mode",
+                mode,
+                "--by",
+                "local",
+            ])
+            .assert()
+            .code(2)
+            .stderr(contains("registry assignment or lifecycle operation"));
+    }
+    env.spin_up("ada", "assistant", "claude")
         .assert()
         .code(2)
-        .stderr(contains("already has an active Lead"));
-    assert_eq!(env.roster(true).len(), 1);
-    assert_eq!(env.hosted_records().len(), 1);
+        .stderr(contains("registry assignment or lifecycle operation"));
+    env.fl()
+        .args([
+            "agent",
+            "remodel",
+            "claude:ada",
+            "--vendor",
+            "grok",
+            "--by",
+            "local",
+        ])
+        .assert()
+        .code(2)
+        .stderr(contains("registry assignment or lifecycle operation"));
+    assert_eq!(env.hosted_records(), records);
+    assert_eq!(env.roster(true), agents);
+    assert_eq!(std::fs::read(env.routes()).unwrap(), routes);
+
+    drop(assignments);
+    env.fl()
+        .args([
+            "agent",
+            "decommission",
+            "claude:ada",
+            "--mode",
+            "teardown",
+            "--by",
+            "local",
+        ])
+        .assert()
+        .success();
+    assert_eq!(env.hosted_records()[0]["status"], "decommissioned");
 }
 
 #[test]
@@ -899,12 +1032,50 @@ fn sonora_named_binding_spin_up_keeps_umbrella_cwd_without_warnings() {
     assert!(output.stderr.is_empty());
 }
 
+#[cfg(target_os = "linux")]
+const LIVE_HYDRATION_REGISTER_ARGS: [&str; 9] = [
+    "wire",
+    "register",
+    "Ada",
+    "--project",
+    "FerroLoop",
+    "--role",
+    "assistant",
+    "--replace",
+    "--json",
+];
+
+#[test]
+#[cfg(target_os = "linux")]
+fn hosted_claude_live_registration_child() {
+    let Some(db) = std::env::var_os("FL_TEST_CLAUDE_REGISTER_DB") else {
+        return;
+    };
+    let socket = std::env::current_dir()
+        .unwrap()
+        .join(format!("{}.sock", std::process::id()));
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut go = String::new();
+    std::io::stdin().read_line(&mut go).unwrap();
+    assert_eq!(go.trim(), "go");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_fl"))
+        .arg("--db")
+        .arg(db)
+        .args(LIVE_HYDRATION_REGISTER_ARGS)
+        .env("CLAUDE_CODE_MESSAGING_SOCKET", &socket)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+}
+
 /// Exercise the real registration command from the vendor's tool-process tree. Codex uses
-/// a separate app-server process; the other tool shells descend from their hosted CLI.
+/// a separate app-server process; the other tools descend from their hosted CLI.
 #[test]
 #[cfg(target_os = "linux")]
 fn hydration_register_live_process_shapes_confirm_and_write_routes_for_each_vendor() {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::Write;
     use std::os::unix::fs::symlink;
     use std::os::unix::process::CommandExt;
     use std::process::{Command as Process, Stdio};
@@ -922,7 +1093,11 @@ fn hydration_register_live_process_shapes_confirm_and_write_routes_for_each_vend
         let spun = Env::json_of(spin);
         let generation = spun["hydration_generation"].as_str().unwrap();
         let vendor_bin = e.path().join(binary);
-        symlink("/bin/sh", &vendor_bin).unwrap();
+        if vendor == "claude" {
+            symlink(std::env::current_exe().unwrap(), &vendor_bin).unwrap();
+        } else {
+            symlink("/bin/sh", &vendor_bin).unwrap();
+        }
         let mut tui = (vendor == "codex").then(|| {
             Process::new(&vendor_bin)
                 .args(["-c", "sleep 60"])
@@ -930,30 +1105,26 @@ fn hydration_register_live_process_shapes_confirm_and_write_routes_for_each_vend
                 .spawn()
                 .unwrap()
         });
-        let script = if vendor == "claude" {
-            "echo $$; read go; export CLAUDE_CODE_MESSAGING_SOCKET=$1/$$.sock; shift; \"$@\""
-        } else {
-            "echo $$; read go; shift; \"$@\""
-        };
         let mut cmd = Process::new(&vendor_bin);
-        cmd.arg("-c")
-            .arg(script)
-            .arg("tool")
-            .arg(e.path())
-            .arg(env!("CARGO_BIN_EXE_fl"))
-            .args([
-                "--db",
-                e.store().to_str().unwrap(),
-                "wire",
-                "register",
-                "Ada",
-                "--project",
-                "FerroLoop",
-                "--role",
-                "assistant",
-                "--replace",
+        if vendor == "claude" {
+            cmd.args([
+                "--exact",
+                "hosted_claude_live_registration_child",
+                "--nocapture",
             ])
-            .current_dir(e.path())
+            .env("FL_TEST_CLAUDE_REGISTER_DB", e.store());
+        } else {
+            cmd.args([
+                "-c",
+                "read go; \"$@\"",
+                "tool",
+                env!("CARGO_BIN_EXE_fl"),
+                "--db",
+            ])
+            .arg(e.store())
+            .args(LIVE_HYDRATION_REGISTER_ARGS);
+        }
+        cmd.current_dir(e.path())
             .env("HOME", e.path())
             .env("XDG_RUNTIME_DIR", e.path())
             .env("XDG_CONFIG_HOME", e.path().join("config"))
@@ -979,11 +1150,7 @@ fn hydration_register_live_process_shapes_confirm_and_write_routes_for_each_vend
             cmd.env(env_key, "live-session-id");
         }
         let mut tool = cmd.spawn().unwrap();
-        let mut stdout = BufReader::new(tool.stdout.take().unwrap());
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        let app_pid: u32 = line.trim().parse().unwrap();
-        let hosted_pid = tui.as_ref().map_or(app_pid, |p| p.id());
+        let hosted_pid = tui.as_ref().map_or_else(|| tool.id(), |p| p.id());
         {
             let store = fl_store::open_store(&e.store()).unwrap();
             let id = format!("{vendor}:ada");
@@ -993,15 +1160,23 @@ fn hydration_register_live_process_shapes_confirm_and_write_routes_for_each_vend
             record.pid = Some(hosted_pid);
             record.pid_start_time = fl_wire::identity::proc_start_time_ticks(hosted_pid);
             record.runtime_leader_pid = Some(hosted_pid);
+            // The unspawned fixture has no hydration handoff. Its fake runtime is
+            // now running and waiting to register just like a real hosted start.
+            record.runtime_spawned = true;
+            record.hydration_dispatched = true;
+            record.hydration_status = fl_hub::lifecycle::HydrationStatus::Unconfirmed;
             fl_hub::lifecycle::persist_hosted_session(&store, &record, "test").unwrap();
         }
         writeln!(tool.stdin.take().unwrap(), "go").unwrap();
-        let status = tool.wait().unwrap();
+        let output = tool.wait_with_output().unwrap();
         if let Some(ref mut tui) = tui {
             let _ = tui.kill();
             let _ = tui.wait();
         }
-        assert!(status.success(), "{vendor}: registration failed: {status}");
+        assert!(
+            output.status.success(),
+            "{vendor}: registration failed: {output:?}"
+        );
         let store = fl_store::open_store(&e.store()).unwrap();
         let record = fl_hub::lifecycle::find_hosted_session(&store, &[&format!("{vendor}:ada")])
             .unwrap()
@@ -1009,7 +1184,7 @@ fn hydration_register_live_process_shapes_confirm_and_write_routes_for_each_vend
         assert_eq!(
             record.hydration_status,
             fl_hub::lifecycle::HydrationStatus::Confirmed,
-            "{vendor}"
+            "{vendor}: {output:?}"
         );
         let table = RouteTable::load(Some(&e.routes()));
         assert_eq!(table.get("ada").unwrap().route.canonical_vendor(), vendor);

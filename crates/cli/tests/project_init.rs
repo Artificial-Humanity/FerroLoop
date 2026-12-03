@@ -4,6 +4,7 @@
 
 use assert_cmd::Command;
 use assert_cmd::assert::OutputAssertExt;
+use fl_core::store::AgentRegistry;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 use serde_json::Value;
@@ -66,6 +67,19 @@ impl Env {
 
     fn dir(&self, name: &str) -> PathBuf {
         self.work.path().canonicalize().unwrap().join(name)
+    }
+
+    fn linked_project(&self, parent: &str, name: &str, slug: &str, root: &Path) {
+        self.run_json("create", &["--virtual", parent]);
+        self.run_json(
+            "create",
+            &["--slug", slug, "Child", "--path", root.to_str().unwrap()],
+        );
+        let store = fl_store::FerroStore::open(self.home.path().join("data/fl/fl.fls")).unwrap();
+        let mut child = store.get_area(slug).unwrap().unwrap();
+        child.name = name.to_owned();
+        child.parent = Some(parent.to_ascii_lowercase());
+        store.upsert_area(child).unwrap();
     }
 
     /// `fl project init <args> --json` (the earlier spelling).
@@ -451,14 +465,15 @@ fn a_virtual_group_has_no_directory_store_config_or_git() {
     assert_eq!(created["registered"], true);
 
     assert!(!env.config_path().exists(), "no config");
-    let made: Vec<String> = std::fs::read_dir(env.home.path().join("data/fl"))
+    let mut made: Vec<String> = std::fs::read_dir(env.home.path().join("data/fl"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
+    made.sort();
     assert_eq!(
         made,
-        ["fl.fls"],
-        "only the workspace store, no per-project store"
+        ["fl.fls", "fl.fls.director.lock"],
+        "only workspace files"
     );
     assert_eq!(
         std::fs::read_dir(env.work.path()).unwrap().count(),
@@ -746,6 +761,52 @@ fn delete_store_and_dir_remove_exactly_those() {
 }
 
 #[test]
+fn local_project_delete_leaves_supervisory_assignments_and_other_agents_untouched() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+
+    let env = Env::new();
+    for name in ["busy", "target"] {
+        env.run_json("create", &[name, "--path", env.dir(name).to_str().unwrap()]);
+    }
+    env.register_agent("ada", "busy");
+    let store_path = env.home.path().join("data/fl/fl.fls");
+    let store = fl_store::FerroStore::open(&store_path).unwrap();
+    store
+        .register_agent(RegisterAgentArgs {
+            display_name: "Ferris".into(),
+            email: None,
+            project: "busy".into(),
+            role: AgentRole::Lead,
+            extra_areas: vec![],
+            create_area: false,
+            replace: false,
+            at: fl_core::At::from_unix_millis(1),
+            by: "owner".into(),
+        })
+        .unwrap();
+    let before = store.list_agents(Some("busy"), true).unwrap();
+    let events = store.registry_events_after(0).unwrap();
+    drop(store);
+    let config = env.config();
+
+    for (options, expected) in [
+        (&["--decommission-agents"][..], "supervisor retirement"),
+        (&["--reassign-to", "target"][..], "supervisor registration"),
+    ] {
+        env.fl(env.work.path())
+            .args(["project", "delete", "busy", "--by", "owner"])
+            .args(options)
+            .assert()
+            .failure()
+            .stderr(contains(expected).and(contains("authenticated Owner")));
+    }
+    let store = fl_store::FerroStore::open(&store_path).unwrap();
+    assert_eq!(store.list_agents(Some("busy"), true).unwrap(), before);
+    assert_eq!(store.registry_events_after(0).unwrap(), events);
+    assert_eq!(env.config(), config);
+}
+
+#[test]
 fn delete_refuses_a_project_with_active_agents_until_they_are_reassigned_or_retired() {
     let env = Env::new();
     for name in ["busy", "target", "third"] {
@@ -974,36 +1035,103 @@ fn a_config_whose_projects_are_not_tables_stops_every_project_command_and_names_
 }
 
 #[test]
-fn nested_projects_keep_flat_slugs_and_explicit_names() {
+fn local_project_create_cannot_add_a_parent_link_with_an_owner_actor_name() {
     let env = Env::new();
-    let root = env.dir("pokemon");
+    let root = env.dir("actual-checkout-name");
+    let parent = env.run_json("create", &["--virtual", "--name", "Kaggle"]);
+    assert_eq!(parent["slug"], "kaggle");
+    let config = env.config();
+    let path = env.home.path().join("data/fl/fl.fls");
+    let format_before = fl_store::FerroStore::open(&path)
+        .unwrap()
+        .format_version()
+        .unwrap();
     env.fl(env.work.path())
-        .args(["project", "create", "--name", "Kaggle/Pokémon", "--path"])
+        .args([
+            "project",
+            "create",
+            "--name",
+            " Kaggle / Pokémon ",
+            "--by",
+            "lmcfarlin",
+            "--git-init",
+            "--path",
+        ])
         .arg(&root)
         .assert()
         .failure()
-        .stderr(contains("Kaggle").and(contains("--create-parent")));
-    assert!(!root.exists());
-    let parent = env.run_json("create", &["--virtual", "--name", "Kaggle"]);
-    assert_eq!(parent["slug"], "kaggle");
-    let args = [
-        "--name",
-        " Kaggle / Pokémon ",
-        "--path",
-        root.to_str().unwrap(),
-    ];
-    for _ in 0..2 {
-        let child = env.run_json("create", &args);
-        assert_eq!(child["name"], "Kaggle/Pokémon");
-        assert_eq!(child["slug"], "kaggle-pokemon");
-        assert_eq!(child["parent"], "kaggle");
-        assert_eq!(child["ancestors"], serde_json::json!(["kaggle"]));
-    }
+        .stderr(contains("authenticated Owner").and(contains("Hub project API")));
     env.fl(env.work.path())
-        .args(["project", "list"])
+        .args([
+            "project",
+            "create",
+            "--virtual",
+            "New/Group",
+            "--create-parent",
+            "--by",
+            "owner",
+        ])
         .assert()
-        .success()
-        .stdout(contains("Kaggle/Pokémon"));
+        .failure()
+        .stderr(contains("authenticated Owner"));
+    assert!(!root.exists());
+    assert_eq!(env.config(), config);
+    assert_eq!(env.slugs(), ["kaggle"]);
+    let store = fl_store::FerroStore::open(&path).unwrap();
+    assert_eq!(store.format_version().unwrap(), format_before);
+}
+
+#[test]
+fn local_project_metadata_edits_preserve_an_existing_link() {
+    let env = Env::new();
+    let root = env.dir("checkout");
+    env.linked_project("Kaggle", "Kaggle/Pokémon", "kaggle-pokemon", &root);
+
+    let child = env.run_json(
+        "create",
+        &[
+            "--name",
+            " Kaggle / Pokémon ",
+            "--slug",
+            "kaggle-pokemon",
+            "--path",
+            root.to_str().unwrap(),
+            "--purpose",
+            "new purpose",
+        ],
+    );
+    assert_eq!(child["name"], "Kaggle/Pokémon");
+    assert_eq!(child["parent"], "kaggle");
+    assert_eq!(child["ancestors"], serde_json::json!(["kaggle"]));
+    assert_eq!(child["purpose"], "new purpose");
+}
+
+#[test]
+fn local_delete_preserves_linked_areas_and_their_files() {
+    let env = Env::new();
+    let root = env.dir("child");
+    env.linked_project("Kaggle", "Kaggle/Child", "kaggle-child", &root);
+    let config = env.config();
+    for (key, detail) in [
+        ("kaggle-child", "authenticated Owner"),
+        ("kaggle", "has child"),
+    ] {
+        env.fl(env.work.path())
+            .args(["project", "delete", key, "--by", "owner"])
+            .assert()
+            .failure()
+            .stderr(contains(detail));
+    }
+    assert_eq!(env.config(), config);
+    assert!(root.is_dir());
+    assert!(env.home.path().join("data/fl/kaggle-child.fls").is_file());
+    assert_eq!(env.slugs(), ["kaggle", "kaggle-child"]);
+    let child = env
+        .projects()
+        .into_iter()
+        .find(|p| p["slug"] == "kaggle-child")
+        .unwrap();
+    assert_eq!(child["parent"], "kaggle");
 }
 
 #[test]
@@ -1341,15 +1469,7 @@ fn assert_resume_redb_refusal(force_redb: bool, needs_repair: bool) {
 fn resume_flat_does_not_flatten_an_existing_linked_project() {
     let env = Env::new();
     let root = env.dir("linked");
-    env.run_json(
-        "create",
-        &[
-            "Top/Child",
-            "--path",
-            root.to_str().unwrap(),
-            "--create-parent",
-        ],
-    );
+    env.linked_project("Top", "Top/Child", "top-child", &root);
     env.fl(env.work.path())
         .args([
             "project",
@@ -1378,15 +1498,7 @@ fn resume_flat_does_not_flatten_an_existing_linked_project() {
 fn nested_area_set_updates_purpose_without_repointing_the_area() {
     let env = Env::new();
     let root = env.dir("child");
-    env.run_json(
-        "create",
-        &[
-            "Portfolio/Child",
-            "--path",
-            root.to_str().unwrap(),
-            "--create-parent",
-        ],
-    );
+    env.linked_project("Portfolio", "Portfolio/Child", "portfolio-child", &root);
     env.fl(env.work.path())
         .args([
             "agent",

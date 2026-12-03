@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 use crate::api::{HttpRequest, HttpResponse, hub_home_dir, percent_decode};
 use crate::auth::HubAuthority;
 use crate::project_delete::{
-    DeleteContext, DeleteError, DeleteRequest, delete_project_in, locate_workspace_roots,
+    DeleteActor, DeleteContext, DeleteError, DeleteRequest, delete_project_in,
+    locate_workspace_roots,
 };
 use crate::project_init::{
-    Credential, InitError, InitPaths, InitRequest, ProjectKind, VirtualRequest, canonical_root,
-    create_virtual_with_policy, init_project_with_policy, user_config_path,
+    Credential, InitError, InitPaths, InitPolicy, InitRequest, ProjectKind, VirtualRequest,
+    canonical_root, create_virtual_with_policy, init_project_with_policy, user_config_path,
 };
 use crate::project_list::{ProjectSummary, UpdateRequest, list_projects, update_project};
 use crate::{HubState, ProjectOpenError, artifact_dirs, records};
@@ -30,8 +31,9 @@ fn error_response(status: u16, message: &str) -> HttpResponse {
     HttpResponse::json(status, json!({ "error": message }))
 }
 
-fn init_error_response(e: &InitError) -> HttpResponse {
+pub(crate) fn init_error_response(e: &InitError) -> HttpResponse {
     let status = match e {
+        InitError::Topology(error) => return crate::director_api::edit_error(error),
         InitError::Invalid(_) => 400,
         InitError::Conflict(_) => 409,
         InitError::NotFound(_) => 404,
@@ -168,6 +170,9 @@ struct CreateProjectBody {
     kind: Option<String>,
     #[serde(default)]
     create_parent: bool,
+    /// Consent to raise the workspace store format if this creates its first parent link.
+    #[serde(default)]
+    raise_format: bool,
     /// Request an idempotent create instead of updating an existing project or group.
     #[serde(default)]
     create_only: bool,
@@ -224,6 +229,10 @@ pub(crate) fn handle_post_projects(
     let purpose = present(body.purpose);
     let by = authority.actor_name().to_string();
 
+    let policy = InitPolicy {
+        create_only: body.create_only,
+        owner_raise_format: Some(body.raise_format),
+    };
     let outcome = match kind {
         ProjectKind::Virtual => {
             let Some(display_name) = name.clone().or_else(|| slug.clone()) else {
@@ -236,7 +245,7 @@ pub(crate) fn handle_post_projects(
                 purpose,
                 by,
             };
-            create_virtual_with_policy(&request, &paths, body.create_only, open_workspace(state))
+            create_virtual_with_policy(&request, &paths, policy, open_workspace(state))
         }
         ProjectKind::Project => {
             let credential = match body.credential.as_deref().map(str::parse::<Credential>) {
@@ -262,13 +271,9 @@ pub(crate) fn handle_post_projects(
                 git_init: body.git_init.unwrap_or(false),
                 by,
             };
-            init_project_with_policy(
-                &request,
-                &paths,
-                body.create_only,
-                open_workspace(state),
-                |r| open_project(state, &r.store),
-            )
+            init_project_with_policy(&request, &paths, policy, open_workspace(state), |r| {
+                open_project(state, &r.store)
+            })
         }
     };
     let outcome = match outcome {
@@ -410,7 +415,7 @@ pub(crate) fn handle_delete_project(
     let result = delete_project_in(
         &slug,
         &body,
-        authority.actor_name(),
+        DeleteActor::Owner(authority.actor_name()),
         &ctx,
         home.clone(),
         || {

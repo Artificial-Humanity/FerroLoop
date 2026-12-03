@@ -131,6 +131,9 @@ for each. Create an ancestor with an explicit slug first if needed. The Hub retu
 missing ancestor when `create_parent` is `false` or for an underivable ancestor slug. An ambiguous
 ancestor name, incompatible ancestor chain, or occupied ancestor slug returns `409`. Reusing a
 legacy project's slug preserves its existing placement, even if its stored name contains `/`.
+The first parent link raises the workspace store to schema 10. Upgrade all binaries that open
+the store, then send `raise_format: true` to consent. Without consent, the Hub returns `409` with
+`needs_raise_format: true` before project setup. New links and their Owner audits commit together.
 
 For a project, `path` is required and `git_init` defaults to `false`. Setting `git_init` to
 `true` runs `git init` and makes an empty initial commit when there is no `HEAD`. `credential`
@@ -187,12 +190,16 @@ is optional (empty means all defaults); unknown fields are refused:
 ```
 
 The order is fixed: validate everything, then reassign or decommission the active agents, then
-unregister (the `[[project]]` block, written atomically, and the area), then delete the store
-files, then the directory.
+unregister the area and its `[[project]]` block, then delete the store files, then the
+directory. The Hub writes the config after the workspace registry commits. If the commit reply
+is lost, a later project mutation reconciles the pending config against the store. It preserves
+unrelated config edits. If the affected block changed, restore that block or complete its removal
+in the config and retry. Recovery leaves the project store and directory in place.
 
-* **Children.** Deleting a project or virtual group with a registered child returns `409`
-  before agents are reassigned or decommissioned, the project is unregistered, or files are
-  removed. The error names one child. A leaf follows the usual deletion rules.
+* **Hierarchy.** Deleting the configured Workspace or a project with a registered child returns
+  `409` before reassignment, decommissioning, or unregistration. Clear the Workspace setting or
+  move the child links through the [Director model API](superpowers/specs/2026-11-30-director-model-design.md)
+  before retrying. The Owner can delete a linked leaf. Its link removal and audit commit together.
 * **Agents.** Active agents are those whose project or extra areas equal the slug or the area's
   name, ignoring case. With some, and neither `reassign_to` nor `decommission_agents: true`, the
   answer is `409` and nothing changes:

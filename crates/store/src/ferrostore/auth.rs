@@ -147,6 +147,8 @@ const fn method(name: &'static str, scope: Scope, writes: bool) -> MethodRule {
     }
 }
 
+pub(super) const REGISTRY_STORE_PATH_METHOD: &str = "registry_store_path";
+
 /// Every method the server answers, and the only place a method's scope is
 /// decided. A method not here is `no such method`, whatever the scope.
 ///
@@ -202,6 +204,12 @@ pub(super) const METHODS: &[MethodRule] = &[
         writes: false,
         local_owner_only: true,
     },
+    MethodRule {
+        name: REGISTRY_STORE_PATH_METHOD,
+        scope: Scope::Admin,
+        writes: false,
+        local_owner_only: true,
+    },
     method("checkpoint", Scope::Admin, false),
     method("compact", Scope::Admin, false),
     method("apply_sync_batches", Scope::Admin, true),
@@ -236,9 +244,11 @@ pub(super) fn authorize_transport(
 ) -> Result<&'static MethodRule, StoreError> {
     let rule = authorize(scope, method)?;
     if rule.local_owner_only && !local_owner {
-        return Err(backend(
-            "recovery control requires the local owner administrative principal",
-        ));
+        return Err(backend(if method == REGISTRY_STORE_PATH_METHOD {
+            "registry store path requires the local owner administrative principal"
+        } else {
+            "recovery control requires the local owner administrative principal"
+        }));
     }
     Ok(rule)
 }

@@ -4,7 +4,7 @@ import {
   HubApiError,
   ProjectDeleteConflictError,
 } from "../api/client";
-import type { ProjectSummary } from "../types/api";
+import type { CreateProjectRequest, ProjectSummary } from "../types/api";
 
 type Call = { url: string; init: RequestInit | undefined };
 
@@ -238,6 +238,26 @@ describe("HubApiClient projects", () => {
       status: 400,
       message: "slug already exists",
     });
+  });
+
+  it("createProject exposes the format consent marker and forwards an explicitly approved request", async () => {
+    const request: CreateProjectRequest = { name: "Lab/Ferro", kind: "virtual" };
+    const { client, calls } = makeClient((_url, init) =>
+      JSON.parse(String(init?.body)).raise_format === true
+        ? json(FULL, 201)
+        : json({ error: "Store format upgrade required.", needs_raise_format: true }, 409),
+    );
+    await expect(client.createProject(request)).rejects.toMatchObject({
+      name: "HubApiError",
+      status: 409,
+      details: { needs_raise_format: true },
+    });
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual(request);
+
+    const confirmed: CreateProjectRequest = { ...request, raise_format: true };
+    expect(await client.createProject(confirmed)).toEqual(FULL);
+    expect(JSON.parse(String(calls[1].init?.body))).toEqual(confirmed);
   });
 
   it("updateProject PATCHes /api/v1/projects/:slug with the body", async () => {

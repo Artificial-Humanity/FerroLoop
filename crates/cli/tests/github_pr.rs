@@ -2,6 +2,9 @@
 //! dual-credential Reviewer App brokering (`fake-user` author + `fake-app[bot]` reviewer),
 //! and FerroWire review/merge notifications over `FakeGithub`.
 
+#[path = "common/registry.rs"]
+mod registry;
+
 use assert_cmd::Command;
 use fl_core::agent::AgentRole;
 use fl_core::at::At;
@@ -47,6 +50,7 @@ struct PrFixture {
     home: tempfile::TempDir,
     repo: tempfile::TempDir,
     fake: FakeGithub,
+    state_store: std::path::PathBuf,
 }
 
 impl PrFixture {
@@ -90,7 +94,12 @@ impl PrFixture {
         fs::create_dir_all(home.path().join("config/fl")).unwrap();
         fs::write(home.path().join("config/fl/config.toml"), cfg).unwrap();
 
-        Self { home, repo, fake }
+        Self {
+            home,
+            repo,
+            fake,
+            state_store,
+        }
     }
 
     fn fl(&self) -> Command {
@@ -119,21 +128,23 @@ impl PrFixture {
     }
 
     fn seed_roster(&self) {
-        for (name, project, role) in [
-            ("Jarvis", "ai-lab-amd", "lab_manager"),
-            ("Ferris", "ferroloop", "lead"),
-            ("Felicia", "ferroloop", "assistant"),
-            ("Alex", "ferroloop", "assistant"),
-        ] {
+        registry::seed_supervisor(
+            &self.state_store,
+            "Jarvis",
+            "ai-lab-amd",
+            AgentRole::LabManager,
+        );
+        registry::seed_supervisor(&self.state_store, "Ferris", "ferroloop", AgentRole::Lead);
+        for name in ["Felicia", "Alex"] {
             self.fl()
                 .args([
                     "agent",
                     "register",
                     name,
                     "--project",
-                    project,
+                    "ferroloop",
                     "--role",
-                    role,
+                    "assistant",
                     "--create-area",
                     "--by",
                     "owner",

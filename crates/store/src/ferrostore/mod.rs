@@ -1883,6 +1883,10 @@ impl FerroStore {
         Self::open_with(&RealFs, path.as_ref())
     }
 
+    pub(crate) fn open_existing(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with_mode(&RealFs, path, false, None)
+    }
+
     /// [`Self::open`] through `fs`. Production passes [`RealFs`]; the crash
     /// harness passes its simulated disk.
     ///
@@ -2035,7 +2039,7 @@ impl FerroStore {
         read_state(&Txn::new(cache.state), &path.display().to_string())
     }
 
-    fn try_auto_remote(path: &Path) -> Result<Option<Self>, StoreError> {
+    pub(crate) fn try_auto_remote(path: &Path) -> Result<Option<Self>, StoreError> {
         RealFs.check_restore_admission(path)?;
         let sock = default_socket_path_for_store(path);
         if !socket_path_fits(&sock) {
@@ -2058,6 +2062,23 @@ impl FerroStore {
     pub(crate) fn recovery_schema_version(&self) -> Result<Option<u64>, StoreError> {
         let state = self.read_state()?;
         doc::schema_version_in(|collection, id| state.docs.get(collection, id).cloned())
+    }
+
+    /// The file namespace used by this embedded backend and its local server.
+    fn bound_disk_path(&self) -> Option<&Path> {
+        match &self.inner {
+            Inner::Disk(disk) => Some(&disk.path),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn registry_path(&self) -> Result<PathBuf, StoreError> {
+        if let Inner::Remote(remote) = &self.inner {
+            return remote.registry_path();
+        }
+        self.bound_disk_path()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| backend("registry authority requires a bound workspace store"))
     }
 
     /// Narrow recovery RPC on an explicitly connected owner. Never opens a local path.

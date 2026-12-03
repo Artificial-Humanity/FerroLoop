@@ -414,6 +414,9 @@ fn route_http_request(state: &HubState, req: &HttpRequest) -> HttpResponse {
 
     // 4. Authenticate `/api/v1/*`. Owner and peer bearer tokens compare in memory.
     // Session tokens open the store only for that lookup, then the guard drops.
+    if let Some(resp) = crate::owner_git_registry_api::route(state, req) {
+        return resp;
+    }
     let authority = match authenticate_api_request(state, req) {
         Ok(authority) => authority,
         Err(resp) => return resp,
@@ -9039,6 +9042,7 @@ fn lifecycle_error_response(err: &LifecycleError) -> HttpResponse {
 pub(crate) fn lifecycle_env(state: &HubState) -> LifecycleEnv<'_> {
     let mut env = LifecycleEnv::new(state.config.home_override.as_deref());
     env.workspace_root = state.config.repo_root.parent();
+    env.hydration_start = Some(&state.config.repo_root);
     env.blocker_evidence = Some(&state.hosted_blocker_evidence);
     env.vendor_catalogs = Some(&state.vendor_catalogs);
     env
@@ -9057,7 +9061,7 @@ fn handle_post_session_spin_up(
     authority: &HubAuthority,
     req: &HttpRequest,
 ) -> HttpResponse {
-    let payload: SpinUpRequest = match req.json() {
+    let mut payload: SpinUpRequest = match req.json() {
         Ok(payload) => payload,
         Err(e) => return HttpResponse::json(400, json!({ "error": e })),
     };
@@ -9087,22 +9091,21 @@ fn handle_post_session_spin_up(
     let persona = payload.persona.clone();
     match lifecycle::with_lifecycle_fence(&env, &persona, "spin-up", |env| {
         let store = state.open_store().map_err(LifecycleError::from)?;
-        // Resolve bindings only after ownership, and repeat lifecycle validation under it.
-        let mut payload = payload.with_default_cwd_for_home(
-            &*store,
-            &resolve_workspace_root(&state.config.repo_root),
-            state.config.home_override.as_deref(),
-        );
+        let caller = caller_of(authority);
+        let assignments = lifecycle::protect_hosted_launch(&store)?;
+        let scope_root = resolve_workspace_root(&state.config.repo_root);
+        let mut env = *env;
+        env.spin_up_scope_root = Some(&scope_root);
         if payload.context_window.is_none() {
             payload.context_window = default_context_window_for(state, &payload);
         }
         lifecycle::spin_up_with_store(
             store,
-            || state.open_store().map_err(LifecycleError::from),
-            env,
+            || state.reopen_registry_store(&assignments),
+            &env,
             &payload,
             authority.actor_name(),
-            caller_of(authority),
+            caller,
         )
     }) {
         Ok(out) => {
@@ -9187,10 +9190,11 @@ fn lifecycle_candidate(
 
 pub(crate) fn owned_lifecycle_target<'a>(
     state: &'a HubState,
+    store: HubStoreGuard<'a>,
+    assignments: &lifecycle::RegistryAuthorityGuard,
     session_id: &str,
     persona: &str,
 ) -> Result<(crate::HubStoreGuard<'a>, SessionTarget), LifecycleError> {
-    let store = state.open_store().map_err(LifecycleError::from)?;
     let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
     let discovered = if let Some(record) = saved {
         (record.session_id, Some(record.persona))
@@ -9198,7 +9202,7 @@ pub(crate) fn owned_lifecycle_target<'a>(
         let snap = snapshot_discovery_store(&store);
         drop(store);
         let discovered = resolve_session_target_from_snapshot(state, &snap, session_id);
-        let store = state.open_store().map_err(LifecycleError::from)?;
+        let store = state.reopen_registry_store(assignments)?;
         return checked_owned_target(store, session_id, persona, discovered);
     };
     checked_owned_target(store, session_id, persona, discovered)
@@ -9270,7 +9274,11 @@ fn handle_post_session_decommission(
                 f();
             }
         });
-        let (store, target) = owned_lifecycle_target(state, session_id, &persona)?;
+        let store = state.open_store().map_err(LifecycleError::from)?;
+        let caller = caller_of(authority);
+        let assignments = lifecycle::protect_hosted_launch(&store)?;
+        let (store, target) =
+            owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
         let discovered_id = target.discovered_id.clone();
         let (store, target, artifact_candidates) = if mode == DecommissionMode::Teardown {
             let snap = snapshot_discovery_store(&store);
@@ -9281,7 +9289,9 @@ fn handle_post_session_decommission(
                 session_id,
                 &discovered_id,
             );
-            let (store, target) = owned_lifecycle_target(state, session_id, &persona)?;
+            let store = state.reopen_registry_store(&assignments)?;
+            let (store, target) =
+                owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
             if target.discovered_id != discovered_id {
                 return Err(LifecycleError::Conflict(
                     "lifecycle discovery changed during selection".into(),
@@ -9297,7 +9307,6 @@ fn handle_post_session_decommission(
             mode == DecommissionMode::Teardown,
         )?;
         Ok((|| {
-            let caller = caller_of(authority);
             let result = match mode {
                 DecommissionMode::Prepare => {
                     lifecycle::prepare_decommission(&*store, env, &target, by, caller)
@@ -9307,7 +9316,7 @@ fn handle_post_session_decommission(
                     // teardown's own gate first means a refused caller archives nothing. Best effort:
                     // archive_session_artifacts logs and swallows its failures, so the teardown and its
                     // status never depend on it.
-                    if lifecycle::authorize_teardown(&*store, &target, caller).is_ok() {
+                    if lifecycle::authorize_teardown(&*store, env, &target, caller).is_ok() {
                         archive_session_artifacts(
                             state,
                             &target,
@@ -9435,8 +9444,11 @@ pub(crate) fn handle_post_session_remodel_with_env(
                 f();
             }
         });
-        let (store, target) = owned_lifecycle_target(state, session_id, &persona)?;
+        let store = state.open_store().map_err(LifecycleError::from)?;
         let caller = caller_of(authority);
+        let assignments = lifecycle::protect_hosted_launch(&store)?;
+        let (store, target) =
+            owned_lifecycle_target(state, store, &assignments, session_id, &persona)?;
         let mut observations = lifecycle::LaunchAuthObservations::new();
         let (store, target) = if let Some(auth_target) =
             lifecycle::remodel_auth_target(&*store, env, &target, &payload, caller)?
@@ -9444,7 +9456,8 @@ pub(crate) fn handle_post_session_remodel_with_env(
             drop(store);
             let issue = auth_target.probe(env);
             observations.insert(auth_target, issue);
-            owned_lifecycle_target(state, session_id, &persona)?
+            let store = state.reopen_registry_store(&assignments)?;
+            owned_lifecycle_target(state, store, &assignments, session_id, &persona)?
         } else {
             (store, target)
         };
@@ -9724,6 +9737,7 @@ fn handle_post_hosted_session_restart(
     let env = lifecycle_env(state);
     let result = lifecycle::with_lifecycle_fence(&env, &selected.persona, "restart", |env| {
         let store = state.open_store().map_err(LifecycleError::from)?;
+        let assignments = lifecycle::protect_hosted_launch(&store)?;
         let current = lifecycle::find_hosted_session(&*store, &[id])?
             .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))?;
         if current.session_id != selected.session_id
@@ -9737,7 +9751,7 @@ fn handle_post_hosted_session_restart(
             (current.vendor == "claude").then(|| state.queued_prompt_admission_watermark());
         let out = lifecycle::restart_hosted_session_with_store(
             store,
-            || state.open_store().map_err(LifecycleError::from),
+            || state.reopen_registry_store(&assignments),
             env,
             &current.session_id,
             authority.actor_name(),
@@ -9773,14 +9787,19 @@ fn build_reforge_prompt_with_hydrate(
             .open_store()
             .map_err(|e| LifecycleError::Store(e.to_string()))?;
         let authority = read_reforge_authority(&*store, persona)?;
-        // Recast and catalog roles require current local guidance. Other roles need
-        // only authority checks before trying the external helper.
-        authority
-            .filter(|authority| authority.current_guidance_required)
-            .map(|authority| snapshot_reforge_prompt(&*store, authority))
+        // Recast, catalog roles, and linked projects can need guidance the helper
+        // cannot supply. Keep the helper as the first choice for flat projects.
+        authority.and_then(|authority| {
+            let ancestors = crate::hydration::ancestor_areas(&*store, &authority.agent.project);
+            let linked = ancestors.as_ref().is_ok_and(|areas| !areas.is_empty());
+            (authority.current_guidance_required || linked)
+                .then(|| snapshot_reforge_prompt(&*store, authority, ancestors))
+        })
     };
-    if let Some(snapshot) = snapshot {
-        return Ok(contextual_reforge_prompt(state, snapshot));
+    if let Some(snapshot) = snapshot
+        && let Some(prompt) = contextual_reforge_prompt(state, snapshot, true)
+    {
+        return Ok(prompt);
     }
     if let Some(prompt) = hydrate()
         && !prompt.trim().is_empty()
@@ -9796,10 +9815,11 @@ fn build_reforge_prompt_with_hydrate(
         let authority = read_reforge_authority(&*store, persona)?.ok_or_else(|| {
             LifecycleError::NotFound(format!("no agent record for reforge of `{persona}`"))
         })?;
-        snapshot_reforge_prompt(&*store, authority)
+        let ancestors = crate::hydration::ancestor_areas(&*store, &authority.agent.project);
+        snapshot_reforge_prompt(&*store, authority, ancestors)
     };
     // Both the external helper and filesystem rendering run outside the store lock.
-    Ok(contextual_reforge_prompt(state, snapshot))
+    Ok(contextual_reforge_prompt(state, snapshot, false).expect("fallback uses local guidance"))
 }
 
 struct ReforgeAuthority {
@@ -9848,6 +9868,7 @@ fn prepare_reforge_authority<S: fl_core::store::StateStore>(
 struct ReforgePromptSnapshot {
     authority: ReforgeAuthority,
     projects: crate::hydration::ProjectRoots,
+    ancestors: crate::hydration::AncestorAreas,
     hosted: Option<lifecycle::HostedSessionRecord>,
     warnings: Vec<String>,
 }
@@ -9861,9 +9882,10 @@ thread_local! {
 fn snapshot_reforge_prompt<S: fl_core::store::StateStore + fl_core::store::Catalog>(
     store: &S,
     authority: ReforgeAuthority,
+    ancestors: crate::hydration::AncestorAreas,
 ) -> ReforgePromptSnapshot {
     let persona = authority.agent.name_key.clone();
-    snapshot_reforge_context(store, authority, || {
+    snapshot_reforge_context(store, authority, ancestors, || {
         lifecycle::find_hosted_session(store, &[&persona])
     })
 }
@@ -9871,6 +9893,7 @@ fn snapshot_reforge_prompt<S: fl_core::store::StateStore + fl_core::store::Catal
 fn snapshot_reforge_context<S: fl_core::store::Catalog>(
     store: &S,
     authority: ReforgeAuthority,
+    ancestors: crate::hydration::AncestorAreas,
     hosted: impl FnOnce() -> Result<Option<lifecycle::HostedSessionRecord>, LifecycleError>,
 ) -> ReforgePromptSnapshot {
     #[cfg(test)]
@@ -9887,42 +9910,55 @@ fn snapshot_reforge_context<S: fl_core::store::Catalog>(
     ReforgePromptSnapshot {
         authority,
         projects: crate::hydration::project_roots(store),
+        ancestors,
         hosted,
         warnings,
     }
 }
 
-fn contextual_reforge_prompt(state: &HubState, snapshot: ReforgePromptSnapshot) -> String {
+fn contextual_reforge_prompt(
+    state: &HubState,
+    snapshot: ReforgePromptSnapshot,
+    only_required: bool,
+) -> Option<String> {
     let ReforgePromptSnapshot {
-        authority: ReforgeAuthority {
-            agent, guidance, ..
-        },
+        authority:
+            ReforgeAuthority {
+                agent,
+                guidance,
+                current_guidance_required,
+            },
         projects,
+        ancestors,
         hosted,
         warnings,
     } = snapshot;
     let env = lifecycle_env(state);
-    let workspace = env.workspace_root.and_then(fl_core::find_workspace_root);
+    let workspace = env.hydration_workspace();
     let cwd = hosted
         .as_ref()
         .filter(|record| record.hosted)
         .and_then(|record| record.cwd.as_deref())
         .map(Path::new);
-    let context = crate::hydration::Context::resolve_with_catalog(
+    let context = crate::hydration::Context::resolve_with_snapshot(
         projects,
+        ancestors,
         env.home_override,
         workspace.as_deref(),
         cwd,
         &agent.project,
     );
     let mut guidance = guidance.render(context, &agent.display_name, &agent.project);
+    if only_required && !current_guidance_required && !guidance.has_ancestor_instructions() {
+        return None;
+    }
     guidance.warnings.extend(warnings);
     let session_id = hosted
         .as_ref()
         .map(|record| record.session_id.as_str())
         .unwrap_or(&agent.name_key);
     crate::hydration::log_warnings(&agent.name_key, session_id, &guidance.warnings);
-    guidance.text
+    Some(guidance.text)
 }
 
 pub(crate) fn reforge_role_label(role: &AgentRole) -> String {
@@ -11107,6 +11143,216 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.cwd.as_deref(), umbrella.to_str());
+    }
+
+    #[test]
+    fn virtual_spin_up_uses_the_api_workspace_when_the_hub_repo_is_nested() {
+        for marked_workspace in [false, true] {
+            let (tmp, mut state) = roles_test_state();
+            let workspace = tmp.path().join("workspace");
+            let repo = workspace.join("portfolio/hub");
+            fs::create_dir_all(&repo).unwrap();
+            fs::create_dir_all(state.config.home_override.as_deref().unwrap()).unwrap();
+            if marked_workspace {
+                fs::create_dir(workspace.join("Notes")).unwrap();
+            }
+            // The lifecycle's immediate parent hint must not take over the API's
+            // discovered workspace default via a same-name child directory.
+            fs::create_dir(repo.parent().unwrap().join("council")).unwrap();
+            state.config.repo_root = repo.clone();
+            let (status, response) = roles_call(
+                &state,
+                "POST",
+                "/api/v1/sessions/spin-up",
+                "owner-test-tok",
+                Some(
+                    serde_json::to_vec(&json!({
+                        "persona": "ada", "project": "council", "role": "assistant",
+                        "vendor": "claude"
+                    }))
+                    .unwrap(),
+                ),
+            );
+            assert_eq!(status, 200, "{response}");
+            let store = state.open_store().unwrap();
+            let record = lifecycle::find_hosted_session(&*store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            let expected = if marked_workspace { &workspace } else { &repo };
+            assert_eq!(record.cwd.as_deref(), expected.to_str());
+        }
+    }
+
+    #[test]
+    fn supervisor_lifecycle_registry_writes_require_authenticated_owner() {
+        let (_tmp, state) = roles_test_state();
+        fs::create_dir_all(state.config.home_override.as_deref().unwrap()).unwrap();
+        let spin = "/api/v1/sessions/spin-up";
+        let request = |persona| {
+            serde_json::to_vec(&json!({
+                "persona": persona, "project": "ferroloop", "role": "lead", "vendor": "claude"
+            }))
+            .unwrap()
+        };
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            spin,
+            "peer-test-tok",
+            Some(request("ferris")),
+        );
+        assert_eq!(status, 403, "{response}");
+        {
+            let store = state.open_store().unwrap();
+            assert!(store.agent_by_name("ferris").unwrap().is_none());
+            assert!(lifecycle::list_hosted_sessions(&*store).unwrap().is_empty());
+            assert!(store.get_area("ferroloop").unwrap().is_none());
+        }
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            spin,
+            "owner-test-tok",
+            Some(request("ferris")),
+        );
+        assert_eq!(status, 200, "{response}");
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            spin,
+            "owner-test-tok",
+            Some(request("another")),
+        );
+        assert_eq!(status, 409, "{response}");
+
+        let decommission = "/api/v1/sessions/claude%3Aferris/decommission";
+        let teardown = || serde_json::to_vec(&json!({"mode": "teardown"})).unwrap();
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            decommission,
+            "peer-test-tok",
+            Some(teardown()),
+        );
+        assert_eq!(status, 403, "{response}");
+        {
+            let store = state.open_store().unwrap();
+            assert_eq!(
+                store.agent_by_name("ferris").unwrap().unwrap().status,
+                fl_core::agent::AgentStatus::Active
+            );
+            assert_eq!(
+                lifecycle::list_hosted_sessions(&*store).unwrap()[0].status,
+                "running"
+            );
+        }
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            decommission,
+            "owner-test-tok",
+            Some(teardown()),
+        );
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["unregistered"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_recast_cannot_promote_during_an_authorized_local_teardown() {
+        let (_tmp, mut state) = roles_test_state();
+        state.store_backend = Some(fl_store::BackendKind::Ferro);
+        fs::create_dir_all(state.config.home_override.as_deref().unwrap()).unwrap();
+        let file = fl_store::physical_path(&state.config.store_path, fl_store::BackendKind::Ferro);
+        let alias = file.with_file_name("alias.fls");
+        let other = file.with_file_name("other.fls");
+        drop(fl_store::FerroStore::open(&file).unwrap());
+        drop(fl_store::FerroStore::open(&other).unwrap());
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        let _server = fl_store::FerroStoreServer::bind_unix(
+            fl_store::default_socket_path_for_store(&alias),
+            fl_store::FerroStore::open(&alias).unwrap(),
+        )
+        .unwrap();
+        let (status, response) = roles_call(
+            &state,
+            "POST",
+            "/api/v1/sessions/spin-up",
+            "owner-test-tok",
+            Some(
+                serde_json::to_vec(&json!({
+                    "persona": "ada", "project": "ferroloop",
+                    "role": "assistant", "vendor": "claude"
+                }))
+                .unwrap(),
+            ),
+        );
+        assert_eq!(status, 200, "{response}");
+
+        // The CLI connects to the server while the Hub opens the same store directly. Changing
+        // the alias cannot change the store already served over this connection.
+        let local_store = fl_store::open_store(&alias).unwrap();
+        assert!(local_store.is_remote());
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+        let assignments =
+            lifecycle::protect_registry_assignments(&local_store, lifecycle::Caller::Local)
+                .unwrap();
+        let target = lifecycle::SessionTarget::resolve(&local_store, "claude:ada", None).unwrap();
+        let mut tried_recast = false;
+        let out = lifecycle::teardown_session_with_queue_cleanup(
+            &local_store,
+            &lifecycle_env(&state),
+            &target,
+            "local",
+            lifecycle::Caller::Local,
+            |cleanup| {
+                if matches!(cleanup, lifecycle::TeardownQueueCleanup::Started { .. }) {
+                    // The membership check has already passed. Without a cross-process fence,
+                    // recast would succeed here and leave an active Lead with its runtime stopped.
+                    tried_recast = true;
+                    let (status, response) = roles_call(
+                        &state,
+                        "POST",
+                        "/api/v1/agents/ada/recast",
+                        "owner-test-tok",
+                        Some(
+                            serde_json::to_vec(&json!({"project": "ferroloop", "role": "lead"}))
+                                .unwrap(),
+                        ),
+                    );
+                    assert_eq!(status, 409, "{response}");
+                    assert!(
+                        response["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("registry assignment or lifecycle operation"),
+                        "{response}"
+                    );
+                }
+            },
+        )
+        .unwrap();
+        assert!(tried_recast);
+        assert_eq!(out.status, "decommissioned");
+        let agent = local_store.agent_by_name("ada").unwrap().unwrap();
+        assert_eq!(agent.status, fl_core::agent::AgentStatus::Retired);
+        assert_eq!(agent.role, AgentRole::Assistant);
+        drop(assignments);
+        // The Owner Git reader opens the backing file directly. Its guard must agree with the
+        // guards used by the remote lifecycle and Recast clients of this same store.
+        let file_store = fl_store::open_store_file(&file, fl_store::BackendKind::Ferro).unwrap();
+        let shared =
+            lifecycle::protect_registry_assignments(&local_store, lifecycle::Caller::Local)
+                .unwrap();
+        assert!(matches!(
+            lifecycle::protect_registry_assignments(&file_store, lifecycle::Caller::Owner),
+            Err(LifecycleError::Conflict(_))
+        ));
+        drop(shared);
+        assert!(
+            lifecycle::protect_registry_assignments(&file_store, lifecycle::Caller::Owner).is_ok()
+        );
     }
 
     fn role_body(slug: &str, label: &str, builtin: bool) -> Vec<u8> {
@@ -12706,7 +12952,7 @@ mod council_guidance_tests {
             })
             .unwrap();
         let authority = prepare_reforge_authority(&store, agent.clone()).unwrap();
-        let snapshot = snapshot_reforge_context(&store, authority, || {
+        let snapshot = snapshot_reforge_context(&store, authority, Ok(Vec::new()), || {
             Err(LifecycleError::Store("PRIVATE backend details".into()))
         });
         assert!(snapshot.hosted.is_none());
@@ -12721,7 +12967,7 @@ mod council_guidance_tests {
             ..HubServerConfig::default()
         });
         crate::hydration::WARNING_LOG.with_borrow_mut(Vec::clear);
-        let prompt = contextual_reforge_prompt(&state, snapshot);
+        let prompt = contextual_reforge_prompt(&state, snapshot, false).unwrap();
         assert!(prompt.contains("--project ferroloop --role assistant"));
         let logs = crate::hydration::WARNING_LOG.with_borrow(Clone::clone);
         assert!(logs.iter().any(|line| {
@@ -12768,6 +13014,114 @@ mod council_guidance_tests {
     }
 
     #[test]
+    fn hydration_hub_workspace_root_guides_a_pathless_child() {
+        use fl_core::agent::AreaRecord;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let parent = root.join(".agents/projects/portfolio");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir(root.join("Notes")).unwrap();
+        let file = parent.join("AGENTS.md");
+        std::fs::write(&file, "private parent contents").unwrap();
+        let state = HubState::new(HubServerConfig {
+            store_path: root.join("store.redb"),
+            repo_root: root.clone(),
+            home_override: Some(root.clone()),
+            owner_token: Some("owner-test-tok".into()),
+            ..HubServerConfig::default()
+        });
+        {
+            let store = state.open_store().unwrap();
+            store
+                .upsert_area(
+                    AreaRecord::new("portfolio", None, "parent", stamp::now(), "owner").unwrap(),
+                )
+                .unwrap();
+            let mut child =
+                AreaRecord::new("child-project", None, "child", stamp::now(), "owner").unwrap();
+            child.parent = Some("portfolio".into());
+            store.upsert_area(child).unwrap();
+        }
+        let post = |target, body: &Value| {
+            let request = HttpRequest::new("POST", target)
+                .with_header("Authorization", "Bearer owner-test-tok")
+                .with_json_body(body);
+            let response = handle_http_request(&state, &request);
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 200, "{body}");
+            body
+        };
+        let started = post(
+            "/api/v1/sessions/spin-up",
+            &json!({
+                "persona": "ada", "project": "child-project", "role": "assistant", "vendor": "claude"
+            }),
+        );
+        let restarted = post("/api/v1/hosted-sessions/claude%3Aada/restart", &json!({}));
+        assert_eq!(restarted["cwd"].as_str(), root.to_str());
+        assert_eq!(lifecycle_env(&state).workspace_root, root.parent());
+        let reforged =
+            build_reforge_prompt_with_hydrate(&state, "ada", || Some("EXTERNAL PROMPT".into()))
+                .unwrap();
+        let read = format!("Read `{}`.", file.display());
+        for (operation, prompt) in [
+            ("spin-up", started["prompt"].as_str().unwrap()),
+            ("restart", restarted["prompt"].as_str().unwrap()),
+            ("reforge", reforged.as_str()),
+        ] {
+            assert!(prompt.contains(&read), "{operation}: {prompt}");
+            assert!(!prompt.contains("private parent contents"));
+        }
+    }
+
+    #[test]
+    fn owner_restart_requires_exclusive_registry_authority_before_changing_generation() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let state = HubState::new(HubServerConfig {
+            store_path: root.join("store.redb"),
+            repo_root: root.clone(),
+            home_override: Some(root),
+            owner_token: Some("owner-test-tok".into()),
+            ..HubServerConfig::default()
+        });
+        let post = |target, body: &Value| {
+            handle_http_request(
+                &state,
+                &HttpRequest::new("POST", target)
+                    .with_header("Authorization", "Bearer owner-test-tok")
+                    .with_json_body(body),
+            )
+        };
+        let started = post(
+            "/api/v1/sessions/spin-up",
+            &json!({
+                "persona": "ada", "project": "ferroloop", "role": "assistant", "vendor": "claude"
+            }),
+        );
+        assert_eq!(started.status, 200);
+        let (guard, before) = {
+            let store = state.open_store().unwrap();
+            let guard =
+                lifecycle::protect_registry_assignments(&store, lifecycle::Caller::Local).unwrap();
+            let before = lifecycle::find_hosted_session(&*store, &["claude:ada"])
+                .unwrap()
+                .unwrap();
+            (guard, before)
+        };
+        let restart = "/api/v1/hosted-sessions/claude%3Aada/restart";
+        assert_eq!(post(restart, &json!({})).status, 409);
+        let after = lifecycle::find_hosted_session(&*state.open_store().unwrap(), &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.hydration_generation, before.hydration_generation);
+        assert_eq!(after.restart_count, before.restart_count);
+        drop(guard);
+        assert_eq!(post(restart, &json!({})).status, 200);
+    }
+
+    #[test]
     fn hydration_reforge_success_skips_optional_context_reads() {
         let tmp = TempDir::new().unwrap();
         let state = HubState::new(HubServerConfig {
@@ -12793,6 +13147,50 @@ mod council_guidance_tests {
             0,
             "successful hydrate must skip optional context reads"
         );
+    }
+
+    #[test]
+    fn hydration_reforge_uses_local_ancestor_guidance_when_available() {
+        use fl_core::agent::AreaRecord;
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("checkout");
+        let parent = root.join(".agents/projects/kaggle");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir_all(root.join("Notes")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let file = parent.join("AGENTS.md");
+        std::fs::write(&file, "private parent contents").unwrap();
+        let state = HubState::new(HubServerConfig {
+            store_path: root.join("store.redb"),
+            repo_root: repo,
+            home_override: Some(root),
+            ..HubServerConfig::default()
+        });
+        register_reforge_agent(&state, "child-project", AgentRole::Assistant);
+        {
+            let store = state.open_store().unwrap();
+            store
+                .upsert_area(
+                    AreaRecord::new("kaggle", None, "portfolio", stamp::now(), "owner").unwrap(),
+                )
+                .unwrap();
+            let mut child = store.get_area("child-project").unwrap().unwrap();
+            child.parent = Some("kaggle".into());
+            store.upsert_area(child).unwrap();
+        }
+        let prompt = build_reforge_prompt_with_hydrate(&state, "ada", || {
+            panic!("the legacy helper cannot supply the current inherited guidance")
+        })
+        .unwrap();
+        assert!(prompt.contains(&format!("Read `{}`.", file.display())));
+        assert!(!prompt.contains("private parent contents"));
+
+        std::fs::remove_file(file).unwrap();
+        let prompt =
+            build_reforge_prompt_with_hydrate(&state, "ada", || Some("EXTERNAL PROMPT".into()))
+                .unwrap();
+        assert_eq!(prompt, "EXTERNAL PROMPT");
     }
 
     #[test]

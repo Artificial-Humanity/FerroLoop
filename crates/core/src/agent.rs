@@ -108,6 +108,18 @@ pub enum AgentRole {
 }
 
 impl AgentRole {
+    /// Supervising roles and their serialized equivalents require authority to import.
+    pub fn requires_registry_authority(&self) -> bool {
+        match self {
+            Self::Director | Self::Lead | Self::LabManager => true,
+            Self::Custom(_) => matches!(
+                Self::from_wire(&self.as_wire()),
+                Ok(Self::Director | Self::Lead | Self::LabManager)
+            ),
+            _ => false,
+        }
+    }
+
     /// Parse a role from its wire form (case-insensitive, trimmed). Legacy
     /// spellings normalize to the built-in variant: `lab-manager`,
     /// underscore forms of the hyphenated roles, `custom:<built-in>`, and
@@ -144,6 +156,11 @@ impl AgentRole {
             Some(slug) => Ok(Self::Custom(validate_slug(slug)?)),
             None => Err(StateError::InvalidRole(s.to_string())),
         }
+    }
+
+    /// These structural roles are inputs to the legacy or Director review policy.
+    pub fn has_review_authority(&self) -> bool {
+        matches!(self, Self::Director | Self::Lead | Self::LabManager)
     }
 
     pub fn as_wire(&self) -> String {
@@ -232,6 +249,16 @@ impl AgentRecord {
         format!("Co-authored-by: {} <{}>", self.display_name, self.email)
     }
 
+    /// Active membership for a project registry entry, including legacy display names.
+    pub fn active_in_project(&self, slug: &str, area_name: Option<&str>) -> bool {
+        let names = |candidate: &str| {
+            candidate.trim().eq_ignore_ascii_case(slug)
+                || area_name.is_some_and(|name| candidate.trim().eq_ignore_ascii_case(name.trim()))
+        };
+        self.status == AgentStatus::Active
+            && (names(&self.project) || self.extra_areas.iter().any(|area| names(area)))
+    }
+
     pub fn covers_area(&self, slug: &str) -> bool {
         self.project == slug || self.extra_areas.iter().any(|a| a == slug)
     }
@@ -248,6 +275,46 @@ pub struct RegisterAgentArgs {
     pub replace: bool,
     pub at: At,
     pub by: String,
+}
+
+/// Which registry writes the caller has been authorized to make. This policy is
+/// selected by the entry point, never by the registration payload.
+#[derive(Debug, Clone, Copy)]
+pub enum AgentRegistrationPolicy {
+    Trusted,
+    MemberOnly,
+}
+
+impl AgentRegistrationPolicy {
+    pub fn check(
+        self,
+        args: &RegisterAgentArgs,
+        existing: Option<&AgentRecord>,
+    ) -> Result<(), StoreError> {
+        self.check_registration(&args.role, args.replace, existing)
+    }
+
+    pub fn check_registration(
+        self,
+        role: &AgentRole,
+        replace: bool,
+        existing: Option<&AgentRecord>,
+    ) -> Result<(), StoreError> {
+        if matches!(self, Self::MemberOnly)
+            && (role.requires_registry_authority()
+                || (replace && existing.is_some_and(|a| a.role.requires_registry_authority())))
+        {
+            return Err(StoreError::SupervisorRegistrationRequiresOwner);
+        }
+        Ok(())
+    }
+
+    pub fn check_retirement(self, agent: &AgentRecord) -> Result<(), StoreError> {
+        if matches!(self, Self::MemberOnly) && agent.role.requires_registry_authority() {
+            return Err(StoreError::SupervisorRetirementRequiresOwner);
+        }
+        Ok(())
+    }
 }
 
 /// Derive `reports_to` deterministically from registry state (spec §2.3):

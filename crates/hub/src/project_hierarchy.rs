@@ -7,7 +7,7 @@ use fl_core::authority::parent_chain;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::project_init::{
-    InitError, checked_display_name, checked_slug, invalid, slug_from_display,
+    InitError, checked_display_name, checked_slug, conflict, invalid, slug_from_display,
 };
 
 pub(crate) fn display_path(raw: &str) -> Result<String, InitError> {
@@ -64,30 +64,56 @@ pub(crate) fn slug_from_project_name(name: &str) -> Result<String, InitError> {
     checked_slug(&tokens.join("-")).map_err(|_| cannot_derive())
 }
 
-/// Return the verified root-to-parent chain. A malformed or incomplete linked area projects
-/// as a root. The walk is the shared, cycle-safe and depth-bounded
-/// [`fl_core::authority::parent_chain`]; for display each hop must also remove one name segment.
+/// Return the verified root-to-parent chain from the registry's stored links.
+/// Callers display areas with malformed or incomplete chains as roots.
 pub(crate) fn ancestors(
     areas: &BTreeMap<String, AreaRecord>,
     area: &AreaRecord,
 ) -> Option<Vec<String>> {
-    if area.parent.is_none() {
-        return Some(Vec::new());
-    }
     let mut links = parent_chain(areas, area).ok()?;
-    let mut expected = display_path(&area.name).ok()?;
-    for parent in &links {
-        let (prefix, _) = expected.rsplit_once('/')?;
-        if !matches_display_path(&areas.get(parent)?.name, prefix) {
-            return None;
-        }
-        expected.truncate(prefix.len());
-    }
-    if expected.contains('/') {
-        return None;
-    }
     links.reverse();
     Some(links)
+}
+
+/// Resolve one parent segment beneath the already selected parent. As in the roster,
+/// a linked area contributes its leaf label and a root keeps its whole stored name.
+pub(crate) fn placement_parent<'a>(
+    areas: &'a BTreeMap<String, AreaRecord>,
+    parent: Option<&str>,
+    prefix: &str,
+) -> Result<Option<&'a AreaRecord>, InitError> {
+    let (_, label) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+    let mut found = None;
+    let mut incompatible = false;
+    for area in areas.values() {
+        let raw_match = matches_display_path(&area.name, prefix);
+        let label_match = if area.parent.is_some() {
+            let (_, leaf) = area.name.rsplit_once('/').unwrap_or(("", &area.name));
+            matches_display_path(leaf, label)
+        } else {
+            raw_match
+        };
+        let direct_match = area.parent.as_deref() == parent && label_match;
+        if !raw_match && !direct_match {
+            continue;
+        }
+        let verified = parent_chain(areas, area).is_ok();
+        if direct_match && verified {
+            if found.replace(area).is_some() {
+                return Err(conflict(format!("project parent `{prefix}` is ambiguous")));
+            }
+        } else {
+            // Keep legacy root names and broken chains from being shadowed. For a
+            // valid linked area, only its current parent and leaf label locate it.
+            incompatible |= !verified || area.parent.is_none();
+        }
+    }
+    if incompatible {
+        return Err(conflict(format!(
+            "project parent `{prefix}` has an incompatible parent chain"
+        )));
+    }
+    Ok(found)
 }
 
 pub(crate) fn roster_areas(areas: Vec<AreaRecord>) -> Vec<serde_json::Value> {

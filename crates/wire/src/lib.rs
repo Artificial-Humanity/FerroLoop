@@ -11,11 +11,13 @@ pub mod dispatch_diagnostics;
 pub mod dispatcher;
 pub mod host_runtime;
 pub mod hosted_recovery_notice;
+pub mod hosted_socket_hook;
 pub mod identity;
 pub mod peer;
 mod registration_evidence;
 pub mod runtime_context;
 pub mod scanner;
+mod unique_json;
 pub mod vendor_adapter;
 pub mod ws;
 

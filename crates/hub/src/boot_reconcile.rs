@@ -811,7 +811,16 @@ fn remove_routes_of_pane(home: Option<&Path>, pane: &Pane) -> usize {
             if !path.is_file() {
                 continue;
             }
-            let mut table = RouteTable::load(Some(&path));
+            let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
+                continue;
+            };
+            let mut table = match RouteTable::load_for_write(Some(&path)) {
+                Ok(table) => table,
+                Err(error) => {
+                    eprintln!("hub: cannot remove boot routes: {error}");
+                    continue;
+                }
+            };
             let before = table.entries.len();
             table
                 .entries

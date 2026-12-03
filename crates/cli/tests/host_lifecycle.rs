@@ -1,7 +1,10 @@
 //! Lifecycle regressions against a private real host, never the resident daemon.
 #![cfg(unix)]
 
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -15,6 +18,54 @@ struct Fixture {
     daemon: Child,
     endpoint: HostEndpoint,
 }
+
+struct FixtureHub {
+    child: Child,
+    stdout: BufReader<File>,
+}
+
+impl FixtureHub {
+    fn spawn(command: &mut Command, root: &Path) -> Self {
+        // A regular file lets readiness polling return at EOF while the Hub is still running.
+        // Reopen it so the reader and child have independent file offsets.
+        let output = tempfile::NamedTempFile::new_in(root).unwrap();
+        let stdout = BufReader::new(output.reopen().unwrap());
+        let child = command.stdout(output.into_file()).spawn().unwrap();
+        Self { child, stdout }
+    }
+
+    fn wait_for_readiness(&mut self, timeout: Duration) -> io::Result<String> {
+        let deadline = Instant::now() + timeout;
+        let mut banner = String::new();
+        loop {
+            self.stdout.read_line(&mut banner)?;
+            if banner.ends_with('\n') {
+                return Ok(banner);
+            }
+            if let Some(status) = self.child.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "private Hub exited before its readiness banner ({status})"
+                )));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no readiness banner from the private Hub",
+                ));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+}
+
+impl Drop for FixtureHub {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -86,6 +137,42 @@ impl Fixture {
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).unwrap()
+    }
+    fn owner_spin_up(&self, mut command: Command, request: Value) -> Value {
+        let token = "private-host-fixture-owner-token";
+        let token_file = self.root.path().join("owner.token");
+        std::fs::write(&token_file, token).unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut hub = FixtureHub::spawn(
+            command
+                .args(["hub", "serve", "--listen", "127.0.0.1:0", "--no-terminal"])
+                .arg("--repo-root")
+                .arg(self.root.path())
+                .arg("--owner-token-file")
+                .arg(&token_file)
+                .stdin(Stdio::null())
+                .stderr(Stdio::inherit()),
+            self.root.path(),
+        );
+        let ready = hub.wait_for_readiness(Duration::from_secs(10)).unwrap();
+        let url = ready
+            .trim()
+            .strip_prefix("ferroloop-hub listening on ")
+            .unwrap_or_else(|| panic!("expected private Hub readiness banner: {ready:?}"));
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(15)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let mut reply = agent
+            .post(format!("{url}/api/v1/sessions/spin-up"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send_json(&request)
+            .unwrap();
+        let body: Value = reply.body_mut().read_json().unwrap();
+        assert_eq!(reply.status(), 200, "{request}: {body}");
+        body
     }
     fn spin(&self, vendor: &str, no_spawn: bool) -> Value {
         self.json(
@@ -169,6 +256,16 @@ impl Drop for Fixture {
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
     }
+}
+
+#[test]
+fn owner_hub_fixture_times_out_when_child_stays_silent() {
+    let root = tempfile::tempdir().unwrap();
+    let mut hub = FixtureHub::spawn(Command::new("/bin/sleep").arg("60"), root.path());
+    let error = hub
+        .wait_for_readiness(Duration::from_millis(50))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
 #[test]
@@ -1056,57 +1153,76 @@ fn hydration_status_delayed_start_remains_unconfirmed_after_initialization() {
 }
 
 #[test]
+fn hosted_claude_resume_hook_child() {
+    let Some(root) = std::env::var_os("FL_TEST_CLAUDE_RESUME_ROOT").map(std::path::PathBuf::from)
+    else {
+        return;
+    };
+    let socket = root.join(format!("{}.sock", std::process::id()));
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_fl"))
+        .arg("--db")
+        .arg(root.join("fl.fls"))
+        .args(["wire", "hook", "claude"])
+        .env("CLAUDE_CODE_MESSAGING_SOCKET", socket)
+        .env("FL_WIRE_ROUTES", root.join(".cache/agent-bus/routes.json"))
+        .stdin(File::open(root.join("hook_payload.json")).unwrap())
+        .output()
+        .unwrap();
+    std::fs::write(root.join("hook_stdout"), output.stdout).unwrap();
+    std::fs::write(root.join("hook_stderr"), output.stderr).unwrap();
+    std::fs::write(
+        root.join("hook_status"),
+        output.status.code().unwrap().to_string(),
+    )
+    .unwrap();
+    let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+}
+
+#[test]
 fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacking_foreign_persona()
 {
     let f = Fixture::new();
-    let fl_bin = env!("CARGO_BIN_EXE_fl");
     let routes_path = f.root.path().join(".cache/agent-bus/routes.json");
-    let ada_sock = f.root.path().join("42424.sock");
     let db_path = f.root.path().join("fl.fls");
+    std::os::unix::fs::symlink(
+        std::env::current_exe().unwrap(),
+        f.root.path().join("claude"),
+    )
+    .unwrap();
     std::fs::write(
         f.root.path().join("vendor"),
-        format!(
-            "#!/bin/sh\n\
+        "#!/bin/sh\n\
              root=$(dirname \"$0\")\n\
              printf '%s\\n' \"$@\" > \"$root/arguments\"\n\
              printf 'AGENT_PERSONA=%s\\nAGENT_NAME=%s\\nFL_HOSTED_ID=%s\\nAGENT_HYDRATION_GENERATION=%s\\nDISABLE_AUTOUPDATER=%s\\n' \\\n\
-               \"${{AGENT_PERSONA:-<unset>}}\" \"${{AGENT_NAME:-<unset>}}\" \"${{FL_HOSTED_ID:-<unset>}}\" \"${{AGENT_HYDRATION_GENERATION:-<unset>}}\" \"${{DISABLE_AUTOUPDATER:-<unset>}}\" \\\n\
+               \"${AGENT_PERSONA:-<unset>}\" \"${AGENT_NAME:-<unset>}\" \"${FL_HOSTED_ID:-<unset>}\" \"${AGENT_HYDRATION_GENERATION:-<unset>}\" \"${DISABLE_AUTOUPDATER:-<unset>}\" \\\n\
                > \"$root/child_env\"\n\
              case \" $* \" in\n\
                *\" --resume \"*)\n\
                  if [ -f \"$root/hook_payload.json\" ]; then\n\
-                   FL_WIRE_ROUTES=\"{}\" CLAUDE_CODE_MESSAGING_SOCKET=\"{}\" \"{}\" --db \"{}\" wire hook claude < \"$root/hook_payload.json\" > \"$root/hook_stdout\" 2> \"$root/hook_stderr\"\n\
-                   echo $? > \"$root/hook_status\"\n\
+                   export FL_TEST_CLAUDE_RESUME_ROOT=\"$root\"\n\
+                   exec \"$root/claude\" --exact hosted_claude_resume_hook_child --nocapture\n\
                  fi\n\
                  ;;\n\
              esac\n\
              exec /bin/cat\n",
-            routes_path.display(),
-            ada_sock.display(),
-            fl_bin,
-            db_path.display()
-        ),
     )
     .unwrap();
 
     // 1. Spin up both `feira` (antigravity, no_spawn) and `ada` (claude, spawned on private fl-host
     //    while parent caller environment is polluted with foreign `feira` identity vars).
-    f.json(
-        &[
-            "agent",
-            "spin-up",
-            "feira",
-            "--project",
-            "FerroLoop",
-            "--role",
-            "lead",
-            "--vendor",
-            "antigravity",
-            "--by",
-            "owner",
-            "--json",
-        ],
-        true,
+    let mut unspawned_supervisor = f.command();
+    unspawned_supervisor.env("FL_TEST_SPINUP_NO_SPAWN", "1");
+    f.owner_spin_up(
+        unspawned_supervisor,
+        serde_json::json!({
+            "persona": "feira",
+            "project": "ferroloop",
+            "role": "lead",
+            "vendor": "antigravity",
+            "cwd": f.root.path()
+        }),
     );
     let mut spin_cmd = f.command();
     spin_cmd
@@ -1330,7 +1446,11 @@ fn claude_resume_and_child_env_isolation_prevent_session_start_hook_from_hijacki
         Some(fl_wire::identity::VendorRoute::Claude { session_id, .. }) => {
             assert_eq!(session_id, &ada_sid);
         }
-        other => panic!("expected Claude route for ada with {ada_sid}, got {other:?}"),
+        other => panic!(
+            "expected Claude route for ada with {ada_sid}, got {other:?}\nstdout: {}\nstderr: {}",
+            std::fs::read_to_string(f.root.path().join("hook_stdout")).unwrap_or_default(),
+            std::fs::read_to_string(f.root.path().join("hook_stderr")).unwrap_or_default()
+        ),
     }
 }
 

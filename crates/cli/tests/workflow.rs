@@ -1,5 +1,8 @@
 //! End-to-end CLI and MCP integration tests for `fl flow` and workflow tools (`workflow spec §4, §5`).
 
+#[path = "common/registry.rs"]
+mod registry;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -149,24 +152,21 @@ fn workflow_export_import_and_gated_review_loop_end_to_end() {
     // 1. Register project, roster (`jarvis`, `ferris`, `felicia`), and command gate `check-file`.
     f.run_ok(&["project", "add", "."]);
 
-    for (name, project, role) in [
-        ("Jarvis", "ai-lab-amd", "lab_manager"),
-        ("Ferris", "ferroloop", "lead"),
-        ("Felicia", "ferroloop", "assistant"),
-    ] {
-        f.run_ok(&[
-            "agent",
-            "register",
-            name,
-            "--project",
-            project,
-            "--role",
-            role,
-            "--create-area",
-            "--by",
-            "owner",
-        ]);
-    }
+    use fl_core::agent::AgentRole;
+    registry::seed_supervisor(&f.store_path, "Jarvis", "ai-lab-amd", AgentRole::LabManager);
+    registry::seed_supervisor(&f.store_path, "Ferris", "ferroloop", AgentRole::Lead);
+    f.run_ok(&[
+        "agent",
+        "register",
+        "Felicia",
+        "--project",
+        "ferroloop",
+        "--role",
+        "assistant",
+        "--create-area",
+        "--by",
+        "owner",
+    ]);
 
     f.run_ok(&[
         "gate",

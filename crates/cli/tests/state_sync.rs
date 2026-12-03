@@ -1,3 +1,6 @@
+#[path = "common/registry.rs"]
+mod registry;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -866,16 +869,41 @@ fn sync_keeps_hosted_recovery_runtime_local() {
 fn render_orders_tiers_respects_byte_cap_omits_sensitive_and_refuses_symlinks() {
     let (tmp, _bare, a, _b) = setup_two_machines(false);
 
-    // Register agent and verify exit code 2 on collision without --replace.
+    registry::seed_supervisor(
+        &a.data_dir.join("fl/fl.redb"),
+        "Ferris",
+        "ferroloop",
+        fl_core::agent::AgentRole::Lead,
+    );
+    let refusal = a
+        .fl()
+        .args([
+            "agent",
+            "register",
+            "Ferris",
+            "--project",
+            "ferroloop",
+            "--role",
+            "lead",
+            "--replace",
+            "--by",
+            "owner",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refusal.status.code(), Some(1), "{refusal:?}");
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("authenticated Owner"));
+
+    // A member still collides without --replace.
     let mut reg1 = a.fl();
     reg1.args([
         "agent",
         "register",
-        "Ferris",
+        "Felicia",
         "--project",
         "ferroloop",
         "--role",
-        "lead",
+        "assistant",
         "--create-area",
         "--by",
         "owner",
@@ -887,11 +915,11 @@ fn render_orders_tiers_respects_byte_cap_omits_sensitive_and_refuses_symlinks() 
     reg_collision.args([
         "agent",
         "register",
-        "Ferris",
+        "Felicia",
         "--project",
         "ferroloop",
         "--role",
-        "lead",
+        "assistant",
         "--by",
         "owner",
     ]);
@@ -1050,26 +1078,42 @@ fn mcp_stdio_round_trip_and_releases_redb_lock_between_calls() {
         );
     }
 
-    let reg_resp = rpc(serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-            "name": "agent_register",
-            "arguments": {
-                "name": "Ferris",
-                "project": "ferroloop",
-                "role": "lead",
-                "create_area": true,
-                "by": "owner"
+    let register = |id, role| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_register",
+                "arguments": {
+                    "name": "Ferris",
+                    "project": "ferroloop",
+                    "role": role,
+                    "create_area": true,
+                    "by": "fixture"
+                }
             }
-        }
-    }));
+        })
+    };
+    let refused = rpc(register(3, "director"));
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(
+        refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("authenticated Owner")
+    );
+
+    // The refusal left the identity available for ordinary member registration.
+    let reg_resp = rpc(register(4, "assistant"));
     assert_eq!(reg_resp["result"]["isError"], false);
+    let registered: Value =
+        serde_json::from_str(reg_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(registered["role"], "assistant");
 
     let mem_resp = rpc(serde_json::json!({
         "jsonrpc": "2.0",
-        "id": 4,
+        "id": 5,
         "method": "tools/call",
         "params": {
             "name": "state_set_memory",
@@ -1096,7 +1140,7 @@ fn mcp_stdio_round_trip_and_releases_redb_lock_between_calls() {
 
     let render_resp = rpc(serde_json::json!({
         "jsonrpc": "2.0",
-        "id": 5,
+        "id": 6,
         "method": "tools/call",
         "params": {
             "name": "state_render",

@@ -38,8 +38,10 @@ environment and closes inherited descriptors. It gives the command private
 home, XDG, runtime and temporary directories, proc and devices. System tools,
 libraries, the selected Rust sysroot and cargo registry are read-only; `/usr/libexec` supplies compiler internals and the resolved host C
 compiler is selected explicitly for C builds and the Rust host linker. The disposable source snapshot and recovery fixture are writable host-backed
-mounts, alongside the selected target directory. The snapshot includes only Git-tracked files (including
-tracked edits), omits Git metadata, untracked files and submodules, and refuses
+mounts, alongside the selected target directory. The snapshot includes tracked FerroLoop files and their working-tree edits. It copies
+FerroHost from the commit in the parent index, with the child checkout supplying the
+local Git objects. Git metadata, untracked files and optional submodules are omitted.
+The default command tests both workspaces offline with their lockfiles. The runner refuses
 nested mounts in the source tree or any host bind;
 the snapshot and default target are removed on exit unless an unsafe recovery fixture must be preserved. The runner rejects unsafe bind
 inputs or missing bubblewrap flags rather than falling back to host execution.

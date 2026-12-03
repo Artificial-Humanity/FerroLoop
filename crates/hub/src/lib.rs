@@ -26,8 +26,16 @@ pub mod lifecycle;
 mod mcp_api;
 pub mod nodes;
 mod operators;
+#[cfg(target_os = "linux")]
+mod owner_git_registry;
+mod owner_git_registry_api;
+#[cfg(target_os = "linux")]
+mod owner_git_registry_checkpoint;
+#[cfg(target_os = "linux")]
+mod owner_git_registry_config;
 mod permissions_api;
 mod pr_feedback;
+mod project_config_edit;
 mod project_config_lock;
 pub mod project_delete;
 mod project_hierarchy;
@@ -1986,6 +1994,20 @@ impl HubState {
     /// lifetime, serializing concurrent in-process opens.
     pub fn open_store(&self) -> Result<HubStoreGuard<'_>, StoreError> {
         self.open_store_at(&self.config.store_path)
+    }
+
+    pub(crate) fn reopen_registry_store(
+        &self,
+        assignments: &lifecycle::RegistryAuthorityGuard,
+    ) -> Result<HubStoreGuard<'_>, lifecycle::LifecycleError> {
+        #[cfg(test)]
+        discovery::cost_counters::bump(&discovery::cost_counters::STORE_OPENS);
+        let guard = self.store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let store = assignments.reopen_store()?;
+        Ok(HubStoreGuard {
+            store: Some(store),
+            _guard: Some(guard),
+        })
     }
 
     /// [`HubState::open_store`] for another `.redb` file (a per-project store): the same retry

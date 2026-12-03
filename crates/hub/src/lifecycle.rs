@@ -13,7 +13,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fl_core::agent::{
-    AgentRecord, AgentRole, AgentStatus, RegisterAgentArgs, get_role, normalize_role_slug,
+    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
+    get_role, normalize_role_slug,
 };
 use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
 use fl_core::state::{
@@ -195,6 +196,8 @@ impl From<StoreError> for LifecycleError {
             StoreError::LeadTaken { .. } | StoreError::AgentCollision { .. } => {
                 Self::Conflict(e.to_string())
             }
+            StoreError::SupervisorRegistrationRequiresOwner
+            | StoreError::SupervisorRetirementRequiresOwner => Self::Forbidden(e.to_string()),
             other => Self::Store(other.to_string()),
         }
     }
@@ -214,6 +217,10 @@ pub struct LifecycleEnv<'a> {
     /// Parent of the hub repository. A spin-up with no `cwd` may use a child directory
     /// whose name matches the project. `None` leaves an unresolved `cwd` unset.
     pub workspace_root: Option<&'a Path>,
+    /// The Hub spin-up endpoint's discovered root for virtual scopes.
+    pub(crate) spin_up_scope_root: Option<&'a Path>,
+    /// The Hub's configured root, which may itself be a marked workspace.
+    pub(crate) hydration_start: Option<&'a Path>,
     /// Log guidance warnings independently of response consumption (the hub default).
     /// CLI callers disable this and render the returned warnings once in their output format.
     pub log_hydration_warnings: bool,
@@ -272,12 +279,20 @@ impl<'a> LifecycleEnv<'a> {
             runtime: &HostRuntime,
             key_probe: &HostKeyProbe,
             workspace_root: None,
+            spin_up_scope_root: None,
+            hydration_start: None,
             log_hydration_warnings: true,
             direct_version_receipts: None,
             lifecycle_fence: None,
             blocker_evidence: None,
             vendor_catalogs: None,
         }
+    }
+
+    pub(crate) fn hydration_workspace(&self) -> Option<PathBuf> {
+        self.hydration_start
+            .or(self.workspace_root)
+            .and_then(fl_core::find_workspace_root)
     }
 
     /// Run a direct CLI operation, then record passive evidence from its exact launches
@@ -3006,6 +3021,8 @@ impl FakeRuntime {
             runtime: self,
             key_probe: &ProvisionedKeys,
             workspace_root: None,
+            spin_up_scope_root: None,
+            hydration_start: None,
             log_hydration_warnings: true,
             lifecycle_fence: None,
             blocker_evidence: None,
@@ -3518,7 +3535,7 @@ impl SpinUpRequest {
     /// The request with the runtime directory it defaults to. An explicit `cwd` is kept. Without
     /// one, an agent of a virtual scope (an area with no path, or a project no area names yet,
     /// which spin-up makes as one) starts in `workspace_root`, the one directory such a scope
-    /// has; an agent of a directory-backed project keeps what the request said (no `cwd`).
+    /// has. This helper leaves a directory-backed project's default for fenced launch resolution.
     /// A virtual scope with a configured project binding or matching directory uses
     /// [`resolve_project_cwd`] instead. A `workspace_root` that is not a directory on this
     /// host is not used. Configuration follows the CLI's XDG/HOME lookup.
@@ -5042,6 +5059,52 @@ pub fn record_hydration_ack_with_runtime<S: StateStore>(
     caller_pid: Option<u32>,
     runtime: Option<&dyn SessionRuntime>,
 ) -> Result<bool, LifecycleError> {
+    record_hydration_ack_inner(
+        store,
+        persona,
+        replace,
+        caller_generation,
+        hosted_id,
+        caller_pid,
+        runtime,
+        true,
+    )
+}
+
+/// Verify a startup receipt without changing the runtime identity while the
+/// Wire registration transaction holds shared workspace authority.
+pub fn record_hydration_ack_with_shared_authority<S: StateStore>(
+    store: &S,
+    persona: &str,
+    replace: bool,
+    caller_generation: Option<&str>,
+    hosted_id: Option<&str>,
+    caller_pid: Option<u32>,
+    runtime: Option<&dyn SessionRuntime>,
+) -> Result<bool, LifecycleError> {
+    record_hydration_ack_inner(
+        store,
+        persona,
+        replace,
+        caller_generation,
+        hosted_id,
+        caller_pid,
+        runtime,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_hydration_ack_inner<S: StateStore>(
+    store: &S,
+    persona: &str,
+    replace: bool,
+    caller_generation: Option<&str>,
+    hosted_id: Option<&str>,
+    caller_pid: Option<u32>,
+    runtime: Option<&dyn SessionRuntime>,
+    update_hosted_record: bool,
+) -> Result<bool, LifecycleError> {
     if !replace {
         return Ok(false);
     }
@@ -5093,7 +5156,7 @@ pub fn record_hydration_ack_with_runtime<S: StateStore>(
     if !session_id.trim().is_empty()
         && let Some(mut rec) = find_hosted_session(store, &[&session_id])?
     {
-        let mut dirty = false;
+        let saved_pids = (rec.pid, rec.pid_start_time, rec.runtime_leader_pid);
         if rec.pid.is_none()
             && let Some(runtime) = runtime
         {
@@ -5110,7 +5173,6 @@ pub fn record_hydration_ack_with_runtime<S: StateStore>(
                 rec.pid = Some(rpid);
                 rec.pid_start_time = fl_wire::identity::proc_start_time_ticks(rpid);
                 rec.runtime_leader_pid = leader_pid;
-                dirty = true;
             }
         }
         if let Some(cpid) = caller_pid.filter(|&p| p > 0)
@@ -5132,7 +5194,6 @@ pub fn record_hydration_ack_with_runtime<S: StateStore>(
                         && let Some(st) = fl_wire::identity::proc_start_time_ticks(rec_pid)
                     {
                         rec.pid_start_time = Some(st);
-                        dirty = true;
                     }
                 } else if fl_wire::identity::proc_alive_matching_start(rec_pid, rec.pid_start_time)
                     && fl_wire::identity::proc_is_shell_wrapper(rec_pid)
@@ -5143,20 +5204,20 @@ pub fn record_hydration_ack_with_runtime<S: StateStore>(
                     rec.runtime_leader_pid = Some(rec_pid);
                     rec.pid = Some(vendor_pid);
                     rec.pid_start_time = fl_wire::identity::proc_start_time_ticks(vendor_pid);
-                    dirty = true;
                 } else {
                     return Ok(false);
                 }
             }
             // Without an independently recorded runtime PID, the caller cannot establish it.
         }
-        if rec.hydration_generation.as_deref() == Some(g_caller)
-            && rec.hydration_status != HydrationStatus::Confirmed
-        {
+        let confirmed = rec.hydration_generation.as_deref() == Some(g_caller)
+            && rec.hydration_status != HydrationStatus::Confirmed;
+        if confirmed {
             rec.hydration_status = HydrationStatus::Confirmed;
-            dirty = true;
         }
-        if dirty {
+        if update_hosted_record
+            && (confirmed || (rec.pid, rec.pid_start_time, rec.runtime_leader_pid) != saved_pids)
+        {
             persist_hosted_session(store, &rec, &persona_lower)?;
         }
     }
@@ -5605,7 +5666,7 @@ pub(crate) fn prepare_registered_role_guidance<S: StateStore>(
 
 /// Catalog guidance for custom roles. Structural custom shadows may share a catalog slug,
 /// but must never inherit the builtin structural template or file.
-pub(crate) fn registered_role_prompt<S: StateStore + Catalog>(
+pub(crate) fn registered_role_prompt<S: StateStore + Catalog + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
     cwd: Option<&Path>,
@@ -5616,7 +5677,25 @@ pub(crate) fn registered_role_prompt<S: StateStore + Catalog>(
     registered_role_prompt_with_generation(store, env, cwd, display, project, role, None)
 }
 
-pub(crate) fn registered_role_prompt_with_generation<S: StateStore + Catalog>(
+fn finalize_launch_hydration(
+    mut guidance: crate::hydration::HydrationPrompt,
+    launch: Option<&mut LaunchSpec>,
+    warnings: &mut Vec<String>,
+) -> String {
+    use crate::hydration::ANCESTOR_BUDGET_WARNING;
+
+    if let Some(launch) = launch
+        && guidance.fit_launch_argv(&mut launch.argv, cfg!(windows))
+        && !warnings
+            .iter()
+            .any(|warning| warning == ANCESTOR_BUDGET_WARNING)
+    {
+        warnings.push(ANCESTOR_BUDGET_WARNING.into());
+    }
+    guidance.text
+}
+
+pub(crate) fn registered_role_prompt_with_generation<S: StateStore + Catalog + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
     cwd: Option<&Path>,
@@ -5626,9 +5705,7 @@ pub(crate) fn registered_role_prompt_with_generation<S: StateStore + Catalog>(
     generation: Option<&str>,
 ) -> Result<crate::hydration::HydrationPrompt, LifecycleError> {
     let guidance = prepare_registered_role_guidance(store, role)?;
-    // workspace_root also supplies legacy runtime cwd defaults. Preserve that hint
-    // for launching, but require workspace markers before using it for guidance.
-    let workspace = env.workspace_root.and_then(fl_core::find_workspace_root);
+    let workspace = env.hydration_workspace();
     let context = crate::hydration::Context::resolve(
         store,
         env.home_override,
@@ -5755,8 +5832,11 @@ fn check_registration<S: AgentRegistry>(
     store: &S,
     v: &ValidSpinUp,
     own: OwnAgent,
+    policy: AgentRegistrationPolicy,
 ) -> Result<Registration, LifecycleError> {
     let role = agent_role_from_label(&v.role);
+    let existing = store.agent_by_name(&v.persona)?;
+    policy.check_registration(&role, existing.is_some(), existing.as_ref())?;
     let project_key = validate_slug(&v.project)
         .map_err(|_| invalid_field("project", "must be a valid area slug"))?;
     // The persona's own record never counts against it, so a sitting Lead may be spun up (or
@@ -5776,7 +5856,7 @@ fn check_registration<S: AgentRegistry>(
     // An existing agent keeps its email and extra areas. Only a retired agent, or an active one
     // with the same project and role (a repeat spin-up), may be registered over: otherwise a
     // spin-up under a resident's persona would re-home or de-role that resident.
-    Ok(match store.agent_by_name(&v.persona)? {
+    Ok(match existing {
         None => Registration {
             email: None,
             extra_areas: Vec::new(),
@@ -5808,25 +5888,29 @@ fn register_spun_up_agent<S: AgentRegistry>(
     store: &S,
     v: &ValidSpinUp,
     by: &str,
+    policy: AgentRegistrationPolicy,
 ) -> Result<AgentRecord, LifecycleError> {
     let Registration {
         email,
         extra_areas,
         replace,
-    } = check_registration(store, v, OwnAgent::AsIs)?;
+    } = check_registration(store, v, OwnAgent::AsIs, policy)?;
     let project_key = validate_slug(&v.project)
         .map_err(|_| invalid_field("project", "must be a valid area slug"))?;
-    Ok(store.register_agent(RegisterAgentArgs {
-        display_name: capitalize(&v.persona),
-        email,
-        project: project_key,
-        role: agent_role_from_label(&v.role),
-        extra_areas,
-        create_area: true,
-        replace,
-        at: stamp::now(),
-        by: by.to_string(),
-    })?)
+    Ok(store.register_agent_with_policy(
+        RegisterAgentArgs {
+            display_name: capitalize(&v.persona),
+            email,
+            project: project_key,
+            role: agent_role_from_label(&v.role),
+            extra_areas,
+            create_area: true,
+            replace,
+            at: stamp::now(),
+            by: by.to_string(),
+        },
+        policy,
+    )?)
 }
 
 /// Longest a `tmux` call may run. Lifecycle calls run while the caller holds the store guard, so
@@ -6934,7 +7018,16 @@ fn remove_routes_locked(
         if !path.is_file() {
             continue;
         }
-        let mut table = RouteTable::load(Some(&path));
+        let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
+            continue;
+        };
+        let mut table = match RouteTable::load_for_write(Some(&path)) {
+            Ok(table) => table,
+            Err(error) => {
+                eprintln!("hub: cannot remove hosted routes: {error}");
+                continue;
+            }
+        };
         let before = table.entries.len();
         table.entries.retain(|key, entry| {
             let by_key = personas.iter().any(|p| key.eq_ignore_ascii_case(p.trim()));
@@ -6963,19 +7056,37 @@ fn remove_routes_locked(
 ///
 /// Directory a spin-up should start in when the request names none.
 ///
-/// A named config binding wins. Within the workspace, its top-level project umbrella is
-/// the runtime directory; outside it, the registered root is retained. Invalid or ambiguous
-/// bindings refuse launch. Without a binding, preserve catalog/directory fallback.
-fn resolve_project_cwd<S: Catalog>(
+/// A local named config binding takes precedence. A binding matching a linked physical
+/// project's registered root defaults to that exact directory. Flat and pathless projects
+/// keep the workspace umbrella and legacy fallbacks.
+fn resolve_project_cwd<S: AgentRegistry + Catalog>(
     store: &S,
     project: &str,
     workspace_root: Option<&Path>,
     home_override: Option<&Path>,
 ) -> Result<Option<String>, LifecycleError> {
+    let area = store.get_area(project)?;
+    resolve_project_cwd_for_area(store, project, area.as_ref(), workspace_root, home_override)
+}
+
+fn resolve_project_cwd_for_area<S: Catalog>(
+    store: &S,
+    project: &str,
+    area: Option<&AreaRecord>,
+    workspace_root: Option<&Path>,
+    home_override: Option<&Path>,
+) -> Result<Option<String>, LifecycleError> {
+    use crate::hydration::{anchored_registered_dir, same_registered_path};
     use crate::project_init::{
         binding_config_entries, read_config, resolve_bound_project, user_config_path,
     };
 
+    let linked_path = area
+        .filter(|area| area.parent.is_some())
+        .and_then(|area| area.path.as_deref())
+        .map(Path::new);
+    let unavailable =
+        || LifecycleError::Invalid(format!("registered project root unavailable for {project}"));
     if let Some(config) = user_config_path(home_override) {
         let entries = read_config(&config)
             .and_then(|doc| binding_config_entries(&doc, &config))
@@ -6988,7 +7099,27 @@ fn resolve_project_cwd<S: Catalog>(
         if let Some((root, exact)) =
             resolve_bound_project(&entries, project).map_err(LifecycleError::Invalid)?
         {
-            let cwd = if exact {
+            let mut bindings = entries.iter().filter(|entry| {
+                entry
+                    .slug()
+                    .is_some_and(|slug| slug.eq_ignore_ascii_case(project))
+            });
+            let linked_exact = if let Some(path) = linked_path {
+                let matches_registered = anchored_registered_dir(path).as_ref() == Some(&root);
+                // A policy chooses the launch directory within a valid binding. A
+                // same-path config entry cannot vouch for a redirected registry root.
+                if !matches_registered
+                    && bindings
+                        .clone()
+                        .any(|entry| same_registered_path(Path::new(&entry.root), path))
+                {
+                    return Err(unavailable());
+                }
+                matches_registered && bindings.all(|entry| entry.cwd.is_none())
+            } else {
+                false
+            };
+            let cwd = if exact || linked_exact {
                 root
             } else {
                 workspace_root
@@ -7001,6 +7132,13 @@ fn resolve_project_cwd<S: Catalog>(
             };
             return Ok(Some(cwd.display().to_string()));
         }
+    }
+    // Linked roots can be imported from another replica. Require a local binding so both
+    // launch and hydration use the project it names, even if a decoy shares the slug.
+    if linked_path.is_some() {
+        return Err(LifecycleError::Invalid(format!(
+            "linked project `{project}` has no local project binding"
+        )));
     }
     if let Ok(projects) = store.list_projects() {
         for item in projects {
@@ -7031,6 +7169,39 @@ fn resolve_project_cwd<S: Catalog>(
         }
     }
     Ok(None)
+}
+
+fn resolve_spin_up_cwd<S: AgentRegistry + Catalog>(
+    store: &S,
+    project: &str,
+    env: &LifecycleEnv<'_>,
+) -> Result<Option<String>, LifecycleError> {
+    let area = store.get_area(project)?;
+    let virtual_scope = area.as_ref().is_none_or(AreaRecord::is_virtual);
+    let resolve = |workspace_root: Option<&Path>| {
+        resolve_project_cwd_for_area(
+            store,
+            project,
+            area.as_ref(),
+            workspace_root,
+            env.home_override,
+        )
+        .map(|cwd| {
+            cwd.or_else(|| {
+                workspace_root
+                    .filter(|root| virtual_scope && root.is_dir())
+                    .map(|root| root.to_string_lossy().into_owned())
+            })
+        })
+    };
+    if virtual_scope
+        && let Some(root) = env.spin_up_scope_root
+        && Some(root) != env.workspace_root
+        && let Some(cwd) = resolve(Some(root))?
+    {
+        return Ok(Some(cwd));
+    }
+    resolve(env.workspace_root)
 }
 
 type HostedSessionLockKey = (Option<PathBuf>, Option<PathBuf>, String);
@@ -7153,6 +7324,11 @@ fn with_background_lifecycle_fence<T>(
     }
 }
 
+// Hub launch writers take the persona fence before opening the store.
+// Canonical authority is a try-lock, including against a CLI lifecycle writer.
+type LaunchAuthority<S> = Option<fn(&S) -> Result<RegistryAuthorityGuard, LifecycleError>>;
+type LaunchStoreReopen<'a, G> = &'a dyn Fn(&RegistryAuthorityGuard) -> Result<G, LifecycleError>;
+
 fn reload_background_session<S: StateStore>(
     store: &S,
     env: &LifecycleEnv<'_>,
@@ -7246,15 +7422,6 @@ where
     F: FnMut() -> Result<G, LifecycleError>,
 {
     let store: &S = &store_guard;
-    let current_request;
-    let req = if let Some(workspace) = env.workspace_root {
-        current_request =
-            req.clone()
-                .with_default_cwd_for_home(store, workspace, env.home_override);
-        &current_request
-    } else {
-        req
-    };
     let mut v = req.validate_with_permission(env)?;
     let recast_assignment = current_recast_assignment(store, &v.persona)?;
     let recast_staged_in_store = recast_assignment.is_some();
@@ -7276,7 +7443,7 @@ where
         .map_err(LifecycleError::Invalid)?;
     }
     if v.cwd.is_none() {
-        v.cwd = resolve_project_cwd(store, &v.project, env.workspace_root, env.home_override)?;
+        v.cwd = resolve_spin_up_cwd(store, &v.project, env)?;
     }
     // Before any side effect: an API vendor whose key is missing would register an agent that
     // can never run.
@@ -7300,6 +7467,15 @@ where
         previous.as_ref(),
         OwnerGate::SpinUp,
     )?;
+    let policy = caller.registry_policy();
+    if matches!(policy, AgentRegistrationPolicy::MemberOnly) {
+        let existing = store.agent_by_name(&v.persona)?;
+        policy.check_registration(
+            &agent_role_from_label(&v.role),
+            existing.is_some(),
+            existing.as_ref(),
+        )?;
+    }
     let mut respawn_state = HostedRespawnState::default();
     if let Some(record) = &previous {
         respawn_state = load_hosted_respawn_state_policy(store, &record.session_id, true)?;
@@ -7307,7 +7483,7 @@ where
     let config_home = prepare_vendor_launch(env, &v.vendor, v.hosted, &mut v.cwd)?;
     let auth_target = launch_auth_target(env, &v.vendor, config_home.as_deref(), v.cwd.as_deref());
     if let (LaunchAuth::Observe, Some(target)) = (&launch_auth, auth_target.as_ref()) {
-        check_registration(store, &v, OwnAgent::AsIs)?;
+        check_registration(store, &v, OwnAgent::AsIs, policy)?;
         drop(store_guard);
         let issue = target.probe(env);
         return spin_up_fenced(
@@ -7388,7 +7564,7 @@ where
             .clone()
             .unwrap_or_else(next_hydration_generation),
     };
-    let guidance = registered_role_prompt_with_generation(
+    let mut guidance = registered_role_prompt_with_generation(
         store,
         env,
         v.cwd.as_deref().map(Path::new),
@@ -7400,8 +7576,7 @@ where
     if env.log_hydration_warnings {
         crate::hydration::log_warnings(&v.persona, &session_id, &guidance.warnings);
     }
-    warnings.extend(guidance.warnings);
-    let mut prompt = guidance.text;
+    warnings.append(&mut guidance.warnings);
 
     let mut is_claude_resume = false;
     let (mut vendor_session_id, mut launch) = match resume_decision.take() {
@@ -7439,7 +7614,7 @@ where
                 v.model.as_deref(),
                 v.thinking_level.as_deref(),
                 &v.permission,
-                &prompt,
+                &guidance.text,
                 v.cwd.as_deref(),
                 fresh_sid.as_deref(),
                 Some(&hydration_generation),
@@ -7457,7 +7632,7 @@ where
                     v.model.as_deref(),
                     v.thinking_level.as_deref(),
                     &v.permission,
-                    &prompt,
+                    &guidance.text,
                     v.cwd.as_deref(),
                     sid.as_deref(),
                     Some(&hydration_generation),
@@ -7468,11 +7643,12 @@ where
             (sid, spec)
         }
     };
+    let mut prompt = finalize_launch_hydration(guidance, launch.as_mut(), &mut warnings);
     pin_launch_config(
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
     );
-    register_spun_up_agent(store, &v, by)?;
+    register_spun_up_agent(store, &v, by, policy)?;
 
     let now = now_ms();
     let mut record = HostedSessionRecord {
@@ -7712,7 +7888,6 @@ where
                 &agent_role_from_label(&v.role),
                 Some(&hydration_generation),
             )?;
-            prompt = fresh_guidance.text;
             launch = launch_spec_for_with_session(
                 env,
                 &v.vendor,
@@ -7720,11 +7895,12 @@ where
                 v.model.as_deref(),
                 v.thinking_level.as_deref(),
                 &v.permission,
-                &prompt,
+                &fresh_guidance.text,
                 v.cwd.as_deref(),
                 vendor_session_id.as_deref(),
                 Some(&hydration_generation),
             )?;
+            prompt = finalize_launch_hydration(fresh_guidance, launch.as_mut(), &mut warnings);
             pin_launch_config(
                 &mut launch,
                 config_home.as_ref().map(|config| config.home.as_path()),
@@ -8116,14 +8292,14 @@ fn has_live_route(env: &LifecycleEnv<'_>, target: &SessionTarget) -> bool {
     .is_some()
 }
 
-/// Whether a decommissioned hosted record may be treated as absent: only for the Owner, and
-/// only when the persona has a live route (issue #485). A Peer keeps the 403/409 it had.
+/// A caller with local runtime management can treat a decommissioned record as absent
+/// when the persona has a live route (issue #485).
 fn may_adopt_over_decommissioned(
     env: &LifecycleEnv<'_>,
     target: &SessionTarget,
     caller: Caller,
 ) -> bool {
-    caller == Caller::Owner
+    caller.can_manage_local_runtime()
         && target.hosted.as_ref().is_some_and(is_decommissioned)
         && has_live_route(env, target)
 }
@@ -8179,13 +8355,7 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     // gate runs before the decommissioned 409 below. A Peer is refused with 403 when the agent
     // is Active and unmanaged (no record, or only a stale decommissioned one), which reveals
     // nothing; the 409 is reached only by the Owner, or by a Peer when no Active agent exists.
-    require_owner_for_unmanaged(
-        store,
-        caller,
-        &target.persona,
-        target.hosted.as_ref(),
-        OwnerGate::Decommission,
-    )?;
+    authorize_teardown(store, env, target, caller)?;
     // A decommissioned record is history: for the Owner, a persona that is live again via a
     // route outside fl-host is adopted as a new hosted record, as when no record exists
     // (issue #485). The 409 stays when there is no live route.
@@ -8242,14 +8412,61 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     })
 }
 
-/// Who asks for a spin-up or teardown. A session with no live hosted record is adopted by a
-/// teardown, which retires whatever agent its id names, and an Active agent with no live hosted
-/// record is adopted by a spin-up, so only the owner may adopt one
-/// (see `require_owner_for_unmanaged`).
+/// Which authority the entry point has established for a lifecycle operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
+    /// The Hub authenticated Owner authority.
     Owner,
     Peer,
+    /// A direct local operation can manage runtime state and write member assignments.
+    Local,
+}
+
+impl Caller {
+    pub(crate) fn registry_policy(self) -> AgentRegistrationPolicy {
+        match self {
+            Self::Owner => AgentRegistrationPolicy::Trusted,
+            Self::Peer | Self::Local => AgentRegistrationPolicy::MemberOnly,
+        }
+    }
+
+    fn can_manage_local_runtime(self) -> bool {
+        matches!(self, Self::Owner | Self::Local)
+    }
+}
+
+pub use fl_store::registry_authority::RegistryAuthorityGuard;
+
+impl From<fl_store::registry_authority::RegistryAuthorityError> for LifecycleError {
+    fn from(error: fl_store::registry_authority::RegistryAuthorityError) -> Self {
+        use fl_store::registry_authority::RegistryAuthorityError;
+        match error {
+            RegistryAuthorityError::IdentityChanged | RegistryAuthorityError::Busy => {
+                Self::Conflict(error.to_string())
+            }
+            RegistryAuthorityError::Store(error) => error.into(),
+            RegistryAuthorityError::Lock(_) => Self::Store(error.to_string()),
+        }
+    }
+}
+
+/// Guard a lifecycle operation and the state it uses to authorize effects. An Owner operation
+/// can update supervising assignments and therefore takes exclusive ownership.
+pub fn protect_registry_assignments(
+    store: &fl_store::AnyStore,
+    caller: Caller,
+) -> Result<RegistryAuthorityGuard, LifecycleError> {
+    Ok(RegistryAuthorityGuard::acquire(
+        store,
+        caller == Caller::Owner,
+    )?)
+}
+
+/// Serialize launch generation changes against hosted hooks and route publication.
+pub fn protect_hosted_launch(
+    store: &fl_store::AnyStore,
+) -> Result<RegistryAuthorityGuard, LifecycleError> {
+    Ok(RegistryAuthorityGuard::acquire(store, true)?)
 }
 
 fn is_decommissioned(record: &HostedSessionRecord) -> bool {
@@ -8288,7 +8505,7 @@ fn require_owner_for_unmanaged<S: AgentRegistry>(
     hosted: Option<&HostedSessionRecord>,
     gate: OwnerGate,
 ) -> Result<(), LifecycleError> {
-    if caller == Caller::Owner || hosted.is_some_and(is_live_hosted) {
+    if caller.can_manage_local_runtime() || hosted.is_some_and(is_live_hosted) {
         return Ok(());
     }
     let active = store
@@ -8383,7 +8600,16 @@ fn purge_cross_vendor_routes<S: StateStore>(
             if !path.is_file() {
                 continue;
             }
-            let mut table = RouteTable::load(Some(&path));
+            let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
+                continue;
+            };
+            let mut table = match RouteTable::load_for_write(Some(&path)) {
+                Ok(table) => table,
+                Err(error) => {
+                    eprintln!("hub: cannot prune old hosted routes: {error}");
+                    continue;
+                }
+            };
             let Some(key) = table
                 .entries
                 .keys()
@@ -8884,9 +9110,24 @@ pub fn reconcile_dead_hosted_sessions<S: StateStore>(
 
 pub fn reconcile_dead_hosted_sessions_with_store<S, G, F>(
     store_guard: G,
+    reopen_store: F,
+    env: &LifecycleEnv<'_>,
+    by: &str,
+) -> Result<(), LifecycleError>
+where
+    S: StateStore,
+    G: std::ops::Deref<Target = S>,
+    F: FnMut() -> Result<G, LifecycleError>,
+{
+    reconcile_dead_hosted_sessions_with_launch_guard(store_guard, reopen_store, env, by, None)
+}
+
+fn reconcile_dead_hosted_sessions_with_launch_guard<S, G, F>(
+    store_guard: G,
     mut reopen_store: F,
     env: &LifecycleEnv<'_>,
     by: &str,
+    launch_guard: LaunchAuthority<S>,
 ) -> Result<(), LifecycleError>
 where
     S: StateStore,
@@ -8898,6 +9139,7 @@ where
     for candidate in records {
         with_background_lifecycle_fence(env, &candidate, "dead-reconcile", |env| {
             let guard = reopen_store()?;
+            let _launch = launch_guard.map(|protect| protect(&*guard)).transpose()?;
             let Some(record) = reload_background_session(&*guard, env, &candidate.session_id)?
             else {
                 return Ok(());
@@ -8913,11 +9155,12 @@ pub fn reconcile_dead_hosted_sessions_in_hub(
     by: &str,
 ) -> Result<(), LifecycleError> {
     let guard = state.try_open_lifecycle_store()?;
-    reconcile_dead_hosted_sessions_with_store(
+    reconcile_dead_hosted_sessions_with_launch_guard(
         guard,
         || state.open_store().map_err(LifecycleError::from),
         &crate::api::lifecycle_env(state),
         by,
+        Some(protect_hosted_launch),
     )
 }
 
@@ -9143,7 +9386,26 @@ fn vendor_route_live_for_record(
 /// The gate `teardown_session` runs before its first effect. A caller that wants to act on a
 /// teardown's behalf (such as archiving the session's artifacts) asks this first, so a refused
 /// teardown never causes a side effect and the decision stays in one place.
-pub fn authorize_teardown<S: AgentRegistry>(
+pub(crate) fn authorize_teardown<S: AgentRegistry + StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    target: &SessionTarget,
+    caller: Caller,
+) -> Result<(), LifecycleError> {
+    authorize_unmanaged_teardown(store, target, caller)?;
+    let policy = caller.registry_policy();
+    if matches!(policy, AgentRegistrationPolicy::MemberOnly)
+        && let Some(agent) = store.agent_by_name(&target.persona)?
+        && agent.status == AgentStatus::Active
+        && let Err(denied) = policy.check_retirement(&agent)
+        && !preflight_teardown_runtime(store, env, target, caller)?.persona_still_running
+    {
+        return Err(denied.into());
+    }
+    Ok(())
+}
+
+fn authorize_unmanaged_teardown<S: AgentRegistry>(
     store: &S,
     target: &SessionTarget,
     caller: Caller,
@@ -9219,7 +9481,7 @@ fn preflight_teardown_runtime<S: AgentRegistry + StateStore>(
                 env.runtime
                     .preflight_stop(env.runtime.unit(target), &runtime_owner_id, true)?;
             }
-        } else if caller == Caller::Owner
+        } else if caller.can_manage_local_runtime()
             && !persona_still_running
             && vendor_has_runtime(&record.vendor)
         {
@@ -9301,7 +9563,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     caller: Caller,
     mut cleanup_queue: impl FnMut(TeardownQueueCleanup<'_>),
 ) -> Result<DecommissionResponse, LifecycleError> {
-    authorize_teardown(store, target, caller)?;
+    authorize_unmanaged_teardown(store, target, caller)?;
     let TeardownRuntimePlan {
         mut record,
         same_vendor_siblings,
@@ -9310,7 +9572,14 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
         shared_runtime,
         persona_still_running,
     } = preflight_teardown_runtime(store, env, target, caller)?;
+    let policy = caller.registry_policy();
     let agent = store.agent_by_name(&target.persona)?;
+    let agent_to_retire = agent
+        .as_ref()
+        .filter(|agent| agent.status == AgentStatus::Active && !persona_still_running);
+    if let Some(agent) = agent_to_retire {
+        policy.check_retirement(agent)?;
+    }
     if shared_runtime {
         // The runtime stays up for the other sessions, so ownership of it moves to them: the
         // last one torn down then stops it.
@@ -9399,7 +9668,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
             None => false,
         }
     } else if env.spawn_runtime
-        && caller == Caller::Owner
+        && caller.can_manage_local_runtime()
         && !shared_runtime
         && !persona_still_running
         && record.tmux_target.is_none()
@@ -9420,7 +9689,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
         // A stale flag is not proof that the native unit is foreign. Require ownership
         // of the recorded target before using the owner cleanup path; this also keeps
         // legacy tmux's unmarked owner-adoption behavior out of this branch.
-        let stopped = caller == Caller::Owner
+        let stopped = caller.can_manage_local_runtime()
             && !shared_runtime
             && !persona_still_running
             && env.runtime.owns(&target, &runtime_owner_id)
@@ -9433,11 +9702,8 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     // Its routes are gone and its runtime may be: the next discovery must scan the host again.
     crate::discovery::invalidate_route_discovery_cache();
 
-    if let Some(agent) = agent
-        && agent.status == AgentStatus::Active
-        && !persona_still_running
-    {
-        store.retire_agent(&agent.id, stamp::now(), by)?;
+    if let Some(agent) = agent_to_retire {
+        store.retire_agent_with_policy(&agent.id, stamp::now(), by, policy)?;
     }
 
     let updated_ms = now_ms();
@@ -9580,7 +9846,7 @@ fn require_restartable_cli_record(record: &HostedSessionRecord) -> Result<(), Li
 }
 
 fn require_manual_restart_authority(caller: Caller, by: &str) -> Result<(), LifecycleError> {
-    if caller != Caller::Owner || by.trim() == AUTO_RESPAWN_ACTOR {
+    if !caller.can_manage_local_runtime() || by.trim() == AUTO_RESPAWN_ACTOR {
         return Err(LifecycleError::Forbidden(
             "saved-record restart requires Owner authority and a manual audit actor".into(),
         ));
@@ -9973,7 +10239,7 @@ where
             .unwrap_or_else(next_hydration_generation),
     };
     let display = capitalize(&record.persona);
-    let guidance = registered_role_prompt_with_generation(
+    let mut guidance = registered_role_prompt_with_generation(
         store,
         env,
         record.cwd.as_deref().map(Path::new),
@@ -9985,8 +10251,7 @@ where
     if env.log_hydration_warnings {
         crate::hydration::log_warnings(&record.persona, &record.session_id, &guidance.warnings);
     }
-    warnings.extend(guidance.warnings);
-    let mut prompt = guidance.text;
+    warnings.append(&mut guidance.warnings);
 
     let mut is_claude_resume = false;
     let mut launch = match resume_decision.take() {
@@ -10025,7 +10290,7 @@ where
                 record.model.as_deref(),
                 record.thinking_level.as_deref(),
                 &record.launch_permission(),
-                &prompt,
+                &guidance.text,
                 record.cwd.as_deref(),
                 record.vendor_session_id.as_deref(),
                 Some(&hydration_generation),
@@ -10052,7 +10317,7 @@ where
                     record.model.as_deref(),
                     record.thinking_level.as_deref(),
                     &record.launch_permission(),
-                    &prompt,
+                    &guidance.text,
                     record.cwd.as_deref(),
                     record.vendor_session_id.as_deref(),
                     Some(&hydration_generation),
@@ -10062,6 +10327,7 @@ where
             }
         }
     };
+    let mut prompt = finalize_launch_hydration(guidance, launch.as_mut(), &mut warnings);
     pin_launch_config(
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
@@ -10269,7 +10535,6 @@ where
                 &agent_role_from_label(&record.role),
                 Some(&hydration_generation),
             )?;
-            prompt = fresh_guidance.text;
             launch = launch_spec_for_with_session(
                 env,
                 &record.vendor,
@@ -10277,11 +10542,12 @@ where
                 record.model.as_deref(),
                 record.thinking_level.as_deref(),
                 &record.launch_permission(),
-                &prompt,
+                &fresh_guidance.text,
                 record.cwd.as_deref(),
                 record.vendor_session_id.as_deref(),
                 Some(&hydration_generation),
             )?;
+            prompt = finalize_launch_hydration(fresh_guidance, launch.as_mut(), &mut warnings);
             pin_launch_config(
                 &mut launch,
                 config_home.as_ref().map(|config| config.home.as_path()),
@@ -10747,20 +11013,37 @@ where
 
 pub fn reconcile_and_respawn_hosted_sessions_with_store<S, G, F>(
     store_guard: G,
-    mut reopen_store: F,
+    reopen_store: F,
     env: &LifecycleEnv<'_>,
-    mut on_event: impl FnMut(&str, serde_json::Value),
+    on_event: impl FnMut(&str, serde_json::Value),
 ) -> Result<Vec<RestartResponse>, LifecycleError>
 where
     S: StateStore + AgentRegistry + Catalog + MessageStore,
     G: std::ops::Deref<Target = S>,
     F: FnMut() -> Result<G, LifecycleError>,
 {
-    reconcile_dead_hosted_sessions_with_store(
+    reconcile_and_respawn_with_launch_guard(store_guard, reopen_store, env, on_event, None, None)
+}
+
+fn reconcile_and_respawn_with_launch_guard<S, G, F>(
+    store_guard: G,
+    mut reopen_store: F,
+    env: &LifecycleEnv<'_>,
+    mut on_event: impl FnMut(&str, serde_json::Value),
+    launch_guard: LaunchAuthority<S>,
+    bound_reopen: Option<LaunchStoreReopen<'_, G>>,
+) -> Result<Vec<RestartResponse>, LifecycleError>
+where
+    S: StateStore + AgentRegistry + Catalog + MessageStore,
+    G: std::ops::Deref<Target = S>,
+    F: FnMut() -> Result<G, LifecycleError>,
+{
+    reconcile_dead_hosted_sessions_with_launch_guard(
         store_guard,
         &mut reopen_store,
         env,
         AUTO_RESPAWN_ACTOR,
+        launch_guard,
     )?;
     if !env.spawn_runtime {
         return Ok(Vec::new());
@@ -10773,6 +11056,7 @@ where
     for record in candidates {
         with_background_lifecycle_fence(env, &record, "auto-respawn", |env| {
             let guard = reopen_store()?;
+            let launch = launch_guard.map(|protect| protect(&*guard)).transpose()?;
             let Some(mut fresh) = reload_background_session(&*guard, env, &record.session_id)?
             else {
                 return Ok(());
@@ -10903,10 +11187,15 @@ where
             ) {
                 return Ok(());
             }
-            // Nested restart borrows this proof through launch, store reopen and final effects.
+            // The nested restart may release its store for startup. Reopen
+            // the registry bound by this launch's guard.
+            let mut reopen = || match (launch.as_ref(), bound_reopen) {
+                (Some(authority), Some(open)) => open(authority),
+                _ => reopen_store(),
+            };
             match restart_hosted_session_with_store(
                 guard,
-                &mut reopen_store,
+                &mut reopen,
                 env,
                 &record.session_id,
                 AUTO_RESPAWN_ACTOR,
@@ -10940,7 +11229,7 @@ where
                             bounded_prerequisite_detail(&detail)
                         );
                     }
-                    if let Ok(guard) = reopen_store()
+                    if let Ok(guard) = reopen()
                         && let Ok(Some(current)) =
                             reload_background_session(&*guard, env, &record.session_id)
                         && current.stop_reason.as_deref()
@@ -10972,7 +11261,7 @@ pub fn reconcile_and_respawn_hosted_sessions_in_hub(
 ) -> Result<Vec<RestartResponse>, LifecycleError> {
     let store_guard = state.try_open_lifecycle_store()?;
     let env = crate::api::lifecycle_env(state);
-    reconcile_and_respawn_hosted_sessions_with_store(
+    reconcile_and_respawn_with_launch_guard(
         store_guard,
         || {
             state
@@ -10983,6 +11272,8 @@ pub fn reconcile_and_respawn_hosted_sessions_in_hub(
         |event, payload| {
             state.broadcast("sessions", event, payload);
         },
+        Some(protect_hosted_launch),
+        Some(&|authority| state.reopen_registry_store(authority)),
     )
 }
 
@@ -11044,8 +11335,22 @@ pub fn reconcile_running_session_pids_with_store<S: StateStore>(
 
 pub fn reconcile_running_session_pids_with_reopen<S, G, F>(
     store_guard: G,
+    reopen_store: F,
+    env: &LifecycleEnv<'_>,
+) -> Result<usize, LifecycleError>
+where
+    S: StateStore,
+    G: std::ops::Deref<Target = S>,
+    F: FnMut() -> Result<G, LifecycleError>,
+{
+    reconcile_running_session_pids_with_launch_guard(store_guard, reopen_store, env, None)
+}
+
+fn reconcile_running_session_pids_with_launch_guard<S, G, F>(
+    store_guard: G,
     mut reopen_store: F,
     env: &LifecycleEnv<'_>,
+    launch_guard: LaunchAuthority<S>,
 ) -> Result<usize, LifecycleError>
 where
     S: StateStore,
@@ -11058,6 +11363,7 @@ where
     for candidate in records {
         updated += with_background_lifecycle_fence(env, &candidate, "pid-reconcile", |env| {
             let guard = reopen_store()?;
+            let _launch = launch_guard.map(|protect| protect(&*guard)).transpose()?;
             let Some(record) = reload_background_session(&*guard, env, &candidate.session_id)?
             else {
                 return Ok(0);
@@ -11103,10 +11409,11 @@ pub fn reconcile_running_session_pids_in_hub(
     state: &crate::HubState,
 ) -> Result<usize, LifecycleError> {
     let guard = state.try_open_lifecycle_store()?;
-    reconcile_running_session_pids_with_reopen(
+    reconcile_running_session_pids_with_launch_guard(
         guard,
         || state.open_store().map_err(LifecycleError::from),
         &crate::api::lifecycle_env(state),
+        Some(protect_hosted_launch),
     )
 }
 
@@ -11461,7 +11768,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     caller: Caller,
 ) -> Result<RemodelPlan, LifecycleError> {
     let mode = RemodelMode::parse(req.mode.as_deref())?;
-    authorize_teardown(store, target, caller)?;
+    authorize_teardown(store, env, target, caller)?;
     // Same adoption as Prepare (issue #485): a decommissioned record with a live route is
     // treated as no record for the Owner; without a live route the 409 stays.
     let adopted;
@@ -11569,7 +11876,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     check_api_key(env, &to.vendor)?;
     check_slug_free(store, &format!("{}:{}", to.vendor, to.persona))?;
     check_runtime_cwd(&to)?;
-    check_registration(store, &to, OwnAgent::Retiring)?;
+    check_registration(store, &to, OwnAgent::Retiring, caller.registry_policy())?;
     // The restore puts back what was there: a session with no record was not hosted, and a
     // restore must not turn it into a managed one.
     let restore = if lookup_vendor(&from_vendor).is_some() {
@@ -11605,7 +11912,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     };
     // With no restore, a failed spin-up leaves the persona down; only the Owner may take that
     // risk (the remodel then warns that no restore is possible).
-    if restore.is_none() && caller != Caller::Owner {
+    if restore.is_none() && !caller.can_manage_local_runtime() {
         return Err(LifecycleError::Conflict(format!(
             "`{}` runs on vendor `{from_vendor}`, which spin-up cannot start, so a failed remodel \
              could not be restored; only Owner authority may remodel it",
@@ -12083,8 +12390,8 @@ fn remodel_fenced<S: AgentRegistry + StateStore + Catalog + MessageStore>(
     }
 
     // The persona may now be down and retired: put the old session back. The restore spins up
-    // exactly what the caller was allowed to tear down, nothing the request chose, so it runs
-    // with Owner authority: a half-registered new session must not lock its own restore out.
+    // the old session. Allow recovery of its runtime if the new session registered without
+    // persisting a hosted record. The original caller's registry policy still applies.
     // The key check is skipped (see [`RestoreKeys`]): the restore must not fail on a key that
     // vanished since the session first ran, which would leave the persona down for nothing.
     let restore_env = LifecycleEnv {
@@ -12097,7 +12404,10 @@ fn remodel_fenced<S: AgentRegistry + StateStore + Catalog + MessageStore>(
             &restore_env,
             restore,
             by,
-            Caller::Owner,
+            match caller {
+                Caller::Owner => Caller::Owner,
+                Caller::Local | Caller::Peer => Caller::Local,
+            },
             LaunchAuth::Skip,
         )
         .and_then(|out| require_runtime(env, out))
@@ -12763,6 +13073,8 @@ mod tests {
             runtime: &TmuxRuntime,
             key_probe: &ProvisionedKeys,
             workspace_root: None,
+            spin_up_scope_root: None,
+            hydration_start: None,
             log_hydration_warnings: true,
             lifecycle_fence: None,
             blocker_evidence: None,
@@ -13233,10 +13545,16 @@ mod tests {
     fn recast_startup_and_restart_use_current_registration_over_stale_hosted_assignment() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
+        let child = home.path().join("Kaggle/Competition");
+        std::fs::create_dir_all(&child).unwrap();
+        let child = child.canonicalize().unwrap();
+        register_linked_project(&store, &child);
+        write_project_bindings(home.path(), std::slice::from_ref(&child));
         let runtime = FakeRuntime::default();
         let mut test_env = env(&home);
         test_env.runtime = &runtime;
         test_env.spawn_runtime = true;
+        test_env.workspace_root = Some(home.path());
         spin_up(
             &store,
             &test_env,
@@ -13253,7 +13571,7 @@ mod tests {
             RegisterAgentArgs {
                 display_name: old.display_name.clone(),
                 email: Some(old.email.clone()),
-                project: "sonora".into(),
+                project: "audio-suite".into(),
                 role: target_role.clone(),
                 extra_areas: vec![],
                 create_area: true,
@@ -13264,21 +13582,24 @@ mod tests {
         )
         .unwrap();
         let restarted = restart_hosted_session(&store, &test_env, "claude:ada", "owner").unwrap();
-        assert_eq!(restarted.record.project, "sonora");
+        assert_eq!(restarted.record.project, "audio-suite");
         assert!(
             restarted
                 .prompt
                 .contains("--role custom:council-chair --replace")
         );
-        let spun = spin_up(
-            &store,
-            &test_env,
-            &req("ada", "assistant", "claude"),
-            "owner",
-            Caller::Owner,
-        )
-        .unwrap();
-        assert!(spun.prompt.unwrap().contains("--project sonora"));
+        let explicit = home.path().join("explicit");
+        std::fs::create_dir(&explicit).unwrap();
+        for cwd in [None, explicit.to_str()] {
+            let mut request = req("ada", "assistant", "claude");
+            request.cwd = cwd.map(str::to_owned);
+            let spun = spin_up(&store, &test_env, &request, "owner", Caller::Owner).unwrap();
+            assert!(spun.prompt.unwrap().contains("--project audio-suite"));
+            let record = find_hosted_session(&store, &[&spun.session_id])
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.cwd.as_deref(), cwd.or(child.to_str()));
+        }
         assert_eq!(
             store.agent_by_name("ada").unwrap().unwrap().role,
             target_role
@@ -13483,6 +13804,58 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("Missing guidance")
+            );
+        }
+    }
+
+    #[test]
+    fn hydration_launch_and_fresh_restart_dispatch_ancestor_paths() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let directory = root.join(".agents/projects/kaggle");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::create_dir_all(root.join("Notes")).unwrap();
+        let file = directory.join("WORKFLOW.md");
+        std::fs::write(&file, "private parent text").unwrap();
+        let parent = AreaRecord::new("kaggle", None, "portfolio", stamp::now(), "owner").unwrap();
+        store.upsert_area(parent).unwrap();
+        let mut child =
+            AreaRecord::new("ferroloop", None, "child project", stamp::now(), "owner").unwrap();
+        child.parent = Some("kaggle".into());
+        store.upsert_area(child).unwrap();
+
+        let runtime = FakeRuntime::default();
+        let mut test_env = env(&home);
+        test_env.workspace_root = Some(&root);
+        test_env.runtime = &runtime;
+        test_env.spawn_runtime = true;
+        let started = spin_up(
+            &store,
+            &test_env,
+            &req("ada", "assistant", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        runtime.clear();
+        let restarted =
+            restart_hosted_session(&store, &test_env, &started.session_id, "owner").unwrap();
+        let read = format!("Read `{}`.", file.display());
+        for prompt in [started.prompt.unwrap(), restarted.prompt] {
+            assert!(prompt.contains(&read), "{prompt}");
+            assert!(!prompt.contains("private parent text"));
+        }
+        let launches = runtime.launches.borrow();
+        assert_eq!(launches.len(), 2);
+        for (_, launch) in launches.iter() {
+            assert!(
+                launch
+                    .as_ref()
+                    .unwrap()
+                    .argv
+                    .iter()
+                    .any(|arg| arg.contains(&read))
             );
         }
     }
@@ -14277,6 +14650,69 @@ mod tests {
     }
 
     #[test]
+    fn background_launch_reconcilers_defer_to_shared_workspace_proof() {
+        let home = TempDir::new().unwrap();
+        let store = fl_store::open_store(&home.path().join("fl.fls")).unwrap();
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+        let record = hosted_record("claude", "ada", STATUS_RUNNING, true);
+        persist_hosted_session(&store, &record, "fixture").unwrap();
+        let before = get_hosted_session_by_id(&store, &record.session_id).unwrap();
+        fake.live.borrow_mut().insert("Ada".into());
+        fake.set_unit_pid("Ada", std::process::id());
+
+        let proof = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+        let authority = Some(protect_hosted_launch as fn(&_) -> _);
+        reconcile_dead_hosted_sessions_with_launch_guard(
+            &store,
+            || Ok(&store),
+            &env,
+            "fixture",
+            authority,
+        )
+        .unwrap();
+        let updated = reconcile_running_session_pids_with_launch_guard(
+            &store,
+            || Ok(&store),
+            &env,
+            authority,
+        )
+        .unwrap();
+        assert_eq!(updated, 0);
+        assert!(fake.presence_calls.borrow().is_empty());
+        assert_eq!(
+            get_hosted_session_by_id(&store, &record.session_id).unwrap(),
+            before
+        );
+
+        drop(proof);
+        reconcile_dead_hosted_sessions_with_launch_guard(
+            &store,
+            || Ok(&store),
+            &env,
+            "fixture",
+            authority,
+        )
+        .unwrap();
+        assert!(!fake.presence_calls.borrow().is_empty());
+        let updated = reconcile_running_session_pids_with_launch_guard(
+            &store,
+            || Ok(&store),
+            &env,
+            authority,
+        )
+        .unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(
+            get_hosted_session_by_id(&store, &record.session_id)
+                .unwrap()
+                .unwrap()
+                .pid,
+            Some(std::process::id())
+        );
+    }
+
+    #[test]
     fn background_borrowed_sweep_never_acquires_an_uncovered_persona() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
@@ -14317,11 +14753,19 @@ mod tests {
     }
 
     #[test]
-    fn background_auto_keeps_file_ownership_through_survival_reopen_and_event() {
+    fn background_auto_keeps_file_and_registry_ownership_through_survival_reopen_and_event() {
+        use std::os::unix::fs::symlink;
+
         let _reset = RecoveryFixtureReset;
         let home = TempDir::new().unwrap();
+        let store_path = home.path().join("fixture.fls");
+        let launch_store = home.path().join("launch.fls");
+        let other_store = home.path().join("other.fls");
+        drop(fl_store::open_store(&launch_store).unwrap());
+        drop(fl_store::open_store(&other_store).unwrap());
+        symlink(&launch_store, &store_path).unwrap();
         let hub = std::sync::Arc::new(crate::HubState::new(crate::HubServerConfig {
-            store_path: home.path().join("fixture.fls"),
+            store_path: store_path.clone(),
             repo_root: home.path().into(),
             home_override: Some(home.path().into()),
             ..Default::default()
@@ -14382,12 +14826,19 @@ mod tests {
                     Err(LifecycleError::Conflict(_))
                 ));
                 // The fence remains owned while the store is released for the watch.
-                assert!(watch_hub.try_open_lifecycle_store().is_ok());
+                let store = watch_hub.try_open_lifecycle_store().unwrap();
+                assert!(matches!(
+                    RegistryAuthorityGuard::acquire(&store, false),
+                    Err(fl_store::registry_authority::RegistryAuthorityError::Busy)
+                ));
+                drop(store);
+                std::fs::remove_file(&store_path).unwrap();
+                symlink(&other_store, &store_path).unwrap();
             }))
         });
         TEST_CLAUDE_RESUME_SURVIVAL_WINDOW.with(|v| v.set(Some(Duration::from_millis(10))));
         let mut restarted = false;
-        let result = reconcile_and_respawn_hosted_sessions_with_store(
+        let result = reconcile_and_respawn_with_launch_guard(
             hub.open_store().unwrap(),
             || hub.open_store().map_err(LifecycleError::from),
             &env,
@@ -14400,17 +14851,25 @@ mod tests {
                     ));
                 }
             },
+            Some(protect_hosted_launch),
+            Some(&|authority| hub.reopen_registry_store(authority)),
         );
         TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| *hook.borrow_mut() = None);
         TEST_CLAUDE_RESUME_SURVIVAL_WINDOW.with(|v| v.set(None));
         assert_eq!(result.unwrap().len(), 1);
         assert!(watched.get() && restarted);
-        let store = hub.open_store().unwrap();
+        let store = hub.open_store_at(&launch_store).unwrap();
         assert_eq!(
             load_hosted_respawn_state(&*store, "claude:ada")
                 .unwrap()
                 .recovery_attempts,
             2
+        );
+        drop(store);
+        assert!(
+            list_hosted_sessions(&*hub.open_store().unwrap())
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -14761,6 +15220,165 @@ mod tests {
         std::fs::write(config.join("config.toml"), text).unwrap();
     }
 
+    fn register_linked_project(store: &MemStore, path: &Path) {
+        let parent = AreaRecord::new("kaggle", None, "portfolio", stamp::now(), "owner").unwrap();
+        store.upsert_area(parent).unwrap();
+        let mut child = AreaRecord::new(
+            "audio-suite",
+            Some(path.display().to_string()),
+            "child project",
+            stamp::now(),
+            "owner",
+        )
+        .unwrap();
+        child.parent = Some("kaggle".into());
+        store.upsert_area(child).unwrap();
+    }
+
+    #[test]
+    fn spin_up_uses_the_linked_root_unless_the_cwd_policy_is_explicit() {
+        for policy in ["", "cwd='exact'", "cwd='workspace'"] {
+            let home = TempDir::new().unwrap();
+            let workspace = home.path().join("workspace");
+            let umbrella = workspace.join("Kaggle");
+            let root = umbrella.join("Competition");
+            let decoy = workspace.join("audio-suite");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&decoy).unwrap();
+            let root = root.canonicalize().unwrap();
+            let store = MemStore::default();
+            store.add_project(decoy.to_str().unwrap()).unwrap();
+            register_linked_project(&store, &root);
+            write_project_bindings(home.path(), std::slice::from_ref(&root));
+            let config = home.path().join(".config/fl/config.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(config, format!("{text}{policy}\n")).unwrap();
+            let mut e = env(&home);
+            e.workspace_root = Some(&workspace);
+            let mut request = req("ada", "assistant", "claude");
+            request.project = "audio-suite".into();
+            let spun = spin_up(&store, &e, &request, "owner", Caller::Owner).unwrap();
+            let record = find_hosted_session(&store, &[&spun.session_id])
+                .unwrap()
+                .unwrap();
+            let expected = if policy == "cwd='workspace'" {
+                umbrella.canonicalize().unwrap()
+            } else {
+                root
+            };
+            assert_eq!(record.cwd.as_deref(), expected.to_str(), "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn linked_project_without_a_local_binding_refuses_before_registration() {
+        let home = TempDir::new().unwrap();
+        let decoy = home.path().join("audio-suite");
+        let root = home.path().join("Kaggle/Competition");
+        std::fs::create_dir(&decoy).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let mut e = env(&home);
+        e.workspace_root = Some(home.path());
+        let store = MemStore::default();
+        store.add_project(decoy.to_str().unwrap()).unwrap();
+        register_linked_project(&store, &root.canonicalize().unwrap());
+        let mut request = req("ada", "assistant", "claude");
+        request.project = "audio-suite".into();
+        let error = spin_up(&store, &e, &request, "owner", Caller::Owner).unwrap_err();
+        assert_eq!(
+            error,
+            LifecycleError::Invalid(
+                "linked project `audio-suite` has no local project binding".into()
+            )
+        );
+        assert!(store.agent_by_name("ada").unwrap().is_none());
+        assert!(
+            find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .is_none()
+        );
+
+        request.cwd = Some(root.display().to_string());
+        spin_up(&store, &e, &request, "owner", Caller::Owner).unwrap();
+    }
+
+    #[test]
+    fn linked_project_retains_a_distinct_named_binding_on_this_replica() {
+        let home = TempDir::new().unwrap();
+        let workspace = home.path().join("workspace");
+        let local = workspace.join("Kaggle/Competition");
+        std::fs::create_dir_all(&local).unwrap();
+        write_project_bindings(home.path(), &[local]);
+        let store = MemStore::default();
+        register_linked_project(&store, &home.path().join("unavailable/elsewhere"));
+        let actual =
+            resolve_project_cwd(&store, "audio-suite", Some(&workspace), Some(home.path()))
+                .unwrap();
+        assert_eq!(
+            actual.as_deref(),
+            workspace.join("Kaggle").canonicalize().unwrap().to_str()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_project_refuses_a_matching_binding_redirected_after_registration() {
+        let home = TempDir::new().unwrap();
+        let original = home.path().join("original");
+        let decoy = home.path().join("decoy");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&decoy).unwrap();
+        let original = original.canonicalize().unwrap();
+        let store = MemStore::default();
+        register_linked_project(&store, &original);
+        std::fs::remove_dir(&original).unwrap();
+        std::os::unix::fs::symlink(decoy, &original).unwrap();
+        for policy in ["", "cwd='exact'", "cwd='workspace'"] {
+            write_project_bindings(home.path(), std::slice::from_ref(&original));
+            let config = home.path().join(".config/fl/config.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(config, format!("{text}{policy}\n")).unwrap();
+            let error =
+                resolve_project_cwd(&store, "audio-suite", Some(home.path()), Some(home.path()))
+                    .unwrap_err();
+            assert_eq!(
+                error,
+                LifecycleError::Invalid(
+                    "registered project root unavailable for audio-suite".into()
+                ),
+                "{policy:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn an_unbound_flat_area_keeps_its_legacy_cwd_fallback() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("other/competition");
+        let sibling = home.path().join("audio-suite");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let store = MemStore::default();
+        let area = AreaRecord::new(
+            "audio-suite",
+            Some(path.display().to_string()),
+            "flat project",
+            stamp::now(),
+            "owner",
+        )
+        .unwrap();
+        store.upsert_area(area).unwrap();
+        let mut e = env(&home);
+        e.workspace_root = Some(home.path());
+        let mut request = req("ada", "assistant", "claude");
+        request.project = "audio-suite".into();
+        let spun = spin_up(&store, &e, &request, "owner", Caller::Owner).unwrap();
+        let record = find_hosted_session(&store, &[&spun.session_id])
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.cwd.as_deref(), sibling.to_str());
+    }
+
     #[test]
     fn lifecycle_fence_reloads_current_binding_after_store_reopen() {
         for explicit in [false, true] {
@@ -14856,6 +15474,62 @@ mod tests {
             fake.spawn_cwds.borrow().last().unwrap().as_deref(),
             root.to_str()
         );
+        let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+        let result = remodel_session(
+            &store,
+            &e,
+            &target,
+            &RemodelRequest {
+                vendor: "muse".into(),
+                ..Default::default()
+            },
+            "owner",
+            Caller::Owner,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(result.cwd.as_deref(), root.to_str());
+        assert_eq!(
+            fake.spawn_cwds.borrow().last().unwrap().as_deref(),
+            root.to_str()
+        );
+    }
+
+    #[test]
+    fn linked_root_defaults_during_restart_and_remodel_of_older_records() {
+        let home = TempDir::new().unwrap();
+        let workspace = home.path().join("workspace");
+        let root = workspace.join("Kaggle/Competition");
+        std::fs::create_dir_all(&root).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let root = root.canonicalize().unwrap();
+        write_project_bindings(home.path(), std::slice::from_ref(&root));
+        let store = MemStore::default();
+        register_linked_project(&store, &root);
+        let fake = FakeRuntime::default();
+        let mut e = fake.env(home.path());
+        e.workspace_root = Some(&workspace);
+        let mut request = req("ada", "assistant", "claude");
+        request.project = "audio-suite".into();
+        spin_up(&store, &e, &request, "owner", Caller::Owner).unwrap();
+
+        let mut record = find_hosted_session(&store, &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        record.cwd = None;
+        persist_hosted_session(&store, &record, "owner").unwrap();
+        fake.live.borrow_mut().clear();
+        restart_hosted_session(&store, &e, "claude:ada", "owner").unwrap();
+        assert_eq!(
+            fake.spawn_cwds.borrow().last().unwrap().as_deref(),
+            root.to_str()
+        );
+
+        let mut record = find_hosted_session(&store, &["claude:ada"])
+            .unwrap()
+            .unwrap();
+        record.cwd = workspace.to_str().map(str::to_owned);
+        persist_hosted_session(&store, &record, "owner").unwrap();
         let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
         let result = remodel_session(
             &store,
@@ -16465,6 +17139,99 @@ mod tests {
         assert_eq!(after.email, before.email);
         assert_eq!(after.extra_areas, before.extra_areas);
         assert_eq!(list_hosted_sessions(&store).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn peer_supervisor_spin_up_requires_owner_before_any_writes() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        let request = req("jarvis", "lab-manager", "claude");
+
+        let err = spin_up(&store, &env, &request, "owner", Caller::Peer).unwrap_err();
+        assert_eq!(err.status(), 403, "{err}");
+        assert!(store.agent_by_name("jarvis").unwrap().is_none());
+        assert!(list_hosted_sessions(&store).unwrap().is_empty());
+
+        let out = spin_up(&store, &env, &request, "owner", Caller::Owner).unwrap();
+        assert_eq!(out.session_id, "claude:jarvis");
+        let before = store.agent_by_name("jarvis").unwrap().unwrap();
+        assert_eq!(before.role, AgentRole::LabManager);
+        let events = store.registry_events_after(0).unwrap();
+        let err = spin_up(&store, &env, &request, "owner", Caller::Peer).unwrap_err();
+        assert_eq!(err.status(), 403, "{err}");
+
+        let restored = restart_hosted_session(&store, &env, "claude:jarvis", "recovery").unwrap();
+        assert_eq!(restored.record.status, STATUS_RUNNING);
+        assert_eq!(store.agent_by_name("jarvis").unwrap().unwrap(), before);
+        assert_eq!(store.registry_events_after(0).unwrap(), events);
+    }
+
+    #[test]
+    fn peer_supervisor_decommission_requires_owner_before_any_writes() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        spin_up(
+            &store,
+            &env,
+            &req("jarvis", "lab-manager", "claude"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let target = SessionTarget::resolve(&store, "claude:jarvis", None).unwrap();
+        let before = store.agent_by_name("jarvis").unwrap().unwrap();
+        let events = store.registry_events_after(0).unwrap();
+
+        let err = prepare_decommission(&store, &env, &target, "owner", Caller::Peer).unwrap_err();
+        assert_eq!(err.status(), 403, "{err}");
+        let err = teardown_session(&store, &env, &target, "owner", Caller::Peer, |_| {
+            panic!("a denied teardown must not clear queued prompts")
+        })
+        .unwrap_err();
+        assert_eq!(err.status(), 403, "{err}");
+        assert_eq!(store.agent_by_name("jarvis").unwrap().unwrap(), before);
+        assert_eq!(store.registry_events_after(0).unwrap(), events);
+        assert_eq!(
+            list_hosted_sessions(&store).unwrap()[0].status,
+            STATUS_RUNNING
+        );
+
+        let out = teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
+        assert!(out.unregistered);
+        assert_eq!(
+            store.agent_by_name("jarvis").unwrap().unwrap().status,
+            AgentStatus::Retired
+        );
+    }
+
+    #[test]
+    fn peer_can_teardown_one_supervisor_session_that_keeps_a_running_sibling() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        for vendor in ["claude", "grok"] {
+            spin_up(
+                &store,
+                &env,
+                &req("jarvis", "lab-manager", vendor),
+                "owner",
+                Caller::Owner,
+            )
+            .unwrap();
+        }
+        let target = SessionTarget::resolve(&store, "claude:jarvis", None).unwrap();
+        let before = store.agent_by_name("jarvis").unwrap().unwrap();
+        let events = store.registry_events_after(0).unwrap();
+        let out = teardown_session(&store, &env, &target, "peer", Caller::Peer, |_| {}).unwrap();
+        assert_eq!(out.status, STATUS_DECOMMISSIONED);
+        let sibling = find_hosted_session(&store, &["grok:jarvis"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(sibling.status, STATUS_RUNNING);
+        assert_eq!(store.agent_by_name("jarvis").unwrap().unwrap(), before);
+        assert_eq!(store.registry_events_after(0).unwrap(), events);
     }
 
     #[test]

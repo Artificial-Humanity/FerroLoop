@@ -23,26 +23,31 @@
 //!   this module existed, that fallback can repair a crash-damaged redb or
 //!   initialise an empty file). It never migrates.
 
-use crate::director::{DirectorChange, DirectorEdit, DirectorEditError};
+use crate::director::{
+    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit,
+    ProjectAreaOperation, ProjectAreaReceipt, ProjectAreaResolution,
+};
 use crate::manifest::{Manifest, ManifestError};
 use crate::{FerroStore, ImportReport, RedbStore, backend};
+use fl_core::agent::AgentRegistrationPolicy;
 use fl_core::{
     AgentId, AgentRecord, AgentRegistry, AreaRecord, At, Attempt, Bindings, CachedSegment, Catalog,
     Decision, DeliveryReceipt, DeliveryStatus, Escalations, Finding, FindingId, Flushed,
     ForeignRecord, GateDef, GateId, GateKind, GateRun, Handles, Iri, Kind, Ledger, LedgerCache,
     Mark, MemoryLifecycle, MessageId, MessageStore, Outbox, Pending, Project, ProjectId, Record,
-    RecordId, RegisterAgentArgs, RegistryEvent, RevisionId, Routes, RoutingMap, Selector,
-    SendWireArgs, State, StateConcern, StateConflict, StateEntry, StateId, StateRevision,
-    StateScope, StateStore, StateSyncCursor, StoreError, ThreadId, Tombstone, Tracker, Transition,
-    UpsertStateArgs, WireFilter, WireImportReport, WireInboxItem, WireMessage, WorkflowDef,
-    WorkflowId, WorkflowRun, WorkflowRunId, WorkflowStore,
+    RecordId, RegisterAgentArgs, RegistryEvent, RegistryImportReport, RevisionId, Routes,
+    RoutingMap, Selector, SendWireArgs, State, StateConcern, StateConflict, StateEntry, StateId,
+    StateRevision, StateScope, StateStore, StateSyncCursor, StoreError, ThreadId, Tombstone,
+    Tracker, Transition, UpsertStateArgs, WireFilter, WireImportReport, WireInboxItem, WireMessage,
+    WorkflowDef, WorkflowId, WorkflowRun, WorkflowRunId, WorkflowStore,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// The engine behind a store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BackendKind {
     /// redb: single-process, one `.redb` file.
     Redb,
@@ -179,6 +184,35 @@ pub fn open_store_for_scan(path: &Path) -> Result<AnyStore, StoreError> {
 /// Open the store named `path`.
 pub fn open_store_with(path: &Path, options: &StoreOptions) -> Result<AnyStore, StoreError> {
     open_store_sink(path, options, &warn)
+}
+
+/// Open a bound store file directly, without auto-migration or a server lookup.
+pub fn open_store_file(path: &Path, kind: BackendKind) -> Result<AnyStore, StoreError> {
+    open_store_file_with_redb_retries(path, kind, StoreOptions::default().retries)
+}
+
+fn open_store_file_with_redb_retries(
+    path: &Path,
+    kind: BackendKind,
+    redb_retries: u32,
+) -> Result<AnyStore, StoreError> {
+    if !path.is_file() {
+        return Err(backend("the bound store file is unavailable"));
+    }
+    crate::recovery::admission::check_restore_admission(path)
+        .map_err(|error| backend(error.to_string()))?;
+    match kind {
+        BackendKind::Redb => Ok(AnyStore {
+            backend: Backend::Redb(RedbStore::open_existing_with_retries(path, redb_retries)?),
+            label: path.display().to_string(),
+            file: Some(path.to_owned()),
+        }),
+        BackendKind::Ferro => Ok(AnyStore {
+            backend: Backend::Ferro(Box::new(FerroStore::open_existing(path)?)),
+            label: path.display().to_string(),
+            file: Some(path.to_owned()),
+        }),
+    }
 }
 
 /// [`open_store_with`] with the stderr lines it prints (warnings, the
@@ -338,7 +372,14 @@ fn warn_if_fls_beside(redb: &Path, sink: &dyn Fn(&str)) {
 /// matches `*.redb` / `*.fls` exactly) do not see it. A process on the redb
 /// engine does not take it.
 pub struct MigrationLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for MigrationLock {
+    fn drop(&mut self) {
+        // Closing alone could leave a fork-inherited descriptor holding the lock until exec.
+        let _ = self.file.unlock();
+    }
 }
 
 impl MigrationLock {
@@ -413,7 +454,7 @@ impl MigrationLock {
         let deadline = std::time::Instant::now() + wait;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Some(Self { _file: file })),
+                Ok(()) => return Ok(Some(Self { file })),
                 Err(TryLockError::Error(err)) if err.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(TryLockError::Error(err)) => return Err(err),
                 Err(TryLockError::WouldBlock) => {
@@ -953,6 +994,30 @@ impl AnyStore {
         FerroStore::in_memory().into()
     }
 
+    /// Reopen a previously bound registry file with its original engine. The
+    /// path is already physical, so it must not undergo backend selection,
+    /// extension changes, migrations or creation again.
+    pub fn reopen_registry_file(path: &Path, kind: BackendKind) -> Result<Self, StoreError> {
+        Self::reopen_registry_file_with_redb_retries(path, kind, StoreOptions::default().retries)
+    }
+
+    pub(crate) fn reopen_registry_file_with_redb_retries(
+        path: &Path,
+        kind: BackendKind,
+        redb_retries: u32,
+    ) -> Result<Self, StoreError> {
+        if kind == BackendKind::Ferro
+            && let Some(store) = FerroStore::try_auto_remote(path)?
+        {
+            return Ok(Self {
+                backend: Backend::Ferro(Box::new(store)),
+                label: path.display().to_string(),
+                file: Some(path.to_owned()),
+            });
+        }
+        open_store_file_with_redb_retries(path, kind, redb_retries)
+    }
+
     pub fn kind(&self) -> BackendKind {
         match self.backend {
             Backend::Redb(_) => BackendKind::Redb,
@@ -983,7 +1048,22 @@ impl AnyStore {
     /// with no file of its own (in memory, or converted with
     /// `From<FerroStore>`, as a `unix://` or `ws://` client is).
     pub fn ferro_file(&self) -> Option<&Path> {
-        self.file.as_deref()
+        match self.backend {
+            Backend::Ferro(_) => self.file.as_deref(),
+            Backend::Redb(_) => None,
+        }
+    }
+
+    /// The file namespace the backend actually bound when it opened. A local
+    /// FerroStore client asks the authenticated server on its own connection.
+    pub fn registry_path(&self) -> Result<PathBuf, StoreError> {
+        match &self.backend {
+            Backend::Ferro(store) => store.registry_path(),
+            Backend::Redb(store) => store
+                .registry_path
+                .clone()
+                .ok_or_else(|| backend("registry authority requires a bound workspace store")),
+        }
     }
 
     pub fn as_redb(&self) -> Option<&RedbStore> {
@@ -1128,6 +1208,80 @@ impl AnyStore {
         }
     }
 
+    /// Check a project registry mutation before adjacent config or filesystem changes.
+    pub fn check_project_area_edit(
+        &self,
+        edit: &ProjectAreaEdit<'_>,
+    ) -> Result<(), DirectorEditError> {
+        self.run_project_area_edit(edit, false, None)
+    }
+
+    /// Validate and commit project registry events, format changes, and authority audits together.
+    pub fn edit_project_areas(&self, edit: &ProjectAreaEdit<'_>) -> Result<(), DirectorEditError> {
+        self.run_project_area_edit(edit, true, None)
+    }
+
+    /// Prepare a fenced operation for a config-bearing project edit.
+    pub fn prepare_project_area_operation(&self) -> Result<ProjectAreaOperation, StoreError> {
+        let entry = self.get_state_by_key(
+            &StateScope::Workspace,
+            StateConcern::Runtime,
+            PROJECT_AREA_RECEIPT_SLUG,
+        )?;
+        Ok(ProjectAreaOperation::new(ProjectAreaReceipt::read(entry)?))
+    }
+
+    /// Commit the registry change and the exact config intent's receipt together.
+    pub fn edit_project_areas_with_receipt(
+        &self,
+        edit: &ProjectAreaEdit<'_>,
+        operation: &ProjectAreaOperation,
+    ) -> Result<(), DirectorEditError> {
+        self.run_project_area_edit(edit, true, Some(operation))
+    }
+
+    /// Return a previously committed outcome or durably cancel a write that may
+    /// still be in flight. A mere read of an absent receipt cannot settle it.
+    pub fn resolve_project_area_operation(
+        &self,
+        operation: &ProjectAreaOperation,
+        at: At,
+    ) -> Result<ProjectAreaResolution, StoreError> {
+        match &self.backend {
+            Backend::Ferro(s) => s.resolve_project_area_operation(operation, at),
+            Backend::Redb(s) => s.resolve_project_area_operation(operation, at),
+        }
+    }
+
+    fn run_project_area_edit(
+        &self,
+        edit: &ProjectAreaEdit<'_>,
+        apply: bool,
+        operation: Option<&ProjectAreaOperation>,
+    ) -> Result<(), DirectorEditError> {
+        match &self.backend {
+            Backend::Ferro(s) => s.edit_project_areas(edit, apply, operation),
+            Backend::Redb(s) => s.edit_project_areas(edit, apply, operation),
+        }
+    }
+
+    /// Apply registry events from a verified Owner Git source and write the
+    /// audit entry in the same store transaction.
+    pub fn import_owner_git_registry(
+        &self,
+        import: &crate::OwnerRegistryImport<'_>,
+    ) -> Result<usize, StoreError> {
+        if self.is_remote() {
+            return Err(backend(
+                "Owner Git registry import requires a bound store file",
+            ));
+        }
+        match &self.backend {
+            Backend::Ferro(s) => s.import_owner_git_registry(import),
+            Backend::Redb(s) => s.import_owner_git_registry(import),
+        }
+    }
+
     /// The format version the store file records.
     pub fn format_version(&self) -> Result<Option<u64>, StoreError> {
         match &self.backend {
@@ -1260,12 +1414,15 @@ delegate! {
         fn list_areas(&self) -> Result<Vec<AreaRecord>, StoreError>;
         fn delete_area(&self, area_key: &str, at: At, by: &str) -> Result<bool, StoreError>;
         fn register_agent(&self, args: RegisterAgentArgs) -> Result<AgentRecord, StoreError>;
+        fn register_agent_with_policy(&self, args: RegisterAgentArgs, policy: AgentRegistrationPolicy) -> Result<AgentRecord, StoreError>;
         fn retire_agent(&self, id: &AgentId, at: At, by: &str) -> Result<AgentRecord, StoreError>;
+        fn retire_agent_with_policy(&self, id: &AgentId, at: At, by: &str, policy: AgentRegistrationPolicy) -> Result<AgentRecord, StoreError>;
         fn get_agent(&self, id: &AgentId) -> Result<Option<AgentRecord>, StoreError>;
         fn agent_by_name(&self, name_key: &str) -> Result<Option<AgentRecord>, StoreError>;
         fn list_agents(&self, project: Option<&str>, include_retired: bool) -> Result<Vec<AgentRecord>, StoreError>;
         fn registry_events_after(&self, after_seq: u64) -> Result<Vec<(u64, RegistryEvent)>, StoreError>;
         fn import_registry_events(&self, events: &[RegistryEvent]) -> Result<(), StoreError>;
+        fn import_ordinary_registry_events(&self, events: &[RegistryEvent]) -> Result<RegistryImportReport, StoreError>;
     }
     StateStore {
         fn upsert_state(&self, args: UpsertStateArgs) -> Result<StateEntry, StoreError>;
@@ -2644,6 +2801,27 @@ mod tests {
         let again = MigrationLock::acquire_within(&fls, std::time::Duration::ZERO).unwrap();
         drop(again);
         assert!(lock_path.exists());
+    }
+
+    #[test]
+    fn dropping_migration_guard_unlocks_with_a_descriptor_still_open() {
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let fls = dir.path().join("s.fls");
+        let guard = MigrationLock::acquire_within(&fls, Duration::ZERO).unwrap();
+        // A child between fork and exec can retain a descriptor to the same open file.
+        let inherited = guard.file.try_clone().unwrap();
+
+        let err = MigrationLock::acquire_within(&fls, Duration::ZERO)
+            .err()
+            .expect("the live guard must exclude a second taker");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        drop(guard);
+        let new_guard = MigrationLock::acquire_within(&fls, Duration::ZERO).unwrap();
+        drop(inherited);
+        drop(new_guard);
     }
 
     #[test]

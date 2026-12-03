@@ -57,6 +57,51 @@ fn post(state: &HubState, path: &str, token: &str, body: Value) -> (u16, Value) 
     call(state, "POST", path, token, Some(&body))
 }
 
+#[test]
+fn owner_git_registry_import_refuses_peer_and_caller_supplied_trust() {
+    const IMPORT: &str = "/api/v1/registry/git/import";
+    let tmp = TempDir::new().unwrap();
+    let state = HubState::new(HubServerConfig {
+        trust_tailscale_headers: true,
+        ..hub(&tmp).config
+    });
+    let input = json!({ "source_id": "workspace-registry" });
+    assert_eq!(post(&state, IMPORT, PEER, input).0, 403);
+    assert_eq!(call(&state, "GET", IMPORT, OWNER, None).0, 405);
+    let tailscale = HttpRequest::new("POST", IMPORT)
+        .with_header("Tailscale-User-Login", "lmcfarlin")
+        .with_json_body(&json!({ "source_id": "workspace-registry" }));
+    assert_eq!(handle_http_request(&state, &tailscale).status, 401);
+    let cookie = HttpRequest::new("POST", IMPORT)
+        .with_header("Cookie", "fl_hub_session=bogus-session-token")
+        .with_json_body(&json!({ "source_id": "workspace-registry" }));
+    assert_eq!(handle_http_request(&state, &cookie).status, 401);
+    let invalid_bearer = HttpRequest::new("POST", IMPORT)
+        .with_header("Authorization", "óóóó")
+        .with_json_body(&json!({ "source_id": "workspace-registry" }));
+    assert_eq!(handle_http_request(&state, &invalid_bearer).status, 401);
+    let url_token = HttpRequest::new("POST", format!("{IMPORT}?token={OWNER}"))
+        .with_json_body(&json!({ "source_id": "workspace-registry" }));
+    assert_eq!(handle_http_request(&state, &url_token).status, 400);
+    for key in [
+        "endpoint",
+        "branch_ref",
+        "verified_tip",
+        "raise_format",
+        "store",
+    ] {
+        let mut input = json!({ "source_id": "workspace-registry" });
+        input[key] = json!("caller-controlled");
+        assert_eq!(post(&state, IMPORT, OWNER, input).0, 400, "{key}");
+    }
+    let request = HttpRequest::new("POST", format!("{IMPORT}?remote=origin"))
+        .with_header("Authorization", format!("Bearer {OWNER}"))
+        .with_json_body(&json!({ "source_id": "workspace-registry" }));
+    assert_eq!(handle_http_request(&state, &request).status, 400);
+    assert!(!state.config.store_path.exists());
+    assert!(!state.config.store_path.with_extension("fls").exists());
+}
+
 fn seed_areas(state: &HubState, keys: &[&str]) {
     let store = state.open_store().unwrap();
     for key in keys {
@@ -356,4 +401,59 @@ fn other_methods_are_refused() {
     assert_eq!(status, 405);
     let (status, _) = call(&state, "DELETE", SETTING, OWNER, None);
     assert_eq!(status, 405);
+}
+
+#[test]
+fn authenticated_project_routes_preserve_workspace_and_audit_linked_leaf_deletion() {
+    let tmp = TempDir::new().unwrap();
+    let hub = hub(&tmp);
+    seed_areas(&hub, &["workspace"]);
+    assert_eq!(
+        post(&hub, SETTING, OWNER, json!({"workspace_node": "workspace"})).0,
+        200
+    );
+
+    let child = json!({"kind": "virtual", "name": "workspace/Child", "raise_format": true});
+    assert_eq!(post(&hub, "/api/v1/projects", PEER, child.clone()).0, 403);
+    let (status, body) = post(&hub, "/api/v1/projects", OWNER, child);
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(
+        parent_of(&hub, "workspace-child").as_deref(),
+        Some("workspace")
+    );
+    let linked = audits(&hub)
+        .into_iter()
+        .find(|entry| entry.area.as_deref() == Some("workspace-child"))
+        .unwrap();
+    assert_eq!(linked.by, "lmcfarlin");
+    assert_eq!(linked.before, Value::Null);
+    assert_eq!(linked.after, "workspace");
+
+    for (key, credential, status) in [
+        ("workspace", OWNER, 409),
+        ("workspace-child", PEER, 403),
+        ("workspace-child", OWNER, 200),
+        ("workspace", OWNER, 409),
+    ] {
+        let path = format!("/api/v1/projects/{key}");
+        let (actual, body) = call(&hub, "DELETE", &path, credential, Some(&json!({})));
+        assert_eq!(actual, status, "{body}");
+    }
+    let entries = audits(&hub);
+    let removed = entries
+        .iter()
+        .find(|entry| entry.area.as_deref() == Some("workspace-child") && entry.after.is_null())
+        .unwrap();
+    assert_eq!(removed.before, "workspace");
+    assert_eq!(removed.by, "lmcfarlin");
+    let store = hub.open_store().unwrap();
+    assert!(store.get_area("workspace-child").unwrap().is_none());
+    assert!(store.get_area("workspace").unwrap().is_some());
+    assert_eq!(
+        read_director_setting(&*store)
+            .unwrap()
+            .workspace_node
+            .as_deref(),
+        Some("workspace")
+    );
 }

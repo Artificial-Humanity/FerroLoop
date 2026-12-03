@@ -48,14 +48,14 @@ pub enum AgentCmd {
         #[command(subcommand)]
         cmd: AreaCmd,
     },
-    /// Register or resume an agent identity in the workspace registry.
+    /// Register a member in the workspace registry. Use Hub for supervisor assignments.
     Register {
         /// Display name (`Ferris`, `JARVIS`, `Kayla`); lowercased form is `name_key`.
         name: String,
         /// Primary project / area slug.
         #[arg(long)]
         project: String,
-        /// Role: a default role (`lead`, `assistant`, `lab_manager`, `ui-developer`,
+        /// Role: a default member role (`assistant`, `ui-developer`,
         /// `web-developer`, `mobile-developer`, `system-developer`, `data-engineer`, `tester`,
         /// `strategist`, `journalist`) or `custom:<slug>`.
         #[arg(long)]
@@ -69,7 +69,7 @@ pub enum AgentCmd {
         /// Optional explicit lowercase email (defaults to `<name_key>@artificialhumanity.io`).
         #[arg(long)]
         email: Option<String>,
-        /// Replace an existing agent session or retire a previous project Lead.
+        /// Replace an existing member registration.
         #[arg(long)]
         replace: bool,
         /// Author recording this registration.
@@ -692,21 +692,9 @@ fn lifecycle_failure(e: LifecycleError) -> (i32, String) {
     (code, e.to_string())
 }
 
-/// The role and extra areas a `register --replace` should store.
-///
-/// A replace keeps what the existing record already holds, and never raises anyone:
-/// - an existing `LabManager` asked to re-register as `Lead` stays `LabManager` (a reforge's
-///   `register --role lead --replace` must not drop the lab manager's authority);
-/// - when no extra areas were given (`extras_given == false`), the existing record's are kept.
-///
-/// With no existing record, or without `replace`, the request is used as given. Only an
-/// `Active` existing record counts: a retired record holds no role, so it is treated like no
-/// record (`unregister X` then `register X --role lead --replace` comes back as `lead`). The name
-/// is never consulted: only a role the store already granted is preserved.
-///
-/// The existing record is read in a separate read transaction from the `register_agent` write,
-/// so a role changed in between can be written back. It can only restore a role that name held a
-/// moment earlier, never raise anyone.
+/// Fill out a Wire `register --replace` request from the active record. When extra areas
+/// are omitted, keep the record's coverage. Legacy Reforge uses `--role lead` for a Lab
+/// Manager, so use the current role when checking the requested assignment for reattachment.
 pub fn preserve_on_replace(
     existing: Option<&AgentRecord>,
     replace: bool,
@@ -737,7 +725,22 @@ pub fn run<S: AgentRegistry + Handles + StateStore + Catalog + fl_core::MessageS
     run_with_store_file(store, cmd, None)
 }
 
-pub fn run_with_store_file<
+pub fn run_for_workspace(store: &fl_store::AnyStore, cmd: AgentCmd) -> Result<(), (i32, String)> {
+    let _assignments = if matches!(
+        cmd,
+        AgentCmd::SpinUp { .. }
+            | AgentCmd::Decommission { .. }
+            | AgentCmd::Remodel { .. }
+            | AgentCmd::Restart { .. }
+    ) {
+        Some(lifecycle::protect_hosted_launch(store).map_err(lifecycle_failure)?)
+    } else {
+        None
+    };
+    run_with_store_file(store, cmd, store.ferro_file())
+}
+
+fn run_with_store_file<
     S: AgentRegistry + Handles + StateStore + Catalog + fl_core::MessageStore,
 >(
     store: &S,
@@ -829,7 +832,10 @@ pub fn run_with_store_file<
                 at: now_at(),
                 by,
             };
-            match store.register_agent(args) {
+            match store.register_agent_with_policy(
+                args,
+                fl_core::agent::AgentRegistrationPolicy::MemberOnly,
+            ) {
                 Ok(rec) => {
                     crate::cmd::wire::sync_store_retired_personas(store);
                     let all_active = store.list_agents(None, false).unwrap_or_default();
@@ -870,7 +876,12 @@ pub fn run_with_store_file<
         AgentCmd::Retire { agent, by, json } => {
             let target = resolve_agent(store, &agent).map_err(|e| (1, e))?;
             let retired = store
-                .retire_agent(&target.id, now_at(), &by)
+                .retire_agent_with_policy(
+                    &target.id,
+                    now_at(),
+                    &by,
+                    fl_core::agent::AgentRegistrationPolicy::MemberOnly,
+                )
                 .map_err(|e| (1, e.to_string()))?;
             crate::cmd::wire::sync_store_retired_personas(store);
             crate::cmd::wire::evict_persona_route(&retired.name_key);
@@ -917,7 +928,7 @@ pub fn run_with_store_file<
             env.log_hydration_warnings = false;
             let out = env
                 .with_direct_launch_versions(store, ferro_file, |env| {
-                    lifecycle::spin_up(store, env, &req, &by, lifecycle::Caller::Owner)
+                    lifecycle::spin_up(store, env, &req, &by, lifecycle::Caller::Local)
                 })
                 .map_err(lifecycle_failure)?;
             if json {
@@ -951,7 +962,7 @@ pub fn run_with_store_file<
                         env,
                         &session,
                         &by,
-                        lifecycle::Caller::Owner,
+                        lifecycle::Caller::Local,
                     )
                 })
                 .map_err(lifecycle_failure)?;
@@ -995,14 +1006,14 @@ pub fn run_with_store_file<
                     &env,
                     &target,
                     &by,
-                    lifecycle::Caller::Owner,
+                    lifecycle::Caller::Local,
                 ),
                 DecommissionMode::Teardown => lifecycle::teardown_session(
                     store,
                     &env,
                     &target,
                     &by,
-                    lifecycle::Caller::Owner,
+                    lifecycle::Caller::Local,
                     |_| {},
                 ),
             }
@@ -1071,7 +1082,7 @@ pub fn run_with_store_file<
                         &target,
                         &req,
                         &by,
-                        lifecycle::Caller::Owner,
+                        lifecycle::Caller::Local,
                         |_| {},
                     )
                 })
@@ -1676,7 +1687,7 @@ mod tests {
             AgentCmd::Register {
                 name: "Ferris".into(),
                 project: "ferroloop".into(),
-                role: "lead".into(),
+                role: "assistant".into(),
                 create_area: true,
                 extra_areas: vec![],
                 email: None,
@@ -1692,7 +1703,7 @@ mod tests {
             AgentCmd::Register {
                 name: "Ferris".into(),
                 project: "ferroloop".into(),
-                role: "lead".into(),
+                role: "assistant".into(),
                 create_area: false,
                 extra_areas: vec![],
                 email: None,
@@ -1703,7 +1714,7 @@ mod tests {
         );
         assert!(matches!(dup, Err((2, _))));
 
-        let second_lead = run(
+        let denied = run(
             &store,
             AgentCmd::Register {
                 name: "Jarvis".into(),
@@ -1717,7 +1728,8 @@ mod tests {
                 json: false,
             },
         );
-        assert!(matches!(second_lead, Err((2, _))));
+        assert!(matches!(denied, Err((1, detail)) if detail.contains("authenticated Owner")));
+        assert!(store.agent_by_name("jarvis").unwrap().is_none());
     }
 
     #[test]

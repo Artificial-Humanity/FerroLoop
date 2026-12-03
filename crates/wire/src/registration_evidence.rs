@@ -2,107 +2,26 @@
 //!
 //! This deliberately does not use `RouteTable::load`: permissive legacy recovery and
 //! passive discovery cannot establish the provenance needed for terminal mutation.
-use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Number, Value};
+use serde_json::Value;
 
 use crate::identity::{
     RouteEntry, RouteTable, normalize_persona, parse_hosted_identity, route_entry_proven_live,
+    validate_typed_route_entries,
 };
-
-// Unlike Value's normal deserializer, reject duplicate keys at *every* nesting level.
-struct UniqueJson(Value);
-impl<'de> Deserialize<'de> for UniqueJson {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct UniqueVisitor;
-        impl<'de> Visitor<'de> for UniqueVisitor {
-            type Value = UniqueJson;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("JSON without duplicate keys")
-            }
-            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(UniqueJson(Value::Bool(v)))
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(UniqueJson(Value::Number(v.into())))
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(UniqueJson(Value::Number(v.into())))
-            }
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                Number::from_f64(v)
-                    .map(|v| UniqueJson(Value::Number(v)))
-                    .ok_or_else(|| E::custom("invalid number"))
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(UniqueJson(Value::String(v.into())))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(UniqueJson(Value::String(v)))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(UniqueJson(Value::Null))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(UniqueJson(Value::Null))
-            }
-            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-                UniqueJson::deserialize(d)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut values = Vec::new();
-                while let Some(UniqueJson(v)) = seq.next_element()? {
-                    values.push(v);
-                }
-                Ok(UniqueJson(Value::Array(values)))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut values = Map::new();
-                while let Some((key, UniqueJson(v))) = map.next_entry::<String, UniqueJson>()? {
-                    if values.insert(key, v).is_some() {
-                        return Err(de::Error::custom("duplicate JSON key"));
-                    }
-                }
-                Ok(UniqueJson(Value::Object(values)))
-            }
-        }
-        d.deserialize_any(UniqueVisitor)
-    }
-}
 
 fn strict_table(source: &Path) -> Result<RouteTable, &'static str> {
     let raw = std::fs::read(source)
         .map_err(|_| "registration source unavailable; re-register and resubmit")?;
-    let UniqueJson(value) = serde_json::from_slice(&raw)
+    let value = crate::unique_json::from_slice(&raw)
         .map_err(|_| "invalid or ambiguous registration source; re-register and resubmit")?;
     let entries = value
         .get("entries")
         .and_then(Value::as_object)
         .ok_or("invalid registration source; re-register and resubmit")?;
-    let mut aliases = BTreeSet::new();
-    let mut personas = BTreeSet::new();
-    for (key, entry) in entries {
-        let alias = normalize_persona(key)
-            .ok_or("invalid registration source; re-register and resubmit")?;
-        if !aliases.insert(alias) {
-            return Err("ambiguous registration source; re-register and resubmit");
-        }
-        // Modern typed entries only; never reconstruct explicit identity from legacy defaults.
-        if !entry.is_object() || entry.get("route").is_none() {
-            return Err("incomplete registration source; re-register and resubmit");
-        }
-        let persona = entry
-            .get("persona")
-            .and_then(Value::as_str)
-            .and_then(normalize_persona)
-            .ok_or("invalid registration source; re-register and resubmit")?;
-        if !personas.insert(persona) {
-            return Err("ambiguous registration source; re-register and resubmit");
-        }
-    }
+    validate_typed_route_entries(entries)?;
     serde_json::from_value(value)
         .map_err(|_| "invalid registration source; re-register and resubmit")
 }

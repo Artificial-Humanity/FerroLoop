@@ -1,3 +1,6 @@
+#[path = "common/registry.rs"]
+mod registry;
+
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -140,6 +143,25 @@ fn fl_arch_init_show_check_and_likec4_export_end_to_end() {
         repo_check["violations"]
     );
     assert_eq!(repo_check["violations"].as_array().unwrap().len(), 0);
+
+    let repo_scan = fl_hub::scan_workspace_for_arch(repo_root).unwrap();
+    for path in [
+        "submodules/FerroHost/host/Cargo.toml",
+        "submodules/FerroHost/proto/Cargo.toml",
+        "submodules/FerroHost/contracts/Cargo.toml",
+        "submodules/FerroHost/build/stamp.rs",
+    ] {
+        assert!(
+            repo_scan.repo_files.iter().any(|file| file == path),
+            "{path}"
+        );
+    }
+    assert!(
+        !repo_scan
+            .repo_files
+            .iter()
+            .any(|file| file == "submodules/FerroHost/.git")
+    );
 
     let repo_show = run_json({
         let mut c = env.fl_in(repo_root);
@@ -316,30 +338,30 @@ fn fl_hub_token_pair_serve_status_and_rest_api_end_to_end() {
         c
     });
 
-    // 4. Register agents (`Ferris` as lead, `Felicia` as assistant), add project, and add a workflow definition.
-    for (name, role) in [("Ferris", "lead"), ("Felicia", "assistant")] {
-        let out = env
-            .fl()
-            .args([
-                "agent",
-                "register",
-                name,
-                "--project",
-                "ferroloop",
-                "--role",
-                role,
-                "--create-area",
-                "--by",
-                "owner",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "register failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    // 4. Set up the roster, project and workflow definition.
+    registry::seed_supervisor(
+        &env.store_path,
+        "Ferris",
+        "ferroloop",
+        fl_core::agent::AgentRole::Lead,
+    );
+    let _ = run_json({
+        let mut cmd = env.fl();
+        cmd.args([
+            "agent",
+            "register",
+            "Felicia",
+            "--project",
+            "ferroloop",
+            "--role",
+            "assistant",
+            "--create-area",
+            "--by",
+            "owner",
+            "--json",
+        ]);
+        cmd
+    });
 
     let proj_out = env
         .fl()

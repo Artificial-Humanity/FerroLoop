@@ -25,6 +25,7 @@
 //! Non-unix targets have no mode bits to set or read, so they behave as before.
 
 use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -48,6 +49,46 @@ const MAX_WARNED: usize = 1024;
 /// The one helper every `fl` crate uses for a private directory; see
 /// [`fl_core::private_dir::create_private_dir_all`].
 pub use fl_core::private_dir::create_private_dir_all;
+
+/// Open a private regular sidecar without following links to another lock inode.
+pub fn open_private_lock(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    let named = fs::symlink_metadata(path)?;
+    if !opened.is_file() || !named.is_file() {
+        return Err(io::Error::other(
+            "requires a regular lock file without symlinks",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.uid() != unsafe { libc::geteuid() }
+            || opened.mode() & 0o777 != 0o600
+            || opened.nlink() != 1
+            || opened.dev() != named.dev()
+            || opened.ino() != named.ino()
+        {
+            return Err(io::Error::other("requires one user-owned 0600 lock inode"));
+        }
+    }
+    Ok(file)
+}
 
 /// Create the empty store file at `path` with mode 0600, unless something is already there.
 /// `Ok(true)` when this call made it, `Ok(false)` when the path existed (a file, a symlink, a

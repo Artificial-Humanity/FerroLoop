@@ -213,8 +213,8 @@ pub use state::{
 };
 pub use store::{
     AgentRegistry, Bindings, Catalog, CatalogChecked, Handles, KindRouted, Ledger, MessageStore,
-    Roles, StateStore, StoreError, Tracker, WorkflowStore, as_clause, follow, ledger_root_shape,
-    node_id_shape,
+    RegistryImportReport, Roles, StateStore, StoreError, Tracker, WorkflowStore, as_clause, follow,
+    ledger_root_shape, node_id_shape,
 };
 pub use tiered::{FindingPlacement, Placement, RecordSeen, TieredTracker};
 pub use token_count::{CountUnit, count_unit, counted_tokens};

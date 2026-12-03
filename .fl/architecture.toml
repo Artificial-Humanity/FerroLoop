@@ -96,15 +96,23 @@ title = "Host Protocol"
 kind = "crate"
 description = "Typed host IPC messages, bounded framing, and authenticated platform transport"
 package = "fl-host-proto"
-paths = ["crates/host-proto/**"]
+paths = ["submodules/FerroHost/proto/**"]
 
 [[components]]
 id = "fl_host"
 title = "Native Agent Host"
 kind = "service"
-description = "Standalone pipe-child daemon: per-session supervision, survivor registry, and platform containment"
+description = "Standalone pipe-child daemon: per-session supervision, survivor registry, platform containment, and the FerroHost workspace files and host build stamp"
 package = "fl-host"
-paths = ["crates/host/**"]
+paths = [
+    "submodules/FerroHost/host/**",
+    "submodules/FerroHost/build/stamp.rs",
+    "submodules/FerroHost/.github/workflows/verify.yml",
+    "submodules/FerroHost/.gitignore",
+    "submodules/FerroHost/Cargo.lock",
+    "submodules/FerroHost/Cargo.toml",
+    "submodules/FerroHost/LICENSE",
+]
 
 [[components]]
 id = "fl_vendor_adapters"
@@ -115,12 +123,44 @@ package = "fl-vendor-adapters"
 paths = ["crates/vendor-adapters/**"]
 
 [[components]]
+id = "ferrohost_adapter_antigravity"
+title = "FerroHost Antigravity Adapter"
+kind = "crate"
+description = "Antigravity native model and effort catalog and Doctor evidence"
+package = "ferrohost-adapter-antigravity"
+paths = ["submodules/FerroHost/adapters/antigravity/**"]
+
+[[components]]
+id = "ferrohost_adapter_grok"
+title = "FerroHost Grok Adapter"
+kind = "crate"
+description = "Grok native model catalog, model context lookup, and Doctor evidence"
+package = "ferrohost-adapter-grok"
+paths = ["submodules/FerroHost/adapters/grok/**"]
+
+[[components]]
+id = "ferrohost_adapter_muse"
+title = "FerroHost Muse Adapter"
+kind = "crate"
+description = "Muse native version and update evidence"
+package = "ferrohost-adapter-muse"
+paths = ["submodules/FerroHost/adapters/muse/**"]
+
+[[components]]
+id = "ferrohost_adapter_support"
+title = "FerroHost Adapter Support"
+kind = "crate"
+description = "Shared bounded settings and cache readers, catalog inputs, and parse diagnostics"
+package = "ferrohost-adapter-support"
+paths = ["submodules/FerroHost/adapters/support/**"]
+
+[[components]]
 id = "ferrohost_contracts"
 title = "FerroHost Contracts"
 kind = "crate"
 description = "Vendor adapter contracts and their data types; depends on no FerroLoop crate"
 package = "ferrohost-contracts"
-paths = ["ferrohost/contracts/**"]
+paths = ["submodules/FerroHost/contracts/**"]
 
 [[components]]
 id = "fl_cli"
@@ -326,6 +366,36 @@ label = "re-exports the CLI launch spec, launch options and startup prompt rule 
 from = "fl_vendor_adapters"
 to = "fl_core"
 label = "implements VendorHostAdapter and RuntimePort domain contracts"
+
+[[edges]]
+from = "ferrohost_adapter_antigravity"
+to = "ferrohost_contracts"
+label = "implements the Catalog and Doctor contracts"
+
+[[edges]]
+from = "ferrohost_adapter_grok"
+to = "ferrohost_contracts"
+label = "implements the Catalog and Doctor contracts"
+
+[[edges]]
+from = "ferrohost_adapter_grok"
+to = "ferrohost_adapter_support"
+label = "reuses bounded readers and catalog parse primitives"
+
+[[edges]]
+from = "ferrohost_adapter_muse"
+to = "ferrohost_contracts"
+label = "implements the Doctor contract"
+
+[[edges]]
+from = "ferrohost_adapter_muse"
+to = "ferrohost_adapter_support"
+label = "reuses bounded readers for native version evidence"
+
+[[edges]]
+from = "ferrohost_adapter_support"
+to = "ferrohost_contracts"
+label = "uses neutral catalog and Doctor types"
 
 [[edges]]
 from = "fl_cli"

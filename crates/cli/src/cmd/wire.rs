@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use fl_core::agent::{RegisterAgentArgs, reports_to};
+use fl_core::agent::{
+    AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs, reports_to,
+    validate_agent_identity,
+};
 use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
@@ -14,17 +17,20 @@ use fl_core::ferrowire::{
 };
 use fl_core::ids::MessageId;
 use fl_core::iri::Iri;
-use fl_core::state::StateScope;
+use fl_core::state::{StateScope, validate_slug};
 use fl_core::store::{AgentRegistry, MessageStore, StoreError};
+use fl_store::AnyStore;
+use fl_store::registry_authority::{RegistryAuthorityError, RegistryAuthorityGuard};
 use fl_wire::daemon::{
     DEFAULT_LOCAL_RPC_TIMEOUT, DaemonConfig, LocalClient, LocalEvent, LocalRequest, LocalResponse,
-    default_socket_path, spawn_daemon,
+    WorkspaceRouteRegistration, default_socket_path, spawn_workspace_daemon,
 };
 use fl_wire::dispatch_diagnostics::{
     RegistrationConflictReason, RegistrationDiagnosticOutcome, RouteAdapter,
-    RouteRegistrationDiagnostic,
+    RouteRegistrationDiagnostic, sanitize_generation_token,
 };
 use fl_wire::dispatcher::dispatch_message_for_store;
+use fl_wire::hosted_socket_hook::HostedClaudeHook;
 use fl_wire::identity::{
     PersonaSource, RegisterRouteCheckArgs, RouteEntry, RouteTable, VendorRoute,
     canonical_vendor_id, capture_current_env_route, grok_session_is_headless, host_probes_allowed,
@@ -153,7 +159,8 @@ pub enum WireCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Register an agent and record the caller's live FerroWire route.
+    /// Register a member and record the caller's live FerroWire route.
+    /// A supervisor may only reattach to an existing assignment.
     ///
     /// Exit 3 means a supplied hydration generation was discarded; registration succeeded,
     /// but this invocation did not write an acknowledgement. In JSON, hydration_ack is
@@ -262,6 +269,7 @@ pub enum AgentMsgCmd {
         block: bool,
     },
     Listen,
+    /// Register a member, or reattach an existing supervisor assignment.
     Register {
         name: String,
         #[arg(long)]
@@ -357,13 +365,22 @@ pub fn resolve_caller_with_source(
     (persona, source)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct RouteRegistrationMeta<'a> {
     replace: bool,
     hosted_id: Option<&'a str>,
     hydration_generation: Option<&'a str>,
     hosted_session_verified: bool,
     unverified_process: bool,
+    workspace_assignment: Option<WorkspaceRouteAssignment<'a>>,
+    hosted_claude_hook: Option<&'a HostedClaudeHook>,
+}
+
+#[derive(Clone, Copy)]
+struct WorkspaceRouteAssignment<'a> {
+    store: &'a AnyStore,
+    guard: &'a RegistryAuthorityGuard,
+    expected_agent: Option<&'a AgentRecord>,
 }
 
 fn cli_host_probes_allowed() -> bool {
@@ -389,7 +406,16 @@ fn record_registration_diagnostic(env: &StateEnv<'_>, diagnostic: RouteRegistrat
         }
         Err(_) => {
             let rpath = resolve_routes_path_for(env);
-            let mut table = RouteTable::load(Some(&rpath));
+            let Ok(_lock) = RouteTable::lock_registration_file(&rpath) else {
+                return;
+            };
+            let mut table = match RouteTable::load_for_write(Some(&rpath)) {
+                Ok(table) => table,
+                Err(error) => {
+                    eprintln!("fl wire: cannot update route diagnostics: {error}");
+                    return;
+                }
+            };
             table.push_registration_diagnostic(diagnostic);
             let _ = table.save(Some(&rpath));
         }
@@ -413,10 +439,19 @@ enum CallerProcessContext<'a> {
 struct HostedSessionVerification {
     verified: bool,
     hosted_id: Option<String>,
+    hosted_assignment: Option<HostedRegistrationAssignment>,
     live_gen_mismatch: bool,
     process_mismatch: bool,
     process_proven: bool,
     unverified_process: bool,
+}
+
+#[derive(Debug, Clone)]
+struct HostedRegistrationAssignment {
+    project: String,
+    role: AgentRole,
+    native_session_id: Option<String>,
+    cwd: Option<PathBuf>,
 }
 
 fn verify_hosted_session_in_store<S: fl_core::StateStore>(
@@ -552,12 +587,27 @@ fn verify_hosted_session_in_store<S: fl_core::StateStore>(
             })
         {
             out.hosted_id = Some(rec.session_id);
+            if rec.status == fl_hub::lifecycle::STATUS_RUNNING
+                && caller_generation.is_some_and(|generation| {
+                    rec.hydration_generation.as_deref() == Some(generation)
+                        && fl_hub::lifecycle::is_valid_hydration_generation(generation)
+                })
+                && let Ok(role) = AgentRole::from_wire(&rec.role)
+            {
+                out.hosted_assignment = Some(HostedRegistrationAssignment {
+                    project: rec.project,
+                    role,
+                    native_session_id: rec.vendor_session_id,
+                    cwd: rec.cwd.map(PathBuf::from),
+                });
+            }
         }
     }
     if out.live_gen_mismatch {
         out.verified = false;
         out.process_proven = false;
         out.hosted_id = None;
+        out.hosted_assignment = None;
     }
     out
 }
@@ -582,6 +632,7 @@ struct RegistrationGuardArgs<'a, S: fl_core::StateStore> {
 #[derive(Debug, Clone)]
 struct RegistrationGuardVerdict {
     effective_hosted_id: Option<String>,
+    hosted_assignment: Option<HostedRegistrationAssignment>,
     effective_generation: Option<String>,
     hosted_session_verified: bool,
     unverified_process: bool,
@@ -629,6 +680,7 @@ fn evaluate_registration_guard<S: fl_core::StateStore>(
     };
 
     let mut effective_hosted_id: Option<String> = None;
+    let mut hosted_assignment = None;
     let mut effective_generation: Option<String> = None;
     let mut hosted_session_verified = false;
     let mut process_proven = false;
@@ -704,6 +756,7 @@ fn evaluate_registration_guard<S: fl_core::StateStore>(
                             }
                             hosted_session_verified = ver.verified;
                             process_proven = ver.process_proven;
+                            hosted_assignment = ver.hosted_assignment;
                             unverified_process = ver.unverified_process;
                         }
                         effective_hosted_id = Some(format!("{hid_vendor}:{hid_persona}"));
@@ -752,6 +805,7 @@ fn evaluate_registration_guard<S: fl_core::StateStore>(
                 hosted_session_verified = ver.verified;
                 effective_hosted_id = ver.hosted_id;
                 process_proven = ver.process_proven;
+                hosted_assignment = ver.hosted_assignment;
                 unverified_process = ver.unverified_process;
             }
             effective_generation = candidate_gen;
@@ -831,6 +885,7 @@ fn evaluate_registration_guard<S: fl_core::StateStore>(
 
     Ok(RegistrationGuardVerdict {
         effective_hosted_id,
+        hosted_assignment,
         effective_generation,
         hosted_session_verified,
         unverified_process,
@@ -860,25 +915,100 @@ fn record_caller_route_with_provenance_meta(
     explicit: bool,
     meta: RouteRegistrationMeta<'_>,
 ) -> Result<(), String> {
-    let prune_roster = explicit && !matches!(route, VendorRoute::Muse { .. });
+    let raw_store;
+    let _raw_guard;
+    let registry = if let Some(assignment) = meta.workspace_assignment {
+        assignment.store
+    } else {
+        raw_store = env.open_for_scope(Some(&StateScope::Workspace))?;
+        _raw_guard = RegistryAuthorityGuard::acquire(&raw_store, false)
+            .map_err(|error| error.to_string())?;
+        &raw_store
+    };
+    let prune_roster = explicit
+        && !matches!(route, VendorRoute::Muse { .. })
+        && (meta.workspace_assignment.is_some()
+            || !registry
+                .agent_by_name(persona)
+                .map_err(|error| error.to_string())?
+                .is_some_and(|agent| agent.role.has_review_authority()));
     let sock = resolve_socket_path(env, None);
-    if let Ok(mut client) = LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT) {
-        let response = client.request(&LocalRequest::RegisterRoute {
+    let connection = LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT);
+    if let Ok(mut client) = connection {
+        let hosted_id = meta.hosted_id.map(str::to_string);
+        let hydration_generation = meta.hydration_generation.map(str::to_string);
+        let registration = WorkspaceRouteRegistration {
             persona: persona.to_string(),
             route,
             explicit,
             replace: meta.replace,
-            hosted_id: meta.hosted_id.map(str::to_string),
-            hydration_generation: meta.hydration_generation.map(str::to_string),
+            hosted_id,
+            hydration_generation,
             hosted_session_verified: meta.hosted_session_verified,
             unverified_process: meta.unverified_process,
-        })?;
-        if !matches!(response, LocalResponse::RouteRegistered) {
-            return Err(format!("unexpected daemon response: {response:?}"));
+        };
+        let request = if let Some(assignment) = meta.workspace_assignment {
+            if let Some(claim) = meta.hosted_claude_hook {
+                LocalRequest::RegisterHostedClaudeRoute {
+                    registry: assignment.guard.identity().clone(),
+                    claim: claim.clone(),
+                    route: registration.route,
+                }
+            } else {
+                LocalRequest::RegisterWorkspaceRoute {
+                    registry: assignment.guard.identity().clone(),
+                    expected_agent: assignment.expected_agent.cloned(),
+                    registration,
+                }
+            }
+        } else if prune_roster {
+            LocalRequest::RegisterRouteWithReceipt { registration }
+        } else {
+            LocalRequest::RegisterRoute {
+                persona: registration.persona,
+                route: registration.route,
+                explicit: registration.explicit,
+                replace: registration.replace,
+                hosted_id: registration.hosted_id,
+                hydration_generation: registration.hydration_generation,
+                hosted_session_verified: registration.hosted_session_verified,
+                unverified_process: registration.unverified_process,
+            }
+        };
+        match client.request(&request)? {
+            LocalResponse::RouteRegistered => {}
+            LocalResponse::RouteAlreadyRegistered => {
+                return Err(
+                    "selected Wire daemon observed a supervisor route without publishing it".into(),
+                );
+            }
+            response => return Err(format!("unexpected daemon response: {response:?}")),
         }
     } else {
+        if meta.hosted_claude_hook.is_some()
+            && let Err(error) = connection
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!(
+                "cannot connect to the selected Wire daemon: {error}"
+            ));
+        }
         let rpath = resolve_routes_path_for(env);
-        let mut table = RouteTable::load(Some(&rpath));
+        let (_lock, mut table, incumbent_dead_override) =
+            lock_standalone_route_registration(&rpath, persona, explicit, &route, &meta)?;
+        if let Some(claim) = meta.hosted_claude_hook {
+            let home =
+                std::env::var_os("HOME").ok_or("could not resolve the hosted Claude home")?;
+            claim.verify(registry, std::process::id(), Some(&route), Path::new(&home))?;
+        }
+        if !table.workspace_registration_needs_write(
+            registry,
+            persona,
+            &route,
+            meta.workspace_assignment.is_some(),
+        )? {
+            return Ok(());
+        }
         if explicit {
             if let Err(refusal) = table.register_route_checked(RegisterRouteCheckArgs {
                 persona: persona.to_string(),
@@ -890,7 +1020,7 @@ fn record_caller_route_with_provenance_meta(
                 hosted_session_verified: meta.hosted_session_verified,
                 unverified_process: meta.unverified_process,
                 allow_host_probes: cli_host_probes_allowed(),
-                incumbent_dead_override: None,
+                incumbent_dead_override,
                 at: now_at(),
             }) {
                 let _ = table.save(Some(&rpath));
@@ -909,6 +1039,56 @@ fn record_caller_route_with_provenance_meta(
         })?;
     }
     Ok(())
+}
+
+/// Probe outside the writer lock, then recheck that the probe still describes
+/// the incumbent we will make a route decision against.
+fn lock_standalone_route_registration(
+    path: &Path,
+    persona: &str,
+    explicit: bool,
+    route: &VendorRoute,
+    meta: &RouteRegistrationMeta<'_>,
+) -> Result<(std::fs::File, RouteTable, Option<bool>), String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for _ in 0..8 {
+        let snapshot = explicit
+            .then(|| RouteTable::load_for_write(Some(path)))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let incumbent = snapshot.as_ref().and_then(|table| table.get(persona));
+        let dead = incumbent.filter(|entry| entry.explicit).and_then(|entry| {
+            fl_wire::identity::incumbent_conflict_reason(
+                entry,
+                route.canonical_vendor(),
+                route.session_identity(),
+                route.route_pid(),
+                meta.hosted_id,
+                meta.hydration_generation,
+            )
+            .map(|_| {
+                fl_wire::identity::explicit_route_entry_is_dead(
+                    entry,
+                    Some(persona),
+                    cli_host_probes_allowed(),
+                )
+            })
+        });
+        let lock = RouteTable::lock_registration_file_until(path, deadline)
+            .map_err(|error| error.to_string())?;
+        let table = RouteTable::load_for_write(Some(path)).map_err(|error| error.to_string())?;
+        if !explicit
+            || fl_wire::identity::same_opt_registration_identity(incumbent, table.get(persona))
+        {
+            return Ok((lock, table, dead));
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    Err(format!(
+        "route incumbent for `{persona}` changed during registration; retry"
+    ))
 }
 
 /// Remove just this persona from the external Muse restore list, preserving other entries.
@@ -1019,10 +1199,13 @@ fn remove_route_at(sock: &Path, paths: &[PathBuf], persona: &str) -> Result<(), 
         }
     }
     for path in paths {
-        if !path.is_file() {
+        if matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
             continue;
         }
-        let mut routes = RouteTable::load(Some(path));
+        let _lock = RouteTable::lock_registration_file(path).map_err(|error| error.to_string())?;
+        let mut routes =
+            RouteTable::load_for_write(Some(path)).map_err(|error| error.to_string())?;
         if routes.entries.remove(persona).is_some() {
             routes.save(Some(path)).map_err(|error| error.to_string())?;
         }
@@ -1272,6 +1455,14 @@ pub fn execute_read(
         }
     }
     let store = env.open_for_scope(Some(&StateScope::Workspace))?;
+    read_from_workspace(&store, filter, ack)
+}
+
+fn read_from_workspace(
+    store: &AnyStore,
+    filter: WireFilter,
+    ack: bool,
+) -> Result<Vec<WireInboxItem>, String> {
     let mut items = store.list_wire_inbox(&filter).map_err(|e| e.to_string())?;
     if ack && let Some(ref rec) = filter.recipient {
         let now = now_at();
@@ -1289,7 +1480,7 @@ pub fn execute_read(
             }
         }
     }
-    fl_wire::hosted_recovery_notice::attach_to_local_inbox(&store, &filter, &mut items);
+    fl_wire::hosted_recovery_notice::attach_to_local_inbox(store, &filter, &mut items);
     Ok(items)
 }
 
@@ -1932,7 +2123,7 @@ pub fn run(env: &StateEnv<'_>, cmd: WireCmd) -> Result<i32, (i32, String)> {
             let host = std::env::var("HOSTNAME")
                 .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
                 .unwrap_or_else(|_| "localhost".into());
-            let handle = spawn_daemon(
+            let handle = spawn_workspace_daemon(
                 Arc::new(store),
                 DaemonConfig {
                     node_id: host.clone(),
@@ -2092,7 +2283,7 @@ fn vendor_hook_response(
         vendor_str.unwrap_or("claude")
     };
     let canonical_hook_vendor = canonical_vendor_id(hook_vendor);
-    let store_opt = hook_env.open_for_scope(Some(&StateScope::Workspace)).ok();
+    let mut store_opt = hook_env.open_for_scope(Some(&StateScope::Workspace)).ok();
 
     // Codex 0.166 shares one app-server daemon. That process keeps AGENT_PERSONA from
     // whichever session started it, so the hook environment is not the session that fired.
@@ -2217,6 +2408,43 @@ fn vendor_hook_response(
         None
     };
 
+    let hosted_claude_claim = canonical_hook_vendor == "claude"
+        && (raw_hosted_id
+            .as_deref()
+            .and_then(|id| parse_hosted_identity(id).ok())
+            .is_some_and(|(vendor, name)| {
+                vendor == "claude" && name.eq_ignore_ascii_case(&persona)
+            })
+            || (raw_hosted_id.is_none()
+                && caller_generation.is_some()
+                && env_persona
+                    .as_deref()
+                    .is_none_or(|name| name.eq_ignore_ascii_case(&persona))));
+    if hosted_claude_claim {
+        let Some(generation) = caller_generation
+            .filter(|token| fl_hub::lifecycle::is_valid_hydration_generation(token))
+        else {
+            return Ok(json!({}));
+        };
+        // In particular, a redb handle used for persona resolution must not stay
+        // open while the Owner is finishing the launch.
+        drop(store_opt.take());
+        let claim = HostedClaudeHook {
+            persona: persona.clone(),
+            generation,
+            native_session_id: session_id.clone(),
+        };
+        return Ok(
+            match execute_hosted_claude_hook(&hook_env, claim, route, event_name == "SessionStart")
+            {
+                Ok(items) => vendor_hook_output(event_name, &persona, &items),
+                Err(error) => {
+                    eprintln!("fl wire: {error}");
+                    json!({})
+                }
+            },
+        );
+    }
     let challenger_session_identity = route
         .as_ref()
         .and_then(VendorRoute::session_identity)
@@ -2270,6 +2498,8 @@ fn vendor_hook_response(
                 hydration_generation: verdict.effective_generation.as_deref(),
                 hosted_session_verified: verdict.hosted_session_verified,
                 unverified_process: verdict.unverified_process,
+                workspace_assignment: None,
+                hosted_claude_hook: None,
             },
         )
     {
@@ -2288,13 +2518,16 @@ fn vendor_hook_response(
         true,
     )
     .unwrap_or_default();
+    Ok(vendor_hook_output(event_name, &persona, &items))
+}
 
+fn vendor_hook_output(event_name: &str, persona: &str, items: &[WireInboxItem]) -> Value {
     if items.is_empty() {
-        return Ok(json!({}));
+        return json!({});
     }
 
     let mut formatted = Vec::with_capacity(items.len());
-    for item in &items {
+    for item in items {
         formatted.push(format!(
             "[fl-wire {}/{}] from {} (id: {}): {}\n{}",
             item.message.kind.as_wire(),
@@ -2307,7 +2540,7 @@ fn vendor_hook_response(
     }
     let combined = formatted.join("\n\n---\n\n");
 
-    let out = match event_name {
+    match event_name {
         "Stop" => json!({
             "decision": "block",
             "reason": format!("Incoming FerroWire message(s) for '{persona}':\n\n{combined}"),
@@ -2319,8 +2552,69 @@ fn vendor_hook_response(
             }
         }),
         _ => json!({}),
+    }
+}
+
+fn execute_hosted_claude_hook(
+    env: &StateEnv<'_>,
+    claim: HostedClaudeHook,
+    route: Option<VendorRoute>,
+    wait_for_startup: bool,
+) -> Result<Vec<WireInboxItem>, String> {
+    let (store, assignments) =
+        open_registration_registry(env, wait_for_startup.then_some(claim.generation.as_str()))
+            .map_err(|(_, error)| error)?;
+    let home = std::env::var_os("HOME").ok_or("could not resolve the hosted Claude home")?;
+    claim.verify(&store, std::process::id(), None, Path::new(&home))?;
+    if let Some(route) = route {
+        let hosted_id = format!("claude:{}", claim.persona);
+        record_caller_route_with_provenance_meta(
+            env,
+            &claim.persona,
+            route,
+            true,
+            RouteRegistrationMeta {
+                replace: false,
+                hosted_id: Some(&hosted_id),
+                hydration_generation: Some(&claim.generation),
+                hosted_session_verified: true,
+                unverified_process: false,
+                workspace_assignment: Some(WorkspaceRouteAssignment {
+                    store: &store,
+                    guard: &assignments,
+                    expected_agent: None,
+                }),
+                hosted_claude_hook: Some(&claim),
+            },
+        )?;
+    }
+
+    let filter = WireFilter {
+        recipient: Some(claim.persona.clone()),
+        unread_only: true,
+        thread_id: None,
+        correlation_id: None,
+        limit: None,
     };
-    Ok(out)
+    let sock = resolve_socket_path(env, None);
+    match LocalClient::connect(&sock, DEFAULT_LOCAL_RPC_TIMEOUT) {
+        Ok(mut client) => match client.request(&LocalRequest::ReadHostedClaudeInbox {
+            registry: assignments.identity().clone(),
+            claim,
+        })? {
+            LocalResponse::Inbox { items } => Ok(items),
+            response => Err(format!("unexpected daemon response: {response:?}")),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let _lock = RouteTable::lock_registration_file(&resolve_routes_path_for(env))
+                .map_err(|error| error.to_string())?;
+            claim.verify(&store, std::process::id(), None, Path::new(&home))?;
+            read_from_workspace(&store, filter, true)
+        }
+        Err(error) => Err(format!(
+            "cannot connect to the selected Wire daemon: {error}"
+        )),
+    }
 }
 
 pub fn run_agent_msg(env: &StateEnv<'_>, cli: AgentMsgCli) -> Result<i32, (i32, String)> {
@@ -2419,7 +2713,12 @@ pub fn run_agent_msg(env: &StateEnv<'_>, cli: AgentMsgCli) -> Result<i32, (i32, 
             let target = resolve_agent(&store, &name).map_err(|e| (1, e))?;
             let by = target.name_key.clone();
             let retired = store
-                .retire_agent(&target.id, now_at(), &by)
+                .retire_agent_with_policy(
+                    &target.id,
+                    now_at(),
+                    &by,
+                    AgentRegistrationPolicy::MemberOnly,
+                )
                 .map_err(|e| (1, e.to_string()))?;
             sync_store_retired_personas(&store);
             remove_caller_route(env, &by)
@@ -2513,6 +2812,123 @@ fn execute_register_with_hydration_env(
     )
 }
 
+/// Supervisor hydration reuses the Owner's assignment without rewriting it. A non-replace
+/// request is still a collision, and an ordinary registration never takes this path.
+fn supervisor_reattachment<'a>(
+    args: &RegisterAgentArgs,
+    existing: Option<&'a AgentRecord>,
+) -> Result<Option<&'a AgentRecord>, StoreError> {
+    if let Some(supervisor) = existing.filter(|record| record.role.has_review_authority()) {
+        if !args.replace {
+            return Err(StoreError::AgentCollision {
+                name_key: supervisor.name_key.clone(),
+                existing_id: supervisor.id.clone(),
+                status: supervisor.status,
+            });
+        }
+        let project = validate_slug(&args.project)
+            .map_err(|error| StoreError::InvalidState(error.to_string()))?;
+        let mut extra_areas = args
+            .extra_areas
+            .iter()
+            .map(|area| {
+                validate_slug(area).map_err(|error| StoreError::InvalidState(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        extra_areas.sort();
+        extra_areas.dedup();
+        if supervisor.status == AgentStatus::Active
+            && supervisor.project == project
+            && supervisor.role == args.role
+            && supervisor.extra_areas == extra_areas
+        {
+            return Ok(Some(supervisor));
+        }
+    }
+    AgentRegistrationPolicy::MemberOnly.check(args, existing)?;
+    Ok(None)
+}
+
+/// A launch generation is a sequencing fence. A supervisor can only publish a route to
+/// a native destination already recorded by Hub, or restamp that same installed route.
+fn hosted_supervisor_route(
+    assignment: &HostedRegistrationAssignment,
+    supervisor: &AgentRecord,
+    captured: &VendorRoute,
+    incumbent: Option<&VendorRoute>,
+) -> Option<VendorRoute> {
+    if !assignment.project.eq_ignore_ascii_case(&supervisor.project)
+        || assignment.role != supervisor.role
+    {
+        return None;
+    }
+    let (_, native_id) = captured.session_identity()?;
+    if !fl_wire::identity::is_native_session_id(native_id)
+        || assignment.native_session_id.as_deref() != Some(native_id)
+    {
+        return None;
+    }
+    match captured {
+        VendorRoute::Codex { .. } => Some(VendorRoute::Codex {
+            thread_id: native_id.to_string(),
+            cwd: assignment.cwd.clone(),
+        }),
+        _ => incumbent.filter(|route| *route == captured).cloned(),
+    }
+}
+
+fn registration_error(error: StoreError) -> (i32, String) {
+    let code = match error {
+        StoreError::AgentCollision { .. } | StoreError::LeadTaken { .. } => 2,
+        _ => 1,
+    };
+    (code, error.to_string())
+}
+
+fn open_registration_registry(
+    env: &StateEnv<'_>,
+    generation: Option<&str>,
+) -> Result<(AnyStore, RegistryAuthorityGuard), (i32, String)> {
+    const STARTUP_WAIT: Duration = Duration::from_secs(5);
+    const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+    let store = env
+        .open_for_scope(Some(&StateScope::Workspace))
+        .map_err(|error| (1, error))?;
+    let error = match RegistryAuthorityGuard::acquire(&store, false) {
+        Ok(guard) => return Ok((store, guard)),
+        Err(error) => error,
+    };
+    if !matches!(error, RegistryAuthorityError::Busy)
+        || sanitize_generation_token(generation).is_none()
+    {
+        return Err((1, error.to_string()));
+    }
+
+    // A hosted agent can start before the Owner finishes its launch. Drop the store while
+    // waiting, so the Owner can continue registration and publish the final hosted record.
+    let path = store.registry_path().map_err(registration_error)?;
+    let kind = store.kind();
+    drop(store);
+    let deadline = Instant::now() + STARTUP_WAIT;
+    loop {
+        std::thread::sleep(RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+        if Instant::now() >= deadline {
+            return Err((1, RegistryAuthorityError::Busy.to_string()));
+        }
+        match RegistryAuthorityGuard::acquire_for_bound_file(path.clone(), kind, false) {
+            Ok(guard) => match guard.try_reopen_store() {
+                Ok(store) if Instant::now() < deadline => return Ok((store, guard)),
+                Ok(_) => return Err((1, RegistryAuthorityError::Busy.to_string())),
+                Err(RegistryAuthorityError::Store(error)) if fl_store::is_redb_busy(&error) => {}
+                Err(error) => return Err((1, error.to_string())),
+            },
+            Err(RegistryAuthorityError::Busy) => {}
+            Err(error) => return Err((1, error.to_string())),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_register_with_hydration_env_output(
     env: &StateEnv<'_>,
@@ -2536,7 +2952,7 @@ fn execute_register_with_hydration_env_output(
                 .collect()
         })
         .unwrap_or_default();
-    let by = name.trim().to_ascii_lowercase();
+    let (by, _, _) = validate_agent_identity(&name, None).map_err(|error| (1, error))?;
     let captured_route = capture_current_env_route();
     let trimmed_hid = hosted_id.map(str::trim).filter(|s| !s.is_empty());
     let challenger_vendor_from_env = captured_route
@@ -2575,9 +2991,9 @@ fn execute_register_with_hydration_env_output(
         caller_generation
     };
 
-    let store = env
-        .open_for_scope(Some(&StateScope::Workspace))
-        .map_err(|e| (1, e))?;
+    // Route publication is an external effect of the checked assignment. Hold the
+    // workspace guard until publication, registration and hydration acknowledgement finish.
+    let (store, assignments) = open_registration_registry(env, fence_generation)?;
 
     let captured_session_id = captured_route
         .as_ref()
@@ -2619,58 +3035,95 @@ fn execute_register_with_hydration_env_output(
         .is_some_and(|g| !g.is_empty())
         && verdict.effective_generation.is_none();
 
-    let existing = store.agent_by_name(&by).map_err(|e| (1, e.to_string()))?;
-    // Run `fence_hydration_register` and route update AFTER `evaluate_registration_guard`
-    // succeeds (and only when `replace || existing.is_none()`), BEFORE writing the agent
-    // registration or hydration receipt to the store.
-    if replace || existing.is_none() {
-        fl_hub::lifecycle::fence_hydration_register(&store, &by, fence_generation)
-            .map_err(|msg| (1, msg))?;
-        if let Some(route) = captured_route {
-            record_caller_route_with_provenance_meta(
-                env,
-                &by,
-                route,
-                true,
-                RouteRegistrationMeta {
-                    replace,
-                    hosted_id: verdict.effective_hosted_id.as_deref(),
-                    hydration_generation: verdict.effective_generation.as_deref(),
-                    hosted_session_verified: verdict.hosted_session_verified,
-                    unverified_process: verdict.unverified_process,
-                },
-            )
-            .map_err(|error| (1, format!("route registration failed: {error}")))?;
-        }
-    }
-
-    let (parsed_role, extras) = preserve_on_replace(
+    let existing = store.agent_by_name(&by).map_err(registration_error)?;
+    let (role, extra_areas) = preserve_on_replace(
         existing.as_ref(),
         replace,
         parsed_role,
         extras,
         extra_areas.is_some(),
     );
-    match store.register_agent(RegisterAgentArgs {
+    let args = RegisterAgentArgs {
         display_name: name,
         email: None,
         project,
-        role: parsed_role,
-        extra_areas: extras,
+        role,
+        extra_areas,
         create_area: true,
         replace,
         at: now_at(),
-        by,
-    }) {
+        by: by.clone(),
+    };
+    if replace || existing.is_none() {
+        fl_hub::lifecycle::fence_hydration_register(&store, &by, fence_generation)
+            .map_err(|msg| (1, msg))?;
+    }
+    let reattachment =
+        supervisor_reattachment(&args, existing.as_ref()).map_err(registration_error)?;
+    let mut hosted_reattachment = false;
+    let route = match (reattachment, captured_route) {
+        (Some(supervisor), Some(captured)) => {
+            let incumbent = existing_route_for(env, &by);
+            let hosted_route = verdict.hosted_assignment.as_ref().and_then(|assignment| {
+                hosted_supervisor_route(assignment, supervisor, &captured, incumbent.as_ref())
+            });
+            hosted_reattachment = hosted_route.is_some();
+            let same_route = incumbent.as_ref().is_some_and(|route| {
+                route == &captured
+                    || (route.canonical_vendor() == captured.canonical_vendor()
+                        && route.session_identity().is_some()
+                        && route.session_identity() == captured.session_identity())
+            });
+            if !hosted_reattachment && !same_route {
+                return Err(registration_error(
+                    StoreError::SupervisorRegistrationRequiresOwner,
+                ));
+            }
+            hosted_route
+        }
+        (Some(_), None) => None,
+        (None, route) if replace || existing.is_none() => route,
+        (None, _) => None,
+    };
+
+    if let Some(route) = route {
+        record_caller_route_with_provenance_meta(
+            env,
+            &by,
+            route,
+            true,
+            RouteRegistrationMeta {
+                replace,
+                hosted_id: verdict.effective_hosted_id.as_deref(),
+                hydration_generation: verdict.effective_generation.as_deref(),
+                hosted_session_verified: verdict.hosted_session_verified,
+                unverified_process: verdict.unverified_process,
+                workspace_assignment: Some(WorkspaceRouteAssignment {
+                    store: &store,
+                    guard: &assignments,
+                    expected_agent: existing.as_ref(),
+                }),
+                hosted_claude_hook: None,
+            },
+        )
+        .map_err(|error| (1, format!("route registration failed: {error}")))?;
+    }
+
+    let result = if let Some(supervisor) = reattachment {
+        Ok(supervisor.clone())
+    } else {
+        store.register_agent_with_policy(args, AgentRegistrationPolicy::MemberOnly)
+    };
+    match result {
         Ok(rec) => {
             sync_store_retired_personas(&store);
             let ack_pid = captured_route_pid.or_else(|| {
                 fl_wire::identity::find_nearest_vendor_cli_ancestor_pid(std::process::id())
             });
-            let hydration_ack = match fl_hub::lifecycle::record_hydration_ack_with_runtime(
+            let hydration_ack = match fl_hub::lifecycle::record_hydration_ack_with_shared_authority(
                 &store,
                 &rec.name_key,
-                replace,
+                replace && (reattachment.is_none() || hosted_reattachment),
                 verdict.effective_generation.as_deref(),
                 verdict.effective_hosted_id.as_deref(),
                 ack_pid,
@@ -2737,10 +3190,7 @@ fn execute_register_with_hydration_env_output(
                 },
             )
         }
-        Err(e @ (StoreError::AgentCollision { .. } | StoreError::LeadTaken { .. })) => {
-            Err((2, e.to_string()))
-        }
-        Err(e) => Err((1, e.to_string())),
+        Err(error) => Err(registration_error(error)),
     }
 }
 
@@ -3367,6 +3817,63 @@ pub(crate) mod tests {
         let roster: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(roster["ada"]["session_id"], "keep");
     }
+
+    #[test]
+    fn standalone_raw_route_requires_the_workspace_fence_and_preserves_supervisor_routes() {
+        let rig = HookRig::new(Some("ada"));
+        let env = StateEnv {
+            explicit_db: Some(&rig.db),
+            default_store: &rig.db,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        let registry = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        registry
+            .register_agent(RegisterAgentArgs {
+                display_name: "Ada".into(),
+                email: None,
+                project: "sample".into(),
+                role: AgentRole::Lead,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: now_at(),
+                by: "owner".into(),
+            })
+            .unwrap();
+        let route = VendorRoute::Codex {
+            thread_id: "installed-thread".into(),
+            cwd: None,
+        };
+        let register = |name| record_caller_route_with_provenance(&env, name, route.clone(), true);
+        assert!(
+            register("ada")
+                .unwrap_err()
+                .contains("verified hosted assignment")
+        );
+        let path = rig.routes_path();
+        assert!(!path.exists());
+
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit("ada", route.clone(), now_at());
+        routes.save(Some(&path)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let owner = RegistryAuthorityGuard::acquire(&registry, true).unwrap();
+        assert!(
+            register("ada")
+                .unwrap_err()
+                .contains("operation is in progress")
+        );
+        drop(owner);
+        register("ada").unwrap();
+        assert!(
+            register("alias")
+                .unwrap_err()
+                .contains("workspace supervisor")
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
     #[test]
     fn registering_a_non_muse_route_prunes_only_that_personas_muse_roster_entry() {
         let rig = HookRig::new(Some("ada"));
@@ -5111,11 +5618,27 @@ pub(crate) mod tests {
         // Also verify hosted Claude-inside-Claude behavior when a live HostedSessionRecord exists:
         // (a) same-generation child PID while old_pid is alive -> refused, unread mail unacked;
         // (b) in-process `/clear` (same PID, new session_id, gen-1) -> allowed;
-        // (c) verified newer generation restart (new PID, new session_id, gen-2) -> allowed.
+        // (c) a newer generation with a fabricated endpoint is still refused.
+        if !cfg!(target_os = "linux") {
+            return;
+        }
         let claude_gen1 = "01a10000-0000-7000-8000-000000000001";
         let claude_gen2 = "01a10000-0000-7000-8000-000000000002";
         {
             let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+            store
+                .register_agent(RegisterAgentArgs {
+                    display_name: "Feira".into(),
+                    email: None,
+                    project: "ferroloop".into(),
+                    role: AgentRole::Assistant,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace: false,
+                    at: now_at(),
+                    by: "owner".into(),
+                })
+                .unwrap();
             let hosted_claude = fl_hub::lifecycle::HostedSessionRecord {
                 session_id: "claude:feira".into(),
                 persona: "feira".into(),
@@ -5147,9 +5670,9 @@ pub(crate) mod tests {
                 runtime_spawned: true,
                 tombstone_ids: Vec::new(),
                 vendor_session_id: Some("claude-parent-sid".into()),
-                pid: None,
+                pid: Some(std::process::id()),
                 runtime_leader_pid: None,
-                pid_start_time: None,
+                pid_start_time: fl_wire::identity::proc_start_time_ticks(std::process::id()),
                 created_at_ms: 10,
                 updated_at_ms: 10,
                 decommission_prepared_at_ms: None,
@@ -5158,6 +5681,7 @@ pub(crate) mod tests {
         }
 
         let parent_sock = rig.dir.path().join(format!("{}.sock", std::process::id()));
+        let _listener = std::os::unix::net::UnixListener::bind(&parent_sock).unwrap();
         let mut live_claude_table = RouteTable::default();
         live_claude_table.upsert_explicit_with_meta(
             "feira",
@@ -5203,16 +5727,7 @@ pub(crate) mod tests {
             &after_claude.get("feira").unwrap().route,
             VendorRoute::Claude { session_id, .. } if session_id == "claude-parent-sid"
         ));
-        assert_eq!(
-            after_claude
-                .registration_diagnostics
-                .last()
-                .map(|d| (d.outcome, d.reason)),
-            Some((
-                RegistrationDiagnosticOutcome::Refused,
-                RegistrationConflictReason::HostedIdentityMismatch,
-            ))
-        );
+        assert!(after_claude.registration_diagnostics.is_empty());
 
         // (b) In-process `/clear` (`claude_hook_pid == old_pid`, new `session_id`, `gen-1`) -> allowed!
         unsafe {
@@ -5243,7 +5758,7 @@ pub(crate) mod tests {
                 if *pid == std::process::id() && session_id == "claude-cleared-sid"
         ));
 
-        // (c) Verified newer generation restart (`claude_hook_pid != old_pid`, new `session_id`, `gen-2`) -> allowed!
+        // (c) A new generation and session ID do not authorize a bogus endpoint.
         {
             let mut restarted = fl_hub::lifecycle::find_hosted_session(&store, &["claude:feira"])
                 .unwrap()
@@ -5270,26 +5785,9 @@ pub(crate) mod tests {
             }),
         );
         assert_eq!(restart_out, json!({}));
-        let after_restart = RouteTable::load(Some(&rig.routes_path()));
-        let restarted_entry = after_restart.get("feira").unwrap();
-        assert!(matches!(
-            &restarted_entry.route,
-            VendorRoute::Claude { pid: 777777, session_id, .. }
-                if session_id == "claude-restarted-gen2-sid"
-        ));
         assert_eq!(
-            restarted_entry.hydration_generation.as_deref(),
-            Some(claude_gen2)
-        );
-        assert_eq!(
-            after_restart
-                .registration_diagnostics
-                .last()
-                .map(|d| (d.outcome, d.reason)),
-            Some((
-                RegistrationDiagnosticOutcome::Replaced,
-                RegistrationConflictReason::HydrationGenerationMismatch,
-            ))
+            RouteTable::load(Some(&rig.routes_path())).get("feira"),
+            after_clear.get("feira")
         );
     }
 
@@ -6234,7 +6732,26 @@ pub(crate) mod tests {
                 );
             }
 
-            // End-to-end hook execution via `rig.run` when `rec.pid` matches the test process:
+            // End-to-end protected hook execution with a real listener.
+            let _listener = (vendor == "claude").then(|| {
+                store
+                    .register_agent(RegisterAgentArgs {
+                        display_name: "Feira".into(),
+                        email: None,
+                        project: "ferroloop".into(),
+                        role: AgentRole::Assistant,
+                        extra_areas: vec![],
+                        create_area: true,
+                        replace: false,
+                        at: now_at(),
+                        by: "owner".into(),
+                    })
+                    .unwrap();
+                std::os::unix::net::UnixListener::bind(
+                    rig.dir.path().join(format!("{}.sock", std::process::id())),
+                )
+                .unwrap()
+            });
             rec.pid = Some(std::process::id());
             rec.pid_start_time = fl_wire::identity::proc_start_time_ticks(std::process::id());
             fl_hub::lifecycle::persist_hosted_session(&store, &rec, "owner").unwrap();
@@ -6286,7 +6803,7 @@ pub(crate) mod tests {
 
         // 1b. Hosted Claude session with `pid: Some(std::process::id())`:
         // a same-vendor Claude child socket (`888999 != std::process::id()`) inheriting
-        // `FL_HOSTED_ID` and `AGENT_HYDRATION_GENERATION` is refused with `HostedIdentityMismatch`!
+        // `FL_HOSTED_ID` and `AGENT_HYDRATION_GENERATION` is refused before publication.
         let root_claude_route = VendorRoute::Claude {
             pid: std::process::id(),
             session_id: "claude-root-sid".into(),
@@ -6322,22 +6839,11 @@ pub(crate) mod tests {
         assert_eq!(claude_child_out, json!({}));
         assert_eq!(rig.route_of("feira"), Some(root_claude_route));
         let after_claude_child = RouteTable::load(Some(&rig.routes_path()));
-        assert_eq!(
-            after_claude_child.registration_diagnostics.last().map(|d| (
-                d.outcome,
-                d.reason,
-                d.unverified_process
-            )),
-            Some((
-                RegistrationDiagnosticOutcome::Refused,
-                RegistrationConflictReason::HostedIdentityMismatch,
-                false,
-            ))
-        );
+        assert!(after_claude_child.registration_diagnostics.is_empty());
 
         // 2. Pre-deploy Claude incumbent with `hydration_generation: None` and live `old_pid`
         // vs child Claude with inherited `AGENT_HYDRATION_GENERATION` and different PID (`999111 != std::process::id()`) -> refused!
-        // And when `record.pid` is `None`, the diagnostic records `unverified_process: true`.
+        // Missing saved process evidence cannot authorize a hosted hook.
         {
             let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
             let rec_no_pid = fl_hub::lifecycle::HostedSessionRecord {
@@ -6421,19 +6927,7 @@ pub(crate) mod tests {
             "pre-deploy Claude incumbent with hydration_generation: None and live PID must refuse child Claude PID"
         );
         let after_predeploy = RouteTable::load(Some(&rig.routes_path()));
-        let last_diag = after_predeploy
-            .registration_diagnostics
-            .last()
-            .expect("diagnostic recorded");
-        assert_eq!(last_diag.outcome, RegistrationDiagnosticOutcome::Refused);
-        assert_eq!(
-            last_diag.reason,
-            RegistrationConflictReason::HostedIdentityMismatch
-        );
-        assert!(
-            last_diag.unverified_process,
-            "record with pid: None must set unverified_process: true on diagnostic"
-        );
+        assert!(after_predeploy.registration_diagnostics.is_empty());
     }
 
     #[test]

@@ -14,6 +14,8 @@ fn env(home: &TempDir) -> LifecycleEnv<'_> {
         runtime: &TmuxRuntime,
         key_probe: &ProvisionedKeys,
         workspace_root: None,
+        spin_up_scope_root: None,
+        hydration_start: None,
         log_hydration_warnings: true,
         lifecycle_fence: None,
         blocker_evidence: None,
@@ -327,6 +329,29 @@ fn prepare_sends_the_handoff_prompt_and_execute_after_it_completes_the_remodel()
     );
     assert_eq!(record(&store, "grok:felicity").status, STATUS_RUNNING);
     assert!(RouteTable::load(Some(&routes)).get("felicity").is_none());
+}
+
+#[test]
+fn peer_supervisor_remodel_requires_owner_before_recording_a_handoff() {
+    let store = MemStore::default();
+    let home = TempDir::new().unwrap();
+    let env = env(&home);
+    spin(&store, &env, "jarvis", "lab-manager", "claude");
+    let before = agent(&store, "jarvis");
+    let events = store.registry_events_after(0).unwrap();
+
+    for mode in ["prepare", "execute"] {
+        let request = RemodelRequest {
+            mode: Some(mode.into()),
+            ..remodel_req("codex")
+        };
+        let err = remodel(&store, &env, "claude:jarvis", &request, Caller::Peer).unwrap_err();
+        assert_eq!(err.status(), 403, "{mode}: {err}");
+    }
+    assert_eq!(agent(&store, "jarvis"), before);
+    assert_eq!(store.registry_events_after(0).unwrap(), events);
+    assert_eq!(record(&store, "claude:jarvis").status, STATUS_RUNNING);
+    assert!(handoff(&store, "jarvis").is_none());
 }
 
 #[test]
@@ -1374,7 +1399,7 @@ fn the_precheck_refuses_what_a_remodel_refuses_and_touches_nothing() {
     // A session spin-up cannot restore, for a peer; and a decommissioned record.
     let store = MemStore::default();
     let off = self::env(&home);
-    register(&store, "jarvis", AgentRole::LabManager);
+    register(&store, "jarvis", AgentRole::Assistant);
     let prepare = RemodelRequest {
         mode: Some("prepare".into()),
         ..remodel_req("codex")
@@ -1431,7 +1456,7 @@ fn a_remodel_that_could_not_be_restored_needs_the_owner_and_warns() {
     let store = MemStore::default();
     let home = TempDir::new().unwrap();
     let env = env(&home);
-    register(&store, "jarvis", AgentRole::LabManager);
+    register(&store, "jarvis", AgentRole::Assistant);
     // The Owner's prepare adopts the session under an id that names no vendor.
     let prepare = RemodelRequest {
         mode: Some("prepare".into()),

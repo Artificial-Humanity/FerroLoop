@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
-import type { ReactNode, RefObject } from "react";
-import type { HubApiClient } from "../../api/client";
+import type { FormEvent, ReactNode, RefObject } from "react";
+import { HubApiError, type HubApiClient } from "../../api/client";
 import type {
   CreateProjectRequest,
   ProjectKind,
@@ -76,9 +76,11 @@ function NewProjectForm({
   const [attempted, setAttempted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
+  const [formatConsent, setFormatConsent] = useState<"required" | "confirmed" | null>(null);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  const formatConsentRef = useRef<HTMLInputElement>(null);
   const submitRef = useRef<HTMLButtonElement>(null);
   const [errorFocusTick, setErrorFocusTick] = useState(0);
   const returnFocusRef = useRef(returnFocusTo);
@@ -129,10 +131,9 @@ function NewProjectForm({
     };
   }, []);
 
-  // After a failed create the focused (now re-enabled) field was disabled
-  // while busy, so focus would be lost; park it on the submit button.
+  // Restore focus after the request re-enables the form.
   useEffect(() => {
-    if (errorFocusTick > 0) submitRef.current?.focus();
+    if (errorFocusTick > 0) (formatConsentRef.current ?? submitRef.current)?.focus();
   }, [errorFocusTick]);
 
   useEffect(() => {
@@ -167,6 +168,10 @@ function NewProjectForm({
     // busyRef flips synchronously so a fast double submit cannot slip through
     // before the busy state re-renders.
     if (busyRef.current) return;
+    if (formatConsent === "required") {
+      formatConsentRef.current?.focus();
+      return;
+    }
     setAttempted(true);
     setServerError(null);
     if (errors.name || errors.slug || errors.path || errors.github) {
@@ -192,6 +197,7 @@ function NewProjectForm({
     // Let the hub resolve an untouched preview, including historical project slugs.
     if (slugManual) req.slug = trimmedSlug;
     if (isNested && createParent) req.create_parent = true;
+    if (formatConsent === "confirmed") req.raise_format = true;
     if (trimmedPurpose) req.purpose = trimmedPurpose;
     if (isProject) {
       req.path = trimmedPath;
@@ -207,10 +213,19 @@ function NewProjectForm({
     try {
       created = await apiClient.createProject(req);
     } catch (err) {
-      setServerError(
+      const needsConsent =
+        err instanceof HubApiError &&
+        err.status === 409 &&
+        err.details?.needs_raise_format === true;
+      setFormatConsent(needsConsent ? "required" : null);
+      const errorMessage =
         err instanceof Error && err.message
           ? err.message
-          : "Could not create the project.",
+          : "Could not create the project.";
+      setServerError(
+        needsConsent
+          ? "Creating the first linked project upgrades the store format. Upgrade every FerroLoop process that opens this store before continuing."
+          : errorMessage,
       );
       busyRef.current = false;
       setBusy(false);
@@ -280,6 +295,12 @@ function NewProjectForm({
 
         <form
           noValidate
+          onChange={(e: FormEvent<HTMLFormElement>) => {
+            if (formatConsent && e.target !== formatConsentRef.current) {
+              setFormatConsent(null);
+              setServerError(null);
+            }
+          }}
           onSubmit={(e) => {
             e.preventDefault();
             void submit();
@@ -511,6 +532,7 @@ function NewProjectForm({
 
           {serverError && (
             <div
+              id={`${uid}-server-error`}
               role="alert"
               data-testid="new-project-error"
               className="fd-card"
@@ -524,6 +546,24 @@ function NewProjectForm({
             >
               {serverError}
             </div>
+          )}
+
+          {formatConsent && (
+            <label
+              htmlFor={`${uid}-format-consent`}
+              style={{ display: "flex", gap: "8px", alignItems: "center", fontSize: "12px" }}
+            >
+              <input
+                id={`${uid}-format-consent`}
+                ref={formatConsentRef}
+                type="checkbox"
+                aria-describedby={serverError ? `${uid}-server-error` : undefined}
+                checked={formatConsent === "confirmed"}
+                disabled={busy}
+                onChange={(e) => setFormatConsent(e.target.checked ? "confirmed" : "required")}
+              />
+              Every FerroLoop process that opens this store runs a compatible version
+            </label>
           )}
 
           <div
@@ -548,9 +588,9 @@ function NewProjectForm({
               type="submit"
               data-testid="new-project-submit"
               className="fd-btn fd-btn-primary"
-              disabled={busy}
+              disabled={busy || formatConsent === "required"}
             >
-              {busy ? "Creating..." : "Create"}
+              {busy ? "Creating..." : formatConsent ? "Upgrade store and create" : "Create"}
             </button>
           </div>
         </form>

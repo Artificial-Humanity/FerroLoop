@@ -22,3 +22,7 @@
 	path = submodules/FerroGate
 	url = https://github.com/Artificial-Humanity/FerroGate.git
 	branch = main
+[submodule "submodules/FerroHost"]
+	path = submodules/FerroHost
+	url = https://github.com/Artificial-Humanity/FerroHost.git
+	branch = main

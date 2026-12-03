@@ -11,7 +11,7 @@ base64.workspace = true
 fl-core = { path = "../core", features = ["counted-tokens"] }
 fl-exec = { path = "../exec" }
 fl-gate = { path = "../gate" }
-fl-host-proto = { path = "../host-proto" }
+fl-host-proto = { path = "../../submodules/FerroHost/proto" }
 fl-install = { path = "../install" }
 fl-mcp = { path = "../mcp" }
 fl-github = { path = "../github" }
@@ -36,7 +36,7 @@ uuid.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
-fl-host-proto = { path = "../host-proto", features = ["hub-test-isolation"] }
+fl-host-proto = { path = "../../submodules/FerroHost/proto", features = ["hub-test-isolation"] }
 # Tests only: the real vendor catalogs and host adapters, so a test can check that a spin-up
 # spawns what each catalog preset compiles to (#667). The architecture check reads no
 # dev-dependencies; the Hub itself still never depends on this crate.

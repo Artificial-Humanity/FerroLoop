@@ -12,30 +12,32 @@
 //! directory then, and the Hub lists a project from a store file there, so the Hub keeps
 //! listing the slug (with no path) until `delete_store` removes the file as well.
 //!
-//! The directory checks run twice: before anything changes, and again right before the
-//! directory is removed. Between the second run and `remove_dir_all` there is a window no
-//! check closes: if an ancestor of the directory is swapped for a link in that window, the
-//! removal follows the link. `fl` does not hold a handle on the directory to prevent that, so a
-//! directory that another process can rename while it is deleted is not safe to delete with
-//! this flow. The config lock that serializes edits is held in this process only: a second
-//! `fl` process or an editor can still change the config file while a flow runs.
+//! Filesystem checks run at preflight, before unregistration, and immediately before removal.
+//! FerroLoop's config and topology writers share cross-process guards. A process bypassing
+//! those guards can race the last check and removal by editing config or renaming a path.
+//! `fl` does not hold a handle to the directory, so a workspace where another process can
+//! swap a directory ancestor for a symlink during removal is unsafe for this flow.
 
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 
 use fl_core::agent::{AgentRecord, AgentRole, AreaRecord, RegisterAgentArgs};
-use fl_core::store::{AgentRegistry, Catalog, check_project_removable};
+use fl_core::store::{AgentRegistry, Catalog, StoreError, check_project_removable};
 use fl_store::AnyStore;
+use fl_store::director::{DirectorEditError, ProjectAreaEdit};
 use serde::{Deserialize, Serialize};
 use toml_edit::DocumentMut;
 
 use crate::lifecycle::{self, LifecycleEnv, SessionTarget};
+use crate::project_config_edit::{ConfigMutation, ConfigSnapshot};
 use crate::project_config_lock;
 use crate::project_init::{
     ConfigEntry, InitError, InitPaths, ProjectKind, checked_slug, config_entries, conflict,
-    default_purpose, failed, invalid, read_config, remove_blocks, same_root, write_atomic,
+    default_purpose, failed, invalid, recover_project_configuration, same_root,
 };
-use crate::project_list::{ProjectSummary, StoreHint, agent_in_project, held_slug, list_projects};
+use crate::project_list::{
+    ProjectSummary, StoreHint, agent_in_project, held_slug, list_projects_from_entries,
+};
 
 /// The extension of a FerroStore file.
 const FLS: &str = "fls";
@@ -68,6 +70,15 @@ pub struct DeleteOutcome {
     pub dir_deleted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl DeleteOutcome {
+    fn record_error(&mut self, error: String) {
+        self.error = Some(match self.error.take() {
+            Some(previous) => format!("{previous}; {error}"),
+            None => error,
+        });
+    }
 }
 
 /// Why a deletion was refused or failed.
@@ -234,6 +245,7 @@ fn depth(path: &Path) -> usize {
         .count()
 }
 
+#[derive(Clone)]
 struct DirCheck<'a> {
     slug: &'a str,
     current: &'a ProjectSummary,
@@ -247,6 +259,17 @@ struct DirCheck<'a> {
 }
 
 impl DirCheck<'_> {
+    fn validate_current(&self, bindings: &CurrentBindings) -> Result<PathBuf, InitError> {
+        DirCheck {
+            area: bindings.area.as_ref(),
+            entries: &bindings.entries,
+            listed: &bindings.listed,
+            held: &bindings.held,
+            ..self.clone()
+        }
+        .validate()
+    }
+
     /// The canonical directory to delete, or why it is not safe to. Reads only.
     fn validate(&self) -> Result<PathBuf, InitError> {
         let slug = self.slug;
@@ -486,13 +509,80 @@ fn store_files(store: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn registered_stores(
+    slug: &str,
+    entries: &[ConfigEntry],
+    listed: &[ProjectSummary],
+) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .filter(|e| e.slug().as_deref() == Some(slug))
+        .filter_map(|e| e.store.as_deref().map(PathBuf::from))
+        .chain(
+            listed
+                .iter()
+                .filter(|p| p.slug == slug)
+                .filter_map(|p| p.store_path.as_deref().map(PathBuf::from)),
+        )
+        .flat_map(|p| both_forms(&resolve_loose(&p)))
+        .collect()
+}
+
+struct StoreRemoval {
+    path: PathBuf,
+    parent: PathBuf,
+    registered_here: Vec<PathBuf>,
+}
+
+impl StoreRemoval {
+    fn plan(path: PathBuf, slug: &str, entries: &[ConfigEntry], listed: &[ProjectSummary]) -> Self {
+        Self {
+            parent: store_parent(&path),
+            path,
+            registered_here: registered_stores(slug, entries, listed),
+        }
+    }
+
+    fn validate(
+        &self,
+        slug: &str,
+        entries: &[ConfigEntry],
+        listed: &[ProjectSummary],
+        paths: &InitPaths,
+    ) -> Result<Vec<PathBuf>, InitError> {
+        if store_parent(&self.path) != self.parent {
+            return Err(conflict(format!(
+                "the parent directory of {} changed after preflight",
+                self.path.display()
+            )));
+        }
+        check_store_files(
+            slug,
+            &self.path,
+            &self.registered_here,
+            entries,
+            listed,
+            paths,
+        )
+    }
+}
+
+fn store_parent(path: &Path) -> PathBuf {
+    resolve_loose(
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )
+}
+
 /// Refuses a store that is not this project's alone: one that is not a store file by its name
 /// (`.fls`, or the older `.redb`), the workspace store, another project's store, a link or a
 /// directory; and one that is neither in the stores' directory nor the store this project
-/// itself registers.
-pub(crate) fn check_store(
+/// itself registered before unregistration removed its binding.
+fn check_store_files(
     slug: &str,
     store: &Path,
+    registered_here: &[PathBuf],
     entries: &[ConfigEntry],
     listed: &[ProjectSummary],
     paths: &InitPaths,
@@ -509,18 +599,6 @@ pub(crate) fn check_store(
             store.display()
         )));
     }
-    let registered_here: Vec<PathBuf> = entries
-        .iter()
-        .filter(|e| e.slug().as_deref() == Some(slug))
-        .filter_map(|e| e.store.as_deref().map(PathBuf::from))
-        .chain(
-            listed
-                .iter()
-                .filter(|p| p.slug == slug)
-                .filter_map(|p| p.store_path.as_deref().map(PathBuf::from)),
-        )
-        .flat_map(|p| both_forms(&resolve_loose(&p)))
-        .collect();
     let store_dir = resolve_loose(&paths.store_dir);
     let files = store_files(store);
     let ws = resolve_loose(&paths.workspace_store);
@@ -587,6 +665,65 @@ pub(crate) fn check_store(
     Ok(files)
 }
 
+#[cfg(test)]
+pub(crate) fn check_store(
+    slug: &str,
+    store: &Path,
+    entries: &[ConfigEntry],
+    listed: &[ProjectSummary],
+    paths: &InitPaths,
+) -> Result<Vec<PathBuf>, InitError> {
+    StoreRemoval::plan(store.to_path_buf(), slug, entries, listed)
+        .validate(slug, entries, listed, paths)
+}
+
+struct CurrentBindings {
+    entries: Vec<ConfigEntry>,
+    held: Vec<fl_core::model::Project>,
+    listed: Vec<ProjectSummary>,
+    area: Option<AreaRecord>,
+}
+
+impl CurrentBindings {
+    fn read(
+        doc: &DocumentMut,
+        ctx: &DeleteContext<'_>,
+        ws: &AnyStore,
+        slug: &str,
+    ) -> Result<Self, InitError> {
+        let st = |e: StoreError| failed(format!("workspace store: {e}"));
+        let entries = config_entries(doc, &ctx.paths.config_path)?;
+        let held = ws.list_projects().map_err(st)?;
+        let listed = list_projects_from_entries(&entries, ctx.stores, &held, ws)?;
+        let area = ws.get_area(slug).map_err(st)?;
+        Ok(Self {
+            entries,
+            held,
+            listed,
+            area,
+        })
+    }
+
+    fn check_unregistered(&self, slug: &str) -> Result<(), InitError> {
+        // A store hint for this slug can still be listed until the file is removed.
+        if self.area.is_some()
+            || self
+                .entries
+                .iter()
+                .any(|e| e.slug().as_deref() == Some(slug))
+            || self
+                .held
+                .iter()
+                .any(|p| held_slug(&p.root).as_deref() == Some(slug))
+        {
+            return Err(conflict(format!(
+                "project `{slug}` was registered again before cleanup"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The agents moved to `target`: `project` becomes the target when it named this project, and an
 /// extra area of this project becomes the target.
 fn moved(agent: &AgentRecord, target: &str, hit: &dyn Fn(&str) -> bool) -> (String, Vec<String>) {
@@ -649,6 +786,18 @@ pub(crate) fn fault_write_config() -> Result<(), InitError> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DeleteActor<'a> {
+    Local(&'a str),
+    Owner(&'a str),
+}
+
+impl<'a> From<&'a str> for DeleteActor<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::Local(value)
+    }
+}
+
 /// Deletes the project `slug`, in the order the module describes. `clear_queue` is called with
 /// each id a decommissioned session may be queued under.
 ///
@@ -670,10 +819,10 @@ where
 
 /// [`delete_project`] with `$HOME` passed in, so a test can name it without changing the
 /// process's.
-pub(crate) fn delete_project_in<W>(
+pub(crate) fn delete_project_in<'a, W>(
     slug: &str,
     req: &DeleteRequest,
-    by: &str,
+    actor: impl Into<DeleteActor<'a>>,
     ctx: &DeleteContext<'_>,
     env_home: Option<PathBuf>,
     mut open_workspace: impl FnMut() -> Result<W, InitError>,
@@ -682,9 +831,10 @@ pub(crate) fn delete_project_in<W>(
 where
     W: Deref<Target = AnyStore>,
 {
+    let actor = actor.into();
     if !req.decommission_agents && req.reassign_to.is_none() {
         let _one_at_a_time = project_config_lock::acquire(&ctx.paths.config_path, true)?;
-        return delete_project_fenced(slug, req, by, ctx, env_home, open_workspace, clear_queue);
+        return delete_project_fenced(slug, req, actor, ctx, env_home, open_workspace, clear_queue);
     }
     // Candidate reads only: drop the workspace guard before any lifecycle file/local fence.
     let personas = {
@@ -712,7 +862,7 @@ where
         Ok(delete_project_fenced(
             slug,
             req,
-            by,
+            actor,
             &ctx,
             env_home,
             &mut open_workspace,
@@ -729,7 +879,7 @@ where
 fn delete_project_fenced<W>(
     slug: &str,
     req: &DeleteRequest,
-    by: &str,
+    actor: DeleteActor<'_>,
     ctx: &DeleteContext<'_>,
     env_home: Option<PathBuf>,
     mut open_workspace: impl FnMut() -> Result<W, InitError>,
@@ -738,6 +888,11 @@ fn delete_project_fenced<W>(
 where
     W: Deref<Target = AnyStore>,
 {
+    let (by, caller) = match actor {
+        DeleteActor::Local(by) => (by, lifecycle::Caller::Local),
+        DeleteActor::Owner(by) => (by, lifecycle::Caller::Owner),
+    };
+    let registry_policy = caller.registry_policy();
     let paths = ctx.paths;
     let slug = checked_slug(slug)?;
     if by.trim().is_empty() {
@@ -748,25 +903,43 @@ where
     }
     let st = |e: fl_core::store::StoreError| failed(format!("workspace store: {e}"));
 
-    // --- validate ------------------------------------------------------------------------
+    // Hold the topology guard across lifecycle and config effects. The same store checks
+    // (including the setting and current parents) run again at the registry commit.
+    let _topology = project_config_lock::acquire_topology(&paths.workspace_store)?;
     let ws = open_workspace()?;
-    let held = ws.list_projects().map_err(st)?;
-    let listed = list_projects(&paths.config_path, ctx.stores, &held, &*ws)?;
+    let _assignments = if req.reassign_to.is_some() || req.decommission_agents {
+        Some(
+            lifecycle::protect_registry_assignments(&ws, caller).map_err(|error| {
+                if let lifecycle::LifecycleError::Conflict(detail) = error {
+                    conflict(detail)
+                } else {
+                    failed(error.to_string())
+                }
+            })?,
+        )
+    } else {
+        None
+    };
+    recover_project_configuration(&paths.workspace_store, &ws, Some(&paths.config_path))?;
+    let config = ConfigSnapshot::read(&paths.config_path)?;
+    let CurrentBindings {
+        entries,
+        held,
+        listed,
+        area,
+    } = CurrentBindings::read(&config.document()?, ctx, &ws, &slug)?;
     let Some(current) = listed.iter().find(|p| p.slug == slug) else {
         return Err(InitError::NotFound(format!("no project `{slug}`")).into());
     };
-    if let Some(child) = ws
-        .list_areas()
-        .map_err(st)?
-        .into_iter()
-        .find(|child| child.parent.as_deref() == Some(slug.as_str()))
-    {
-        return Err(conflict(format!(
-            "cannot delete project `{slug}`: it has child `{}`",
-            child.area_key
-        ))
-        .into());
-    }
+    let at = fl_exec::stamp::now();
+    let edit = ProjectAreaEdit::Delete {
+        key: &slug,
+        before: area.as_ref(),
+        owner: matches!(actor, DeleteActor::Owner(_)),
+        at: &at,
+        by,
+    };
+    ws.check_project_area_edit(&edit).map_err(InitError::from)?;
     if current.kind == ProjectKind::Virtual && (req.delete_store || req.delete_dir) {
         return Err(invalid(
             "a virtual group has no store and no directory: `delete_store` and `delete_dir` \
@@ -774,9 +947,6 @@ where
         )
         .into());
     }
-    let doc = read_config(&paths.config_path)?;
-    let entries = config_entries(&doc, &paths.config_path)?;
-    let area = ws.get_area(&slug).map_err(st)?;
     let area_name = area.as_ref().map(|a| a.name.clone());
     let hit = |name: &str| {
         name.trim().eq_ignore_ascii_case(&slug)
@@ -837,6 +1007,17 @@ where
         .into());
     }
 
+    // Validate every affected assignment before creating a destination or decommissioning
+    // the first seat. The registry also checks each write against the current record.
+    for agent in &agents {
+        if req.reassign_to.is_some() {
+            registry_policy.check_registration(&agent.role, true, Some(agent))
+        } else {
+            registry_policy.check_retirement(agent)
+        }
+        .map_err(|err| failed(err.to_string()))?;
+    }
+
     // The workspace store's own rows for this project (`fl project add`, the Hub's records):
     // they go with it, or the list would keep it. A row that holds data stops the deletion.
     let held_ids: Vec<fl_core::ids::ProjectId> = held
@@ -868,18 +1049,14 @@ where
     } else {
         None
     };
-    if req.delete_store {
-        check_store(
-            &slug,
-            &store_of(&slug, current, paths),
-            &entries,
-            &listed,
-            paths,
-        )?;
+    let store = req
+        .delete_store
+        .then(|| StoreRemoval::plan(store_of(&slug, current, paths), &slug, &entries, &listed));
+    if let Some(store) = &store {
+        store.validate(&slug, &entries, &listed, paths)?;
     }
 
     // --- agents --------------------------------------------------------------------------
-    let at = fl_exec::stamp::now();
     let mut outcome = DeleteOutcome {
         deleted: slug.clone(),
         reassigned_agents: 0,
@@ -890,7 +1067,7 @@ where
     };
     if let Some(t) = target {
         if ws.get_area(&t.slug).map_err(st)?.is_none() {
-            ws.upsert_area(AreaRecord {
+            let target = AreaRecord {
                 area_key: t.slug.clone(),
                 name: t.name.clone(),
                 path: t.path.clone(),
@@ -902,22 +1079,31 @@ where
                 },
                 updated_at: at.clone(),
                 by: by.to_string(),
+            };
+            ws.edit_project_areas(&ProjectAreaEdit::Publish {
+                area: &target,
+                before: None,
+                ancestors: &[],
+                owner_raise_format: None,
             })
-            .map_err(st)?;
+            .map_err(InitError::from)?;
         }
         for agent in &agents {
             let (project, extra_areas) = moved(agent, &t.slug, &hit);
-            ws.register_agent(RegisterAgentArgs {
-                display_name: agent.display_name.clone(),
-                email: Some(agent.email.clone()),
-                project,
-                role: agent.role.clone(),
-                extra_areas,
-                create_area: false,
-                replace: true,
-                at: at.clone(),
-                by: by.to_string(),
-            })
+            ws.register_agent_with_policy(
+                RegisterAgentArgs {
+                    display_name: agent.display_name.clone(),
+                    email: Some(agent.email.clone()),
+                    project,
+                    role: agent.role.clone(),
+                    extra_areas,
+                    create_area: false,
+                    replace: true,
+                    at: at.clone(),
+                    by: by.to_string(),
+                },
+                registry_policy,
+            )
             .map_err(|e| {
                 failed(format!(
                     "could not reassign {}: {e} ({} of {} agents were reassigned; the project is \
@@ -937,7 +1123,7 @@ where
                     ctx.lifecycle,
                     &target,
                     by,
-                    lifecycle::Caller::Owner,
+                    caller,
                     &mut clear_queue,
                 )
             });
@@ -958,33 +1144,51 @@ where
     }
 
     // --- unregister ----------------------------------------------------------------------
-    let had_area = area.clone();
-    // The config is written next; if that fails the area is put back.
-    let area_gone = fault_delete_area()
-        .and_then(|()| ws.delete_area(&slug, at.clone(), by))
-        .map_err(|e| {
-            failed(format!(
-                "could not delete the area of `{slug}`: {e} ({} agents were reassigned and {} \
-                 decommissioned; the project is still registered)",
-                outcome.reassigned_agents, outcome.decommissioned_agents
-            ))
-        });
-    area_gone?;
-    let mut doc: DocumentMut = doc;
-    if remove_blocks(&mut doc, &slug) > 0 {
-        let text = doc.to_string();
-        let written = text
-            .parse::<DocumentMut>()
-            .map_err(|e| failed(format!("the edited config is not valid TOML: {e}")))
-            .and_then(|_| {
-                fault_write_config().and_then(|()| write_atomic(&paths.config_path, &text))
-            });
-        if let Err(e) = written {
-            if let Some(before) = had_area {
-                let _ = ws.upsert_area(before);
+    #[cfg(test)]
+    hooks::run_before_unregister();
+    let store_failure = |e| {
+        failed(format!(
+            "could not delete the area of `{slug}`: {e} ({} agents were reassigned and {} \
+         decommissioned; the project is still registered)",
+            outcome.reassigned_agents, outcome.decommissioned_agents
+        ))
+    };
+    if let Err(error) = fault_delete_area() {
+        return Err(store_failure(error).into());
+    }
+    match crate::project_config_edit::apply(
+        &paths.workspace_store,
+        &config,
+        &ws,
+        &edit,
+        Some(ConfigMutation::Remove),
+        |doc| {
+            if dir.is_none() && store.is_none() {
+                return Ok(());
             }
-            return Err(e.into());
+            let bindings = CurrentBindings::read(doc, ctx, &ws, &slug)?;
+            if let Some(canon) = &dir
+                && dir_check.validate_current(&bindings)? != *canon
+            {
+                return Err(conflict(format!(
+                    "the directory of `{slug}` changed after preflight"
+                )));
+            }
+            if let Some(store) = &store {
+                store.validate(&slug, &bindings.entries, &bindings.listed, paths)?;
+            }
+            Ok(())
+        },
+    )? {
+        Ok(()) => {}
+        Err(DirectorEditError::Store(error @ StoreError::Undelivered { .. })) => {
+            outcome.error = Some(error.to_string());
         }
+        Err(DirectorEditError::Store(error)) => return Err(store_failure(error).into()),
+        Err(DirectorEditError::ProjectHasAgents(agents)) => {
+            return Err(DeleteError::ActiveAgents { agents });
+        }
+        Err(error) => return Err(InitError::from(error).into()),
     }
     for id in &held_ids {
         ws.remove_project(id).map_err(|e| {
@@ -998,16 +1202,14 @@ where
     hooks::run_after_unregister();
 
     // --- files ---------------------------------------------------------------------------
-    if req.delete_store {
-        // The store is looked at once more: the checks above ran before the agents moved and
-        // the project was unregistered.
-        let again = check_store(
-            &slug,
-            &store_of(&slug, current, paths),
-            &entries,
-            &listed,
-            paths,
-        );
+    let read_after_unregister = || {
+        let bindings = CurrentBindings::read(&config.current_document()?, ctx, &ws, &slug)?;
+        bindings.check_unregistered(&slug)?;
+        Ok(bindings)
+    };
+    if let Some(store) = &store {
+        let again = read_after_unregister()
+            .and_then(|bindings| store.validate(&slug, &bindings.entries, &bindings.listed, paths));
         let mut error = None;
         match again {
             Ok(files) => {
@@ -1025,13 +1227,15 @@ where
             }
             Err(e) => error = Some(e.to_string()),
         }
-        outcome.error = error;
+        if let Some(error) = error {
+            outcome.record_error(error);
+        }
     }
     if let Some(canon) = dir {
-        // Every directory check runs again, on the directory as it is now: it must pass, and
-        // it must be the directory that was checked. (A swapped ancestor between this look and
-        // the removal is the one change left; see the module docs.)
-        let result = match dir_check.validate() {
+        // Re-read independently of the store cleanup, even when both were requested.
+        let result = match read_after_unregister()
+            .and_then(|bindings| dir_check.validate_current(&bindings))
+        {
             Ok(now) if now == canon => {
                 #[cfg(test)]
                 assert_deletable_in_test(&canon);
@@ -1049,12 +1253,7 @@ where
         };
         match result {
             Ok(()) => outcome.dir_deleted = true,
-            Err(e) => {
-                outcome.error = Some(match outcome.error.take() {
-                    Some(prior) => format!("{prior}; {e}"),
-                    None => e,
-                });
-            }
+            Err(e) => outcome.record_error(e),
         }
     }
     Ok(outcome)
@@ -1070,6 +1269,10 @@ pub(crate) mod hooks {
     pub(crate) enum Fault {
         /// `delete_area` fails.
         DeleteArea,
+        /// An acknowledged registry commit lost its reply to the project writer.
+        LoseCommitReply,
+        /// The reply was lost and the handle cannot read the receipt immediately.
+        LoseCommitReplyAndDisconnect,
         /// Writing the edited config fails.
         WriteConfig,
         /// `remove_dir_all` fails.
@@ -1079,6 +1282,7 @@ pub(crate) mod hooks {
     #[derive(Default)]
     pub(crate) struct Hooks {
         pub(crate) fault: Option<Fault>,
+        pub(crate) before_unregister: Option<Box<dyn FnOnce()>>,
         pub(crate) after_unregister: Option<Box<dyn FnOnce()>>,
     }
 
@@ -1090,6 +1294,13 @@ pub(crate) mod hooks {
         HOOKS.with(|h| h.borrow().fault == Some(which))
     }
 
+    pub(crate) fn run_before_unregister() {
+        let hook = HOOKS.with(|h| h.borrow_mut().before_unregister.take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     pub(crate) fn run_after_unregister() {
         let hook = HOOKS.with(|h| h.borrow_mut().after_unregister.take());
         if let Some(hook) = hook {
@@ -1099,6 +1310,10 @@ pub(crate) mod hooks {
 
     pub(crate) fn inject(fault: Fault) {
         HOOKS.with(|h| h.borrow_mut().fault = Some(fault));
+    }
+
+    pub(crate) fn before_unregister(f: impl FnOnce() + 'static) {
+        HOOKS.with(|h| h.borrow_mut().before_unregister = Some(Box::new(f)));
     }
 
     pub(crate) fn after_unregister(f: impl FnOnce() + 'static) {

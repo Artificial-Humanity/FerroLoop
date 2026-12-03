@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use fl_core::agent::{AgentRecord, AgentStatus, AreaRecord};
+use fl_core::agent::{AgentRecord, AreaRecord};
 use fl_core::ids::ProjectId;
 use fl_core::model::Project;
 use fl_core::state::validate_slug;
@@ -30,9 +30,10 @@ use toml_edit::{DocumentMut, Item, Table, value};
 use crate::project_hierarchy::ancestors;
 use crate::project_init::{
     ConfigEntry, Credential, InitError, InitPaths, ProjectKind, Tracker, canonical_root,
-    check_store_dir_overlap, checked_display_name, checked_github, checked_purpose, config_entries,
-    conflict, default_purpose, failed, has_git, invalid, lock_project_configuration,
-    project_name_changes, read_config, same_root, slug_from_display, write_atomic,
+    check_project_tracker, check_store_dir_overlap, checked_display_name, checked_github,
+    checked_purpose, config_entries, config_slug, conflict, default_purpose, failed, has_git,
+    invalid, lock_project_configuration, project_name_changes, read_config, same_root,
+    slug_from_display, write_atomic,
 };
 
 /// One project as the list shows it. It serializes with every field present; an absent value
@@ -172,9 +173,18 @@ pub fn list_projects<R: AgentRegistry + ?Sized>(
     held: &[Project],
     registry: &R,
 ) -> Result<Vec<ProjectSummary>, InitError> {
-    let st = |e: fl_core::store::StoreError| failed(format!("workspace store: {e}"));
     let doc = read_config(config_path)?;
     let entries = config_entries(&doc, config_path)?;
+    list_projects_from_entries(&entries, stores, held, registry)
+}
+
+pub(crate) fn list_projects_from_entries<R: AgentRegistry + ?Sized>(
+    entries: &[ConfigEntry],
+    stores: &[StoreHint],
+    held: &[Project],
+    registry: &R,
+) -> Result<Vec<ProjectSummary>, InitError> {
+    let st = |e: fl_core::store::StoreError| failed(format!("workspace store: {e}"));
     let areas: BTreeMap<String, AreaRecord> = registry
         .list_areas()
         .map_err(st)?
@@ -208,7 +218,7 @@ pub fn list_projects<R: AgentRegistry + ?Sized>(
     };
 
     let mut out: BTreeMap<String, ProjectSummary> = BTreeMap::new();
-    for e in &entries {
+    for e in entries {
         let Some(slug) = e.slug().filter(|s| validate_slug(s).is_ok()) else {
             continue;
         };
@@ -266,7 +276,7 @@ pub fn list_projects<R: AgentRegistry + ?Sized>(
         }
     }
     for (slug, area) in &areas {
-        if area.is_virtual() && !is_project_slug(slug, &entries, stores, held) {
+        if area.is_virtual() && !is_project_slug(slug, entries, stores, held) {
             out.insert(
                 slug.clone(),
                 make(slug, ProjectKind::Virtual, None, None, None),
@@ -281,12 +291,7 @@ pub fn list_projects<R: AgentRegistry + ?Sized>(
 /// case (`FerroLoop`, `FERROLOOP` and `ferroloop` are one project). This is the one matcher
 /// the active-agent count and the removal of a project use.
 pub fn agent_in_project(agent: &AgentRecord, slug: &str, area_name: Option<&str>) -> bool {
-    let names = |candidate: &str| {
-        candidate.trim().eq_ignore_ascii_case(slug)
-            || area_name.is_some_and(|n| candidate.trim().eq_ignore_ascii_case(n.trim()))
-    };
-    agent.status == AgentStatus::Active
-        && (names(&agent.project) || agent.extra_areas.iter().any(|a| names(a)))
+    agent.active_in_project(slug, area_name)
 }
 
 /// What to change in a project. A field that is `None` is left as it is.
@@ -327,12 +332,18 @@ fn planned_tracker(
              `github: \"\"`, which clears the tracker",
         )),
         (Some(""), None) => Ok(None),
-        (Some(g), c) => Ok(Some(Tracker {
-            github: checked_github(g)?,
-            credential: c
-                .or(current.map(|t| t.credential))
-                .unwrap_or(Credential::App),
-        })),
+        (Some(g), c) => {
+            let github = checked_github(g)?;
+            let github = current
+                .filter(|t| t.github.eq_ignore_ascii_case(&github))
+                .map_or(github, |t| t.github.clone());
+            Ok(Some(Tracker {
+                github,
+                credential: c
+                    .or(current.map(|t| t.credential))
+                    .unwrap_or(Credential::App),
+            }))
+        }
         (None, Some(c)) => match current {
             Some(t) => Ok(Some(Tracker {
                 github: t.github.clone(),
@@ -353,7 +364,7 @@ fn edit_block(
     new_root: &Path,
     old: Option<&Tracker>,
     new: Option<&Tracker>,
-) -> Result<(), InitError> {
+) -> Result<Option<String>, InitError> {
     let block = doc
         .get_mut("project")
         .and_then(Item::as_array_of_tables_mut)
@@ -389,7 +400,10 @@ fn edit_block(
             }
         }
     }
-    Ok(())
+    Ok(config_slug(
+        block.get("name").and_then(Item::as_str),
+        block.get("root").and_then(Item::as_str),
+    ))
 }
 
 /// Updates one project, in the config and the workspace registry together.
@@ -419,6 +433,7 @@ where
     W: Deref<Target = AnyStore>,
 {
     let _one_at_a_time = lock_project_configuration(&paths.config_path)?;
+    let _topology = crate::project_config_lock::acquire_topology(&paths.workspace_store)?;
     if req.is_empty() {
         return Err(invalid(
             "nothing to change: pass `name`, `purpose`, `path`, `github` or `credential`",
@@ -437,6 +452,7 @@ where
     let st = |e: fl_core::store::StoreError| failed(format!("workspace store: {e}"));
 
     let ws = open_workspace()?;
+    crate::project_config_edit::recover(&paths.workspace_store, &ws, Some(&paths.config_path))?;
     let held = ws.list_projects().map_err(st)?;
     let listed = list_projects(&paths.config_path, stores, &held, &*ws)?;
     let Some(current) = listed.into_iter().find(|p| p.slug == slug) else {
@@ -532,7 +548,35 @@ where
     let moves = new_root
         .as_ref()
         .filter(|(root, old)| !same_root(old, root));
-    let config_changes = moves.is_some() || old_tracker != new_tracker;
+    let new_config = if (moves.is_some() || old_tracker != new_tracker)
+        && let Some(e) = entry
+    {
+        let mut doc = doc;
+        let root = new_root
+            .as_ref()
+            .map_or_else(|| PathBuf::from(&e.root), |(r, _)| r.clone());
+        let new_slug = edit_block(
+            &mut doc,
+            &e.root,
+            &root,
+            old_tracker.as_ref(),
+            new_tracker.as_ref(),
+        )?;
+        if let (Some(new_slug), Some(tracker)) = (new_slug, &new_tracker)
+            && (new_slug != slug
+                || old_tracker
+                    .as_ref()
+                    .is_none_or(|old| !old.github.eq_ignore_ascii_case(&tracker.github)))
+        {
+            check_project_tracker(&doc, &paths.config_path, &new_slug)?;
+        }
+        let text = doc.to_string();
+        text.parse::<DocumentMut>()
+            .map_err(|e| failed(format!("the edited config is not valid TOML: {e}")))?;
+        Some(text)
+    } else {
+        None
+    };
     let area_changes = existing
         .as_ref()
         .is_none_or(|a| a.name != area.name || a.purpose != area.purpose || a.path != area.path);
@@ -607,25 +651,9 @@ where
         ws.upsert_area(area.clone())
             .map_err(|e| put_back(failed(format!("workspace store: {e}"))))?;
     }
-    if config_changes && let Some(e) = entry {
-        let mut doc = doc;
-        let root = new_root
-            .as_ref()
-            .map_or_else(|| PathBuf::from(&e.root), |(r, _)| r.clone());
-        let written = edit_block(
-            &mut doc,
-            &e.root,
-            &root,
-            old_tracker.as_ref(),
-            new_tracker.as_ref(),
-        )
-        .and_then(|()| {
-            let text = doc.to_string();
-            text.parse::<DocumentMut>()
-                .map_err(|e| failed(format!("the edited config is not valid TOML: {e}")))?;
-            crate::project_delete::fault_write_config()?;
-            write_atomic(&paths.config_path, &text)
-        });
+    if let Some(text) = new_config {
+        let written = crate::project_delete::fault_write_config()
+            .and_then(|()| write_atomic(&paths.config_path, &text));
         written.map_err(put_back)?;
     }
     refreshed(slug, paths, stores, &*ws)
