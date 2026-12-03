@@ -26,6 +26,7 @@ ferrohost-grok-terminal = { path = "../../submodules/FerroHost/adapters/grok/ter
 ferrohost-lemonade-terminal = { path = "../../submodules/FerroHost/adapters/lemonade/terminal" }
 ferrohost-muse-route-evidence = { path = "../../submodules/FerroHost/adapters/muse/route-evidence" }
 ferrohost-muse-terminal = { path = "../../submodules/FerroHost/adapters/muse/terminal" }
+ferrohost-muse-transcript-evidence = { path = "../../submodules/FerroHost/adapters/muse/transcript-evidence" }
 ferrohost-ollama-terminal = { path = "../../submodules/FerroHost/adapters/ollama/terminal" }
 fl-core = { path = "../core" }
 fl-host-proto = { path = "../../submodules/FerroHost/proto" }

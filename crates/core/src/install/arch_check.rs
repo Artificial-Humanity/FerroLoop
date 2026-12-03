@@ -218,7 +218,6 @@ pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
     GROK_QUOTA_EVIDENCE_PACKAGE,
     GROK_TRANSCRIPT_EVIDENCE_PACKAGE,
     MUSE_QUOTA_EVIDENCE_PACKAGE,
-    MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
 ];
 
 const CLAUDE_SESSION_MAINTENANCE_COMPONENT: &str = "ferrohost_claude_session_maintenance";
@@ -378,7 +377,13 @@ pub(crate) fn check_config_and_evidence_isolation(
                     | "tempfile"
             ),
             _ if HUB_ONLY_EVIDENCE_PACKAGES.contains(&to) => from == "fl-hub",
-            _ if to == ANTIGRAVITY_CONNECT_RPC_PACKAGE => matches!(from, "fl-hub" | "fl-wire"),
+            _ if matches!(
+                to,
+                ANTIGRAVITY_CONNECT_RPC_PACKAGE | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
+            ) =>
+            {
+                matches!(from, "fl-hub" | "fl-wire")
+            }
             _ if to == CODEX_APP_SERVER_CLIENT_PACKAGE => from == "fl-wire",
             _ if to == CODEX_APP_SERVER_PROTOCOL_PACKAGE => {
                 matches!(
@@ -414,14 +419,17 @@ pub(crate) fn check_config_and_evidence_isolation(
                 | GROK_QUOTA_EVIDENCE_COMPONENT
                 | GROK_TRANSCRIPT_EVIDENCE_COMPONENT
                 | MUSE_QUOTA_EVIDENCE_COMPONENT
-                | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
         ) || package
             .is_some_and(|p| HUB_ONLY_EVIDENCE_PACKAGES.contains(&p))
         {
             Some(&["fl_hub"])
-        } else if component.id == ANTIGRAVITY_CONNECT_RPC_COMPONENT
-            || package == Some(ANTIGRAVITY_CONNECT_RPC_PACKAGE)
-        {
+        } else if matches!(
+            component.id.as_str(),
+            ANTIGRAVITY_CONNECT_RPC_COMPONENT | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
+        ) || matches!(
+            package,
+            Some(ANTIGRAVITY_CONNECT_RPC_PACKAGE | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE)
+        ) {
             Some(&["fl_hub", "fl_wire"])
         } else if component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
             || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE)

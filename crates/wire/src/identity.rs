@@ -14,6 +14,7 @@ use ferrohost_codex_route_evidence::{self as codex_route, DirectRouteBinding};
 use ferrohost_contracts::RouteEnvelope;
 use ferrohost_grok_route_evidence as grok_route;
 use ferrohost_muse_route_evidence as muse_route;
+use ferrohost_muse_transcript_evidence::is_accepted_user_intent;
 use fl_core::agent::{AgentRole, AgentStatus};
 use fl_core::at::At;
 use fl_core::state::validate_slug;
@@ -5360,10 +5361,9 @@ fn scan_muse_transcript_for_persona(path: &Path, max_lines: usize) -> Option<Str
     let hydration_lines: Vec<&str> = tail_text
         .lines()
         .filter(|line| {
-            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|val| {
-                val.get("payload_type").and_then(|v| v.as_str())
-                    == Some("runtime.user_intent.accepted")
-            })
+            serde_json::from_str::<Value>(line)
+                .as_ref()
+                .is_ok_and(is_accepted_user_intent)
         })
         .collect();
     if hydration_lines.is_empty() {
@@ -14557,6 +14557,22 @@ mod tests {
             &both_env,
         );
         assert_eq!(r, ("wendy".to_string(), PersonaSource::Explicit));
+    }
+
+    #[test]
+    fn muse_tail_identity_uses_the_decoded_event_kind_without_requiring_a_payload() {
+        let tmp = TempDir::new().unwrap();
+        let mut lines = vec![r#"{"payload_type":"runtime.session"}"#; 2];
+        lines.extend([
+            r#"{"payload_type":"\u0072untime.user_intent.accepted","persona":"Melisandre"}"#,
+            r#"{"payload_type":"runtime.tool.completed","persona":"Wrong"}"#,
+        ]);
+        let session = write_muse_transcript(tmp.path(), &lines.join("\n"));
+        assert_eq!(scan_transcript_for_persona(&session, 2), None);
+        assert_eq!(
+            scan_muse_transcript_for_persona(&session, 2).as_deref(),
+            Some("melisandre")
+        );
     }
 
     #[test]
