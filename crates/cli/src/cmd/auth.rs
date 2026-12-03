@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Subcommand;
+use ferrohost_antigravity_route_evidence as antigravity_route;
+use ferrohost_claude_route_evidence as claude_route;
+use ferrohost_codex_route_evidence as codex_route;
 use fl_gate::{
     GateError, IssueGrantArgs, StoredOwnerGrant, issue_owner_grant, list_owner_grants,
     revoke_owner_grant, verify_owner_grant,
@@ -108,12 +111,12 @@ fn agent_harness_marker(get: &dyn Fn(&str) -> Option<String>) -> Option<&'static
     let is_one = |name: &str| get(name).is_some_and(|v| v.trim() == "1");
     if set("AGENT_PERSONA") {
         Some("AGENT_PERSONA")
-    } else if is_one("CLAUDECODE") {
-        Some("CLAUDECODE")
-    } else if is_one("ANTIGRAVITY_AGENT") {
-        Some("ANTIGRAVITY_AGENT")
-    } else if set("CODEX_SANDBOX") {
-        Some("CODEX_SANDBOX")
+    } else if is_one(claude_route::CLI_MARKER_ENV) {
+        Some(claude_route::CLI_MARKER_ENV)
+    } else if is_one(antigravity_route::AGENT_ENV) {
+        Some(antigravity_route::AGENT_ENV)
+    } else if set(codex_route::SANDBOX_ENV) {
+        Some(codex_route::SANDBOX_ENV)
     } else {
         None
     }
@@ -462,6 +465,28 @@ mod tests {
             &[("CODEX_SANDBOX", "")],
         ] {
             assert!(agent_harness_marker(&env(pairs)).is_none(), "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn harness_markers_follow_order_and_native_value_rules() {
+        for ([persona, claude, antigravity, codex], expected) in [
+            ([" ferris ", "1", "1", "seatbelt"], Some("AGENT_PERSONA")),
+            (["\u{2003}", "\t1\n", "1", "seatbelt"], Some("CLAUDECODE")),
+            (
+                ["", "true", "\u{2003}1 ", "seatbelt"],
+                Some("ANTIGRAVITY_AGENT"),
+            ),
+            (["", "01", "true", " 0 "], Some("CODEX_SANDBOX")),
+            (["", "\u{ff11}", "0", "\u{2003}"], None),
+        ] {
+            let pairs = [
+                ("AGENT_PERSONA", persona),
+                ("CLAUDECODE", claude),
+                ("ANTIGRAVITY_AGENT", antigravity),
+                ("CODEX_SANDBOX", codex),
+            ];
+            assert_eq!(agent_harness_marker(&env(&pairs)), expected, "{pairs:?}");
         }
     }
 

@@ -840,6 +840,36 @@ label = "reads native Claude transcript and recorded pane evidence"
 
 [[edges]]
 from = "fl_wire"
+to = "ferrohost_codex_route_evidence"
+label = "reads native Codex session environment names"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_grok_route_evidence"
+label = "reads native Grok session environment names"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_muse_route_evidence"
+label = "reads native Muse session environment names"
+
+[[edges]]
+from = "fl_cli"
+to = "ferrohost_antigravity_route_evidence"
+label = "reads the native Antigravity harness marker for Auth"
+
+[[edges]]
+from = "fl_cli"
+to = "ferrohost_claude_route_evidence"
+label = "reads the native Claude harness marker for Auth"
+
+[[edges]]
+from = "fl_cli"
+to = "ferrohost_codex_route_evidence"
+label = "reads the native Codex harness marker for Auth"
+
+[[edges]]
+from = "fl_wire"
 to = "ferrohost_claude_terminal"
 label = "delegates Claude terminal launch and resume"
 
