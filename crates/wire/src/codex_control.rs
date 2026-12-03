@@ -219,11 +219,10 @@ mod tests {
             unregistered.contains("unregistered wire test socket"),
             "{unregistered}"
         );
-        // Retain registration for a closed fixture socket so the connection
-        // reaches the offline error path without contacting any live service.
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // Keep a registered socket of the wrong type so the stream connection
+        // fails before the handshake even if another test is spawning processes.
+        let _socket = std::os::unix::net::UnixDatagram::bind(&sock).unwrap();
         let _fixture = crate::test_isolation::register_unix_socket(&sock).unwrap();
-        drop(listener);
         let err = compact_thread(&sock, "t", SHORT).unwrap_err();
         assert!(
             err.contains("cannot connect") && err.contains("absent.sock"),
