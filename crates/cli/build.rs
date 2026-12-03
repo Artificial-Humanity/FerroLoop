@@ -50,6 +50,7 @@ fn main() {
         "../../submodules/FerroHost/adapters/claude/route-evidence",
         "../../submodules/FerroHost/adapters/claude/transcript-evidence",
         "../../submodules/FerroHost/adapters/codex/route-evidence",
+        "../../submodules/FerroHost/adapters/codex/transcript-evidence",
         "../../submodules/FerroHost/adapters/codex/usage-evidence",
         "../../submodules/FerroHost/adapters/grok/model-evidence",
         "../../submodules/FerroHost/adapters/grok/quota-evidence",
