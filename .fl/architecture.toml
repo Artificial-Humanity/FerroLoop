@@ -344,7 +344,7 @@ paths = ["submodules/FerroHost/adapters/codex/permission-syntax/**"]
 id = "ferrohost_codex_route_evidence"
 title = "Codex Route Evidence"
 kind = "crate"
-description = "Lexical transcript paths and native rollout route metadata"
+description = "Lexical transcript paths and native rollout and session index route metadata"
 package = "ferrohost-codex-route-evidence"
 paths = ["submodules/FerroHost/adapters/codex/route-evidence/**"]
 

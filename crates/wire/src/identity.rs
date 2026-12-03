@@ -3554,9 +3554,12 @@ impl RouteTable {
     }
 
     fn discover_codex_routes(&mut self, home: &Path, at: &At) {
-        let codex_dir = home.join(".codex");
         let mut rollout_files = Vec::new();
-        collect_codex_rollout_files(&codex_dir.join("sessions"), 0, &mut rollout_files);
+        collect_codex_rollout_files(
+            &codex_route::route_transcript_root(home),
+            0,
+            &mut rollout_files,
+        );
         // Index `updated_at` and the index file mtime move when the index is rewritten.
         // The rollout file mtime is the session age the later pass also uses.
         let mut rollout_mtime_by_thread: BTreeMap<String, u64> = BTreeMap::new();
@@ -3579,25 +3582,14 @@ impl RouteTable {
                 .or_insert(file_ms);
         }
 
-        let index_path = codex_dir.join("session_index.jsonl");
+        let index_path = codex_route::session_index_path(home);
         if let Ok(text) = fs::read_to_string(&index_path) {
             let index_ms = mtime_ms(&index_path);
             for line in text.lines() {
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+                let Some(record) = codex_route::session_index_route_record(line) else {
                     continue;
                 };
-                let Some(thread_id) = val
-                    .get("id")
-                    .or_else(|| val.get("thread_id"))
-                    .and_then(|v| v.as_str())
-                else {
-                    continue;
-                };
-                let persona_raw = val
-                    .get("agentName")
-                    .or_else(|| val.get("persona"))
-                    .and_then(|v| v.as_str());
-                let Some(persona) = persona_raw.and_then(normalize_persona) else {
+                let Some(persona) = normalize_persona(&record.persona) else {
                     continue;
                 };
                 if matches!(
@@ -3613,17 +3605,16 @@ impl RouteTable {
                 ) {
                     continue;
                 }
-                let cwd = val.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
-                let line_updated_ms = val
-                    .get("updated_at")
-                    .and_then(|v| v.as_str())
+                let line_updated_ms = record
+                    .updated_at
+                    .as_deref()
                     .and_then(parse_flexible_at)
                     .map(|stamp| stamp.unix_millis())
                     .filter(|ms| *ms > 0);
                 // Prefer the matching rollout mtime. Fall back to the line's `updated_at`,
                 // then the index mtime.
                 let updated_ms = rollout_mtime_by_thread
-                    .get(thread_id)
+                    .get(&record.thread_id)
                     .copied()
                     .filter(|ms| *ms > 0)
                     .or(line_updated_ms)
@@ -3631,8 +3622,8 @@ impl RouteTable {
                 self.upsert_discovered(
                     &persona,
                     VendorRoute::Codex {
-                        thread_id: thread_id.to_string(),
-                        cwd,
+                        thread_id: record.thread_id,
+                        cwd: record.cwd,
                     },
                     updated_ms,
                     at,
@@ -10923,6 +10914,58 @@ mod tests {
             table.get("kage").map(|e| &e.route),
             Some(VendorRoute::Codex { thread_id, .. }) if thread_id == "thread-kage"
         ));
+    }
+
+    #[test]
+    fn discover_codex_routes_keeps_session_index_aliases_and_recency_order() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let codex = home.join(".codex");
+        let sessions = codex.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join("rollout-matching.jsonl");
+        fs::write(&rollout, r#"{"id":"matching","cwd":"rollout-cwd"}"#).unwrap();
+        set_mtime(&rollout, 2_000);
+
+        let index = codex.join("session_index.jsonl");
+        fs::write(
+            &index,
+            [
+                r#"{"id":" primary ","thread_id":"fallback","agentName":" Primary ","persona":"fallback","cwd":" ./raw ","updated_at":"1970-01-01T00:00:03.500Z"}"#,
+                r#"{"thread_id":"","persona":"legacy","cwd":"","updated_at":"1970-01-01T00:00:00Z"}"#,
+                r#"{"id":"matching","agentName":"recent","cwd":7,"updated_at":"1970-01-01T00:00:04Z"}"#,
+                r#"{"id":null,"thread_id":"ignored","agentName":"null-id"}"#,
+                r#"{"id":7,"thread_id":"ignored","agentName":"numeric-id"}"#,
+                r#"{"id":"ignored","agentName":null,"persona":"null-persona"}"#,
+                r#"{"id":"ignored","agentName":7,"persona":"numeric-persona"}"#,
+                r#"{"id":"ignored","agentName":" ","persona":"blank-persona"}"#,
+                r#"{"id":"ignored","agentName":" Status "}"#,
+                r#"{"id":"ignored","agentName":"broken"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        set_mtime(&index, 1_000);
+
+        let mut table = RouteTable::default();
+        table.discover_codex_routes(home, &At::from_unix_millis(5_000));
+        assert_eq!(table.entries.len(), 3, "{:?}", table.entries);
+        for (persona, thread_id, cwd, millis) in [
+            ("primary", " primary ", Some(" ./raw "), 3_500),
+            ("legacy", "", Some(""), 1_000),
+            ("recent", "matching", None, 2_000),
+        ] {
+            let entry = table.get(persona).unwrap();
+            assert_eq!(
+                entry.route,
+                VendorRoute::Codex {
+                    thread_id: thread_id.into(),
+                    cwd: cwd.map(PathBuf::from),
+                },
+                "{persona}",
+            );
+            assert_eq!(entry.updated_at.unix_millis(), millis, "{persona}");
+        }
     }
 
     #[test]
