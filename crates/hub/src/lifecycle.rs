@@ -23257,12 +23257,14 @@ mod tests {
 
         // 2. A hydration ack (`record_hydration_ack_with_pid`) written during the survival watch
         //    survives the post-watch write-back (is not overwritten by a stale in-memory record).
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
             let state_ref = &state;
             let g1_ref = &g1;
             let sid_ref = &sid;
             let ack_thread = s.spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
+                entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 let guard = state_ref.open_store().unwrap();
                 // Pre-watch persistence wrote `pid = None` and `resume_unconfirmed_session_id = Some(sid)`.
                 let mid_rec = find_hosted_session(&*guard, &["claude:ada"])
@@ -23298,8 +23300,18 @@ mod tests {
                 )
                 .unwrap();
                 assert!(acked, "hydration ack during watch should record receipt");
+                drop(guard);
+                done_tx.send(()).unwrap();
             });
 
+            TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    done_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("hydration ack must finish inside the owned watch");
+                }));
+            });
             TEST_CLAUDE_RESUME_SURVIVAL_WINDOW.with(|c| c.set(Some(watch_window)));
             let fake_no_pid = FakeRuntime::default();
             fake_no_pid.unit_pids.borrow_mut().remove("Ada");
@@ -23311,9 +23323,10 @@ mod tests {
                 &env_no_pid,
                 "claude:ada",
                 "owner",
-            )
-            .unwrap();
+            );
+            TEST_CLAUDE_RESUME_WATCH_HOOK.with(|hook| *hook.borrow_mut() = None);
             TEST_CLAUDE_RESUME_SURVIVAL_WINDOW.with(|c| c.set(None));
+            let restarted = restarted.unwrap();
             ack_thread.join().unwrap();
 
             assert_eq!(
