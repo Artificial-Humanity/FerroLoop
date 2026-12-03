@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use ferrohost_antigravity_route_evidence as antigravity_route;
 use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_claude_route_evidence::project_transcript_candidates;
-use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_codex_route_evidence::{self as codex_route, DirectRouteBinding};
 use ferrohost_contracts::RouteEnvelope;
 use ferrohost_grok_route_evidence as grok_route;
 use ferrohost_muse_route_evidence as muse_route;
@@ -162,6 +162,13 @@ pub fn parse_hosted_identity(raw: &str) -> Result<(String, String), &'static str
 }
 
 impl VendorRoute {
+    pub(crate) fn codex_binding(&self) -> Option<DirectRouteBinding<'_>> {
+        let Self::Codex { thread_id, cwd } = self else {
+            return None;
+        };
+        Some(DirectRouteBinding::new(thread_id, cwd.as_deref()))
+    }
+
     /// Adapt the old typed route without changing the route API or its persisted representation.
     pub(crate) fn terminal_prompt_binding(&self) -> Option<(RouteEnvelope<Value>, Option<&Path>)> {
         let Self::Grok {
@@ -201,7 +208,9 @@ impl VendorRoute {
             Self::Agy {
                 conversation_id, ..
             } => ("agy", conversation_id.as_str()),
-            Self::Codex { thread_id, .. } => ("codex", thread_id.as_str()),
+            Self::Codex { thread_id, cwd } => {
+                return DirectRouteBinding::new(thread_id, cwd.as_deref()).session_identity();
+            }
             Self::Muse { session_id, .. } => ("muse", session_id.as_str()),
             Self::Grok { session_id, .. } => ("grok", session_id.as_str()),
             Self::HostCli { session_id, .. } => ("host_cli", session_id.as_str()),
@@ -4791,19 +4800,7 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
             ],
             false,
         ),
-        VendorRoute::Codex { .. } => (
-            &[
-                "thread_id",
-                "session_id",
-                "cwd",
-                "codex_exe",
-                "transcript_path",
-                "tmux_pane",
-                "tmux_target",
-                "tmux_session",
-            ],
-            true,
-        ),
+        VendorRoute::Codex { .. } => (codex_route::LEGACY_TEXT_FIELDS, true),
         VendorRoute::Muse { .. } => (
             &[
                 "session_id",
@@ -4845,7 +4842,9 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
         "persona" => true,
         "kind" | "vendor" => value.is_string(),
         "updated_at" => value.as_str().is_some_and(is_legacy_route_timestamp),
-        "thread_name" if matches!(route, VendorRoute::Codex { .. }) => value.is_string(),
+        codex_route::LEGACY_THREAD_NAME_FIELD if matches!(route, VendorRoute::Codex { .. }) => {
+            value.is_string()
+        }
         "pid" if pid => valid_pid(value),
         "ls_pid" if matches!(route, VendorRoute::Agy { .. }) => valid_pid(value),
         field => text.contains(&field) && (value.is_string() || value.is_null()),
@@ -4853,16 +4852,16 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
         return None;
     }
 
-    let legacy_id_alias = match &route {
-        VendorRoute::Codex { .. } => Some("thread_id"),
+    let legacy_id_fields = match &route {
+        VendorRoute::Codex { .. } => Some(codex_route::LEGACY_ID_FIELDS),
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } | VendorRoute::HostCli { .. } => {
-            Some("sessionId")
+            Some(["sessionId", "session_id"])
         }
         _ => None,
     };
-    if let Some(other) = legacy_id_alias.and_then(|alias| fields.get(alias))
-        && let Some(session) = fields.get("session_id")
-        && other != session
+    if let Some([primary, alias]) = legacy_id_fields
+        && let (Some(primary), Some(alias)) = (fields.get(primary), fields.get(alias))
+        && primary != alias
     {
         return None;
     }
@@ -4937,13 +4936,11 @@ fn parse_legacy_route_item(item: &serde_json::Value) -> Option<VendorRoute> {
             })
         }
         "codex" => {
-            let thread_id = item
-                .get("thread_id")
-                .or_else(|| item.get("session_id"))?
-                .as_str()?
-                .to_string();
-            let cwd = item.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
-            Some(VendorRoute::Codex { thread_id, cwd })
+            let binding = DirectRouteBinding::from_legacy(item)?;
+            Some(VendorRoute::Codex {
+                thread_id: binding.raw_thread_id().to_owned(),
+                cwd: binding.cwd().map(Path::to_path_buf),
+            })
         }
         "muse" => {
             let session_id = item
@@ -6524,6 +6521,90 @@ mod tests {
             table.get("gideon").map(|e| &e.route),
             Some(VendorRoute::Grok { session_id, .. }) if session_id == "grok-sess-1"
         ));
+    }
+
+    #[test]
+    fn codex_binding_uses_the_nominal_route_and_preserves_raw_fields() {
+        let cwd = PathBuf::from("../work/./repo");
+        let route = VendorRoute::Codex {
+            thread_id: " thread-9 ".into(),
+            cwd: Some(cwd.clone()),
+        };
+        let binding = route.codex_binding().unwrap();
+        assert_eq!(binding.raw_thread_id(), " thread-9 ");
+        assert_eq!(binding.cwd().unwrap().as_os_str(), cwd.as_os_str());
+        assert_eq!(route.session_identity(), Some(("codex", "thread-9")));
+
+        let lookalike = VendorRoute::HostCli {
+            vendor: "codex".into(),
+            session_id: " thread-9 ".into(),
+            cwd: Some(cwd),
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        assert_eq!(lookalike.canonical_vendor(), route.canonical_vendor());
+        assert_eq!(lookalike.session_identity(), Some(("host_cli", "thread-9")));
+        assert!(lookalike.codex_binding().is_none());
+    }
+
+    #[test]
+    fn codex_flat_agent_bus_row_and_tagged_route_table_keep_their_disk_shapes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let at = "2026-12-03T12:00:00.000Z";
+        let mut flat = serde_json::json!({
+            "ada": {
+                "vendor": "codex",
+                "session_id": " thread-9 ",
+                "cwd": "../work/./repo",
+                "updated_at": at,
+                "thread_name": "human title",
+                "pid": null,
+                "transcript_path": null,
+            },
+            "bea": {"kind":"codex", "thread_id":"thread-10", "updated_at": at},
+        });
+        let expected = serde_json::json!({
+            "entries": {
+                "ada": {
+                    "persona": "ada",
+                    "route": {"kind":"codex", "thread_id":" thread-9 ", "cwd":"../work/./repo"},
+                    "updated_at": at,
+                },
+                "bea": {
+                    "persona": "bea",
+                    "route": {"kind":"codex", "thread_id":"thread-10"},
+                    "updated_at": at,
+                },
+            },
+        });
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        let checked = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert_eq!(serde_json::to_value(recovery).unwrap(), expected);
+        checked.save(Some(&path)).unwrap();
+        let persisted = serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted, expected);
+        assert_eq!(
+            RouteTable::load_for_write(Some(&path)).unwrap().entries,
+            checked.entries
+        );
+
+        flat["ada"]["thread_id"] = serde_json::json!("different");
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        assert_eq!(
+            recovery.get("ada").unwrap().route.session_identity(),
+            Some(("codex", "different"))
+        );
+        assert!(RouteTable::load_for_write(Some(&path)).is_err());
+
+        flat["ada"]["thread_id"] = Value::Null;
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        assert!(recovery.get("ada").is_none());
+        assert!(recovery.get("bea").is_some());
+        assert!(RouteTable::load_for_write(Some(&path)).is_err());
     }
 
     #[test]

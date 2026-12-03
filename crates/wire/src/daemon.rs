@@ -716,10 +716,9 @@ pub fn collect_codex_route_queues(
 
     let mut items = Vec::new();
     for entry in routes {
-        let VendorRoute::Codex { thread_id, .. } = &entry.route else {
+        let Some(binding) = entry.route.codex_binding() else {
             continue;
         };
-        let trimmed_tid = thread_id.trim();
         let project = registry
             .and_then(|reg| reg.agent_by_name(&entry.persona).ok().flatten())
             .map(|agent| agent.project)
@@ -727,7 +726,7 @@ pub fn collect_codex_route_queues(
         items.push(RouteSnapshot {
             persona: entry.persona.clone(),
             project,
-            thread_id: (!trimmed_tid.is_empty()).then(|| trimmed_tid.to_string()),
+            thread_id: binding.normalized_thread_id().map(str::to_owned),
         });
     }
     if items.is_empty() {
@@ -10526,10 +10525,15 @@ mod tests {
             }
         ));
         let new = r#"{"op":"register_route","persona":"ada","route":{"kind":"codex","thread_id":"t"},"explicit":true}"#;
+        let request = serde_json::from_str::<LocalRequest>(new).unwrap();
         assert!(matches!(
-            serde_json::from_str::<LocalRequest>(new).unwrap(),
+            request,
             LocalRequest::RegisterRoute { explicit: true, .. }
         ));
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::from_str::<serde_json::Value>(new).unwrap()
+        );
     }
 
     #[test]
@@ -11932,7 +11936,7 @@ mod tests {
             (
                 "felix",
                 VendorRoute::Codex {
-                    thread_id: "thread-felix".into(),
+                    thread_id: " thread-felix ".into(),
                     cwd: None,
                 },
             ),
