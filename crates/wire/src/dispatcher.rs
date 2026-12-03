@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use ferrohost_antigravity_route_evidence::{
     VENDOR_ID as AGY_VENDOR_ID, host_fallback_persona_hint, host_fallback_transcript_path,
 };
+use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
+use ferrohost_contracts::is_horizontal_rule_line;
 use sha2::{Digest, Sha256};
 
 use fl_core::at::At;
@@ -699,22 +701,11 @@ fn claude_target_proves_background_wait(target: &str, record: Option<&serde_json
     }
 }
 
-/// `true` when the footer below the bottom rule (status line and any panel lines)
-/// carries `esc to interrupt`: the main Claude turn itself is running, so the
-/// composer must not be pasted into even though it looks empty.
-fn claude_footer_contains_esc_to_interrupt(screen: &str) -> bool {
+/// Recognize native busy evidence after normalizing the caller's capture.
+fn claude_screen_is_busy_main(screen: &str) -> bool {
     let cleaned = normalize_terminal_screen(screen);
     let lines: Vec<&str> = cleaned.lines().collect();
-    let Some(bottom) = lines.iter().rposition(|line| is_horizontal_rule_line(line)) else {
-        return false;
-    };
-    lines[bottom + 1..]
-        .iter()
-        .any(|line| line.contains("esc to interrupt"))
-}
-
-fn claude_screen_is_busy_main(screen: &str) -> bool {
-    claude_footer_contains_esc_to_interrupt(screen)
+    ClaudeTerminalAdapter::is_main_turn_busy(&lines)
 }
 
 /// `true` only when `screen` proves a background wait (#545): the strict background-agent
@@ -724,25 +715,14 @@ fn claude_screen_is_busy_main(screen: &str) -> bool {
 fn screen_proves_claude_background_wait(screen: &str) -> bool {
     let cleaned = normalize_terminal_screen(screen);
     let lines: Vec<&str> = cleaned.lines().collect();
-    let Some(panel_blank) = claude_background_panel_start(&lines) else {
-        return false;
-    };
-    if composer_region_lines(&lines).is_none() {
-        return false;
-    }
-    // The status line above the panel blank still says `esc to interrupt` while the main
-    // turn itself is running (verbatim capture 17:29:33 in ferris-545-captures); only a
-    // status line without it proves the main turn is waiting on background work alone.
-    let status_line = panel_blank.checked_sub(1).map(|i| lines[i]).unwrap_or("");
-    if status_line.contains("esc to interrupt") || claude_footer_contains_esc_to_interrupt(screen) {
-        return false;
-    }
-    !screen_has_dialog_or_menu_markers_with_context(screen, None, None, &[])
+    ClaudeTerminalAdapter::has_background_wait(&lines)
+        && composer_region_lines(&lines).is_some()
+        && !screen_has_dialog_or_menu_markers_with_context(screen, None, None, &[])
         && !composer_has_unsubmitted_content_for_route(screen, None, false)
 }
 
 fn line_contains_paste_placeholder(line: &str) -> bool {
-    line.contains("[Pasted Content") || line.contains("[Pasted text")
+    line.contains("[Pasted Content") || ClaudeTerminalAdapter::contains_paste_marker(line)
 }
 
 /// Line count a Claude `[Pasted text #N +M lines]` placeholder reports for a payload:
@@ -3185,35 +3165,8 @@ enum CompactPlaceholderPrefix<'a> {
     },
 }
 
-/// Parse the compact Claude placeholder `[Pastedtext#<id>+<M>lines]` at the start of
-/// `rem`, returning `(M, rest)`. The paste id is any non-zero digit run; only `M` is
-/// checked against a target. No other `[Pasted text...]` shape qualifies.
-fn strip_claude_pasted_text_prefix(rem: &str) -> Option<(usize, &str)> {
-    let after_open = rem.strip_prefix("[Pastedtext#")?;
-    let id_bytes = after_open
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if id_bytes == 0 || after_open[..id_bytes].parse::<usize>().ok()? == 0 {
-        return None;
-    }
-    let after_id = after_open[id_bytes..].strip_prefix('+')?;
-    let line_bytes = after_id.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if line_bytes == 0 {
-        return None;
-    }
-    let lines = after_id[..line_bytes].parse::<usize>().ok()?;
-    if lines == 0 {
-        return None;
-    }
-    let rest = after_id[line_bytes..]
-        .strip_prefix("lines]")
-        .or_else(|| after_id[line_bytes..].strip_prefix("line]"))?;
-    Some((lines, rest))
-}
-
 fn strip_compact_placeholder_prefix(rem: &str) -> Option<CompactPlaceholderPrefix<'_>> {
-    if let Some((lines, rest)) = strip_claude_pasted_text_prefix(rem) {
+    if let Some((lines, rest)) = ClaudeTerminalAdapter::strip_compact_paste_marker(rem) {
         return Some(CompactPlaceholderPrefix::ClaudeLines { lines, rest });
     }
     let after_open = rem.strip_prefix("[PastedContent")?;
@@ -3521,33 +3474,13 @@ fn composer_is_rendering_target_prefix_on_lines(
     {
         return true;
     }
-    // A Claude placeholder still being drawn: a strict prefix of
-    // `[Pastedtext#<id>+<M>lines]` whose `M` (once its digits are complete) is a target
-    // line count. A complete placeholder is handled by `composer_equals_single_target`.
-    if let Some(after_open) = composer_compact.strip_prefix("[Pastedtext#") {
-        let id_bytes = after_open
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        if id_bytes > 0
-            && let Some(after_id) = after_open[id_bytes..].strip_prefix('+')
-        {
-            let line_bytes = after_id.bytes().take_while(|b| b.is_ascii_digit()).count();
-            let tail = &after_id[line_bytes..];
-            if line_bytes > 0
-                && ("lines]".starts_with(tail) || "line]".starts_with(tail))
-                && after_id[..line_bytes]
-                    .parse::<usize>()
-                    .is_ok_and(|m| d_target.full_placeholder_line_counts.contains(&m))
-            {
-                return true;
-            }
-            if line_bytes == 0 && tail.is_empty() {
-                return true;
-            }
+    match ClaudeTerminalAdapter::partial_compact_paste_marker(&composer_compact) {
+        Some(PartialPasteMarker::AwaitingLineCount) => true,
+        Some(PartialPasteMarker::LineCount(lines)) => {
+            d_target.full_placeholder_line_counts.contains(&lines)
         }
+        None => false,
     }
-    false
 }
 
 fn composer_is_rendering_target_prefix(screen: &str, d_target: &UnconfirmedWireDelivery) -> bool {
@@ -4133,15 +4066,7 @@ fn ruled_claude_prompt_suffix_starts_at(screen: &str, line: u16, col: u16) -> bo
     if usize::from(line) != top_rule + 1 {
         return false;
     }
-    let trimmed = prompt.trim_start_matches(' ');
-    let Some(suffix) = trimmed
-        .strip_prefix("❯ ")
-        .or_else(|| trimmed.strip_prefix("❯\u{a0}"))
-    else {
-        return false;
-    };
-    usize::from(col) == prompt.len() - trimmed.len() + 2
-        && suffix.starts_with(|c: char| !c.is_whitespace())
+    ClaudeTerminalAdapter::prompt_suffix_starts_at_column(prompt, col)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5511,7 +5436,7 @@ fn parse_pasted_content_lengths(line: &str) -> Vec<PastedPlaceholderKind> {
 /// horizontal rules, only the last 3 non-empty lines after any assistant output marker count.
 fn composer_shows_pasted_placeholder(screen: &str) -> bool {
     let cleaned = normalize_terminal_screen(screen);
-    if !cleaned.contains("[Pasted Content") && !cleaned.contains("[Pasted text") {
+    if !line_contains_paste_placeholder(&cleaned) {
         return false;
     }
     let lines: Vec<&str> = cleaned.lines().collect();
@@ -5541,7 +5466,9 @@ fn composer_shows_target_placeholder_with_raw(
         let cleaned = normalize_terminal_screen(screen);
         let lines: Vec<&str> = cleaned.lines().collect();
         let placeholder_lines = composer_placeholder_lines(&lines);
-        let has_claude = placeholder_lines.iter().any(|l| l.contains("[Pasted text"));
+        let has_claude = placeholder_lines
+            .iter()
+            .any(|l| ClaudeTerminalAdapter::contains_paste_marker(l));
         if has_claude {
             let d_target = build_delivery_descriptor("", trimmed, raw_text);
             let (matches_target, is_placeholder) = composer_equals_single_target(screen, &d_target);
@@ -5549,7 +5476,7 @@ fn composer_shows_target_placeholder_with_raw(
         }
         return composer_shows_pasted_placeholder(screen);
     }
-    if !screen.contains("[Pasted Content") && !screen.contains("[Pasted text") {
+    if !line_contains_paste_placeholder(screen) {
         return false;
     }
     let d_target = build_delivery_descriptor("", trimmed, raw_text);
@@ -6491,34 +6418,6 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_box_drawing_rule_char(ch: char) -> bool {
-    matches!(ch, '─' | '━' | '═')
-}
-
-fn is_horizontal_rule_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.chars().any(char::is_control) {
-        return false;
-    }
-    let total_chars = trimmed.chars().count();
-    if total_chars < 8 {
-        return false;
-    }
-    if trimmed.chars().all(is_box_drawing_rule_char) {
-        return true;
-    }
-    let leading_box = trimmed
-        .chars()
-        .take_while(|&ch| is_box_drawing_rule_char(ch))
-        .count();
-    let ends_with_box = trimmed.chars().last().is_some_and(is_box_drawing_rule_char);
-    let box_chars = trimmed
-        .chars()
-        .filter(|&ch| is_box_drawing_rule_char(ch))
-        .count();
-    leading_box >= 8 && ends_with_box && box_chars * 5 >= total_chars * 4
-}
-
 fn line_starts_with_prompt(line: &str) -> bool {
     line.trim_start().starts_with(['❯', '›', '>'])
 }
@@ -6545,34 +6444,6 @@ fn strip_composer_prompt_prefix(line: &str) -> &str {
 /// scrolled composer (`top == 0`, `between.len() >= 16`, 2-space composer continuation indent or
 /// `[fl-wire ` / `[Pasted Content`, no dialog/menu markers) with no assistant/tool output markers,
 /// followed by at most a short status bar below the bottom rule.
-/// Index of the blank line that opens the Claude background-agent panel inside `after`
-/// (the lines below a composer bottom rule), when `after` has exactly the panel shape
-/// (#545): a status line, a blank line, a line whose trimmed form is exactly `● main`,
-/// then only blank lines or `◯ ` agent rows to the end of the screen. Any other shape
-/// (another `●` row, text after the panel, no status line) is not a panel.
-fn background_panel_blank_index(after: &[&str]) -> Option<usize> {
-    if after.len() < 3 || after[0].trim().is_empty() || !after[1].trim().is_empty() {
-        return None;
-    }
-    if after[2].trim() != "● main" {
-        return None;
-    }
-    after[3..]
-        .iter()
-        .all(|l| l.trim().is_empty() || l.trim_start().starts_with("◯ "))
-        .then_some(1)
-}
-
-/// Absolute line index of the panel-opening blank line in a full screen, when the strict
-/// background-agent panel sits below the last rule. Used to prove a background wait.
-fn claude_background_panel_start(lines: &[&str]) -> Option<usize> {
-    let bottom = lines
-        .iter()
-        .rposition(|line| is_horizontal_rule_line(line))?;
-    let after = &lines[bottom + 1..];
-    background_panel_blank_index(after).map(|idx| bottom + 1 + idx)
-}
-
 fn composer_region_lines<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], usize)> {
     let rule_indices: Vec<usize> = lines
         .iter()
@@ -6585,21 +6456,7 @@ fn composer_region_lines<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], usi
     let top = rule_indices[rule_indices.len() - 2];
     let bottom = rule_indices[rule_indices.len() - 1];
     let between = &lines[top + 1..bottom];
-    let after_full = &lines[bottom + 1..];
-    // Strip a strict background-agent panel (and its preceding blank) from the footer
-    // before the marker/count checks below; the panel is footer, not output (#545).
-    let after: &[&str] = match background_panel_blank_index(after_full) {
-        Some(blank_idx) => &after_full[..blank_idx],
-        None => after_full,
-    };
-    // A `●`/`◯`-led line left in `after` was not consumed by the strict panel
-    // strip above (e.g. a lone `◯ …` row with no `● main`): fail closed.
-    if after.iter().any(|l| {
-        let t = l.trim_start();
-        t.starts_with('●') || t.starts_with('◯')
-    }) {
-        return None;
-    }
+    let after = ClaudeTerminalAdapter::composer_footer_rows(&lines[bottom + 1..])?;
     let non_empty_after = after.iter().filter(|l| !l.trim().is_empty()).count();
     let has_prompt_or_paste = between
         .iter()
@@ -6614,7 +6471,7 @@ fn composer_region_lines<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], usi
                 || l.starts_with("[fl-wire ")
                 || l.starts_with("[Operator Prompt via FerroDeck")
                 || l.starts_with("[Pasted Content")
-                || l.starts_with("[Pasted text")
+                || ClaudeTerminalAdapter::starts_with_paste_marker(l)
         })
         && !lines_have_dialog_or_menu_markers(after);
     if (!has_prompt_or_paste && !is_tall_scrolled_composer)
@@ -23868,6 +23725,177 @@ exit 1"#,
             "◆ Ready.\n\n{rule}\n❯ [fl-wire reply/normal] from ferris (id: urn:uuid:01a1ebc5-4e2b-7764-b6ff-6873d9c91948, thread: urn:uuid:01a1ebc5-4e2b-7764-b6ff-6873d9c91948): Re\n  [Pasted Content {len} chars]{tail}\n\n{rule}\n  muse-wonder-full-1.0"
         );
         assert_eq!(composer_equals_single_target(&screen, &d), (false, false));
+    }
+
+    #[test]
+    fn claude_native_screen_parity_for_footer_and_history() {
+        let rule = "──────── Claude ──────────────────────────────────";
+        let panel = "agent status\n\n  ● main\n  ◯ background";
+        for (footer, located, busy, background_wait) in [
+            (panel, true, false, true),
+            ("agent status\n\n  ● main", true, false, true),
+            ("agent status\n\n  ◯ background", false, false, false),
+            (
+                "agent status\n\n  ● main\n  ◯\tbackground",
+                false,
+                false,
+                false,
+            ),
+            (
+                "agent status\n\n  ● main\n  ◯ background\n  ● other",
+                false,
+                false,
+                false,
+            ),
+            (
+                "agent status · esc to interrupt\n\n  ● main\n  ◯ background",
+                true,
+                true,
+                false,
+            ),
+            (
+                "agent status\n\n  ● main\n  ◯ background · esc to interrupt",
+                true,
+                true,
+                false,
+            ),
+            ("agent \x1b[31mesc to interrupt\x1b[0m", true, true, false),
+            ("agent status · ESC to interrupt", true, false, false),
+            ("", true, false, false),
+        ] {
+            let screen = format!("scrollback · esc to interrupt\n{rule}\n❯ \n{rule}\n{footer}");
+            let cleaned = normalize_terminal_screen(&screen);
+            let lines: Vec<_> = cleaned.lines().collect();
+            assert_eq!(
+                composer_region_lines(&lines).is_some(),
+                located,
+                "{footer:?}"
+            );
+            assert_eq!(claude_screen_is_busy_main(&screen), busy, "{footer:?}");
+            assert_eq!(
+                screen_proves_claude_background_wait(&screen),
+                background_wait,
+                "{footer:?}"
+            );
+        }
+        let unframed = format!("esc to interrupt\n{panel}");
+        assert!(!claude_screen_is_busy_main(&unframed));
+        assert!(!screen_proves_claude_background_wait(&unframed));
+    }
+
+    #[test]
+    fn claude_native_screen_parity_for_exact_framed_prompt_cell() {
+        let rule = "────────────────────";
+        for (prompt, row, col, expected) in [
+            ("❯ 界", 2, 2, true),
+            ("  ❯\u{a0}🧪", 2, 4, true),
+            ("❯ \u{301}", 2, 2, true),
+            ("❯ 界", 2, 4, false),
+            ("❯ 界", 1, 2, false),
+            ("› 界", 2, 2, false),
+            ("> 界", 2, 2, false),
+            ("\t❯ 界", 2, 3, false),
+            ("\u{a0}❯ 界", 2, 3, false),
+            ("❯\u{2002}界", 2, 2, false),
+            ("❯ \u{a0}界", 2, 2, false),
+            ("❯ ", 2, 2, false),
+            ("❯ 界\ncontinued", 2, 2, false),
+        ] {
+            let screen = format!("history\n{rule}\n{prompt}\n{rule}\nstatus");
+            assert_eq!(
+                ruled_claude_prompt_suffix_starts_at(&screen, row, col),
+                expected,
+                "{prompt:?} at ({row}, {col})"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_native_screen_parity_for_complete_and_partial_grammar() {
+        let overflow = format!("{}0", usize::MAX);
+        let cases = [
+            ("1+3lines]".to_owned(), Some((3, "")), true),
+            ("001+03line]".to_owned(), Some((3, "")), true),
+            (
+                "1+3line]  🧪 tail\t".to_owned(),
+                Some((3, "  🧪 tail\t")),
+                false,
+            ),
+            ("1+3".to_owned(), None, true),
+            ("1+3lin".to_owned(), None, true),
+            ("1+3LINE]".to_owned(), None, false),
+            ("1+".to_owned(), None, true),
+            ("0+".to_owned(), None, true),
+            ("1+lines]".to_owned(), None, false),
+            ("1".to_owned(), None, false),
+            ("+3lines]".to_owned(), None, false),
+            ("0+3lines]".to_owned(), None, true),
+            ("1+0lines]".to_owned(), None, false),
+            ("1+4lines]".to_owned(), Some((4, "")), false),
+            ("١+3lines]".to_owned(), None, false),
+            ("1+٣lines]".to_owned(), None, false),
+            (format!("{overflow}+3lines]"), None, true),
+            (format!("1+{overflow}lines]"), None, false),
+        ];
+        let rule = "────────────────────";
+        let target = build_delivery_descriptor("", "first\nsecond\nthird", None);
+        for (input, complete, partial) in cases {
+            let marker = format!("[Pastedtext#{input}");
+            assert_eq!(
+                strip_compact_placeholder_prefix(&marker),
+                complete.map(|(lines, rest)| CompactPlaceholderPrefix::ClaudeLines { lines, rest }),
+                "{marker:?}"
+            );
+            let screen = format!("{rule}\n❯ {marker}\n{rule}\nstatus");
+            assert_eq!(
+                composer_is_rendering_target_prefix(&screen, &target),
+                partial,
+                "{marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_native_screen_parity_for_raw_rendered_and_legacy_detection() {
+        let rule = "────────────────────";
+        let target = "first\nsecond\nthird";
+        for (marker, visible, raw, rendered) in [
+            ("[Pasted text #1 +3 lines]", true, true, true),
+            ("[Pasted te\x1b[0mxt #1 +3 lines]", true, true, false),
+            ("[Pastedtext#1+3lines]", false, false, false),
+            ("[Pasted text #1 +4 lines]", true, false, false),
+            ("[Pasted Content 999 chars]", true, true, false),
+            (
+                "[Pasted Content 999 chars] [Pasted text",
+                true,
+                false,
+                false,
+            ),
+            (
+                "[Pasted Content 999 chars] [Pasted te\x1b[0mxt",
+                true,
+                false,
+                false,
+            ),
+            ("[Pasted Content 999 chars] [Pasted Text", true, true, false),
+        ] {
+            let screen = format!("{rule}\n> {marker}\n{rule}\nstatus");
+            assert_eq!(
+                composer_shows_pasted_placeholder(&screen),
+                visible,
+                "{marker:?}"
+            );
+            assert_eq!(
+                composer_shows_target_placeholder(&screen, target, true),
+                raw,
+                "{marker:?}"
+            );
+            assert_eq!(
+                composer_shows_target_placeholder(&screen, target, false),
+                rendered,
+                "{marker:?}"
+            );
+        }
     }
 
     #[test]

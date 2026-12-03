@@ -173,8 +173,9 @@ Library callers retain the compatibility adapters and their entries in
 terminal crates for Claude, Codex, Grok, Lemonade, Muse, and Ollama. The default Claude entry
 delegates its fresh and resumed terminal arguments and its startup prompt rule to its native
 terminal crate. Wire keeps Claude registration and transcript operations in that entry. Wire
-also uses the native terminal crates to recognize the Grok busy screen and the Muse hook-trust dialog. The Muse catalog uses the model IDs and native effort order
-from the Muse terminal crate. The Lemonade and Ollama catalogs share model validation with their
+uses the native terminal crates to recognize Claude footer and paste markers, the Grok busy
+screen, and the Muse hook-trust dialog. The Muse catalog uses the model IDs and native effort
+order from the Muse terminal crate. The Lemonade and Ollama catalogs share model validation with their
 terminal crates, and Lemonade shares endpoint setting selection. An application that embeds Wire
 or Hub can select the native adapter from
 `fl-vendor-adapters` by constructing its registry with
