@@ -559,6 +559,9 @@ dependencies = [
 [[package]]
 name = "ferrohost-antigravity-route-evidence"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "ferrohost-antigravity-transcript-evidence"
@@ -600,6 +603,7 @@ dependencies = [
 name = "ferrohost-claude-route-evidence"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 
@@ -692,6 +696,7 @@ dependencies = [
 name = "ferrohost-codex-route-evidence"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 

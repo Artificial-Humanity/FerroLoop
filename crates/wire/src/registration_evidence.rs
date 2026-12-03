@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::identity::{
-    RouteEntry, RouteTable, normalize_persona, parse_hosted_identity, route_entry_proven_live,
-    validate_typed_route_entries,
+    RouteEntry, RouteTable, normalize_persona, parse_hosted_identity, persisted,
+    route_entry_proven_live, validate_typed_route_entries,
 };
 
 fn strict_table(source: &Path) -> Result<RouteTable, &'static str> {
@@ -17,6 +17,10 @@ fn strict_table(source: &Path) -> Result<RouteTable, &'static str> {
         .map_err(|_| "registration source unavailable; re-register and resubmit")?;
     let value = crate::unique_json::from_slice(&raw)
         .map_err(|_| "invalid or ambiguous registration source; re-register and resubmit")?;
+    if persisted::is_versioned_route_snapshot(&value) {
+        return persisted::decode_versioned_route_snapshot(value)
+            .ok_or("invalid registration source; re-register and resubmit");
+    }
     let entries = value
         .get("entries")
         .and_then(Value::as_object)
@@ -248,6 +252,74 @@ mod tests {
         table.entries.insert("ada".into(), entry.clone());
         std::fs::write(source, serde_json::to_vec(&table).unwrap()).unwrap();
     }
+
+    fn envelope_entry(entry: &RouteEntry) -> Value {
+        let VendorRoute::Claude {
+            pid,
+            session_id,
+            socket_path,
+            key_path,
+        } = &entry.route
+        else {
+            panic!("expected the fixture's Claude route");
+        };
+        let mut value = serde_json::to_value(entry).unwrap();
+        value["route"] = serde_json::json!({
+            "vendor":"claude", "native_id":session_id,
+            "payload":{"pid":pid, "socket_path":socket_path, "key_path":key_path},
+        });
+        value
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn versioned_route_registration_pins_the_same_identity_and_revalidates() {
+        let (_dir, source, mut entry) = fixture();
+        write_entry(&source, &entry);
+        let original = ClaudeRegistrationBinding::from_intent(source.clone(), "ada")
+            .unwrap()
+            .unwrap();
+        let snapshot = |entry: &RouteEntry| {
+            serde_json::json!({
+                "route_format":"ferrowire-route-envelope-v1",
+                "entries":{"AdA":envelope_entry(entry)},
+            })
+        };
+        std::fs::write(&source, snapshot(&entry).to_string()).unwrap();
+        ClaudeRegistrationBinding::validate_source(&source).unwrap();
+        let binding =
+            ClaudeRegistrationBinding::acquire(source.clone(), original.native_session(), "ada")
+                .unwrap();
+        assert_eq!(binding.native_session(), original.native_session());
+        assert!(original.revalidate().is_ok());
+        entry.updated_at = At::from_unix_millis(2);
+        std::fs::write(&source, snapshot(&entry).to_string()).unwrap();
+        assert!(binding.revalidate().is_ok());
+        entry.hydration_generation = Some("new-generation".into());
+        std::fs::write(&source, snapshot(&entry).to_string()).unwrap();
+        assert!(matches!(
+            binding.revalidate(),
+            Err(RegistrationError::Refused(_))
+        ));
+
+        let mut ambiguous = snapshot(&entry);
+        ambiguous["entries"]["ada"] = envelope_entry(&entry);
+        let mut malformed = snapshot(&entry);
+        malformed["entries"]["AdA"]["route"]["payload"]["hosted_id"] =
+            serde_json::json!("claude:ada");
+        for invalid in [ambiguous, malformed] {
+            std::fs::write(&source, invalid.to_string()).unwrap();
+            assert!(matches!(
+                ClaudeRegistrationBinding::validate_source(&source),
+                Err(RegistrationError::Source(_))
+            ));
+            assert!(matches!(
+                binding.revalidate(),
+                Err(RegistrationError::Source(_))
+            ));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn strict_primary_pins_identity_ignores_legacy_and_allows_restamps() {

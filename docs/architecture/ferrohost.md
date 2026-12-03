@@ -160,6 +160,17 @@ The first submodule slice moves the vendor-neutral daemon, protocol and contract
 
 Phases 1 to 3 change shared files (dispatcher, identity, lifecycle). Each one needs a short pause on other PRs in those files. Phase 4 PRs are small and can run in parallel, one vendor each. Cross-repository changes publish the child commit before updating the parent pin.
 
+The Phase 3 reader release accepts a wrapped route snapshot with
+`"route_format": "ferrowire-route-envelope-v1"` alongside `entries` and the
+usual optional registration diagnostics. Each entry retains its registration
+metadata and carries a `route` envelope. The six route kinds that carry an
+identity require a string `native_id`. An explicit empty string preserves a
+provisional identity. Webhook routes omit that field. Generic CLI routes use
+`host_cli` as the envelope vendor and retain their actual vendor in the payload.
+The pinned registration reader and the route file readers require a complete
+valid snapshot with unique keys before they use the envelopes. This release
+continues to write the tagged legacy representation.
+
 ### Native terminal composition
 
 `fl-cli` selects FerroHost's native Antigravity, Codex, Grok, Lemonade, Muse, and Ollama

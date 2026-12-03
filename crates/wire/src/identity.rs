@@ -29,6 +29,8 @@ use crate::dispatch_diagnostics::{
     RouteAdapter, RouteRegistrationDiagnostic, sanitize_generation_token,
 };
 
+pub(crate) mod persisted;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VendorRoute {
@@ -225,11 +227,11 @@ impl VendorRoute {
 
     pub fn canonical_vendor(&self) -> &str {
         match self {
-            Self::Claude { .. } => "claude",
-            Self::Agy { .. } => "antigravity",
-            Self::Codex { .. } => "codex",
-            Self::Muse { .. } => "muse",
-            Self::Grok { .. } => "grok",
+            Self::Claude { .. } => claude_route::VENDOR_ID,
+            Self::Agy { .. } => antigravity_route::VENDOR_ID,
+            Self::Codex { .. } => codex_route::VENDOR_ID,
+            Self::Muse { .. } => muse_route::VENDOR_ID,
+            Self::Grok { .. } => grok_route::VENDOR_ID,
             Self::HostCli { vendor, .. } => canonical_vendor_id(vendor),
             Self::Webhook { .. } => "webhook",
         }
@@ -1990,7 +1992,13 @@ impl RouteTable {
         let raw = fs::read(path).map_err(read_error)?;
         let table = crate::unique_json::from_slice(&raw)
             .ok()
-            .and_then(|value| Self::decode_writer_table(&value))
+            .and_then(|value| {
+                if persisted::is_versioned_route_snapshot(&value) {
+                    persisted::decode_versioned_route_snapshot(value)
+                } else {
+                    Self::decode_writer_table(&value)
+                }
+            })
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2005,17 +2013,8 @@ impl RouteTable {
 
     fn decode_writer_table(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
-        if let Ok(mut table) = Self::deserialize(value) {
-            if object
-                .keys()
-                .any(|key| !matches!(key.as_str(), "entries" | "registration_diagnostics"))
-            {
-                return None;
-            }
-            table.entries =
-                Self::checked_writer_entries(object.get("entries")?.as_object()?, table.entries)?;
-            table.sanitize_loaded_diagnostics();
-            return Some(table);
+        if let Ok(table) = Self::deserialize(value) {
+            return Self::check_wrapped_writer_table(object, table);
         }
         if let Ok(entries) = BTreeMap::<String, RouteEntry>::deserialize(value) {
             return Some(Self {
@@ -2036,6 +2035,27 @@ impl RouteTable {
             entries,
             ..Self::default()
         })
+    }
+
+    fn decode_wrapped_writer_table(value: &Value) -> Option<Self> {
+        let table = Self::deserialize(value).ok()?;
+        Self::check_wrapped_writer_table(value.as_object()?, table)
+    }
+
+    fn check_wrapped_writer_table(
+        source: &serde_json::Map<String, Value>,
+        mut table: Self,
+    ) -> Option<Self> {
+        if source
+            .keys()
+            .any(|key| !matches!(key.as_str(), "entries" | "registration_diagnostics"))
+        {
+            return None;
+        }
+        table.entries =
+            Self::checked_writer_entries(source.get("entries")?.as_object()?, table.entries)?;
+        table.sanitize_loaded_diagnostics();
+        Some(table)
     }
 
     fn checked_writer_entries(
@@ -2059,15 +2079,17 @@ impl RouteTable {
             .collect()
     }
 
-    /// The table in `primary`, falling back to `legacy` (`~/.cache/agent-bus/routes.json`) only
-    /// when `primary` does not exist or cannot be loaded (for example right after a reboot when
-    /// `/run/user/$UID/fl-wire-routes.json` is absent). Once `primary` exists, stale entries in
-    /// `legacy` are never merged on top of it.
+    /// Try a legacy fallback only if the primary is missing or fails ordinary legacy
+    /// recovery. A marked but invalid primary never supplies registration evidence
+    /// and never falls through to another file.
     fn load_with_legacy(primary: &Path, legacy: Option<&Path>) -> Self {
-        if let Some(table) = Self::load_file(primary) {
-            return table;
+        match Self::load_file(primary) {
+            Ok(Some(table)) => table,
+            Ok(None) => legacy
+                .and_then(|path| Self::load_file(path).ok().flatten())
+                .unwrap_or_default(),
+            Err(()) => Self::default(),
         }
-        legacy.and_then(Self::load_file).unwrap_or_default()
     }
 
     pub fn merge_newer(&mut self, other: Self) {
@@ -2314,14 +2336,28 @@ impl RouteTable {
         self.merge_newer(working);
     }
 
-    fn load_file(path: &Path) -> Option<Self> {
-        let raw = fs::read_to_string(path).ok()?;
-        if let Ok(mut table) = serde_json::from_str::<RouteTable>(&raw) {
+    fn load_file(path: &Path) -> Result<Option<Self>, ()> {
+        let Ok(raw) = fs::read(path) else {
+            return Ok(None);
+        };
+        if persisted::has_format_marker(&raw) {
+            let value = crate::unique_json::from_slice(&raw).map_err(|_| ())?;
+            return persisted::decode_versioned_route_snapshot(value)
+                .map(Some)
+                .ok_or(());
+        }
+        Ok(std::str::from_utf8(&raw)
+            .ok()
+            .and_then(Self::decode_legacy_route_file))
+    }
+
+    fn decode_legacy_route_file(raw: &str) -> Option<Self> {
+        if let Ok(mut table) = serde_json::from_str::<RouteTable>(raw) {
             table.sanitize_loaded_diagnostics();
             return Some(table);
         }
         // Also support flat map `{ "<persona>": RouteEntry }` or legacy agent-bus route map
-        if let Ok(entries) = serde_json::from_str::<BTreeMap<String, RouteEntry>>(&raw) {
+        if let Ok(entries) = serde_json::from_str::<BTreeMap<String, RouteEntry>>(raw) {
             return Some(RouteTable {
                 entries,
                 registration_diagnostics: Vec::new(),
@@ -2329,7 +2365,7 @@ impl RouteTable {
                 passive_agy_revalidation: BTreeMap::new(),
             });
         }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
             && let Some(obj) = val.as_object()
         {
             let entries: BTreeMap<_, _> = obj
@@ -6623,8 +6659,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut legacy_table =
-            RouteTable::load_file(&legacy_path).expect("should parse legacy routes");
+        let mut legacy_table = RouteTable::load(Some(&legacy_path));
         let ferris_legacy = legacy_table.get("ferris").unwrap();
         let ferris_legacy_at = At::parse("2026-10-27T16:00:00.000Z").unwrap();
         assert_eq!(ferris_legacy.updated_at, ferris_legacy_at);
