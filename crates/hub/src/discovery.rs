@@ -10885,9 +10885,13 @@ inherited.workspace = true
         fs::write(
             home.join(".grok").join("models_cache.json"),
             r#"{"models":{
-                "grok-4.7":{"info":{"hidden":false}},
+                "z-string":{"info":{"hidden":"true"}},
                 "grok-secret":{"info":{"hidden":true}},
-                "grok-4.7-build-fast":{"info":{}}
+                "grok-4.7":{"info":{"hidden":false}},
+                "m-array":[{"info":{"hidden":true}}],
+                "n-malformed-info":{"info":true},
+                "a-missing":{},
+                " raw ":null
             }}"#,
         )
         .unwrap();
@@ -10905,8 +10909,15 @@ inherited.workspace = true
         assert_eq!(grok.thinking_level.as_deref(), Some("high"));
         assert_eq!(
             grok.available_models,
-            strings(&["grok-4.7", "grok-4.7-build-fast"]),
-            "hidden models are left out"
+            strings(&[
+                " raw ",
+                "a-missing",
+                "grok-4.7",
+                "m-array",
+                "n-malformed-info",
+                "z-string",
+            ]),
+            "only boolean true hides a row, and model IDs retain the JSON map's order"
         );
 
         // Without a session summary the config default names the model.
@@ -10953,6 +10964,127 @@ inherited.workspace = true
         let info = grok_model_info(chat.to_str(), Some(home));
         assert_eq!(info.model.as_deref(), Some("grok-4.5"));
         assert_eq!(info.thinking_level.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn grok_model_uses_a_summary_beside_the_exact_transcript_name() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home %2F 雪");
+        let vendor_dir = home.join(".grok");
+        let sessions = tmp.path().join("outside-home").join("nested %2F 雪");
+        fs::create_dir_all(&vendor_dir).unwrap();
+        fs::create_dir_all(sessions.join("intermediate")).unwrap();
+        fs::write(
+            vendor_dir.join("config.toml"),
+            "default = ' fallback '\ndefault_reasoning_effort = ' high '\n",
+        )
+        .unwrap();
+        fs::write(
+            sessions.join("summary.json"),
+            r#"{"current_model_id":"  reported  "}"#,
+        )
+        .unwrap();
+        fs::write(
+            sessions.parent().unwrap().join("summary.json"),
+            r#"{"current_model_id":"wrong-sibling"}"#,
+        )
+        .unwrap();
+
+        let chat = sessions.join("intermediate/../chat_history.jsonl");
+        let info = grok_model_info(chat.to_str(), Some(&home));
+        assert_eq!(info.model.as_deref(), Some("reported"));
+        assert_eq!(info.thinking_level.as_deref(), Some("high"));
+        assert!(!info.model_is_default);
+        assert_eq!(
+            grok_live_model(chat.to_str(), Some(&home)).as_deref(),
+            Some("reported")
+        );
+
+        let other = sessions.join("intermediate/../other.jsonl");
+        let info = grok_model_info(other.to_str(), Some(&home));
+        assert_eq!(info.model.as_deref(), Some("fallback"));
+        assert!(info.model_is_default);
+        assert_eq!(grok_live_model(other.to_str(), Some(&home)), None);
+    }
+
+    #[test]
+    fn grok_model_config_prefers_valid_nested_fields_independently() {
+        let tmp = TempDir::new().unwrap();
+        let vendor_dir = tmp.path().join(".grok");
+        fs::create_dir(&vendor_dir).unwrap();
+        let config = vendor_dir.join("config.toml");
+        for (nested, model, effort) in [
+            (
+                "[models]\ndefault = ' nested '\ndefault_reasoning_effort = 1",
+                "nested",
+                "high",
+            ),
+            (
+                "[models]\ndefault = '  '\ndefault_reasoning_effort = ' low '",
+                "fallback",
+                "low",
+            ),
+            ("models = false", "fallback", "high"),
+        ] {
+            fs::write(
+                &config,
+                format!("default = ' fallback '\ndefault_reasoning_effort = ' high '\n{nested}"),
+            )
+            .unwrap();
+            let info = grok_model_info(None, Some(tmp.path()));
+            assert_eq!(info.model.as_deref(), Some(model));
+            assert_eq!(info.thinking_level.as_deref(), Some(effort));
+            assert!(info.model_is_default);
+        }
+    }
+
+    #[test]
+    fn grok_model_files_keep_the_one_mib_utf8_read_boundary() {
+        let _catalog = TestCatalogRegistry::install_defaults();
+        let tmp = TempDir::new().unwrap();
+        let vendor_dir = tmp.path().join(".grok");
+        fs::create_dir(&vendor_dir).unwrap();
+        let chat = tmp.path().join("chat_history.jsonl");
+        let files = [
+            (
+                tmp.path().join("summary.json"),
+                r#"{"current_model_id":"reported"}"#,
+            ),
+            (vendor_dir.join("config.toml"), "default = 'fallback'\n"),
+            (
+                vendor_dir.join("models_cache.json"),
+                r#"{"models":{"listed":{}}}"#,
+            ),
+        ];
+        for (path, text) in &files {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.resize(1024 * 1024, b' ');
+            fs::write(path, bytes).unwrap();
+        }
+        let observe = || grok_model_info(chat.to_str(), Some(tmp.path()));
+        let info = observe();
+        assert_eq!(info.model.as_deref(), Some("reported"));
+        assert_eq!(info.available_models, strings(&["listed"]));
+        assert!(!info.model_is_default);
+
+        let mut oversized = fs::read(&files[0].0).unwrap();
+        oversized.push(b' ');
+        fs::write(&files[0].0, oversized).unwrap();
+        let info = observe();
+        assert_eq!(info.model.as_deref(), Some("fallback"));
+        assert!(info.model_is_default);
+
+        let mut oversized = fs::read(&files[1].0).unwrap();
+        oversized.push(b' ');
+        fs::write(&files[1].0, oversized).unwrap();
+        assert_eq!(observe().model, None);
+        let mut unreadable = fs::read(&files[2].0).unwrap();
+        *unreadable.last_mut().unwrap() = 0xff;
+        fs::write(&files[2].0, unreadable).unwrap();
+        assert_eq!(
+            observe().available_models,
+            strings(&["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"])
+        );
     }
 
     #[test]
