@@ -36,13 +36,13 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_adapter_grok",
     GROK_TERMINAL_COMPONENT,
     "ferrohost_adapter_lemonade",
-    "ferrohost_lemonade_model_evidence",
+    LEMONADE_MODEL_EVIDENCE_COMPONENT,
     LEMONADE_TERMINAL_COMPONENT,
     "ferrohost_adapter_local",
     "ferrohost_adapter_muse",
     MUSE_TERMINAL_COMPONENT,
     "ferrohost_adapter_ollama",
-    "ferrohost_ollama_model_evidence",
+    OLLAMA_MODEL_EVIDENCE_COMPONENT,
     OLLAMA_TERMINAL_COMPONENT,
     "ferrohost_adapter_support",
     "ferrohost_antigravity_mcp_target",
@@ -86,6 +86,7 @@ const GROK_TERMINAL_COMPONENT: &str = "ferrohost_grok_terminal";
 pub const GROK_TERMINAL_PACKAGE: &str = "ferrohost-grok-terminal";
 
 const LEMONADE_TERMINAL_COMPONENT: &str = "ferrohost_lemonade_terminal";
+const LEMONADE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_lemonade_model_evidence";
 
 /// Workspace Cargo package name of the shared Lemonade terminal leaf.
 pub const LEMONADE_TERMINAL_PACKAGE: &str = "ferrohost-lemonade-terminal";
@@ -96,6 +97,7 @@ const MUSE_TERMINAL_COMPONENT: &str = "ferrohost_muse_terminal";
 pub const MUSE_TERMINAL_PACKAGE: &str = "ferrohost-muse-terminal";
 
 const OLLAMA_TERMINAL_COMPONENT: &str = "ferrohost_ollama_terminal";
+const OLLAMA_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_ollama_model_evidence";
 
 /// Workspace Cargo package name of the shared Ollama terminal leaf.
 pub const OLLAMA_TERMINAL_PACKAGE: &str = "ferrohost-ollama-terminal";
@@ -186,7 +188,12 @@ pub(crate) fn check_config_and_model_evidence_isolation(
         }
     }
     for component in &model.components {
-        if component
+        if matches!(
+            component.id.as_str(),
+            CODEX_CONFIG_SYNTAX_COMPONENT
+                | LEMONADE_MODEL_EVIDENCE_COMPONENT
+                | OLLAMA_MODEL_EVIDENCE_COMPONENT
+        ) || component
             .package
             .as_deref()
             .map(str::trim)
