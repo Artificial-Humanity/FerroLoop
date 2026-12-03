@@ -39,7 +39,7 @@ use fl_wire::identity::{
 use fl_wire::vendor_adapter::{StartupPromptRule, VendorCliAdapter};
 use serde::{Deserialize, Serialize};
 
-use crate::api::{reforge_role_label, route_matches_session_id, synthesize_decommission_prompt};
+use crate::api::{reforge_role_label, synthesize_decommission_prompt};
 
 pub(crate) mod blockers;
 mod exit_evidence;
@@ -6744,7 +6744,7 @@ fn route_in(
     routes
         .entries
         .values()
-        .find(|e| route_matches_session_id(&e.route, fallback_session_id))
+        .find(|e| e.route.matches_session_id(fallback_session_id))
         .map(|e| e.route.clone())
 }
 
@@ -6813,7 +6813,7 @@ fn route_serves_session(route: &VendorRoute, session_id: &str) -> bool {
         VendorRoute::Claude {
             session_id: own, ..
         } if own.trim().is_empty() => true,
-        _ => route_matches_session_id(route, session_id),
+        _ => route.matches_session_id(session_id),
     }
 }
 
@@ -7169,7 +7169,7 @@ fn remove_routes_locked(
             let by_key = personas.iter().any(|p| key.eq_ignore_ascii_case(p.trim()));
             let by_id = session_ids
                 .iter()
-                .any(|id| route_matches_session_id(&entry.route, id));
+                .any(|id| entry.route.matches_session_id(id));
             let drop_entry = by_key || by_id;
             if drop_entry {
                 dropped_personas.insert(key.to_ascii_lowercase());
@@ -9055,7 +9055,7 @@ fn route_for_teardown(
         .find(|entry| {
             [&record.session_id, &target.raw_id, &target.discovered_id]
                 .into_iter()
-                .any(|id| route_matches_session_id(&entry.route, id))
+                .any(|id| entry.route.matches_session_id(id))
         })
         .map(|entry| entry.route.clone())
 }
@@ -12724,6 +12724,133 @@ mod tests {
     use fl_core::MemStore;
     use fl_core::at::At;
     use tempfile::TempDir;
+
+    #[test]
+    fn hosted_session_id_lookup_preserves_legacy_spellings_and_empty_routes() {
+        fn check(route: VendorRoute, cases: &[(&str, bool, bool)]) {
+            let mut routes = fl_wire::identity::RouteTable::default();
+            routes.upsert("saved-persona", route.clone(), At::from_unix_millis(1));
+            for &(query, matches, serves) in cases {
+                assert_eq!(
+                    route_in(&routes, None, query).as_ref(),
+                    matches.then_some(&route),
+                    "lookup of {query:?} on {route:?}",
+                );
+                assert_eq!(
+                    route_serves_session(&route, query),
+                    serves,
+                    "session guard for {query:?} on {route:?}",
+                );
+            }
+            assert_eq!(
+                route_in(&routes, Some("saved-persona"), "another-session"),
+                Some(route),
+            );
+        }
+
+        for (kind, field, prefix, empty_matches) in [
+            ("claude", "session_id", "claude-", true),
+            ("agy", "conversation_id", "agy-", true),
+            ("codex", "thread_id", "codex-", true),
+            ("muse", "session_id", "muse-", false),
+            ("grok", "session_id", "grok-", false),
+        ] {
+            let route = |id: &str| {
+                let mut payload = serde_json::json!({ "kind": kind });
+                payload[field] = id.into();
+                if kind == "claude" {
+                    payload["pid"] = 1.into();
+                    payload["socket_path"] = "/fixture.sock".into();
+                }
+                serde_json::from_value(payload).unwrap()
+            };
+            check(
+                route("Native"),
+                &[
+                    ("Native", true, true),
+                    (" \tNative \n", true, true),
+                    (&format!(" {prefix}Native "), true, true),
+                    (
+                        &format!("{}Native", prefix.to_ascii_uppercase()),
+                        false,
+                        false,
+                    ),
+                    (&format!("{kind}:Native"), false, false),
+                    ("antigravity-Native", false, false),
+                    ("native", false, false),
+                    ("", false, false),
+                    (prefix, false, false),
+                ],
+            );
+            check(
+                route(" Native"),
+                &[
+                    (" Native", false, false),
+                    (&format!("{prefix} Native"), true, true),
+                    (&format!("{prefix}Native"), false, false),
+                ],
+            );
+            check(
+                route(""),
+                &[
+                    ("", empty_matches, empty_matches),
+                    (" \t", empty_matches, empty_matches),
+                    (prefix, empty_matches, empty_matches),
+                    ("somewhere-else", false, kind == "claude"),
+                ],
+            );
+        }
+
+        let host_cli = |vendor: &str, session_id: &str| VendorRoute::HostCli {
+            vendor: vendor.into(),
+            session_id: session_id.into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        check(
+            host_cli("OpenAI", "Native"),
+            &[
+                ("Native", true, true),
+                (" OpenAI-Native ", true, true),
+                ("host_cli-Native", true, true),
+                ("openai-Native", false, false),
+                ("codex-Native", false, false),
+                ("HOST_CLI-Native", false, false),
+            ],
+        );
+        check(
+            host_cli("", "Native"),
+            &[
+                ("-Native", true, true),
+                ("host_cli-Native", true, true),
+                ("host-cli-Native", false, false),
+            ],
+        );
+        check(
+            host_cli("OpenAI", ""),
+            &[
+                ("", false, false),
+                ("OpenAI-", false, false),
+                ("host_cli-", false, false),
+            ],
+        );
+        check(
+            VendorRoute::Claude {
+                pid: 1,
+                session_id: " \t".into(),
+                socket_path: "/fixture.sock".into(),
+                key_path: None,
+            },
+            &[("claude-", false, true), ("somewhere-else", false, true)],
+        );
+        check(
+            VendorRoute::Webhook {
+                socket_path: "/fixture.sock".into(),
+            },
+            &[("", false, true), ("webhook-Native", false, true)],
+        );
+    }
 
     #[test]
     fn codex_config_home_uses_explicit_then_selected_home_and_resolves_relative_paths() {
