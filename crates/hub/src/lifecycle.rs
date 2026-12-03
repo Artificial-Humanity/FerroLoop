@@ -8818,7 +8818,7 @@ fn purge_cross_vendor_routes<S: StateStore>(
             };
             let keep = table.entries.get(&key).is_some_and(|entry| {
                 matches!(entry.route, VendorRoute::Webhook { .. })
-                    || route_is_vendor(&entry.route, vendor)
+                    || entry.route.matches_hosted_vendor(vendor)
                     || running_vendor_owns_route(&records, persona, &entry.route)
             });
             if keep {
@@ -8839,7 +8839,7 @@ fn running_vendor_owns_route(
     persona: &str,
     route: &VendorRoute,
 ) -> bool {
-    let Some(route_vendor) = vendor_id_of_route(route) else {
+    let Some(route_vendor) = route.hosted_vendor_id() else {
         return false;
     };
     records.iter().any(|record| {
@@ -8847,30 +8847,6 @@ fn running_vendor_owns_route(
             && record.vendor == route_vendor
             && record.status.eq_ignore_ascii_case(STATUS_RUNNING)
     })
-}
-
-fn vendor_id_of_route(route: &VendorRoute) -> Option<&str> {
-    match route {
-        VendorRoute::Claude { .. } => Some("claude"),
-        VendorRoute::Agy { .. } => Some("antigravity"),
-        VendorRoute::Codex { .. } => Some("codex"),
-        VendorRoute::Muse { .. } => Some("muse"),
-        VendorRoute::Grok { .. } => Some("grok"),
-        VendorRoute::HostCli { vendor, .. } => Some(vendor.as_str()),
-        VendorRoute::Webhook { .. } => None,
-    }
-}
-
-fn route_is_vendor(route: &VendorRoute, vendor: &str) -> bool {
-    match (vendor, route) {
-        ("claude", VendorRoute::Claude { .. })
-        | ("antigravity", VendorRoute::Agy { .. })
-        | ("codex", VendorRoute::Codex { .. })
-        | ("muse", VendorRoute::Muse { .. })
-        | ("grok", VendorRoute::Grok { .. }) => true,
-        (v, VendorRoute::HostCli { vendor: rv, .. }) => rv.eq_ignore_ascii_case(v),
-        _ => false,
-    }
 }
 
 fn push_tombstone(ids: &mut Vec<String>, id: &str) {
@@ -9069,7 +9045,7 @@ fn route_for_teardown(
     target: &SessionTarget,
 ) -> Option<VendorRoute> {
     if let Some(entry) = table.get(&record.persona)
-        && (record.vendor == "unknown" || route_is_vendor(&entry.route, &record.vendor))
+        && (record.vendor == "unknown" || entry.route.matches_hosted_vendor(&record.vendor))
     {
         return Some(entry.route.clone());
     }
@@ -9095,7 +9071,7 @@ fn infer_vendor_from_routes(
         }
         let table = RouteTable::load(Some(&path));
         if let Some(route) = route_for_teardown(&table, record, target)
-            && let Some(vendor) = vendor_id_of_route(&route)
+            && let Some(vendor) = route.hosted_vendor_id()
         {
             return Some(vendor.to_string());
         }
@@ -9547,7 +9523,7 @@ fn vendor_route_live_for_record(
             && RouteTable::load(Some(&path))
                 .get(&record.persona)
                 .is_some_and(|entry| {
-                    route_is_vendor(&entry.route, &record.vendor)
+                    entry.route.matches_hosted_vendor(&record.vendor)
                         && fl_wire::identity::route_entry_proven_live(
                             entry,
                             record.pid,
@@ -16518,6 +16494,94 @@ mod tests {
         assert!(!prompt.contains(GROK_DIRECTORY_TRUST_PROMPT), "{prompt}");
         let canonical = canonical_reforge_prompt("Ada", "FerroLoop", "assistant");
         assert!(!canonical.contains(GROK_DIRECTORY_TRUST_PROMPT));
+    }
+
+    #[test]
+    fn hosted_route_vendor_matching_keeps_nominal_and_raw_identity_distinct() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join(".cache/agent-bus/routes.json");
+        let host_cli = |vendor: &str| serde_json::json!({"kind": "host_cli", "vendor": vendor, "session_id": "native-ada"});
+        let cases = [
+            (
+                serde_json::json!({"kind": "agy", "conversation_id": "native-ada"}),
+                Some("antigravity"),
+                &["antigravity"][..],
+                &["ANTIGRAVITY", "agy", " antigravity"][..],
+            ),
+            (
+                serde_json::json!({"kind": "codex", "thread_id": "native-ada"}),
+                Some("codex"),
+                &["codex"][..],
+                &["CoDeX", " codex "][..],
+            ),
+            (
+                host_cli("AGY"),
+                Some("AGY"),
+                &["AGY", "agy"][..],
+                &["antigravity", " agy "][..],
+            ),
+            (
+                host_cli(" CoDeX "),
+                Some(" CoDeX "),
+                &[" CoDeX ", " codex "][..],
+                &["CoDeX", "codex"][..],
+            ),
+            (
+                host_cli("Véndor"),
+                Some("Véndor"),
+                &["Véndor", "véndor"][..],
+                &["VÉNDOR", "véndor "][..],
+            ),
+            (
+                host_cli("WEBHOOK"),
+                Some("WEBHOOK"),
+                &["WEBHOOK", "webhook"][..],
+                &[" webhook "][..],
+            ),
+            (
+                serde_json::json!({"kind": "webhook", "socket_path": home.path().join("unused.sock")}),
+                None,
+                &[][..],
+                &["WEBHOOK", "webhook"][..],
+            ),
+        ];
+        let target = SessionTarget {
+            raw_id: "legacy-ada".into(),
+            session_id: "legacy-ada".into(),
+            persona: "ada".into(),
+            discovered_id: "legacy-ada".into(),
+            hosted: None,
+        };
+        let unknown = hosted_record("unknown", "ada", STATUS_RUNNING, true);
+        for (fixture, raw_vendor, matching, rejected) in cases {
+            let route: VendorRoute = serde_json::from_value(fixture).unwrap();
+            let mut routes = RouteTable::default();
+            routes.upsert("ada", route.clone(), At::from_unix_millis(1));
+            routes.save(Some(&path)).unwrap();
+            assert_eq!(
+                infer_vendor_from_routes(Some(home.path()), &unknown, &target).as_deref(),
+                raw_vendor,
+                "{route:?}"
+            );
+
+            for (vendor, matches) in matching
+                .iter()
+                .map(|&vendor| (vendor, true))
+                .chain(rejected.iter().map(|&vendor| (vendor, false)))
+            {
+                let records = [hosted_record(vendor, "ada", STATUS_RUNNING, true)];
+                assert_eq!(
+                    route_for_teardown(&routes, &records[0], &target).as_ref(),
+                    matches.then_some(&route),
+                    "{route:?} for {vendor:?}"
+                );
+                assert_eq!(
+                    running_vendor_owns_route(&records, "Ada", &route),
+                    raw_vendor == Some(vendor),
+                    "{route:?} for {vendor:?}"
+                );
+            }
+        }
     }
 
     #[test]
