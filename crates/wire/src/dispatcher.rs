@@ -26,7 +26,9 @@ use ferrohost_claude_route_evidence::{
 };
 use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
 use ferrohost_codex_route_evidence::DirectRouteBinding;
-use ferrohost_codex_terminal::screen as codex_screen;
+use ferrohost_codex_terminal::{
+    CODEX_BINARY_ENV_VAR, delivery as codex_delivery, screen as codex_screen,
+};
 use ferrohost_contracts::{
     HeadlessWireDialect, ReadinessEvidence, RouteEnvelope, ScreenActivityEvidence,
     ScreenBlockerEvidence, TerminalPromptFallback, TerminalPromptHeadlessOutput,
@@ -261,7 +263,7 @@ fn dispatch_codex_wire_message(
 ) -> Result<DeliveryStatus, String> {
     let sock = crate::codex_control::resolve_control_socket(
         std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-        std::env::var_os("FL_WIRE_CODEX_BIN").as_deref(),
+        std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
         std::env::var_os("CODEX_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )?;
@@ -406,7 +408,7 @@ pub fn push_operator_prompt_with_intent(
         if body.trim().eq_ignore_ascii_case("/compact") {
             let socket = crate::codex_control::resolve_control_socket(
                 std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-                std::env::var_os("FL_WIRE_CODEX_BIN").as_deref(),
+                std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
                 std::env::var_os("CODEX_HOME").as_deref(),
                 std::env::var_os("HOME").as_deref(),
             )
@@ -1170,7 +1172,7 @@ pub fn steer_codex_active_turn(
     };
     let sock = crate::codex_control::resolve_control_socket(
         std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-        std::env::var_os("FL_WIRE_CODEX_BIN").as_deref(),
+        std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
         std::env::var_os("CODEX_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
@@ -1208,7 +1210,7 @@ fn deliver_to_codex_route(binding: DirectRouteBinding<'_>, text: &str) -> Result
     if text.trim().eq_ignore_ascii_case("/compact")
         && let Some(sock) = crate::codex_control::resolve_control_socket(
             std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-            std::env::var_os("FL_WIRE_CODEX_BIN").as_deref(),
+            std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
             std::env::var_os("CODEX_HOME").as_deref(),
             std::env::var_os("HOME").as_deref(),
         )?
@@ -1220,18 +1222,11 @@ fn deliver_to_codex_route(binding: DirectRouteBinding<'_>, text: &str) -> Result
         );
     }
 
-    let mut bins = Vec::new();
-    if let Some(custom) = std::env::var_os("FL_WIRE_CODEX_BIN") {
-        bins.push(PathBuf::from(custom));
-    } else {
-        bins.push(PathBuf::from("codex"));
-        if let Some(home) = std::env::var_os("HOME") {
-            let local_bin = PathBuf::from(home).join(".local").join("bin").join("codex");
-            if local_bin.is_file() {
-                bins.push(local_bin);
-            }
-        }
-    }
+    let (primary, fallback) = codex_delivery::queue_binary_candidates(
+        std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    );
+    let bins = std::iter::once(primary).chain(fallback.filter(|bin| bin.is_file()));
 
     let mut last_err = String::new();
     for bin in bins {
@@ -1273,7 +1268,7 @@ fn run_codex_queue(
     crate::test_isolation::ensure_executable(bin)
         .map_err(|err| CodexQueueError::Spawn(err.to_string()))?;
     let mut cmd = Command::new(bin);
-    cmd.args(["queue", "--thread", thread_id, "--message", text])
+    cmd.args(codex_delivery::queue_args(thread_id, text))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     if let Some(dir) = cwd
@@ -11896,6 +11891,40 @@ mod tests {
                 "--message",
                 "/compact now",
             ]
+        );
+    }
+
+    #[test]
+    fn codex_queue_preserves_argument_boundaries_and_route_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("codex.out");
+        let cwd = tmp.path().join("project with spaces");
+        fs::create_dir(&cwd).unwrap();
+        let bin = write_script(
+            tmp.path(),
+            "fake codex.sh",
+            &format!("printf '%s\\000' \"$PWD\" \"$@\" > \"{}\"", out.display()),
+        );
+        let thread_id = " thread-id\nraw ";
+        let message = "--possible-flag\n雪\n";
+
+        assert!(run_codex_queue(&bin, thread_id, Some(&cwd), message).is_ok());
+        let bytes = fs::read(&out).unwrap();
+        let args: Vec<_> = bytes.split(|byte| *byte == 0).collect();
+        assert_eq!(
+            args,
+            [
+                fs::canonicalize(cwd)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes(),
+                b"queue",
+                b"--thread",
+                thread_id.as_bytes(),
+                b"--message",
+                message.as_bytes(),
+                b"",
+            ],
         );
     }
 
