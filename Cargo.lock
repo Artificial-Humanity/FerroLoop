@@ -504,6 +504,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-antigravity-route-evidence"
+version = "0.1.0"
+
+[[package]]
 name = "ferrohost-claude-mcp-target"
 version = "0.1.0"
 dependencies = [
@@ -943,6 +947,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ferrohost-antigravity-route-evidence",
  "ferrohost-claude-terminal",
  "ferrohost-codex-terminal",
  "ferrohost-contracts",

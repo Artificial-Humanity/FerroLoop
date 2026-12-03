@@ -30,6 +30,7 @@ fn main() {
         "../../submodules/FerroHost/adapters/ollama/terminal",
         "../../submodules/FerroHost/adapters/support",
         "../../submodules/FerroHost/adapters/antigravity/permission-syntax",
+        "../../submodules/FerroHost/adapters/antigravity/route-evidence",
         "../../submodules/FerroHost/adapters/claude/settings-syntax",
         "../../submodules/FerroHost/adapters/codex/permission-syntax",
         "../../submodules/FerroHost/adapters/grok/permission-syntax",

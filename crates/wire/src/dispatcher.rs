@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_route_evidence::{
+    VENDOR_ID as AGY_VENDOR_ID, host_fallback_persona_hint, host_fallback_transcript_path,
+};
 use sha2::{Digest, Sha256};
 
 use fl_core::at::At;
@@ -1535,14 +1538,8 @@ fn resolve_agy_host_fallback_target(
     if let Some(p) = persona {
         push_persona(&mut personas, p);
     }
-    if let Some((first, second)) = conversation_id.trim().split_once(['.', ':']) {
-        if second.eq_ignore_ascii_case("antigravity") || second.eq_ignore_ascii_case("agy") {
-            push_persona(&mut personas, first);
-        } else if first.eq_ignore_ascii_case("antigravity") || first.eq_ignore_ascii_case("agy") {
-            push_persona(&mut personas, second);
-        }
-    } else if let Some(rest) = conversation_id.trim().strip_prefix("agy-") {
-        push_persona(&mut personas, rest);
+    if let Some(hint) = host_fallback_persona_hint(conversation_id) {
+        push_persona(&mut personas, hint);
     }
     if personas.is_empty() {
         #[cfg(not(test))]
@@ -1569,16 +1566,9 @@ fn resolve_agy_host_fallback_target(
         }
     }
     if personas.is_empty()
-        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Some(home) = std::env::var_os("HOME")
     {
-        let transcript = home
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("brain")
-            .join(conversation_id)
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
+        let transcript = host_fallback_transcript_path(Path::new(&home), conversation_id);
         if transcript.is_file()
             && let Some(found) = crate::identity::scan_transcript_for_persona(&transcript, 50)
         {
@@ -1598,8 +1588,8 @@ fn resolve_agy_host_fallback_target(
         if let Some(first) = titled.get_mut(0..1) {
             first.make_ascii_uppercase();
         }
-        push_candidate(format!("{titled}.antigravity"));
-        push_candidate(format!("{lower}.antigravity"));
+        push_candidate(format!("{titled}.{AGY_VENDOR_ID}"));
+        push_candidate(format!("{lower}.{AGY_VENDOR_ID}"));
         push_candidate(titled);
         push_candidate(lower);
     }
@@ -14700,28 +14690,31 @@ exit 1"#,
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let sock_path = tmp.path().join("fl-host.sock");
         let endpoint = HostEndpoint::unix(&sock_path).unwrap();
-        let sid = SessionId::new("Feira.antigravity").unwrap();
-        let summary = SessionSummary {
-            stream: StreamId {
-                host: HostInstance::new([2u8; 16]),
-                session: sid.clone(),
-                epoch: SessionEpoch(1),
-            },
-            mode: SessionMode::ReliablePipe,
-            state: ChildState::Running(ChildRecord {
-                pid: std::process::id(),
-                session: sid,
-                session_epoch: SessionEpoch(1),
-                kind: SpawnKind::Pipe,
+        let summary = |persona| {
+            let sid = SessionId::new(persona).unwrap();
+            SessionSummary {
+                stream: StreamId {
+                    host: HostInstance::new([2u8; 16]),
+                    session: sid.clone(),
+                    epoch: SessionEpoch(1),
+                },
+                mode: SessionMode::ReliablePipe,
+                state: ChildState::Running(ChildRecord {
+                    pid: std::process::id(),
+                    session: sid,
+                    session_epoch: SessionEpoch(1),
+                    kind: SpawnKind::Pipe,
+                    input: InputState::Writable,
+                    started_at_ms: 1000,
+                    exit: None,
+                    consumer_stalled: false,
+                }),
+                acked: 0,
+                latest: 0,
                 input: InputState::Writable,
-                started_at_ms: 1000,
-                exit: None,
-                consumer_stalled: false,
-            }),
-            acked: 0,
-            latest: 0,
-            input: InputState::Writable,
+            }
         };
+        let summaries = [summary("Feira.antigravity"), summary("Other.antigravity")];
         let writes = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
         let writes_srv = Arc::clone(&writes);
         let ep_srv = endpoint.clone();
@@ -14740,7 +14733,7 @@ exit 1"#,
                         .unwrap();
                 let _ = ready_tx.send(());
                 while let Ok(mut conn) = listener.accept().await {
-                    let summary = summary.clone();
+                    let summaries = summaries.clone();
                     let writes = Arc::clone(&writes_srv);
                     tokio::spawn(async move {
                         while let Ok(req) = conn.recv().await {
@@ -14749,7 +14742,7 @@ exit 1"#,
                             };
                             let resp = match request {
                                 ExtensionRequest::ListSessions => ExtensionResponse::Sessions {
-                                    records: vec![summary.clone()],
+                                    records: summaries.to_vec(),
                                 },
                                 ExtensionRequest::ClaimController { .. } => {
                                     ExtensionResponse::Controller {
@@ -14808,6 +14801,7 @@ exit 1"#,
         let _no_disable = EnvGuard::remove("FL_WIRE_DISABLE_HOST_DISCOVERY");
         let _sock = EnvGuard::set("FL_HOST_SOCK", &sock_path);
         let _routes = EnvGuard::set("FL_WIRE_ROUTES", &routes_path);
+        let _home = EnvGuard::set("HOME", &home);
 
         // 1. Direct deliver_to_agy_route with persona and UUID conversation_id falls back to Feira.antigravity.
         deliver_to_agy_route(
@@ -14847,6 +14841,39 @@ exit 1"#,
         assert_eq!(
             recorded[1],
             ("Feira.antigravity".to_string(), b"\r".to_vec())
+        );
+
+        for (persona, conversation_id, expected) in [
+            (Some("feira"), "other.AgY", Some("Feira.antigravity")),
+            (None, "other.AgY", Some("Other.antigravity")),
+            (None, "AgY:Feira", Some("Feira.antigravity")),
+            (None, "Feira.ANTIGRAVITY", Some("Feira.antigravity")),
+            (None, "agy-Feira", Some("Feira.antigravity")),
+            (None, "AGY-Feira", None),
+            (None, "agy-Feira:other", None),
+            (None, conv_uuid, Some("Feira.antigravity")),
+            (Some("other"), conv_uuid, Some("Other.antigravity")),
+            (Some("absent"), conv_uuid, None),
+        ] {
+            assert_eq!(
+                resolve_agy_host_fallback_target(persona, conversation_id).as_deref(),
+                expected,
+                "{persona:?} {conversation_id:?}",
+            );
+        }
+
+        let transcript = home.join(
+            ".gemini/antigravity-cli/brain/ trace-identity /.system_generated/logs/transcript.jsonl",
+        );
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let identity = r#"{"type":"PLANNER_RESPONSE","content":"You are Feira. Continue."}"#;
+        fs::write(&transcript, format!("{}{identity}\n", "\n".repeat(50))).unwrap();
+        assert!(resolve_agy_host_fallback_target(None, " trace-identity ").is_none());
+        fs::write(&transcript, format!("{}{identity}\n", "\n".repeat(49))).unwrap();
+        assert!(resolve_agy_host_fallback_target(None, "trace-identity").is_none());
+        assert_eq!(
+            resolve_agy_host_fallback_target(None, " trace-identity ").as_deref(),
+            Some("Feira.antigravity")
         );
 
         drop(server_thread);
