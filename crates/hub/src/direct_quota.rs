@@ -2222,9 +2222,11 @@ printf 'mock probe\n{"ok":true}\n'
             assert_eq!(requests, expected);
             if expected_buckets || expected_tier.is_some() {
                 let live = result.expect("usable quota evidence");
-                assert_eq!(!live.buckets.is_empty(), expected_buckets);
-                assert_eq!(live.tier.as_deref(), expected_tier);
-                assert!(live.observed_at_ms.is_some());
+                let usage = agy_live_usage(&live, None).expect("reportable quota usage");
+                assert_eq!(usage.primary_window.is_some(), expected_buckets);
+                assert_eq!(usage.secondary_window.is_some(), expected_buckets);
+                assert_eq!(usage.tier.as_deref(), expected_tier);
+                assert!(usage.observed_at_ms.is_some());
             } else {
                 assert_eq!(result, None);
             }
