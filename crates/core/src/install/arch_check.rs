@@ -208,7 +208,6 @@ pub const MUSE_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-muse-transcript-ev
 
 /// Native evidence leaves with Hub as their only permitted consumer.
 pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
-    ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE,
     CLAUDE_MODEL_EVIDENCE_PACKAGE,
     CLAUDE_QUOTA_EVIDENCE_PACKAGE,
     CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
@@ -386,6 +385,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             _ if matches!(
                 to,
                 ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                    | ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
                     | CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
                     | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
             ) =>
@@ -417,8 +417,7 @@ pub(crate) fn check_config_and_evidence_isolation(
         let package = component.package.as_deref().map(str::trim);
         let permitted_incoming: Option<&[&str]> = if matches!(
             component.id.as_str(),
-            ANTIGRAVITY_TRANSCRIPT_EVIDENCE_COMPONENT
-                | CLAUDE_MODEL_EVIDENCE_COMPONENT
+            CLAUDE_MODEL_EVIDENCE_COMPONENT
                 | CLAUDE_QUOTA_EVIDENCE_COMPONENT
                 | CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT
                 | CODEX_USAGE_EVIDENCE_COMPONENT
@@ -433,12 +432,14 @@ pub(crate) fn check_config_and_evidence_isolation(
         } else if matches!(
             component.id.as_str(),
             ANTIGRAVITY_CONNECT_RPC_COMPONENT
+                | ANTIGRAVITY_TRANSCRIPT_EVIDENCE_COMPONENT
                 | CODEX_TRANSCRIPT_EVIDENCE_COMPONENT
                 | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
         ) || matches!(
             package,
             Some(
                 ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                    | ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
                     | CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
                     | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
             )

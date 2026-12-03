@@ -16,8 +16,10 @@ use ferrohost_antigravity_route_evidence::agentapi::{
 };
 use ferrohost_antigravity_route_evidence::{
     AGENTAPI_EXE_ENV, CSRF_TOKEN_ENV, LS_ADDRESS_ENV, VENDOR_ID as AGY_VENDOR_ID,
-    host_fallback_persona_hint, host_fallback_transcript_path,
+    compact_transcript_path, full_transcript_path, host_fallback_persona_hint,
+    host_fallback_transcript_path,
 };
+use ferrohost_antigravity_transcript_evidence::reset_transcript_content;
 use ferrohost_claude_route_evidence::{
     self as claude_route, project_transcript_candidates, session_ids_for_reported_tmux_pane,
 };
@@ -1807,15 +1809,9 @@ fn truncate_agy_transcripts(conversation_id: &str) -> Result<(), String> {
     let Some(home) = std::env::var_os("HOME") else {
         return Ok(());
     };
-    let logs = PathBuf::from(home)
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("brain")
-        .join(conversation_id)
-        .join(".system_generated")
-        .join("logs");
-    for name in ["transcript.jsonl", "transcript_full.jsonl"] {
-        let path = logs.join(name);
+    let compact = compact_transcript_path(Path::new(&home), conversation_id);
+    let full = full_transcript_path(&compact);
+    for path in [compact, full] {
         if path.is_file() {
             truncate_agy_transcript_file(&path)?;
         }
@@ -1826,21 +1822,8 @@ fn truncate_agy_transcripts(conversation_id: &str) -> Result<(), String> {
 fn truncate_agy_transcript_file(path: &Path) -> Result<(), String> {
     let raw = fs::read_to_string(path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let keep = match raw.lines().next() {
-        Some(line) => {
-            let step_zero = serde_json::from_str::<serde_json::Value>(line.trim())
-                .ok()
-                .and_then(|val| val.get("step_index").and_then(|step| step.as_u64()))
-                == Some(0);
-            if step_zero {
-                format!("{line}\n")
-            } else {
-                String::new()
-            }
-        }
-        None => String::new(),
-    };
-    fs::write(path, keep).map_err(|err| format!("failed to truncate {}: {err}", path.display()))
+    fs::write(path, reset_transcript_content(&raw))
+        .map_err(|err| format!("failed to truncate {}: {err}", path.display()))
 }
 
 /// Reset a supported live vendor session, then deliver the hydration prompt for Reforge.
@@ -12134,16 +12117,17 @@ mod tests {
         let _cleanup = RemoveDir(logs.parent().unwrap().parent().unwrap().to_path_buf());
         let transcript = logs.join("transcript.jsonl");
         let full = logs.join("transcript_full.jsonl");
-        let step_zero = "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"keep me\"}\n";
+        let first_row = " \t{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"keep me\"} ";
+        let step_zero = format!("{first_row}\n");
         let write_logs = || {
             fs::write(
                 &transcript,
-                format!("{step_zero}{{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"content\":\"old\"}}\n"),
+                format!("{first_row}\r\n{{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"content\":\"old\"}}\r\n"),
             )
             .unwrap();
             fs::write(
                 &full,
-                "{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"content\":\"drop\"}\n",
+                format!("{{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"content\":\"drop\"}}\n{step_zero}"),
             )
             .unwrap();
         };
