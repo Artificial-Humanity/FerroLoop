@@ -53,7 +53,8 @@ use ferrohost_codex_model_evidence::{
 use ferrohost_codex_usage_evidence::{normalize_codex_plan, quota_records};
 use ferrohost_grok_model_evidence as grok_model_evidence;
 use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
-use ferrohost_muse_model_evidence::context_limit_for_model as muse_context_limit_for_model;
+use ferrohost_muse_model_evidence::session_catalog_context_limit as muse_catalog_context_limit;
+use ferrohost_muse_route_evidence::is_session_transcript as is_muse_session_transcript;
 use ferrohost_muse_transcript_evidence::{
     self as muse_transcript, DisplayEvent as MuseDisplayEvent, QuotaEvent as MuseQuotaEvent,
     latest_model_id as muse_transcript_model_id,
@@ -1315,14 +1316,6 @@ fn muse_model_info(transcript_path: Option<&str>, files: &mut TranscriptReads) -
         thinking_level: None,
         available_models: owned_strings(&crate::lifecycle::MUSE_CATALOG_MODELS),
     }
-}
-
-fn non_empty_str(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 /// Largest config or cache file (`settings.json`, `config.toml`, `models_cache.json`,
@@ -3247,7 +3240,7 @@ fn adapter_for_transcript(path: &Path) -> Option<String> {
     if lossy.contains(".grok") {
         return Some("grok".to_string());
     }
-    if file_name == "session.jsonl" && lossy.contains("muse") {
+    if is_muse_session_transcript(path) && lossy.contains("muse") {
         return Some("muse".to_string());
     }
     if lossy.contains(".claude") {
@@ -3328,38 +3321,6 @@ fn codex_catalog_window(tpath: &Path, raw: &str) -> Option<u64> {
         })?;
     let cache = read_json_file(&codex_dir.join("models_cache.json"))?;
     codex_context_window_for_model(&cache, &model)
-}
-
-/// A Muse model's `context_limit` from the `model-catalog/*.json` rows (`rows[].model_id`) in
-/// the Muse data directory above `tpath` (the one holding `model-catalog`). The search climbs
-/// from the transcript and stops at the Muse data directory itself (the first ancestor named
-/// `muse` or holding a `sessions` directory), so an unrelated `model-catalog` further up is never
-/// read. Files are read in name order; when several list the same model the first file by name
-/// wins, and within a file the first row naming `model_id` with a positive limit.
-fn muse_catalog_context_limit(tpath: &Path, model_id: &str) -> Option<u64> {
-    let mut catalog_dir = None;
-    for ancestor in tpath.ancestors() {
-        let candidate = ancestor.join("model-catalog");
-        if candidate.is_dir() {
-            catalog_dir = Some(candidate);
-            break;
-        }
-        let is_muse_data_dir =
-            ancestor.file_name().is_some_and(|n| n == "muse") || ancestor.join("sessions").is_dir();
-        if is_muse_data_dir {
-            break;
-        }
-    }
-    let catalog_dir = catalog_dir?;
-    let mut files: Vec<PathBuf> = fs::read_dir(catalog_dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    files.sort();
-    files
-        .iter()
-        .find_map(|file| muse_context_limit_for_model(read_json_file(file)?, model_id))
 }
 
 /// Read server-measured context window token usage for `session_id` when vendor session
@@ -3534,56 +3495,25 @@ fn context_usage_for_transcript(
         }
     }
 
-    if tpath.file_name().and_then(|s| s.to_str()) == Some("session.jsonl")
+    if is_muse_session_transcript(&tpath)
         && let Some(raw) = files.raw(tpath_str)
+        && let Some(usage) = muse_transcript::latest_completed_context_usage(raw)
     {
-        for line in raw.lines().rev() {
-            let trimmed_line = line.trim();
-            if trimmed_line.is_empty() || !trimmed_line.contains("\"model_completed\"") {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed_line) else {
-                continue;
-            };
-            if val.pointer("/payload/event/kind").and_then(Value::as_str) == Some("model_completed")
-            {
-                let input = val
-                    .pointer("/payload/event/usage/input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let output = val
-                    .pointer("/payload/event/usage/output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let estimated = val
-                    .pointer("/payload/event/estimated_prompt_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let used_tokens = if input.saturating_add(output) > 0 {
-                    input.saturating_add(output)
-                } else {
-                    estimated
-                };
-                if used_tokens > 0 {
-                    let model_id = non_empty_str(val.pointer("/payload/event/model"))
-                        .or_else(|| muse_transcript_model_id(raw));
-                    let catalog_limit = model_id
-                        .as_deref()
-                        .and_then(|id| muse_catalog_context_limit(&tpath, id));
-                    return Some(match catalog_limit {
-                        Some(limit) => SessionContextUsage::new(
-                            used_tokens,
-                            limit,
-                            ContextWindowSource::Catalog,
-                            Vec::new(),
-                        ),
-                        None => {
-                            SessionContextUsage::assumed(used_tokens, ASSUMED_LARGE_CONTEXT_WINDOW)
-                        }
-                    });
-                }
-            }
-        }
+        let model_id = usage
+            .reported_model
+            .or_else(|| muse_transcript_model_id(raw));
+        let catalog_limit = model_id
+            .as_deref()
+            .and_then(|id| muse_catalog_context_limit(&tpath, id, read_json_file));
+        return Some(match catalog_limit {
+            Some(limit) => SessionContextUsage::new(
+                usage.used_tokens,
+                limit,
+                ContextWindowSource::Catalog,
+                Vec::new(),
+            ),
+            None => SessionContextUsage::assumed(usage.used_tokens, ASSUMED_LARGE_CONTEXT_WINDOW),
+        });
     }
 
     if tpath.to_string_lossy().contains(".claude")
@@ -10806,6 +10736,7 @@ inherited.workspace = true
 
     #[test]
     fn muse_metadata_parity_keeps_the_newest_valid_trimmed_model() {
+        let _catalog = TestCatalogRegistry::install(Default::default());
         let invalid_id = muse_line(
             "runtime.session.metadata",
             serde_json::json!({"record": {"model_id": 42}}),
@@ -15183,6 +15114,111 @@ inherited.workspace = true
         assert_eq!(
             (usage.max_tokens, usage.source),
             (1_007_997, ContextWindowSource::Catalog)
+        );
+    }
+
+    #[test]
+    fn muse_context_observation_parity_without_a_catalog_adapter() {
+        let _catalog = TestCatalogRegistry::install(Default::default());
+        let home = TempDir::new().unwrap();
+        let catalog = home.path().join(".local/share/muse/model-catalog");
+        fs::create_dir_all(&catalog).unwrap();
+        let one_limit = |value| {
+            serde_json::json!({"rows": [{"model_id": "chosen", "context_limit": value}]})
+                .to_string()
+        };
+        fs::write(catalog.join("00-ignore.JSON"), one_limit(99)).unwrap();
+        fs::write(catalog.join("01-malformed.json"), "{broken").unwrap();
+        fs::write(
+            catalog.join("02-oversized.json"),
+            one_limit(98) + &" ".repeat(MODEL_FILE_MAX_BYTES as usize),
+        )
+        .unwrap();
+        fs::write(
+            catalog.join("03-first.json"),
+            serde_json::json!({"rows": [
+                {"model_id": " chosen ", "context_limit": 97},
+                {"model_id": "chosen", "context_limit": 0},
+                {"model_id": "chosen", "visibility": "hidden", "context_limit": 321},
+                {"model_id": "chosen", "context_limit": 96},
+                {"model_id": "metadata", "context_limit": 777}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(catalog.join("04-later.json"), one_limit(95)).unwrap();
+
+        let mut observations = Vec::new();
+        for (model, usage, used, limit) in [
+            (
+                " chosen ",
+                serde_json::json!({"input_tokens": u64::MAX, "output_tokens": 20}),
+                u64::MAX,
+                321,
+            ),
+            (" ", serde_json::Value::Null, 17, 777),
+            (
+                "unlisted",
+                serde_json::json!({"input_tokens": -1, "output_tokens": 8}),
+                8,
+                1_000_000,
+            ),
+        ] {
+            let completion = serde_json::json!({
+                "payload_type": "other",
+                "payload": {"event": {
+                    "kind": "model_completed", "model": model,
+                    "usage": usage, "estimated_prompt_tokens": 17
+                }}
+            });
+            let path = muse_session(
+                home.path(),
+                &[
+                    muse_completed(Some("metadata")),
+                    completion,
+                    serde_json::json!({"payload": {"event": {
+                        "kind": "model_completed", "model": "metadata"
+                    }}}),
+                    serde_json::from_str(&muse_metadata_line("metadata")).unwrap(),
+                ],
+            );
+            use std::io::Write;
+            writeln!(
+                fs::OpenOptions::new().append(true).open(&path).unwrap(),
+                "\n{{\"kind\":\"model_completed\""
+            )
+            .unwrap();
+            let observed = read_session_context_usage_from_snapshot(
+                "muse-src-1",
+                &DiscoveryStoreSnapshot::default(),
+                Some(home.path()),
+            )
+            .unwrap();
+            let source = if limit == 1_000_000 {
+                ContextWindowSource::Assumed
+            } else {
+                ContextWindowSource::Catalog
+            };
+            assert_eq!(
+                observed,
+                SessionContextUsage::new(used, limit, source, Vec::new())
+            );
+            observations.push(observed);
+        }
+        #[cfg(unix)]
+        {
+            let external = home.path().join("linked-cache.json");
+            fs::write(&external, one_limit(82)).unwrap();
+            std::os::unix::fs::symlink(external, catalog.join("00-linked.json")).unwrap();
+            let path = muse_session(home.path(), &[muse_completed(Some("chosen"))]);
+            let observed = context_at(&path).unwrap();
+            assert_eq!(observed.max_tokens, 82);
+            assert_eq!(observed.source, ContextWindowSource::Catalog);
+            observations.push(observed);
+        }
+        println!(
+            "MUSE_CONTEXT_PARITY {}",
+            serde_json::to_string(&observations).unwrap()
         );
     }
 
