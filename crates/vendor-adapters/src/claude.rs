@@ -14,10 +14,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use ferrohost_adapter_claude::ClaudeCatalogAdapter;
 use fl_core::vendor_adapter::{
-    Adapter, AdapterDescriptor, AttachOrResumeRequest, Catalog, ColourToken, ConfigEffectiveScope,
-    Launch, ModelOption, Provenance, Session, TeardownOutcome, TeardownTarget, VendorAdapterError,
-    VendorCatalog, VendorConfigSpec, VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
+    Adapter, AdapterDescriptor, AttachOrResumeRequest, Catalog, ConfigEffectiveScope, Launch,
+    Provenance, Session, TeardownOutcome, TeardownTarget, VendorAdapterError, VendorCatalog,
+    VendorConfigSpec, VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
     estimate_claude_post_compaction_context, find_claude_active_session_transcript_path,
     find_claude_session_transcript_path, repair_claude_session_transcript_tail,
     validate_claude_session_id,
@@ -528,61 +529,23 @@ impl ClaudeSettingsEnv {
 
 impl Adapter for ClaudeHostAdapter {
     fn vendor_id(&self) -> &'static str {
-        "claude"
+        ClaudeCatalogAdapter.vendor_id()
     }
 }
 
-/// Efforts of `claude-haiku-4-5`. There is no per-model evidence that it accepts `xhigh` or
-/// `max`, so it offers only the three levels every Claude model takes.
-const CLAUDE_HAIKU_EFFORTS: &[&str] = &["low", "medium", "high"];
-
-/// Claude models FerroDeck and the Hub offer today, with their context windows (1M tokens for
-/// Claude 5.x and 200k for earlier majors, as the Hub's Claude window rule assumes) and efforts.
-const CLAUDE_BUILT_IN_MODELS: [(&str, u64, &[&str]); 3] = [
-    ("claude-opus-5-5", 1_000_000, CLAUDE_SUPPORTED_EFFORTS),
-    ("claude-sonnet-5-5", 1_000_000, CLAUDE_SUPPORTED_EFFORTS),
-    ("claude-haiku-4-5", 200_000, CLAUDE_HAIKU_EFFORTS),
-];
-
-/// Built in only (phase 2): Claude Code writes no model list that FerroLoop can read, so
-/// [`Catalog::catalog`] keeps its default and returns [`Catalog::built_in`]. No model is the
-/// default, because Claude Code chooses it from the account.
-///
-/// `default_effort` is `None` on purpose: a launch sends no effort unless one is chosen, so the
-/// CLI's own default applies. FerroDeck's old "High — Default" label is not carried over,
-/// because FerroLoop does not know which level the CLI picks.
+/// Compose the native built-in Claude catalog with FerroLoop's compiled permission choices.
 impl Catalog for ClaudeHostAdapter {
     fn descriptor(&self) -> AdapterDescriptor {
-        AdapterDescriptor {
-            label: "Claude Code CLI".to_owned(),
-            colour: ColourToken::Orange,
-        }
+        ClaudeCatalogAdapter.descriptor()
     }
 
     fn built_in(&self) -> VendorCatalog {
-        VendorCatalog {
-            models: CLAUDE_BUILT_IN_MODELS
-                .into_iter()
-                .map(|(id, window, levels)| ModelOption {
-                    id: id.to_owned(),
-                    label: None,
-                    is_default: false,
-                    efforts: crate::catalog_common::efforts(levels),
-                    default_effort: None,
-                    effort_required: false,
-                    context_window: Some(window),
-                    selectable_windows: Vec::new(),
-                })
-                .collect(),
-            models_source: Provenance::built_in(),
-            permission_modes: crate::catalog_common::permission_modes_for(
-                fl_core::permissions::Vendor::Claude,
-            ),
-            permission_presets: crate::catalog_common::default_presets(
-                fl_core::permissions::Vendor::Claude,
-            ),
-            permission_source: Provenance::built_in(),
-        }
+        let mut catalog = ClaudeCatalogAdapter.built_in();
+        let vendor = fl_core::permissions::Vendor::Claude;
+        catalog.permission_modes = crate::catalog_common::permission_modes_for(vendor);
+        catalog.permission_presets = crate::catalog_common::default_presets(vendor);
+        catalog.permission_source = Provenance::built_in();
+        catalog
     }
 }
 

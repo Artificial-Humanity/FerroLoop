@@ -185,6 +185,12 @@ the process.
 
 Hub discovery continues to use Wire's model-format helpers.
 
+### Native Claude catalog
+
+FerroHost's Claude adapter supplies the built-in model IDs, context windows, effort choices,
+and catalog descriptor. FerroLoop compiles the permission choices and adds them to that catalog
+when it builds the executable's registries.
+
 ## 9. Decisions
 
 The owner accepted the original decisions on 2026-11-28. D4 records the revised submodule sequence.

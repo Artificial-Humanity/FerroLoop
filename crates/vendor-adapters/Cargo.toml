@@ -9,6 +9,7 @@ license.workspace = true
 base64.workspace = true
 chrono.workspace = true
 ferrohost-adapter-antigravity = { path = "../../submodules/FerroHost/adapters/antigravity" }
+ferrohost-adapter-claude = { path = "../../submodules/FerroHost/adapters/claude" }
 ferrohost-adapter-grok = { path = "../../submodules/FerroHost/adapters/grok" }
 ferrohost-adapter-lemonade = { path = "../../submodules/FerroHost/adapters/lemonade" }
 ferrohost-adapter-local = { path = "../../submodules/FerroHost/adapters/local" }

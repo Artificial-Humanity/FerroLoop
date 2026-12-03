@@ -131,6 +131,17 @@ package = "ferrohost-adapter-antigravity"
 paths = ["submodules/FerroHost/adapters/antigravity/**"]
 
 [[components]]
+id = "ferrohost_adapter_claude"
+title = "FerroHost Claude Adapter"
+kind = "crate"
+description = "Claude native model and effort catalog"
+package = "ferrohost-adapter-claude"
+paths = [
+    "submodules/FerroHost/adapters/claude/Cargo.toml",
+    "submodules/FerroHost/adapters/claude/src/**",
+]
+
+[[components]]
 id = "ferrohost_claude_terminal"
 title = "FerroHost Claude Terminal"
 kind = "crate"
@@ -490,6 +501,11 @@ label = "provides the native catalog, terminal launch, and Doctor evidence"
 
 [[edges]]
 from = "fl_vendor_adapters"
+to = "ferrohost_adapter_claude"
+label = "composes the native Claude catalog with compiled permission choices"
+
+[[edges]]
+from = "fl_vendor_adapters"
 to = "ferrohost_codex_terminal"
 label = "composes native Codex terminal launch"
 
@@ -527,6 +543,16 @@ label = "reuses bounded readers and catalog parse primitives"
 from = "ferrohost_adapter_antigravity"
 to = "ferrohost_contracts"
 label = "implements the Catalog, TerminalLaunch, and Doctor contracts"
+
+[[edges]]
+from = "ferrohost_adapter_claude"
+to = "ferrohost_contracts"
+label = "implements the Catalog contract"
+
+[[edges]]
+from = "ferrohost_adapter_claude"
+to = "ferrohost_adapter_support"
+label = "uses shared effort labels"
 
 [[edges]]
 from = "ferrohost_adapter_grok"

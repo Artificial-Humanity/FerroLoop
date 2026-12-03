@@ -76,8 +76,8 @@ pub(crate) fn label(value: Option<&Value>, report: &mut ParseReport) -> Option<S
 /// Build an effort list from candidate ids in display order. Each id is trimmed; blank ids, ids
 /// longer than [`MAX_ID_BYTES`] or with a control character, repeats and entries past
 /// [`MAX_EFFORTS_PER_MODEL`] are left out and counted. A `None` candidate is an entry with no
-/// usable id. Labels come from the shared table (`catalog_common::effort_label`); an id not in it
-/// has no label, and FerroDeck shows the id.
+/// usable id. [`crate::catalog_common::effort`] supplies the shared labels. For an unknown id,
+/// FerroDeck shows the id itself.
 pub(crate) fn efforts(
     candidates: impl IntoIterator<Item = Option<String>>,
     report: &mut ParseReport,

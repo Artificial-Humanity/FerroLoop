@@ -23,6 +23,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_host_proto",
     "fl_vendor_adapters",
     "ferrohost_adapter_antigravity",
+    "ferrohost_adapter_claude",
     CLAUDE_TERMINAL_COMPONENT,
     CODEX_TERMINAL_COMPONENT,
     "ferrohost_adapter_grok",
@@ -83,6 +84,7 @@ pub const OLLAMA_TERMINAL_PACKAGE: &str = "ferrohost-ollama-terminal";
 const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[
     ("fl_cli", "fl-cli"),
     (VENDOR_ADAPTER_COMPONENT, VENDOR_ADAPTER_PACKAGE),
+    ("ferrohost_adapter_claude", "ferrohost-adapter-claude"),
     ("ferrohost_adapter_grok", "ferrohost-adapter-grok"),
     ("ferrohost_adapter_lemonade", "ferrohost-adapter-lemonade"),
     ("ferrohost_adapter_local", "ferrohost-adapter-local"),

@@ -14,6 +14,7 @@ use ferrohost_adapter_support::cache::{CacheFileProblem, is_missing, read_regula
 pub(crate) use ferrohost_adapter_support::cache::{
     MAX_CACHE_FILE_BYTES, cache_provenance, read_cache_file,
 };
+pub(crate) use ferrohost_adapter_support::catalog::effort;
 use fl_core::permissions::{
     AutoApproval, CODEX_HOSTED_WRITABLE_ROOTS_NOTE, Capability, CompileRefusal, CompiledPlan,
     Effect, Origin, PermissionPolicy, Posture, Preset as RulePreset, PresetPolicy, ReceiptClass,
@@ -66,36 +67,7 @@ pub(crate) fn catalog_facts(vendor: Vendor) -> VendorFacts {
     VendorFacts::new(Transport::Pty).with_remote_app_server(vendor == Vendor::Codex)
 }
 
-/// Display labels for the effort ids that vendors share (owner choice A, 2026-11-29). An id not
-/// listed here gets no label, and FerroDeck shows the id. The default effort is marked by
-/// `default_effort`, never in a label. No vendor offers `none` or `ultra`, so they have none.
-const EFFORT_LABELS: [(&str, &str); 6] = [
-    ("minimal", "Minimal"),
-    ("low", "Low"),
-    ("medium", "Medium"),
-    ("high", "High"),
-    ("xhigh", "Extra high"),
-    ("max", "Maximum"),
-];
-
-/// The display label of effort `id` ([`EFFORT_LABELS`]), or `None` for an id not listed there.
-/// Ids are compared exactly, as the launch passes them.
-pub(crate) fn effort_label(id: &str) -> Option<String> {
-    EFFORT_LABELS
-        .iter()
-        .find(|(known, _)| *known == id)
-        .map(|(_, label)| (*label).to_owned())
-}
-
-/// The effort option for `id`, labelled from [`EFFORT_LABELS`].
-pub(crate) fn effort(id: &str) -> EffortOption {
-    EffortOption {
-        id: id.to_owned(),
-        label: effort_label(id),
-    }
-}
-
-/// Effort options for `ids`, in order, labelled from [`EFFORT_LABELS`].
+/// Effort options for `ids`, in order, with shared display labels.
 pub(crate) fn efforts(ids: &[&str]) -> Vec<EffortOption> {
     ids.iter().map(|&id| effort(id)).collect()
 }
