@@ -16,6 +16,7 @@ use ferrohost_claude_route_evidence::{
     self as claude_route, project_transcript_candidates, session_ids_for_reported_tmux_pane,
 };
 use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
+use ferrohost_codex_route_evidence::DirectRouteBinding;
 use ferrohost_contracts::{
     HeadlessWireDialect, RouteEnvelope, TerminalPromptFallback, TerminalPromptHeadlessOutput,
     TerminalPromptMode, TerminalPromptSubmission, is_horizontal_rule_line,
@@ -194,7 +195,10 @@ pub fn dispatch_to_route_for_recipient_with_status(
         }
         VendorRoute::Codex { thread_id, cwd } => {
             let formatted = format_push_message(msg);
-            dispatch_codex_wire_message(thread_id, cwd.as_ref(), &formatted)
+            dispatch_codex_wire_message(
+                DirectRouteBinding::new(thread_id, cwd.as_deref()),
+                &formatted,
+            )
         }
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => deliver_legacy_terminal_prompt(
             route,
@@ -232,8 +236,7 @@ pub fn dispatch_to_route_for_recipient_with_status(
 /// session hook still sees and acknowledges the message. Any other steer refusal or error returns
 /// `Err`, keeping the receipt `DeliveryStatus::Pending` for hook/read delivery.
 fn dispatch_codex_wire_message(
-    thread_id: &str,
-    cwd: Option<&PathBuf>,
+    binding: DirectRouteBinding<'_>,
     formatted: &str,
 ) -> Result<DeliveryStatus, String> {
     let sock = crate::codex_control::resolve_control_socket(
@@ -245,7 +248,7 @@ fn dispatch_codex_wire_message(
     if let Some(sock) = sock {
         match crate::codex_control::steer_active_turn(
             &sock,
-            thread_id,
+            binding.raw_thread_id(),
             formatted,
             crate::codex_control::STEER_TIMEOUT,
         ) {
@@ -263,7 +266,7 @@ fn dispatch_codex_wire_message(
             Err(err) => return Err(err.to_string()),
         }
     }
-    deliver_to_codex_route(thread_id, cwd, formatted).map(|()| DeliveryStatus::Delivered)
+    deliver_to_codex_route(binding, formatted).map(|()| DeliveryStatus::Delivered)
 }
 
 /// Why a push failed, for a caller that may send to another route instead.
@@ -1147,7 +1150,7 @@ pub fn steer_codex_active_turn(
     route: &VendorRoute,
     body: &str,
 ) -> Result<CodexSteerAck, CodexSteerError> {
-    let VendorRoute::Codex { thread_id, .. } = route else {
+    let Some(binding) = route.codex_binding() else {
         return Err(CodexSteerError::Refused {
             stage: CodexSteerStage::Route,
             reason: CodexSteerRefusalReason::Unsupported,
@@ -1173,17 +1176,14 @@ pub fn steer_codex_active_turn(
     })?;
     crate::codex_control::steer_active_turn(
         &sock,
-        thread_id,
+        binding.raw_thread_id(),
         body,
         crate::codex_control::STEER_TIMEOUT,
     )
 }
 
-fn deliver_to_codex_route(
-    thread_id: &str,
-    cwd: Option<&PathBuf>,
-    text: &str,
-) -> Result<(), String> {
+fn deliver_to_codex_route(binding: DirectRouteBinding<'_>, text: &str) -> Result<(), String> {
+    let thread_id = binding.raw_thread_id();
     if ["/new", "/clear"]
         .iter()
         .any(|slash| text.trim().eq_ignore_ascii_case(slash))
@@ -1224,7 +1224,7 @@ fn deliver_to_codex_route(
 
     let mut last_err = String::new();
     for bin in bins {
-        match run_codex_queue(&bin, thread_id, cwd, text) {
+        match run_codex_queue(&bin, thread_id, binding.cwd(), text) {
             Ok(()) => return Ok(()),
             Err(CodexQueueError::Spawn(e)) => last_err = e,
             Err(CodexQueueError::Exit(e)) => {
@@ -1255,7 +1255,7 @@ enum CodexQueueError {
 fn run_codex_queue(
     bin: &Path,
     thread_id: &str,
-    cwd: Option<&PathBuf>,
+    cwd: Option<&Path>,
     text: &str,
 ) -> Result<(), CodexQueueError> {
     #[cfg(feature = "wire-test-isolation")]
@@ -8292,7 +8292,7 @@ pub fn dispatch_operator_prompt_to_route(
             )
         }
         VendorRoute::Codex { thread_id, cwd } => {
-            deliver_to_codex_route(thread_id, cwd.as_ref(), body)
+            deliver_to_codex_route(DirectRouteBinding::new(thread_id, cwd.as_deref()), body)
         }
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => {
             deliver_legacy_terminal_prompt(route, TerminalPromptMode::Prompt, body)
@@ -12170,6 +12170,7 @@ mod tests {
     fn active_turn_steering_returns_ack_and_never_runs_the_queue_binary() {
         use crate::codex_control::fake_server;
 
+        const RAW_THREAD_ID: &str = " thread-9 ";
         let _codex_lock = CODEX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let tmp = TempDir::new().unwrap();
         let (bin, out) = fake_codex_queue_bin(tmp.path());
@@ -12179,7 +12180,7 @@ mod tests {
             c.send_text(r#"{"id":1,"result":{}}"#);
             c.expect_json();
             c.expect_json();
-            c.send_text(r#"{"id":2,"result":{"thread":{"id":"thread-9","sessionId":"session-9","cliVersion":"0.166.0","createdAt":1,"updatedAt":2,"cwd":"/tmp/mock-project","ephemeral":false,"modelProvider":"openai","preview":"fixture","projectId":null,"source":"cli","status":{"type":"active","activeFlags":[]},"canAcceptDirectInput":true,"turns":[]}}}"#);
+            c.send_text(r#"{"id":2,"result":{"thread":{"id":" thread-9 ","sessionId":"session-9","cliVersion":"0.166.0","createdAt":1,"updatedAt":2,"cwd":"/tmp/mock-project","ephemeral":false,"modelProvider":"openai","preview":"fixture","projectId":null,"source":"cli","status":{"type":"active","activeFlags":[]},"canAcceptDirectInput":true,"turns":[]}}}"#);
             c.expect_json();
             c.send_text(r#"{"id":3,"result":{"data":[{"id":"turn-7","status":"inProgress","items":[],"itemsView":"notLoaded"}],"nextCursor":null,"backwardsCursor":null}}"#);
             c.expect_json();
@@ -12189,7 +12190,7 @@ mod tests {
         let _bin_env = EnvGuard::set("FL_WIRE_CODEX_BIN", &bin);
         let _sock_env = EnvGuard::set("FL_WIRE_CODEX_CONTROL_SOCK", &sock);
         assert_eq!(
-            steer_codex_active_turn(&codex_route("thread-9"), "owner input")
+            steer_codex_active_turn(&codex_route(RAW_THREAD_ID), "owner input")
                 .unwrap()
                 .turn_id,
             "turn-7"
@@ -12210,6 +12211,9 @@ mod tests {
                 "turn/steer"
             ]
         );
+        for frame in &log[2..5] {
+            assert_eq!(frame.json()["params"]["threadId"], RAW_THREAD_ID);
+        }
         assert!(!out.exists(), "steering must never run codex queue");
     }
 
@@ -12271,7 +12275,7 @@ mod tests {
         // Case and surrounding whitespace do not matter.
         assert_eq!(
             push_operator_prompt_with_intent(
-                &codex_route("thread-9"),
+                &codex_route(" thread-9 "),
                 "owner",
                 " /Compact\n",
                 OperatorPromptIntent::OwnerSendNow
@@ -12291,7 +12295,7 @@ mod tests {
             methods,
             ["initialize", "initialized", "thread/compact/start"]
         );
-        assert_eq!(log[2].json()["params"]["threadId"], "thread-9");
+        assert_eq!(log[2].json()["params"]["threadId"], " thread-9 ");
         assert!(!out.exists(), "`codex queue` must not run for /compact");
     }
 
@@ -12328,22 +12332,21 @@ mod tests {
             &tmp.path().join("no-such.sock"),
         );
 
-        dispatch_operator_prompt_to_route(&codex_route("thread-9"), "owner", "hello there")
-            .unwrap();
-        dispatch_operator_prompt_to_route(&codex_route("thread-9"), "owner", "/compact now")
-            .unwrap();
+        let route = codex_route(" thread-9 ");
+        dispatch_operator_prompt_to_route(&route, "owner", "hello there").unwrap();
+        dispatch_operator_prompt_to_route(&route, "owner", "/compact now").unwrap();
         let log = fs::read_to_string(&out).unwrap();
         assert_eq!(
             log.lines().collect::<Vec<_>>(),
             [
                 "queue",
                 "--thread",
-                "thread-9",
+                " thread-9 ",
                 "--message",
                 "hello there", //
                 "queue",
                 "--thread",
-                "thread-9",
+                " thread-9 ",
                 "--message",
                 "/compact now",
             ]
