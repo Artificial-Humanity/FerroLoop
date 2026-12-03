@@ -65,14 +65,14 @@ pub(super) fn translate(vendor: Vendor, rule: &Rule) -> Translation {
     match (rule.capability, &rule.pattern) {
         (Capability::FsReadWorkspace, p) => {
             let g = anchored(p);
-            native(vec![format!("Read({g})")], scoped, tool_note)
+            native(vec![claude_syntax::read_rule(&g)], scoped, tool_note)
         }
         (Capability::FsWriteWorkspace, p) => {
             let g = anchored(p);
             native(write_rules(vendor, &g), scoped, tool_note)
         }
         (Capability::FsReadExternal, Some(Pattern::AbsPathGlob { glob })) => {
-            native(vec![format!("Read(/{glob})")], scoped, tool_note)
+            native(vec![claude_syntax::read_rule(&format!("/{glob}"))], scoped, tool_note)
         }
         (Capability::FsWriteExternal, Some(Pattern::AbsPathGlob { glob })) => {
             native(write_rules(vendor, &format!("/{glob}")), scoped, tool_note)
@@ -99,13 +99,16 @@ pub(super) fn translate(vendor: Vendor, rule: &Rule) -> Translation {
             };
             native(v, ReceiptClass::ToolScopedEmulation, note)
         }
-        (Capability::ShellExec, None) => native(vec!["Bash".to_owned()], ReceiptClass::Exact, "whole Bash tool"),
+        (Capability::ShellExec, None) => native(
+            vec![claude_syntax::BASH_TOOL_RULE.to_owned()],
+            ReceiptClass::Exact,
+            "whole Bash tool",
+        ),
         (Capability::ShellExec, Some(Pattern::ArgvPrefix { argv })) => {
             let safe = argv.iter().take_while(|t| safe_token(t)).count();
             if safe == argv.len() {
-                let p = argv.join(" ");
                 native(
-                    vec![format!("Bash({p})"), format!("Bash({p} *)")],
+                    Vec::from(claude_syntax::bash_prefix_rules(argv)),
                     ReceiptClass::Exact,
                     "argv prefix as `prefix` and `prefix *`",
                 )
@@ -115,9 +118,8 @@ pub(super) fn translate(vendor: Vendor, rule: &Rule) -> Translation {
                         .to_owned(),
                 )
             } else {
-                let p = argv[..safe].join(" ");
                 native(
-                    vec![format!("Bash({p})"), format!("Bash({p} *)")],
+                    Vec::from(claude_syntax::bash_prefix_rules(&argv[..safe])),
                     ReceiptClass::StricterDowngrade,
                     "truncated at the first token that needs quoting: matches more than requested (stricter)",
                 )
@@ -128,11 +130,14 @@ pub(super) fn translate(vendor: Vendor, rule: &Rule) -> Translation {
             Translation::Unsupported("a trailing `:*` reads as a legacy prefix and matches more".to_owned())
         }
         (Capability::ShellExec, Some(Pattern::ShellGlob { glob })) => {
-            native(vec![format!("Bash({glob})")], ReceiptClass::Exact, "string glob")
+            native(vec![claude_syntax::bash_rule(glob)], ReceiptClass::Exact, "string glob")
         }
         (Capability::ShellExec, _) => Translation::Unsupported("pattern kind".to_owned()),
         (Capability::NetworkWeb, None) => native(
-            vec!["WebFetch".to_owned(), "WebSearch".to_owned()],
+            vec![
+                claude_syntax::WEB_FETCH_TOOL_RULE.to_owned(),
+                claude_syntax::WEB_SEARCH_TOOL_RULE.to_owned(),
+            ],
             scoped,
             tool_note,
         ),
@@ -142,22 +147,22 @@ pub(super) fn translate(vendor: Vendor, rule: &Rule) -> Translation {
                     Translation::Unsupported("a wildcard domain has no documented WebFetch form".to_owned())
                 } else {
                     native(
-                        vec!["WebFetch".to_owned()],
+                        vec![claude_syntax::WEB_FETCH_TOOL_RULE.to_owned()],
                         ReceiptClass::ToolScopedEmulation,
                         "a wildcard domain has no documented form: every WebFetch is covered (stricter); tool-scoped",
                     )
                 }
             } else {
-                native(vec![format!("WebFetch(domain:{domain})")], scoped, tool_note)
+                native(vec![claude_syntax::web_fetch_domain_rule(domain)], scoped, tool_note)
             }
         }
         (Capability::NetworkWeb, _) => Translation::Unsupported("pattern kind".to_owned()),
         (Capability::McpToolCall, Some(Pattern::Mcp { server, tool })) => {
-            let e = match tool {
-                None => format!("mcp__{server}"),
-                Some(t) => format!("mcp__{server}__{t}"),
-            };
-            native(vec![e], ReceiptClass::Exact, "MCP rule")
+            native(
+                vec![claude_syntax::mcp_rule(server, tool.as_deref())],
+                ReceiptClass::Exact,
+                "MCP rule",
+            )
         }
         (Capability::McpToolCall, _) => {
             Translation::Unsupported("every MCP server has no documented wildcard form".to_owned())
