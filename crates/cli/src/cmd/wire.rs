@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use ferrohost_claude_route_evidence::sessions_root;
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs, reports_to,
     validate_agent_identity,
@@ -2395,9 +2396,9 @@ fn vendor_hook_response(
             .and_then(|s| s.to_str())
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or_else(std::process::id);
-        let key_path = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| {
-            resolve_claude_key_path(&h.join(".claude").join("sessions"), pid, &socket_path)
-        });
+        let key_path = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|h| resolve_claude_key_path(&sessions_root(&h), pid, &socket_path));
         Some(VendorRoute::Claude {
             pid,
             session_id: session_id.clone(),

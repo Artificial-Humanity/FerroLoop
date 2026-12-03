@@ -13,7 +13,7 @@ use ferrohost_antigravity_route_evidence::{
     VENDOR_ID as AGY_VENDOR_ID, host_fallback_persona_hint, host_fallback_transcript_path,
 };
 use ferrohost_claude_route_evidence::{
-    project_transcript_candidates, session_ids_for_reported_tmux_pane,
+    self as claude_route, project_transcript_candidates, session_ids_for_reported_tmux_pane,
 };
 use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
 use ferrohost_contracts::is_horizontal_rule_line;
@@ -596,24 +596,21 @@ fn read_claude_session_record(pid: u32, key_path: Option<&Path>) -> Option<serde
         .and_then(Path::parent)
         .map(Path::to_path_buf)
         .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude").join("sessions"))
+            std::env::var_os("HOME").map(|home| claude_route::sessions_root(Path::new(&home)))
         })?;
-    let raw = fs::read_to_string(dir.join(format!("{pid}.json"))).ok()?;
-    serde_json::from_str(&raw).ok()
+    claude_route::read_pid_session_record(&dir, pid)
 }
 
 fn claude_record_status(record: Option<&serde_json::Value>) -> Option<&str> {
     record
-        .and_then(|r| r.get("status"))
-        .and_then(|v| v.as_str())
+        .and_then(claude_route::session_status)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
 fn claude_record_session_id(record: Option<&serde_json::Value>) -> Option<String> {
     record
-        .and_then(|r| r.get("sessionId"))
-        .and_then(|v| v.as_str())
+        .and_then(claude_route::session_id)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -7078,14 +7075,13 @@ pub fn is_owner_sender(sender_name: &str) -> bool {
     sender_name.eq_ignore_ascii_case("owner") || sender_name.eq_ignore_ascii_case("lmcfarlin")
 }
 
-/// The tmux pane id (`%<n>`) of a Claude session, read from the `tmux` field of its session key
-/// file (for example `"Felicia:@12.%12"`), when that pane is alive.
+/// The tmux pane id (`%<n>`) of a Claude session, reported by a session key or record
+/// (for example `"Felicia:@12.%12"`), when that pane is alive.
 ///
 /// Only a pane id is accepted. A session or window name is not: `tmux -t <name>` resolves to
 /// whichever pane is active there, which need not be the pane Claude runs in.
-fn claude_live_tmux_pane(key_json: &serde_json::Value) -> Option<String> {
-    let raw = key_json.get("tmux")?.as_str()?.trim();
-    let pane = raw.rsplit('.').next()?;
+fn claude_live_tmux_pane(evidence: &serde_json::Value) -> Option<String> {
+    let pane = claude_route::reported_tmux_pane(evidence)?;
     let digits = pane.strip_prefix('%')?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -7116,7 +7112,7 @@ fn read_claude_key(
         .map(Path::to_path_buf)
         .or_else(|| {
             std::env::var_os("HOME").map(PathBuf::from).and_then(|h| {
-                resolve_claude_key_path(&h.join(".claude").join("sessions"), pid, socket_path)
+                resolve_claude_key_path(&claude_route::sessions_root(&h), pid, socket_path)
             })
         });
     let Some(kpath) = resolved_key else {
@@ -11205,14 +11201,27 @@ mod tests {
         let (tmux_bin, _, _) = write_fake_tmux(tmp.path(), true);
         let _env = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
         let pane = |v: serde_json::Value| claude_live_tmux_pane(&serde_json::json!({ "tmux": v }));
-        assert_eq!(pane("Felicity:@12.%12".into()).as_deref(), Some("%12"));
+        assert_eq!(pane("  Felicity:@12.%12  ".into()).as_deref(), Some("%12"));
         assert_eq!(pane("%7".into()).as_deref(), Some("%7"));
         assert_eq!(pane("Felicity".into()), None);
         assert_eq!(pane("Felicity:@12".into()), None);
         assert_eq!(pane("Felicity:@12.%".into()), None);
+        assert_eq!(pane("Felicity:@12.%١".into()), None);
         assert_eq!(pane("Felicity:@12.%1;x".into()), None);
         assert_eq!(pane(serde_json::json!(12)), None);
         assert_eq!(claude_live_tmux_pane(&serde_json::json!({})), None);
+
+        let record = serde_json::json!({"tmux": "%1"});
+        assert_eq!(
+            claude_live_pane(0, Some(&record), || Some(serde_json::json!({"tmux": "%2"}))),
+            Some("%2".into())
+        );
+        assert_eq!(
+            claude_live_pane(0, Some(&record), || Some(
+                serde_json::json!({"tmux": "invalid"})
+            )),
+            Some("%1".into())
+        );
     }
 
     #[test]
@@ -14730,6 +14739,49 @@ exit 1"#,
             read_claude_key(7777, &sock_path, Some(&stale_key)).expect("fallback key resolved");
         assert_eq!(resolved_path, fallback_key);
         assert_eq!(json["peerToken"], "fallback-secret");
+    }
+
+    #[test]
+    fn claude_session_record_uses_key_parent_even_when_key_is_missing() {
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let sessions = home.join(".claude/sessions");
+        let sibling = home.join("other");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let _home_env = EnvGuard::set("HOME", home);
+        let pid = u32::MAX;
+        let file_name = format!("{pid}.json");
+        let home_record = sessions.join(&file_name);
+        let home_data = serde_json::json!({"sessionId": "home"});
+        fs::write(&home_record, home_data.to_string()).unwrap();
+        assert_eq!(
+            read_claude_session_record(pid, None),
+            Some(home_data.clone())
+        );
+        assert_eq!(
+            read_claude_session_record(pid, Some(Path::new(""))),
+            Some(home_data)
+        );
+
+        let key = sibling.join("missing.key");
+        assert_eq!(read_claude_session_record(pid, Some(&key)), None);
+        let sibling_record = sibling.join(&file_name);
+        fs::write(&sibling_record, "malformed").unwrap();
+        assert_eq!(read_claude_session_record(pid, Some(&key)), None);
+        let sibling_data = serde_json::json!({"sessionId": "sibling"});
+        fs::write(&sibling_record, sibling_data.to_string()).unwrap();
+        assert_eq!(
+            read_claude_session_record(pid, Some(&key)),
+            Some(sibling_data)
+        );
+
+        assert!(!Path::new(&file_name).exists());
+        assert_eq!(
+            read_claude_session_record(pid, Some(Path::new("missing.key"))),
+            None
+        );
     }
 
     #[test]

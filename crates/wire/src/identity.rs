@@ -3069,35 +3069,24 @@ impl RouteTable {
                     }
             });
         }
-        let sessions_dir = home.join(".claude").join("sessions");
+        let sessions_dir = claude_route::sessions_root(home);
         let Ok(read_dir) = fs::read_dir(&sessions_dir) else {
             return;
         };
         for entry in read_dir.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Ok(pid) = stem.parse::<u32>() else {
+            let Some(pid) = claude_route::session_record_pid(&path) else {
                 continue;
             };
             if check_proc && !Path::new(&format!("/proc/{pid}")).exists() {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(&path) else {
+            let Some(record) = claude_route::read_session_record(&path) else {
                 continue;
             };
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                continue;
-            };
-            if val.get("nameSource").and_then(|v| v.as_str()) == Some("derived")
-                && let Some(derived_key) = val
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .and_then(normalize_persona)
+            if claude_route::session_name_source(&record) == Some("derived")
+                && let Some(derived_key) =
+                    claude_route::session_name(&record).and_then(normalize_persona)
                 && self.entries.get(&derived_key).is_some_and(|entry| {
                     !entry.explicit && matches!(entry.route, VendorRoute::Claude { .. })
                 })
@@ -3106,19 +3095,15 @@ impl RouteTable {
             }
             let known = |persona: &str| self.entries.contains_key(persona);
             let Some(persona) =
-                resolve_claude_session_persona(home, &val, Some(&self.entries), &known)
+                resolve_claude_session_persona(home, &record, Some(&self.entries), &known)
             else {
                 continue;
             };
-            let Some(sock_str) = val.get("messagingSocketPath").and_then(|v| v.as_str()) else {
+            let Some(sock_str) = claude_route::messaging_socket_path(&record) else {
                 continue;
             };
             let socket_path = PathBuf::from(sock_str);
-            let session_id = val
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let session_id = claude_route::session_id(&record).unwrap_or("").to_string();
             let key_path = resolve_claude_key_path(&sessions_dir, pid, &socket_path);
             self.upsert_passive(
                 &persona,
@@ -5753,26 +5738,21 @@ fn capture_env_route_from(
         let home = get_env("HOME").map(PathBuf::from);
         let session_id = set(claude_route::SESSION_ID_ENV)
             .or_else(|| {
-                let sessions_dir = home.as_ref()?.join(".claude").join("sessions");
-                let raw = fs::read_to_string(sessions_dir.join(format!("{pid}.json"))).ok()?;
-                let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-                if val
-                    .get("messagingSocketPath")
-                    .and_then(|v| v.as_str())
-                    .map(Path::new)
+                let sessions_dir = claude_route::sessions_root(home.as_deref()?);
+                let record = claude_route::read_pid_session_record(&sessions_dir, pid)?;
+                if claude_route::messaging_socket_path(&record).map(Path::new)
                     != Some(socket_path.as_path())
                 {
                     return None;
                 }
-                val.get("sessionId")
-                    .and_then(|v| v.as_str())
+                claude_route::session_id(&record)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             })
             .unwrap_or_default();
         let key_path = home.and_then(|h| {
-            resolve_claude_key_path(&h.join(".claude").join("sessions"), pid, &socket_path)
+            resolve_claude_key_path(&claude_route::sessions_root(&h), pid, &socket_path)
         });
         return Some(VendorRoute::Claude {
             pid,
@@ -6129,20 +6109,18 @@ fn agy_live_http_ports(log_text: &str) -> Vec<String> {
 /// a persona the caller already knows (a route-table key, a registered agent).
 fn resolve_claude_session_persona(
     home: &Path,
-    val: &serde_json::Value,
+    record: &serde_json::Value,
     existing_entries: Option<&BTreeMap<String, RouteEntry>>,
     known_personas: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    let name_source = val.get("nameSource").and_then(|v| v.as_str());
+    let name_source = claude_route::session_name_source(record);
     let derived_name = if name_source == Some("derived") {
-        val.get("name")
-            .and_then(|v| v.as_str())
-            .and_then(normalize_persona)
+        claude_route::session_name(record).and_then(normalize_persona)
     } else {
         None
     };
     if name_source != Some("derived")
-        && let Some(name) = val.get("name").and_then(|v| v.as_str())
+        && let Some(name) = claude_route::session_name(record)
         && let Some(persona) = normalize_claude_session_name(name)
     {
         return Some(persona);
@@ -6152,9 +6130,7 @@ fn resolve_claude_session_persona(
     // session the agent runs in does when it is one: `"tmux": "Felix:@5.%5"` is
     // `<session>:<window>.<pane>`.
     if name_source == Some("derived")
-        && let Some(persona) = val
-            .get("tmux")
-            .and_then(|v| v.as_str())
+        && let Some(persona) = claude_route::session_tmux(record)
             .and_then(|tmux| tmux.split(':').next())
             .and_then(normalize_claude_session_name)
         && known_personas(&persona)
@@ -6162,9 +6138,7 @@ fn resolve_claude_session_persona(
         return Some(persona);
     }
 
-    let sid = val
-        .get("sessionId")
-        .and_then(|v| v.as_str())
+    let sid = claude_route::session_id(record)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
 
@@ -6191,16 +6165,14 @@ fn resolve_claude_pid_persona(
     start_pid: u32,
     known_personas: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    let sessions_dir = home.join(".claude").join("sessions");
+    let sessions_dir = claude_route::sessions_root(home);
     let mut pid = start_pid;
     for _ in 0..8 {
         if pid <= 1 {
             break;
         }
-        let session_file = sessions_dir.join(format!("{pid}.json"));
-        if let Ok(raw) = fs::read_to_string(&session_file)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-            && let Some(norm) = resolve_claude_session_persona(home, &val, None, known_personas)
+        if let Some(record) = claude_route::read_pid_session_record(&sessions_dir, pid)
+            && let Some(norm) = resolve_claude_session_persona(home, &record, None, known_personas)
         {
             return Some(norm);
         }
@@ -7157,7 +7129,7 @@ mod tests {
         let transcript = home.join("transcript.jsonl");
         symlink(&transcript, &candidates[1]).unwrap();
         fs::write(
-            sessions.join("4242.json"),
+            sessions.join("004242.json"),
             serde_json::json!({
                 "pid": 1,
                 "name": "derived",
@@ -11760,7 +11732,7 @@ mod tests {
             sessions_dir.join("4242.json"),
             serde_json::json!({
                 "pid": 4242,
-                "sessionId": "claude-native-session-uuid",
+                "sessionId": "  claude-native-session-uuid  ",
                 "messagingSocketPath": sock_path,
             })
             .to_string(),
@@ -11769,7 +11741,12 @@ mod tests {
 
         let home_str = home.to_str().unwrap();
         let sock_str = sock_path.to_str().unwrap();
-        for env_sid in [None, Some(""), Some("   ")] {
+        for (env_sid, expected_sid) in [
+            (None, "claude-native-session-uuid"),
+            (Some(""), "claude-native-session-uuid"),
+            (Some("   "), "claude-native-session-uuid"),
+            (Some("  exported  "), "  exported  "),
+        ] {
             let mut pairs = vec![
                 ("HOME", home_str),
                 ("CLAUDE_CODE_MESSAGING_SOCKET", sock_str),
@@ -11786,7 +11763,7 @@ mod tests {
                     ..
                 } => {
                     assert_eq!(pid, 4242);
-                    assert_eq!(session_id, "claude-native-session-uuid");
+                    assert_eq!(session_id, expected_sid);
                     assert_eq!(key_path.as_deref(), Some(key_file.as_path()));
                 }
                 other => panic!("expected Claude route, got {other:?}"),
