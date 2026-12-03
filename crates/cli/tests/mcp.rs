@@ -304,6 +304,84 @@ fn registry_and_add_from_it_then_sync_write_every_vendor_file() {
 }
 
 #[test]
+fn grok_sync_preserves_order_escaping_and_foreign_toml() {
+    let w = World::new();
+    fs::create_dir_all(w.app().join(".fl")).unwrap();
+    fs::write(
+        w.app().join(CATALOG),
+        r#"[server."remote"]
+transport = "http"
+url = "https://mcp.example.com"
+vendors = ["grok"]
+headers.X-Z = "tabs\there"
+headers.X-A = 'a"b'
+headers.X-Z-Secret = { secret = true, env = "GROK_Z_TOKEN" }
+headers.X-A-Secret = { secret = true, env = "GROK_A_TOKEN" }
+headers.authorization = { secret = true, env = "GROK_BEARER_TOKEN", scheme = "bEaReR" }
+
+[server.stdio]
+transport = "stdio"
+command = 'C:\path\tool'
+args = ['a"b', "line\nbreak"]
+vendors = ["grok"]
+env.Z_MODE = "last"
+env.A_MODE = "first"
+env.Z_TOKEN = { secret = true }
+env.A_TOKEN = { secret = true, env = "A_TOKEN" }
+
+[server.disabled]
+enabled = false
+transport = "stdio"
+command = "disabled"
+vendors = ["grok"]
+
+[server.excluded]
+transport = "stdio"
+command = "excluded"
+vendors = ["claude"]
+
+[server.events]
+transport = "sse"
+url = "https://mcp.example.com/sse"
+vendors = ["grok"]
+"#,
+    )
+    .unwrap();
+    const FOREIGN: &str = "# user config\nmodel  = \"grok\" # chosen\n\n[mcp_servers.\"foreign.tool\"]\ncommand = 'foreign'\n";
+    fs::create_dir_all(w.app().join(".grok")).unwrap();
+    fs::write(w.app().join(GROK), FOREIGN).unwrap();
+
+    let (out, _) = w.ok(&["sync"]);
+    assert!(out.contains(
+        "Grok cannot run server `events`: Grok connects to streamable HTTP servers only, not SSE. \
+         It is left out of .grok/config.toml; the other vendors still get it. To say so in the \
+         catalog, give the server a `vendors` list without `grok`"
+    ));
+    let expected = format!(
+        "{FOREIGN}{}",
+        r#"
+[mcp_servers.remote]
+url = "https://mcp.example.com"
+bearer_token_env_var = "GROK_BEARER_TOKEN"
+http_headers = { X-A = 'a"b', X-Z = "tabs\there" }
+env_http_headers = { X-A-Secret = "GROK_A_TOKEN", X-Z-Secret = "GROK_Z_TOKEN" }
+
+[mcp_servers.stdio]
+command = 'C:\path\tool'
+args = ['a"b', """
+line
+break"""]
+env = { A_MODE = "first", Z_MODE = "last" }
+env_vars = ["A_TOKEN", "Z_TOKEN"]
+"#
+    );
+    assert_eq!(w.read(GROK), expected);
+    w.ok(&["check"]);
+    w.ok(&["sync"]);
+    assert_eq!(w.read(GROK), expected);
+}
+
+#[test]
 fn check_exits_0_when_synced_1_after_a_catalog_change_and_2_on_a_refusal() {
     let w = World::new();
     w.with_registry();

@@ -787,6 +787,11 @@ fn composed_terminal_adapters() -> fl_wire::vendor_adapter::HostVendorAdapterReg
     )
 }
 
+fn compose_grok_mcp_adapter() {
+    fl_mcp::vendor::install_grok_mcp_adapter(fl_vendor_adapters::default_grok_mcp_adapter())
+        .expect("could not install the Grok MCP renderer before command dispatch");
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("--session-supervisor") => {
@@ -805,6 +810,8 @@ fn main() {
         }
         _ => {}
     }
+
+    compose_grok_mcp_adapter();
 
     // Wire and Hub look up CLI adapters through the same registry. Compose it before
     // parsing either the normal command line or an alternate executable name.

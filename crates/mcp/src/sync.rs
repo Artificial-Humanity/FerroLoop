@@ -287,6 +287,9 @@ impl fmt::Display for Plan {
 /// custom target's, which are written like the built-ins'. `records` is the
 /// directory of ownership records; `replace` names the refused entries to
 /// overwrite. Reads, never writes.
+///
+/// Call [`vendor::install_grok_mcp_adapter`] before planning an enabled server
+/// whose catalog permits Grok.
 pub fn plan(
     root: &Path,
     catalog: &Catalog,
@@ -307,7 +310,7 @@ fn plan_for(
     replace: &[String],
 ) -> Result<Plan, McpError> {
     shared_files(root, vendors)?;
-    let (desired, skipped, warnings) = desired(vendors, root, catalog, switches);
+    let (desired, skipped, warnings) = desired(vendors, root, catalog, switches)?;
     let owner = canonical(root)?;
     let targets: Vec<Target> = vendors
         .iter()
@@ -665,7 +668,7 @@ fn desired(
     root: &Path,
     catalog: &Catalog,
     switches: &Switches,
-) -> (Desired, Vec<VendorRefusal>, Vec<String>) {
+) -> Result<(Desired, Vec<VendorRefusal>, Vec<String>), McpError> {
     let mut warnings = Vec::new();
     let lists = [("enable", &switches.enable), ("disable", &switches.disable)];
     for (list, names) in lists {
@@ -694,6 +697,10 @@ fn desired(
             if !server.is_for(v) {
                 continue;
             }
+            if v == VendorName::Grok {
+                // A regular refusal omits the desired entry and can remove owned entries.
+                vendor::grok_mcp_adapter()?;
+            }
             match vendor::vendor(v).render(name, server) {
                 Ok(entry) => {
                     desired
@@ -705,7 +712,7 @@ fn desired(
             }
         }
     }
-    (desired, skipped, warnings)
+    Ok((desired, skipped, warnings))
 }
 
 /// Which fields of the entry differ from what fl would write: names only,
@@ -947,6 +954,7 @@ env.NOTES_TOKEN = { secret = true }
     }
 
     fn fixture() -> Fixture {
+        vendor::fixtures::install_grok_test_renderer();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("app");
         fs::create_dir(&root).unwrap();

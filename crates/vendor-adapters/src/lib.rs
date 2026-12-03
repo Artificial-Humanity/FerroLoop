@@ -101,6 +101,11 @@ pub fn default_terminal_adapters() -> impl IntoIterator<Item = Arc<dyn TerminalL
     ]
 }
 
+/// Project MCP renderer shared by the executable's MCP commands and Hub.
+pub fn default_grok_mcp_adapter() -> &'static ferrohost_adapter_grok::GrokMcpAdapter {
+    &ferrohost_adapter_grok::GrokMcpAdapter
+}
+
 /// Compose the version adapters separately from the hosted session operation adapters.
 pub fn default_vendor_version_registry() -> VendorVersionRegistry {
     let mut registry = VendorVersionRegistry::default();

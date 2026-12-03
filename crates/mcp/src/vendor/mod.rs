@@ -22,7 +22,8 @@ pub use custom::{
     register_target, target_file_key,
 };
 pub(crate) use custom::{custom_name, custom_names, custom_vendor};
-pub use grok::Grok;
+pub(crate) use grok::grok_mcp_adapter;
+pub use grok::{Grok, install_grok_mcp_adapter};
 pub use muse::Muse;
 
 use crate::catalog::{EnvValue, HeaderValue, Server, VendorName};
@@ -268,7 +269,44 @@ fn refuse(vendor: VendorName, server: &str, reason: String) -> VendorRefusal {
 pub(crate) mod fixtures {
     use super::Vendor;
     use crate::catalog::{Catalog, Server};
+    use ferrohost_contracts::{Adapter, Mcp, McpConfig, McpConfigValue, McpServer};
     use std::path::Path;
+    use std::sync::Once;
+
+    /// Exercises the shared writer without linking any concrete adapter in this crate.
+    pub(crate) fn install_grok_test_renderer() {
+        #[derive(Debug)]
+        struct TestRenderer;
+
+        impl Adapter for TestRenderer {
+            fn vendor_id(&self) -> &'static str {
+                "grok"
+            }
+        }
+
+        impl Mcp for TestRenderer {
+            fn config_targets(&self) -> &'static [&'static str] {
+                &[".grok/config.toml"]
+            }
+
+            fn write_config<'a>(&self, server: McpServer<'a>) -> Result<McpConfig<'a>, String> {
+                use McpConfigValue::{List, Text};
+                match server {
+                    McpServer::Stdio { command, args, .. } => Ok(vec![
+                        ("command", Text(command)),
+                        ("args", List(args.iter().map(String::as_str).collect())),
+                    ]),
+                    McpServer::Http { url, .. } => Ok(vec![("url", Text(url))]),
+                    McpServer::Sse { .. } => {
+                        Err("Grok connects to streamable HTTP servers only, not SSE".into())
+                    }
+                }
+            }
+        }
+
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| super::install_grok_mcp_adapter(&TestRenderer).unwrap());
+    }
 
     /// A stdio server with a literal and a secret environment variable.
     pub(crate) const STDIO: &str = r#"
@@ -373,6 +411,7 @@ mod tests {
 
     #[test]
     fn an_entry_fl_writes_reads_back_as_the_bytes_it_rendered() {
+        install_grok_test_renderer();
         for v in VendorName::ALL {
             let v = vendor(v);
             let foreign = match v.name() {
@@ -420,6 +459,7 @@ mod tests {
 
     #[test]
     fn removing_what_was_added_leaves_the_file_as_it_was() {
+        install_grok_test_renderer();
         for v in VendorName::ALL {
             let v = vendor(v);
             let text = match v.name() {
@@ -449,6 +489,7 @@ mod tests {
 
     #[test]
     fn a_secret_value_in_the_environment_reaches_no_rendered_entry() {
+        install_grok_test_renderer();
         // Set for every test run by cargo, so a vendor that read the
         // environment would find a value here.
         let value = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");

@@ -232,7 +232,7 @@ paths = ["submodules/FerroHost/adapters/codex/terminal/**"]
 id = "ferrohost_adapter_grok"
 title = "FerroHost Grok Adapter"
 kind = "crate"
-description = "Grok native model catalog, model context lookup, terminal adapter, and Doctor evidence"
+description = "Grok native model catalog, model context lookup, terminal adapter, Doctor evidence, and project MCP fields"
 package = "ferrohost-adapter-grok"
 paths = [
     "submodules/FerroHost/adapters/grok/Cargo.toml",
@@ -685,7 +685,7 @@ label = "shares native Codex launch argument rendering"
 [[edges]]
 from = "ferrohost_adapter_grok"
 to = "ferrohost_contracts"
-label = "implements the Catalog and Doctor contracts"
+label = "implements the Catalog, Doctor, and Mcp contracts"
 
 [[edges]]
 from = "ferrohost_adapter_grok"
@@ -696,6 +696,11 @@ label = "reuses bounded readers and catalog parse primitives"
 from = "ferrohost_adapter_grok"
 to = "ferrohost_grok_terminal"
 label = "re-exports the native Grok terminal adapter"
+
+[[edges]]
+from = "ferrohost_adapter_grok"
+to = "ferrohost_grok_mcp_target"
+label = "reports the renderer's native vendor id and project destination"
 
 [[edges]]
 from = "ferrohost_grok_terminal"

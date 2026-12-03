@@ -126,6 +126,11 @@ fn fixture() -> Fixture {
 }
 
 fn hub(base: &Path, repo: &Path, home: &Path) -> HubState {
+    static COMPOSE_MCP: std::sync::Once = std::sync::Once::new();
+    COMPOSE_MCP.call_once(|| {
+        fl_mcp::vendor::install_grok_mcp_adapter(fl_vendor_adapters::default_grok_mcp_adapter())
+            .unwrap();
+    });
     let state = HubState::new(HubServerConfig {
         listen: "127.0.0.1:0".into(),
         store_path: base.join("store.redb"),
