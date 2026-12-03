@@ -385,6 +385,14 @@ package = "ferrohost-grok-mcp-target"
 paths = ["submodules/FerroHost/adapters/grok/mcp-target/**"]
 
 [[components]]
+id = "ferrohost_grok_model_evidence"
+title = "Grok Model Evidence"
+kind = "crate"
+description = "Native paths and fields for Grok session model, configuration and cache evidence"
+package = "ferrohost-grok-model-evidence"
+paths = ["submodules/FerroHost/adapters/grok/model-evidence/**"]
+
+[[components]]
 id = "ferrohost_grok_permission_syntax"
 title = "Grok Permission Syntax"
 kind = "crate"
@@ -901,6 +909,11 @@ label = "uses native Codex transcript discovery facts for Usage"
 from = "fl_hub"
 to = "ferrohost_codex_usage_evidence"
 label = "uses native Codex transcript usage evidence"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_grok_model_evidence"
+label = "uses native Grok session model, configuration and cache evidence"
 
 [[edges]]
 from = "fl_hub"

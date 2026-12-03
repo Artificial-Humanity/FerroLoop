@@ -695,6 +695,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-grok-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "ferrohost-grok-permission-syntax"
 version = "0.1.0"
 dependencies = [
@@ -995,6 +1003,7 @@ dependencies = [
  "ferrohost-codex-model-evidence",
  "ferrohost-codex-route-evidence",
  "ferrohost-codex-usage-evidence",
+ "ferrohost-grok-model-evidence",
  "ferrohost-grok-quota-evidence",
  "ferrohost-grok-route-evidence",
  "ferrohost-lemonade-model-evidence",

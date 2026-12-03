@@ -382,8 +382,11 @@ mod closure {
         );
         let cli = closure(&crates.join("cli"));
         let hub = closure(&crates.join("hub"));
+        let grok_model_evidence = ferrohost.join("adapters/grok/model-evidence");
         assert!(cli.contains(&crates.join("hub")));
+        assert!(cli.contains(&grok_model_evidence));
         assert!(hub.contains(&crates.join("store")));
+        assert!(hub.contains(&grok_model_evidence));
         for vendor in ["claude", "grok"] {
             let quota_evidence = ferrohost
                 .join("adapters")

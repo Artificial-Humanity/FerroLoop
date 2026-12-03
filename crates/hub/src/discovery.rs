@@ -45,6 +45,7 @@ use ferrohost_codex_model_evidence::{
     context_window_for_model as codex_context_window_for_model,
     listed_model_slugs as codex_listed_models, rollout_settings as codex_rollout_settings,
 };
+use ferrohost_grok_model_evidence as grok_model_evidence;
 use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
 use ferrohost_muse_model_evidence::context_limit_for_model as muse_context_limit_for_model;
 use ferrohost_muse_transcript_evidence::latest_model_id as muse_transcript_model_id;
@@ -2006,56 +2007,31 @@ fn codex_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessi
 
 // --- Grok -------------------------------------------------------------------
 
-/// Keys of the cache's `models` object whose `info.hidden` is not true.
-fn grok_visible_models(cache: &Value) -> Vec<String> {
-    cache
-        .get("models")
-        .and_then(Value::as_object)
-        .map(|models| {
-            models
-                .iter()
-                .filter(|(_, m)| m.pointer("/info/hidden").and_then(Value::as_bool) != Some(true))
-                .map(|(id, _)| id.clone())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn grok_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> SessionModelInfo {
-    let grok_dir = home.map(|h| h.join(".grok"));
     let session_model = transcript_path
         .map(Path::new)
-        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("chat_history.jsonl"))
-        .and_then(Path::parent)
-        .and_then(|dir| read_json_file(&dir.join("summary.json")))
-        .and_then(|summary| non_empty_str(summary.get("current_model_id")));
-    let config = grok_dir
+        .and_then(grok_model_evidence::session_summary_path)
+        .and_then(|path| read_json_file(&path))
         .as_ref()
-        .and_then(|d| read_toml_file(&d.join("config.toml")));
-    // The CLI writes these under `[models]`; accept them at the top level too.
-    let config_str = |key: &str| {
-        let models = config
-            .as_ref()?
-            .get("models")
-            .and_then(toml::Value::as_table);
-        models
-            .and_then(|t| toml_non_empty_str(t, key))
-            .or_else(|| toml_non_empty_str(config.as_ref()?, key))
-    };
-    let mut available_models = grok_dir
+        .and_then(grok_model_evidence::reported_model);
+    let config = home.and_then(|home| read_toml_file(&grok_model_evidence::config_path(home)));
+    let mut available_models = home
+        .and_then(|home| read_json_file(&grok_model_evidence::model_cache_path(home)))
         .as_ref()
-        .and_then(|d| read_json_file(&d.join("models_cache.json")))
-        .map(|cache| grok_visible_models(&cache))
+        .map(grok_model_evidence::visible_model_ids)
         .unwrap_or_default();
     if available_models.is_empty() {
         available_models = crate::vendors_api::built_in_model_ids(AdapterKind::Grok.vendor_id());
     }
-    let config_model = config_str("default");
+    let defaults = config
+        .as_ref()
+        .map(grok_model_evidence::model_defaults)
+        .unwrap_or_default();
     // The config default stands in when summary.json names no model; it is no live report.
-    let model_is_default = session_model.is_none() && config_model.is_some();
+    let model_is_default = session_model.is_none() && defaults.model.is_some();
     SessionModelInfo {
-        model: session_model.or(config_model),
-        thinking_level: config_str("default_reasoning_effort"),
+        model: session_model.or(defaults.model),
+        thinking_level: defaults.reasoning_effort,
         available_models,
         model_is_default,
     }
@@ -3763,7 +3739,7 @@ fn context_usage_for_transcript(
         // The model the session ran: `summary.json`, else the one `signals.json` counts most.
         let model_id = summary_val
             .as_ref()
-            .and_then(|v| non_empty_str(v.get("current_model_id")))
+            .and_then(grok_model_evidence::reported_model)
             .or_else(|| {
                 signals_val
                     .as_ref()
@@ -7296,66 +7272,100 @@ mod tests {
     #[test]
     fn route_evidence_rejects_outbound_dependencies() {
         for package in fl_core::install::ROUTE_EVIDENCE_PACKAGES {
-            assert_isolated_evidence_leaf(package, *package == "ferrohost-claude-route-evidence");
+            let allowed: &[&str] = if *package == "ferrohost-claude-route-evidence" {
+                &["serde_json"]
+            } else {
+                &[]
+            };
+            assert_isolated_evidence_leaf(package, allowed);
         }
     }
 
     #[test]
     fn antigravity_connect_rpc_isolation_allows_only_serde_json() {
-        assert_isolated_evidence_leaf(fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE, true);
+        assert_isolated_evidence_leaf(
+            fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE,
+            &["serde_json"],
+        );
     }
 
     #[test]
     fn antigravity_model_evidence_isolation_allows_only_serde_json() {
-        assert_isolated_evidence_leaf(fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE, true);
+        assert_isolated_evidence_leaf(
+            fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
     }
 
     #[test]
     fn codex_model_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
         const PACKAGE: &str = fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE;
-        assert_isolated_evidence_leaf(PACKAGE, true);
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
         assert_native_leaf_ingress(PACKAGE, &["ferrohost-adapter-codex", "fl-hub"], "fl-wire");
     }
 
     #[test]
     fn muse_model_evidence_isolation_allows_only_serde_json() {
-        assert_isolated_evidence_leaf(fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE, true);
+        assert_isolated_evidence_leaf(
+            fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
     }
 
     #[test]
     fn claude_quota_evidence_is_dependency_free_and_hub_only() {
-        assert_hub_only_evidence_leaf(fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE, false);
+        assert_hub_only_evidence_leaf(fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE, &[]);
+    }
+
+    #[test]
+    fn grok_model_evidence_is_hub_only_and_allows_only_serde_json_and_toml() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::GROK_MODEL_EVIDENCE_PACKAGE,
+            &["serde_json", "toml"],
+        );
     }
 
     #[test]
     fn grok_quota_evidence_is_serde_json_only_and_hub_only() {
-        assert_hub_only_evidence_leaf(fl_core::install::GROK_QUOTA_EVIDENCE_PACKAGE, true);
+        assert_hub_only_evidence_leaf(
+            fl_core::install::GROK_QUOTA_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
     }
 
     #[test]
     fn claude_transcript_evidence_is_serde_json_only_and_hub_only() {
-        assert_hub_only_evidence_leaf(fl_core::install::CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE, true);
+        assert_hub_only_evidence_leaf(
+            fl_core::install::CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
     }
 
     #[test]
     fn codex_usage_evidence_is_serde_json_only_and_hub_only() {
-        assert_hub_only_evidence_leaf(fl_core::install::CODEX_USAGE_EVIDENCE_PACKAGE, true);
+        assert_hub_only_evidence_leaf(
+            fl_core::install::CODEX_USAGE_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
     }
 
     #[test]
     fn muse_transcript_evidence_is_serde_json_only_and_hub_only() {
-        assert_hub_only_evidence_leaf(fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE, true);
+        assert_hub_only_evidence_leaf(
+            fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
     }
 
-    fn assert_hub_only_evidence_leaf(package: &str, allows_serde_json: bool) {
-        assert_isolated_evidence_leaf(package, allows_serde_json);
+    fn assert_hub_only_evidence_leaf(package: &str, allowed_dependencies: &[&str]) {
+        assert_isolated_evidence_leaf(package, allowed_dependencies);
         assert_native_leaf_ingress(package, &["fl-hub"], "fl-wire");
     }
 
     #[test]
     fn codex_app_server_protocol_is_dependency_free_and_shared_only_by_its_consumers() {
         const PROTOCOL: &str = fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE;
-        assert_isolated_evidence_leaf(PROTOCOL, false);
+        assert_isolated_evidence_leaf(PROTOCOL, &[]);
         assert_native_leaf_ingress(PROTOCOL, &["ferrohost-adapter-codex", "fl-wire"], "fl-hub");
     }
 
@@ -7418,7 +7428,7 @@ mod tests {
         );
     }
 
-    fn assert_isolated_evidence_leaf(package: &str, allows_serde_json: bool) {
+    fn assert_isolated_evidence_leaf(package: &str, allowed_dependencies: &[&str]) {
         let tmp = arch_scan_fixture(
             r#"exclude = ["submodules/FerroHost"]
 [workspace.metadata.ferroloop.architecture]
@@ -7465,6 +7475,7 @@ inherited = { package = "ferrohost-adapter-antigravity", version = "1" }
                 r#"{clean}
 [dependencies]
 json_syntax = {{ package = "serde_json", version = "1" }}
+toml_syntax = {{ package = "toml", version = "1" }}
 
 [dev-dependencies]
 {package} = {{ path = "." }}
@@ -7480,12 +7491,13 @@ inherited.workspace = true
         .unwrap();
         let expected = [
             "serde_json",
+            "toml",
             package,
             "fl-mcp",
             "ferrohost-adapter-antigravity",
         ]
         .into_iter()
-        .filter(|dep| !allows_serde_json || *dep != "serde_json")
+        .filter(|dep| !allowed_dependencies.contains(dep))
         .map(|dep| format!("package `{package}` must not depend on `{dep}` (in `{rel_manifest}`)"))
         .collect::<BTreeSet<_>>();
         assert_eq!(forbidden(&model), expected);
