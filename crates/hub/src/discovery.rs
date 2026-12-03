@@ -55,9 +55,10 @@ use ferrohost_codex_transcript_evidence::{RolloutRecord, rollout_record};
 use ferrohost_codex_usage_evidence::{normalize_codex_plan, quota_records};
 use ferrohost_grok_model_evidence as grok_model_evidence;
 use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
+use ferrohost_grok_route_evidence as grok_route;
 use ferrohost_grok_transcript_evidence::{UserText as GrokUserText, classify_user_text};
 use ferrohost_muse_model_evidence::session_catalog_context_limit as muse_catalog_context_limit;
-use ferrohost_muse_route_evidence::is_session_transcript as is_muse_session_transcript;
+use ferrohost_muse_route_evidence as muse_route;
 use ferrohost_muse_transcript_evidence::{
     self as muse_transcript, DisplayEvent as MuseDisplayEvent, QuotaEvent as MuseQuotaEvent,
     latest_model_id as muse_transcript_model_id,
@@ -1857,30 +1858,24 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
         return Some(agy.display().to_string());
     }
 
-    let muse = home
-        .join(".local")
-        .join("share")
-        .join("muse")
-        .join("sessions")
-        .join(session_id)
-        .join("session.jsonl");
+    let muse = muse_route::default_transcript_path(home, session_id);
     if muse.is_file() {
         return Some(muse.display().to_string());
     }
 
-    let grok_sessions = home.join(".grok").join("sessions");
+    let grok_sessions = grok_route::default_sessions_root(home);
     if grok_sessions.is_dir() {
-        let direct_chat = grok_sessions.join(session_id).join("chat_history.jsonl");
+        let direct_chat = grok_route::session_history_path(&grok_sessions.join(session_id));
         if direct_chat.is_file() {
             return Some(direct_chat.display().to_string());
         }
-        let direct_jsonl = grok_sessions.join(format!("{session_id}.jsonl"));
+        let direct_jsonl = grok_route::flat_transcript_path(&grok_sessions, session_id);
         if direct_jsonl.is_file() {
             return Some(direct_jsonl.display().to_string());
         }
         if let Ok(entries) = fs::read_dir(&grok_sessions) {
             for entry in entries.flatten() {
-                let candidate = entry.path().join(session_id).join("chat_history.jsonl");
+                let candidate = grok_route::session_history_path(&entry.path().join(session_id));
                 if candidate.is_file() {
                     return Some(candidate.display().to_string());
                 }
@@ -1929,14 +1924,11 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
             {
                 return Some(p.display().to_string());
             }
-            if matches!(
-                p.file_name().and_then(|s| s.to_str()),
-                Some("session.jsonl" | "chat_history.jsonl")
-            ) && p
-                .parent()
-                .and_then(|parent| parent.file_name())
-                .and_then(|s| s.to_str())
-                == Some(session_id)
+            if (muse_route::is_session_transcript(p) || grok_route::is_session_history(p))
+                && p.parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|s| s.to_str())
+                    == Some(session_id)
             {
                 return Some(p.display().to_string());
             }
@@ -3238,7 +3230,7 @@ fn adapter_for_transcript(path: &Path) -> Option<String> {
     if lossy.contains(".grok") {
         return Some("grok".to_string());
     }
-    if is_muse_session_transcript(path) && lossy.contains("muse") {
+    if muse_route::is_session_transcript(path) && lossy.contains("muse") {
         return Some("muse".to_string());
     }
     if lossy.contains(".claude") {
@@ -3493,7 +3485,7 @@ fn context_usage_for_transcript(
         }
     }
 
-    if is_muse_session_transcript(&tpath)
+    if muse_route::is_session_transcript(&tpath)
         && let Some(raw) = files.raw(tpath_str)
         && let Some(usage) = muse_transcript::latest_completed_context_usage(raw)
     {
@@ -14005,6 +13997,43 @@ not json
 
     fn user_line(text: &str) -> String {
         serde_json::json!({ "role": "user", "content": text }).to_string()
+    }
+
+    #[test]
+    fn transcript_candidate_lookup_preserves_precedence_and_lexical_paths() {
+        let home = TempDir::new().unwrap();
+        let intermediary = home.path().join("intermediary");
+        fs::create_dir(&intermediary).unwrap();
+        let spelled_home = intermediary.join("..");
+        let id = "session-42";
+        let candidates = [
+            ".gemini/antigravity-cli/brain/session-42/.system_generated/logs/transcript.jsonl",
+            ".local/share/muse/sessions/session-42/session.jsonl",
+            ".grok/sessions/session-42/chat_history.jsonl",
+            ".grok/sessions/session-42.jsonl",
+            ".grok/sessions/group/session-42/chat_history.jsonl",
+            ".claude/projects/session-42/chat_history.jsonl",
+            ".codex/sessions/session-42/session.jsonl",
+            ".local/share/muse/deep/rollout-session-42.jsonl",
+        ];
+        for candidate in candidates {
+            write_transcript(home.path(), candidate, b"{}\n");
+        }
+        write_transcript(
+            home.path(),
+            ".claude/cache/session-42/chat_history.jsonl",
+            b"{}\n",
+        );
+        for candidate in candidates {
+            let expected = spelled_home.join(candidate.split('/').collect::<PathBuf>());
+            assert_eq!(
+                find_transcript_file_in_home(&spelled_home, id),
+                Some(expected.display().to_string()),
+                "{candidate}",
+            );
+            fs::remove_file(expected).unwrap();
+        }
+        assert_eq!(find_transcript_file_in_home(&spelled_home, id), None);
     }
 
     #[test]

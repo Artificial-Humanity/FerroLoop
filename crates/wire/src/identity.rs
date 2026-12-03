@@ -3904,7 +3904,7 @@ impl RouteTable {
             for entry in read_dir.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    if path.join("chat_history.jsonl").is_file()
+                    if grok_route::session_history_path(&path).is_file()
                         || path.join("summary.json").is_file()
                     {
                         nested_dirs.push(path);
@@ -3912,7 +3912,7 @@ impl RouteTable {
                         for sub_entry in sub_dir.flatten() {
                             let sub_path = sub_entry.path();
                             if sub_path.is_dir()
-                                && (sub_path.join("chat_history.jsonl").is_file()
+                                && (grok_route::session_history_path(&sub_path).is_file()
                                     || sub_path.join("summary.json").is_file())
                             {
                                 nested_dirs.push(sub_path);
@@ -3970,7 +3970,7 @@ impl RouteTable {
             if dir_sid.is_empty() {
                 continue;
             }
-            let chat_path = dir.join("chat_history.jsonl");
+            let chat_path = grok_route::session_history_path(&dir);
             let summary_path = dir.join("summary.json");
             if chat_path.is_file() && transcript_is_grok_build_subagent(&chat_path) {
                 continue;
@@ -6071,7 +6071,7 @@ fn resolve_grok_pid_persona(home: &Path, start_pid: u32) -> Option<String> {
             nested.is_dir().then_some(nested)
         };
         if let Some(dir) = candidate_dir {
-            let chat_path = dir.join("chat_history.jsonl");
+            let chat_path = grok_route::session_history_path(&dir);
             if chat_path.is_file() && transcript_is_grok_build_subagent(&chat_path) {
                 return None;
             }
