@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use ferrohost_antigravity_route_evidence as antigravity_route;
 use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_claude_route_evidence::project_transcript_candidates;
+use ferrohost_claude_terminal::CLAUDE_BINARY;
 use ferrohost_codex_route_evidence::{self as codex_route, DirectRouteBinding};
+use ferrohost_codex_terminal::CODEX_BINARY;
 use ferrohost_codex_transcript_evidence::{IdentityInput, ResponseItem, is_tool_output_kind};
 use ferrohost_contracts::RouteEnvelope;
 use ferrohost_grok_route_evidence as grok_route;
@@ -1246,9 +1248,7 @@ pub fn route_entry_proven_live(
     }
 }
 
-/// True when `name` (either a bare binary name or a path) has a basename matching one of the
-/// vendor CLI executables (`claude`, `grok`, `muse`, `codex`, `agy`, `antigravity`,
-/// `muse-bin-*`, `grok-*`).
+/// True when `name` (either a bare binary name or a path) has a native vendor CLI basename.
 pub fn is_vendor_cli_binary_name(name: &str) -> bool {
     let trimmed = name.trim().trim_start_matches('-');
     let Some(base) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) else {
@@ -1256,9 +1256,10 @@ pub fn is_vendor_cli_binary_name(name: &str) -> bool {
     };
     matches!(
         base,
-        "claude" | "grok" | "muse" | "codex" | "agy" | "antigravity"
-    ) || base.starts_with("muse-bin-")
-        || base.starts_with("grok-")
+        CLAUDE_BINARY | grok_route::VENDOR_ID | muse_route::VENDOR_ID | CODEX_BINARY
+    ) || antigravity_route::is_cli_basename(base)
+        || muse_route::is_versioned_cli_basename(base)
+        || grok_route::is_cli_variant_basename(base)
 }
 
 /// Inspect parsed `/proc/{pid}/cmdline` tokens to determine whether the command is a vendor CLI.
@@ -14500,10 +14501,14 @@ mod tests {
             "claude",
             "-claude",
             "/usr/local/bin/claude",
+            " \t--/usr/local/bin/claude  ",
             "grok",
             "/home/user/.npm-global/bin/grok",
+            "grok-",
             "grok-cli",
             "muse",
+            "muse-bin-",
+            "muse-bin-20260",
             "/home/user/.local/bin/muse-bin-20260405",
             "codex",
             "agy",
@@ -14514,13 +14519,34 @@ mod tests {
                 "expected {name} to be recognized as vendor CLI"
             );
         }
-        for non_vendor in ["sh", "bash", "dash", "zsh", "fl", "sleep", "node", "cargo"] {
+        for non_vendor in [
+            "",
+            "/",
+            "claude-code",
+            "CODEX",
+            "/bin/codex.js",
+            "agy.123456",
+            "antigravity-helper",
+            "Grok-cli",
+            "grok_cli",
+            "muse-bin",
+            "muse-other",
+            "sh",
+            "bash",
+            "dash",
+            "zsh",
+            "fl",
+            "sleep",
+            "node",
+            "cargo",
+        ] {
             assert!(
                 !is_vendor_cli_binary_name(non_vendor),
                 "expected {non_vendor} not to be recognized as vendor CLI"
             );
         }
 
+        assert!(cmdline_tokens_is_vendor_cli(&[" -/opt/agy ", "--version"]));
         assert!(cmdline_tokens_is_vendor_cli(&[
             "node",
             "/home/user/.npm-global/bin/grok",
