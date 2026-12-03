@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_model_evidence::quota as agy_quota;
 use ferrohost_antigravity_route_evidence::QuotaRpc;
 use ferrohost_claude_quota_evidence::{self as claude_quota, OAuthEndpoint};
 use fl_core::telemetry::AdapterKind;
@@ -479,6 +480,46 @@ struct AgyLive {
     observed_at_ms: Option<u64>,
 }
 
+impl AgyLive {
+    fn from_responses(summary: Option<&str>, status: Option<&str>) -> Self {
+        let buckets = summary
+            .and_then(agy_quota::parse_summary)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|bucket| AgyBucket {
+                id: bucket.id,
+                window: bucket.window,
+                used_percent: bucket.used_percent,
+                resets_at_ms: bucket
+                    .reset_time
+                    .as_deref()
+                    .and_then(parse_iso8601_unix_millis),
+            })
+            .collect();
+        let status = status
+            .and_then(agy_quota::parse_user_status)
+            .unwrap_or_default();
+        let models = status
+            .models
+            .into_iter()
+            .map(|model| AgyModelQuota {
+                model_id: model.model_id,
+                used_percent: model.used_percent,
+                resets_at_ms: model
+                    .reset_time
+                    .as_deref()
+                    .and_then(parse_iso8601_unix_millis),
+            })
+            .collect();
+        Self {
+            buckets,
+            models,
+            tier: status.tier,
+            observed_at_ms: None,
+        }
+    }
+}
+
 const AGY_LIVE_NEGATIVE_TTL: Duration = Duration::from_secs(10);
 const AGY_LIVE_MAX_BYTES: usize = 1024 * 1024;
 
@@ -530,106 +571,13 @@ fn fetch_agy_live(port: u16, csrf: &str) -> Option<AgyLive> {
     let summary = request(QuotaRpc::Summary);
     // A dead server costs one timeout, not two.
     let status = summary.as_ref().and_then(|_| request(QuotaRpc::UserStatus));
-    let mut live = AgyLive::default();
-    if let Some(doc) = summary.and_then(|body| serde_json::from_str::<Value>(&body).ok()) {
-        live.buckets = parse_agy_buckets(&doc);
-    }
-    if let Some(doc) = status.and_then(|body| serde_json::from_str::<Value>(&body).ok()) {
-        live.tier = parse_agy_tier(&doc);
-        live.models = parse_agy_model_quotas(&doc);
-    }
+    let mut live = AgyLive::from_responses(summary.as_deref(), status.as_deref());
     if live.tier.is_some() || !live.buckets.is_empty() || !live.models.is_empty() {
         live.observed_at_ms = Some(now_ms());
         Some(live)
     } else {
         None
     }
-}
-
-/// `used_percent` for a protobuf-JSON `remainingFraction`. The wire format omits a zero,
-/// so a missing fraction beside a reset time means nothing is left.
-fn used_percent_of(entry: &Value) -> Option<f64> {
-    let remaining = match json_f64(entry.get("remainingFraction")) {
-        Some(fraction) => fraction,
-        None if entry.get("resetTime").is_some() => 0.0,
-        None => return None,
-    };
-    Some((1.0 - remaining).clamp(0.0, 1.0) * 100.0)
-}
-
-fn reset_ms(entry: &Value) -> Option<u64> {
-    entry
-        .get("resetTime")
-        .and_then(Value::as_str)
-        .and_then(parse_iso8601_unix_millis)
-}
-
-fn parse_agy_buckets(doc: &Value) -> Vec<AgyBucket> {
-    let root = doc.get("response").unwrap_or(doc);
-    let Some(groups) = root.get("groups").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    groups
-        .iter()
-        .filter_map(|group| group.get("buckets").and_then(Value::as_array))
-        .flatten()
-        .filter_map(|bucket| {
-            let id = bucket.get("bucketId").and_then(Value::as_str)?.to_string();
-            let window = bucket
-                .get("window")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| id.rsplit_once('-').map(|(_, tail)| tail.to_string()))?;
-            Some(AgyBucket {
-                used_percent: used_percent_of(bucket)?,
-                resets_at_ms: reset_ms(bucket),
-                id,
-                window,
-            })
-        })
-        .collect()
-}
-
-fn agy_user_status(doc: &Value) -> &Value {
-    let root = doc.get("response").unwrap_or(doc);
-    root.get("userStatus").unwrap_or(root)
-}
-
-fn parse_agy_tier(doc: &Value) -> Option<String> {
-    let info = agy_user_status(doc).pointer("/planStatus/planInfo")?;
-    let text = |key: &str| {
-        info.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    };
-    text("planName").map(str::to_ascii_lowercase).or_else(|| {
-        text("teamsTier").map(|tier| {
-            tier.strip_prefix("TEAMS_TIER_")
-                .unwrap_or(tier)
-                .to_ascii_lowercase()
-        })
-    })
-}
-
-fn parse_agy_model_quotas(doc: &Value) -> Vec<AgyModelQuota> {
-    let Some(configs) = agy_user_status(doc)
-        .pointer("/cascadeModelConfigData/clientModelConfigs")
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    configs
-        .iter()
-        .filter_map(|entry| {
-            let info = entry.get("quotaInfo")?;
-            Some(AgyModelQuota {
-                model_id: entry.get("modelId").and_then(Value::as_str)?.to_string(),
-                used_percent: used_percent_of(info)?,
-                resets_at_ms: reset_ms(info),
-            })
-        })
-        .collect()
 }
 
 /// `claude-*` and `gpt-*` models draw on the shared third-party buckets (`3p-*`); every
@@ -2081,12 +2029,7 @@ printf 'mock probe\n{"ok":true}\n'
     }
 
     fn agy_fixture_live() -> AgyLive {
-        AgyLive {
-            buckets: parse_agy_buckets(&serde_json::from_str(AGY_SUMMARY).unwrap()),
-            models: parse_agy_model_quotas(&serde_json::from_str(AGY_STATUS).unwrap()),
-            tier: parse_agy_tier(&serde_json::from_str(AGY_STATUS).unwrap()),
-            observed_at_ms: None,
-        }
+        AgyLive::from_responses(Some(AGY_SUMMARY), Some(AGY_STATUS))
     }
 
     fn near(a: f64, b: f64) -> bool {
@@ -2156,12 +2099,9 @@ printf 'mock probe\n{"ok":true}\n'
     #[test]
     fn agy_live_parsers_handle_odd_shapes() {
         // protobuf JSON omits a zero fraction: a bucket with a reset time and none is empty.
-        let doc: Value = serde_json::from_str(
-            r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","resetTime":"2026-11-01T06:46:15Z"},
-                {"bucketId":"gemini-weekly"}, {"window":"5h","remainingFraction":0.5}]}]}"#,
-        )
-        .unwrap();
-        let buckets = parse_agy_buckets(&doc);
+        let doc = r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","resetTime":"2026-11-01T06:46:15Z"},
+                {"bucketId":"gemini-weekly"}, {"window":"5h","remainingFraction":0.5}]}]}"#;
+        let buckets = AgyLive::from_responses(Some(doc), None).buckets;
         assert_eq!(
             buckets.len(),
             1,
@@ -2173,18 +2113,16 @@ printf 'mock probe\n{"ok":true}\n'
         );
         assert!(near(buckets[0].used_percent, 100.0));
         // The fraction is clamped.
-        let over: Value = serde_json::from_str(
-            r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":1.5},
-                {"bucketId":"gemini-weekly","remainingFraction":-1}]}]}"#,
-        )
-        .unwrap();
-        let used: Vec<f64> = parse_agy_buckets(&over)
+        let over = r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":1.5},
+                {"bucketId":"gemini-weekly","remainingFraction":-1}]}]}"#;
+        let used: Vec<f64> = AgyLive::from_responses(Some(over), None)
+            .buckets
             .iter()
             .map(|b| b.used_percent)
             .collect();
         assert_eq!(used, vec![0.0, 100.0]);
         // Tier: the plan name wins, the tier enum is the fallback, and neither is an error.
-        let tier = |s: &str| parse_agy_tier(&serde_json::from_str(s).unwrap());
+        let tier = |s: &str| AgyLive::from_responses(None, Some(s)).tier;
         assert_eq!(
             tier(r#"{"userStatus":{"planStatus":{"planInfo":{"planName":" Ultra "}}}}"#).as_deref(),
             Some("ultra")
