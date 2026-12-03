@@ -14,7 +14,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ferrohost_adapter_claude::ClaudeCatalogAdapter;
+use ferrohost_adapter_claude::{ClaudeCatalogAdapter, ClaudeVersionAdapter};
 use fl_core::vendor_adapter::{
     Adapter, AdapterDescriptor, AttachOrResumeRequest, Catalog, ConfigEffectiveScope, Launch,
     Provenance, Session, TeardownOutcome, TeardownTarget, VendorAdapterError, VendorCatalog,
@@ -23,13 +23,7 @@ use fl_core::vendor_adapter::{
     find_claude_session_transcript_path, repair_claude_session_transcript_tail,
     validate_claude_session_id,
 };
-use serde_json::Value;
-
 use fl_core::{VendorDoctorContext, VendorUpdateStatus};
-
-use crate::doctor::{
-    FinalLink, MANAGED_SETTINGS_D, MANAGED_SETTINGS_JSON, SETTINGS_JSON, read_settings,
-};
 
 pub use fl_core::PostCompactionContext as ClaudePostCompactionContext;
 
@@ -220,144 +214,45 @@ fn build_claude_launch_env(persona: &str, home_dir: Option<&Path>) -> Vec<(Strin
     env
 }
 
+pub(crate) fn version_adapter() -> ClaudeVersionAdapter {
+    ClaudeVersionAdapter::new(|args, payload| {
+        fl_core::permissions::merge_claude_settings(args, payload).map_err(|err| err.to_string())
+    })
+}
+
 impl fl_core::VendorVersionAdapter for ClaudeHostAdapter {
     fn vendor_id(&self) -> &'static str {
-        "claude"
+        fl_core::VendorVersionAdapter::vendor_id(&version_adapter())
     }
 
     fn auto_update_disable_env(&self) -> Option<(&'static str, &'static str)> {
-        Some(CLAUDE_AUTO_UPDATE_DISABLED)
+        fl_core::VendorVersionAdapter::auto_update_disable_env(&version_adapter())
     }
 
-    /// Keeps the environment switch and also passes it with `--settings`, which outranks the
-    /// project, local and user settings files. A settings file `env` value replaces the same
-    /// variable from the launching environment, so the switch alone can be undone by any of
-    /// those files. Only managed settings outrank `--settings`.
-    ///
-    /// When argv already has an inline JSON `--settings` before any `--` (a launch permission's
-    /// rules), the hosted settings are merged into it ([`merge_hosted_settings`]), so the argv
-    /// still holds exactly one. A `--settings` that names a file is left alone and no second
-    /// one is added, because Claude does not document how two such flags combine; that launch
-    /// relies on the environment switch only, as does one whose settings disagree with the
-    /// hosted ones (a launch the Hub refuses before it is built). The policy is idempotent.
     fn apply_cli_update_policy(&self, argv: &mut Vec<String>, env: &mut Vec<(String, String)>) {
-        let (name, value) = CLAUDE_AUTO_UPDATE_DISABLED;
-        env.retain(|(key, _)| key != name);
-        env.push((name.into(), value.into()));
-        if argv.is_empty() {
-            return;
-        }
-        let end = argv
-            .iter()
-            .skip(1)
-            .position(|arg| arg == "--")
-            .map_or(argv.len(), |at| at + 1);
-        let has_settings = argv[1..end]
-            .iter()
-            .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
-        if !has_settings {
-            argv.splice(1..1, ["--settings".into(), CLAUDE_HOSTED_SETTINGS.into()]);
-            return;
-        }
-        let mut options = argv[1..end].to_vec();
-        if let Ok(true) = merge_hosted_settings(&mut options) {
-            argv.splice(1..end, options);
-        }
+        fl_core::VendorVersionAdapter::apply_cli_update_policy(&version_adapter(), argv, env);
     }
 
-    /// Refuses a command whose inline `--settings` disagrees with the hosted settings
-    /// ([`merge_hosted_settings`]): the update policy would otherwise leave it without them.
     fn check_cli_update_policy(&self, argv: &[String]) -> Result<(), String> {
-        let Some(options) = argv.get(1..) else {
-            return Ok(());
-        };
-        let end = options
-            .iter()
-            .position(|arg| arg == "--")
-            .unwrap_or(options.len());
-        merge_hosted_settings(&mut options[..end].to_vec()).map(|_| ())
+        fl_core::VendorVersionAdapter::check_cli_update_policy(&version_adapter(), argv)
     }
 
-    /// Each control follows Claude's documented settings precedence, highest first: the
-    /// file-based managed settings (`managed-settings.json`, then the `managed-settings.d`
-    /// drop-ins in name order), the `env` block of the user `settings.json` (in
-    /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`), then the process environment. The first
-    /// source that sets a control decides it. A source above that cannot be read or fails
-    /// validation leaves the control unknown. Either control disabling updates disables them.
-    ///
-    /// Project and local settings files are not read, because they depend on the working
-    /// directory. Remote server-managed settings from claude.ai cannot be observed passively,
-    /// and the MDM or OS policy (macOS configuration profile, Windows registry) is not read.
     fn configured_cli_updates(&self, context: &VendorDoctorContext<'_>) -> VendorUpdateStatus {
-        let managed = managed_settings_env(&context.system_dir(CLAUDE_MANAGED_DIR));
-        let user = match context.config_home("CLAUDE_CONFIG_DIR", ".claude") {
-            Some(dir) => read_settings(
-                &dir.join("settings.json"),
-                &SETTINGS_JSON,
-                FinalLink::Refuse,
-                ClaudeSettingsEnv::parse,
-            ),
-            None => Err("config directory unavailable"),
-        };
-        claude_update_status(
-            CLAUDE_UPDATE_CONTROLS
-                .into_iter()
-                .enumerate()
-                .map(|(index, key)| {
-                    [&managed, &user]
-                        .into_iter()
-                        .find_map(|source| match source {
-                            Err(reason) => Some(Err(*reason)),
-                            Ok(env) => env.0[index]
-                                .as_deref()
-                                .map(|value| claude_update_switch(Some(value))),
-                        })
-                        .unwrap_or_else(|| {
-                            context
-                                .var(key)
-                                .map_or(Ok(None), |value| claude_update_switch(value.to_str()))
-                        })
-                }),
-        )
+        fl_core::VendorVersionAdapter::configured_cli_updates(&version_adapter(), context)
     }
 
-    /// Hosted launches carry [`CLAUDE_HOSTED_SETTINGS`] with `--settings`, so only the
-    /// file-based managed settings can override it. Updates stay disabled unless a managed
-    /// file sets `DISABLE_AUTOUPDATER` to a value that keeps them. A managed file that cannot
-    /// be read or fails validation is unknown. Remote server-managed settings from claude.ai
-    /// and the MDM or OS policy (macOS configuration profile, Windows registry) also outrank
-    /// `--settings`, but Doctor does not read them.
     fn hosted_cli_updates(&self, context: &VendorDoctorContext<'_>) -> VendorUpdateStatus {
-        let managed = managed_settings_env(&context.system_dir(CLAUDE_MANAGED_DIR));
-        let hosted = ClaudeSettingsEnv::parse(CLAUDE_HOSTED_SETTINGS).unwrap_or_default();
-        claude_update_status((0..CLAUDE_UPDATE_CONTROLS.len()).map(|index| {
-            let managed = managed.as_ref().map_err(|reason| *reason)?;
-            managed.0[index]
-                .as_deref()
-                .or(hosted.0[index].as_deref())
-                .map_or(Ok(None), |value| claude_update_switch(Some(value)))
-        }))
+        fl_core::VendorVersionAdapter::hosted_cli_updates(&version_adapter(), context)
     }
 
     fn version_from_executable(&self, executable: &Path) -> Option<String> {
-        if !executable.is_absolute()
-            || !executable
-                .parent()?
-                .ends_with(".local/share/claude/versions")
-        {
-            return None;
-        }
-        let version = executable.file_name()?.to_str()?;
-        let version = version.strip_suffix(".exe").unwrap_or(version);
-        crate::valid_release_version(version).map(str::to_owned)
+        fl_core::VendorVersionAdapter::version_from_executable(&version_adapter(), executable)
     }
 }
 
-const CLAUDE_AUTO_UPDATE_DISABLED: (&str, &str) = ("DISABLE_AUTOUPDATER", "1");
-
-/// The inline `--settings` document for hosted commands: [`CLAUDE_AUTO_UPDATE_DISABLED`] in
-/// an `env` block.
-pub const CLAUDE_HOSTED_SETTINGS: &str = r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#;
+pub use ferrohost_adapter_claude::CLAUDE_HOSTED_SETTINGS;
+#[cfg(test)]
+pub(crate) use ferrohost_adapter_claude::CLAUDE_MANAGED_DIR;
 
 /// Merges [`CLAUDE_HOSTED_SETTINGS`] into the inline JSON `--settings` of `options` (Claude
 /// arguments without the executable and without anything after `--`), with the launch
@@ -366,165 +261,7 @@ pub const CLAUDE_HOSTED_SETTINGS: &str = r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"
 /// that is not an inline JSON object (a settings file). `Err`: a value of the existing settings
 /// disagrees with the hosted ones; it is refused, never overwritten.
 pub fn merge_hosted_settings(options: &mut Vec<String>) -> Result<bool, String> {
-    let mut values = Vec::new();
-    let mut i = 0;
-    while i < options.len() {
-        if options[i] == "--settings" {
-            values.push(options.get(i + 1).map(String::as_str));
-            i += 2;
-        } else {
-            if let Some(value) = options[i].strip_prefix("--settings=") {
-                values.push(Some(value));
-            }
-            i += 1;
-        }
-    }
-    let inline = |value: &Option<&str>| {
-        value.is_some_and(|v| serde_json::from_str::<serde_json::Map<_, _>>(v).is_ok())
-    };
-    if values.is_empty() || !values.iter().all(inline) {
-        return Ok(false);
-    }
-    fl_core::permissions::merge_claude_settings(options, CLAUDE_HOSTED_SETTINGS)
-        .map(|()| true)
-        .map_err(|e| format!("the launch settings disagree with the hosted settings: {e}"))
-}
-
-/// Claude's documented system directory for file-based managed settings on this platform.
-#[cfg(target_os = "macos")]
-pub(crate) const CLAUDE_MANAGED_DIR: &str = "/Library/Application Support/ClaudeCode";
-#[cfg(windows)]
-pub(crate) const CLAUDE_MANAGED_DIR: &str = r"C:\Program Files\ClaudeCode";
-#[cfg(not(any(target_os = "macos", windows)))]
-pub(crate) const CLAUDE_MANAGED_DIR: &str = "/etc/claude-code";
-
-/// More `managed-settings.d` drop-ins than this leave the managed settings unknown.
-const MAX_MANAGED_DROP_INS: usize = 64;
-
-/// More `managed-settings.d` entries of any kind than this leave the managed settings
-/// unknown, so a directory full of other files is not walked without limit.
-const MAX_MANAGED_DIR_ENTRIES: usize = 256;
-
-/// Either control disabling updates disables them. Otherwise an unknown control, in
-/// control order, gives its reason.
-fn claude_update_status(
-    controls: impl IntoIterator<Item = Result<Option<bool>, &'static str>>,
-) -> VendorUpdateStatus {
-    let mut unknown = None;
-    for control in controls {
-        match control {
-            Ok(Some(true)) => return VendorUpdateStatus::Disabled,
-            Ok(_) => {}
-            Err(reason) => unknown = unknown.or(Some(reason)),
-        }
-    }
-    unknown.map_or(VendorUpdateStatus::Enabled, VendorUpdateStatus::Unknown)
-}
-
-/// The update controls set by the file-based managed settings in `dir`: `managed-settings.json`
-/// first, then each `*.json` drop-in in `managed-settings.d` (hidden files skipped) in name
-/// order, a later file replacing an earlier value. A missing file or directory sets nothing.
-/// Like Claude, a symlinked managed file is followed, and a link whose target is missing is a
-/// missing file. The target must still be a regular file.
-fn managed_settings_env(dir: &Path) -> Result<ClaudeSettingsEnv, &'static str> {
-    let mut merged = read_settings(
-        &dir.join("managed-settings.json"),
-        &MANAGED_SETTINGS_JSON,
-        FinalLink::Follow,
-        parse_managed_settings,
-    )?;
-    let drop_ins = dir.join("managed-settings.d");
-    let entries = match fs::read_dir(&drop_ins) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(merged),
-        Err(_) => return Err(MANAGED_SETTINGS_D.unreadable),
-    };
-    let mut names = Vec::new();
-    for (visited, entry) in entries.enumerate() {
-        if visited == MAX_MANAGED_DIR_ENTRIES {
-            return Err("managed-settings.d has too many entries");
-        }
-        let name = entry
-            .map_err(|_| MANAGED_SETTINGS_D.unreadable)?
-            .file_name();
-        let bytes = name.as_encoded_bytes();
-        if bytes.starts_with(b".") || !bytes.ends_with(b".json") {
-            continue;
-        }
-        if names.len() == MAX_MANAGED_DROP_INS {
-            return Err("managed-settings.d has too many files");
-        }
-        names.push(name);
-    }
-    names.sort();
-    for name in names {
-        let env = read_settings(
-            &drop_ins.join(name),
-            &MANAGED_SETTINGS_D,
-            FinalLink::Follow,
-            parse_managed_settings,
-        )?;
-        for (slot, value) in merged.0.iter_mut().zip(env.0) {
-            if value.is_some() {
-                *slot = value;
-            }
-        }
-    }
-    Ok(merged)
-}
-
-/// Claude reads an empty managed settings file as `{}`.
-fn parse_managed_settings(source: &str) -> Option<ClaudeSettingsEnv> {
-    if source.trim().is_empty() {
-        Some(ClaudeSettingsEnv::default())
-    } else {
-        ClaudeSettingsEnv::parse(source)
-    }
-}
-
-/// Update controls Claude Code honours in its environment, in [`ClaudeSettingsEnv`] order.
-const CLAUDE_UPDATE_CONTROLS: [&str; 2] = [CLAUDE_AUTO_UPDATE_DISABLED.0, "DISABLE_UPDATES"];
-
-/// `Ok(Some(true))` disables updates, `Ok(Some(false))` explicitly keeps them, and
-/// `Ok(None)` is unset. Other values are unknown rather than guessed.
-fn claude_update_switch(value: Option<&str>) -> Result<Option<bool>, &'static str> {
-    let Some(value) = value else {
-        return Err("unrecognised value");
-    };
-    if value.is_empty() {
-        Ok(None)
-    } else if value == "1" || value.eq_ignore_ascii_case("true") {
-        Ok(Some(true))
-    } else if value == "0" || value.eq_ignore_ascii_case("false") {
-        Ok(Some(false))
-    } else {
-        Err("unrecognised value")
-    }
-}
-
-/// The [`CLAUDE_UPDATE_CONTROLS`] values in the `env` block of a Claude settings document.
-#[derive(Default)]
-struct ClaudeSettingsEnv([Option<String>; 2]);
-
-impl ClaudeSettingsEnv {
-    /// Claude requires an object whose `env` maps names to strings. Anything else is
-    /// invalid, because Claude may then ignore the file or the block.
-    fn parse(source: &str) -> Option<Self> {
-        let Value::Object(mut settings) = serde_json::from_str::<Value>(source).ok()? else {
-            return None;
-        };
-        let env = match settings.remove("env") {
-            None => return Some(Self::default()),
-            Some(Value::Object(env)) => env,
-            Some(_) => return None,
-        };
-        if !env.values().all(Value::is_string) {
-            return None;
-        }
-        Some(Self(CLAUDE_UPDATE_CONTROLS.map(|key| {
-            env.get(key).and_then(Value::as_str).map(str::to_owned)
-        })))
-    }
+    version_adapter().merge_hosted_settings(options)
 }
 
 impl Adapter for ClaudeHostAdapter {
@@ -792,38 +529,11 @@ mod tests {
     };
 
     use super::*;
+    use serde_json::Value;
     use tempfile::TempDir;
 
     fn sample_binding() -> AdapterIdentityBinding {
         AdapterIdentityBinding::new("claude:ferris", 7, "Ferris.claude", Some((5150, 12345)))
-    }
-
-    #[test]
-    fn update_status_reports_the_first_unknown_reason() {
-        assert_eq!(
-            claude_update_status([
-                Err("managed-settings.json failed validation"),
-                Ok(None),
-                Err("settings.json unreadable"),
-            ]),
-            VendorUpdateStatus::Unknown("managed-settings.json failed validation")
-        );
-        assert_eq!(
-            claude_update_status([Ok(Some(false)), Err("unrecognised value")]),
-            VendorUpdateStatus::Unknown("unrecognised value")
-        );
-    }
-
-    #[test]
-    fn update_status_disabling_control_outranks_an_earlier_unknown() {
-        assert_eq!(
-            claude_update_status([Err("unrecognised value"), Ok(Some(true))]),
-            VendorUpdateStatus::Disabled
-        );
-        assert_eq!(
-            claude_update_status([Ok(Some(false)), Ok(None)]),
-            VendorUpdateStatus::Enabled
-        );
     }
 
     #[test]

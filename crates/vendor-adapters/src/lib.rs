@@ -104,7 +104,7 @@ pub fn default_terminal_adapters() -> impl IntoIterator<Item = Arc<dyn TerminalL
 pub fn default_vendor_version_registry() -> VendorVersionRegistry {
     let mut registry = VendorVersionRegistry::default();
     registry.register(ferrohost_adapter_antigravity::AntigravityVersionAdapter);
-    registry.register(claude::ClaudeHostAdapter::new());
+    registry.register(claude::version_adapter());
     registry.register(codex::CodexHostAdapter::new());
     registry.register(ferrohost_adapter_grok::GrokVersionAdapter);
     registry.register(ferrohost_adapter_muse::MuseVersionAdapter);
@@ -398,6 +398,41 @@ mod version_evidence_tests {
             let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
             assert_eq!(adapter.check_cli_update_policy(&argv), Ok(()));
         }
+    }
+
+    #[test]
+    fn claude_public_update_policy_matches_the_stock_registry() {
+        use crate::claude::{CLAUDE_HOSTED_SETTINGS, ClaudeHostAdapter, merge_hosted_settings};
+        use fl_core::VendorVersionAdapter;
+
+        let registry = default_vendor_version_registry();
+        let registered = registry.lookup("claude").unwrap();
+        let host = ClaudeHostAdapter::new();
+        let mut initial = ["claude", "--settings={}"].map(str::to_owned).to_vec();
+        let mut options = initial[1..].to_vec();
+        assert_eq!(merge_hosted_settings(&mut options), Ok(true));
+        assert_eq!(options, ["--settings", CLAUDE_HOSTED_SETTINGS]);
+
+        let mut registered_argv = initial.clone();
+        let mut registered_env = Vec::new();
+        registered.apply_cli_update_policy(&mut registered_argv, &mut registered_env);
+        let mut host_env = Vec::new();
+        host.apply_cli_update_policy(&mut initial, &mut host_env);
+        assert_eq!(registered_argv[1..], options);
+        assert_eq!((initial, host_env), (registered_argv, registered_env));
+
+        let conflict = r#"--settings={"env":{"DISABLE_AUTOUPDATER":"0"}}"#;
+        let conflicting = ["claude", conflict].map(str::to_owned).to_vec();
+        let mut options = conflicting[1..].to_vec();
+        let error = registered
+            .check_cli_update_policy(&conflicting)
+            .unwrap_err();
+        assert!(error.starts_with("the launch settings disagree with the hosted settings: "));
+        assert_eq!(
+            host.check_cli_update_policy(&conflicting),
+            Err(error.clone())
+        );
+        assert_eq!(merge_hosted_settings(&mut options), Err(error));
     }
 
     #[test]

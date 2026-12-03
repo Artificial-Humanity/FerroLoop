@@ -185,11 +185,12 @@ the process.
 
 Hub discovery continues to use Wire's model-format helpers.
 
-### Native Claude catalog
+### Native Claude catalog and Doctor
 
 FerroHost's Claude adapter supplies the built-in model IDs, context windows, effort choices,
-and catalog descriptor. FerroLoop compiles the permission choices and adds them to that catalog
-when it builds the executable's registries.
+and catalog descriptor. FerroLoop adds its compiled permission choices to the composed catalog.
+The native Doctor reads Claude's version and update settings and selects the hosted update
+policy. FerroLoop supplies the merger for that policy and any compiled launch settings.
 
 ## 9. Decisions
 

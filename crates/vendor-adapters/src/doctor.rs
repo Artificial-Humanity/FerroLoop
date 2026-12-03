@@ -1,13 +1,9 @@
 use ferrohost_adapter_support::settings::SettingsFile;
-pub(crate) use ferrohost_adapter_support::settings::{
-    FinalLink, configured_updates, read_settings,
-};
+pub(crate) use ferrohost_adapter_support::settings::configured_updates;
 use ferrohost_adapter_support::settings_file;
 
 pub(crate) const CONFIG_TOML: SettingsFile = settings_file!("config.toml");
 pub(crate) const SETTINGS_JSON: SettingsFile = settings_file!("settings.json");
-pub(crate) const MANAGED_SETTINGS_JSON: SettingsFile = settings_file!("managed-settings.json");
-pub(crate) const MANAGED_SETTINGS_D: SettingsFile = settings_file!("managed-settings.d");
 
 #[cfg(test)]
 mod tests {
