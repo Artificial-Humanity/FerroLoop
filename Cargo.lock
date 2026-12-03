@@ -409,6 +409,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-adapter-local"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-support",
+ "ferrohost-contracts",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "ferrohost-adapter-muse"
 version = "0.1.0"
 dependencies = [
@@ -687,10 +697,10 @@ dependencies = [
  "chrono",
  "ferrohost-adapter-antigravity",
  "ferrohost-adapter-grok",
+ "ferrohost-adapter-local",
  "ferrohost-adapter-muse",
  "ferrohost-adapter-support",
  "fl-core",
- "flate2",
  "libc",
  "ring",
  "semver",
@@ -699,7 +709,6 @@ dependencies = [
  "socket2",
  "tempfile",
  "toml",
- "ureq",
 ]
 
 [[package]]

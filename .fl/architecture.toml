@@ -139,6 +139,14 @@ package = "ferrohost-adapter-grok"
 paths = ["submodules/FerroHost/adapters/grok/**"]
 
 [[components]]
+id = "ferrohost_adapter_local"
+title = "FerroHost Local Adapter"
+kind = "crate"
+description = "Live model catalog and bounded HTTP discovery for Ollama and Lemonade"
+package = "ferrohost-adapter-local"
+paths = ["submodules/FerroHost/adapters/local/**"]
+
+[[components]]
 id = "ferrohost_adapter_muse"
 title = "FerroHost Muse Adapter"
 kind = "crate"
@@ -379,6 +387,11 @@ label = "composes the native catalog, model context lookup, and Doctor evidence"
 
 [[edges]]
 from = "fl_vendor_adapters"
+to = "ferrohost_adapter_local"
+label = "composes the native local model catalog"
+
+[[edges]]
+from = "fl_vendor_adapters"
 to = "ferrohost_adapter_muse"
 label = "composes native Doctor evidence"
 
@@ -401,6 +414,16 @@ label = "implements the Catalog and Doctor contracts"
 from = "ferrohost_adapter_grok"
 to = "ferrohost_adapter_support"
 label = "reuses bounded readers and catalog parse primitives"
+
+[[edges]]
+from = "ferrohost_adapter_local"
+to = "ferrohost_contracts"
+label = "implements the Catalog contract"
+
+[[edges]]
+from = "ferrohost_adapter_local"
+to = "ferrohost_adapter_support"
+label = "reuses catalog parse primitives"
 
 [[edges]]
 from = "ferrohost_adapter_muse"

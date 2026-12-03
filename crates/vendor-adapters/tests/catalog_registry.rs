@@ -949,7 +949,13 @@ fn local_with_no_engine_running_is_an_empty_live_list() {
     assert_eq!(catalog.models_source.source, CatalogSource::Live);
     assert_eq!(catalog.models_source.max_age, Some(Duration::from_secs(60)));
     assert_eq!(postures(&catalog), [("auto", true)]);
-    assert_eq!(catalog.permission_modes, local.built_in().permission_modes);
+    assert!(catalog.permission_presets.is_empty());
+    assert_eq!(catalog.permission_source, Provenance::built_in());
+
+    let built_in = local.built_in();
+    assert_eq!(built_in.permission_modes, catalog.permission_modes);
+    assert_eq!(built_in.permission_presets, catalog.permission_presets);
+    assert_eq!(built_in.permission_source, catalog.permission_source);
 }
 
 // --- Codex ------------------------------------------------------------------

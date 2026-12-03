@@ -25,7 +25,7 @@ pub mod muse_wire_copies {
     pub use crate::muse_catalog::{MUSE_BUILT_IN_EFFORTS, TIER_ORDER, WITHHELD_TIERS};
 }
 
-/// This crate's copies of the local engine launch rules that `fl-wire` owns: which model ids a
+/// FerroHost's copies of the local engine launch rules that `fl-wire` owns: which model ids a
 /// launch passes on unchanged, and the Lemonade address settings and defaults. The Ollama
 /// setting and port are the `ollama` CLI's own (`fl-wire` does not read them). This crate does
 /// not depend on `fl-wire`, so the composition test in `fl-cli` (`cmd::agent::tests`) checks
@@ -34,11 +34,11 @@ pub mod muse_wire_copies {
 pub mod local_wire_copies {
     /// The Ollama copies.
     pub mod ollama {
-        pub use crate::local::ollama::{DEFAULT_PORT, HOST_VAR, launchable};
+        pub use ferrohost_adapter_local::ollama::{DEFAULT_PORT, HOST_VAR, launchable};
     }
     /// The Lemonade copies.
     pub mod lemonade {
-        pub use crate::local::lemonade::{
+        pub use ferrohost_adapter_local::lemonade::{
             DEFAULT_HOST, DEFAULT_PORT, HOST_VARS, PORT_VARS, launchable,
         };
     }
@@ -105,7 +105,7 @@ pub fn default_catalog_registry() -> CatalogRegistry {
     registry.register(Arc::new(claude::ClaudeHostAdapter::new()));
     registry.register(Arc::new(codex_catalog::CodexCatalogAdapter));
     registry.register(Arc::new(grok::GrokCatalogAdapter::default()));
-    registry.register(Arc::new(local::LocalCatalogAdapter));
+    registry.register(Arc::new(local::LocalCatalogAdapter::default()));
     registry.register(Arc::new(muse_catalog::MuseCatalogAdapter));
     registry
 }

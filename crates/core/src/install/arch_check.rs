@@ -24,6 +24,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_vendor_adapters",
     "ferrohost_adapter_antigravity",
     "ferrohost_adapter_grok",
+    "ferrohost_adapter_local",
     "ferrohost_adapter_muse",
     "ferrohost_adapter_support",
     "ferrohost_contracts",

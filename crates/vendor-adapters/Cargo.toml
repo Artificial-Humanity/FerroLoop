@@ -10,6 +10,7 @@ base64.workspace = true
 chrono.workspace = true
 ferrohost-adapter-antigravity = { path = "../../submodules/FerroHost/adapters/antigravity" }
 ferrohost-adapter-grok = { path = "../../submodules/FerroHost/adapters/grok" }
+ferrohost-adapter-local = { path = "../../submodules/FerroHost/adapters/local" }
 ferrohost-adapter-muse = { path = "../../submodules/FerroHost/adapters/muse" }
 ferrohost-adapter-support = { path = "../../submodules/FerroHost/adapters/support" }
 fl-core = { path = "../core" }
@@ -20,8 +21,6 @@ serde.workspace = true
 serde_json.workspace = true
 socket2 = "0.6"
 toml.workspace = true
-ureq.workspace = true
 
 [dev-dependencies]
-flate2 = "1.1"
 tempfile.workspace = true
