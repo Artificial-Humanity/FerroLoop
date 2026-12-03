@@ -2,13 +2,14 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_connect_rpc::transport as agy_connect;
 use ferrohost_antigravity_route_evidence::{
     VENDOR_ID as AGY_VENDOR_ID, host_fallback_persona_hint, host_fallback_transcript_path,
 };
@@ -1806,92 +1807,6 @@ fn revert_to_cascade_step_body(conversation_id: &str, plan_model: &str) -> Strin
     .to_string()
 }
 
-/// Longest accepted response status, header or chunk-size line.
-const MAX_AGY_HEADER_LINE_BYTES: u64 = 8 * 1024;
-/// Longest accepted response header section, status line included.
-const MAX_AGY_HEADER_SECTION_BYTES: usize = 64 * 1024;
-
-/// A [`TcpStream`] reader that fails with `TimedOut` once `deadline` has passed and never
-/// waits on one read for longer than the time left. `timeout` caps a single read.
-struct DeadlineReader {
-    inner: TcpStream,
-    deadline: Instant,
-    timeout: Duration,
-    expired: std::cell::Cell<bool>,
-}
-
-impl Read for DeadlineReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            self.expired.set(true);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "antigravity response deadline exceeded",
-            ));
-        }
-        self.inner.set_read_timeout(Some(self.timeout.min(left)))?;
-        let result = self.inner.read(buf);
-        if result.is_err() && Instant::now() >= self.deadline {
-            self.expired.set(true);
-        }
-        result
-    }
-}
-
-/// Read one line of at most [`MAX_AGY_HEADER_LINE_BYTES`] into `line`. A longer line is an error.
-fn read_bounded_agy_line<R: BufRead>(reader: &mut R, line: &mut String) -> std::io::Result<usize> {
-    let read = (&mut *reader)
-        .take(MAX_AGY_HEADER_LINE_BYTES)
-        .read_line(line)?;
-    if read as u64 >= MAX_AGY_HEADER_LINE_BYTES && !line.ends_with('\n') {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "antigravity response line is too long",
-        ));
-    }
-    Ok(read)
-}
-
-fn read_agy_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        match read_bounded_agy_line(reader, &mut size_line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let hex = size_line.trim().split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
-            break;
-        };
-        if chunk_len == 0 {
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
-            break;
-        }
-        let remaining = max_bytes.saturating_sub(out.len());
-        let to_read = chunk_len.min(remaining);
-        if to_read == 0 {
-            break;
-        }
-        let start = out.len();
-        out.resize(start + to_read, 0);
-        if reader.read_exact(&mut out[start..]).is_err() {
-            out.truncate(start);
-            break;
-        }
-        if chunk_len > to_read {
-            break;
-        }
-        let mut crlf = [0u8; 2];
-        if reader.read_exact(&mut crlf).is_err() {
-            break;
-        }
-    }
-    out
-}
-
 fn post_agy_connect_rpc(
     port: u16,
     csrf: &str,
@@ -1902,15 +1817,10 @@ fn post_agy_connect_rpc(
     post_agy_connect_rpc_limited(port, csrf, procedure, body, timeout, MAX_AGY_RPC_BODY_BYTES)
 }
 
-/// How many times `timeout` the whole call may take. `timeout` itself bounds one connect,
-/// read or write, so a peer that sends a byte per read would otherwise hold the caller.
-const AGY_RPC_DEADLINE_FACTOR: u32 = 4;
-
 /// POST a JSON body to the Antigravity language server on `127.0.0.1:port` and return
-/// `(status code, status line, body)`. `timeout` bounds the connect and each read or write,
-/// and the whole call must finish within [`AGY_RPC_DEADLINE_FACTOR`] times `timeout`. A
-/// status or header line over 8 KiB, or a header section over 64 KiB, is an error.
-/// The response body is cut off at `max_body_bytes`.
+/// `(status code, status line, body)`. `timeout` bounds the connect and each read or write.
+/// Response reads use an overall deadline four times `timeout`. A status or header line over
+/// 8 KiB, or a header section over 64 KiB, is an error. The body is cut off at `max_body_bytes`.
 pub fn post_agy_connect_rpc_limited(
     port: u16,
     csrf: &str,
@@ -1919,18 +1829,28 @@ pub fn post_agy_connect_rpc_limited(
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<(u16, String, String), String> {
-    post_agy_connect_rpc_with_deadline(
+    agy_connect::post_loopback(
         port,
         csrf,
         procedure,
         body,
-        timeout,
-        max_body_bytes,
-        timeout.saturating_mul(AGY_RPC_DEADLINE_FACTOR),
+        agy_connect::Limits::new(timeout, max_body_bytes),
+        check_agy_rpc_target,
     )
 }
 
-/// [`post_agy_connect_rpc_limited`] with an explicit overall time limit `overall`.
+// Preserve Wire's fixture isolation at the pre-connect boundary.
+#[cfg(feature = "wire-test-isolation")]
+fn check_agy_rpc_target(target: &SocketAddr) -> std::io::Result<()> {
+    crate::test_isolation::ensure_tcp(target)
+}
+
+#[cfg(not(feature = "wire-test-isolation"))]
+fn check_agy_rpc_target(_: &SocketAddr) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
 fn post_agy_connect_rpc_with_deadline(
     port: u16,
     csrf: &str,
@@ -1940,122 +1860,18 @@ fn post_agy_connect_rpc_with_deadline(
     max_body_bytes: usize,
     overall: Duration,
 ) -> Result<(u16, String, String), String> {
-    let deadline = Instant::now() + overall;
-    let host = format!("127.0.0.1:{port}");
-    // `procedure` and `csrf` are written into the request line and a header: a CR, LF or space
-    // would end that field and let the caller add headers or a second request.
-    for (what, value) in [("procedure", procedure), ("csrf token", csrf)] {
-        if value.bytes().any(|b| b.is_ascii_control() || b == b' ') {
-            return Err(format!(
-                "antigravity revert {what} is not a single header-safe token"
-            ));
-        }
-    }
-    let request = format!(
-        "POST {procedure} HTTP/1.1\r\n\
-         Host: {host}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\
-         x-codeium-csrf-token: {csrf}\r\n\
-         \r\n\
-         {body}",
-        body.len()
-    );
-    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    #[cfg(feature = "wire-test-isolation")]
-    crate::test_isolation::ensure_tcp(&target).map_err(|e| e.to_string())?;
-    let mut stream = TcpStream::connect_timeout(&target, timeout)
-        .map_err(|err| format!("antigravity revert connect to {host} failed: {err}"))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|err| format!("antigravity revert read timeout failed: {err}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|err| format!("antigravity revert write timeout failed: {err}"))?;
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|err| format!("antigravity revert write to {host} failed: {err}"))?;
-    let mut reader = std::io::BufReader::new(DeadlineReader {
-        inner: stream,
-        deadline,
-        timeout,
-        expired: std::cell::Cell::new(false),
-    });
-    let mut status = String::new();
-    read_bounded_agy_line(&mut reader, &mut status)
-        .map_err(|err| format!("antigravity revert read from {host} failed: {err}"))?;
-    // A server that closes without answering is not an HTTP "status 0".
-    if status
-        .split_whitespace()
-        .nth(1)
-        .and_then(|raw| raw.parse::<u16>().ok())
-        .is_none()
-    {
-        return Err(format!(
-            "antigravity revert read from {host} returned no valid HTTP status line"
-        ));
-    }
-    let mut header_bytes = status.len();
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    loop {
-        let mut line = String::new();
-        match read_bounded_agy_line(&mut reader, &mut line) {
-            Ok(0) => break,
-            Ok(read) => {
-                header_bytes += read;
-                if header_bytes > MAX_AGY_HEADER_SECTION_BYTES {
-                    return Err(format!(
-                        "antigravity revert response headers from {host} are too long"
-                    ));
-                }
-                if line == "\r\n" || line == "\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    let name = name.trim();
-                    let value = value.trim();
-                    if name.eq_ignore_ascii_case("content-length") {
-                        content_length = value.parse::<usize>().ok();
-                    } else if name.eq_ignore_ascii_case("transfer-encoding")
-                        && value.to_ascii_lowercase().contains("chunked")
-                    {
-                        is_chunked = true;
-                    }
-                }
-            }
-            Err(err) if reader.get_ref().expired.get() => {
-                return Err(format!("antigravity revert read from {host} failed: {err}"));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                return Err(format!("antigravity revert read from {host} failed: {err}"));
-            }
-            Err(_) => break,
-        }
-    }
-    let resp_bytes = if is_chunked {
-        read_agy_chunked_body(&mut reader, max_body_bytes)
-    } else {
-        let max_body = content_length.unwrap_or(max_body_bytes).min(max_body_bytes);
-        let mut buf = Vec::new();
-        if max_body > 0 {
-            let _ = (&mut reader).take(max_body as u64).read_to_end(&mut buf);
-        }
-        buf
-    };
-    if reader.get_ref().expired.get() {
-        return Err(format!(
-            "antigravity revert read from {host} exceeded its {overall:?} deadline"
-        ));
-    }
-    let resp_body = String::from_utf8_lossy(&resp_bytes).into_owned();
-    let code = status
-        .split_whitespace()
-        .nth(1)
-        .and_then(|raw| raw.parse::<u16>().ok())
-        .unwrap_or(0);
-    Ok((code, status.trim().to_string(), resp_body))
+    agy_connect::post_loopback(
+        port,
+        csrf,
+        procedure,
+        body,
+        agy_connect::Limits {
+            timeout,
+            overall_timeout: overall,
+            max_body_bytes,
+        },
+        check_agy_rpc_target,
+    )
 }
 
 fn fetch_agy_default_plan_model(port: u16, csrf: &str) -> Option<String> {
@@ -8704,6 +8520,7 @@ mod tests {
     use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
     use fl_core::mem::MemStore;
     use std::io::BufRead;
+    use std::net::{Ipv4Addr, TcpStream};
     use std::os::unix::net::UnixListener;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -12919,18 +12736,28 @@ mod tests {
     fn tcp_registration_is_revoked_while_listener_still_reserves_port() {
         assert!(crate::test_isolation::is_enabled());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
         assert!(crate::test_isolation::ensure_tcp(&address).is_ok());
         drop(fixture);
+        let expected = crate::test_isolation::ensure_tcp(&address).unwrap_err();
+        assert_eq!(expected.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(
-            crate::test_isolation::ensure_tcp(&address)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
+            post_agy_connect_rpc_limited(
+                address.port(),
+                "csrf",
+                "/p",
+                "{}",
+                Duration::from_millis(100),
+                1024,
+            ),
+            Err(expected.to_string())
         );
-        // Keep the listener alive through the assertion so no other test can reuse its port.
-        drop(listener);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

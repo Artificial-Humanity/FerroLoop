@@ -104,7 +104,7 @@ pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
 const ANTIGRAVITY_CONNECT_RPC_COMPONENT: &str = "ferrohost_antigravity_connect_rpc";
 const ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_model_evidence";
 
-/// Workspace Cargo package name of the Antigravity language-server request leaf.
+/// Workspace package for Antigravity language-server requests and loopback transport.
 pub const ANTIGRAVITY_CONNECT_RPC_PACKAGE: &str = "ferrohost-antigravity-connect-rpc";
 
 /// Workspace package for native Antigravity model ID and observation decoding.
@@ -370,6 +370,7 @@ pub(crate) fn check_config_and_evidence_isolation(
                     | "tempfile"
             ),
             _ if HUB_ONLY_EVIDENCE_PACKAGES.contains(&to) => from == "fl-hub",
+            _ if to == ANTIGRAVITY_CONNECT_RPC_PACKAGE => matches!(from, "fl-hub" | "fl-wire"),
             _ if to == CODEX_APP_SERVER_CLIENT_PACKAGE => from == "fl-wire",
             _ if to == CODEX_APP_SERVER_PROTOCOL_PACKAGE => {
                 matches!(
@@ -409,6 +410,10 @@ pub(crate) fn check_config_and_evidence_isolation(
             .is_some_and(|p| HUB_ONLY_EVIDENCE_PACKAGES.contains(&p))
         {
             Some(&["fl_hub"])
+        } else if component.id == ANTIGRAVITY_CONNECT_RPC_COMPONENT
+            || package == Some(ANTIGRAVITY_CONNECT_RPC_PACKAGE)
+        {
+            Some(&["fl_hub", "fl_wire"])
         } else if component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
             || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE)
         {
@@ -439,8 +444,7 @@ pub(crate) fn check_config_and_evidence_isolation(
         if permitted_incoming.is_some()
             || matches!(
                 component.id.as_str(),
-                ANTIGRAVITY_CONNECT_RPC_COMPONENT
-                    | ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT
+                ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT
                     | CODEX_CONFIG_SYNTAX_COMPONENT
                     | LEMONADE_MODEL_EVIDENCE_COMPONENT
                     | MUSE_MODEL_EVIDENCE_COMPONENT
@@ -448,8 +452,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             )
             || ROUTE_EVIDENCE_COMPONENTS.contains(&component.id.as_str())
             || package.is_some_and(|package| {
-                package == ANTIGRAVITY_CONNECT_RPC_PACKAGE
-                    || package == ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+                package == ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
                     || package == CODEX_CONFIG_SYNTAX_PACKAGE
                     || package == MUSE_MODEL_EVIDENCE_PACKAGE
                     || ROUTE_EVIDENCE_PACKAGES.contains(&package)
