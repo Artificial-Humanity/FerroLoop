@@ -439,6 +439,7 @@ version = "0.1.0"
 dependencies = [
  "ferrohost-adapter-support",
  "ferrohost-contracts",
+ "ferrohost-lemonade-model-evidence",
  "ferrohost-lemonade-terminal",
  "serde_json",
 ]
@@ -469,8 +470,8 @@ version = "0.1.0"
 dependencies = [
  "ferrohost-adapter-support",
  "ferrohost-contracts",
+ "ferrohost-ollama-model-evidence",
  "ferrohost-ollama-terminal",
- "serde_json",
 ]
 
 [[package]]
@@ -579,6 +580,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-lemonade-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ferrohost-lemonade-terminal"
 version = "0.1.0"
 dependencies = [
@@ -604,6 +612,13 @@ name = "ferrohost-muse-terminal"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-ollama-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -789,6 +804,8 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "ferrohost-codex-config-syntax",
+ "ferrohost-lemonade-model-evidence",
+ "ferrohost-ollama-model-evidence",
  "fl-core",
  "fl-exec",
  "fl-gate",

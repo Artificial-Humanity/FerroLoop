@@ -36,11 +36,13 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_adapter_grok",
     GROK_TERMINAL_COMPONENT,
     "ferrohost_adapter_lemonade",
+    "ferrohost_lemonade_model_evidence",
     LEMONADE_TERMINAL_COMPONENT,
     "ferrohost_adapter_local",
     "ferrohost_adapter_muse",
     MUSE_TERMINAL_COMPONENT,
     "ferrohost_adapter_ollama",
+    "ferrohost_ollama_model_evidence",
     OLLAMA_TERMINAL_COMPONENT,
     "ferrohost_adapter_support",
     "ferrohost_antigravity_mcp_target",
@@ -154,8 +156,14 @@ pub fn check_permission_syntax_isolation(
     problems
 }
 
-/// Keep Codex configuration and trust syntax independent of workspace crates.
-pub(crate) fn check_codex_config_syntax_isolation(
+/// Cargo packages that only interpret native local model-list JSON.
+pub const LOCAL_MODEL_EVIDENCE_PACKAGES: &[&str] = &[
+    "ferrohost-lemonade-model-evidence",
+    "ferrohost-ollama-model-evidence",
+];
+
+/// Keep Codex configuration syntax and local model-list evidence independent of workspace crates.
+pub(crate) fn check_config_and_model_evidence_isolation(
     package_deps: &[PackageDep],
     model: &ArchitectureModel,
 ) -> Vec<String> {
@@ -163,7 +171,14 @@ pub(crate) fn check_codex_config_syntax_isolation(
     for dep in package_deps {
         let from = dep.from_package.trim();
         let to = dep.to_package.trim();
-        if from == CODEX_CONFIG_SYNTAX_PACKAGE && to != from && to != "toml" {
+        let allowed = if from == CODEX_CONFIG_SYNTAX_PACKAGE {
+            "toml"
+        } else if LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&from) {
+            "serde_json"
+        } else {
+            continue;
+        };
+        if to != from && to != allowed {
             problems.insert(format!(
                 "package `{from}` must not depend on `{to}` (in `{}`)",
                 dep.manifest_path
@@ -171,7 +186,15 @@ pub(crate) fn check_codex_config_syntax_isolation(
         }
     }
     for component in &model.components {
-        if component.package.as_deref().map(str::trim) == Some(CODEX_CONFIG_SYNTAX_PACKAGE) {
+        if component
+            .package
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|package| {
+                package == CODEX_CONFIG_SYNTAX_PACKAGE
+                    || LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package)
+            })
+        {
             for edge in model.edges.iter().filter(|edge| edge.from == component.id) {
                 problems.insert(format!(
                     "component `{}` must not depend on `{}`",

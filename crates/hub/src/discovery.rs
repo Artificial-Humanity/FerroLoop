@@ -6607,7 +6607,8 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
         let mut recorded_any = false;
         let strict_leaf = fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
             || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE
-            || fl_core::install::MCP_TARGET_PACKAGES.contains(&pkg_name);
+            || fl_core::install::MCP_TARGET_PACKAGES.contains(&pkg_name)
+            || fl_core::install::LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&pkg_name.trim());
         let inherited_deps = std::cell::OnceCell::new();
         for deps_table in manifest_dependency_tables(&parsed, strict_leaf) {
             for (dep_key, dep_val) in deps_table {
@@ -7657,6 +7658,92 @@ mod tests {
             }
         }
         assert_eq!(forbidden(&model), expected);
+    }
+
+    #[test]
+    fn local_model_evidence_isolation_is_serde_json_only_in_nested_workspaces() {
+        let tmp = arch_scan_fixture(
+            "exclude = [\"submodules/FerroHost\"]\n\
+             [workspace.metadata.ferroloop.architecture]\n\
+             include = [\"submodules/FerroHost\"]\n\
+             [workspace.dependencies]\nserde_json = \"1\"\n",
+        );
+        let nested = tmp.path().join("submodules/FerroHost");
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
+                .unwrap();
+        let forbidden = |model: &ArchitectureModel| -> BTreeSet<_> {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect()
+        };
+        let workspace = "[workspace]\nmembers = [\"lemonade\", \"ollama\"]\n\
+                         [workspace.dependencies]\njson = { package = \"serde_json\", version = \"1\" }\n";
+        fs::create_dir_all(&nested).unwrap();
+        let workspace_manifest = nested.join("Cargo.toml");
+        let allowed = format!("{workspace}serde_json = \"1\"\n");
+        let disguised = format!(
+            "{workspace}serde_json = {{ package = \"ferrohost-adapter-local\", version = \"1\" }}\n"
+        );
+
+        let mut expected_packages = BTreeSet::new();
+        let mut expected_components = BTreeSet::new();
+        for (engine, package_name) in [
+            ("lemonade", "ferrohost-lemonade-model-evidence"),
+            ("ollama", "  ferrohost-ollama-model-evidence  "),
+        ] {
+            let package = package_name.trim();
+            fs::create_dir(nested.join(engine)).unwrap();
+            fs::write(
+                nested.join(engine).join("Cargo.toml"),
+                format!(
+                    "[package]\nname = {package_name:?}\nversion = \"0.1.0\"\n\
+                     [dependencies]\njson.workspace = true\n\
+                     [target.'cfg(windows)'.dev-dependencies]\nserde_json.workspace = true\n"
+                ),
+            )
+            .unwrap();
+            expected_packages.insert(format!(
+                "package `{package}` must not depend on `ferrohost-adapter-local` \
+                 (in `submodules/FerroHost/{engine}/Cargo.toml`)"
+            ));
+
+            let component = model
+                .components
+                .iter_mut()
+                .find(|component| component.package.as_deref() == Some(package))
+                .unwrap();
+            component.package = Some(format!(" {package} "));
+            expected_components.insert(format!(
+                "component `{}` must not depend on `fl_core`",
+                component.id
+            ));
+        }
+        fs::write(&workspace_manifest, &allowed).unwrap();
+        assert!(forbidden(&model).is_empty());
+        fs::write(&workspace_manifest, &disguised).unwrap();
+        assert_eq!(forbidden(&model), expected_packages);
+
+        for component in model.components.iter().filter(|component| {
+            component.package.as_deref().is_some_and(|package| {
+                fl_core::install::LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package.trim())
+            })
+        }) {
+            model.edges.push(fl_core::ArchEdge {
+                from: component.id.clone(),
+                to: "fl_core".into(),
+                label: "forbidden model edge".into(),
+            });
+        }
+        fs::write(&workspace_manifest, &allowed).unwrap();
+        assert_eq!(forbidden(&model), expected_components);
     }
 
     #[test]

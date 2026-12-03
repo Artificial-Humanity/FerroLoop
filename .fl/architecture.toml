@@ -276,6 +276,14 @@ paths = [
 ]
 
 [[components]]
+id = "ferrohost_lemonade_model_evidence"
+title = "FerroHost Lemonade Model Evidence"
+kind = "crate"
+description = "Native model-list field selection and loopback probe defaults"
+package = "ferrohost-lemonade-model-evidence"
+paths = ["submodules/FerroHost/adapters/lemonade/model-evidence/**"]
+
+[[components]]
 id = "ferrohost_lemonade_terminal"
 title = "FerroHost Lemonade Terminal"
 kind = "crate"
@@ -337,6 +345,14 @@ paths = [
     "submodules/FerroHost/adapters/ollama/Cargo.toml",
     "submodules/FerroHost/adapters/ollama/src/**",
 ]
+
+[[components]]
+id = "ferrohost_ollama_model_evidence"
+title = "FerroHost Ollama Model Evidence"
+kind = "crate"
+description = "Native model-list field selection and loopback probe defaults"
+package = "ferrohost-ollama-model-evidence"
+paths = ["submodules/FerroHost/adapters/ollama/model-evidence/**"]
 
 [[components]]
 id = "ferrohost_ollama_terminal"
@@ -441,6 +457,16 @@ label = "inspects and reviews GitHub pull requests"
 from = "fl_hub"
 to = "fl_wire"
 label = "discovers agent routes and dispatches FerroWire messages"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_lemonade_model_evidence"
+label = "uses native model-list evidence for the loopback runtime matrix"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_ollama_model_evidence"
+label = "uses native model-list evidence for the loopback runtime matrix"
 
 [[edges]]
 from = "fl_cli"
@@ -724,6 +750,11 @@ label = "reads Lemonade endpoint settings and parses model lists"
 
 [[edges]]
 from = "ferrohost_adapter_lemonade"
+to = "ferrohost_lemonade_model_evidence"
+label = "selects native model-list rows and IDs for the installed catalog"
+
+[[edges]]
+from = "ferrohost_adapter_lemonade"
 to = "ferrohost_lemonade_terminal"
 label = "shares model validation and re-exports native Lemonade launch"
 
@@ -746,6 +777,11 @@ label = "reuses endpoint and model-list parsing primitives"
 from = "ferrohost_adapter_local"
 to = "ferrohost_adapter_ollama"
 label = "reads Ollama endpoint settings and parses model lists"
+
+[[edges]]
+from = "ferrohost_adapter_ollama"
+to = "ferrohost_ollama_model_evidence"
+label = "selects native model-list rows and IDs for the installed catalog"
 
 [[edges]]
 from = "ferrohost_adapter_ollama"

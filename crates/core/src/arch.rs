@@ -357,7 +357,7 @@ pub fn check_architecture_conformance(
     violations.extend(
         crate::install::check_permission_syntax_isolation(package_deps, model)
             .into_iter()
-            .chain(crate::install::check_codex_config_syntax_isolation(
+            .chain(crate::install::check_config_and_model_evidence_isolation(
                 package_deps,
                 model,
             ))
