@@ -7404,17 +7404,29 @@ mod tests {
             let keys = ["input", "arguments", "args", "command"];
             let names = ["Fiona", "Feira", "Kayla", "Jarvis"];
             for (position, name) in names.into_iter().enumerate() {
+                let expected = name.to_ascii_lowercase();
                 let mut payload = json!({"type": kind});
                 for (key, candidate) in keys.into_iter().zip(names).skip(position) {
                     payload[key] =
                         json!([false, {"nested": [null, format!("fl wire register {candidate}")]}]);
                 }
                 assert_eq!(
-                    scan(&[response(payload)], 50).as_deref(),
-                    Some(name.to_ascii_lowercase().as_str()),
+                    scan(&[response(payload.clone())], 50).as_deref(),
+                    Some(expected.as_str()),
                     "{kind} registration from {}",
                     keys[position]
                 );
+                if position > 0 {
+                    for key in &keys[..position] {
+                        payload[*key] = json!([false, {"nested": [null, "pwd"]}]);
+                    }
+                    assert_eq!(
+                        scan(&[response(payload)], 50).as_deref(),
+                        Some(expected.as_str()),
+                        "{kind} registration from {} after non-registration fields",
+                        keys[position]
+                    );
+                }
             }
         }
 

@@ -7030,6 +7030,7 @@ not json
 {"type":"response_item","payload":{"type":"function_call_output","output":"function result"}}
 {"type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"thinking","text":"discard thinking"},{"type":"tool_use","name":"discard call"},{"type":"tool_result","content":[{"type":"text","text":"nested result"}]},"tail"]}}
 {"type":"response_item","payload":{"type":"custom_tool_call_output","output":{}}}
+{"type":"response_item","role":"user","content":"ignore tool output without output","payload":{"type":"function_call_output"}}
 {"type":"response_item","payload":{"type":"message","role":"developer","content":"instruction"}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /project"}]}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":"<user_shell_command>output</user_shell_command>"}}
