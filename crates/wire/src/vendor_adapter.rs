@@ -45,6 +45,7 @@ use ferrohost_contracts::TerminalPromptRoute;
 use ferrohost_grok_route_evidence::GrokTerminalPromptRoute;
 use ferrohost_grok_terminal::GrokTerminalAdapter;
 use ferrohost_lemonade_terminal::LemonadeTerminalAdapter;
+use ferrohost_muse_route_evidence::MuseTerminalPromptRoute;
 use ferrohost_muse_terminal::MuseTerminalAdapter;
 use ferrohost_ollama_terminal::OllamaTerminalAdapter;
 use fl_core::VendorAdapterError;
@@ -1243,13 +1244,16 @@ impl Default for HostVendorAdapterRegistry {
         for adapter in builtins {
             map.insert(adapter.vendor_id().to_string(), adapter);
         }
-        let prompt_route: Arc<dyn TerminalPromptRoute> = Arc::new(GrokTerminalPromptRoute);
+        let terminal_prompt_routes: [Arc<dyn TerminalPromptRoute>; 2] = [
+            Arc::new(GrokTerminalPromptRoute),
+            Arc::new(MuseTerminalPromptRoute),
+        ];
         Self {
             adapters: map,
-            terminal_prompt_routes: BTreeMap::from([(
-                prompt_route.vendor_id().into(),
-                prompt_route,
-            )]),
+            terminal_prompt_routes: terminal_prompt_routes
+                .into_iter()
+                .map(|adapter| (adapter.vendor_id().to_owned(), adapter))
+                .collect(),
         }
     }
 }

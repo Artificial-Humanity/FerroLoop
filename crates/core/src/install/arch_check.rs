@@ -136,6 +136,7 @@ pub const ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE: &str =
 const CLAUDE_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-claude-route-evidence";
 const CODEX_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-codex-route-evidence";
 const GROK_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-grok-route-evidence";
+const MUSE_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-muse-route-evidence";
 
 /// Workspace Cargo package names of the native route evidence leaves.
 pub const ROUTE_EVIDENCE_PACKAGES: &[&str] = &[
@@ -143,7 +144,7 @@ pub const ROUTE_EVIDENCE_PACKAGES: &[&str] = &[
     CLAUDE_ROUTE_EVIDENCE_PACKAGE,
     CODEX_ROUTE_EVIDENCE_PACKAGE,
     GROK_ROUTE_EVIDENCE_PACKAGE,
-    "ferrohost-muse-route-evidence",
+    MUSE_ROUTE_EVIDENCE_PACKAGE,
 ];
 
 const CLAUDE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_claude_model_evidence";
@@ -349,8 +350,8 @@ pub(crate) fn check_config_and_evidence_isolation(
             | MUSE_MODEL_EVIDENCE_PACKAGE
             | MUSE_QUOTA_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
-            GROK_ROUTE_EVIDENCE_PACKAGE => {
-                matches!(to, "" | "ferrohost-contracts" | "serde" | "serde_json")
+            GROK_ROUTE_EVIDENCE_PACKAGE | MUSE_ROUTE_EVIDENCE_PACKAGE => {
+                matches!(to, "" | CONTRACTS_PACKAGE | "serde" | "serde_json")
             }
             GROK_MODEL_EVIDENCE_PACKAGE => matches!(to, "" | "serde_json" | "toml"),
             CLAUDE_QUOTA_EVIDENCE_PACKAGE
@@ -457,12 +458,17 @@ pub(crate) fn check_config_and_evidence_isolation(
         {
             let permits_protocol = component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
                 || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE);
-            let permits_contracts = component.id == GROK_ROUTE_EVIDENCE_COMPONENT
-                || package == Some(GROK_ROUTE_EVIDENCE_PACKAGE);
+            let permits_contracts = matches!(
+                component.id.as_str(),
+                GROK_ROUTE_EVIDENCE_COMPONENT | MUSE_ROUTE_EVIDENCE_COMPONENT
+            ) || matches!(
+                package,
+                Some(GROK_ROUTE_EVIDENCE_PACKAGE | MUSE_ROUTE_EVIDENCE_PACKAGE)
+            );
             for edge in model.edges.iter().filter(|edge| {
                 edge.from == component.id
                     && !(permits_protocol && edge.to == CODEX_APP_SERVER_PROTOCOL_COMPONENT)
-                    && !(permits_contracts && edge.to == "ferrohost_contracts")
+                    && !(permits_contracts && edge.to == CONTRACTS_COMPONENT)
             }) {
                 problems.insert(format!(
                     "component `{}` must not depend on `{}`",
@@ -1257,6 +1263,34 @@ mod tests {
                 "package `ferrohost-contracts` must not depend on `fl-core` (in `ferrohost/contracts/Cargo.toml`)".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn native_prompt_evidence_leaves_only_reach_contracts_and_serde() {
+        for (package, component) in [
+            (GROK_ROUTE_EVIDENCE_PACKAGE, GROK_ROUTE_EVIDENCE_COMPONENT),
+            (MUSE_ROUTE_EVIDENCE_PACKAGE, MUSE_ROUTE_EVIDENCE_COMPONENT),
+        ] {
+            let dep = |to: &str| PackageDep {
+                from_package: package.into(),
+                to_package: to.into(),
+                manifest_path: "Cargo.toml".into(),
+            };
+            let mut model = good_model();
+            model.edges.push(edge(component, CONTRACTS_COMPONENT));
+            let mut deps = [CONTRACTS_PACKAGE, "serde", "serde_json"].map(dep).to_vec();
+            assert!(check_config_and_evidence_isolation(&deps, &model).is_empty());
+
+            deps.push(dep("fl-wire"));
+            model.edges.push(edge(component, "fl_wire"));
+            assert_eq!(
+                check_config_and_evidence_isolation(&deps, &model),
+                [
+                    format!("component `{component}` must not depend on `fl_wire`"),
+                    format!("package `{package}` must not depend on `fl-wire` (in `Cargo.toml`)"),
+                ]
+            );
+        }
     }
 
     #[test]

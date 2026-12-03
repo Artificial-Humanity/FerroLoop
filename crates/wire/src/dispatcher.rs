@@ -17,8 +17,8 @@ use ferrohost_claude_route_evidence::{
 };
 use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
 use ferrohost_contracts::{
-    HeadlessWireDialect, RouteEnvelope, TerminalPromptFallback, TerminalPromptMode,
-    is_horizontal_rule_line,
+    HeadlessWireDialect, RouteEnvelope, TerminalPromptFallback, TerminalPromptHeadlessOutput,
+    TerminalPromptMode, TerminalPromptSubmission, is_horizontal_rule_line,
 };
 use sha2::{Digest, Sha256};
 
@@ -196,23 +196,7 @@ pub fn dispatch_to_route_for_recipient_with_status(
             let formatted = format_push_message(msg);
             dispatch_codex_wire_message(thread_id, cwd.as_ref(), &formatted)
         }
-        VendorRoute::Muse {
-            session_id,
-            cwd,
-            tmux_target,
-            tmux_pane,
-        } => {
-            let formatted = format_push_message(msg);
-            deliver_to_muse_route(
-                session_id,
-                cwd.as_ref(),
-                tmux_target.as_deref(),
-                tmux_pane.as_deref(),
-                &formatted,
-            )
-            .map(|()| DeliveryStatus::Acked)
-        }
-        VendorRoute::Grok { .. } => deliver_legacy_terminal_prompt(
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => deliver_legacy_terminal_prompt(
             route,
             TerminalPromptMode::Prompt,
             &format_push_message(msg),
@@ -956,15 +940,15 @@ fn cli_timeout(kind: CliKind) -> Duration {
 /// `FERROGATE_*`, `GITHUB_*`, `GH_*`, proxy, `AWS_*` or `SSH_AUTH_SOCK`), then `extra`. The wire
 /// crate has no adapter config, so there is no `env_pass` here: an operator who needs a proxy
 /// for these fallbacks has to wait for the hub to load `[adapters.*].env_pass` into the wire
-/// dispatcher. Every headless vendor launch goes through this function; set no variable on
-/// `cmd` before calling (it is cleared) and pass it as `extra` instead.
+/// dispatcher. This function and `run_vendor_cli_captured` rebuild the environment, so pass
+/// native settings via `extra`.
 fn run_vendor_cli(
     cmd: &mut Command,
-    vendor: AdapterKind,
+    vendor: Option<AdapterKind>,
     extra: &[(OsString, OsString)],
     kind: CliKind,
 ) -> std::io::Result<std::process::ExitStatus> {
-    cmd.env_clear().envs(vendor_child_env(vendor, extra));
+    cmd.env_clear().envs(wire_cli_environment(vendor, extra));
     run_status_with_timeout(cmd, cli_timeout(kind))
 }
 
@@ -977,17 +961,23 @@ fn run_vendor_cli_captured(
     extra: &[(OsString, OsString)],
     kind: CliKind,
 ) -> std::io::Result<CapturedRun> {
-    let env = match vendor {
-        Some(vendor) => vendor_child_env(vendor, extra),
-        None => fl_core::child_env::helper_env_from(std::env::vars_os(), &[], extra),
-    };
-    cmd.env_clear().envs(env);
+    cmd.env_clear().envs(wire_cli_environment(vendor, extra));
     if vendor == Some(AdapterKind::Antigravity) {
         cmd.env_remove("ANTIGRAVITY_PROJECT_ID")
             .env_remove("ANTIGRAVITY_TRAJECTORY_ID")
             .env_remove("ANTIGRAVITY_SOURCE_METADATA");
     }
     run_captured_with_timeout(cmd, cli_timeout(kind))
+}
+
+fn wire_cli_environment(
+    vendor: Option<AdapterKind>,
+    extra: &[(OsString, OsString)],
+) -> Vec<(OsString, OsString)> {
+    match vendor {
+        Some(vendor) => vendor_child_env(vendor, extra),
+        None => fl_core::child_env::helper_env_from(std::env::vars_os(), &[], extra),
+    }
 }
 
 /// The scrubbed environment of a `vendor` child, read from this process's environment.
@@ -1297,86 +1287,20 @@ fn run_codex_queue(
     }
 }
 
-/// Deliver a human operator chat prompt from FerroDeck directly to a live vendor session
-/// without creating a FerroWire `WireMessage` or inbox entry.
-fn deliver_to_muse_route(
-    session_id: &str,
-    cwd: Option<&PathBuf>,
-    tmux_target: Option<&str>,
-    tmux_pane: Option<&str>,
-    text: &str,
-) -> Result<(), String> {
-    let use_tmux = std::env::var_os("FL_WIRE_TMUX_BIN").is_some()
-        || std::env::var_os("FL_WIRE_MUSE_BIN").is_none();
-    if use_tmux {
-        let mut candidates = Vec::new();
-        if let Some(t) = tmux_target.map(str::trim).filter(|s| !s.is_empty()) {
-            candidates.push(t.to_string());
-        }
-        if let Some(p) = tmux_pane.map(str::trim).filter(|s| !s.is_empty())
-            && !candidates.iter().any(|c| c == p)
-        {
-            candidates.push(p.to_string());
-        }
-        for target in &candidates {
-            if tmux_target_alive(target) {
-                return deliver_via_tmux_paste_with_session(
-                    target,
-                    text,
-                    false,
-                    Some(session_id).filter(|s| !s.trim().is_empty()),
-                    true,
-                );
-            }
-        }
-    }
-
-    // A route made from a live tmux window has no session id until Muse writes a transcript.
-    // `muse exec --session-id ""` would start a stray session, so refuse it.
-    if session_id.trim().is_empty() {
-        return Err(
-            "muse route has no session id yet and its tmux window is not live, so the prompt \
-             cannot be delivered"
-                .to_string(),
-        );
-    }
-    let bin = std::env::var_os("FL_WIRE_MUSE_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("muse"));
-    run_muse_exec(&bin, session_id, cwd, text)
-}
-
-/// The non-tmux fallback: `muse exec` runs the whole turn, so it gets the headless ceiling.
-fn run_muse_exec(
-    bin: &Path,
-    session_id: &str,
-    cwd: Option<&PathBuf>,
-    text: &str,
-) -> Result<(), String> {
-    #[cfg(feature = "wire-test-isolation")]
-    crate::test_isolation::ensure_executable(bin).map_err(|err| err.to_string())?;
-    let mut cmd = Command::new(bin);
-    cmd.args(["exec", "--session-id", session_id, "--json", text])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if let Some(dir) = cwd
-        && dir.exists()
-    {
-        cmd.current_dir(dir);
-    }
-    let extra = [(OsString::from("MUSE_NO_AUTO_UPDATE"), OsString::from("1"))];
-    let status = run_vendor_cli(&mut cmd, AdapterKind::Muse, &extra, CliKind::Headless)
-        .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
-    if !status.success() {
-        return Err(format!("muse exec exited with {status}"));
-    }
-    Ok(())
-}
-
 /// Paste `text` into a Grok route's live pane or window and press Enter.
 /// A missing live target fails without starting a separate headless turn.
 pub fn deliver_to_live_grok_pane(route: &VendorRoute, text: &str) -> Result<(), String> {
+    if !matches!(route, VendorRoute::Grok { .. }) {
+        return Err("not a grok route".to_owned());
+    }
     deliver_legacy_terminal_prompt(route, TerminalPromptMode::LiveOnly, text)
+}
+
+/// Wire chooses the transcript evidence allowed by the admitted legacy route.
+#[derive(Clone, Copy)]
+enum LegacyPromptTranscript {
+    InferFromTarget,
+    Muse,
 }
 
 fn deliver_legacy_terminal_prompt(
@@ -1386,11 +1310,16 @@ fn deliver_legacy_terminal_prompt(
 ) -> Result<(), String> {
     let (binding, cwd) = route
         .terminal_prompt_binding()
-        .ok_or_else(|| "not a grok route".to_owned())?;
+        .ok_or_else(|| "route has no terminal prompt binding".to_owned())?;
+    let transcript = match route {
+        VendorRoute::Muse { .. } => LegacyPromptTranscript::Muse,
+        _ => LegacyPromptTranscript::InferFromTarget,
+    };
     deliver_terminal_prompt(
         HostVendorAdapterRegistry::global(),
         &binding,
         cwd,
+        transcript,
         mode,
         text,
     )
@@ -1402,6 +1331,7 @@ fn deliver_terminal_prompt(
     registry: &HostVendorAdapterRegistry,
     route: &RouteEnvelope<serde_json::Value>,
     cwd: Option<&Path>,
+    transcript: LegacyPromptTranscript,
     mode: TerminalPromptMode,
     text: &str,
 ) -> Result<(), String> {
@@ -1426,14 +1356,29 @@ fn deliver_terminal_prompt(
         .into_iter()
         .find(|target| tmux_target_alive(target))
     {
-        return deliver_via_tmux_paste(&target, text);
+        return match plan.submission {
+            TerminalPromptSubmission::TargetDefault => deliver_via_tmux_paste(&target, text),
+            TerminalPromptSubmission::RuledComposer => {
+                let is_muse_route = matches!(transcript, LegacyPromptTranscript::Muse);
+                deliver_via_tmux_paste_with_opts(
+                    &target,
+                    text,
+                    TmuxPasteOptions {
+                        session_id: route.native_id.as_deref().filter(|_| is_muse_route),
+                        is_muse_route,
+                        composer_style: ComposerStyle::Ruled,
+                        ..TmuxPasteOptions::verified(false)
+                    },
+                )
+            }
+        };
     }
-    let executable = match plan.fallback {
+    let (executable, output) = match plan.fallback {
         TerminalPromptFallback::Refuse(reason) => return Err(reason.to_owned()),
         TerminalPromptFallback::Headless { .. } if mode == TerminalPromptMode::LiveOnly => {
             return Err("the route has no live terminal".to_owned());
         }
-        TerminalPromptFallback::Headless { executable } => executable,
+        TerminalPromptFallback::Headless { executable, output } => (executable, output),
     };
     let native_id = route
         .native_id
@@ -1453,10 +1398,11 @@ fn deliver_terminal_prompt(
         native_id,
         cwd,
         text,
+        output,
     )
 }
 
-/// Resume once, with a single retry only when the adapter recognizes the failed resume.
+/// Wire enforces the launch ceiling and child environment. Captured stderr can permit one retry.
 fn run_terminal_headless(
     vendor: &str,
     dialect: &dyn HeadlessWireDialect,
@@ -1464,16 +1410,29 @@ fn run_terminal_headless(
     session_id: &str,
     cwd: Option<&Path>,
     text: &str,
+    output: TerminalPromptHeadlessOutput,
 ) -> Result<(), String> {
-    let kind = AdapterKind::from_wire(vendor);
+    let vendor_kind = AdapterKind::from_wire(vendor);
+    let mut resume = terminal_turn_command(bin, cwd)?;
+    resume.args(dialect.resume_argv(session_id, text));
     let extra = dialect.extra_environment();
-    let resumed = run_terminal_turn(
-        bin,
-        kind,
-        dialect.resume_argv(session_id, text),
-        cwd,
-        &extra,
-    )?;
+    let spawn_error = |e| format!("failed to spawn {}: {e}", bin.display());
+
+    if let TerminalPromptHeadlessOutput::StatusOnly { diagnostic_label } = output {
+        resume
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let status = run_vendor_cli(&mut resume, vendor_kind, &extra, CliKind::Headless)
+            .map_err(spawn_error)?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{diagnostic_label} exited with {status}"))
+        };
+    }
+
+    let resumed = run_vendor_cli_captured(&mut resume, vendor_kind, &extra, CliKind::Headless)
+        .map_err(spawn_error)?;
     if resumed.status.success() {
         return Ok(());
     }
@@ -1481,31 +1440,26 @@ fn run_terminal_headless(
     let Some(retry_argv) = dialect.retry_argv(session_id, text, &resumed.stderr) else {
         return Err(failure_with_output(vendor, &resumed));
     };
-    let retried = run_terminal_turn(bin, kind, retry_argv, cwd, &extra)?;
+    let mut retry = terminal_turn_command(bin, cwd)?;
+    retry.args(retry_argv);
+    let retried = run_vendor_cli_captured(&mut retry, vendor_kind, &extra, CliKind::Headless)
+        .map_err(spawn_error)?;
     if retried.status.success() {
         return Ok(());
     }
     Err(failure_with_output(vendor, &retried))
 }
 
-fn run_terminal_turn(
-    bin: &Path,
-    kind: Option<AdapterKind>,
-    argv: Vec<String>,
-    cwd: Option<&Path>,
-    extra: &[(OsString, OsString)],
-) -> Result<CapturedRun, String> {
+fn terminal_turn_command(bin: &Path, cwd: Option<&Path>) -> Result<Command, String> {
     #[cfg(feature = "wire-test-isolation")]
     crate::test_isolation::ensure_executable(bin).map_err(|err| err.to_string())?;
     let mut cmd = Command::new(bin);
-    cmd.args(argv);
     if let Some(dir) = cwd
         && dir.exists()
     {
         cmd.current_dir(dir);
     }
-    run_vendor_cli_captured(&mut cmd, kind, extra, CliKind::Headless)
-        .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))
+    Ok(cmd)
 }
 
 fn resolve_agy_host_fallback_target(
@@ -4133,31 +4087,6 @@ fn deliver_via_tmux_paste_with_style(
     let mut opts = TmuxPasteOptions::verified(false);
     opts.composer_style = composer_style;
     deliver_via_tmux_paste_with_opts(target, text, opts)
-}
-
-fn deliver_via_tmux_paste_with_session(
-    target: &str,
-    text: &str,
-    bracketed: bool,
-    session_id: Option<&str>,
-    is_muse_route: bool,
-) -> Result<(), String> {
-    deliver_via_tmux_paste_with_opts(
-        target,
-        text,
-        TmuxPasteOptions {
-            bracketed,
-            verify_submission: true,
-            session_id,
-            is_muse_route,
-            is_claude_route: false,
-            composer_style: if is_muse_route {
-                ComposerStyle::Ruled
-            } else {
-                ComposerStyle::for_host_session(target)
-            },
-        },
-    )
 }
 
 fn deliver_via_tmux_paste_with_opts(
@@ -8365,19 +8294,7 @@ pub fn dispatch_operator_prompt_to_route(
         VendorRoute::Codex { thread_id, cwd } => {
             deliver_to_codex_route(thread_id, cwd.as_ref(), body)
         }
-        VendorRoute::Muse {
-            session_id,
-            cwd,
-            tmux_target,
-            tmux_pane,
-        } => deliver_to_muse_route(
-            session_id,
-            cwd.as_ref(),
-            tmux_target.as_deref(),
-            tmux_pane.as_deref(),
-            body,
-        ),
-        VendorRoute::Grok { .. } => {
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => {
             deliver_legacy_terminal_prompt(route, TerminalPromptMode::Prompt, body)
         }
         VendorRoute::HostCli {
@@ -9674,6 +9591,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn muse_headless_status_preserves_wire_receipts_and_redacted_route_diagnostics() {
+        use crate::dispatch_diagnostics::RouteAdapter;
+
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _no_tmux = EnvGuard::remove("FL_WIRE_TMUX_BIN");
+        for (code, expected_status, expected_outcome) in [
+            (0, DeliveryStatus::Acked, DispatchCallOutcome::ReturnedOk),
+            (
+                7,
+                DeliveryStatus::Pending,
+                DispatchCallOutcome::ReturnedError,
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let calls = tmp.path().join("muse-calls");
+            let bin = write_script(
+                tmp.path(),
+                "muse-fixture.sh",
+                &format!(
+                    "printf 'ran\\n' >> \"{}\"\necho SECRET_SESSION_ID\necho 'session not found' >&2\nexit {code}",
+                    calls.display()
+                ),
+            );
+            let _muse = EnvGuard::set("FL_WIRE_MUSE_BIN", &bin);
+            let (store, msg, mut routes) = diagnostic_fixture();
+            let route = VendorRoute::Muse {
+                session_id: "SECRET_SESSION_ID".into(),
+                cwd: Some(tmp.path().join("SECRET_CWD")),
+                tmux_target: None,
+                tmux_pane: None,
+            };
+            let at = At::from_unix_millis(10);
+            routes.upsert("diagnostic-recipient", route.clone(), at.clone());
+            let mut report = DispatchReport::default();
+            let (updated, attempted) = dispatch_message_for_recipient_with_report(
+                &store,
+                &mut routes,
+                Some(tmp.path()),
+                &msg,
+                At::from_unix_millis(20),
+                "diagnostic-recipient",
+                &mut report,
+            );
+            assert_eq!(attempted, Some(true));
+            assert_eq!(updated.len(), 1);
+            assert_eq!(updated[0].status, expected_status);
+            assert_eq!(updated[0].attempts, 1);
+            assert_eq!(*store.calls.borrow(), ["receipts", "update"]);
+            assert_eq!(fs::read_to_string(&calls).unwrap(), "ran\n");
+            assert_eq!(report.route_dispatch_calls, 1);
+            let [observed] = report.route_observations.as_slice() else {
+                panic!("expected one route observation");
+            };
+            assert_eq!(observed.adapter, RouteAdapter::Muse);
+            assert_eq!(observed.outcome, expected_outcome);
+            assert_eq!(observed.route_updated_at, Some(at));
+            assert_eq!(observed.paste_settle_ms, None);
+            assert_eq!(
+                observed.identity_digest.as_deref(),
+                Some("2ed8fb71b2d76704139510758b3865c464e18bcdf2c73c45009d72053d491ba4")
+            );
+            assert_safe_report(&report);
+            if code == 0 {
+                assert!(report.failure_stages.is_empty());
+            } else {
+                assert_eq!(report.failure_stages, [FailureStage::TransportError]);
+                let error =
+                    dispatch_operator_prompt_to_route(&route, "owner", "hello").unwrap_err();
+                assert_eq!(error, "muse exec exited with exit status: 7");
+                assert_eq!(fs::read_to_string(&calls).unwrap(), "ran\nran\n");
+            }
+        }
+    }
+
     // Removing receipt-read observation, adding any retry/read/write, or changing None breaks this.
     #[test]
     fn diagnostics_receipt_read_failure_has_zero_dispatch_calls() {
@@ -10737,8 +10729,10 @@ mod tests {
                     .ok_or("missing target")?;
                 Ok(TerminalPromptPlan {
                     targets: vec![destination.to_owned()],
+                    submission: TerminalPromptSubmission::TargetDefault,
                     fallback: TerminalPromptFallback::Headless {
                         executable: self.0.clone(),
+                        output: TerminalPromptHeadlessOutput::CaptureForRetry,
                     },
                 })
             }
@@ -10772,8 +10766,15 @@ mod tests {
 
         {
             let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &live_tmux);
-            deliver_terminal_prompt(&registry, &route, None, TerminalPromptMode::Prompt, "hello")
-                .unwrap();
+            deliver_terminal_prompt(
+                &registry,
+                &route,
+                None,
+                LegacyPromptTranscript::InferFromTarget,
+                TerminalPromptMode::Prompt,
+                "hello",
+            )
+            .unwrap();
         }
         assert!(
             fs::read_to_string(tmux_out)
@@ -10788,14 +10789,22 @@ mod tests {
             &registry,
             &route,
             None,
+            LegacyPromptTranscript::InferFromTarget,
             TerminalPromptMode::LiveOnly,
             "hello",
         )
         .unwrap_err();
         assert_eq!(error, "the route has no live terminal");
         assert!(!marker.exists());
-        deliver_terminal_prompt(&registry, &route, None, TerminalPromptMode::Prompt, "hello")
-            .unwrap();
+        deliver_terminal_prompt(
+            &registry,
+            &route,
+            None,
+            LegacyPromptTranscript::InferFromTarget,
+            TerminalPromptMode::Prompt,
+            "hello",
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(marker).unwrap(), "native-id\nhello\n");
     }
 
@@ -10822,11 +10831,8 @@ mod tests {
         assert!(err.contains("not live"), "{err}");
         assert!(!marker.exists(), "grok ran headless");
         assert!(!stdin_out.exists(), "something was pasted");
-        assert!(
-            !fs::read_to_string(tmux_out)
-                .unwrap()
-                .contains("load-buffer")
-        );
+        let attempted_commands = fs::read_to_string(&tmux_out).unwrap();
+        assert!(!attempted_commands.contains("load-buffer"));
         // A route that is not Grok is refused without touching tmux.
         let other = VendorRoute::Muse {
             session_id: "m".into(),
@@ -10834,7 +10840,11 @@ mod tests {
             tmux_target: None,
             tmux_pane: Some("%1".into()),
         };
-        assert!(deliver_to_live_grok_pane(&other, "x").is_err());
+        assert_eq!(
+            deliver_to_live_grok_pane(&other, "x"),
+            Err("not a grok route".to_owned())
+        );
+        assert_eq!(fs::read_to_string(&tmux_out).unwrap(), attempted_commands);
     }
 
     #[test]
@@ -11808,10 +11818,15 @@ mod tests {
         let (tmux_bin, out) = write_fake_tmux_prefix_matching(tmp.path());
         let _env = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
         // `kacey` is gone, `kacey-2` is live; the route has no session id yet.
-        let gone = deliver_to_muse_route("", None, Some("muse:kacey"), None, "hello");
+        let route = |window: &str| VendorRoute::Muse {
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: Some(window.into()),
+            tmux_pane: None,
+        };
+        let gone = dispatch_operator_prompt_to_route(&route("muse:kacey"), "owner", "hello");
         assert!(gone.is_err(), "{gone:?}");
-        let live = deliver_to_muse_route("", None, Some("muse:kacey-2"), None, "hello");
-        assert!(live.is_ok(), "{live:?}");
+        dispatch_operator_prompt_to_route(&route("muse:kacey-2"), "owner", "hello").unwrap();
         // The paste and the Enter name the window exactly.
         deliver_via_tmux_paste("muse:kacey-2", "x").unwrap();
         assert!(deliver_via_tmux_paste("muse:kacey", "x").is_err());
@@ -11825,6 +11840,49 @@ mod tests {
             "{log}"
         );
         assert!(log.contains("send-keys -t =muse:=kacey-2 Enter"), "{log}");
+    }
+
+    #[test]
+    fn muse_prompts_try_the_window_before_the_pane_and_live_only_refuses_headless() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (tmux_bin, out) = write_fake_tmux_prefix_matching(tmp.path());
+        let (muse_bin, marker) = write_marker_muse(tmp.path());
+        let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
+        let _muse = EnvGuard::set("FL_WIRE_MUSE_BIN", &muse_bin);
+        let route = |window: &str, pane: Option<&str>| VendorRoute::Muse {
+            session_id: "native-muse-fixture".into(),
+            cwd: None,
+            tmux_target: Some(window.into()),
+            tmux_pane: pane.map(str::to_owned),
+        };
+
+        let msg = claude_fallback_msg(&MemStore::default(), "kacey");
+        assert_eq!(
+            dispatch_to_route_with_status(&route("muse:kacey-2", Some("%5")), &msg).unwrap(),
+            DeliveryStatus::Acked
+        );
+        let log = fs::read_to_string(&out).unwrap();
+        assert!(log.starts_with("list-panes -t =muse:=kacey-2 -F"), "{log}");
+        assert!(log.contains("send-keys -t =muse:=kacey-2 Enter"), "{log}");
+        assert!(!log.contains("display-message -p -t %5"), "{log}");
+
+        fs::write(&out, "").unwrap();
+        dispatch_operator_prompt_to_route(&route("muse:kacey", Some("%5")), "owner", "hello")
+            .unwrap();
+        let log = fs::read_to_string(&out).unwrap();
+        assert!(log.starts_with("list-panes -t =muse:=kacey -F"), "{log}");
+        assert!(log.contains("display-message -p -t %5"), "{log}");
+        assert!(log.contains("send-keys -t %5 Enter"), "{log}");
+
+        let error = deliver_legacy_terminal_prompt(
+            &route("muse:kacey", None),
+            TerminalPromptMode::LiveOnly,
+            "hello",
+        )
+        .unwrap_err();
+        assert_eq!(error, "the muse route's tmux window and pane are not live");
+        assert!(!marker.exists());
     }
 
     #[test]
@@ -13874,22 +13932,65 @@ exit 1"#,
         );
     }
 
+    fn run_headless_fixture(route: &VendorRoute, bin: &Path, text: &str) -> Result<(), String> {
+        let (binding, cwd) = route.terminal_prompt_binding().unwrap();
+        let adapter = HostVendorAdapterRegistry::global()
+            .terminal_prompt_route(&binding.vendor)
+            .unwrap();
+        let plan = adapter
+            .plan_prompt(
+                &binding,
+                TerminalPromptMode::Prompt,
+                false,
+                Some(bin.as_os_str()),
+            )
+            .unwrap();
+        let TerminalPromptFallback::Headless { executable, output } = plan.fallback else {
+            panic!("expected a headless plan");
+        };
+        run_terminal_headless(
+            adapter.vendor_id(),
+            adapter.headless_dialect().unwrap(),
+            &executable,
+            binding.native_id.as_deref().unwrap(),
+            cwd,
+            text,
+            output,
+        )
+    }
+
+    fn run_muse_exec(
+        bin: &Path,
+        session_id: &str,
+        cwd: Option<&Path>,
+        text: &str,
+    ) -> Result<(), String> {
+        run_headless_fixture(
+            &VendorRoute::Muse {
+                session_id: session_id.into(),
+                cwd: cwd.map(Path::to_path_buf),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            bin,
+            text,
+        )
+    }
+
     fn run_grok_headless(
         bin: &Path,
         session_id: &str,
         cwd: Option<&Path>,
         text: &str,
     ) -> Result<(), String> {
-        use ferrohost_contracts::{Adapter, TerminalPromptRoute};
-        use ferrohost_grok_route_evidence::GrokTerminalPromptRoute;
-
-        let adapter = GrokTerminalPromptRoute;
-        run_terminal_headless(
-            adapter.vendor_id(),
-            adapter.headless_dialect().unwrap(),
+        run_headless_fixture(
+            &VendorRoute::Grok {
+                session_id: session_id.into(),
+                cwd: cwd.map(Path::to_path_buf),
+                tmux_target: None,
+                tmux_pane: None,
+            },
             bin,
-            session_id,
-            cwd,
             text,
         )
     }
@@ -15638,7 +15739,7 @@ exit 1"#,
 
         // 2. Raw ANSI cursor-positioned output fallback (when CaptureRendered is Unsupported)
         // also detects the unsubmitted inline composer and sends a retry Enter, including on
-        // the FerroWire mail path (`dispatch_to_route` -> `deliver_to_muse_route`).
+        // the FerroWire mail path (`dispatch_to_route` -> `deliver_legacy_terminal_prompt`).
         writes.lock().unwrap().clear();
         enter_count.store(0, Ordering::SeqCst);
         drop_enters.store(1, Ordering::SeqCst);
@@ -17993,7 +18094,7 @@ exit 1"#,
         // (2) Unrecorded operator `[Pasted Content N chars]` MUST fail closed with 0 Enters, whereas
         // recorded unconfirmed `[fl-wire ...]` `[Pasted Content N chars]` flushes first into
         // `session.jsonl` (`FlushedEarlierProceedToPaste`), re-captures `transcript`, and retries a
-        // dropped post-paste Enter on both `deliver_via_tmux_paste_with_session` and
+        // dropped post-paste Enter on both `deliver_legacy_terminal_prompt` and
         // `host_write_text_then_enter`!
         let identical_op = "Verify FerroStore checkpoint durability and MVCC snapshot isolation. "
             .repeat(6)
@@ -18038,7 +18139,7 @@ exit 1"#,
         long_wire_c.body = identical_op.clone();
         let fmt_wire_c = format_push_message(&long_wire_c);
 
-        // (2i) Via `dispatch_to_route` (`deliver_via_tmux_paste_with_session`):
+        // (2i) Via `dispatch_to_route` (`deliver_legacy_terminal_prompt`):
         record_unconfirmed_wire_delivery(
             &["host:muse.melisandre".to_string()],
             long_wire_a.id.as_str(),
@@ -18060,7 +18161,7 @@ exit 1"#,
         assert_eq!(
             submitted_items.lock().unwrap().clone(),
             vec![fmt_wire_a.clone(), fmt_wire_b.clone()],
-            "both long wire messages must be submitted via deliver_via_tmux_paste_with_session"
+            "both long wire messages must be submitted via the shared terminal prompt executor"
         );
 
         // (2ii) Via `host_write_text_then_enter`:
