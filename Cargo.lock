@@ -698,6 +698,7 @@ dependencies = [
  "ferrohost-antigravity-permission-syntax",
  "ferrohost-claude-mcp-target",
  "ferrohost-claude-settings-syntax",
+ "ferrohost-claude-terminal",
  "ferrohost-codex-mcp-target",
  "ferrohost-codex-permission-syntax",
  "ferrohost-contracts",

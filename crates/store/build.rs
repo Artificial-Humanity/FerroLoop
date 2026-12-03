@@ -13,6 +13,7 @@ fn main() {
         ".",
         "../../submodules/FerroHost/adapters/antigravity/permission-syntax",
         "../../submodules/FerroHost/adapters/claude/settings-syntax",
+        "../../submodules/FerroHost/adapters/claude/terminal",
         "../../submodules/FerroHost/adapters/codex/permission-syntax",
         "../../submodules/FerroHost/adapters/grok/permission-syntax",
         "../../submodules/FerroHost/adapters/muse/permission-syntax",

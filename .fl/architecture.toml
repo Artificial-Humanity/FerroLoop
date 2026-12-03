@@ -877,6 +877,11 @@ label = "declares native permission support using shared contract types"
 
 [[edges]]
 from = "fl_core"
+to = "ferrohost_claude_terminal"
+label = "shares native Claude session identity and transcript validation"
+
+[[edges]]
+from = "fl_core"
 to = "ferrohost_claude_settings_syntax"
 label = "delegates Claude native permission syntax and transport and reviewer declarations"
 

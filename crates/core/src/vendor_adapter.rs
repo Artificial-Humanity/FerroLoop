@@ -29,6 +29,12 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use ferrohost_claude_terminal::{
+    is_valid_session_id as is_valid_claude_session_id,
+    validate_session_id as validate_claude_session_id,
+    validate_transcript_path as validate_claude_transcript_path,
+};
+
 // The Doctor contract and its data types live in `ferrohost-contracts`. These re-exports keep
 // the old paths, so call sites and adapter impls do not change.
 pub use ferrohost_contracts::{
@@ -224,149 +230,12 @@ impl VendorHostAdapterRegistry {
 // Shared Claude JSONL transcript & session-ID helpers
 // ---------------------------------------------------------------------------
 
-/// Validate that a Claude session ID is non-empty and safe to use as a CLI argument and filename
-/// stem (no path separators, traversal, whitespace, control characters, or leading dash).
-pub fn is_valid_claude_session_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// Validate a required `vendor_session_id` for a Claude adapter operation.
-pub fn validate_claude_session_id<'a>(
-    raw: &'a str,
-    operation: &str,
-) -> Result<&'a str, VendorAdapterError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(VendorAdapterError::MissingSessionIdentity {
-            vendor: "claude".into(),
-            reason: format!(
-                "Claude `{operation}` requires an explicit vendor_session_id; \
-                 --continue and newest-by-mtime fallback are forbidden"
-            ),
-        });
-    }
-    if !is_valid_claude_session_id(trimmed) {
-        return Err(VendorAdapterError::InvalidConfig {
-            vendor: "claude".into(),
-            reason: format!("invalid Claude vendor_session_id `{trimmed}` for `{operation}`"),
-        });
-    }
-    Ok(trimmed)
-}
-
 /// Maximum Claude `.jsonl` transcript file size (64 MiB) accepted by
 /// [`estimate_claude_post_compaction_context`].
 pub const MAX_CLAUDE_TRANSCRIPT_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum backward tail window (2 MiB) scanned by [`repair_claude_session_transcript_tail`].
 pub const MAX_CLAUDE_TAIL_REPAIR_SCAN_BYTES: u64 = 2 * 1024 * 1024;
-
-/// Validate that `transcript_path` is a regular, non-symlink `.jsonl` file directly inside
-/// `<home>/.claude/projects/<project_slug>/`, with no symlinked `.claude`, `.claude/projects`, or
-/// `<project_slug>` directory along the path, and return its canonical path.
-pub fn validate_claude_transcript_path(
-    transcript_path: &Path,
-) -> Result<PathBuf, VendorAdapterError> {
-    let reject = |reason: String| VendorAdapterError::Transport {
-        vendor: "claude".into(),
-        reason,
-    };
-
-    if transcript_path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-        return Err(reject(format!(
-            "refusing non-JSONL Claude transcript path {}",
-            transcript_path.display()
-        )));
-    }
-
-    let file_meta = fs::symlink_metadata(transcript_path).map_err(|e| {
-        reject(format!(
-            "failed to stat Claude transcript {}: {e}",
-            transcript_path.display()
-        ))
-    })?;
-    if file_meta.file_type().is_symlink() || !file_meta.file_type().is_file() {
-        return Err(reject(format!(
-            "refusing symlink or non-regular Claude transcript {}",
-            transcript_path.display()
-        )));
-    }
-
-    let project_dir = transcript_path.parent().ok_or_else(|| {
-        reject(format!(
-            "Claude transcript path {} has no project directory parent",
-            transcript_path.display()
-        ))
-    })?;
-    let projects_dir = project_dir.parent().ok_or_else(|| {
-        reject(format!(
-            "Claude transcript path {} is not under .claude/projects",
-            transcript_path.display()
-        ))
-    })?;
-    let claude_dir = projects_dir.parent().ok_or_else(|| {
-        reject(format!(
-            "Claude transcript path {} is not under .claude/projects",
-            transcript_path.display()
-        ))
-    })?;
-
-    if projects_dir.file_name().and_then(|n| n.to_str()) != Some("projects")
-        || claude_dir.file_name().and_then(|n| n.to_str()) != Some(".claude")
-    {
-        return Err(reject(format!(
-            "refusing Claude transcript {} outside .claude/projects/<project_slug>",
-            transcript_path.display()
-        )));
-    }
-
-    for dir in [claude_dir, projects_dir, project_dir] {
-        let meta = fs::symlink_metadata(dir).map_err(|e| {
-            reject(format!(
-                "failed to stat Claude transcript ancestor {}: {e}",
-                dir.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err(reject(format!(
-                "refusing symlink or non-directory ancestor {} for Claude transcript {}",
-                dir.display(),
-                transcript_path.display()
-            )));
-        }
-    }
-
-    let canonical_projects_dir = fs::canonicalize(projects_dir).map_err(|e| {
-        reject(format!(
-            "failed to canonicalize Claude projects directory {}: {e}",
-            projects_dir.display()
-        ))
-    })?;
-    let canonical_transcript = fs::canonicalize(transcript_path).map_err(|e| {
-        reject(format!(
-            "failed to canonicalize Claude transcript {}: {e}",
-            transcript_path.display()
-        ))
-    })?;
-
-    if !canonical_transcript.starts_with(&canonical_projects_dir)
-        || canonical_transcript.parent().and_then(|p| p.parent())
-            != Some(canonical_projects_dir.as_path())
-    {
-        return Err(reject(format!(
-            "Claude transcript {} does not canonicalize directly under {}",
-            transcript_path.display(),
-            canonical_projects_dir.display()
-        )));
-    }
-
-    Ok(canonical_transcript)
-}
 
 /// Locate `<vendor_session_id>.jsonl` under `<home_dir>/.claude/projects/*/` (and optionally
 /// `<home_dir>/.claude/archived/*/`), sorted deterministically by project directory name.
