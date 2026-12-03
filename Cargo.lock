@@ -623,6 +623,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-codex-app-server-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ferrohost-codex-app-server-protocol",
+ "libc",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "socket2",
+]
+
+[[package]]
 name = "ferrohost-codex-app-server-protocol"
 version = "0.1.0"
 
@@ -1162,7 +1176,7 @@ dependencies = [
  "ferrohost-antigravity-route-evidence",
  "ferrohost-claude-route-evidence",
  "ferrohost-claude-terminal",
- "ferrohost-codex-app-server-protocol",
+ "ferrohost-codex-app-server-client",
  "ferrohost-codex-route-evidence",
  "ferrohost-codex-terminal",
  "ferrohost-contracts",
@@ -1180,7 +1194,6 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-pki-types",
- "semver",
  "serde",
  "serde_json",
  "sha2",

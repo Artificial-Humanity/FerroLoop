@@ -16,7 +16,7 @@ ferrohost-antigravity-model-evidence = { path = "../../submodules/FerroHost/adap
 ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/route-evidence" }
 ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
 ferrohost-claude-terminal = { path = "../../submodules/FerroHost/adapters/claude/terminal" }
-ferrohost-codex-app-server-protocol = { path = "../../submodules/FerroHost/adapters/codex/app-server-protocol" }
+ferrohost-codex-app-server-client = { path = "../../submodules/FerroHost/adapters/codex/app-server-client" }
 ferrohost-codex-route-evidence = { path = "../../submodules/FerroHost/adapters/codex/route-evidence" }
 ferrohost-codex-terminal = { path = "../../submodules/FerroHost/adapters/codex/terminal" }
 ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
@@ -33,7 +33,6 @@ libc.workspace = true
 ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
-semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -43,6 +42,7 @@ uuid.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+ferrohost-codex-app-server-client = { path = "../../submodules/FerroHost/adapters/codex/app-server-client", features = ["test-support"] }
 fl-wire = { path = ".", features = ["wire-test-isolation"] }
 fl-host-proto = { path = "../../submodules/FerroHost/proto", features = ["hub-test-isolation"] }
 tempfile.workspace = true

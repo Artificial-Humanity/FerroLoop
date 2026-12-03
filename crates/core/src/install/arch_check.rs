@@ -49,6 +49,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_grok_permission_syntax",
     "ferrohost_muse_permission_syntax",
     "ferrohost_adapter_codex",
+    CODEX_APP_SERVER_CLIENT_COMPONENT,
     CODEX_APP_SERVER_PROTOCOL_COMPONENT,
     CODEX_CONFIG_SYNTAX_COMPONENT,
     CODEX_TERMINAL_COMPONENT,
@@ -199,8 +200,11 @@ const CLAUDE_TERMINAL_COMPONENT: &str = "ferrohost_claude_terminal";
 /// Workspace Cargo package name of the shared Claude terminal leaf.
 pub const CLAUDE_TERMINAL_PACKAGE: &str = "ferrohost-claude-terminal";
 
+const CODEX_APP_SERVER_CLIENT_COMPONENT: &str = "ferrohost_codex_app_server_client";
 const CODEX_APP_SERVER_PROTOCOL_COMPONENT: &str = "ferrohost_codex_app_server_protocol";
 
+/// Workspace Cargo package name of the native Codex local control client.
+pub const CODEX_APP_SERVER_CLIENT_PACKAGE: &str = "ferrohost-codex-app-server-client";
 /// Workspace Cargo package name of the native Codex app-server framing leaf.
 pub const CODEX_APP_SERVER_PROTOCOL_PACKAGE: &str = "ferrohost-codex-app-server-protocol";
 
@@ -322,9 +326,25 @@ pub(crate) fn check_config_and_evidence_isolation(
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
             GROK_MODEL_EVIDENCE_PACKAGE => matches!(to, "" | "serde_json" | "toml"),
             CLAUDE_QUOTA_EVIDENCE_PACKAGE | CODEX_APP_SERVER_PROTOCOL_PACKAGE => to.is_empty(),
+            CODEX_APP_SERVER_CLIENT_PACKAGE => matches!(
+                to,
+                "" | "base64"
+                    | CODEX_APP_SERVER_PROTOCOL_PACKAGE
+                    | "libc"
+                    | "ring"
+                    | "semver"
+                    | "serde"
+                    | "serde_json"
+                    | "socket2"
+                    | "tempfile"
+            ),
             _ if HUB_ONLY_EVIDENCE_PACKAGES.contains(&to) => from == "fl-hub",
+            _ if to == CODEX_APP_SERVER_CLIENT_PACKAGE => from == "fl-wire",
             _ if to == CODEX_APP_SERVER_PROTOCOL_PACKAGE => {
-                matches!(from, "ferrohost-adapter-codex" | "fl-wire")
+                matches!(
+                    from,
+                    "ferrohost-adapter-codex" | CODEX_APP_SERVER_CLIENT_PACKAGE
+                )
             }
             _ if to == CODEX_MODEL_EVIDENCE_PACKAGE => {
                 matches!(from, "ferrohost-adapter-codex" | "fl-hub")
@@ -355,10 +375,14 @@ pub(crate) fn check_config_and_evidence_isolation(
             .is_some_and(|p| HUB_ONLY_EVIDENCE_PACKAGES.contains(&p))
         {
             Some(&["fl_hub"])
+        } else if component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
+            || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE)
+        {
+            Some(&["fl_wire"])
         } else if component.id == CODEX_APP_SERVER_PROTOCOL_COMPONENT
             || package == Some(CODEX_APP_SERVER_PROTOCOL_PACKAGE)
         {
-            Some(&["ferrohost_adapter_codex", "fl_wire"])
+            Some(&["ferrohost_adapter_codex", CODEX_APP_SERVER_CLIENT_COMPONENT])
         } else if component.id == CODEX_MODEL_EVIDENCE_COMPONENT
             || package == Some(CODEX_MODEL_EVIDENCE_PACKAGE)
         {
@@ -398,7 +422,12 @@ pub(crate) fn check_config_and_evidence_isolation(
                     || LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package)
             })
         {
-            for edge in model.edges.iter().filter(|edge| edge.from == component.id) {
+            let permits_protocol = component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
+                || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE);
+            for edge in model.edges.iter().filter(|edge| {
+                edge.from == component.id
+                    && !(permits_protocol && edge.to == CODEX_APP_SERVER_PROTOCOL_COMPONENT)
+            }) {
                 problems.insert(format!(
                     "component `{}` must not depend on `{}`",
                     edge.from, edge.to
