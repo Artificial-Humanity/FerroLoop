@@ -49,6 +49,7 @@ use ferrohost_codex_model_evidence::{
     context_window_for_model as codex_context_window_for_model,
     listed_model_slugs as codex_listed_models, rollout_settings as codex_rollout_settings,
 };
+use ferrohost_codex_usage_evidence::{normalize_codex_plan, quota_records};
 use ferrohost_grok_model_evidence as grok_model_evidence;
 use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
 use ferrohost_muse_model_evidence::context_limit_for_model as muse_context_limit_for_model;
@@ -2118,38 +2119,6 @@ fn normalize_epoch_number_ms(n: u64) -> Option<u64> {
     }
 }
 
-fn codex_window(value: Option<&Value>, window_minutes: u64) -> Option<QuotaWindowUsage> {
-    let value = value?;
-    let used_percent = json_f64(value.get("used_percent"))?;
-    let window_minutes = value
-        .get("window_minutes")
-        .and_then(Value::as_u64)
-        .filter(|minutes| *minutes > 0)
-        .unwrap_or(window_minutes);
-    let resets_at_ms = value.get("resets_at").and_then(|raw| {
-        raw.as_i64()
-            .or_else(|| raw.as_u64().map(|n| n as i64))
-            .or_else(|| raw.as_f64().map(|n| n as i64))
-            .filter(|secs| *secs > 0)
-            .map(|secs| (secs as u64).saturating_mul(1000))
-    });
-    Some(QuotaWindowUsage {
-        used_percent,
-        window_minutes: Some(window_minutes),
-        resets_at_ms,
-    })
-}
-
-/// Normalize Codex's legacy plan spelling for display.
-pub(crate) fn normalize_codex_plan(plan: &str) -> String {
-    let key = plan.trim().to_ascii_lowercase();
-    if matches!(key.as_str(), "prolite" | "pro_lite" | "pro-lite") {
-        "pro".to_owned()
-    } else {
-        plan.to_owned()
-    }
-}
-
 fn codex_auth_path(
     home_override: Option<&Path>,
     codex_home: Option<&std::ffi::OsStr>,
@@ -2576,41 +2545,20 @@ pub(crate) fn propagate_codex_sibling_quota(
 fn codex_quota_from_rollout(raw: &str) -> Option<SessionQuotaUsage> {
     let now_ms = fl_exec::stamp::now().unix_millis();
     let mut latest = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || !trimmed.contains("\"token_count\"")
-            || !trimmed.contains("rate_limits")
-        {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if val.get("type").and_then(Value::as_str) != Some("event_msg")
-            || val.pointer("/payload/type").and_then(Value::as_str) != Some("token_count")
-        {
-            continue;
-        }
-        let Some(limits) = val
-            .pointer("/payload/rate_limits")
-            .filter(|v| v.is_object())
-        else {
-            continue;
-        };
-        let observed_at_ms = val.get("timestamp").and_then(parse_timestamp_value_ms);
-        let tier = limits
-            .get("plan_type")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(normalize_codex_plan);
-        let mut exhausted_reason = limits
-            .get("rate_limit_reached_type")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let mut raw_primary = codex_window(limits.get("primary"), 300);
-        let mut raw_secondary = codex_window(limits.get("secondary"), 10_080);
+    for record in quota_records(raw) {
+        let observed_at_ms = record.timestamp.as_ref().and_then(parse_timestamp_value_ms);
+        let tier = record.tier;
+        let mut exhausted_reason = record.exhausted_reason;
+        let mut raw_primary = record.primary.map(|window| QuotaWindowUsage {
+            used_percent: window.used_percent,
+            window_minutes: Some(window.window_minutes.unwrap_or(300)),
+            resets_at_ms: window.resets_at_ms,
+        });
+        let mut raw_secondary = record.secondary.map(|window| QuotaWindowUsage {
+            used_percent: window.used_percent,
+            window_minutes: Some(window.window_minutes.unwrap_or(10_080)),
+            resets_at_ms: window.resets_at_ms,
+        });
         if raw_secondary.is_none()
             && raw_primary
                 .as_ref()
@@ -12541,6 +12489,108 @@ inherited.workspace = true
         .unwrap();
         let blocked = read_session_quota_usage_with_home(thread, Some(home)).expect("exhausted");
         assert_eq!(blocked.exhausted_reason.as_deref(), Some("primary"));
+    }
+
+    #[test]
+    fn codex_rollout_quota_preserves_native_row_boundaries() {
+        use serde_json::json;
+
+        let quota_line = |timestamp: Value, limits: Value| {
+            json!({
+                "type": "event_msg",
+                "timestamp": timestamp,
+                "payload": {"type": "token_count", "rate_limits": limits},
+            })
+            .to_string()
+        };
+        let first = quota_line(
+            json!("1700000000123456"),
+            json!({
+                "plan_type": " Mixed Tier ",
+                "rate_limit_reached_type": " ",
+                "primary": {"used_percent": -2.5, "window_minutes": 5.0, "resets_at": 18446744073709551615_u64},
+                "secondary": {"used_percent": 0, "window_minutes": 17, "resets_at": 4100000000.75},
+            }),
+        );
+        let valid = quota_line(json!(1700000000), json!({"plan_type": "ignored"}));
+        let gated = [
+            "   ".to_string(),
+            r#"broken "token_count" rate_limits"#.to_string(),
+            valid.replace("token_count", r"token_\u0063ount"),
+            valid.replace("rate_limits", r"rate_\u006cimits"),
+            valid.replace("event_msg", "Event_msg"),
+            valid
+                .replace("token_count", "TOKEN_COUNT")
+                .replace("\"timestamp\"", "\"token_count\""),
+            quota_line(json!(9), json!([])),
+            quota_line(json!(9), json!({})),
+            quota_line(
+                json!(9),
+                json!({"plan_type": "", "rate_limit_reached_type": "",
+                    "primary": {"used_percent": "95"}, "secondary": [9]}),
+            ),
+        ];
+        let ignored = gated.join("\n");
+        let cases = [
+            (
+                format!(" {first} \n{ignored}"),
+                json!({
+                    "tier": " Mixed Tier ", "exhausted_reason": " ", "observed_at_ms": 1700000000123_u64,
+                    "primary_window": {"used_percent": -2.5, "window_minutes": 300},
+                    "secondary_window": {"used_percent": 0.0, "window_minutes": 17, "resets_at_ms": 4100000000000_u64},
+                }),
+            ),
+            (ignored, Value::Null),
+            (
+                quota_line(
+                    json!(120.9),
+                    json!({
+                        "plan_type": " PRO_LITE ",
+                        "primary": {"used_percent": 4.25, "window_minutes": 1440, "resets_at": 1e30},
+                        "secondary": {"used_percent": true},
+                    }),
+                ),
+                json!({
+                    "tier": "pro", "observed_at_ms": 120000,
+                    "secondary_window": {"used_percent": 4.25, "window_minutes": 1440, "resets_at_ms": u64::MAX},
+                }),
+            ),
+            (
+                format!(
+                    "{first}\n{}",
+                    quota_line(
+                        json!(["raw", 8]),
+                        json!({
+                            "plan_type": " ",
+                            "rate_limit_reached_type": 8,
+                            "primary": {"used_percent": 2, "window_minutes": -1, "resets_at": 0.9},
+                            "secondary": {"used_percent": 5, "window_minutes": "19", "resets_at": "4100000000"},
+                        }),
+                    )
+                ),
+                json!({
+                    "tier": " ",
+                    "primary_window": {"used_percent": 2.0, "window_minutes": 300},
+                    "secondary_window": {"used_percent": 5.0, "window_minutes": 10080},
+                }),
+            ),
+            (
+                valid
+                    .replace("rate_limits", r"rate_\u006cimits")
+                    .replace("token_count", r"token_\u0063ount")
+                    .replace(
+                        "\"timestamp\"",
+                        "\"token_count\":\"rate_limits\",\"timestamp\"",
+                    ),
+                json!({"tier": "ignored", "observed_at_ms": 1700000000000_u64}),
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let quota = serde_json::to_value(codex_quota_from_rollout(&raw)).unwrap();
+            assert_eq!(quota, expected, "{raw}");
+            println!("codex quota parity: {quota}");
+        }
     }
 
     #[test]
