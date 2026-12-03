@@ -55,7 +55,10 @@ use ferrohost_codex_model_evidence::{
     rollout_settings as codex_rollout_settings,
 };
 use ferrohost_codex_transcript_evidence::{RolloutRecord, rollout_record};
-use ferrohost_codex_usage_evidence::{account_plan_from_auth, normalize_codex_plan, quota_records};
+use ferrohost_codex_usage_evidence::{
+    account_plan_from_auth, latest_context_usage as codex_latest_context_usage,
+    normalize_codex_plan, quota_records,
+};
 use ferrohost_grok_model_evidence as grok_model_evidence;
 use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
 use ferrohost_grok_route_evidence as grok_route;
@@ -1926,29 +1929,9 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
 }
 
 fn read_codex_configured_context_window(tpath: &Path) -> Option<u64> {
-    let codex_dir = tpath
-        .ancestors()
-        .find(|a| a.file_name().and_then(|s| s.to_str()) == Some(".codex"))?;
-    let raw = fs::read_to_string(codex_dir.join("config.toml")).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.split('#').next().unwrap_or("").trim();
-        if let Some(rest) = trimmed.strip_prefix("model_context_window") {
-            let Some(after_eq) = rest.trim_start().strip_prefix('=') else {
-                continue;
-            };
-            let cleaned: String = after_eq
-                .trim()
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(val) = cleaned.parse::<u64>()
-                && val > 0
-            {
-                return Some(val);
-            }
-        }
-    }
-    None
+    let codex_dir = codex_config::enclosing_config_home(tpath)?;
+    let raw = fs::read_to_string(codex_config::config_path(codex_dir)).ok()?;
+    codex_config::parse_configured_context_window(&raw)
 }
 
 pub(crate) fn json_f64(value: Option<&Value>) -> Option<f64> {
@@ -3216,38 +3199,8 @@ fn context_usage_for_transcript(
         && let Some(raw) = files.raw(tpath_str)
     {
         let configured_max = read_codex_configured_context_window(&tpath);
-        for line in raw.lines().rev() {
-            let trimmed_line = line.trim();
-            if trimmed_line.is_empty() || !trimmed_line.contains("\"token_count\"") {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed_line) else {
-                continue;
-            };
-            if val.get("type").and_then(Value::as_str) != Some("event_msg")
-                || val.pointer("/payload/type").and_then(Value::as_str) != Some("token_count")
-            {
-                continue;
-            }
-            let used_tokens = val
-                .pointer("/payload/info/last_token_usage/total_tokens")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-                .or_else(|| {
-                    val.pointer("/payload/info/total_token_usage/total_tokens")
-                        .and_then(Value::as_u64)
-                        .filter(|&n| n > 0)
-                });
-            let Some(used_tokens) = used_tokens else {
-                continue;
-            };
-            let (max_tokens, source) = if let Some(n) = configured_max {
-                (n, ContextWindowSource::Reported)
-            } else if let Some(n) = val
-                .pointer("/payload/info/model_context_window")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-            {
+        if let Some(usage) = codex_latest_context_usage(raw) {
+            let (max_tokens, source) = if let Some(n) = configured_max.or(usage.reported_max) {
                 (n, ContextWindowSource::Reported)
             } else if let Some(n) = codex_catalog_window(&tpath, raw) {
                 (n, ContextWindowSource::Catalog)
@@ -3259,7 +3212,7 @@ fn context_usage_for_transcript(
             };
             // `max_context_window` in the cache is a cap, not a list of selectable sizes.
             return Some(SessionContextUsage::new(
-                used_tokens,
+                usage.used_tokens,
                 max_tokens,
                 source,
                 Vec::new(),
