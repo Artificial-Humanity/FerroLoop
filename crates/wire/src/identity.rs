@@ -1050,33 +1050,7 @@ pub fn resolve_agy_exe(
 /// Every dial goes to `127.0.0.1`, so only an address that names this machine is usable:
 /// an empty host, `127.0.0.1`, `localhost` or `[::1]`. Any other host is `None`, and the
 /// route's CSRF token never goes to whatever listens on that port locally.
-pub fn agy_ls_port(addr: &str) -> Option<u16> {
-    let addr = addr.trim();
-    if addr.is_empty() {
-        return None;
-    }
-    let (host, port_src) = if let Some(rest) = addr.strip_prefix('[') {
-        let (host, after) = rest.split_once(']')?;
-        (format!("[{host}]"), after.strip_prefix(':')?)
-    } else if let Some((host, port)) = addr.rsplit_once(':') {
-        (host.to_string(), port)
-    } else {
-        (String::new(), addr)
-    };
-    let host = host.trim().to_ascii_lowercase();
-    if !matches!(host.as_str(), "" | "127.0.0.1" | "localhost" | "[::1]") {
-        return None;
-    }
-    let digits: String = port_src
-        .trim()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse().ok()
-}
+pub use antigravity_route::loopback_ls_port as agy_ls_port;
 
 /// True when `addr`'s TCP port accepts a connection on `127.0.0.1` within 50ms.
 pub fn agy_ls_address_listening(addr: &str) -> bool {
@@ -3326,7 +3300,7 @@ impl RouteTable {
             let Ok(log_text) = fs::read_to_string(&log) else {
                 continue;
             };
-            for port in agy_live_http_ports(&log_text) {
+            for port in antigravity_route::live_http_ports(&log_text) {
                 let candidate = format!("127.0.0.1:{port}");
                 // Offline temp-home discovery does not probe listeners.
                 // Host discovery keeps scanning until a port accepts.
@@ -5926,17 +5900,13 @@ const AGY_LOG_CANDIDATES: usize = 8;
 /// The agy logs to scan for a language-server port, best first: `cli.log` (a symlink to the
 /// newest log), then the newest `log/cli-*.log` files by modification time.
 fn agy_log_candidates(agy_dir: &Path) -> Vec<PathBuf> {
-    let mut logs = vec![agy_dir.join("cli.log")];
-    let mut dated: Vec<(u64, PathBuf)> = fs::read_dir(agy_dir.join("log"))
+    let mut logs = vec![agy_dir.join(antigravity_route::CURRENT_CLI_LOG)];
+    let mut dated: Vec<(u64, PathBuf)> = fs::read_dir(agy_dir.join(antigravity_route::CLI_LOG_DIR))
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("cli-") && name.ends_with(".log"))
-        })
+        .filter(|path| antigravity_route::is_timestamped_cli_log(path))
         .map(|path| (mtime_ms(&path), path))
         .collect();
     dated.sort_by(|a, b| b.cmp(a));
@@ -5949,31 +5919,6 @@ fn agy_log_candidates(agy_dir: &Path) -> Vec<PathBuf> {
             .take(AGY_LOG_CANDIDATES),
     );
     logs
-}
-
-/// The language-server HTTP ports a log names, newest first, that were not shut down: ports
-/// logged before the last `Language server shutting down` line belong to servers that exited,
-/// so a log that ends in a shutdown yields none. HTTPS (gRPC) listeners are not the endpoint.
-fn agy_live_http_ports(log_text: &str) -> Vec<String> {
-    const LISTENING: &str = "Language server listening on random port at ";
-    let mut ports = Vec::new();
-    for line in log_text.lines() {
-        if line.contains("Language server shutting down") {
-            ports.clear();
-        } else if !line.contains("for HTTPS")
-            && let Some(idx) = line.find(LISTENING)
-        {
-            let port: String = line[idx + LISTENING.len()..]
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if !port.is_empty() {
-                ports.push(port);
-            }
-        }
-    }
-    ports.reverse();
-    ports
 }
 
 /// The persona a Claude `sessions/<pid>.json` belongs to. `known_personas` says whether a name is
@@ -9110,9 +9055,9 @@ mod tests {
                    Language server listening on random port at 2 for HTTP\n\
                    Language server listening on random port at 3 for HTTPS (gRPC)\n\
                    Language server listening on random port at 4 for HTTP\n";
-        assert_eq!(agy_live_http_ports(log), ["4", "2"]);
+        assert_eq!(antigravity_route::live_http_ports(log), ["4", "2"]);
         let shut = format!("{log}Language server shutting down\n");
-        assert!(agy_live_http_ports(&shut).is_empty());
+        assert!(antigravity_route::live_http_ports(&shut).is_empty());
     }
 
     fn env_of<'a>(

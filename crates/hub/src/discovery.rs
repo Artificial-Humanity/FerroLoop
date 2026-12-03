@@ -39,7 +39,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
+use ferrohost_antigravity_connect_rpc::{ModelObservationRequest, language_server_procedure};
 use ferrohost_antigravity_model_evidence as agy_model;
 use ferrohost_antigravity_route_evidence::compact_transcript_path as agy_compact_transcript_path;
 use ferrohost_antigravity_transcript_evidence::{self as agy_transcript, WrapperKind};
@@ -1436,7 +1436,7 @@ pub(crate) fn agy_rpc(
     body: &str,
     max_bytes: usize,
 ) -> Option<String> {
-    let procedure = format!("{LANGUAGE_SERVER_SERVICE}/{method}");
+    let procedure = language_server_procedure(method);
     let (code, _, resp) = fl_wire::dispatcher::post_agy_connect_rpc_limited(
         port,
         csrf,

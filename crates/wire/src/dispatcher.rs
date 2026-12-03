@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use ferrohost_antigravity_connect_rpc::transport as agy_connect;
+use ferrohost_antigravity_connect_rpc::{
+    CascadeControlRequest, ModelObservationRequest, REVERT_FALLBACK_MODEL,
+    language_server_procedure, transport as agy_connect,
+};
+use ferrohost_antigravity_model_evidence::parse_default_plan_model;
 use ferrohost_antigravity_route_evidence::{
     VENDOR_ID as AGY_VENDOR_ID, host_fallback_persona_hint, host_fallback_transcript_path,
 };
@@ -1796,25 +1800,7 @@ fn validate_agy_conversation_id(conversation_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-const DEFAULT_AGY_PLAN_MODEL: &str = "MODEL_PLACEHOLDER_M418";
 const MAX_AGY_RPC_BODY_BYTES: usize = 256 * 1024;
-
-fn revert_to_cascade_step_body(conversation_id: &str, plan_model: &str) -> String {
-    serde_json::json!({
-        "cascadeId": conversation_id,
-        "stepIndex": 0,
-        "conversationOnly": true,
-        "overrideConfig": {
-            "plannerConfig": {
-                "planModel": plan_model,
-                "requestedModel": {
-                    "model": plan_model,
-                },
-            },
-        },
-    })
-    .to_string()
-}
 
 fn post_agy_connect_rpc(
     port: u16,
@@ -1884,42 +1870,43 @@ fn post_agy_connect_rpc_with_deadline(
 }
 
 fn fetch_agy_default_plan_model(port: u16, csrf: &str) -> Option<String> {
+    let (method, request_body) = ModelObservationRequest::Config.request();
     let (code, _, body) = post_agy_connect_rpc(
         port,
         csrf,
-        "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData",
-        "{}",
+        &language_server_procedure(method),
+        &request_body,
         Duration::from_secs(2),
     )
     .ok()?;
     if code != 200 {
         return None;
     }
-    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
-    val.get("defaultOverrideModelConfig")?
-        .get("modelOrAlias")?
-        .get("model")?
-        .as_str()
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .map(str::to_string)
+    parse_default_plan_model(&body)
 }
 
 fn post_revert_to_cascade_step(port: u16, csrf: &str, conversation_id: &str) -> Result<(), String> {
-    let procedure = "/exa.language_server_pb.LanguageServerService/RevertToCascadeStep";
-    let body = revert_to_cascade_step_body(conversation_id, DEFAULT_AGY_PLAN_MODEL);
+    let (procedure, body) = CascadeControlRequest::RevertToStart {
+        conversation_id,
+        plan_model: REVERT_FALLBACK_MODEL,
+    }
+    .request();
     let (mut code, mut status_line, mut resp_body) =
-        post_agy_connect_rpc(port, csrf, procedure, &body, Duration::from_secs(5))?;
+        post_agy_connect_rpc(port, csrf, &procedure, &body, Duration::from_secs(5))?;
     if code == 200 {
         return Ok(());
     }
     if resp_body.to_ascii_lowercase().contains("model")
         && let Some(model) =
-            fetch_agy_default_plan_model(port, csrf).filter(|m| m != DEFAULT_AGY_PLAN_MODEL)
+            fetch_agy_default_plan_model(port, csrf).filter(|m| m != REVERT_FALLBACK_MODEL)
     {
-        let retry_body = revert_to_cascade_step_body(conversation_id, &model);
+        let (procedure, body) = CascadeControlRequest::RevertToStart {
+            conversation_id,
+            plan_model: &model,
+        }
+        .request();
         (code, status_line, resp_body) =
-            post_agy_connect_rpc(port, csrf, procedure, &retry_body, Duration::from_secs(5))?;
+            post_agy_connect_rpc(port, csrf, &procedure, &body, Duration::from_secs(5))?;
         if code == 200 {
             return Ok(());
         }
@@ -2125,9 +2112,6 @@ pub const INTERRUPT_METHOD_AGY: &str = "agy-cancel-cascade";
 /// session. One key per interrupt also avoids the double-`Escape` rewind menu in Claude Code.
 const INTERRUPT_TMUX_KEY: &str = "Escape";
 
-const AGY_CANCEL_PROCEDURE: &str =
-    "/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation";
-
 /// How [`run_interrupt`] will interrupt one route. Building the plan touches nothing
 /// outside this process, so a caller can plan and then decide whether to run it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2298,14 +2282,9 @@ pub fn run_interrupt(plan: &InterruptPlan) -> Result<(), String> {
             let port = crate::identity::agy_ls_port(&addr).ok_or_else(|| {
                 format!("antigravity interrupt could not parse a port from {addr}")
             })?;
-            let body = serde_json::json!({ "cascadeId": conversation_id }).to_string();
-            let (code, status_line, resp_body) = post_agy_connect_rpc(
-                port,
-                &csrf,
-                AGY_CANCEL_PROCEDURE,
-                &body,
-                Duration::from_secs(5),
-            )?;
+            let (procedure, body) = CascadeControlRequest::Cancel { conversation_id }.request();
+            let (code, status_line, resp_body) =
+                post_agy_connect_rpc(port, &csrf, &procedure, &body, Duration::from_secs(5))?;
             if code == 200 {
                 return Ok(());
             }

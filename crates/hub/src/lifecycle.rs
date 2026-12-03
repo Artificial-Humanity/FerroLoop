@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_connect_rpc::CascadeControlRequest;
 use ferrohost_codex_config_syntax as codex_config;
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
@@ -8880,8 +8881,6 @@ fn push_tombstone(ids: &mut Vec<String>, id: &str) {
     ids.push(id.to_string());
 }
 
-const AGY_DELETE_CASCADE_PATH: &str =
-    "/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory";
 const AGY_DELETE_CASCADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const AGY_DELETE_CASCADE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -8912,8 +8911,11 @@ fn post_agy_delete_cascade_trajectory_with_timeout(
     let Some(port) = fl_wire::identity::agy_ls_port(ls_address) else {
         return Err("non-loopback language-server address".to_string());
     };
-    let url = format!("http://127.0.0.1:{port}{AGY_DELETE_CASCADE_PATH}");
-    let body = serde_json::json!({ "cascadeId": cascade_id }).to_string();
+    let (procedure, body) = CascadeControlRequest::DeleteTrajectory {
+        conversation_id: cascade_id,
+    }
+    .request();
+    let url = format!("http://127.0.0.1:{port}{procedure}");
     let cfg = ureq::config::Config::builder()
         .proxy(None)
         .max_redirects(0)
