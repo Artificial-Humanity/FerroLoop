@@ -34,6 +34,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use ferrohost_codex_terminal::CodexTerminalAdapter;
 use ferrohost_grok_terminal::GrokTerminalAdapter;
 use ferrohost_lemonade_terminal::LemonadeTerminalAdapter;
 use ferrohost_muse_terminal::MuseTerminalAdapter;
@@ -791,46 +792,45 @@ impl Screen for ClaudeCliAdapter {
     }
 }
 
+/// Wire compatibility facade over the native FerroHost Codex terminal adapter.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CodexCliAdapter;
 
 impl Adapter for CodexCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "codex"
+        CodexTerminalAdapter.vendor_id()
     }
 }
 
 impl Launch for CodexCliAdapter {
     fn tool_processes_descend_from_cli(&self) -> bool {
-        false
+        CodexTerminalAdapter.tool_processes_descend_from_cli()
     }
 
     fn default_binary(&self) -> &str {
-        "codex"
+        CodexTerminalAdapter.default_binary()
     }
 
-    /// Any plain token is passed through (`--effort` / reasoning effort); it applies with or
-    /// without `--model`.
-    fn check_thinking_level(&self, _model: Option<&str>, _level: &str) -> Result<(), String> {
-        Ok(())
+    fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {
+        CodexTerminalAdapter.check_thinking_level(model, level)
     }
 }
 
 impl VendorCliAdapter for CodexCliAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_CODEX_BIN")
+        CodexTerminalAdapter.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        normalize_plain_model(requested).filter(|m| split_window_tag(m).is_none())
+        CodexTerminalAdapter.normalize_model(requested)
     }
 
     fn supports_remote_control(&self) -> bool {
-        true
+        CodexTerminalAdapter.supports_remote_control()
     }
 
     fn remote_control_args(&self, _persona: &str) -> Vec<String> {
-        vec!["--remote".to_string(), "unix://".to_string()]
+        CodexTerminalAdapter.remote_control_args()
     }
 
     fn build_launch_spec_with_options(
@@ -842,32 +842,27 @@ impl VendorCliAdapter for CodexCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let mut argv = vec![self.resolve_binary(home)];
-        argv.extend(perms);
-        if options.remote_control {
-            argv.extend(self.remote_control_args(persona));
-        }
-        if let Some(m) = self.normalize_model(model) {
-            argv.extend(["--model".to_string(), m]);
-        }
-        if let Some(level) = plain_thinking_level(thinking_level) {
-            argv.extend([
-                "-c".to_string(),
-                format!("model_reasoning_effort=\"{level}\""),
-            ]);
-        }
-        argv.push(muse_prompt_argument(prompt));
-        Ok(LaunchSpec {
-            env: launch_env_for_vendor(self.vendor_id(), persona, home),
-            argv,
-        })
+        let permission_args = self.launch_permission_args(&options)?;
+        let mut spec = CodexTerminalAdapter.build_launch_spec(
+            self.resolve_binary(home),
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
+        );
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
     }
 }
 
 impl Session for CodexCliAdapter {}
 
-impl Screen for CodexCliAdapter {}
+impl Screen for CodexCliAdapter {
+    fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
+        CodexTerminalAdapter.startup_prompt_rules()
+    }
+}
 
 /// Compatibility adapter for library callers using Wire without executable composition.
 /// The shipped executable supplies the native FerroHost terminal adapter at startup.
@@ -1244,6 +1239,10 @@ impl Adapter for TerminalCliAdapter {
 impl Launch for TerminalCliAdapter {
     fn default_binary(&self) -> &str {
         self.terminal.default_binary()
+    }
+
+    fn tool_processes_descend_from_cli(&self) -> bool {
+        self.terminal.tool_processes_descend_from_cli()
     }
 
     fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {

@@ -162,15 +162,15 @@ Phases 1 to 3 change shared files (dispatcher, identity, lifecycle). Each one ne
 
 ### Native terminal composition
 
-`fl-cli` selects FerroHost's native Antigravity, Grok, Lemonade, Muse, and Ollama `TerminalLaunch`
-implementations before dispatching the normal command line or an alternate executable name. Wire's facade resolves the
-binary, compiles permission arguments, sets the launch environment, and applies the existing route
+`fl-cli` selects FerroHost's native Antigravity, Codex, Grok, Lemonade, Muse, and Ollama
+`TerminalLaunch` implementations before dispatching the normal command line or an alternate
+executable name. Wire's facade resolves the binary, compiles permission arguments, sets the launch environment, and applies the existing route
 admission. The facade adds native posture-only flags when the caller supplies no precompiled
 arguments. Wire and Hub use the same registry for launch, effort checks, and startup prompt rules.
 
 Library callers retain the compatibility adapters and their entries in
 `HostVendorAdapterRegistry::default()`. Wire and the executable use the same contracts-only
-terminal crates for Grok, Lemonade, Muse, and Ollama. Wire uses them to recognize the Grok busy
+terminal crates for Codex, Grok, Lemonade, Muse, and Ollama. Wire uses them to recognize the Grok busy
 screen and the Muse hook-trust dialog. The Muse catalog uses the model IDs and native effort order
 from the Muse terminal crate. The Lemonade and Ollama catalogs share model validation with their
 terminal crates, and Lemonade shares endpoint setting selection. An application that embeds Wire

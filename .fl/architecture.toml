@@ -131,6 +131,14 @@ package = "ferrohost-adapter-antigravity"
 paths = ["submodules/FerroHost/adapters/antigravity/**"]
 
 [[components]]
+id = "ferrohost_codex_terminal"
+title = "FerroHost Codex Terminal"
+kind = "crate"
+description = "Native interactive Codex terminal launch arguments"
+package = "ferrohost-codex-terminal"
+paths = ["submodules/FerroHost/adapters/codex/terminal/**"]
+
+[[components]]
 id = "ferrohost_adapter_grok"
 title = "FerroHost Grok Adapter"
 kind = "crate"
@@ -434,6 +442,11 @@ label = "adapts the native terminal capability to Wire launch and admission"
 
 [[edges]]
 from = "fl_wire"
+to = "ferrohost_codex_terminal"
+label = "delegates embedded Codex terminal launch"
+
+[[edges]]
+from = "fl_wire"
 to = "ferrohost_grok_terminal"
 label = "delegates Grok launch and screen rules"
 
@@ -461,6 +474,11 @@ label = "implements VendorHostAdapter and RuntimePort domain contracts"
 from = "fl_vendor_adapters"
 to = "ferrohost_adapter_antigravity"
 label = "provides the native catalog, terminal launch, and Doctor evidence"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_codex_terminal"
+label = "composes native Codex terminal launch"
 
 [[edges]]
 from = "fl_vendor_adapters"
@@ -576,6 +594,11 @@ label = "reads catalog context settings"
 from = "ferrohost_adapter_ollama"
 to = "ferrohost_adapter_support"
 label = "reuses endpoint and model-list parsing primitives"
+
+[[edges]]
+from = "ferrohost_codex_terminal"
+to = "ferrohost_contracts"
+label = "implements the TerminalLaunch contract"
 
 [[edges]]
 from = "ferrohost_adapter_muse"

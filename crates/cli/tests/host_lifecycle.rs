@@ -2067,7 +2067,14 @@ case '{vendor}' in
   antigravity) printf '%s\n' "${{AGY_CLI_DISABLE_AUTO_UPDATE:-missing}}" ;;
   grok) printf '%s\n' "${{GROK_DISABLE_AUTOUPDATER:-missing}}" ;;
   muse) printf '%s\n' "${{MUSE_NO_AUTO_UPDATE:-missing}}" ;;
-  codex) [ "$1" != --fixture-app-server ] && printf '%s\n' "$1" "$2" ;;
+  codex)
+    if [ "$1" != --fixture-app-server ]; then
+      [ -t 0 ] && [ -t 1 ] || exit 1
+      printf '%s\000' "$@" > codex.argv
+      printf '%s\n' "$CODEX_HOME" "$PATH" "$FL_HOSTED_ID" "${{AGENT_PERSONA-<unset>}}" "${{AGENT_HYDRATION_GENERATION-<unset>}}" > codex.env
+      printf '%s\n' "$1" "$2"
+    fi
+    ;;
 esac >> "$root/startup-policy"
 if [ '{vendor}' = codex ] && [ "$1" != --fixture-app-server ]; then /bin/cat; exit; fi
 while [ ! -f "$root/go" ]; do sleep 0.05; done
@@ -2125,6 +2132,18 @@ exec /bin/cat
                 "owner",
                 "--json",
             ]);
+        if vendor == "codex" {
+            // The dotted effort is accepted by the interactive terminal grammar only. This
+            // exercises the executable's terminal fallback while keeping the remote route live.
+            spin.args([
+                "--model",
+                "gpt-5.4",
+                "--thinking-level",
+                "xhigh.fixture",
+                "--cwd",
+            ])
+            .arg(root.join("."));
+        }
         let output = spin.output().unwrap();
         assert!(
             output.status.success(),
@@ -2183,6 +2202,36 @@ exec /bin/cat
             _ => "1\n",
         };
         assert_eq!(policy, expected, "{vendor} startup update policy");
+        if vendor == "codex" {
+            let argv = std::fs::read_to_string(root.join("codex.argv")).unwrap();
+            assert_eq!(
+                argv.split_terminator('\0').collect::<Vec<_>>(),
+                [
+                    "-c",
+                    "check_for_update_on_startup=false",
+                    "--approve-for-me",
+                    "--remote",
+                    "unix://",
+                    "--model",
+                    "gpt-5.4",
+                    "-c",
+                    "model_reasoning_effort=\"xhigh.fixture\"",
+                    out["prompt"].as_str().unwrap(),
+                ]
+            );
+            let env = std::fs::read_to_string(root.join("codex.env")).unwrap();
+            let path = format!("{}:/usr/bin:/bin", root.join(".local/bin").display());
+            assert_eq!(
+                env.lines().collect::<Vec<_>>(),
+                [
+                    codex_home.to_str().unwrap(),
+                    &path,
+                    "codex:ada",
+                    "<unset>",
+                    "<unset>"
+                ]
+            );
+        }
         assert_eq!(
             status.trim(),
             "0",

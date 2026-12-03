@@ -23,6 +23,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_host_proto",
     "fl_vendor_adapters",
     "ferrohost_adapter_antigravity",
+    CODEX_TERMINAL_COMPONENT,
     "ferrohost_adapter_grok",
     GROK_TERMINAL_COMPONENT,
     "ferrohost_adapter_lemonade",
@@ -47,6 +48,11 @@ pub const CONTRACTS_COMPONENT: &str = "ferrohost_contracts";
 
 /// Workspace Cargo package name of the FerroHost vendor adapter contracts crate.
 pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
+
+const CODEX_TERMINAL_COMPONENT: &str = "ferrohost_codex_terminal";
+
+/// Workspace Cargo package name of the shared Codex terminal leaf.
+pub const CODEX_TERMINAL_PACKAGE: &str = "ferrohost-codex-terminal";
 
 const GROK_TERMINAL_COMPONENT: &str = "ferrohost_grok_terminal";
 
@@ -199,6 +205,11 @@ pub fn check_contracts_isolation(package_deps: &[PackageDep]) -> Vec<String> {
     problems.sort();
     problems.dedup();
     problems
+}
+
+/// Verify that the Codex terminal leaf has no Cargo dependencies beyond the adapter contracts.
+pub fn check_codex_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    check_terminal_isolation(package_deps, CODEX_TERMINAL_PACKAGE)
 }
 
 /// Verify that the Grok terminal leaf has no Cargo dependencies beyond the adapter contracts.
@@ -391,7 +402,8 @@ impl<'a> ArchitectureCheck<'a> {
         for edge in self.model.edges.iter().filter(|edge| {
             matches!(
                 edge.from.as_str(),
-                GROK_TERMINAL_COMPONENT
+                CODEX_TERMINAL_COMPONENT
+                    | GROK_TERMINAL_COMPONENT
                     | LEMONADE_TERMINAL_COMPONENT
                     | MUSE_TERMINAL_COMPONENT
                     | OLLAMA_TERMINAL_COMPONENT
@@ -694,6 +706,63 @@ mod tests {
                 "package `fl-wire` must not depend on `{catalog}` (found path `fl-wire -> {package} -> {catalog}`)"
             )));
         }
+    }
+
+    #[test]
+    fn codex_terminal_only_depends_on_contracts() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let manifest = default_manifest();
+        let mut model = good_model();
+        model.edges.extend([
+            edge("fl_hub", "fl_wire"),
+            edge("fl_wire", CODEX_TERMINAL_COMPONENT),
+            edge("fl_vendor_adapters", CODEX_TERMINAL_COMPONENT),
+            edge(CODEX_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        let mut deps = vec![
+            dep("fl-hub", "fl-wire"),
+            dep("fl-wire", CODEX_TERMINAL_PACKAGE),
+            dep("fl-vendor-adapters", CODEX_TERMINAL_PACKAGE),
+            dep(CODEX_TERMINAL_PACKAGE, CONTRACTS_PACKAGE),
+        ];
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .is_empty()
+        );
+        assert!(check_codex_terminal_isolation(&deps).is_empty());
+        assert!(check_package_dependency_isolation(&deps).is_empty());
+
+        deps.push(dep(CODEX_TERMINAL_PACKAGE, "fl-vendor-adapters"));
+        model
+            .edges
+            .push(edge(CODEX_TERMINAL_COMPONENT, "fl_vendor_adapters"));
+        let problems = ArchitectureCheck::new(&manifest, &model).problems();
+        assert!(problems.iter().any(|p| p.starts_with(
+            "component `ferrohost_codex_terminal` must not depend on `fl_vendor_adapters`"
+        )));
+        assert!(
+            problems.iter().any(
+                |p| p.starts_with("component `fl_hub` must not depend on `fl_vendor_adapters`")
+            )
+        );
+        assert_eq!(
+            check_codex_terminal_isolation(&deps),
+            [
+                "package `ferrohost-codex-terminal` must not depend on `fl-vendor-adapters` (in `Cargo.toml`)"
+            ]
+        );
+        assert_eq!(
+            check_package_dependency_isolation(&deps),
+            [
+                "package `fl-hub` must not depend on `fl-vendor-adapters` (found path `fl-hub -> fl-wire -> ferrohost-codex-terminal -> fl-vendor-adapters`)",
+                "package `fl-wire` must not depend on `fl-vendor-adapters` (found path `fl-wire -> ferrohost-codex-terminal -> fl-vendor-adapters`)",
+            ]
+        );
     }
 
     #[test]

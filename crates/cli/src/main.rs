@@ -1716,6 +1716,168 @@ fn run(cli: Cli) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn composed_codex_terminal_keeps_wire_launch_and_admission_behavior() {
+        use fl_core::At;
+        use fl_core::permissions::{AutoApproval, Posture};
+        use fl_wire::identity::{RouteEntry, VendorRoute};
+        use fl_wire::vendor_adapter::{HostVendorAdapterRegistry, VendorLaunchOptions};
+
+        let native = composed_terminal_adapters().lookup(" CODEX ").unwrap();
+        let embedded = HostVendorAdapterRegistry::default()
+            .lookup("codex")
+            .unwrap();
+        assert!(format!("{native:?}").contains("CodexTerminalAdapter"));
+        assert_eq!(format!("{embedded:?}"), "CodexCliAdapter");
+        let entry = RouteEntry {
+            persona: "ada".into(),
+            route: VendorRoute::Codex {
+                thread_id: "fixture-thread".into(),
+                cwd: None,
+            },
+            updated_at: At::from_unix_millis(1),
+            identity_at: Some(At::from_unix_millis(1)),
+            explicit: true,
+            hosted_id: Some("codex:ada".into()),
+            hydration_generation: Some("fixture-generation".into()),
+            registered_hosted_native_id: Some("fixture-thread".into()),
+            pid_start_time: Some(1),
+        };
+        for adapter in [&native, &embedded] {
+            assert!(!adapter.tool_processes_descend_from_cli());
+            assert_eq!(adapter.binary_env_var(), Some("FL_WIRE_CODEX_BIN"));
+            assert_eq!(adapter.default_binary(), "codex");
+            assert!(adapter.supports_remote_control());
+            assert_eq!(adapter.remote_control_args("ada"), ["--remote", "unix://"]);
+            assert!(adapter.startup_prompt_rules().is_empty());
+            assert_eq!(
+                adapter.check_thinking_level(None, " Future_effort-2.0 "),
+                Ok(())
+            );
+            assert_eq!(adapter.registration_native_id(&entry.route), None);
+            assert!(!adapter.validate_registration(&entry, "ada", "fixture-thread"));
+            assert_eq!(
+                adapter
+                    .build_resume_spec_with_options(
+                        "ada",
+                        "fixture-thread",
+                        None,
+                        None,
+                        None,
+                        VendorLaunchOptions::default(),
+                    )
+                    .unwrap_err(),
+                "vendor `codex` does not support CLI resume launch specs",
+            );
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let local_bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let local_codex = local_bin.join("codex");
+        std::fs::write(&local_codex, "").unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let launch = |model, effort, prompt, options: VendorLaunchOptions| {
+            let build = |adapter: &dyn fl_wire::vendor_adapter::VendorCliAdapter| {
+                adapter.build_launch_spec_with_session_options(
+                    "ada",
+                    Some("fixture-thread"),
+                    model,
+                    effort,
+                    prompt,
+                    Some(home.path()),
+                    options.clone(),
+                )
+            };
+            let actual = build(native.as_ref()).unwrap();
+            assert_eq!(actual, build(embedded.as_ref()).unwrap());
+            assert_eq!(actual.argv[0], native.resolve_binary(Some(home.path())));
+            if std::env::var_os("FL_WIRE_CODEX_BIN").is_none_or(|bin| bin.is_empty()) {
+                assert_eq!(actual.argv[0], local_codex.to_string_lossy());
+            }
+            assert_eq!(
+                actual.env,
+                [(
+                    "PATH".into(),
+                    fl_wire::vendor_adapter::with_local_bin(&local_bin, &path)
+                )]
+            );
+            actual.argv
+        };
+
+        let options = VendorLaunchOptions {
+            posture: Posture::Auto,
+            remote_control: true,
+            ..VendorLaunchOptions::default()
+        };
+        let model = Some(" GPT-custom_5.4 ");
+        let effort = Some(" XHigh \n");
+        let prompt = "--fixture prompt\nsecond line";
+        let compiled = launch(model, effort, prompt, options.clone());
+        assert_eq!(
+            &compiled[1..],
+            [
+                "--approve-for-me",
+                "--remote",
+                "unix://",
+                "--model",
+                "GPT-custom_5.4",
+                "-c",
+                "model_reasoning_effort=\"XHigh\"",
+                "Prompt: --fixture prompt\nsecond line",
+            ],
+        );
+        let precompiled = launch(
+            model,
+            effort,
+            prompt,
+            VendorLaunchOptions {
+                permission_args: Some(vec!["-c".into(), "fixture=\"with spaces\"".into()]),
+                ..options.clone()
+            },
+        );
+        assert_eq!(&precompiled[1..3], ["-c", "fixture=\"with spaces\""]);
+        assert_eq!(&precompiled[3..], &compiled[2..]);
+        let local = launch(
+            Some("gpt-5[1m]"),
+            Some("high low"),
+            prompt,
+            VendorLaunchOptions {
+                remote_control: false,
+                permission_args: Some(vec![]),
+                ..options.clone()
+            },
+        );
+        assert_eq!(&local[1..], ["Prompt: --fixture prompt\nsecond line"]);
+
+        let longest_effort = format!("{}.0", "e".repeat(62));
+        let blank_prompt = " \t\n";
+        let inherited = launch(
+            None,
+            Some(&longest_effort),
+            blank_prompt,
+            VendorLaunchOptions {
+                remote_control: false,
+                auto_approval: Some(AutoApproval::AskHuman),
+                ..options
+            },
+        );
+        assert_eq!(
+            &inherited[1..],
+            [
+                "-a",
+                "on-request",
+                "-s",
+                "workspace-write",
+                "-c",
+                r#"approvals_reviewer="user""#,
+                "-c",
+                &format!("model_reasoning_effort=\"{longest_effort}\""),
+                blank_prompt,
+            ],
+        );
+    }
+
+    #[test]
     fn composed_antigravity_terminal_keeps_wire_launch_and_admission_behavior() {
         use fl_core::At;
         use fl_core::permissions::Posture;

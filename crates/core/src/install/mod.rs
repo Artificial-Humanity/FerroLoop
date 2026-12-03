@@ -24,13 +24,13 @@ mod txn;
 mod unit_template;
 
 pub use arch_check::{
-    ArchitectureCheck, CONTRACTS_COMPONENT, CONTRACTS_PACKAGE, FORBIDDEN_VENDOR_ADAPTER_CONSUMERS,
-    GROK_TERMINAL_PACKAGE, LEGACY_VENDOR_MODULE_ALLOWLIST, LEMONADE_TERMINAL_PACKAGE,
-    MUSE_TERMINAL_PACKAGE, OLLAMA_TERMINAL_PACKAGE, RUNTIME_ONLY, SHARED_COMPONENTS,
-    VENDOR_ADAPTER_COMPONENT, VENDOR_ADAPTER_PACKAGE, check_contracts_isolation,
-    check_grok_terminal_isolation, check_legacy_vendor_module_allowlist,
-    check_local_terminal_isolation, check_muse_terminal_isolation,
-    check_package_dependency_isolation,
+    ArchitectureCheck, CODEX_TERMINAL_PACKAGE, CONTRACTS_COMPONENT, CONTRACTS_PACKAGE,
+    FORBIDDEN_VENDOR_ADAPTER_CONSUMERS, GROK_TERMINAL_PACKAGE, LEGACY_VENDOR_MODULE_ALLOWLIST,
+    LEMONADE_TERMINAL_PACKAGE, MUSE_TERMINAL_PACKAGE, OLLAMA_TERMINAL_PACKAGE, RUNTIME_ONLY,
+    SHARED_COMPONENTS, VENDOR_ADAPTER_COMPONENT, VENDOR_ADAPTER_PACKAGE,
+    check_codex_terminal_isolation, check_contracts_isolation, check_grok_terminal_isolation,
+    check_legacy_vendor_module_allowlist, check_local_terminal_isolation,
+    check_muse_terminal_isolation, check_package_dependency_isolation,
 };
 pub use defaults::default_manifest;
 pub use manifest::{

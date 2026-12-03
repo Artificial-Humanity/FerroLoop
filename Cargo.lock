@@ -460,6 +460,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-codex-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
 name = "ferrohost-contracts"
 version = "0.1.0"
 dependencies = [
@@ -753,6 +760,7 @@ dependencies = [
  "ferrohost-adapter-muse",
  "ferrohost-adapter-ollama",
  "ferrohost-adapter-support",
+ "ferrohost-codex-terminal",
  "fl-core",
  "libc",
  "ring",
@@ -782,6 +790,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ferrohost-codex-terminal",
  "ferrohost-contracts",
  "ferrohost-grok-terminal",
  "ferrohost-lemonade-terminal",
