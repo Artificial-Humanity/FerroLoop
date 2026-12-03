@@ -587,6 +587,11 @@ to = "ferrohost_adapter_support"
 label = "reuses bounded readers and catalog parse primitives"
 
 [[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_codex_terminal"
+label = "shares native Codex launch argument rendering"
+
+[[edges]]
 from = "ferrohost_adapter_grok"
 to = "ferrohost_contracts"
 label = "implements the Catalog and Doctor contracts"

@@ -23,7 +23,10 @@ use std::time::Instant;
 use base64::Engine;
 #[cfg(unix)]
 use base64::engine::general_purpose::STANDARD as BASE64;
-use ferrohost_adapter_codex::CodexVersionAdapter;
+use ferrohost_adapter_codex::{
+    CODEX_BINARY, CODEX_BINARY_ENV_VAR, CodexVersionAdapter, build_hosted_argv,
+    resolve_hosted_binary, validate_hosted_config,
+};
 use fl_core::vendor_adapter::{
     Adapter, AdapterReadiness, ConfigEffectiveScope, Launch, LaunchPrerequisiteRefusal,
     LaunchSignInIssue, Session, TeardownOutcome, TeardownTarget, TurnDeliveryOutcome,
@@ -117,25 +120,7 @@ impl CodexHostAdapter {
     /// Resolve the `codex` binary path using `FL_WIRE_CODEX_BIN`, `<home>/.local/bin/codex`,
     /// or `"codex"`.
     pub fn resolve_binary(&self, home_dir: Option<&Path>) -> String {
-        if let Some(var) = self.binary_env_var()
-            && let Ok(val) = std::env::var(var)
-        {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-        let default_bin = self.default_binary();
-        let resolved_home = home_dir
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-        if let Some(h) = resolved_home {
-            let candidate = h.join(".local").join("bin").join(default_bin);
-            if candidate.is_file() {
-                return candidate.to_string_lossy().into_owned();
-            }
-        }
-        default_bin.to_string()
+        resolve_hosted_binary(home_dir)
     }
 
     /// Resolve the Codex `app-server` Unix control socket path from an explicit endpoint,
@@ -194,22 +179,6 @@ pub fn resolve_codex_control_socket(
     Err("cannot locate the Codex app-server control socket: \
          set FL_WIRE_CODEX_CONTROL_SOCK, CODEX_HOME or HOME"
         .to_string())
-}
-
-fn is_plain_model_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn is_plain_thinking_effort(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn build_codex_launch_env(home_dir: Option<&Path>) -> Vec<(String, String)> {
@@ -347,7 +316,7 @@ impl Adapter for CodexHostAdapter {
 
 impl Launch for CodexHostAdapter {
     fn default_binary(&self) -> &str {
-        "codex"
+        CODEX_BINARY
     }
 
     fn preflight_launch(
@@ -421,28 +390,14 @@ impl Launch for CodexHostAdapter {
         let cfg =
             self.validate_config(request.model.as_deref(), request.thinking_effort.as_deref())?;
         let binary = self.resolve_binary(request.home_dir.as_deref());
-        let mut argv = vec![binary.clone()];
-        argv.extend(permission_args.iter().cloned());
-        if request.remote_control {
-            argv.extend(["--remote".to_string(), "unix://".to_string()]);
-        }
-        if let Some(model) = cfg.normalized_model {
-            argv.extend(["--model".to_string(), model]);
-        }
-        if let Some(level) = cfg.normalized_thinking_effort {
-            argv.extend([
-                "-c".to_string(),
-                format!("model_reasoning_effort=\"{level}\""),
-            ]);
-        }
-        if !request.initial_prompt.trim().is_empty() {
-            let prompt = if request.initial_prompt.starts_with('-') {
-                format!("Prompt: {}", request.initial_prompt)
-            } else {
-                request.initial_prompt.clone()
-            };
-            argv.push(prompt);
-        }
+        let argv = build_hosted_argv(
+            &binary,
+            &permission_args,
+            request.remote_control,
+            cfg.normalized_model.as_deref(),
+            cfg.normalized_thinking_effort.as_deref(),
+            &request.initial_prompt,
+        );
 
         Ok(VendorLaunchPlan {
             vendor_id: self.vendor_id().to_string(),
@@ -458,7 +413,7 @@ impl Launch for CodexHostAdapter {
 
 impl VendorHostAdapter for CodexHostAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_CODEX_BIN")
+        Some(CODEX_BINARY_ENV_VAR)
     }
 
     fn validate_config(
@@ -466,29 +421,8 @@ impl VendorHostAdapter for CodexHostAdapter {
         model: Option<&str>,
         thinking_effort: Option<&str>,
     ) -> Result<VendorConfigSpec, VendorAdapterError> {
-        let normalized_model = match model.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(m) if is_plain_model_id(m) => Some(m.to_string()),
-            Some(bad) => {
-                return Err(VendorAdapterError::InvalidConfig {
-                    vendor: "codex".into(),
-                    reason: format!(
-                        "invalid Codex model id `{bad}`; must be a plain model identifier without context-window tags"
-                    ),
-                });
-            }
-            None => None,
-        };
-        let normalized_thinking_effort =
-            match thinking_effort.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(level) if is_plain_thinking_effort(level) => Some(level.to_string()),
-                Some(bad) => {
-                    return Err(VendorAdapterError::InvalidConfig {
-                        vendor: "codex".into(),
-                        reason: format!("invalid Codex reasoning effort `{bad}`"),
-                    });
-                }
-                None => None,
-            };
+        let (normalized_model, normalized_thinking_effort) =
+            validate_hosted_config(model, thinking_effort)?;
         Ok(VendorConfigSpec {
             normalized_model,
             normalized_thinking_effort,
