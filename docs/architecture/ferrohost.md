@@ -204,17 +204,19 @@ FerroHost owns startup update policy, settings reads, and passive installed-vers
 FerroLoop's Codex host adapter still runs active app-server version observations and matches the
 observed peer to the launched process.
 
-### Native Grok and Muse MCP renderers
+### Native Codex, Grok, and Muse MCP renderers
 
-FerroHost renders fields for each Grok or Muse project server. FerroLoop selects servers,
+FerroHost renders fields for each Codex, Grok, or Muse project server. FerroLoop selects servers,
 serializes the fields, edits TOML or JSON, and manages target checks and ownership records.
 
-The `fl` executable registers both renderers for the CLI and Hub MCP API. Applications that embed
-`fl-mcp` or the Hub MCP API must register the corresponding renderer once per process before
-planning an enabled server that targets Grok or Muse. An eligible plan with an unconfigured
+The `fl` executable registers all three renderers for the CLI and Hub MCP API. Applications that
+embed `fl-mcp` or the Hub MCP API must register the corresponding renderer once per process before
+planning an enabled server that targets Codex, Grok, or Muse. An eligible plan with an unconfigured
 renderer returns `McpError::MissingRenderer` before any file or ownership record changes.
 
 ```rust,ignore
+fl_mcp::vendor::install_codex_mcp_adapter(fl_vendor_adapters::default_codex_mcp_adapter())
+    .expect("could not install Codex MCP renderer");
 fl_mcp::vendor::install_grok_mcp_adapter(fl_vendor_adapters::default_grok_mcp_adapter())
     .expect("could not install Grok MCP renderer");
 fl_mcp::vendor::install_muse_mcp_adapter(fl_vendor_adapters::default_muse_mcp_adapter())

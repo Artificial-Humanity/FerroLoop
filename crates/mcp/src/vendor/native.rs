@@ -8,6 +8,10 @@ use ferrohost_contracts::{
 };
 use std::sync::OnceLock;
 
+pub(super) static CODEX: Renderer = Renderer::new(
+    VendorName::Codex,
+    ferrohost_codex_mcp_target::PROJECT_MCP_TARGET,
+);
 pub(super) static GROK: Renderer = Renderer::new(
     VendorName::Grok,
     ferrohost_grok_mcp_target::PROJECT_MCP_TARGET,
@@ -71,6 +75,16 @@ impl Renderer {
     }
 }
 
+/// Installs the project MCP renderer once, before the application plans enabled Codex servers.
+pub fn install_codex_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'static str> {
+    CODEX.install(adapter).map_err(|error| match error {
+        InstallError::ConflictingTarget => {
+            "the Codex MCP renderer does not match the Codex project target"
+        }
+        InstallError::AlreadyInstalled => "the Codex MCP renderer is already installed",
+    })
+}
+
 /// Installs the project MCP renderer once, before the application plans enabled Grok servers.
 pub fn install_grok_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'static str> {
     GROK.install(adapter).map_err(|error| match error {
@@ -94,6 +108,7 @@ pub fn install_muse_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'stati
 /// A missing native renderer must stop planning before a refusal can be treated as a deletion.
 pub(crate) fn require_renderer(vendor: VendorName) -> Result<(), McpError> {
     match vendor {
+        VendorName::Codex => CODEX.get().map(|_| ()),
         VendorName::Grok => GROK.get().map(|_| ()),
         VendorName::Muse => MUSE.get().map(|_| ()),
         _ => Ok(()),

@@ -101,6 +101,11 @@ pub fn default_terminal_adapters() -> impl IntoIterator<Item = Arc<dyn TerminalL
     ]
 }
 
+/// Codex project MCP renderer shared by the executable's MCP commands and Hub.
+pub fn default_codex_mcp_adapter() -> &'static ferrohost_adapter_codex::CodexMcpAdapter {
+    &ferrohost_adapter_codex::CodexMcpAdapter
+}
+
 /// Project MCP renderer shared by the executable's MCP commands and Hub.
 pub fn default_grok_mcp_adapter() -> &'static ferrohost_adapter_grok::GrokMcpAdapter {
     &ferrohost_adapter_grok::GrokMcpAdapter

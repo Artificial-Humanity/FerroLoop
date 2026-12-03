@@ -2,9 +2,19 @@ use ferrohost_contracts::{Adapter, Mcp, McpConfig, McpServer};
 use fl_mcp::McpError;
 use fl_mcp::catalog::{Catalog, VendorName};
 use fl_mcp::sync::{self, Action, Owned, Record, Switches};
-use fl_mcp::vendor::{install_grok_mcp_adapter, install_muse_mcp_adapter, vendor};
+use fl_mcp::vendor::{
+    install_codex_mcp_adapter, install_grok_mcp_adapter, install_muse_mcp_adapter, vendor,
+};
 use sha2::{Digest, Sha256};
 use std::fs;
+
+#[test]
+fn missing_renderer_refuses_the_plan_and_preserves_an_owned_codex_entry() {
+    missing_renderer_preserves_owned_entry(
+        VendorName::Codex,
+        b"[mcp_servers.tool]\ncommand = \"old-command\"\n",
+    );
+}
 
 #[test]
 fn missing_renderer_refuses_the_plan_and_preserves_an_owned_grok_entry() {
@@ -98,6 +108,7 @@ fn a_catalog_without_eligible_native_renderers_can_plan_and_sync() {
     assert_eq!(claude.entries[0].action, Action::Add);
     sync::apply(&plan).unwrap();
     assert!(root.join(".mcp.json").is_file());
+    assert!(!root.join(".codex/config.toml").exists());
     assert!(!root.join(".grok/config.toml").exists());
     assert!(!root.join(".muse/settings.json").exists());
 }
@@ -123,6 +134,10 @@ fn a_renderer_with_the_wrong_target_is_refused() {
         }
     }
 
+    assert_eq!(
+        install_codex_mcp_adapter(&WrongTarget(VendorName::Codex)),
+        Err("the Codex MCP renderer does not match the Codex project target")
+    );
     assert_eq!(
         install_grok_mcp_adapter(&WrongTarget(VendorName::Grok)),
         Err("the Grok MCP renderer does not match the Grok project target")

@@ -304,7 +304,7 @@ fn registry_and_add_from_it_then_sync_write_every_vendor_file() {
 }
 
 #[test]
-fn grok_sync_preserves_order_escaping_and_foreign_toml() {
+fn codex_and_grok_sync_preserve_order_escaping_and_foreign_toml() {
     let w = World::new();
     fs::create_dir_all(w.app().join(".fl")).unwrap();
     fs::write(
@@ -312,18 +312,18 @@ fn grok_sync_preserves_order_escaping_and_foreign_toml() {
         r#"[server."remote"]
 transport = "http"
 url = "https://mcp.example.com"
-vendors = ["grok"]
+vendors = ["codex", "grok"]
 headers.X-Z = "tabs\there"
 headers.X-A = 'a"b'
-headers.X-Z-Secret = { secret = true, env = "GROK_Z_TOKEN" }
-headers.X-A-Secret = { secret = true, env = "GROK_A_TOKEN" }
-headers.authorization = { secret = true, env = "GROK_BEARER_TOKEN", scheme = "bEaReR" }
+headers.X-Z-Secret = { secret = true, env = "Z_TOKEN" }
+headers.X-A-Secret = { secret = true, env = "A_TOKEN" }
+headers.authorization = { secret = true, env = "BEARER_TOKEN", scheme = "bEaReR" }
 
 [server.stdio]
 transport = "stdio"
 command = 'C:\path\tool'
 args = ['a"b', "line\nbreak"]
-vendors = ["grok"]
+vendors = ["codex", "grok"]
 env.Z_MODE = "last"
 env.A_MODE = "first"
 env.Z_TOKEN = { secret = true }
@@ -333,7 +333,7 @@ env.A_TOKEN = { secret = true, env = "A_TOKEN" }
 enabled = false
 transport = "stdio"
 command = "disabled"
-vendors = ["grok"]
+vendors = ["codex", "grok"]
 
 [server.excluded]
 transport = "stdio"
@@ -343,28 +343,36 @@ vendors = ["claude"]
 [server.events]
 transport = "sse"
 url = "https://mcp.example.com/sse"
-vendors = ["grok"]
+vendors = ["codex", "grok"]
 "#,
     )
     .unwrap();
     const FOREIGN: &str = "# user config\nmodel  = \"grok\" # chosen\n\n[mcp_servers.\"foreign.tool\"]\ncommand = 'foreign'\n";
-    fs::create_dir_all(w.app().join(".grok")).unwrap();
-    fs::write(w.app().join(GROK), FOREIGN).unwrap();
+    for target in [CODEX, GROK] {
+        let file = w.app().join(target);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, FOREIGN).unwrap();
+    }
 
-    let (out, _) = w.ok(&["sync"]);
-    assert!(out.contains(
-        "Grok cannot run server `events`: Grok connects to streamable HTTP servers only, not SSE. \
-         It is left out of .grok/config.toml; the other vendors still get it. To say so in the \
-         catalog, give the server a `vendors` list without `grok`"
-    ));
+    const FIXTURE_SECRET: &str = "fixture-bearer-value";
+    let result = w
+        .fl_in(&w.app())
+        .args(["mcp", "sync"])
+        .env("BEARER_TOKEN", FIXTURE_SECRET)
+        .assert()
+        .success();
+    let out = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    let err = std::str::from_utf8(&result.get_output().stderr).unwrap();
+    assert!(!out.contains(FIXTURE_SECRET));
+    assert!(!err.contains(FIXTURE_SECRET));
     let expected = format!(
         "{FOREIGN}{}",
         r#"
 [mcp_servers.remote]
 url = "https://mcp.example.com"
-bearer_token_env_var = "GROK_BEARER_TOKEN"
+bearer_token_env_var = "BEARER_TOKEN"
 http_headers = { X-A = 'a"b', X-Z = "tabs\there" }
-env_http_headers = { X-A-Secret = "GROK_A_TOKEN", X-Z-Secret = "GROK_Z_TOKEN" }
+env_http_headers = { X-A-Secret = "A_TOKEN", X-Z-Secret = "Z_TOKEN" }
 
 [mcp_servers.stdio]
 command = 'C:\path\tool'
@@ -375,10 +383,19 @@ env = { A_MODE = "first", Z_MODE = "last" }
 env_vars = ["A_TOKEN", "Z_TOKEN"]
 "#
     );
-    assert_eq!(w.read(GROK), expected);
+    for (vendor, id, target) in [("Codex", "codex", CODEX), ("Grok", "grok", GROK)] {
+        assert!(out.contains(&format!(
+            "{vendor} cannot run server `events`: {vendor} connects to streamable HTTP servers only, \
+             not SSE. It is left out of {target}; the other vendors still get it. To say so in the \
+             catalog, give the server a `vendors` list without `{id}`"
+        )));
+        assert_eq!(w.read(target), expected);
+    }
     w.ok(&["check"]);
     w.ok(&["sync"]);
-    assert_eq!(w.read(GROK), expected);
+    for target in [CODEX, GROK] {
+        assert_eq!(w.read(target), expected);
+    }
 }
 
 #[test]

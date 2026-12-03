@@ -788,6 +788,8 @@ fn composed_terminal_adapters() -> fl_wire::vendor_adapter::HostVendorAdapterReg
 }
 
 fn compose_project_mcp_adapters() {
+    fl_mcp::vendor::install_codex_mcp_adapter(fl_vendor_adapters::default_codex_mcp_adapter())
+        .expect("could not install the Codex MCP renderer before command dispatch");
     fl_mcp::vendor::install_grok_mcp_adapter(fl_vendor_adapters::default_grok_mcp_adapter())
         .expect("could not install the Grok MCP renderer before command dispatch");
     fl_mcp::vendor::install_muse_mcp_adapter(fl_vendor_adapters::default_muse_mcp_adapter())

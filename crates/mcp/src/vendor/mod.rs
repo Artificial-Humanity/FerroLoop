@@ -12,6 +12,7 @@ mod grok;
 mod json;
 mod muse;
 mod native;
+mod toml_file;
 
 pub use antigravity::Antigravity;
 pub use claude::Claude;
@@ -26,7 +27,7 @@ pub(crate) use custom::{custom_name, custom_names, custom_vendor};
 pub use grok::Grok;
 pub use muse::Muse;
 pub(crate) use native::require_renderer;
-pub use native::{install_grok_mcp_adapter, install_muse_mcp_adapter};
+pub use native::{install_codex_mcp_adapter, install_grok_mcp_adapter, install_muse_mcp_adapter};
 
 use crate::catalog::{EnvValue, HeaderValue, Server, VendorName};
 use ferrohost_contracts::{McpConfig, McpConfigValue, McpProjectLayout, McpProjectTarget};
@@ -79,7 +80,7 @@ fn open_project(
             default_top,
         } => Kind::Json(json::open_with(path, bytes, servers_key, default_top)?),
         McpProjectLayout::Toml { servers_key } => {
-            Kind::Toml(codex::open(path, bytes, servers_key)?)
+            Kind::Toml(toml_file::open(path, bytes, servers_key)?)
         }
     };
     Ok(VendorFile { kind })
@@ -148,7 +149,7 @@ pub struct VendorFile {
 #[derive(Debug, Clone)]
 enum Kind {
     Json(json::JsonFile),
-    Toml(codex::TomlFile),
+    Toml(toml_file::TomlFile),
 }
 
 impl VendorFile {
@@ -319,13 +320,21 @@ pub(crate) mod fixtures {
             fn write_config<'a>(&self, server: McpServer<'a>) -> Result<McpConfig<'a>, String> {
                 use McpConfigValue::{List, Text};
                 match server {
-                    McpServer::Stdio { command, args, .. } => Ok(vec![
-                        ("command", Text(command)),
-                        ("args", List(args.iter().map(String::as_str).collect())),
-                    ]),
+                    McpServer::Stdio { command, args, .. } => {
+                        let mut fields = vec![("command", Text(command))];
+                        if !args.is_empty() {
+                            fields.push(("args", List(args.iter().map(String::as_str).collect())));
+                        }
+                        Ok(fields)
+                    }
                     McpServer::Http { url, .. } => Ok(vec![("url", Text(url))]),
-                    McpServer::Sse { .. } if self.0 == VendorName::Grok => {
-                        Err("Grok connects to streamable HTTP servers only, not SSE".into())
+                    McpServer::Sse { .. }
+                        if matches!(self.0, VendorName::Codex | VendorName::Grok) =>
+                    {
+                        Err(format!(
+                            "{} connects to streamable HTTP servers only, not SSE",
+                            super::vendor(self.0).title()
+                        ))
                     }
                     McpServer::Sse { url, .. } => Ok(vec![("url", Text(url))]),
                 }
@@ -334,6 +343,11 @@ pub(crate) mod fixtures {
 
         static INSTALL: Once = Once::new();
         INSTALL.call_once(|| {
+            super::install_codex_mcp_adapter(&TestRenderer(
+                VendorName::Codex,
+                &[".codex/config.toml"],
+            ))
+            .unwrap();
             super::install_grok_mcp_adapter(&TestRenderer(
                 VendorName::Grok,
                 &[".grok/config.toml"],
@@ -565,6 +579,7 @@ mod tests {
             include_str!("muse.rs"),
             include_str!("native.rs"),
             include_str!("grok.rs"),
+            include_str!("toml_file.rs"),
         ] {
             for read in ["env::var", "var_os"] {
                 assert!(
@@ -577,6 +592,7 @@ mod tests {
 
     #[test]
     fn a_refusal_names_the_vendor_the_server_the_reason_and_the_file() {
+        install_test_renderers();
         let refused = vendor(VendorName::Codex)
             .render("events", &server(SSE))
             .unwrap_err();

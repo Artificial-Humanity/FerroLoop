@@ -413,6 +413,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "ferrohost-adapter-support",
+ "ferrohost-codex-mcp-target",
  "ferrohost-codex-terminal",
  "ferrohost-contracts",
  "serde",

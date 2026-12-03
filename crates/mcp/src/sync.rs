@@ -288,9 +288,9 @@ impl fmt::Display for Plan {
 /// directory of ownership records; `replace` names the refused entries to
 /// overwrite. Reads, never writes.
 ///
-/// Install the [Grok](vendor::install_grok_mcp_adapter) and
-/// [Muse](vendor::install_muse_mcp_adapter) renderers before planning an enabled
-/// server whose catalog permits the corresponding vendor.
+/// Install the [Codex](vendor::install_codex_mcp_adapter),
+/// [Grok](vendor::install_grok_mcp_adapter), and [Muse](vendor::install_muse_mcp_adapter)
+/// renderers before planning an enabled server whose catalog permits the corresponding vendor.
 pub fn plan(
     root: &Path,
     catalog: &Catalog,

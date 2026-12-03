@@ -128,6 +128,8 @@ fn fixture() -> Fixture {
 fn hub(base: &Path, repo: &Path, home: &Path) -> HubState {
     static COMPOSE_MCP: std::sync::Once = std::sync::Once::new();
     COMPOSE_MCP.call_once(|| {
+        fl_mcp::vendor::install_codex_mcp_adapter(fl_vendor_adapters::default_codex_mcp_adapter())
+            .unwrap();
         fl_mcp::vendor::install_grok_mcp_adapter(fl_vendor_adapters::default_grok_mcp_adapter())
             .unwrap();
         fl_mcp::vendor::install_muse_mcp_adapter(fl_vendor_adapters::default_muse_mcp_adapter())
