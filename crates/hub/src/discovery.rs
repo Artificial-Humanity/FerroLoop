@@ -14681,6 +14681,49 @@ not json
     }
 
     #[test]
+    fn codex_context_usage_keeps_legacy_path_and_row_selection() {
+        let home = TempDir::new().unwrap();
+        let raw = concat!(
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":8},"model_context_window":80}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":0},"total_token_usage":{"total_tokens":21},"model_context_window":210}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"token_\u0063ount","info":{"last_token_usage":{"total_tokens":31},"model_context_window":310}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":410}}}"#,
+        );
+
+        let substring_only = home.path().join("retained.codex-copy");
+        let outer_config = home.path().join(".codex");
+        let nearest_config = outer_config.join("archive/.codex");
+        for dir in [&substring_only, &nearest_config] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("observed.jsonl"), raw).unwrap();
+        }
+        fs::write(
+            outer_config.join("config.toml"),
+            "model_context_window = 900\n",
+        )
+        .unwrap();
+        fs::write(
+            nearest_config.join("config.toml"),
+            "model_context_window_shadow = 100\nmodel_context_window = 0\nmodel_context_window = legacy(5_00) # 9\n",
+        )
+        .unwrap();
+        for (dir, max_tokens) in [(substring_only, 210), (nearest_config, 500)] {
+            assert_eq!(
+                context_at(&dir.join("observed.jsonl")),
+                Some(SessionContextUsage {
+                    used_tokens: 21,
+                    max_tokens,
+                    source: ContextWindowSource::Reported,
+                    offered_windows: Vec::new(),
+                }),
+            );
+        }
+    }
+
+    #[test]
     fn codex_discovery_keeps_cache_order_and_uses_the_first_exact_window() {
         let home = TempDir::new().unwrap();
         let path = codex_rollout(
