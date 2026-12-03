@@ -170,9 +170,21 @@ paths = ["submodules/FerroHost/adapters/local/**"]
 id = "ferrohost_adapter_muse"
 title = "FerroHost Muse Adapter"
 kind = "crate"
-description = "Muse native version and update evidence"
+description = "Muse native version and update evidence and terminal adapter"
 package = "ferrohost-adapter-muse"
-paths = ["submodules/FerroHost/adapters/muse/**"]
+paths = [
+    "submodules/FerroHost/adapters/muse/Cargo.toml",
+    "submodules/FerroHost/adapters/muse/src/**",
+    "submodules/FerroHost/adapters/muse/tests/**",
+]
+
+[[components]]
+id = "ferrohost_muse_terminal"
+title = "FerroHost Muse Terminal"
+kind = "crate"
+description = "Native Muse launch, model and effort selection, and hook-trust screen rule"
+package = "ferrohost-muse-terminal"
+paths = ["submodules/FerroHost/adapters/muse/terminal/**"]
 
 [[components]]
 id = "ferrohost_adapter_ollama"
@@ -404,6 +416,11 @@ to = "ferrohost_grok_terminal"
 label = "delegates Grok launch and screen rules"
 
 [[edges]]
+from = "fl_wire"
+to = "ferrohost_muse_terminal"
+label = "delegates Muse launch, model validation, and hook-trust screen rules"
+
+[[edges]]
 from = "fl_vendor_adapters"
 to = "fl_core"
 label = "implements VendorHostAdapter and RuntimePort domain contracts"
@@ -426,7 +443,7 @@ label = "composes the native local model catalog"
 [[edges]]
 from = "fl_vendor_adapters"
 to = "ferrohost_adapter_muse"
-label = "composes native Doctor evidence"
+label = "composes native Doctor evidence and terminal launch and shares the model and effort choices"
 
 [[edges]]
 from = "fl_vendor_adapters"
@@ -507,6 +524,16 @@ label = "implements the Doctor contract"
 from = "ferrohost_adapter_muse"
 to = "ferrohost_adapter_support"
 label = "reuses bounded readers for native version evidence"
+
+[[edges]]
+from = "ferrohost_adapter_muse"
+to = "ferrohost_muse_terminal"
+label = "re-exports the native terminal adapter, model IDs, and effort choices"
+
+[[edges]]
+from = "ferrohost_muse_terminal"
+to = "ferrohost_contracts"
+label = "implements the TerminalLaunch and Screen contracts"
 
 [[edges]]
 from = "ferrohost_adapter_support"

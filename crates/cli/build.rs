@@ -17,6 +17,7 @@ fn main() {
         "../../submodules/FerroHost/adapters/lemonade",
         "../../submodules/FerroHost/adapters/local",
         "../../submodules/FerroHost/adapters/muse",
+        "../../submodules/FerroHost/adapters/muse/terminal",
         "../../submodules/FerroHost/adapters/ollama",
         "../../submodules/FerroHost/adapters/support",
         "../../submodules/FerroHost/contracts",

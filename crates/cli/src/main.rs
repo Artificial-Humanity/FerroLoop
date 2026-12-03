@@ -1988,6 +1988,113 @@ mod tests {
     }
 
     #[test]
+    fn composed_muse_terminal_keeps_wire_launch_and_admission_behavior() {
+        use fl_core::permissions::Posture;
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        use fl_wire::vendor_adapter::{HostVendorAdapterRegistry, VendorLaunchOptions};
+
+        let registry = composed_terminal_adapters();
+        let native = registry.lookup(" MUSE ").unwrap();
+        let embedded = HostVendorAdapterRegistry::default().lookup("muse").unwrap();
+        assert!(format!("{native:?}").contains("MuseTerminalAdapter"));
+        assert_eq!(format!("{embedded:?}"), "MuseCliAdapter");
+        assert_eq!(native.default_binary(), embedded.default_binary());
+        assert_eq!(native.binary_env_var(), Some("FL_WIRE_MUSE_BIN"));
+        assert!(!native.supports_remote_control());
+        assert!(native.remote_control_args("ada").is_empty());
+        assert!(native.startup_prompt_rules().is_empty());
+        assert!(native.tool_processes_descend_from_cli());
+        assert_eq!(native.check_thinking_level(None, " HIGH "), Ok(()));
+        assert_eq!(
+            native.check_thinking_level(None, " extreme "),
+            embedded.check_thinking_level(None, " extreme ")
+        );
+        let route = VendorRoute::Muse {
+            session_id: "fixture-native".into(),
+            cwd: None,
+            tmux_target: Some("muse:ada".into()),
+            tmux_pane: None,
+        };
+        let mut routes = RouteTable::default();
+        routes.upsert("ada", route, fl_core::at::At::from_unix_millis(1));
+        let entry = routes.get("ada").unwrap();
+        for adapter in [&native, &embedded] {
+            assert_eq!(adapter.registration_native_id(&entry.route), None);
+            assert!(!adapter.validate_registration(entry, "ada", "fixture-native"));
+            assert_eq!(
+                adapter
+                    .build_resume_spec_with_options(
+                        "ada",
+                        "fixture-native",
+                        None,
+                        None,
+                        None,
+                        VendorLaunchOptions::default(),
+                    )
+                    .unwrap_err(),
+                "vendor `muse` does not support CLI resume launch specs",
+            );
+        }
+
+        let launch = |posture, permission_args: Option<&[&str]>| {
+            let options = VendorLaunchOptions {
+                posture,
+                remote_control: true,
+                permission_args: permission_args
+                    .map(|args| args.iter().map(|&arg| arg.into()).collect()),
+                ..VendorLaunchOptions::default()
+            };
+            let build = |adapter: &dyn fl_wire::vendor_adapter::VendorCliAdapter| {
+                adapter.build_launch_spec_with_options(
+                    "ada",
+                    Some(" Muse-Spark "),
+                    Some(" HIGH "),
+                    "--fixture prompt\nsecond line",
+                    None,
+                    options.clone(),
+                )
+            };
+            let actual = build(&*native);
+            assert_eq!(actual, build(&*embedded));
+            actual
+        };
+        let compiled = ["--approval-mode", "on-request", "--approval-judge", "on"];
+        let mut sandbox_off = compiled.to_vec();
+        sandbox_off.push("--disable-sandbox");
+        let mut sandbox_on = compiled.to_vec();
+        sandbox_on.extend(["--sandbox-network", "enabled"]);
+        for (given, expected) in [
+            (None, sandbox_off.as_slice()),
+            (Some(sandbox_off.as_slice()), sandbox_off.as_slice()),
+            (Some(sandbox_on.as_slice()), sandbox_on.as_slice()),
+            (Some([].as_slice()), [].as_slice()),
+        ] {
+            let spec = launch(Posture::Auto, given).unwrap();
+            assert_eq!(
+                &spec.argv[1..5],
+                ["--model", "muse-spark-1.3", "--reasoning-effort", "high"]
+            );
+            assert_eq!(&spec.argv[5..spec.argv.len() - 1], expected);
+            assert_eq!(
+                spec.argv.last().unwrap(),
+                "Prompt: --fixture prompt\nsecond line"
+            );
+            assert_eq!(
+                spec.env,
+                [
+                    ("AGENT_PERSONA".into(), "ada".into()),
+                    ("MUSE_NO_AUTO_UPDATE".into(), "1".into())
+                ]
+            );
+        }
+        assert!(
+            launch(Posture::Plan, None)
+                .unwrap_err()
+                .contains("plan needs a caller-verified read-only permission profile")
+        );
+    }
+
+    #[test]
     fn a_hook_that_cannot_start_does_not_block_the_agent() {
         assert_eq!(hook_exit_code(Err(anyhow::anyhow!("bad config"))), 1);
         assert_eq!(hook_exit_code(Ok(0)), 0);

@@ -452,6 +452,123 @@ exec /bin/cat
 }
 
 #[test]
+fn muse_terminal_launch_keeps_native_argv_environment_and_preflight() {
+    let f = Fixture::new();
+    let root = f.root.path();
+    let cwd = root.join("Muse project");
+    std::fs::create_dir(&cwd).unwrap();
+    let binary = root.join("custom muse");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+test -t 0
+test -t 1
+printf '%s\000' "$@" > muse.argv
+printf '%s\n' "$AGENT_PERSONA" "$FL_HOSTED_ID" "$AGENT_HYDRATION_GENERATION" "$MUSE_NO_AUTO_UPDATE" "$PATH" > muse.env
+: > muse.ready
+exec /bin/cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let spawn = |posture, effort| {
+        f.command()
+            .env("FL_WIRE_MUSE_BIN", &binary)
+            .args([
+                "agent",
+                "spin-up",
+                "ada",
+                "--project",
+                "FerroLoop",
+                "--role",
+                "assistant",
+                "--vendor",
+                "muse",
+                "--model",
+                " Muse-Spark ",
+                "--thinking-level",
+                effort,
+                "--posture",
+                posture,
+                "--by",
+                "owner",
+                "--json",
+                "--cwd",
+            ])
+            .arg(&cwd)
+            .output()
+            .unwrap()
+    };
+    for (posture, effort, reason) in [
+        (
+            "plan",
+            "high",
+            "plan needs a caller-verified read-only permission profile",
+        ),
+        ("auto", "extreme", "muse supports thinking_level"),
+    ] {
+        let refused = spawn(posture, effort);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!cwd.join("muse.argv").exists());
+        assert!(f.rpc().list_sessions().unwrap().is_empty());
+    }
+    let records = f.json(&["state", "list", "--concern", "runtime", "--json"], false);
+    assert!(records.as_array().unwrap().is_empty(), "{records}");
+
+    let started = spawn("auto", " HIGH ");
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let response: Value = serde_json::from_slice(&started.stdout).unwrap();
+    assert_eq!(response["runtime_spawned"], true, "{response}");
+    assert_eq!(response["tmux_target"], "muse:ada");
+    assert!(f.running("muse.ada"));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cwd.join("muse.ready").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "Muse PTY did not run in its working directory"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let argv = std::fs::read_to_string(cwd.join("muse.argv")).unwrap();
+    assert_eq!(
+        argv.split_terminator('\0').collect::<Vec<_>>(),
+        [
+            "--model",
+            "muse-spark-1.3",
+            "--reasoning-effort",
+            "high",
+            "--approval-mode",
+            "on-request",
+            "--approval-judge",
+            "on",
+            "--disable-sandbox",
+            response["prompt"].as_str().unwrap(),
+        ]
+    );
+    let env = std::fs::read_to_string(cwd.join("muse.env")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", root.join(".local/bin").display());
+    assert_eq!(
+        env.lines().collect::<Vec<_>>(),
+        [
+            "ada",
+            "muse:ada",
+            response["hydration_generation"].as_str().unwrap(),
+            "1",
+            &path,
+        ]
+    );
+}
+
+#[test]
 fn host_list_preserves_live_rows_without_migrating_a_store() {
     let f = Fixture::new();
     f.raw_spawn("Ada.claude", Some("claude:ada"));

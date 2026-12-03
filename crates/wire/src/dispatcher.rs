@@ -7703,7 +7703,7 @@ fn classify_normalized_screen_blocker(
     if ((include_ambiguous_markers
         || (vendor == "claude" && claude_screen_is_workspace_trust_dialog(cleaned)))
         && normalized_screen_has_dialog_or_menu_markers(cleaned, None, None, &[]))
-        || (vendor == "muse" && muse_screen_is_hook_trust_dialog(cleaned))
+        || (vendor == "muse" && ferrohost_muse_terminal::screen_is_hook_trust_dialog(cleaned))
     {
         return Some(HostedScreenBlocker::BlockingDialog);
     }
@@ -7803,27 +7803,6 @@ fn claude_screen_is_workspace_trust_dialog(cleaned: &str) -> bool {
             .map(|line| line.trim_start_matches('❯').trim_start())
             .eq(["Yes, I trust this folder", "No, exit"])
         && lines.any(|line| line.starts_with("Quick safety check:"))
-}
-
-fn muse_screen_is_hook_trust_dialog(cleaned: &str) -> bool {
-    // Muse places its hook-trust choices at the bottom, separated from the title by blank rows.
-    let mut lines = cleaned
-        .lines()
-        .rev()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .take(12);
-    lines.next() == Some("Up/Down to choose, Enter to confirm. Esc continues without trusting.")
-        && lines
-            .by_ref()
-            .take(3)
-            .map(|line| line.strip_prefix("⟩ ").unwrap_or(line))
-            .eq([
-                "3. Continue without trusting",
-                "2. Trust all and continue",
-                "1. Review hooks",
-            ])
-        && lines.any(|line| line == "Review plugin hooks")
 }
 
 fn retained_fence_submit_proven(

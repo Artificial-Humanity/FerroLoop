@@ -72,6 +72,8 @@
 
 use std::time::SystemTime;
 
+pub use ferrohost_adapter_muse::TIER_ORDER;
+use ferrohost_adapter_muse::{MUSE_CATALOG_MODELS as MUSE_BUILT_IN_MODELS, MUSE_DEFAULT_MODEL};
 use fl_core::permissions::Vendor;
 use fl_core::vendor_adapter::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, ColourToken, ModelOption, Provenance,
@@ -87,15 +89,6 @@ use crate::catalog_parse::{
     ModelList, ParseError, ParseReport, ParsedCatalog, SkipReason, SkippedFile, SkippedRow,
     context_window, efforts, label, parse_json, row_id,
 };
-
-/// The model a Muse launch sends when no model is chosen: `MUSE_DEFAULT_MODEL` in
-/// `crates/wire/src/vendor_adapter.rs`. This crate does not depend on `fl-wire`; the composition
-/// test in `fl-cli` (`cmd::agent::tests`) checks that the two are equal.
-pub(crate) const MUSE_DEFAULT_MODEL: &str = "muse-wonder-full-1.0";
-
-/// Muse models FerroDeck (`MUSE_MODEL_OPTIONS` in `ChatPane.tsx`) and the Hub
-/// (`MUSE_CATALOG_MODELS` in `crates/wire/src/vendor_adapter.rs`) offer today, in that order.
-const MUSE_BUILT_IN_MODELS: [&str; 3] = [MUSE_DEFAULT_MODEL, "muse-wonder-1.0", "muse-spark-1.3"];
 
 /// The efforts FerroDeck offers every model today (`THINKING_LEVEL_OPTIONS` in
 /// `AgentSettingsModal.tsx`). A launch sends no effort unless the user chooses one. The
@@ -282,13 +275,6 @@ fn muse_catalog(mut models: Vec<ModelOption>, models_source: Provenance) -> Vend
         permission_source: Provenance::built_in(),
     }
 }
-
-/// Muse effort tiers in the order the CLI accepts them: `MUSE_REASONING_EFFORTS` in
-/// `crates/wire/src/vendor_adapter.rs`. This crate does not depend on `fl-wire`; the
-/// composition test in `fl-cli` (`cmd::agent::tests`) checks that the two are equal.
-pub const TIER_ORDER: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
 
 /// Tiers a launch accepts but the catalog does not offer (owner decision D-c). The composition
 /// test in `fl-cli` checks that a launch accepts each of them.

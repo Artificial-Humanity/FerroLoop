@@ -171,6 +171,15 @@ fn a_peer_needs_the_owner_for_a_permission_past_the_unconfirmed_presets() {
             200,
         ),
         (
+            "muse policy sandbox off",
+            with(
+                body("ada", "muse"),
+                "permission_policy",
+                policy("auto", "off", "acknowledge"),
+            ),
+            200,
+        ),
+        (
             "policy acknowledge",
             with(
                 body("ada", "claude"),

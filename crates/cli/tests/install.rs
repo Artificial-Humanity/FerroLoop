@@ -645,6 +645,25 @@ fn install_manifest_matches_the_code() {
         "Grok terminal leaf depends on more than the contracts:\n{}",
         grok_problems.join("\n")
     );
+    let muse_terminal = fl_core::install::MUSE_TERMINAL_PACKAGE;
+    for (from, to) in [
+        (muse_terminal, fl_core::install::CONTRACTS_PACKAGE),
+        ("ferrohost-adapter-muse", muse_terminal),
+        ("fl-wire", muse_terminal),
+    ] {
+        assert!(
+            scan.package_deps
+                .iter()
+                .any(|dep| { dep.from_package == from && dep.to_package == to }),
+            "missing package edge {from} -> {to}"
+        );
+    }
+    let muse_problems = fl_core::install::check_muse_terminal_isolation(&scan.package_deps);
+    assert!(
+        muse_problems.is_empty(),
+        "Muse terminal leaf depends on more than the contracts:\n{}",
+        muse_problems.join("\n")
+    );
     let mod_problems = fl_core::install::check_legacy_vendor_module_allowlist(&scan.repo_files);
     assert!(
         mod_problems.is_empty(),

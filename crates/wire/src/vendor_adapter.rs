@@ -17,6 +17,10 @@ pub use ferrohost_contracts::argv::{
 };
 pub use ferrohost_contracts::{LaunchSpec, StartupPromptRule, VendorLaunchOptions};
 pub use ferrohost_grok_terminal::GROK_DIRECTORY_TRUST_PROMPT;
+pub use ferrohost_muse_terminal::{
+    MUSE_CATALOG_MODELS, MUSE_DEFAULT_MODEL, TIER_ORDER as MUSE_REASONING_EFFORTS,
+    normalize_muse_model, normalize_muse_reasoning_effort,
+};
 // The contracts the CLI tier implements. Re-exported so FerroLoop callers can name them here.
 pub use ferrohost_contracts::{Adapter, Launch, Screen, Session, TerminalLaunch};
 
@@ -26,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use ferrohost_grok_terminal::GrokTerminalAdapter;
+use ferrohost_muse_terminal::MuseTerminalAdapter;
 use fl_core::VendorAdapterError;
 use fl_core::permissions::{
     AutoApproval, Effect, EvidenceClass, LaunchPermission, Origin, Posture, ReceiptClass,
@@ -320,34 +325,6 @@ pub trait VendorCliAdapter: Launch + Session + Screen {
     }
 }
 
-/// The Muse model used when none is requested (or the request is unusable).
-pub const MUSE_DEFAULT_MODEL: &str = "muse-wonder-full-1.0";
-
-/// The Muse catalog model ids the CLI accepts for `--model`, default first.
-pub const MUSE_CATALOG_MODELS: [&str; 3] =
-    [MUSE_DEFAULT_MODEL, "muse-wonder-1.0", "muse-spark-1.3"];
-
-/// The Muse reasoning effort tiers the CLI accepts for `--reasoning-effort`.
-pub const MUSE_REASONING_EFFORTS: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
-
-/// Canonical lowercase Muse `--reasoning-effort` tier for `level`, or `None` when unsupported.
-pub fn normalize_muse_reasoning_effort(level: Option<&str>) -> Option<&'static str> {
-    let lower = level?.trim().to_ascii_lowercase();
-    MUSE_REASONING_EFFORTS
-        .iter()
-        .copied()
-        .find(|tier| *tier == lower)
-}
-
-/// Unversioned names the CLI rejects ("model ... does not exist"), with the catalog id each means.
-const MUSE_MODEL_ALIASES: [(&str, &str); 3] = [
-    ("muse-wonder-full", MUSE_DEFAULT_MODEL),
-    ("muse-wonder", "muse-wonder-1.0"),
-    ("muse-spark", "muse-spark-1.3"),
-];
-
 /// Default model used when launching `lemonade chat` without an explicit model.
 pub const LEMONADE_DEFAULT_CLI_MODEL: &str = "Gemma-4-26B-A4B-it-GGUF";
 
@@ -388,31 +365,6 @@ static AGY_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
     response_keys: "Enter",
     warn_on_miss: false,
 }];
-
-/// The model id to hand to `muse --model` for a requested `model`.
-pub fn normalize_muse_model(requested: Option<&str>) -> String {
-    let trimmed = requested.map_or("", str::trim);
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(id) = MUSE_CATALOG_MODELS.iter().find(|id| **id == lower) {
-        return (*id).to_string();
-    }
-    if let Some((_, id)) = MUSE_MODEL_ALIASES.iter().find(|(alias, _)| *alias == lower) {
-        return (*id).to_string();
-    }
-    let plain = trimmed.len() <= 64
-        && trimmed
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if plain {
-        trimmed.to_string()
-    } else {
-        MUSE_DEFAULT_MODEL.to_string()
-    }
-}
 
 /// Split a trailing context-window tag (`[1m]`, `[200k]`: one to four digits, then lower-case
 /// `k` or `m`) off a model id. `None` for an id with no such tag.
@@ -1102,42 +1054,41 @@ impl Screen for GrokCliAdapter {
     }
 }
 
+/// Wire compatibility facade over the native FerroHost Muse terminal adapter.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MuseCliAdapter;
 
 impl Adapter for MuseCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "muse"
+        MuseTerminalAdapter.vendor_id()
     }
 }
 
 impl Launch for MuseCliAdapter {
     fn default_binary(&self) -> &str {
-        "muse"
+        MuseTerminalAdapter.default_binary()
     }
 
-    /// Muse supports `--reasoning-effort <none|minimal|low|medium|high|xhigh|max|ultra>` with or
-    /// without `--model`.
-    fn check_thinking_level(&self, _model: Option<&str>, level: &str) -> Result<(), String> {
-        if normalize_muse_reasoning_effort(Some(level)).is_some() {
-            Ok(())
-        } else {
-            Err(format!(
-                "muse supports thinking_level {}, not `{}`",
-                MUSE_REASONING_EFFORTS.join(", "),
-                level.trim().to_ascii_lowercase()
-            ))
-        }
+    fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {
+        MuseTerminalAdapter.check_thinking_level(model, level)
     }
 }
 
 impl VendorCliAdapter for MuseCliAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_MUSE_BIN")
+        MuseTerminalAdapter.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        Some(normalize_muse_model(requested))
+        MuseTerminalAdapter.normalize_model(requested)
+    }
+
+    fn supports_remote_control(&self) -> bool {
+        MuseTerminalAdapter.supports_remote_control()
+    }
+
+    fn remote_control_args(&self, _persona: &str) -> Vec<String> {
+        MuseTerminalAdapter.remote_control_args()
     }
 
     fn build_launch_spec_with_options(
@@ -1149,33 +1100,35 @@ impl VendorCliAdapter for MuseCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let mut argv = vec![
+        let mut permission_args = self.launch_permission_args(&options)?;
+        if options.permission_args.is_none() {
+            permission_args.extend(
+                MuseTerminalAdapter
+                    .posture_only_launch_args(options.posture)
+                    .iter()
+                    .map(|&arg| arg.to_owned()),
+            );
+        }
+        let mut spec = MuseTerminalAdapter.build_launch_spec(
             self.resolve_binary(home),
-            "--model".to_string(),
-            normalize_muse_model(model),
-        ];
-        if let Some(effort) = normalize_muse_reasoning_effort(thinking_level) {
-            argv.extend(["--reasoning-effort".to_string(), effort.to_string()]);
-        }
-        argv.extend(perms);
-        // The posture-only `auto` launch turns Muse's sandbox off, as it always has. A caller's
-        // precompiled permission arguments carry the sandbox choice themselves (a preset that
-        // keeps the sandbox must not be launched with it off), so nothing is added to them.
-        if options.permission_args.is_none() && options.posture == Posture::Auto {
-            argv.push("--disable-sandbox".to_string());
-        }
-        argv.push(muse_prompt_argument(prompt));
-        Ok(LaunchSpec {
-            env: launch_env_for_vendor(self.vendor_id(), persona, home),
-            argv,
-        })
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
+        );
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
     }
 }
 
 impl Session for MuseCliAdapter {}
 
-impl Screen for MuseCliAdapter {}
+impl Screen for MuseCliAdapter {
+    fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
+        MuseTerminalAdapter.startup_prompt_rules()
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LemonadeCliAdapter;
@@ -1376,7 +1329,15 @@ impl VendorCliAdapter for TerminalCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let permission_args = self.launch_permission_args(&options)?;
+        let mut permission_args = self.launch_permission_args(&options)?;
+        if options.permission_args.is_none() {
+            permission_args.extend(
+                self.terminal
+                    .posture_only_launch_args(options.posture)
+                    .iter()
+                    .map(|&arg| arg.to_owned()),
+            );
+        }
         let mut spec = self.terminal.build_launch_spec(
             self.resolve_binary(home),
             model,

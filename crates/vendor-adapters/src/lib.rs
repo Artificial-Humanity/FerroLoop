@@ -93,6 +93,7 @@ pub fn default_terminal_adapters() -> impl IntoIterator<Item = Arc<dyn TerminalL
         Arc::new(ferrohost_adapter_antigravity::AntigravityTerminalAdapter)
             as Arc<dyn TerminalLaunch>,
         Arc::new(ferrohost_adapter_grok::GrokTerminalAdapter),
+        Arc::new(ferrohost_adapter_muse::MuseTerminalAdapter),
     ]
 }
 

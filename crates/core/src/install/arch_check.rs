@@ -28,6 +28,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_adapter_lemonade",
     "ferrohost_adapter_local",
     "ferrohost_adapter_muse",
+    MUSE_TERMINAL_COMPONENT,
     "ferrohost_adapter_ollama",
     "ferrohost_adapter_support",
     "ferrohost_contracts",
@@ -50,14 +51,20 @@ const GROK_TERMINAL_COMPONENT: &str = "ferrohost_grok_terminal";
 /// Workspace Cargo package name of the shared Grok terminal leaf.
 pub const GROK_TERMINAL_PACKAGE: &str = "ferrohost-grok-terminal";
 
+const MUSE_TERMINAL_COMPONENT: &str = "ferrohost_muse_terminal";
+
+/// Workspace Cargo package name of the shared Muse terminal leaf.
+pub const MUSE_TERMINAL_PACKAGE: &str = "ferrohost-muse-terminal";
+
 const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[
     ("fl_cli", "fl-cli"),
     (VENDOR_ADAPTER_COMPONENT, VENDOR_ADAPTER_PACKAGE),
     ("ferrohost_adapter_grok", "ferrohost-adapter-grok"),
+    ("ferrohost_adapter_muse", "ferrohost-adapter-muse"),
 ];
 
 /// Components (`(component_id, package_name)`) isolated from executable adapter composition.
-/// They can use contracts and the shared Grok terminal leaf. The `Doctor`, `Adapter`, `Launch`,
+/// They can use contracts and the shared terminal leaves. The `Doctor`, `Adapter`, `Launch`,
 /// `Session` and `Screen` contracts live in
 /// `ferrohost-contracts` (#635). `VendorHostAdapter` (which extends `Launch` and `Session`) and
 /// `RuntimePort` stay in `fl-core`.
@@ -125,7 +132,7 @@ fn reaches_in_graph<'a>(
     None
 }
 
-/// Verify that Hub, Wire, and Host cannot reach executable composition or the full Grok adapter.
+/// Verify that Hub, Wire, and Host cannot reach executable composition or the full Grok and Muse adapters.
 pub fn check_package_dependency_isolation(package_deps: &[PackageDep]) -> Vec<String> {
     let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for dep in package_deps {
@@ -181,14 +188,23 @@ pub fn check_contracts_isolation(package_deps: &[PackageDep]) -> Vec<String> {
 
 /// Verify that the Grok terminal leaf has no Cargo dependencies beyond the adapter contracts.
 pub fn check_grok_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    check_terminal_isolation(package_deps, GROK_TERMINAL_PACKAGE)
+}
+
+/// Verify that the Muse terminal leaf has no Cargo dependencies beyond the adapter contracts.
+pub fn check_muse_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    check_terminal_isolation(package_deps, MUSE_TERMINAL_PACKAGE)
+}
+
+fn check_terminal_isolation(package_deps: &[PackageDep], terminal_package: &str) -> Vec<String> {
     let mut problems: Vec<_> = package_deps
         .iter()
-        .filter(|dep| dep.from_package.trim() == GROK_TERMINAL_PACKAGE)
+        .filter(|dep| dep.from_package.trim() == terminal_package)
         .filter_map(|dep| {
             let to = dep.to_package.trim();
-            (to != GROK_TERMINAL_PACKAGE && to != CONTRACTS_PACKAGE).then(|| {
+            (to != terminal_package && to != CONTRACTS_PACKAGE).then(|| {
                 format!(
-                    "package `{GROK_TERMINAL_PACKAGE}` must not depend on `{to}` (in `{}`)",
+                    "package `{terminal_package}` must not depend on `{to}` (in `{}`)",
                     dep.manifest_path
                 )
             })
@@ -349,14 +365,15 @@ impl<'a> ArchitectureCheck<'a> {
             ));
         }
 
-        for edge in
-            self.model.edges.iter().filter(|edge| {
-                edge.from == GROK_TERMINAL_COMPONENT && edge.to != CONTRACTS_COMPONENT
-            })
-        {
+        for edge in self.model.edges.iter().filter(|edge| {
+            matches!(
+                edge.from.as_str(),
+                GROK_TERMINAL_COMPONENT | MUSE_TERMINAL_COMPONENT
+            ) && edge.to != CONTRACTS_COMPONENT
+        }) {
             out.push(format!(
-                "component `{GROK_TERMINAL_COMPONENT}` must not depend on `{}`",
-                edge.to
+                "component `{}` must not depend on `{}`",
+                edge.from, edge.to
             ));
         }
 
@@ -587,6 +604,55 @@ mod tests {
             [
                 "package `fl-hub` must not depend on `ferrohost-adapter-grok` (found path `fl-hub -> fl-wire -> ferrohost-grok-terminal -> ferrohost-adapter-grok`)",
                 "package `fl-wire` must not depend on `ferrohost-adapter-grok` (found path `fl-wire -> ferrohost-grok-terminal -> ferrohost-adapter-grok`)",
+            ]
+        );
+    }
+
+    #[test]
+    fn muse_terminal_only_depends_on_contracts() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let manifest = default_manifest();
+        let mut model = good_model();
+        model.edges.extend([
+            edge("fl_wire", MUSE_TERMINAL_COMPONENT),
+            edge("ferrohost_adapter_muse", MUSE_TERMINAL_COMPONENT),
+            edge(MUSE_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        let mut deps = vec![
+            dep("fl-wire", MUSE_TERMINAL_PACKAGE),
+            dep("ferrohost-adapter-muse", MUSE_TERMINAL_PACKAGE),
+            dep(MUSE_TERMINAL_PACKAGE, CONTRACTS_PACKAGE),
+        ];
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .is_empty()
+        );
+        assert!(check_muse_terminal_isolation(&deps).is_empty());
+        assert!(check_package_dependency_isolation(&deps).is_empty());
+
+        deps.push(dep(MUSE_TERMINAL_PACKAGE, "ferrohost-adapter-muse"));
+        model
+            .edges
+            .push(edge(MUSE_TERMINAL_COMPONENT, "ferrohost_adapter_muse"));
+        let problems = ArchitectureCheck::new(&manifest, &model).problems();
+        assert!(problems.iter().any(|p| p.starts_with(
+            "component `ferrohost_muse_terminal` must not depend on `ferrohost_adapter_muse`"
+        )));
+        assert_eq!(
+            check_muse_terminal_isolation(&deps),
+            [
+                "package `ferrohost-muse-terminal` must not depend on `ferrohost-adapter-muse` (in `Cargo.toml`)"
+            ]
+        );
+        assert_eq!(
+            check_package_dependency_isolation(&deps),
+            [
+                "package `fl-wire` must not depend on `ferrohost-adapter-muse` (found path `fl-wire -> ferrohost-muse-terminal -> ferrohost-adapter-muse`)"
             ]
         );
     }
