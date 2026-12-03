@@ -5386,7 +5386,8 @@ fn scan_workspace_for_arch_inner(
                     || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&target_pkg)
                     || matches!(
                         target_pkg,
-                        fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
+                        fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                            | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
                             | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                             | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
                     )
@@ -6650,11 +6651,10 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_connect_rpc_isolation_allows_only_serde_json() {
-        assert_isolated_evidence_leaf(
-            fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE,
-            &["serde_json"],
-        );
+    fn antigravity_connect_rpc_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
     }
 
     #[test]

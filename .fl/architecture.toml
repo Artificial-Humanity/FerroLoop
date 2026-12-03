@@ -159,9 +159,9 @@ paths = ["submodules/FerroHost/adapters/antigravity/attempt/**"]
 
 [[components]]
 id = "ferrohost_antigravity_connect_rpc"
-title = "Antigravity ConnectRPC Request Syntax"
+title = "Antigravity ConnectRPC"
 kind = "crate"
-description = "Renders native language-server requests for model discovery"
+description = "Renders native language-server requests and owns loopback HTTP framing"
 package = "ferrohost-antigravity-connect-rpc"
 paths = ["submodules/FerroHost/adapters/antigravity/connect-rpc/**"]
 
@@ -1017,6 +1017,11 @@ label = "uses native Muse model and usage evidence"
 from = "fl_wire"
 to = "ferrohost_antigravity_model_evidence"
 label = "uses native Antigravity model ID normalization"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_antigravity_connect_rpc"
+label = "sends native Antigravity language-server requests over loopback"
 
 [[edges]]
 from = "fl_wire"
