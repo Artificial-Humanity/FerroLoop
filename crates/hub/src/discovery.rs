@@ -6640,7 +6640,9 @@ mod tests {
                 "ferrohost-claude-route-evidence" | "ferrohost-codex-route-evidence" => {
                     &["serde_json"]
                 }
-                "ferrohost-grok-route-evidence" => &["ferrohost-contracts", "serde", "serde_json"],
+                "ferrohost-grok-route-evidence" | "ferrohost-muse-route-evidence" => {
+                    &["ferrohost-contracts", "serde", "serde_json"]
+                }
                 _ => &[],
             };
             assert_isolated_evidence_leaf(package, allowed);
