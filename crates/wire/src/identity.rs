@@ -4418,69 +4418,9 @@ fn collect_codex_rollout_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>)
     }
 }
 
-/// A Codex subagent rollout is not its own session. `source.subagent` is an object,
-/// `thread_source` is `"subagent"`, or `parent_thread_id` is present.
-fn codex_rollout_is_subagent(val: &serde_json::Value) -> bool {
-    val.pointer("/payload/source/subagent")
-        .is_some_and(serde_json::Value::is_object)
-        || val
-            .pointer("/payload/thread_source")
-            .and_then(|v| v.as_str())
-            == Some("subagent")
-        || val.pointer("/payload/parent_thread_id").is_some()
-}
-
 fn extract_codex_rollout_meta(path: &Path) -> (String, Option<PathBuf>) {
-    let fallback_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let mut thread_id = String::new();
-    let mut cwd = None;
-    if let Some(text) = read_head_lines(path, 20) {
-        for line in text.lines().take(20) {
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            if codex_rollout_is_subagent(&val) {
-                return (String::new(), None);
-            }
-            let is_response_item =
-                val.get("type").and_then(|v| v.as_str()) == Some("response_item");
-            if thread_id.is_empty()
-                && !is_response_item
-                && let Some(sid) = val
-                    .pointer("/payload/session_id")
-                    .or_else(|| val.pointer("/payload/id"))
-                    .or_else(|| val.get("session_id"))
-                    .or_else(|| val.get("id"))
-                    .and_then(|v| v.as_str())
-                && !sid.is_empty()
-            {
-                thread_id = sid.to_string();
-            }
-            if cwd.is_none()
-                && let Some(dir) = val
-                    .pointer("/payload/cwd")
-                    .or_else(|| val.get("cwd"))
-                    .and_then(|v| v.as_str())
-                && !dir.is_empty()
-            {
-                cwd = Some(PathBuf::from(dir));
-            }
-            if !thread_id.is_empty() && cwd.is_some() {
-                break;
-            }
-        }
-    }
-    if thread_id.is_empty() {
-        if let Some(rest) = fallback_stem.strip_prefix("rollout-")
-            && let Some(tail) = rest.get(rest.len().saturating_sub(36)..)
-            && tail.len() == 36
-        {
-            thread_id = tail.to_string();
-        } else {
-            thread_id = fallback_stem.to_string();
-        }
-    }
-    (thread_id, cwd)
+    let head = read_head_lines(path, codex_route::ROLLOUT_METADATA_MAX_LINES);
+    codex_route::rollout_route_metadata(path, head.as_deref().unwrap_or_default())
 }
 
 /// A live tmux window: `(session name, window name)`.
@@ -10820,6 +10760,54 @@ mod tests {
             scan_transcript_for_persona(&head, 50).as_deref(),
             Some("freya")
         );
+    }
+
+    #[test]
+    fn codex_rollout_metadata_preserves_legacy_scan_and_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ordinary.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "malformed\n",
+                "{\"type\":\"response_item\",\"payload\":{\"id\":\"item\",\"cwd\":\" ./raw/../cwd \"},\"cwd\":\"other\"}\n",
+                "{\"payload\":{\"session_id\":null,\"id\":\"masked\"},\"id\":\"also-masked\"}\n",
+                "{\"payload\":{\"session_id\":\" raw-id \",\"id\":\"other\"},\"cwd\":\"later\"}\n",
+                "{\"payload\":{\"parent_thread_id\":null}}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_codex_rollout_meta(&path),
+            (" raw-id ".into(), Some(PathBuf::from(" ./raw/../cwd ")))
+        );
+
+        fs::write(
+            &path,
+            "{\"id\":\"incomplete\"}\n{\"type\":\"response_item\",\"payload\":{\"parent_thread_id\":null}}\n",
+        )
+        .unwrap();
+        assert_eq!(extract_codex_rollout_meta(&path), (String::new(), None));
+
+        let mut head = "malformed\n".repeat(19);
+        head.push_str("{\"id\":\"twentieth\"}\n{\"payload\":{\"parent_thread_id\":null}}\n");
+        fs::write(&path, head).unwrap();
+        assert_eq!(
+            extract_codex_rollout_meta(&path),
+            ("twentieth".into(), None)
+        );
+
+        let tail = "x".repeat(36);
+        let tail_path = tmp.path().join(format!("rollout-prefix-{tail}.jsonl"));
+        assert_eq!(extract_codex_rollout_meta(&tail_path), (tail, None));
+
+        // The attempted 36-byte suffix starts inside `é` and must use the full stem.
+        let stem = format!("rollout-prefix-é{}", "x".repeat(35));
+        let unicode_path = tmp.path().join(format!("{stem}.jsonl"));
+        let mut oversized_head = vec![b'x'; TRANSCRIPT_HEAD_MAX_BYTES as usize];
+        oversized_head.extend_from_slice(b"\n{\"id\":\"past-byte-limit\"}\n");
+        fs::write(&unicode_path, oversized_head).unwrap();
+        assert_eq!(extract_codex_rollout_meta(&unicode_path), (stem, None));
     }
 
     #[test]

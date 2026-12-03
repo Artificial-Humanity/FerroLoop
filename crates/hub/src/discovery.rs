@@ -6855,7 +6855,10 @@ mod tests {
     #[test]
     fn route_evidence_rejects_outbound_dependencies() {
         for package in fl_core::install::ROUTE_EVIDENCE_PACKAGES {
-            let allowed: &[&str] = if *package == "ferrohost-claude-route-evidence" {
+            let allowed: &[&str] = if matches!(
+                *package,
+                "ferrohost-claude-route-evidence" | "ferrohost-codex-route-evidence"
+            ) {
                 &["serde_json"]
             } else {
                 &[]
