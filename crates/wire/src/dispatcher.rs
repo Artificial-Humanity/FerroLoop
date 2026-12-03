@@ -6167,45 +6167,12 @@ fn muse_jsonl_line_confirms_delivery(line: &str, wire_id: Option<&str>, probes: 
 }
 
 fn claude_jsonl_line_is_user_turn_with_wire_id(line: &str, wire_id: &str) -> bool {
-    let trimmed = line.trim();
-    if wire_id.is_empty() || !trimmed.contains("urn:uuid:") || !trimmed.contains("\"user\"") {
+    if wire_id.is_empty() || !line.contains("urn:uuid:") {
         return false;
     }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+    let Some(user_text) = claude_route::user_turn_text(line) else {
         return false;
     };
-    if val.get("type").and_then(|v| v.as_str()) != Some("user") {
-        return false;
-    }
-    if val.get("isMeta").and_then(|v| v.as_bool()) == Some(true) {
-        return false;
-    }
-    if val.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true) {
-        return false;
-    }
-    if val.get("synthetic_reason").is_some() || val.pointer("/message/synthetic_reason").is_some() {
-        return false;
-    }
-    if val.get("toolUseResult").is_some() {
-        return false;
-    }
-    let mut user_text = String::new();
-    match val.pointer("/message/content") {
-        Some(serde_json::Value::String(s)) => user_text.push_str(s),
-        Some(serde_json::Value::Array(blocks)) => {
-            for block in blocks {
-                if block.get("type").and_then(|v| v.as_str()) == Some("text")
-                    && let Some(text) = block.get("text").and_then(|v| v.as_str())
-                {
-                    if !user_text.is_empty() {
-                        user_text.push('\n');
-                    }
-                    user_text.push_str(text);
-                }
-            }
-        }
-        _ => return false,
-    }
     let trimmed_user = user_text.trim_start();
     let Some(first_line) = trimmed_user.lines().next() else {
         return false;
@@ -19360,6 +19327,23 @@ exit 1"#,
             enter_sends, 2,
             "expected initial Enter + 1 retry Enter even when FL_WIRE_TMUX_BIN is set, got:\n{ok_calls}"
         );
+    }
+
+    #[test]
+    fn claude_delivery_evidence_requires_a_literal_urn_and_a_first_line_header() {
+        let id = "urn:uuid:550e8400-e29b-41d4-a716-446655440101";
+        let row = r#"{"type":"user","message":{"content":"  [fl-wire mail/normal] from ferris (id: urn:uuid:550e8400-e29b-41d4-a716-446655440101)"}}"#;
+        assert!(claude_jsonl_line_is_user_turn_with_wire_id(row, id));
+        let escaped_urn = row.replace("urn:uuid:", r"urn\u003auuid:");
+        assert!(!claude_jsonl_line_is_user_turn_with_wire_id(
+            &escaped_urn,
+            id
+        ));
+        let second_line = row.replace("  [fl-wire", r"quoted\n[fl-wire");
+        assert!(!claude_jsonl_line_is_user_turn_with_wire_id(
+            &second_line,
+            id
+        ));
     }
 
     #[test]
