@@ -236,6 +236,16 @@ fl_mcp::vendor::install_muse_mcp_adapter(fl_vendor_adapters::default_muse_mcp_ad
     .expect("could not install Muse MCP renderer");
 ```
 
+### Native standalone CLI attempts
+
+FerroHost attempt crates own the arguments and output formats for the five standalone CLI
+vendors. FerroLoop Exec supervises the child and applies environment, timeout, budget, and
+telemetry rules. Workflow selection, admission and gates stay in FerroLoop.
+
+The `fl` executable composes these dialects at startup. The same native dialects are available
+to applications that use Exec or Hub as libraries, including callers of the typed runners
+and the public `CliDialect` implementations. Plugin runner registration is independent.
+
 ## 9. Decisions
 
 The owner accepted the original decisions on 2026-11-28. D4 records the revised submodule sequence.

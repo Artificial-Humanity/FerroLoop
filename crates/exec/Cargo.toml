@@ -6,6 +6,12 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+ferrohost-antigravity-attempt = { path = "../../submodules/FerroHost/adapters/antigravity/attempt" }
+ferrohost-claude-attempt = { path = "../../submodules/FerroHost/adapters/claude/attempt" }
+ferrohost-codex-attempt = { path = "../../submodules/FerroHost/adapters/codex/attempt" }
+ferrohost-grok-attempt = { path = "../../submodules/FerroHost/adapters/grok/attempt" }
+ferrohost-muse-attempt = { path = "../../submodules/FerroHost/adapters/muse/attempt" }
+ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
 fl-core = { path = "../core" }
 thiserror.workspace = true
 walkdir.workspace = true

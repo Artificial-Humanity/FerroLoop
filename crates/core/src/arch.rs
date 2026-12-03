@@ -369,6 +369,10 @@ pub fn check_architecture_conformance(
                 package_deps,
                 model,
             ))
+            .chain(crate::install::check_attempt_dialect_isolation(
+                package_deps,
+                model,
+            ))
             .map(|evidence| ArchViolation::ForbiddenDependency { evidence }),
     );
     let mut unmapped_packages_seen = BTreeSet::new();

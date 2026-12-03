@@ -45,6 +45,7 @@ pub mod local_wire_copies {
 
 use std::sync::Arc;
 
+use ferrohost_contracts::AttemptDialectRegistry;
 use fl_core::vendor_adapter::{CatalogRegistry, TerminalLaunch};
 use fl_core::{VendorHostAdapterRegistry, VendorVersionRegistry};
 
@@ -83,6 +84,19 @@ pub fn default_vendor_host_adapter_registry() -> VendorHostAdapterRegistry {
     let registry = VendorHostAdapterRegistry::new();
     registry.register(Arc::new(ClaudeHostAdapter::new()));
     registry.register(Arc::new(CodexHostAdapter::new()));
+    registry
+}
+
+/// Native dialects for standalone attempts and workflow steps.
+pub fn default_attempt_dialects() -> AttemptDialectRegistry {
+    let mut registry = AttemptDialectRegistry::default();
+    registry.register(Arc::new(
+        ferrohost_antigravity_attempt::AntigravityAttemptDialect,
+    ));
+    registry.register(Arc::new(ferrohost_claude_attempt::ClaudeAttemptDialect));
+    registry.register(Arc::new(ferrohost_codex_attempt::CodexAttemptDialect));
+    registry.register(Arc::new(ferrohost_grok_attempt::GrokAttemptDialect));
+    registry.register(Arc::new(ferrohost_muse_attempt::MuseAttemptDialect));
     registry
 }
 

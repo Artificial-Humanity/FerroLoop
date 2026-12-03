@@ -160,17 +160,70 @@ fn all_five_adapters_run_record_telemetry_paths_touched_and_liveness() {
         &stub,
         "#!/bin/sh\n\
          echo touched >> touched.txt\n\
+         printf '%s\\000' \"$@\" > .git/ferroloop-attempt-argv\n\
          printf '%s\\n' '{\"type\":\"result\",\"result\":\"ok\",\"total_cost_usd\":0.005,\"usage\":{\"input_tokens\":100,\"output_tokens\":25}}'\n",
     );
     let stub_str = stub.display().to_string();
 
-    for vendor in ["claude", "codex", "antigravity", "muse", "grok"] {
+    let instruction = "say hello\nexactly";
+    let root = repo.path().canonicalize().unwrap();
+    let cases: [(&str, &[&str]); 5] = [
+        (
+            "claude",
+            &[
+                "-p",
+                instruction,
+                "--output-format",
+                "json",
+                "--max-budget-usd",
+                "1.100001",
+            ],
+        ),
+        (
+            "codex",
+            &[
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "-C",
+                root.to_str().unwrap(),
+                instruction,
+            ],
+        ),
+        (
+            "antigravity",
+            &["-p", instruction, "--output-format", "json"],
+        ),
+        ("muse", &["exec", "--json", instruction]),
+        ("grok", &["-p", instruction, "--output-format", "json"]),
+    ];
+    let argv_path = root.join(".git/ferroloop-attempt-argv");
+    for (vendor, argv) in cases {
         cli(&db)
             .env("AGENT_PERSONA", "ferris")
-            .args(["attempt", "1", "--adapter", vendor, "--binary", &stub_str])
+            .args([
+                "attempt",
+                "1",
+                "--adapter",
+                vendor,
+                "--binary",
+                &stub_str,
+                "--instruction",
+                instruction,
+                "--budget-usd-micros",
+                "1100001",
+            ])
             .assert()
             .success()
             .stdout(contains("completed").and(contains("\t| ok")));
+
+        let mut expected = argv.join("\0");
+        expected.push('\0');
+        assert_eq!(
+            std::fs::read(&argv_path).unwrap(),
+            expected.as_bytes(),
+            "{vendor}"
+        );
     }
 
     cli(&db)
