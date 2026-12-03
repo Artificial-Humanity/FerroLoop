@@ -6721,9 +6721,13 @@ fn owning_workspace_dependencies(
         };
         if let Some(workspace) = candidate.get("workspace") {
             let matches_path = |section| {
-                workspace_paths(ancestor, workspace.get(section))
-                    .iter()
-                    .any(|path| manifest.starts_with(path))
+                workspace
+                    .get(section)
+                    .and_then(toml::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(toml::Value::as_str)
+                    .any(|entry| manifest.starts_with(ancestor.join(entry)))
             };
             if !matches_path("exclude") || matches_path("members") {
                 return dependencies(&candidate);
@@ -7371,6 +7375,53 @@ mod tests {
             .map(|d| d.to_package.as_str())
             .collect();
         assert_eq!(deps, BTreeSet::from(["designated-package"]));
+    }
+
+    #[test]
+    fn arch_scan_resolves_inheritance_past_a_workspace_with_an_empty_exclusion_path() {
+        let tmp = TempDir::new().unwrap();
+        let write = |path: &str, body: &str| {
+            let path = tmp.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"inner/syntax\"]\n\
+             [workspace.dependencies]\n\
+             ferrohost-contracts = { package = \"ferrohost-adapter-claude\", path = \"claude\" }\n",
+        );
+        write(
+            "inner/Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"retained\"]\nexclude = [\"\"]\n\
+             [workspace.dependencies]\nferrohost-contracts = \"1\"\n",
+        );
+        let leaf = "ferrohost-claude-settings-syntax";
+        for (path, name, extra) in [
+            (
+                "inner/syntax",
+                leaf,
+                "[target.'cfg(windows)'.dev-dependencies]\nferrohost-contracts.workspace = true\n",
+            ),
+            ("inner/retained", "retained-package", ""),
+            ("claude", "ferrohost-adapter-claude", ""),
+        ] {
+            write(
+                &format!("{path}/Cargo.toml"),
+                &format!(
+                    "[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra}"
+                ),
+            );
+            write(&format!("{path}/src/lib.rs"), "");
+        }
+        let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+        let deps: BTreeSet<&str> = scan
+            .package_deps
+            .iter()
+            .filter(|d| d.from_package == leaf)
+            .map(|d| d.to_package.as_str())
+            .collect();
+        assert_eq!(deps, BTreeSet::from(["ferrohost-adapter-claude"]));
     }
 
     #[test]
