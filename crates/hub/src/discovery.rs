@@ -5525,6 +5525,7 @@ fn scan_workspace_for_arch_inner(
                 pkg_name,
                 fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
                     | fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
                     | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                     | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
                     | fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE
@@ -5572,7 +5573,8 @@ fn scan_workspace_for_arch_inner(
                     || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&target_pkg)
                     || matches!(
                         target_pkg,
-                        fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
+                        fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
+                            | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                             | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
                     )
                 {
@@ -6898,7 +6900,34 @@ mod tests {
     fn codex_app_server_protocol_is_dependency_free_and_shared_only_by_its_consumers() {
         const PROTOCOL: &str = fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE;
         assert_isolated_evidence_leaf(PROTOCOL, &[]);
-        assert_native_leaf_ingress(PROTOCOL, &["ferrohost-adapter-codex", "fl-wire"], "fl-hub");
+        assert_native_leaf_ingress(
+            PROTOCOL,
+            &[
+                "ferrohost-adapter-codex",
+                fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE,
+            ],
+            "fl-wire",
+        );
+    }
+
+    #[test]
+    fn codex_app_server_client_depends_only_on_native_protocol_and_support_libraries() {
+        const CLIENT: &str = fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE;
+        assert_isolated_evidence_leaf(
+            CLIENT,
+            &[
+                "base64",
+                fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE,
+                "libc",
+                "ring",
+                "semver",
+                "serde",
+                "serde_json",
+                "socket2",
+                "tempfile",
+            ],
+        );
+        assert_native_leaf_ingress(CLIENT, &["fl-wire"], "fl-hub");
     }
 
     fn assert_native_leaf_ingress(package: &str, permitted: &[&str], forbidden_consumer: &str) {

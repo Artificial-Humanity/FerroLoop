@@ -293,6 +293,14 @@ paths = [
 ]
 
 [[components]]
+id = "ferrohost_codex_app_server_client"
+title = "FerroHost Codex App-Server Client"
+kind = "crate"
+description = "Native local Codex control RPC for compaction, queue inspection, and steering"
+package = "ferrohost-codex-app-server-client"
+paths = ["submodules/FerroHost/adapters/codex/app-server-client/**"]
+
+[[components]]
 id = "ferrohost_codex_app_server_protocol"
 title = "FerroHost Codex App-Server Protocol"
 kind = "crate"
@@ -1023,8 +1031,8 @@ label = "delegates Claude terminal launch and resume"
 
 [[edges]]
 from = "fl_wire"
-to = "ferrohost_codex_app_server_protocol"
-label = "uses native Codex app-server WebSocket framing"
+to = "ferrohost_codex_app_server_client"
+label = "delegates local Codex control operations using the selected socket and budget"
 
 [[edges]]
 from = "fl_wire"
@@ -1190,6 +1198,11 @@ label = "reports the renderer's native vendor id and project destination"
 from = "ferrohost_adapter_codex"
 to = "ferrohost_codex_model_evidence"
 label = "shares interpretation of native Codex model cache fields"
+
+[[edges]]
+from = "ferrohost_codex_app_server_client"
+to = "ferrohost_codex_app_server_protocol"
+label = "uses native Codex app-server WebSocket framing"
 
 [[edges]]
 from = "ferrohost_adapter_codex"

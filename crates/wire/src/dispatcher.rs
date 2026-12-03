@@ -1159,11 +1159,11 @@ pub fn steer_codex_active_turn(
     body: &str,
 ) -> Result<CodexSteerAck, CodexSteerError> {
     let VendorRoute::Codex { thread_id, .. } = route else {
-        return Err(CodexSteerError::refused(
-            CodexSteerStage::Route,
-            CodexSteerRefusalReason::Unsupported,
-            "active-turn steering requires a Codex route",
-        ));
+        return Err(CodexSteerError::Refused {
+            stage: CodexSteerStage::Route,
+            reason: CodexSteerRefusalReason::Unsupported,
+            message: "active-turn steering requires a Codex route".into(),
+        });
     };
     let sock = crate::codex_control::resolve_control_socket(
         std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
@@ -1171,19 +1171,16 @@ pub fn steer_codex_active_turn(
         std::env::var_os("CODEX_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
-    .map_err(|message| {
-        CodexSteerError::refused(
-            CodexSteerStage::Connect,
-            CodexSteerRefusalReason::Transport,
-            message,
-        )
+    .map_err(|message| CodexSteerError::Refused {
+        stage: CodexSteerStage::Connect,
+        reason: CodexSteerRefusalReason::Transport,
+        message,
     })?
-    .ok_or_else(|| {
-        CodexSteerError::refused(
-            CodexSteerStage::Connect,
-            CodexSteerRefusalReason::Unsupported,
-            "active-turn steering requires a Codex control socket; queue fallback is disabled",
-        )
+    .ok_or_else(|| CodexSteerError::Refused {
+        stage: CodexSteerStage::Connect,
+        reason: CodexSteerRefusalReason::Unsupported,
+        message: "active-turn steering requires a Codex control socket; queue fallback is disabled"
+            .into(),
     })?;
     crate::codex_control::steer_active_turn(
         &sock,
