@@ -833,6 +833,11 @@ dependencies = [
 [[package]]
 name = "ferrohost-muse-route-evidence"
 version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "ferrohost-muse-terminal"

@@ -164,23 +164,36 @@ pub fn parse_hosted_identity(raw: &str) -> Result<(String, String), &'static str
 impl VendorRoute {
     /// Adapt the old typed route without changing the route API or its persisted representation.
     pub(crate) fn terminal_prompt_binding(&self) -> Option<(RouteEnvelope<Value>, Option<&Path>)> {
-        let Self::Grok {
-            session_id,
-            cwd,
-            tmux_target,
-            tmux_pane,
-        } = self
-        else {
-            return None;
-        };
-        Some((
-            grok_route::terminal_prompt_envelope(
+        let (binding, cwd) = match self {
+            Self::Grok {
                 session_id,
-                tmux_target.as_deref(),
-                tmux_pane.as_deref(),
+                cwd,
+                tmux_target,
+                tmux_pane,
+            } => (
+                grok_route::terminal_prompt_envelope(
+                    session_id,
+                    tmux_target.as_deref(),
+                    tmux_pane.as_deref(),
+                ),
+                cwd,
             ),
-            cwd.as_deref(),
-        ))
+            Self::Muse {
+                session_id,
+                cwd,
+                tmux_target,
+                tmux_pane,
+            } => (
+                muse_route::terminal_prompt_envelope(
+                    session_id,
+                    tmux_target.as_deref(),
+                    tmux_pane.as_deref(),
+                ),
+                cwd,
+            ),
+            _ => return None,
+        };
+        Some((binding, cwd.as_deref()))
     }
 
     pub fn canonical_vendor(&self) -> &str {
@@ -3794,7 +3807,7 @@ impl RouteTable {
     /// - A live window whose persona has no route at all gets a placeholder Muse route with an
     ///   empty session id and no cwd, so a prompt can reach Muse before its first transcript
     ///   exists. The route is only a tmux address: it never matches a session id, and a
-    ///   delivery on it fails unless the window is alive (see `deliver_to_muse_route`).
+    ///   delivery on it fails unless a terminal target is live.
     /// - A placeholder with no live window is dropped.
     fn attach_muse_tmux_windows(&mut self, windows: &[TmuxWindow], at: &At) {
         let mut shared: BTreeMap<String, String> = BTreeMap::new();

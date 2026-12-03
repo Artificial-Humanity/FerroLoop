@@ -547,7 +547,7 @@ paths = ["submodules/FerroHost/adapters/muse/quota-evidence/**"]
 id = "ferrohost_muse_route_evidence"
 title = "Muse Route Evidence"
 kind = "crate"
-description = "Lexical transcript paths and candidate identity"
+description = "Lexical transcript paths and native terminal prompt planning"
 package = "ferrohost-muse-route-evidence"
 paths = ["submodules/FerroHost/adapters/muse/route-evidence/**"]
 
@@ -1041,7 +1041,7 @@ label = "reads native Grok session IDs, summaries and route markers"
 [[edges]]
 from = "fl_wire"
 to = "ferrohost_muse_route_evidence"
-label = "reads native Muse session environment names"
+label = "reads native session evidence and composes Muse terminal prompt planning"
 
 [[edges]]
 from = "fl_cli"
@@ -1392,6 +1392,11 @@ label = "reuses bounded readers for catalog and native version evidence"
 from = "ferrohost_adapter_muse"
 to = "ferrohost_muse_terminal"
 label = "re-exports the native terminal adapter, model IDs, and effort choices"
+
+[[edges]]
+from = "ferrohost_muse_route_evidence"
+to = "ferrohost_contracts"
+label = "implements native Wire terminal planning for adapter-owned route payloads"
 
 [[edges]]
 from = "ferrohost_muse_terminal"
