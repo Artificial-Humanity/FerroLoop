@@ -18941,8 +18941,11 @@ exit 1"#,
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
 
+        let muse_persona = "late-self-submit";
+        let muse_host_slot = format!("muse.{muse_persona}");
+        let muse_route_keys = [format!("host:{muse_host_slot}")];
         let store = MemStore::default();
-        let mut muse_mail = mail_to(&store, "melisandre");
+        let mut muse_mail = mail_to(&store, muse_persona);
         muse_mail.body = "Late self-submit Muse body ".repeat(20);
         let fmt_muse_mail = format_push_message(&muse_mail);
 
@@ -18985,7 +18988,7 @@ exit 1"#,
 
         let sock_path = tmp.path().join("fl-host.sock");
         let endpoint = HostEndpoint::unix(&sock_path).unwrap();
-        let muse_host_sid = SessionId::new("muse.melisandre").unwrap();
+        let muse_host_sid = SessionId::new(&muse_host_slot).unwrap();
         let claude_host_sid = SessionId::new(claude_uuid).unwrap();
         let summaries = vec![
             SessionSummary {
@@ -19127,16 +19130,12 @@ exit 1"#,
 
         // Seed `UNCONFIRMED_WIRE_DELIVERIES` from the timed-out first attempt and verify retry
         // clears it and performs 0 writes / 0 Enters!
-        record_unconfirmed_wire_delivery(
-            &["host:muse.melisandre".to_string()],
-            muse_mail.id.as_str(),
-            &fmt_muse_mail,
-        );
+        record_unconfirmed_wire_delivery(&muse_route_keys, muse_mail.id.as_str(), &fmt_muse_mail);
         let muse_route = VendorRoute::Muse {
             session_id: muse_sid.into(),
             cwd: None,
-            tmux_target: Some("muse:melisandre".into()),
-            tmux_pane: Some("muse.melisandre".into()),
+            tmux_target: Some(format!("muse:{muse_persona}")),
+            tmux_pane: Some(muse_host_slot),
         };
         dispatch_to_route(&muse_route, &muse_mail)
             .expect("Muse late self-submit retry must succeed via transcript tail URN check");
@@ -19144,9 +19143,7 @@ exit 1"#,
             writes.lock().unwrap().is_empty(),
             "Muse late self-submit retry must perform 0 writes and 0 Enters"
         );
-        assert!(!route_has_unconfirmed_wire_deliveries(&[
-            "host:muse.melisandre".to_string()
-        ]));
+        assert!(!route_has_unconfirmed_wire_deliveries(&muse_route_keys));
 
         // Claude retry via `fl-host` fallback:
         record_unconfirmed_wire_delivery(
