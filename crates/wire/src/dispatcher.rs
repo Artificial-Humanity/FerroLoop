@@ -969,6 +969,7 @@ fn run_vendor_cli_captured(
     cmd: &mut Command,
     vendor: Option<AdapterKind>,
     extra: &[(OsString, OsString)],
+    env_removals: &[&str],
     kind: CliKind,
 ) -> std::io::Result<CapturedRun> {
     cmd.env_clear().envs(wire_cli_environment(vendor, extra));
@@ -976,6 +977,9 @@ fn run_vendor_cli_captured(
         for key in SEND_MESSAGE_ENV_REMOVALS {
             cmd.env_remove(key);
         }
+    }
+    for key in env_removals {
+        cmd.env_remove(key);
     }
     run_captured_with_timeout(cmd, cli_timeout(kind))
 }
@@ -1438,7 +1442,7 @@ fn run_terminal_headless(
         };
     }
 
-    let resumed = run_vendor_cli_captured(&mut resume, vendor_kind, &extra, CliKind::Headless)
+    let resumed = run_vendor_cli_captured(&mut resume, vendor_kind, &extra, &[], CliKind::Headless)
         .map_err(spawn_error)?;
     if resumed.status.success() {
         return Ok(());
@@ -1449,7 +1453,7 @@ fn run_terminal_headless(
     };
     let mut retry = terminal_turn_command(bin, cwd)?;
     retry.args(retry_argv);
-    let retried = run_vendor_cli_captured(&mut retry, vendor_kind, &extra, CliKind::Headless)
+    let retried = run_vendor_cli_captured(&mut retry, vendor_kind, &extra, &[], CliKind::Headless)
         .map_err(spawn_error)?;
     if retried.status.success() {
         return Ok(());
@@ -1592,6 +1596,7 @@ fn deliver_to_agy_route(
         &mut cmd,
         Some(AdapterKind::Antigravity),
         &plan.env_overrides,
+        &plan.env_removals,
         CliKind::Enqueue,
     ) {
         Ok(run) => run,
@@ -13354,7 +13359,7 @@ mod tests {
             tmp.path(),
             "fake-agy.sh",
             &format!(
-                r#"printf '%s\000' "$@" "$ANTIGRAVITY_CONVERSATION_ID" "$ANTIGRAVITY_AGENTAPI_EXE" "$ANTIGRAVITY_LS_ADDRESS" "${{ANTIGRAVITY_CSRF_TOKEN-unset}}" > "{}""#,
+                r#"printf '%s\000' "$@" "$ANTIGRAVITY_CONVERSATION_ID" "$ANTIGRAVITY_AGENTAPI_EXE" "${{ANTIGRAVITY_LS_ADDRESS-unset}}" "${{ANTIGRAVITY_CSRF_TOKEN-unset}}" > "{}""#,
                 dump.display()
             ),
         );
@@ -13373,8 +13378,8 @@ mod tests {
         let _first_fixture = crate::test_isolation::register_tcp_listener(&first).unwrap();
         let _second_fixture = crate::test_isolation::register_tcp_listener(&second).unwrap();
         let env_address = first.local_addr().unwrap().to_string();
-        let _env_address = EnvGuard::set("ANTIGRAVITY_LS_ADDRESS", Path::new(&env_address));
-        let _env_csrf = EnvGuard::set("ANTIGRAVITY_CSRF_TOKEN", Path::new("env-token"));
+        let env_address_guard = EnvGuard::set("ANTIGRAVITY_LS_ADDRESS", Path::new(&env_address));
+        let env_csrf_guard = EnvGuard::set("ANTIGRAVITY_CSRF_TOKEN", Path::new("env-token"));
         let first_alias = format!("localhost:{}", first.local_addr().unwrap().port());
         let second_address = second.local_addr().unwrap().to_string();
         let route = |ls_address: &str, csrf_token: Option<&str>| VendorRoute::Agy {
@@ -13408,18 +13413,22 @@ mod tests {
             ]
         );
 
-        // When the plan omits a token override, the vendor allow-list still passes the
-        // process token through. Preserve that effective child environment as well.
-        for (address, token, expected_address, expected_token) in [
+        drop(env_address_guard);
+        drop(env_csrf_guard);
+        let cases = [
             (
                 second_address.as_str(),
                 None,
-                second_address.as_str(),
+                env_address.as_str(),
                 "env-token",
+                second_address.as_str(),
+                "unset",
             ),
             (
                 second_address.as_str(),
                 Some(" raw-token "),
+                env_address.as_str(),
+                "env-token",
                 second_address.as_str(),
                 " raw-token ",
             ),
@@ -13428,24 +13437,46 @@ mod tests {
                 Some("foreign-token"),
                 env_address.as_str(),
                 "env-token",
+                env_address.as_str(),
+                "env-token",
             ),
-        ] {
+            (
+                "foreign.invalid:2",
+                None,
+                "foreign.invalid:1",
+                "env-token",
+                "unset",
+                "env-token",
+            ),
+            (
+                "foreign.invalid:2",
+                None,
+                "foreign.invalid:1",
+                "",
+                "unset",
+                "unset",
+            ),
+        ];
+        let actual = cases.map(|(address, token, env_address, env_token, _, _)| {
+            let _env_address = EnvGuard::set("ANTIGRAVITY_LS_ADDRESS", Path::new(env_address));
+            let _env_token = EnvGuard::set("ANTIGRAVITY_CSRF_TOKEN", Path::new(env_token));
             dispatch_operator_prompt_to_route(&route(address, token), "owner", "  /new  ").unwrap();
-            assert_eq!(
-                capture(),
-                [
-                    "agentapi",
-                    "send-message",
-                    "--title=[Operator Prompt via FerroDeck]",
-                    "conv-9",
-                    "/new",
-                    "conv-9",
-                    script.to_str().unwrap(),
-                    expected_address,
-                    expected_token,
-                ]
-            );
-        }
+            capture()
+        });
+        let expected = cases.map(|(_, _, _, _, address, token)| {
+            [
+                "agentapi",
+                "send-message",
+                "--title=[Operator Prompt via FerroDeck]",
+                "conv-9",
+                "/new",
+                "conv-9",
+                script.to_str().unwrap(),
+                address,
+                token,
+            ]
+        });
+        assert_eq!(actual, expected);
     }
 
     #[test]
