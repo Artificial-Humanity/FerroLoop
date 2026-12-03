@@ -1058,6 +1058,11 @@ label = "parses native Antigravity process environments and reads hosted fallbac
 
 [[edges]]
 from = "fl_wire"
+to = "ferrohost_antigravity_transcript_evidence"
+label = "selects Antigravity transcript content after a native cascade reset"
+
+[[edges]]
+from = "fl_wire"
 to = "ferrohost_claude_route_evidence"
 label = "reads native Claude transcript, pane and direct route evidence"
 

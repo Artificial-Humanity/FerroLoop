@@ -15,6 +15,7 @@ base64.workspace = true
 ferrohost-antigravity-connect-rpc = { path = "../../submodules/FerroHost/adapters/antigravity/connect-rpc" }
 ferrohost-antigravity-model-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/model-evidence" }
 ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/route-evidence" }
+ferrohost-antigravity-transcript-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/transcript-evidence" }
 ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
 ferrohost-claude-terminal = { path = "../../submodules/FerroHost/adapters/claude/terminal" }
 ferrohost-codex-app-server-client = { path = "../../submodules/FerroHost/adapters/codex/app-server-client" }

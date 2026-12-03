@@ -1236,6 +1236,7 @@ dependencies = [
  "ferrohost-antigravity-connect-rpc",
  "ferrohost-antigravity-model-evidence",
  "ferrohost-antigravity-route-evidence",
+ "ferrohost-antigravity-transcript-evidence",
  "ferrohost-claude-route-evidence",
  "ferrohost-claude-terminal",
  "ferrohost-codex-app-server-client",
