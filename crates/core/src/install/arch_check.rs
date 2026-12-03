@@ -112,6 +112,11 @@ pub const ROUTE_EVIDENCE_PACKAGES: &[&str] = &[
     "ferrohost-muse-route-evidence",
 ];
 
+const CLAUDE_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_claude_quota_evidence";
+
+/// Workspace Cargo package name of the Claude account quota request leaf.
+pub const CLAUDE_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-claude-quota-evidence";
+
 const CLAUDE_SESSION_MAINTENANCE_COMPONENT: &str = "ferrohost_claude_session_maintenance";
 
 /// Workspace Cargo package name of the shared Claude transcript maintenance leaf.
@@ -216,7 +221,7 @@ pub const LOCAL_MODEL_EVIDENCE_PACKAGES: &[&str] = &[
     "ferrohost-ollama-model-evidence",
 ];
 
-/// Keep native configuration syntax and route and model evidence independent of workspace crates.
+/// Keep native configuration syntax and evidence leaves isolated from workspace crates.
 pub(crate) fn check_config_and_evidence_isolation(
     package_deps: &[PackageDep],
     model: &ArchitectureModel,
@@ -228,6 +233,8 @@ pub(crate) fn check_config_and_evidence_isolation(
         let allowed = match from {
             CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
             CLAUDE_ROUTE_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
+            CLAUDE_QUOTA_EVIDENCE_PACKAGE => to.is_empty(),
+            _ if to == CLAUDE_QUOTA_EVIDENCE_PACKAGE => from == "fl-hub",
             _ if ROUTE_EVIDENCE_PACKAGES.contains(&from) => to.is_empty(),
             _ if LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&from) => to == from || to == "serde_json",
             _ => continue,
@@ -240,12 +247,28 @@ pub(crate) fn check_config_and_evidence_isolation(
         }
     }
     for component in &model.components {
-        if matches!(
-            component.id.as_str(),
-            CODEX_CONFIG_SYNTAX_COMPONENT
-                | LEMONADE_MODEL_EVIDENCE_COMPONENT
-                | OLLAMA_MODEL_EVIDENCE_COMPONENT
-        ) || ROUTE_EVIDENCE_COMPONENTS.contains(&component.id.as_str())
+        let is_claude_quota_evidence = component.id == CLAUDE_QUOTA_EVIDENCE_COMPONENT
+            || component.package.as_deref().map(str::trim) == Some(CLAUDE_QUOTA_EVIDENCE_PACKAGE);
+        if is_claude_quota_evidence {
+            for edge in model
+                .edges
+                .iter()
+                .filter(|edge| edge.to == component.id && edge.from != "fl_hub")
+            {
+                problems.insert(format!(
+                    "component `{}` must not depend on `{}`",
+                    edge.from, edge.to
+                ));
+            }
+        }
+        if is_claude_quota_evidence
+            || matches!(
+                component.id.as_str(),
+                CODEX_CONFIG_SYNTAX_COMPONENT
+                    | LEMONADE_MODEL_EVIDENCE_COMPONENT
+                    | OLLAMA_MODEL_EVIDENCE_COMPONENT
+            )
+            || ROUTE_EVIDENCE_COMPONENTS.contains(&component.id.as_str())
             || component
                 .package
                 .as_deref()

@@ -6613,9 +6613,9 @@ fn scan_workspace_for_arch_inner(
         workspace_packages.insert(ident, pkg_name.to_string());
 
         let mut recorded_any = false;
-        let route_evidence_leaf =
-            fl_core::install::ROUTE_EVIDENCE_PACKAGES.contains(&pkg_name.trim());
-        let strict_leaf = route_evidence_leaf
+        let evidence_leaf = fl_core::install::ROUTE_EVIDENCE_PACKAGES.contains(&pkg_name.trim())
+            || pkg_name == fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE;
+        let strict_leaf = evidence_leaf
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
             || pkg_name == fl_core::install::CLAUDE_SESSION_MAINTENANCE_PACKAGE
             || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE
@@ -6624,13 +6624,9 @@ fn scan_workspace_for_arch_inner(
             || fl_core::install::LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&pkg_name.trim());
         let inherited_deps = std::cell::OnceCell::new();
         for (in_model, deps_table) in manifest_dependency_tables(&parsed, strict_leaf) {
-            let deps = if in_model {
-                &mut package_deps
-            } else if let Some(deps) = registry_only_deps.as_deref_mut() {
-                deps
-            } else {
+            if !in_model && !check_registry {
                 continue;
-            };
+            }
             for (dep_key, dep_val) in deps_table {
                 // Cargo inherits the workspace package name as well as the dependency source.
                 let dep_val = if (strict_leaf || check_registry)
@@ -6653,19 +6649,24 @@ fn scan_workspace_for_arch_inner(
                     .and_then(|t| t.get("package"))
                     .and_then(toml::Value::as_str)
                     .unwrap_or(dep_key.as_str());
-                deps.push(PackageDep {
+                let dep = PackageDep {
                     from_package: pkg_name.to_string(),
                     to_package: target_pkg.to_string(),
                     manifest_path: rel_manifest.clone(),
-                });
-                recorded_any |= in_model;
+                };
+                if in_model || target_pkg == fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE {
+                    package_deps.push(dep);
+                    recorded_any = true;
+                } else if let Some(deps) = registry_only_deps.as_deref_mut() {
+                    deps.push(dep);
+                }
             }
         }
         if !recorded_any {
             package_deps.push(PackageDep {
                 from_package: pkg_name.to_string(),
                 // Distinguish manifest presence from a real self dev-dependency.
-                to_package: if route_evidence_leaf {
+                to_package: if evidence_leaf {
                     String::new()
                 } else {
                     pkg_name.to_string()
@@ -6782,7 +6783,8 @@ fn cargo_workspace_pointer(directory: &Path, manifest: &toml::Value) -> Option<P
 }
 
 /// Dependency tables at the package level and for each target. Strict native leaves
-/// include every table in the model. Other packages use the extra tables only for registry ingress.
+/// include every table in the model. Other packages use extra tables for registry
+/// and quota evidence ingress checks.
 fn manifest_dependency_tables(
     parsed: &toml::Value,
     strict_leaf: bool,
@@ -7862,11 +7864,73 @@ mod tests {
     #[test]
     fn route_evidence_rejects_outbound_dependencies() {
         for package in fl_core::install::ROUTE_EVIDENCE_PACKAGES {
-            assert_route_evidence_isolation(package);
+            assert_dependency_free_evidence_leaf(package);
         }
     }
 
-    fn assert_route_evidence_isolation(package: &str) {
+    #[test]
+    fn claude_quota_evidence_is_dependency_free_and_hub_only() {
+        const QUOTA: &str = fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE;
+        assert_dependency_free_evidence_leaf(QUOTA);
+
+        let tmp = arch_scan_fixture(&format!(
+            "[workspace.dependencies]\nquota = {{ package = \"{QUOTA}\", version = \"0.1.0\" }}\n"
+        ));
+        let manifest = "crates/a/Cargo.toml";
+        let model_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.fl/architecture.toml");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(model_path).unwrap()).unwrap();
+        let forbidden = |model: &ArchitectureModel| {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+
+        for (consumer, table) in [
+            ("fl-hub", "dependencies"),
+            ("fl-wire", "dev-dependencies"),
+            ("fl-host", "target.'cfg(unix)'.dev-dependencies"),
+        ] {
+            fs::write(
+                tmp.path().join(manifest),
+                format!(
+                    "[package]\nname = {consumer:?}\nversion = \"0.1.0\"\n[{table}]\nquota.workspace = true\n"
+                ),
+            )
+            .unwrap();
+            let mut expected = BTreeSet::new();
+            if consumer != "fl-hub" {
+                expected.insert(format!(
+                    "package `{consumer}` must not depend on `{QUOTA}` (in `{manifest}`)"
+                ));
+            }
+            assert_eq!(forbidden(&model), expected);
+        }
+
+        fs::write(
+            tmp.path().join(manifest),
+            "[package]\nname = \"fl-wire\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let to = QUOTA.replace('-', "_");
+        model.edges.push(fl_core::ArchEdge {
+            from: "fl_wire".into(),
+            to: to.clone(),
+            label: "forbidden model edge".into(),
+        });
+        assert_eq!(
+            forbidden(&model),
+            BTreeSet::from([format!("component `fl_wire` must not depend on `{to}`")]),
+        );
+    }
+
+    fn assert_dependency_free_evidence_leaf(package: &str) {
         let tmp = arch_scan_fixture(
             r#"exclude = ["submodules/FerroHost"]
 [workspace.metadata.ferroloop.architecture]

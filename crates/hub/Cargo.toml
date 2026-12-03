@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/route-evidence" }
+ferrohost-claude-quota-evidence = { path = "../../submodules/FerroHost/adapters/claude/quota-evidence" }
 ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
 ferrohost-codex-route-evidence = { path = "../../submodules/FerroHost/adapters/codex/route-evidence" }
 ferrohost-grok-route-evidence = { path = "../../submodules/FerroHost/adapters/grok/route-evidence" }

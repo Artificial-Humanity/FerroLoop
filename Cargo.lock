@@ -555,6 +555,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-claude-quota-evidence"
+version = "0.1.0"
+
+[[package]]
 name = "ferrohost-claude-route-evidence"
 version = "0.1.0"
 dependencies = [
@@ -915,6 +919,7 @@ dependencies = [
  "ferrohost-adapter-grok",
  "ferrohost-adapter-muse",
  "ferrohost-antigravity-route-evidence",
+ "ferrohost-claude-quota-evidence",
  "ferrohost-claude-route-evidence",
  "ferrohost-claude-terminal",
  "ferrohost-codex-config-syntax",
