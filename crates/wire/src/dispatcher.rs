@@ -14,8 +14,12 @@ use ferrohost_antigravity_connect_rpc::{
     language_server_procedure, transport as agy_connect,
 };
 use ferrohost_antigravity_model_evidence::parse_default_plan_model;
+use ferrohost_antigravity_route_evidence::agentapi::{
+    AgentApiEndpoint, AgentApiSendPlan, SEND_MESSAGE_ENV_REMOVALS, SEND_MESSAGE_LABEL,
+};
 use ferrohost_antigravity_route_evidence::{
-    VENDOR_ID as AGY_VENDOR_ID, host_fallback_persona_hint, host_fallback_transcript_path,
+    AGENTAPI_EXE_ENV, CSRF_TOKEN_ENV, LS_ADDRESS_ENV, VENDOR_ID as AGY_VENDOR_ID,
+    host_fallback_persona_hint, host_fallback_transcript_path,
 };
 use ferrohost_claude_route_evidence::{
     self as claude_route, project_transcript_candidates, session_ids_for_reported_tmux_pane,
@@ -965,13 +969,17 @@ fn run_vendor_cli_captured(
     cmd: &mut Command,
     vendor: Option<AdapterKind>,
     extra: &[(OsString, OsString)],
+    env_removals: &[&str],
     kind: CliKind,
 ) -> std::io::Result<CapturedRun> {
     cmd.env_clear().envs(wire_cli_environment(vendor, extra));
     if vendor == Some(AdapterKind::Antigravity) {
-        cmd.env_remove("ANTIGRAVITY_PROJECT_ID")
-            .env_remove("ANTIGRAVITY_TRAJECTORY_ID")
-            .env_remove("ANTIGRAVITY_SOURCE_METADATA");
+        for key in SEND_MESSAGE_ENV_REMOVALS {
+            cmd.env_remove(key);
+        }
+    }
+    for key in env_removals {
+        cmd.env_remove(key);
     }
     run_captured_with_timeout(cmd, cli_timeout(kind))
 }
@@ -1434,7 +1442,7 @@ fn run_terminal_headless(
         };
     }
 
-    let resumed = run_vendor_cli_captured(&mut resume, vendor_kind, &extra, CliKind::Headless)
+    let resumed = run_vendor_cli_captured(&mut resume, vendor_kind, &extra, &[], CliKind::Headless)
         .map_err(spawn_error)?;
     if resumed.status.success() {
         return Ok(());
@@ -1445,7 +1453,7 @@ fn run_terminal_headless(
     };
     let mut retry = terminal_turn_command(bin, cwd)?;
     retry.args(retry_argv);
-    let retried = run_vendor_cli_captured(&mut retry, vendor_kind, &extra, CliKind::Headless)
+    let retried = run_vendor_cli_captured(&mut retry, vendor_kind, &extra, &[], CliKind::Headless)
         .map_err(spawn_error)?;
     if retried.status.success() {
         return Ok(());
@@ -1556,91 +1564,39 @@ fn deliver_to_agy_route(
     title: &str,
     body: &str,
 ) -> Result<(), String> {
-    let env_exe = std::env::var_os("ANTIGRAVITY_AGENTAPI_EXE").map(PathBuf::from);
+    let env_exe = std::env::var_os(AGENTAPI_EXE_ENV).map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let exe = resolve_agy_exe(agentapi_exe.as_deref(), env_exe.as_deref(), home.as_deref());
     // Mock binaries (`FL_WIRE_AGY_BIN`) may target a port with no listener.
     // Otherwise a dead route port must not clobber a live language server.
     let trust_unverified = std::env::var_os("FL_WIRE_AGY_BIN").is_some();
-    let accept = |addr: &str| {
-        !addr.is_empty() && (trust_unverified || crate::identity::agy_ls_address_listening(addr))
-    };
-    let route_addr = ls_address
-        .as_deref()
-        .filter(|addr| accept(addr))
-        .map(str::to_string);
-    let env_addr = std::env::var("ANTIGRAVITY_LS_ADDRESS")
-        .ok()
-        .filter(|addr| accept(addr));
-    let env_csrf = std::env::var("ANTIGRAVITY_CSRF_TOKEN")
-        .ok()
-        .filter(|token| !token.trim().is_empty());
-    let (addr, csrf) = if let Some(r_addr) = route_addr {
-        let r_csrf = csrf_token
-            .clone()
-            .filter(|token| !token.trim().is_empty())
-            .or_else(|| {
-                let same_port = match (
-                    crate::identity::agy_ls_port(&r_addr),
-                    env_addr.as_deref().and_then(crate::identity::agy_ls_port),
-                ) {
-                    (Some(rp), Some(ep)) => rp == ep,
-                    (None, None) => env_addr.as_deref() == Some(r_addr.as_str()),
-                    _ => false,
-                };
-                same_port.then(|| env_csrf.clone()).flatten()
-            })
-            .unwrap_or_default();
-        (r_addr, r_csrf)
-    } else if let Some(e_addr) = env_addr {
-        (e_addr, env_csrf.unwrap_or_default())
-    } else {
-        let r_csrf = csrf_token
-            .clone()
-            .filter(|token| !token.trim().is_empty())
-            .or(env_csrf)
-            .unwrap_or_default();
-        (String::new(), r_csrf)
-    };
+    let env_address = std::env::var(LS_ADDRESS_ENV).ok();
+    let env_token = std::env::var(CSRF_TOKEN_ENV).ok();
+    let plan = AgentApiSendPlan::new(
+        exe,
+        conversation_id,
+        title,
+        body,
+        AgentApiEndpoint {
+            address: ls_address.as_deref(),
+            csrf_token: csrf_token.as_deref(),
+        },
+        AgentApiEndpoint {
+            address: env_address.as_deref(),
+            csrf_token: env_token.as_deref(),
+        },
+        |address| trust_unverified || crate::identity::agy_ls_address_listening(address),
+    );
 
     #[cfg(feature = "wire-test-isolation")]
-    crate::test_isolation::ensure_executable(&exe).map_err(|err| err.to_string())?;
-    let mut cmd = Command::new(&exe);
-    // `agy agentapi send-message [--title=<title>] <recipient_id> <content>`: a bare title
-    // would be read as the recipient.
-    let clean_title = title.strip_prefix("--title=").unwrap_or(title);
-    cmd.args(["agentapi", "send-message"])
-        .arg(format!("--title={clean_title}"))
-        .args([conversation_id, body])
-        .env_remove("ANTIGRAVITY_PROJECT_ID")
-        .env_remove("ANTIGRAVITY_TRAJECTORY_ID")
-        .env_remove("ANTIGRAVITY_SOURCE_METADATA");
-    let mut extra = vec![
-        (
-            OsString::from("ANTIGRAVITY_CONVERSATION_ID"),
-            OsString::from(conversation_id),
-        ),
-        (
-            OsString::from("ANTIGRAVITY_AGENTAPI_EXE"),
-            exe.clone().into_os_string(),
-        ),
-    ];
-    if !addr.is_empty() {
-        extra.push((
-            OsString::from("ANTIGRAVITY_LS_ADDRESS"),
-            OsString::from(&addr),
-        ));
-    }
-    if !csrf.is_empty() {
-        extra.push((
-            OsString::from("ANTIGRAVITY_CSRF_TOKEN"),
-            OsString::from(&csrf),
-        ));
-    }
+    crate::test_isolation::ensure_executable(&plan.executable).map_err(|err| err.to_string())?;
+    let mut cmd = Command::new(&plan.executable);
+    cmd.args(&plan.args);
     let run = match run_vendor_cli_captured(
         &mut cmd,
         Some(AdapterKind::Antigravity),
-        &extra,
+        &plan.env_overrides,
+        &plan.env_removals,
         CliKind::Enqueue,
     ) {
         Ok(run) => run,
@@ -1651,7 +1607,10 @@ fn deliver_to_agy_route(
             {
                 return deliver_via_tmux_paste_opts(&host_target, &sanitize_for_paste(body), true);
             }
-            return Err(format!("failed to spawn {}: {e}", exe.display()));
+            return Err(format!(
+                "failed to spawn {}: {e}",
+                plan.executable.display()
+            ));
         }
     };
     if !run.status.success() {
@@ -1660,7 +1619,7 @@ fn deliver_to_agy_route(
         {
             return deliver_via_tmux_paste_opts(&host_target, &sanitize_for_paste(body), true);
         }
-        return Err(failure_with_output("agy send-message", &run));
+        return Err(failure_with_output(SEND_MESSAGE_LABEL, &run));
     }
     Ok(())
 }
@@ -13388,6 +13347,136 @@ mod tests {
                 .expect("agy send-message ran");
             },
         );
+    }
+
+    #[test]
+    fn agy_wire_and_operator_sends_preserve_native_arguments_and_endpoint_pairing() {
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _agy = AGY_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let dump = tmp.path().join("send.dump");
+        let script = write_script(
+            tmp.path(),
+            "fake-agy.sh",
+            &format!(
+                r#"printf '%s\000' "$@" "$ANTIGRAVITY_CONVERSATION_ID" "$ANTIGRAVITY_AGENTAPI_EXE" "${{ANTIGRAVITY_LS_ADDRESS-unset}}" "${{ANTIGRAVITY_CSRF_TOKEN-unset}}" > "{}""#,
+                dump.display()
+            ),
+        );
+        let capture = || {
+            let bytes = fs::read(&dump).unwrap();
+            let fields: Vec<_> = bytes.split(|byte| *byte == 0).collect();
+            assert_eq!(fields.last(), Some(&b"".as_slice()));
+            fields[..fields.len() - 1]
+                .iter()
+                .map(|field| String::from_utf8(field.to_vec()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let _no_mock = EnvGuard::remove("FL_WIRE_AGY_BIN");
+        let first = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let second = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _first_fixture = crate::test_isolation::register_tcp_listener(&first).unwrap();
+        let _second_fixture = crate::test_isolation::register_tcp_listener(&second).unwrap();
+        let env_address = first.local_addr().unwrap().to_string();
+        let env_address_guard = EnvGuard::set("ANTIGRAVITY_LS_ADDRESS", Path::new(&env_address));
+        let env_csrf_guard = EnvGuard::set("ANTIGRAVITY_CSRF_TOKEN", Path::new("env-token"));
+        let first_alias = format!("localhost:{}", first.local_addr().unwrap().port());
+        let second_address = second.local_addr().unwrap().to_string();
+        let route = |ls_address: &str, csrf_token: Option<&str>| VendorRoute::Agy {
+            conversation_id: "conv-9".into(),
+            ls_pid: None,
+            ls_address: Some(ls_address.into()),
+            csrf_token: csrf_token.map(str::to_owned),
+            agentapi_exe: Some(script.clone()),
+        };
+        let msg = mail_to(&MemStore::default(), "synthetic-recipient-i");
+        let header = format!(
+            "[fl-wire mail/normal] from synthetic-sender (id: {}, thread: {}): discovery",
+            msg.id, msg.thread_id
+        );
+        assert_eq!(
+            dispatch_to_route_with_status(&route(&first_alias, Some(" \t")), &msg).unwrap(),
+            DeliveryStatus::Acked
+        );
+        assert_eq!(
+            capture(),
+            [
+                "agentapi",
+                "send-message",
+                &format!("--title={header}"),
+                "conv-9",
+                &format!("{header}\n\nbody"),
+                "conv-9",
+                script.to_str().unwrap(),
+                &first_alias,
+                "env-token",
+            ]
+        );
+
+        drop(env_address_guard);
+        drop(env_csrf_guard);
+        let cases = [
+            (
+                second_address.as_str(),
+                None,
+                env_address.as_str(),
+                "env-token",
+                second_address.as_str(),
+                "unset",
+            ),
+            (
+                second_address.as_str(),
+                Some(" raw-token "),
+                env_address.as_str(),
+                "env-token",
+                second_address.as_str(),
+                " raw-token ",
+            ),
+            (
+                "foreign.invalid:1",
+                Some("foreign-token"),
+                env_address.as_str(),
+                "env-token",
+                env_address.as_str(),
+                "env-token",
+            ),
+            (
+                "foreign.invalid:2",
+                None,
+                "foreign.invalid:1",
+                "env-token",
+                "unset",
+                "env-token",
+            ),
+            (
+                "foreign.invalid:2",
+                None,
+                "foreign.invalid:1",
+                "",
+                "unset",
+                "unset",
+            ),
+        ];
+        let actual = cases.map(|(address, token, env_address, env_token, _, _)| {
+            let _env_address = EnvGuard::set("ANTIGRAVITY_LS_ADDRESS", Path::new(env_address));
+            let _env_token = EnvGuard::set("ANTIGRAVITY_CSRF_TOKEN", Path::new(env_token));
+            dispatch_operator_prompt_to_route(&route(address, token), "owner", "  /new  ").unwrap();
+            capture()
+        });
+        let expected = cases.map(|(_, _, _, _, address, token)| {
+            [
+                "agentapi",
+                "send-message",
+                "--title=[Operator Prompt via FerroDeck]",
+                "conv-9",
+                "/new",
+                "conv-9",
+                script.to_str().unwrap(),
+                address,
+                token,
+            ]
+        });
+        assert_eq!(actual, expected);
     }
 
     #[test]
