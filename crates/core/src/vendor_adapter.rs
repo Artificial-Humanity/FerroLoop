@@ -99,8 +99,9 @@ pub trait RuntimePort: fmt::Debug + Send + Sync {
 use std::fmt;
 
 /// The host launch tier: a vendor adapter that implements the [`Launch`] and [`Session`]
-/// contracts from `ferrohost-contracts`, plus the methods whose types stay in FerroLoop
-/// (`CodexHostAdapter`, `ClaudeHostAdapter`).
+/// contracts from `ferrohost-contracts`. This trait retains the [binary override][Self::binary_env_var]
+/// and [configuration validation][Self::validate_config] compatibility methods for
+/// `CodexHostAdapter` and `ClaudeHostAdapter`.
 ///
 /// The Hub calls the contract methods through this trait and falls back to the CLI tier
 /// (`fl_wire::vendor_adapter::VendorCliAdapter`) when no host adapter is registered or the host
