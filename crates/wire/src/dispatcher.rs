@@ -551,9 +551,7 @@ fn push_claude_socket(
         ));
     }
     let (kpath, key_json) = read_claude_key(pid, socket_path, key_path)?;
-    let peer_token = key_json
-        .get("peerToken")
-        .and_then(|v| v.as_str())
+    let peer_token = claude_route::peer_token(&key_json)
         .ok_or_else(|| format!("missing `peerToken` in {}", kpath.display()))?;
 
     #[cfg(feature = "wire-test-isolation")]
@@ -566,20 +564,8 @@ fn push_claude_socket(
     })?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-    let auth_frame = serde_json::json!({
-        "type": "auth",
-        "token": peer_token,
-    });
-    let user_frame = serde_json::json!({
-        "type": "user",
-        "from": msg.sender_name,
-        "priority": "next",
-        "message": {
-            "role": "user",
-            "content": format_push_message(msg),
-        }
-    });
-    let payload = format!("{auth_frame}\n{user_frame}\n");
+    let payload =
+        claude_route::peer_prompt_payload(peer_token, &msg.sender_name, &format_push_message(msg));
     stream
         .write_all(payload.as_bytes())
         .and_then(|()| stream.flush())
@@ -7621,19 +7607,15 @@ pub fn dispatch_claude_peer_prompt(
     };
     let socket_path = binding.socket_path();
     let (_, key) = read_claude_key(binding.raw_pid(), socket_path, binding.key_path())?;
-    let token = key
-        .get("peerToken")
-        .and_then(|v| v.as_str())
+    let token = claude_route::peer_token(&key)
         .ok_or_else(|| "Claude peer token unavailable".to_string())?;
     #[cfg(feature = "wire-test-isolation")]
     crate::test_isolation::ensure_socket(socket_path).map_err(|e| e.to_string())?;
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("failed to connect to Claude peer socket: {e}"))?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let auth = serde_json::json!({"type": "auth", "token": token});
-    let frame = serde_json::json!({"type": "user", "from": sender_name, "priority": "next", "message": {"role": "user", "content": body}});
     stream
-        .write_all(format!("{auth}\n{frame}\n").as_bytes())
+        .write_all(claude_route::peer_prompt_payload(token, sender_name, body).as_bytes())
         .and_then(|()| stream.flush())
         .map_err(|e| format!("failed to write to Claude peer socket: {e}"))
 }
@@ -8017,9 +7999,7 @@ pub fn dispatch_operator_prompt_to_route(
                 let host = resolve_claude_host(&host_target, *pid)?;
                 return deliver_resolved_claude_host(&host_target, &text, opts, host);
             }
-            let peer_token = key_json
-                .get("peerToken")
-                .and_then(|v| v.as_str())
+            let peer_token = claude_route::peer_token(&key_json)
                 .ok_or_else(|| format!("missing `peerToken` in {}", kpath.display()))?;
 
             #[cfg(feature = "wire-test-isolation")]
@@ -8032,20 +8012,7 @@ pub fn dispatch_operator_prompt_to_route(
             })?;
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-            let auth_frame = serde_json::json!({
-                "type": "auth",
-                "token": peer_token,
-            });
-            let user_frame = serde_json::json!({
-                "type": "user",
-                "from": sender_name,
-                "priority": "next",
-                "message": {
-                    "role": "user",
-                    "content": body,
-                }
-            });
-            let payload = format!("{auth_frame}\n{user_frame}\n");
+            let payload = claude_route::peer_prompt_payload(peer_token, sender_name, body);
             stream
                 .write_all(payload.as_bytes())
                 .and_then(|()| stream.flush())
@@ -9910,15 +9877,7 @@ mod tests {
         fs::write(&key_path, "{\"peerToken\":\"tok-xyz\"}").unwrap();
 
         let listener = crate::test_isolation::bind_unix_fixture(&sock_path).unwrap();
-        let handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let reader = std::io::BufReader::new(stream);
-            reader
-                .lines()
-                .take(2)
-                .map(|l| l.unwrap())
-                .collect::<Vec<_>>()
-        });
+        listener.set_nonblocking(true).unwrap();
 
         let store = MemStore::default();
         let (msg, _) = store
@@ -9932,7 +9891,7 @@ mod tests {
                 urgency: MessageUrgency::Urgent,
                 durable: false,
                 subject: "ping".into(),
-                body: "hello synthetic".into(),
+                body: "hello \"synthetic\"\nsecond line".into(),
                 reply_to: None,
                 thread_id: None,
                 deadline_at: None,
@@ -9963,19 +9922,15 @@ mod tests {
         assert_eq!(updated[0].status, DeliveryStatus::Acked);
         assert_eq!(updated[0].attempts, 1);
 
-        let lines = handle.join().unwrap();
-        let auth: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
-        assert_eq!(auth["type"], "auth");
-        assert_eq!(auth["token"], "tok-xyz");
-        let user: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
-        assert_eq!(user["type"], "user");
-        assert_eq!(user["from"], "synthetic-sender");
-        assert!(
-            user["message"]["content"]
-                .as_str()
-                .unwrap()
-                .contains("hello synthetic")
+        let expected = format!(
+            concat!(
+                "{{\"token\":\"tok-xyz\",\"type\":\"auth\"}}\n",
+                r#"{{"from":"synthetic-sender","message":{{"content":"[fl-wire mail/urgent] from synthetic-sender (id: {}, thread: {}): ping\n\nhello \"synthetic\"\nsecond line","role":"user"}},"priority":"next","type":"user"}}"#,
+                "\n",
+            ),
+            msg.id, msg.thread_id,
         );
+        assert_eq!(socket_payload(&listener).unwrap(), expected);
     }
 
     #[test]
@@ -11014,6 +10969,48 @@ mod tests {
         Some(reader.lines().take(2).map(|l| l.unwrap()).collect())
     }
 
+    fn socket_payload(listener: &UnixListener) -> Option<String> {
+        let (mut stream, _) = listener.accept().ok()?;
+        stream.set_nonblocking(false).unwrap();
+        let mut payload = String::new();
+        stream.read_to_string(&mut payload).unwrap();
+        Some(payload)
+    }
+
+    #[test]
+    fn claude_peer_prompt_sends_raw_frames_without_terminal_fallback() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (tmux_bin, tmux_out, _) = write_fake_tmux(tmp.path(), true);
+        let _env = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
+        let (route, listener) = claude_route_with_mock_socket(tmp.path(), Some("Felicity:@12.%12"));
+        let key = tmp.path().join("0.key");
+        fs::write(
+            &key,
+            r#"{"peerToken":"  tok-\"\\\n  ","tmux":"Felicity:@12.%12"}"#,
+        )
+        .unwrap();
+
+        dispatch_claude_peer_prompt(&route, "peer", "first \"line\"\nsecond\\line\0").unwrap();
+        assert_eq!(
+            socket_payload(&listener).unwrap(),
+            concat!(
+                r#"{"token":"  tok-\"\\\n  ","type":"auth"}"#,
+                "\n",
+                r#"{"from":"peer","message":{"content":"first \"line\"\nsecond\\line\u0000","role":"user"},"priority":"next","type":"user"}"#,
+                "\n",
+            ),
+        );
+
+        fs::write(&key, r#"{"peerToken":42,"tmux":"Felicity:@12.%12"}"#).unwrap();
+        assert_eq!(
+            dispatch_claude_peer_prompt(&route, "peer", "refused").unwrap_err(),
+            "Claude peer token unavailable"
+        );
+        assert!(socket_payload(&listener).is_none());
+        assert!(!tmux_out.exists());
+    }
+
     #[test]
     fn claude_owner_prompt_with_live_tmux_pane_is_pasted_not_sent_to_the_peer_socket() {
         let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -11099,10 +11096,16 @@ mod tests {
         let (tmux_bin, tmux_out, _) = write_fake_tmux(tmp.path(), true);
         let _env = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
         let (route, listener) = claude_route_with_mock_socket(tmp.path(), None);
-        dispatch_operator_prompt_to_route(&route, "owner", "no field").unwrap();
-        let frames = socket_frames(&listener).expect("socket path");
-        let user: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
-        assert_eq!(user["message"]["content"], "no field");
+        dispatch_operator_prompt_to_route(&route, "owner", "no field\n\"second line\"").unwrap();
+        assert_eq!(
+            socket_payload(&listener).unwrap(),
+            concat!(
+                r#"{"token":"tok-t","type":"auth"}"#,
+                "\n",
+                r#"{"from":"owner","message":{"content":"no field\n\"second line\"","role":"user"},"priority":"next","type":"user"}"#,
+                "\n",
+            ),
+        );
         assert!(!tmux_out.exists(), "tmux must not be used without a field");
         drop(listener);
         let _ = fs::remove_file(tmp.path().join("claude-tmux.sock"));
