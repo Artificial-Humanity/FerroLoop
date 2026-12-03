@@ -3,12 +3,10 @@
 //! on newly created files) and expands `${NAME}` in `env` and in headers.
 
 use super::{Fields, FileRefusal, Rendered, Vendor, VendorFile, VendorRefusal};
-use super::{Kind, args, command, env, headers, json, url};
+use super::{args, command, env, headers, json, open_project, url};
 use crate::catalog::{EnvValue, HeaderValue, Server, Transport, VendorName};
+use ferrohost_muse_mcp_target::PROJECT_MCP_TARGET;
 use std::path::Path;
-
-const SERVERS: &str = "mcp_servers";
-const DEFAULT_TOP: &[(&str, &str)] = &[("schema_version", "1")];
 
 pub struct Muse;
 
@@ -18,11 +16,11 @@ impl Vendor for Muse {
     }
 
     fn title(&self) -> &'static str {
-        "Muse"
+        PROJECT_MCP_TARGET.title
     }
 
     fn target(&self) -> &'static str {
-        ".muse/settings.json"
+        PROJECT_MCP_TARGET.path
     }
 
     fn render(&self, _name: &str, server: &Server) -> Result<Rendered, VendorRefusal> {
@@ -64,8 +62,7 @@ impl Vendor for Muse {
     }
 
     fn open(&self, path: &Path, bytes: Option<&[u8]>) -> Result<VendorFile, FileRefusal> {
-        let kind = Kind::Json(json::open_with(path, bytes, SERVERS, DEFAULT_TOP)?);
-        Ok(VendorFile { kind })
+        open_project(PROJECT_MCP_TARGET, path, bytes)
     }
 }
 

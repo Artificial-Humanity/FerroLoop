@@ -1,10 +1,11 @@
 //! Grok's `<root>/.grok/config.toml`, edited with `toml_edit` so that its
 //! comments and layout survive. Each server is a `[mcp_servers.<name>]` table.
 
-use super::codex::{alone, open};
+use super::codex::alone;
 use super::{Field, Fields, FileRefusal, Rendered, Vendor, VendorFile, VendorRefusal};
-use super::{Kind, args, command, env, headers, refuse, url};
+use super::{args, command, env, headers, open_project, refuse, url};
 use crate::catalog::{EnvValue, HeaderValue, Server, Transport, VendorName};
+use ferrohost_grok_mcp_target::PROJECT_MCP_TARGET;
 use std::path::Path;
 use toml_edit::{Array, InlineTable, Item, Table, Value};
 
@@ -16,11 +17,11 @@ impl Vendor for Grok {
     }
 
     fn title(&self) -> &'static str {
-        "Grok"
+        PROJECT_MCP_TARGET.title
     }
 
     fn target(&self) -> &'static str {
-        ".grok/config.toml"
+        PROJECT_MCP_TARGET.path
     }
 
     fn render(&self, name: &str, server: &Server) -> Result<Rendered, VendorRefusal> {
@@ -102,13 +103,16 @@ impl Vendor for Grok {
             table.insert(key, Item::Value(value));
         }
         Ok(Rendered {
-            text: alone(name, &Item::Table(table)),
+            text: alone(
+                PROJECT_MCP_TARGET.layout.servers_key(),
+                name,
+                &Item::Table(table),
+            ),
         })
     }
 
     fn open(&self, path: &Path, bytes: Option<&[u8]>) -> Result<VendorFile, FileRefusal> {
-        let kind = Kind::Toml(open(path, bytes)?);
-        Ok(VendorFile { kind })
+        open_project(PROJECT_MCP_TARGET, path, bytes)
     }
 }
 

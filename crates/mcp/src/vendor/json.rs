@@ -13,8 +13,6 @@ use serde_json::value::RawValue;
 use std::fmt;
 use std::path::Path;
 
-const SERVERS: &str = "mcpServers";
-
 /// A server's line in `mcpServers`, two levels in; a rendered entry's own
 /// lines are indented from there.
 const ENTRY_INDENT: &str = "    ";
@@ -89,10 +87,6 @@ pub(super) struct JsonFile {
     top: IndexMap<String, Box<RawValue>>,
     /// `None` when the file has no `servers_key` and fl has written nothing.
     servers: Option<IndexMap<String, Box<RawValue>>>,
-}
-
-pub(super) fn open(path: &Path, bytes: Option<&[u8]>) -> Result<JsonFile, FileRefusal> {
-    open_with(path, bytes, SERVERS, &[])
 }
 
 pub(super) fn open_with(

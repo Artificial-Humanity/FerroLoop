@@ -5,8 +5,9 @@
 //! Antigravity has no SSE; its remote key is `serverUrl`.
 
 use super::{Fields, FileRefusal, Rendered, Vendor, VendorFile, VendorRefusal};
-use super::{Kind, args, command, env, headers, json, refuse, url};
+use super::{args, command, env, headers, json, open_project, refuse, url};
 use crate::catalog::{EnvValue, HeaderValue, Server, Transport, VendorName};
+use ferrohost_antigravity_mcp_target::PROJECT_MCP_TARGET;
 use std::path::Path;
 
 pub struct Antigravity;
@@ -17,11 +18,11 @@ impl Vendor for Antigravity {
     }
 
     fn title(&self) -> &'static str {
-        "Antigravity"
+        PROJECT_MCP_TARGET.title
     }
 
     fn target(&self) -> &'static str {
-        ".agents/mcp_config.json"
+        PROJECT_MCP_TARGET.path
     }
 
     fn render(&self, name: &str, server: &Server) -> Result<Rendered, VendorRefusal> {
@@ -77,8 +78,7 @@ impl Vendor for Antigravity {
     }
 
     fn open(&self, path: &Path, bytes: Option<&[u8]>) -> Result<VendorFile, FileRefusal> {
-        let kind = Kind::Json(json::open(path, bytes)?);
-        Ok(VendorFile { kind })
+        open_project(PROJECT_MCP_TARGET, path, bytes)
     }
 }
 

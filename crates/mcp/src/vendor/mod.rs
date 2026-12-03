@@ -26,6 +26,7 @@ pub use grok::Grok;
 pub use muse::Muse;
 
 use crate::catalog::{EnvValue, HeaderValue, Server, VendorName};
+use ferrohost_contracts::{McpProjectLayout, McpProjectTarget};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -62,6 +63,23 @@ pub fn vendor(name: VendorName) -> &'static dyn Vendor {
         VendorName::Muse => &Muse,
         VendorName::Grok => &Grok,
     }
+}
+
+fn open_project(
+    target: McpProjectTarget,
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<VendorFile, FileRefusal> {
+    let kind = match target.layout {
+        McpProjectLayout::Json {
+            servers_key,
+            default_top,
+        } => Kind::Json(json::open_with(path, bytes, servers_key, default_top)?),
+        McpProjectLayout::Toml { servers_key } => {
+            Kind::Toml(codex::open(path, bytes, servers_key)?)
+        }
+    };
+    Ok(VendorFile { kind })
 }
 
 /// An entry as fl writes it. Its bytes are the entry's own bytes in the file

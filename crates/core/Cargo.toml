@@ -6,6 +6,11 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+ferrohost-antigravity-mcp-target = { path = "../../submodules/FerroHost/adapters/antigravity/mcp-target" }
+ferrohost-claude-mcp-target = { path = "../../submodules/FerroHost/adapters/claude/mcp-target" }
+ferrohost-codex-mcp-target = { path = "../../submodules/FerroHost/adapters/codex/mcp-target" }
+ferrohost-grok-mcp-target = { path = "../../submodules/FerroHost/adapters/grok/mcp-target" }
+ferrohost-muse-mcp-target = { path = "../../submodules/FerroHost/adapters/muse/mcp-target" }
 ferrohost-antigravity-permission-syntax = { path = "../../submodules/FerroHost/adapters/antigravity/permission-syntax" }
 ferrohost-claude-settings-syntax = { path = "../../submodules/FerroHost/adapters/claude/settings-syntax" }
 ferrohost-codex-permission-syntax = { path = "../../submodules/FerroHost/adapters/codex/permission-syntax" }

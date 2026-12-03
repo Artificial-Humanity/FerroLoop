@@ -6605,13 +6605,14 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
         workspace_packages.insert(ident, pkg_name.to_string());
 
         let mut recorded_any = false;
-        let syntax_leaf = fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
-            || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE;
+        let strict_leaf = fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
+            || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE
+            || fl_core::install::MCP_TARGET_PACKAGES.contains(&pkg_name);
         let inherited_deps = std::cell::OnceCell::new();
-        for deps_table in manifest_dependency_tables(&parsed, syntax_leaf) {
+        for deps_table in manifest_dependency_tables(&parsed, strict_leaf) {
             for (dep_key, dep_val) in deps_table {
                 // Cargo inherits the workspace package name as well as the dependency source.
-                let dep_val = if syntax_leaf
+                let dep_val = if strict_leaf
                     && dep_val.get("workspace").and_then(toml::Value::as_bool) == Some(true)
                 {
                     inherited_deps
@@ -6754,11 +6755,11 @@ fn cargo_workspace_pointer(directory: &Path, manifest: &toml::Value) -> Option<P
     Some(normalized.join("Cargo.toml"))
 }
 
-/// Normal and build dependency tables, including target-specific forms. Syntax leaves also
-/// scan development dependencies and the underscore spellings Cargo accepts before edition 2024.
-fn manifest_dependency_tables(parsed: &toml::Value, syntax_leaf: bool) -> Vec<&toml::value::Table> {
+/// Normal and build dependency tables, including target-specific forms. Strict native leaves
+/// also scan development dependencies and the underscore spellings Cargo accepts before edition 2024.
+fn manifest_dependency_tables(parsed: &toml::Value, strict_leaf: bool) -> Vec<&toml::value::Table> {
     let mut sections = vec!["dependencies", "build-dependencies"];
-    if syntax_leaf {
+    if strict_leaf {
         sections.extend(["dev-dependencies", "build_dependencies", "dev_dependencies"]);
     }
     let mut tables: Vec<&toml::value::Table> = sections
@@ -7575,6 +7576,87 @@ mod tests {
                     .to_owned(),
             ])
         );
+    }
+
+    #[test]
+    fn mcp_target_isolation_resolves_inherited_aliases_and_checks_all_target_kinds() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
+                .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let leaves = fl_core::install::MCP_TARGET_PACKAGES;
+        let padded = model
+            .components
+            .iter_mut()
+            .find(|component| component.package.as_deref() == Some(leaves[0]))
+            .unwrap();
+        padded.package = Some(format!("  {}  ", leaves[0]));
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            format!(
+                "[workspace]\nmembers = {leaves:?}\n\n[workspace.dependencies]\n\
+                 contracts = {{ package = \"ferrohost-contracts\", version = \"1\" }}\n\
+                 ferrohost-contracts = {{ package = \"fl-mcp\", version = \"1\" }}\n"
+            ),
+        )
+        .unwrap();
+        for leaf in leaves {
+            fs::create_dir(tmp.path().join(leaf)).unwrap();
+            fs::write(
+                tmp.path().join(leaf).join("Cargo.toml"),
+                format!(
+                    "[package]\nname = {leaf:?}\n\n[dependencies]\ncontracts.workspace = true\n"
+                ),
+            )
+            .unwrap();
+        }
+        let forbidden = |model: &ArchitectureModel| {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+        for &leaf in leaves {
+            assert!(scan.package_deps.iter().any(|dep| {
+                dep.from_package == leaf && dep.to_package == fl_core::install::CONTRACTS_PACKAGE
+            }));
+        }
+        assert!(forbidden(&model).is_empty());
+
+        let mut expected = BTreeSet::new();
+        for leaf in leaves {
+            let manifest = tmp.path().join(leaf).join("Cargo.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            fs::write(
+                &manifest,
+                format!(
+                    "{text}\n[dev-dependencies]\nformatter = {{ package = \"serde_json\", version = \"1\" }}\n\
+                     \n[target.'cfg(unix)'.build-dependencies]\nwire = {{ package = \"fl-wire\", version = \"1\" }}\n\
+                     \n[target.'cfg(windows)'.dev-dependencies]\nferrohost-contracts.workspace = true\n"
+                ),
+            )
+            .unwrap();
+            let from = leaf.replace('-', "_");
+            model.edges.push(fl_core::ArchEdge {
+                from: from.clone(),
+                to: "fl_mcp".into(),
+                label: "forbidden model edge".into(),
+            });
+            expected.insert(format!("component `{from}` must not depend on `fl_mcp`"));
+            for dependency in ["serde_json", "fl-wire", "fl-mcp"] {
+                expected.insert(format!(
+                    "package `{leaf}` must not depend on `{dependency}` (in `{leaf}/Cargo.toml`)"
+                ));
+            }
+        }
+        assert_eq!(forbidden(&model), expected);
     }
 
     #[test]

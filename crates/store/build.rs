@@ -16,6 +16,11 @@ fn main() {
         "../../submodules/FerroHost/adapters/codex/permission-syntax",
         "../../submodules/FerroHost/adapters/grok/permission-syntax",
         "../../submodules/FerroHost/adapters/muse/permission-syntax",
+        "../../submodules/FerroHost/adapters/antigravity/mcp-target",
+        "../../submodules/FerroHost/adapters/claude/mcp-target",
+        "../../submodules/FerroHost/adapters/codex/mcp-target",
+        "../../submodules/FerroHost/adapters/grok/mcp-target",
+        "../../submodules/FerroHost/adapters/muse/mcp-target",
         "../../submodules/FerroHost/contracts",
         "../core",
     ]);

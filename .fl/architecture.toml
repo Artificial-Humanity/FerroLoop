@@ -134,6 +134,14 @@ paths = [
 ]
 
 [[components]]
+id = "ferrohost_antigravity_mcp_target"
+title = "FerroHost Antigravity MCP Target"
+kind = "crate"
+description = "Static project MCP destination and file layout"
+package = "ferrohost-antigravity-mcp-target"
+paths = ["submodules/FerroHost/adapters/antigravity/mcp-target/**"]
+
+[[components]]
 id = "ferrohost_antigravity_permission_syntax"
 title = "Antigravity Permission Syntax"
 kind = "crate"
@@ -151,6 +159,14 @@ paths = [
     "submodules/FerroHost/adapters/claude/Cargo.toml",
     "submodules/FerroHost/adapters/claude/src/**",
 ]
+
+[[components]]
+id = "ferrohost_claude_mcp_target"
+title = "FerroHost Claude MCP Target"
+kind = "crate"
+description = "Static project MCP destination and file layout"
+package = "ferrohost-claude-mcp-target"
+paths = ["submodules/FerroHost/adapters/claude/mcp-target/**"]
 
 [[components]]
 id = "ferrohost_claude_settings_syntax"
@@ -189,6 +205,14 @@ package = "ferrohost-codex-config-syntax"
 paths = ["submodules/FerroHost/adapters/codex/config-syntax/**"]
 
 [[components]]
+id = "ferrohost_codex_mcp_target"
+title = "FerroHost Codex MCP Target"
+kind = "crate"
+description = "Static project MCP destination and file layout"
+package = "ferrohost-codex-mcp-target"
+paths = ["submodules/FerroHost/adapters/codex/mcp-target/**"]
+
+[[components]]
 id = "ferrohost_codex_permission_syntax"
 title = "Codex Permission Syntax"
 kind = "crate"
@@ -215,6 +239,14 @@ paths = [
     "submodules/FerroHost/adapters/grok/src/**",
     "submodules/FerroHost/adapters/grok/tests/**",
 ]
+
+[[components]]
+id = "ferrohost_grok_mcp_target"
+title = "FerroHost Grok MCP Target"
+kind = "crate"
+description = "Static project MCP destination and file layout"
+package = "ferrohost-grok-mcp-target"
+paths = ["submodules/FerroHost/adapters/grok/mcp-target/**"]
 
 [[components]]
 id = "ferrohost_grok_permission_syntax"
@@ -270,6 +302,14 @@ paths = [
     "submodules/FerroHost/adapters/muse/src/**",
     "submodules/FerroHost/adapters/muse/tests/**",
 ]
+
+[[components]]
+id = "ferrohost_muse_mcp_target"
+title = "FerroHost Muse MCP Target"
+kind = "crate"
+description = "Static project MCP destination and file layout"
+package = "ferrohost-muse-mcp-target"
+paths = ["submodules/FerroHost/adapters/muse/mcp-target/**"]
 
 [[components]]
 id = "ferrohost_muse_permission_syntax"
@@ -823,3 +863,83 @@ label = "delegates Muse native permission syntax and transport and reviewer decl
 from = "ferrohost_muse_permission_syntax"
 to = "ferrohost_contracts"
 label = "declares native permission support using shared contract types"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_antigravity_mcp_target"
+label = "describes the Antigravity project MCP target"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_antigravity_mcp_target"
+label = "uses the Antigravity MCP path and file layout"
+
+[[edges]]
+from = "ferrohost_antigravity_mcp_target"
+to = "ferrohost_contracts"
+label = "declares static project MCP target metadata"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_claude_mcp_target"
+label = "describes the Claude project MCP target"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_claude_mcp_target"
+label = "uses the Claude MCP path and file layout"
+
+[[edges]]
+from = "ferrohost_claude_mcp_target"
+to = "ferrohost_contracts"
+label = "declares static project MCP target metadata"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_codex_mcp_target"
+label = "describes the Codex project MCP target"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_codex_mcp_target"
+label = "uses the Codex MCP path and file layout"
+
+[[edges]]
+from = "ferrohost_codex_mcp_target"
+to = "ferrohost_contracts"
+label = "declares static project MCP target metadata"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_grok_mcp_target"
+label = "describes the Grok project MCP target"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_grok_mcp_target"
+label = "uses the Grok MCP path and file layout"
+
+[[edges]]
+from = "ferrohost_grok_mcp_target"
+to = "ferrohost_contracts"
+label = "declares static project MCP target metadata"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_muse_mcp_target"
+label = "describes the Muse project MCP target"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_muse_mcp_target"
+label = "uses the Muse MCP path and file layout"
+
+[[edges]]
+from = "ferrohost_muse_mcp_target"
+to = "ferrohost_contracts"
+label = "declares static project MCP target metadata"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_contracts"
+label = "reads neutral project MCP target and layout types"

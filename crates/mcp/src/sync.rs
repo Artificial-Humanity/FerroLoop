@@ -8,6 +8,7 @@
 use crate::McpError;
 use crate::catalog::{Catalog, VendorName};
 use crate::vendor::{self, Rendered, VendorRefusal};
+use ferrohost_contracts::McpProjectLayout;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -752,16 +753,14 @@ fn same_meaning(vendor: VendorName, name: &str, a: &[u8], b: &[u8]) -> bool {
 
 /// An entry as a value; `None` when it does not parse.
 fn value(vendor: VendorName, name: &str, bytes: &[u8]) -> Option<serde_json::Value> {
-    match vendor {
-        VendorName::Codex | VendorName::Grok => {
+    match vendor.project_target().map(|target| target.layout) {
+        Some(McpProjectLayout::Toml { servers_key }) => {
             let doc: toml::Table = toml::from_str(std::str::from_utf8(bytes).ok()?).ok()?;
-            let entry = doc.get("mcp_servers")?.get(name)?;
+            let entry = doc.get(servers_key)?.get(name)?;
             serde_json::to_value(entry).ok()
         }
-        // A custom target's entries are JSON, shaped like Claude Code's.
-        VendorName::Claude | VendorName::Antigravity | VendorName::Muse | VendorName::Custom(_) => {
-            serde_json::from_slice(bytes).ok()
-        }
+        // Custom targets and the other built-ins store JSON entries.
+        Some(McpProjectLayout::Json { .. }) | None => serde_json::from_slice(bytes).ok(),
     }
 }
 

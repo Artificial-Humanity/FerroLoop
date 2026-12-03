@@ -5,6 +5,7 @@
 
 use crate::McpError;
 use crate::vendor::{self, CustomId, custom_name};
+use ferrohost_contracts::McpProjectTarget;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor};
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,13 +102,25 @@ impl VendorName {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            VendorName::Claude => "claude",
-            VendorName::Codex => "codex",
-            VendorName::Antigravity => "antigravity",
-            VendorName::Muse => "muse",
-            VendorName::Grok => "grok",
             VendorName::Custom(id) => id.as_str(),
+            vendor => {
+                vendor
+                    .project_target()
+                    .expect("built-in vendor target")
+                    .vendor_id
+            }
         }
+    }
+
+    pub(crate) fn project_target(self) -> Option<McpProjectTarget> {
+        Some(match self {
+            VendorName::Antigravity => ferrohost_antigravity_mcp_target::PROJECT_MCP_TARGET,
+            VendorName::Claude => ferrohost_claude_mcp_target::PROJECT_MCP_TARGET,
+            VendorName::Codex => ferrohost_codex_mcp_target::PROJECT_MCP_TARGET,
+            VendorName::Grok => ferrohost_grok_mcp_target::PROJECT_MCP_TARGET,
+            VendorName::Muse => ferrohost_muse_mcp_target::PROJECT_MCP_TARGET,
+            VendorName::Custom(_) => return None,
+        })
     }
 
     /// The vendor with exactly this id: a built-in, or a registered target.

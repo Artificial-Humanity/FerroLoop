@@ -3,8 +3,9 @@
 //! remote entry always carries `type`: Claude Code skips a `url` without one.
 
 use super::{Fields, FileRefusal, Rendered, Vendor, VendorFile, VendorRefusal};
-use super::{Kind, args, command, env, headers, json, url};
+use super::{args, command, env, headers, json, open_project, url};
 use crate::catalog::{EnvValue, HeaderValue, Server, Transport, VendorName};
+use ferrohost_claude_mcp_target::PROJECT_MCP_TARGET;
 use std::path::Path;
 
 pub struct Claude;
@@ -15,11 +16,11 @@ impl Vendor for Claude {
     }
 
     fn title(&self) -> &'static str {
-        "Claude Code"
+        PROJECT_MCP_TARGET.title
     }
 
     fn target(&self) -> &'static str {
-        ".mcp.json"
+        PROJECT_MCP_TARGET.path
     }
 
     fn render(&self, _name: &str, server: &Server) -> Result<Rendered, VendorRefusal> {
@@ -61,8 +62,7 @@ impl Vendor for Claude {
     }
 
     fn open(&self, path: &Path, bytes: Option<&[u8]>) -> Result<VendorFile, FileRefusal> {
-        let kind = Kind::Json(json::open(path, bytes)?);
-        Ok(VendorFile { kind })
+        open_project(PROJECT_MCP_TARGET, path, bytes)
     }
 }
 

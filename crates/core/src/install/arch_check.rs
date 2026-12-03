@@ -43,6 +43,11 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_adapter_ollama",
     OLLAMA_TERMINAL_COMPONENT,
     "ferrohost_adapter_support",
+    "ferrohost_antigravity_mcp_target",
+    "ferrohost_claude_mcp_target",
+    "ferrohost_codex_mcp_target",
+    "ferrohost_grok_mcp_target",
+    "ferrohost_muse_mcp_target",
     "ferrohost_contracts",
 ];
 
@@ -176,6 +181,47 @@ pub(crate) fn check_codex_config_syntax_isolation(
         }
     }
     problems.into_iter().collect()
+}
+
+/// Contract-only native MCP target metadata packages.
+pub const MCP_TARGET_PACKAGES: &[&str] = &[
+    "ferrohost-antigravity-mcp-target",
+    "ferrohost-claude-mcp-target",
+    "ferrohost-codex-mcp-target",
+    "ferrohost-grok-mcp-target",
+    "ferrohost-muse-mcp-target",
+];
+
+/// Keep project target metadata independent of the MCP writer and executable adapters.
+pub fn check_mcp_target_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    let mut problems: Vec<_> = MCP_TARGET_PACKAGES
+        .iter()
+        .flat_map(|package| check_contract_leaf_dependencies(package_deps, package))
+        .collect();
+    for component in &model.components {
+        if component
+            .package
+            .as_deref()
+            .is_some_and(|package| MCP_TARGET_PACKAGES.contains(&package.trim()))
+        {
+            for edge in model
+                .edges
+                .iter()
+                .filter(|edge| edge.from == component.id && edge.to != CONTRACTS_COMPONENT)
+            {
+                problems.push(format!(
+                    "component `{}` must not depend on `{}`",
+                    edge.from, edge.to
+                ));
+            }
+        }
+    }
+    problems.sort();
+    problems.dedup();
+    problems
 }
 
 const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[
@@ -315,41 +361,44 @@ pub fn check_contracts_isolation(package_deps: &[PackageDep]) -> Vec<String> {
 
 /// Verify that the Claude terminal leaf has no Cargo dependencies beyond the adapter contracts.
 pub fn check_claude_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
-    check_terminal_isolation(package_deps, CLAUDE_TERMINAL_PACKAGE)
+    check_contract_leaf_dependencies(package_deps, CLAUDE_TERMINAL_PACKAGE)
 }
 
 /// Verify that the Codex terminal leaf has no Cargo dependencies beyond the adapter contracts.
 pub fn check_codex_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
-    check_terminal_isolation(package_deps, CODEX_TERMINAL_PACKAGE)
+    check_contract_leaf_dependencies(package_deps, CODEX_TERMINAL_PACKAGE)
 }
 
 /// Verify that the Grok terminal leaf has no Cargo dependencies beyond the adapter contracts.
 pub fn check_grok_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
-    check_terminal_isolation(package_deps, GROK_TERMINAL_PACKAGE)
+    check_contract_leaf_dependencies(package_deps, GROK_TERMINAL_PACKAGE)
 }
 
 /// Verify that the Muse terminal leaf has no Cargo dependencies beyond the adapter contracts.
 pub fn check_muse_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
-    check_terminal_isolation(package_deps, MUSE_TERMINAL_PACKAGE)
+    check_contract_leaf_dependencies(package_deps, MUSE_TERMINAL_PACKAGE)
 }
 
 /// Verify that the Lemonade and Ollama terminal leaves depend only on the adapter contracts.
 pub fn check_local_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
     [LEMONADE_TERMINAL_PACKAGE, OLLAMA_TERMINAL_PACKAGE]
         .into_iter()
-        .flat_map(|package| check_terminal_isolation(package_deps, package))
+        .flat_map(|package| check_contract_leaf_dependencies(package_deps, package))
         .collect()
 }
 
-fn check_terminal_isolation(package_deps: &[PackageDep], terminal_package: &str) -> Vec<String> {
+fn check_contract_leaf_dependencies(
+    package_deps: &[PackageDep],
+    leaf_package: &str,
+) -> Vec<String> {
     let mut problems: Vec<_> = package_deps
         .iter()
-        .filter(|dep| dep.from_package.trim() == terminal_package)
+        .filter(|dep| dep.from_package.trim() == leaf_package)
         .filter_map(|dep| {
             let to = dep.to_package.trim();
-            (to != terminal_package && to != CONTRACTS_PACKAGE).then(|| {
+            (to != leaf_package && to != CONTRACTS_PACKAGE).then(|| {
                 format!(
-                    "package `{terminal_package}` must not depend on `{to}` (in `{}`)",
+                    "package `{leaf_package}` must not depend on `{to}` (in `{}`)",
                     dep.manifest_path
                 )
             })

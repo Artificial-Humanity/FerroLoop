@@ -655,6 +655,27 @@ fn install_manifest_matches_the_code() {
             );
         }
     }
+    let mcp_target_problems =
+        fl_core::install::check_mcp_target_isolation(&scan.package_deps, &model);
+    assert!(
+        mcp_target_problems.is_empty(),
+        "MCP target leaves have forbidden dependencies:\n{}",
+        mcp_target_problems.join("\n")
+    );
+    for &leaf in fl_core::install::MCP_TARGET_PACKAGES {
+        for (from, to) in [
+            ("fl-core", leaf),
+            ("fl-mcp", leaf),
+            (leaf, fl_core::install::CONTRACTS_PACKAGE),
+        ] {
+            assert!(
+                scan.package_deps
+                    .iter()
+                    .any(|dep| dep.from_package == from && dep.to_package == to),
+                "missing package edge {from} -> {to}"
+            );
+        }
+    }
     let claude_terminal = fl_core::install::CLAUDE_TERMINAL_PACKAGE;
     for (from, to) in [
         ("fl-wire", claude_terminal),

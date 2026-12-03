@@ -7,14 +7,13 @@
 //! `type` field.
 
 use super::{Field, Fields, FileRefusal, Rendered, Vendor, VendorFile, VendorRefusal};
-use super::{Kind, args, command, env, headers, refuse, url};
+use super::{args, command, env, headers, open_project, refuse, url};
 use crate::catalog::{EnvValue, HeaderValue, Server, Transport, VendorName};
 use crate::project_paths::{read_bounded_file, resolve_git_project};
 use ferrohost_codex_config_syntax::{project_trust_entry, trusted_project_key};
+use ferrohost_codex_mcp_target::PROJECT_MCP_TARGET;
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
-
-const SERVERS: &str = "mcp_servers";
 
 /// Canonical launch directory and the project entry that granted trust.
 #[derive(Debug)]
@@ -87,11 +86,11 @@ impl Vendor for Codex {
     }
 
     fn title(&self) -> &'static str {
-        "Codex"
+        PROJECT_MCP_TARGET.title
     }
 
     fn target(&self) -> &'static str {
-        ".codex/config.toml"
+        PROJECT_MCP_TARGET.path
     }
 
     fn render(&self, name: &str, server: &Server) -> Result<Rendered, VendorRefusal> {
@@ -173,20 +172,23 @@ impl Vendor for Codex {
             table.insert(key, Item::Value(value));
         }
         Ok(Rendered {
-            text: alone(name, &Item::Table(table)),
+            text: alone(
+                PROJECT_MCP_TARGET.layout.servers_key(),
+                name,
+                &Item::Table(table),
+            ),
         })
     }
 
     fn open(&self, path: &Path, bytes: Option<&[u8]>) -> Result<VendorFile, FileRefusal> {
-        let kind = Kind::Toml(open(path, bytes)?);
-        Ok(VendorFile { kind })
+        open_project(PROJECT_MCP_TARGET, path, bytes)
     }
 }
 
 /// One entry as a file of its own: `[mcp_servers.<name>]` and its body,
 /// without what stands above its header. This is both what fl writes and
 /// what it reads back, so the two can be compared.
-pub(super) fn alone(name: &str, entry: &Item) -> String {
+pub(super) fn alone(servers_key: &str, name: &str, entry: &Item) -> String {
     let mut entry = entry.clone();
     if let Item::Table(t) = &mut entry {
         t.decor_mut().clear();
@@ -195,19 +197,25 @@ pub(super) fn alone(name: &str, entry: &Item) -> String {
     servers.set_implicit(true);
     servers.insert(name, entry);
     let mut doc = DocumentMut::new();
-    doc.insert(SERVERS, Item::Table(servers));
+    doc.insert(servers_key, Item::Table(servers));
     doc.to_string()
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct TomlFile {
     doc: DocumentMut,
+    servers_key: &'static str,
 }
 
-pub(super) fn open(path: &Path, bytes: Option<&[u8]>) -> Result<TomlFile, FileRefusal> {
+pub(super) fn open(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    servers_key: &'static str,
+) -> Result<TomlFile, FileRefusal> {
     let Some(bytes) = bytes else {
         return Ok(TomlFile {
             doc: DocumentMut::new(),
+            servers_key,
         });
     };
     let refuse = |problem: String| FileRefusal {
@@ -227,25 +235,25 @@ pub(super) fn open(path: &Path, bytes: Option<&[u8]>) -> Result<TomlFile, FileRe
             e.message().trim_end()
         ))
     })?;
-    if doc.get(SERVERS).is_some_and(|item| !item.is_table()) {
-        return Err(refuse(format!("`{SERVERS}` is not a table")));
+    if doc.get(servers_key).is_some_and(|item| !item.is_table()) {
+        return Err(refuse(format!("`{servers_key}` is not a table")));
     }
-    Ok(TomlFile { doc })
+    Ok(TomlFile { doc, servers_key })
 }
 
 impl TomlFile {
     fn servers(&self) -> Option<&Table> {
-        self.doc.get(SERVERS).and_then(Item::as_table)
+        self.doc.get(self.servers_key).and_then(Item::as_table)
     }
 
     /// `mcp_servers`, added with no header of its own when the file has none.
     fn servers_mut(&mut self) -> &mut Table {
-        if !self.doc.contains_key(SERVERS) {
+        if !self.doc.contains_key(self.servers_key) {
             let mut servers = Table::new();
             servers.set_implicit(true);
-            self.doc.insert(SERVERS, Item::Table(servers));
+            self.doc.insert(self.servers_key, Item::Table(servers));
         }
-        self.doc[SERVERS]
+        self.doc[self.servers_key]
             .as_table_mut()
             .expect("checked when the file was read")
     }
@@ -259,12 +267,12 @@ impl TomlFile {
 
     pub(super) fn entry(&self, name: &str) -> Option<Vec<u8>> {
         let entry = self.servers()?.get(name)?;
-        Some(alone(name, entry).into_bytes())
+        Some(alone(self.servers_key, name, entry).into_bytes())
     }
 
     pub(super) fn set(&mut self, name: &str, entry: &Rendered) {
         let mut doc: DocumentMut = entry.text.parse().expect("fl renders valid TOML");
-        let mut new = std::mem::take(&mut doc[SERVERS][name])
+        let mut new = std::mem::take(&mut doc[self.servers_key][name])
             .into_table()
             .expect("fl renders a table");
         let first = self.doc.as_table().is_empty();
@@ -285,7 +293,10 @@ impl TomlFile {
     }
 
     pub(super) fn remove(&mut self, name: &str) -> bool {
-        let servers = self.doc.get_mut(SERVERS).and_then(Item::as_table_mut);
+        let servers = self
+            .doc
+            .get_mut(self.servers_key)
+            .and_then(Item::as_table_mut);
         servers.is_some_and(|s| s.remove(name).is_some())
     }
 
