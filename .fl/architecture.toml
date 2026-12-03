@@ -1101,12 +1101,7 @@ label = "composes the native local model catalog"
 [[edges]]
 from = "fl_vendor_adapter_compat"
 to = "ferrohost_adapter_muse"
-label = "composes native Doctor evidence and shares the model and effort choices"
-
-[[edges]]
-from = "fl_vendor_adapter_compat"
-to = "ferrohost_muse_model_evidence"
-label = "reads native Muse catalog rows"
+label = "decorates the native catalog with permission choices and composes Doctor evidence"
 
 [[edges]]
 from = "ferrohost_adapter_registry"
@@ -1311,7 +1306,7 @@ label = "implements the TerminalLaunch contract"
 [[edges]]
 from = "ferrohost_adapter_muse"
 to = "ferrohost_contracts"
-label = "implements the Doctor and MCP render contracts"
+label = "implements the Catalog, Doctor, and MCP render contracts"
 
 [[edges]]
 from = "ferrohost_adapter_muse"
@@ -1320,8 +1315,13 @@ label = "uses the native Muse project MCP destination"
 
 [[edges]]
 from = "ferrohost_adapter_muse"
+to = "ferrohost_muse_model_evidence"
+label = "decodes model catalog rows written by Muse"
+
+[[edges]]
+from = "ferrohost_adapter_muse"
 to = "ferrohost_adapter_support"
-label = "reuses bounded readers for native version evidence"
+label = "reuses bounded readers for catalog and native version evidence"
 
 [[edges]]
 from = "ferrohost_adapter_muse"

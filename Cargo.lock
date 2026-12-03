@@ -474,7 +474,9 @@ dependencies = [
  "ferrohost-adapter-support",
  "ferrohost-contracts",
  "ferrohost-muse-mcp-target",
+ "ferrohost-muse-model-evidence",
  "ferrohost-muse-terminal",
+ "serde_json",
 ]
 
 [[package]]
@@ -1124,7 +1126,6 @@ dependencies = [
  "ferrohost-adapter-local",
  "ferrohost-adapter-muse",
  "ferrohost-adapter-support",
- "ferrohost-muse-model-evidence",
  "fl-core",
  "libc",
  "serde_json",
