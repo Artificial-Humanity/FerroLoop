@@ -2,7 +2,6 @@
 
 mod antigravity;
 mod catalog_common;
-mod catalog_parse;
 pub mod claude;
 pub mod codex;
 mod codex_catalog;
@@ -15,12 +14,11 @@ mod muse_catalog;
 pub use claude::{ClaudeHostAdapter, ClaudePostCompactionContext};
 pub use codex::CodexHostAdapter;
 
-/// This crate's copies of Muse lists that `fl-wire` owns. This crate does not depend on
-/// `fl-wire`, so the composition test in `fl-cli` (`cmd::agent::tests`) checks them against the
-/// `fl-wire` lists. Not an API: exposed only for that test.
+/// The native Muse catalog's effort lists and the terminal's accepted order.
+/// The composition test in `fl-cli` checks them against Wire's launch choices.
 #[doc(hidden)]
 pub mod muse_wire_copies {
-    pub use crate::muse_catalog::{MUSE_BUILT_IN_EFFORTS, TIER_ORDER, WITHHELD_TIERS};
+    pub use ferrohost_adapter_muse::{MUSE_BUILT_IN_EFFORTS, TIER_ORDER, WITHHELD_TIERS};
 }
 
 /// Local catalog model validation and Lemonade settings shared with the terminal adapters.
@@ -102,7 +100,7 @@ pub fn default_catalog_registry() -> CatalogRegistry {
     registry.register(Arc::new(codex_catalog::CodexCatalogAdapter::default()));
     registry.register(Arc::new(grok::GrokCatalogAdapter::default()));
     registry.register(Arc::new(local::LocalCatalogAdapter::default()));
-    registry.register(Arc::new(muse_catalog::MuseCatalogAdapter));
+    registry.register(Arc::new(muse_catalog::MuseCatalogAdapter::default()));
     registry
 }
 
