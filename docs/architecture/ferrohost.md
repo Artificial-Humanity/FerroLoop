@@ -188,9 +188,10 @@ The CLI facade, `fl-vendor-adapters`, re-exports the native terminal defaults, p
 renderers and standalone attempt dialects from FerroHost's `ferrohost-adapter-registry`.
 The facade also exports catalog, hosted launch and Doctor defaults from FerroLoop's
 `fl-vendor-adapter-compat`, which supplies Core policy. Only the CLI depends on the facade.
-Hub tests exercise compatibility adapters and native MCP renderers directly.
+Hub tests exercise compatibility adapters and the built-in MCP renderers.
 
-Hub discovery continues to use Wire's model-format helpers.
+Hub discovery uses FerroHost model-evidence crates for native model IDs, context windows,
+and session observations.
 
 ### Native Claude catalog and Doctor
 
@@ -225,23 +226,11 @@ FerroHost renders fields for each of the five built-in vendors' MCP project serv
 selects servers, serializes the fields, edits TOML or JSON, and manages target checks and ownership
 records.
 
-The `fl` executable registers all five renderers for the CLI and Hub MCP API. Applications that
-embed `fl-mcp` or the Hub MCP API must register the corresponding renderer once per process before
-planning an enabled server that targets a built-in vendor. An eligible plan with an unconfigured
-renderer returns `McpError::MissingRenderer` before any file or ownership record changes.
-
-```rust,ignore
-fl_mcp::vendor::install_claude_mcp_adapter(fl_vendor_adapters::default_claude_mcp_adapter())
-    .expect("could not install Claude MCP renderer");
-fl_mcp::vendor::install_antigravity_mcp_adapter(fl_vendor_adapters::default_antigravity_mcp_adapter())
-    .expect("could not install Antigravity MCP renderer");
-fl_mcp::vendor::install_codex_mcp_adapter(fl_vendor_adapters::default_codex_mcp_adapter())
-    .expect("could not install Codex MCP renderer");
-fl_mcp::vendor::install_grok_mcp_adapter(fl_vendor_adapters::default_grok_mcp_adapter())
-    .expect("could not install Grok MCP renderer");
-fl_mcp::vendor::install_muse_mcp_adapter(fl_vendor_adapters::default_muse_mcp_adapter())
-    .expect("could not install Muse MCP renderer");
-```
+The CLI, embedded Hub, and direct `fl-mcp` users can render all five built-in project targets
+without additional setup. The `fl` executable still installs the native registry's renderers
+during startup. An embedding application can install its own renderer once per vendor with the
+corresponding `fl_mcp::vendor::install_*_mcp_adapter` function. Its vendor ID and project target
+path must match the built-in target.
 
 ### Native standalone CLI attempts
 

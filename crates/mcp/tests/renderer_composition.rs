@@ -1,112 +1,15 @@
 use ferrohost_contracts::{Adapter, Mcp, McpConfig, McpServer};
-use fl_mcp::McpError;
 use fl_mcp::catalog::{Catalog, VendorName};
-use fl_mcp::sync::{self, Action, Owned, Record, Switches};
+use fl_mcp::sync::{self, Action, Switches};
 use fl_mcp::vendor::{
     CustomTarget, install_antigravity_mcp_adapter, install_claude_mcp_adapter,
     install_codex_mcp_adapter, install_grok_mcp_adapter, install_muse_mcp_adapter, register_target,
     vendor,
 };
-use sha2::{Digest, Sha256};
 use std::fs;
 
 #[test]
-fn missing_renderer_refuses_the_plan_and_preserves_an_owned_claude_entry() {
-    missing_renderer_preserves_owned_entry(
-        VendorName::Claude,
-        br#"{"mcpServers":{"tool":{"command":"old-command"}}}"#,
-    );
-}
-
-#[test]
-fn missing_renderer_refuses_the_plan_and_preserves_an_owned_antigravity_entry() {
-    missing_renderer_preserves_owned_entry(
-        VendorName::Antigravity,
-        br#"{"mcpServers":{"tool":{"command":"old-command"}}}"#,
-    );
-}
-
-#[test]
-fn missing_renderer_refuses_the_plan_and_preserves_an_owned_codex_entry() {
-    missing_renderer_preserves_owned_entry(
-        VendorName::Codex,
-        b"[mcp_servers.tool]\ncommand = \"old-command\"\n",
-    );
-}
-
-#[test]
-fn missing_renderer_refuses_the_plan_and_preserves_an_owned_grok_entry() {
-    missing_renderer_preserves_owned_entry(
-        VendorName::Grok,
-        b"[mcp_servers.tool]\ncommand = \"old-command\"\n",
-    );
-}
-
-#[test]
-fn missing_renderer_refuses_the_plan_and_preserves_an_owned_muse_entry() {
-    missing_renderer_preserves_owned_entry(
-        VendorName::Muse,
-        br#"{"schema_version":1,"mcp_servers":{"tool":{"command":"old-command"}}}"#,
-    );
-}
-
-fn missing_renderer_preserves_owned_entry(vendor_name: VendorName, old_bytes: &[u8]) {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let records = root.join("records");
-    let renderer = vendor(vendor_name);
-    let target = root.join(renderer.target());
-    fs::create_dir_all(target.parent().unwrap()).unwrap();
-    fs::create_dir(&records).unwrap();
-    fs::write(&target, old_bytes).unwrap();
-    let entry = renderer
-        .open(&target, Some(old_bytes))
-        .unwrap()
-        .entry("tool")
-        .unwrap();
-    let record = Record {
-        target: target.clone(),
-        entries: [(
-            "tool".into(),
-            Owned {
-                root: root.clone(),
-                sha256: format!("{:x}", Sha256::digest(entry)),
-            },
-        )]
-        .into(),
-    };
-    let record_file = records.join(format!(
-        "{:x}.json",
-        Sha256::digest(target.as_os_str().as_encoded_bytes())
-    ));
-    let record_bytes = serde_json::to_vec(&record).unwrap();
-    fs::write(&record_file, &record_bytes).unwrap();
-    let catalog = Catalog::parse(
-        &format!(
-            "[server.tool]\ntransport = \"stdio\"\ncommand = \"new-command\"\n\
-             vendors = [\"{}\"]\n",
-            vendor_name.as_str(),
-        ),
-        &Catalog::path(&root),
-    )
-    .unwrap();
-
-    let err = sync::plan(&root, &catalog, &Switches::default(), &records, &[]).unwrap_err();
-    assert!(
-        matches!(err, McpError::MissingRenderer { vendor: missing } if missing == renderer.title())
-    );
-    assert_eq!(fs::read(&target).unwrap(), old_bytes);
-    assert_eq!(fs::read(&record_file).unwrap(), record_bytes);
-    for other in VendorName::ALL
-        .into_iter()
-        .filter(|&name| name != vendor_name)
-    {
-        assert!(!root.join(vendor(other).target()).exists());
-    }
-}
-
-#[test]
-fn a_catalog_without_eligible_native_renderers_can_plan_and_sync() {
+fn a_catalog_with_only_an_eligible_custom_target_can_plan_and_sync() {
     let custom_target = ".custom/composition-mcp.json";
     register_target(
         CustomTarget::new(
@@ -149,7 +52,7 @@ fn a_catalog_without_eligible_native_renderers_can_plan_and_sync() {
 }
 
 #[test]
-fn a_renderer_with_the_wrong_target_is_refused() {
+fn explicit_renderers_validate_the_target_and_override_the_built_in() {
     #[derive(Debug)]
     struct WrongTarget(VendorName);
 
@@ -196,13 +99,70 @@ fn a_renderer_with_the_wrong_target_is_refused() {
         &Catalog::path(root),
     )
     .unwrap();
-    let err = sync::plan(
+    let source = &catalog.servers["tool"];
+    let grok = vendor(VendorName::Grok);
+    let default = grok.render("tool", source).unwrap();
+    assert!(String::from_utf8_lossy(default.bytes()).contains("\"tool\""));
+
+    #[derive(Debug)]
+    struct Override;
+
+    impl Adapter for Override {
+        fn vendor_id(&self) -> &'static str {
+            "grok"
+        }
+    }
+
+    impl Mcp for Override {
+        fn config_targets(&self) -> &'static [&'static str] {
+            &[".grok/config.toml"]
+        }
+
+        fn write_config<'a>(&self, server: McpServer<'a>) -> Result<McpConfig<'a>, String> {
+            if matches!(
+                server,
+                McpServer::Stdio {
+                    command: "refuse",
+                    ..
+                }
+            ) {
+                return Err("fixture refusal".into());
+            }
+            Ok(vec![(
+                "command",
+                ferrohost_contracts::McpConfigValue::Text("override"),
+            )])
+        }
+    }
+
+    install_grok_mcp_adapter(&Override).unwrap();
+    assert_eq!(
+        install_grok_mcp_adapter(&Override),
+        Err("the Grok MCP renderer is already installed")
+    );
+    let plan = sync::plan(
         root,
         &catalog,
         &Switches::default(),
         &root.join("records"),
         &[],
     )
-    .unwrap_err();
-    assert!(matches!(err, McpError::MissingRenderer { vendor: "Grok" }));
+    .unwrap();
+    sync::apply(&plan).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join(".grok/config.toml")).unwrap(),
+        "[mcp_servers.tool]\ncommand = \"override\"\n",
+    );
+
+    let refused = Catalog::parse(
+        "[server.tool]\ntransport = \"stdio\"\ncommand = \"refuse\"\n",
+        &Catalog::path(root),
+    )
+    .unwrap();
+    assert_eq!(
+        grok.render("tool", &refused.servers["tool"])
+            .unwrap_err()
+            .reason,
+        "fixture refusal"
+    );
 }

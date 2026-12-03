@@ -169,7 +169,7 @@ paths = ["submodules/FerroHost/adapters/antigravity/connect-rpc/**"]
 id = "ferrohost_antigravity_mcp_target"
 title = "FerroHost Antigravity MCP Target"
 kind = "crate"
-description = "Static project MCP destination and file layout"
+description = "Native project MCP destination, layout, and server-field rendering"
 package = "ferrohost-antigravity-mcp-target"
 paths = ["submodules/FerroHost/adapters/antigravity/mcp-target/**"]
 
@@ -220,7 +220,7 @@ paths = ["submodules/FerroHost/adapters/claude/attempt/**"]
 id = "ferrohost_claude_mcp_target"
 title = "FerroHost Claude MCP Target"
 kind = "crate"
-description = "Static project MCP destination and file layout"
+description = "Native project MCP destination, layout, and server-field rendering"
 package = "ferrohost-claude-mcp-target"
 paths = ["submodules/FerroHost/adapters/claude/mcp-target/**"]
 
@@ -328,7 +328,7 @@ paths = ["submodules/FerroHost/adapters/codex/attempt/**"]
 id = "ferrohost_codex_mcp_target"
 title = "FerroHost Codex MCP Target"
 kind = "crate"
-description = "Static project MCP destination and file layout"
+description = "Native project MCP destination, layout, and server-field rendering"
 package = "ferrohost-codex-mcp-target"
 paths = ["submodules/FerroHost/adapters/codex/mcp-target/**"]
 
@@ -396,7 +396,7 @@ paths = ["submodules/FerroHost/adapters/grok/attempt/**"]
 id = "ferrohost_grok_mcp_target"
 title = "FerroHost Grok MCP Target"
 kind = "crate"
-description = "Static project MCP destination and file layout"
+description = "Native project MCP destination, layout, and server-field rendering"
 package = "ferrohost-grok-mcp-target"
 paths = ["submodules/FerroHost/adapters/grok/mcp-target/**"]
 
@@ -499,7 +499,7 @@ paths = ["submodules/FerroHost/adapters/muse/attempt/**"]
 id = "ferrohost_muse_mcp_target"
 title = "FerroHost Muse MCP Target"
 kind = "crate"
-description = "Static project MCP destination and file layout"
+description = "Native project MCP destination, layout, and server-field rendering"
 package = "ferrohost-muse-mcp-target"
 paths = ["submodules/FerroHost/adapters/muse/mcp-target/**"]
 
@@ -585,6 +585,14 @@ kind = "crate"
 description = "Shared bounded settings and cache readers, catalog inputs, and parse diagnostics"
 package = "ferrohost-adapter-support"
 paths = ["submodules/FerroHost/adapters/support/**"]
+
+[[components]]
+id = "ferrohost_mcp_rendering"
+title = "FerroHost MCP Rendering"
+kind = "crate"
+description = "Shared MCP field formatting for native adapters with matching server schemas"
+package = "ferrohost-mcp-rendering"
+paths = ["submodules/FerroHost/adapters/mcp-rendering/**"]
 
 [[components]]
 id = "ferrohost_contracts"
@@ -1362,7 +1370,17 @@ label = "implements the TerminalLaunch and Screen contracts"
 [[edges]]
 from = "ferrohost_adapter_support"
 to = "ferrohost_contracts"
-label = "uses neutral catalog, Doctor, and MCP types"
+label = "uses neutral catalog and Doctor types"
+
+[[edges]]
+from = "ferrohost_adapter_support"
+to = "ferrohost_mcp_rendering"
+label = "re-exports the shared MCP field formatters"
+
+[[edges]]
+from = "ferrohost_mcp_rendering"
+to = "ferrohost_contracts"
+label = "renders the neutral MCP contract inputs and ordered fields"
 
 [[edges]]
 from = "fl_vendor_adapters"
@@ -1464,12 +1482,12 @@ label = "describes the Antigravity project MCP target"
 [[edges]]
 from = "fl_mcp"
 to = "ferrohost_antigravity_mcp_target"
-label = "uses the Antigravity MCP path and file layout"
+label = "uses the Antigravity MCP path, file layout, and default renderer"
 
 [[edges]]
 from = "ferrohost_antigravity_mcp_target"
 to = "ferrohost_contracts"
-label = "declares static project MCP target metadata"
+label = "uses neutral types for the project target and rendered fields"
 
 [[edges]]
 from = "fl_core"
@@ -1479,12 +1497,17 @@ label = "describes the Claude project MCP target"
 [[edges]]
 from = "fl_mcp"
 to = "ferrohost_claude_mcp_target"
-label = "uses the Claude MCP path and file layout"
+label = "uses the Claude MCP path, file layout, and default renderer"
 
 [[edges]]
 from = "ferrohost_claude_mcp_target"
 to = "ferrohost_contracts"
-label = "declares static project MCP target metadata"
+label = "uses neutral types for the project target and rendered fields"
+
+[[edges]]
+from = "ferrohost_claude_mcp_target"
+to = "ferrohost_mcp_rendering"
+label = "uses the common JSON field formatter"
 
 [[edges]]
 from = "fl_core"
@@ -1494,12 +1517,17 @@ label = "describes the Codex project MCP target"
 [[edges]]
 from = "fl_mcp"
 to = "ferrohost_codex_mcp_target"
-label = "uses the Codex MCP path and file layout"
+label = "uses the Codex MCP path, file layout, and default renderer"
 
 [[edges]]
 from = "ferrohost_codex_mcp_target"
 to = "ferrohost_contracts"
-label = "declares static project MCP target metadata"
+label = "uses neutral types for the project target and rendered fields"
+
+[[edges]]
+from = "ferrohost_codex_mcp_target"
+to = "ferrohost_mcp_rendering"
+label = "uses the common TOML field formatter"
 
 [[edges]]
 from = "fl_core"
@@ -1509,12 +1537,17 @@ label = "describes the Grok project MCP target"
 [[edges]]
 from = "fl_mcp"
 to = "ferrohost_grok_mcp_target"
-label = "uses the Grok MCP path and file layout"
+label = "uses the Grok MCP path, file layout, and default renderer"
 
 [[edges]]
 from = "ferrohost_grok_mcp_target"
 to = "ferrohost_contracts"
-label = "declares static project MCP target metadata"
+label = "uses neutral types for the project target and rendered fields"
+
+[[edges]]
+from = "ferrohost_grok_mcp_target"
+to = "ferrohost_mcp_rendering"
+label = "uses the common TOML field formatter"
 
 [[edges]]
 from = "fl_core"
@@ -1524,12 +1557,17 @@ label = "describes the Muse project MCP target"
 [[edges]]
 from = "fl_mcp"
 to = "ferrohost_muse_mcp_target"
-label = "uses the Muse MCP path and file layout"
+label = "uses the Muse MCP path, file layout, and default renderer"
 
 [[edges]]
 from = "ferrohost_muse_mcp_target"
 to = "ferrohost_contracts"
-label = "declares static project MCP target metadata"
+label = "uses neutral types for the project target and rendered fields"
+
+[[edges]]
+from = "ferrohost_muse_mcp_target"
+to = "ferrohost_mcp_rendering"
+label = "uses the common JSON field formatter"
 
 [[edges]]
 from = "fl_mcp"

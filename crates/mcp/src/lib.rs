@@ -108,9 +108,6 @@ pub enum McpError {
     /// A vendor file fl will not rewrite.
     #[error(transparent)]
     VendorFile(#[from] vendor::FileRefusal),
-    /// The application did not compose an adapter required by the plan.
-    #[error("no {vendor} MCP renderer is configured")]
-    MissingRenderer { vendor: &'static str },
     /// An ownership record that is not one.
     #[error(
         "{} is not an ownership record fl can read: {cause}. Delete it; the next \

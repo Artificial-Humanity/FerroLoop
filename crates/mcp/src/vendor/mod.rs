@@ -33,7 +33,6 @@ pub use ferrohost_codex_config_syntax::{
 pub use ferrohost_muse_mcp_target::DEFAULT_HOME_MCP_PATH as MUSE_DEFAULT_HOME_MCP_PATH;
 pub use grok::Grok;
 pub use muse::Muse;
-pub(crate) use native::require_renderer;
 pub use native::{
     install_antigravity_mcp_adapter, install_claude_mcp_adapter, install_codex_mcp_adapter,
     install_grok_mcp_adapter, install_muse_mcp_adapter,
@@ -306,75 +305,8 @@ fn refuse(vendor: VendorName, server: &str, reason: String) -> VendorRefusal {
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::Vendor;
-    use crate::catalog::{Catalog, Server, VendorName};
-    use ferrohost_contracts::{Adapter, Mcp, McpConfig, McpConfigValue, McpServer};
+    use crate::catalog::{Catalog, Server};
     use std::path::Path;
-    use std::sync::Once;
-
-    /// Uses the concrete Claude and Antigravity renderers for their exact JSON fixtures.
-    pub(crate) fn install_test_renderers() {
-        #[derive(Debug)]
-        struct TestRenderer(VendorName, &'static [&'static str]);
-
-        impl Adapter for TestRenderer {
-            fn vendor_id(&self) -> &'static str {
-                self.0.as_str()
-            }
-        }
-
-        impl Mcp for TestRenderer {
-            fn config_targets(&self) -> &'static [&'static str] {
-                self.1
-            }
-
-            fn write_config<'a>(&self, server: McpServer<'a>) -> Result<McpConfig<'a>, String> {
-                use McpConfigValue::{List, Text};
-                match server {
-                    McpServer::Stdio { command, args, .. } => {
-                        let mut fields = vec![("command", Text(command))];
-                        if !args.is_empty() {
-                            fields.push(("args", List(args.iter().map(String::as_str).collect())));
-                        }
-                        Ok(fields)
-                    }
-                    McpServer::Http { url, .. } => Ok(vec![("url", Text(url))]),
-                    McpServer::Sse { .. }
-                        if matches!(self.0, VendorName::Codex | VendorName::Grok) =>
-                    {
-                        Err(format!(
-                            "{} connects to streamable HTTP servers only, not SSE",
-                            super::vendor(self.0).title()
-                        ))
-                    }
-                    McpServer::Sse { url, .. } => Ok(vec![("url", Text(url))]),
-                }
-            }
-        }
-
-        static INSTALL: Once = Once::new();
-        INSTALL.call_once(|| {
-            super::install_claude_mcp_adapter(&ferrohost_adapter_claude::ClaudeMcpAdapter).unwrap();
-            super::install_antigravity_mcp_adapter(
-                &ferrohost_adapter_antigravity::AntigravityMcpAdapter,
-            )
-            .unwrap();
-            super::install_codex_mcp_adapter(&TestRenderer(
-                VendorName::Codex,
-                &[".codex/config.toml"],
-            ))
-            .unwrap();
-            super::install_grok_mcp_adapter(&TestRenderer(
-                VendorName::Grok,
-                &[".grok/config.toml"],
-            ))
-            .unwrap();
-            super::install_muse_mcp_adapter(&TestRenderer(
-                VendorName::Muse,
-                &[".muse/settings.json"],
-            ))
-            .unwrap();
-        });
-    }
 
     /// A stdio server with a literal and a secret environment variable.
     pub(crate) const STDIO: &str = r#"
@@ -437,7 +369,6 @@ url = "https://events.example.com/sse"
 
     /// A new vendor file holding one entry, as fl writes it.
     pub(crate) fn file_with(vendor: &dyn Vendor, name: &str, body: &str) -> String {
-        install_test_renderers();
         let entry = vendor.render(name, &server(body)).unwrap();
         let mut file = vendor.open(Path::new("f"), None).unwrap();
         file.set(name, &entry);
@@ -446,7 +377,6 @@ url = "https://events.example.com/sse"
 
     /// Why `vendor` refuses the entry.
     pub(crate) fn refusal(vendor: &dyn Vendor, body: &str) -> String {
-        install_test_renderers();
         vendor.render("s", &server(body)).unwrap_err().reason
     }
 }
@@ -481,7 +411,6 @@ mod tests {
 
     #[test]
     fn an_entry_fl_writes_reads_back_as_the_bytes_it_rendered() {
-        install_test_renderers();
         for v in VendorName::ALL {
             let v = vendor(v);
             let foreign = match v.name() {
@@ -529,7 +458,6 @@ mod tests {
 
     #[test]
     fn removing_what_was_added_leaves_the_file_as_it_was() {
-        install_test_renderers();
         for v in VendorName::ALL {
             let v = vendor(v);
             let text = match v.name() {
@@ -559,7 +487,6 @@ mod tests {
 
     #[test]
     fn a_secret_value_in_the_environment_reaches_no_rendered_entry() {
-        install_test_renderers();
         // Set for every test run by cargo, so a vendor that read the
         // environment would find a value here.
         let value = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
@@ -609,7 +536,6 @@ mod tests {
 
     #[test]
     fn a_refusal_names_the_vendor_the_server_the_reason_and_the_file() {
-        install_test_renderers();
         let refused = vendor(VendorName::Codex)
             .render("events", &server(SSE))
             .unwrap_err();

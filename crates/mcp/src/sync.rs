@@ -288,7 +288,7 @@ impl fmt::Display for Plan {
 /// directory of ownership records; `replace` names the refused entries to
 /// overwrite. Reads, never writes.
 ///
-/// Install the corresponding renderer before planning an enabled server whose catalog permits
+/// Uses the built-in renderers unless the application overrides them for
 /// [Claude](vendor::install_claude_mcp_adapter),
 /// [Antigravity](vendor::install_antigravity_mcp_adapter),
 /// [Codex](vendor::install_codex_mcp_adapter),
@@ -313,7 +313,7 @@ fn plan_for(
     replace: &[String],
 ) -> Result<Plan, McpError> {
     shared_files(root, vendors)?;
-    let (desired, skipped, warnings) = desired(vendors, root, catalog, switches)?;
+    let (desired, skipped, warnings) = desired(vendors, root, catalog, switches);
     let owner = canonical(root)?;
     let targets: Vec<Target> = vendors
         .iter()
@@ -671,7 +671,7 @@ fn desired(
     root: &Path,
     catalog: &Catalog,
     switches: &Switches,
-) -> Result<(Desired, Vec<VendorRefusal>, Vec<String>), McpError> {
+) -> (Desired, Vec<VendorRefusal>, Vec<String>) {
     let mut warnings = Vec::new();
     let lists = [("enable", &switches.enable), ("disable", &switches.disable)];
     for (list, names) in lists {
@@ -700,7 +700,6 @@ fn desired(
             if !server.is_for(v) {
                 continue;
             }
-            vendor::require_renderer(v)?;
             match vendor::vendor(v).render(name, server) {
                 Ok(entry) => {
                     desired
@@ -712,7 +711,7 @@ fn desired(
             }
         }
     }
-    Ok((desired, skipped, warnings))
+    (desired, skipped, warnings)
 }
 
 /// Which fields of the entry differ from what fl would write: names only,
@@ -954,7 +953,6 @@ env.NOTES_TOKEN = { secret = true }
     }
 
     fn fixture() -> Fixture {
-        vendor::fixtures::install_test_renderers();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("app");
         fs::create_dir(&root).unwrap();
