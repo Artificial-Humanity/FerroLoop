@@ -127,13 +127,14 @@ pub const ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-antigravity-rout
 
 const CLAUDE_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-claude-route-evidence";
 const CODEX_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-codex-route-evidence";
+const GROK_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-grok-route-evidence";
 
 /// Workspace Cargo package names of the native route evidence leaves.
 pub const ROUTE_EVIDENCE_PACKAGES: &[&str] = &[
     ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE,
     CLAUDE_ROUTE_EVIDENCE_PACKAGE,
     CODEX_ROUTE_EVIDENCE_PACKAGE,
-    "ferrohost-grok-route-evidence",
+    GROK_ROUTE_EVIDENCE_PACKAGE,
     "ferrohost-muse-route-evidence",
 ];
 
@@ -332,6 +333,9 @@ pub(crate) fn check_config_and_evidence_isolation(
             | MUSE_MODEL_EVIDENCE_PACKAGE
             | MUSE_QUOTA_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
+            GROK_ROUTE_EVIDENCE_PACKAGE => {
+                matches!(to, "" | "ferrohost-contracts" | "serde" | "serde_json")
+            }
             GROK_MODEL_EVIDENCE_PACKAGE => matches!(to, "" | "serde_json" | "toml"),
             CLAUDE_QUOTA_EVIDENCE_PACKAGE | CODEX_APP_SERVER_PROTOCOL_PACKAGE => to.is_empty(),
             CODEX_APP_SERVER_CLIENT_PACKAGE => matches!(
@@ -433,9 +437,12 @@ pub(crate) fn check_config_and_evidence_isolation(
         {
             let permits_protocol = component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
                 || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE);
+            let permits_contracts = component.id == GROK_ROUTE_EVIDENCE_COMPONENT
+                || package == Some(GROK_ROUTE_EVIDENCE_PACKAGE);
             for edge in model.edges.iter().filter(|edge| {
                 edge.from == component.id
                     && !(permits_protocol && edge.to == CODEX_APP_SERVER_PROTOCOL_COMPONENT)
+                    && !(permits_contracts && edge.to == "ferrohost_contracts")
             }) {
                 problems.insert(format!(
                     "component `{}` must not depend on `{}`",

@@ -16,7 +16,10 @@ use ferrohost_claude_route_evidence::{
     self as claude_route, project_transcript_candidates, session_ids_for_reported_tmux_pane,
 };
 use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
-use ferrohost_contracts::is_horizontal_rule_line;
+use ferrohost_contracts::{
+    HeadlessWireDialect, RouteEnvelope, TerminalPromptFallback, TerminalPromptMode,
+    is_horizontal_rule_line,
+};
 use sha2::{Digest, Sha256};
 
 use fl_core::at::At;
@@ -31,6 +34,8 @@ use crate::identity::{
     RouteEntry, RouteTable, VendorRoute, normalize_persona, resolve_agy_exe,
     resolve_claude_key_path,
 };
+
+use crate::vendor_adapter::HostVendorAdapterRegistry;
 
 /// `clear` sends the vendor reset command only. `reforge` sends that command
 /// and then the canonical hydration prompt.
@@ -207,22 +212,12 @@ pub fn dispatch_to_route_for_recipient_with_status(
             )
             .map(|()| DeliveryStatus::Acked)
         }
-        VendorRoute::Grok {
-            session_id,
-            cwd,
-            tmux_target,
-            tmux_pane,
-        } => {
-            let formatted = format_push_message(msg);
-            deliver_to_grok_route(
-                session_id,
-                cwd.as_ref(),
-                tmux_target.as_deref(),
-                tmux_pane.as_deref(),
-                &formatted,
-            )
-            .map(|()| DeliveryStatus::Acked)
-        }
+        VendorRoute::Grok { .. } => deliver_legacy_terminal_prompt(
+            route,
+            TerminalPromptMode::Prompt,
+            &format_push_message(msg),
+        )
+        .map(|()| DeliveryStatus::Acked),
         VendorRoute::HostCli {
             vendor,
             session_id,
@@ -978,12 +973,16 @@ fn run_vendor_cli(
 /// apply; the caller sets no stdio on `cmd`.
 fn run_vendor_cli_captured(
     cmd: &mut Command,
-    vendor: AdapterKind,
+    vendor: Option<AdapterKind>,
     extra: &[(OsString, OsString)],
     kind: CliKind,
 ) -> std::io::Result<CapturedRun> {
-    cmd.env_clear().envs(vendor_child_env(vendor, extra));
-    if vendor == AdapterKind::Antigravity {
+    let env = match vendor {
+        Some(vendor) => vendor_child_env(vendor, extra),
+        None => fl_core::child_env::helper_env_from(std::env::vars_os(), &[], extra),
+    };
+    cmd.env_clear().envs(env);
+    if vendor == Some(AdapterKind::Antigravity) {
         cmd.env_remove("ANTIGRAVITY_PROJECT_ID")
             .env_remove("ANTIGRAVITY_TRAJECTORY_ID")
             .env_remove("ANTIGRAVITY_SOURCE_METADATA");
@@ -1374,127 +1373,139 @@ fn run_muse_exec(
     Ok(())
 }
 
-/// The first live tmux target of a Grok route: its pane id, else its `session:window` target.
-fn live_grok_target(tmux_target: Option<&str>, tmux_pane: Option<&str>) -> Option<String> {
-    let mut candidates = Vec::new();
-    if let Some(p) = tmux_pane.map(str::trim).filter(|s| !s.is_empty()) {
-        candidates.push(p.to_string());
-    }
-    if let Some(t) = tmux_target.map(str::trim).filter(|s| !s.is_empty())
-        && !candidates.iter().any(|c| c == t)
-    {
-        candidates.push(t.to_string());
-    }
-    candidates.into_iter().find(|c| tmux_target_alive(c))
-}
-
-/// Paste `text` into a Grok route's live tmux pane and press Enter, and nothing else.
-///
-/// Unlike [`dispatch_operator_prompt_to_route`], a route whose pane (and window) is not live
-/// is an error: there is no headless `grok -p` fallback, which would be a separate process that
-/// can spend a model turn while the live TUI stays unchanged. Use it for a slash command that
-/// only means something to the running TUI. Any route that is not a Grok route is an error.
+/// Paste `text` into a Grok route's live pane or window and press Enter.
+/// A missing live target fails without starting a separate headless turn.
 pub fn deliver_to_live_grok_pane(route: &VendorRoute, text: &str) -> Result<(), String> {
-    let VendorRoute::Grok {
-        tmux_target,
-        tmux_pane,
-        ..
-    } = route
-    else {
-        return Err("not a grok route".to_string());
-    };
-    match live_grok_target(tmux_target.as_deref(), tmux_pane.as_deref()) {
-        Some(target) => deliver_via_tmux_paste(&target, text),
-        None => Err("the grok route's tmux pane is not live".to_string()),
-    }
+    deliver_legacy_terminal_prompt(route, TerminalPromptMode::LiveOnly, text)
 }
 
-fn deliver_to_grok_route(
-    session_id: &str,
-    cwd: Option<&PathBuf>,
-    tmux_target: Option<&str>,
-    tmux_pane: Option<&str>,
+fn deliver_legacy_terminal_prompt(
+    route: &VendorRoute,
+    mode: TerminalPromptMode,
     text: &str,
 ) -> Result<(), String> {
-    let use_tmux = std::env::var_os("FL_WIRE_TMUX_BIN").is_some()
-        || std::env::var_os("FL_WIRE_GROK_BIN").is_none();
-    if use_tmux && let Some(target) = live_grok_target(tmux_target, tmux_pane) {
+    let (binding, cwd) = route
+        .terminal_prompt_binding()
+        .ok_or_else(|| "not a grok route".to_owned())?;
+    deliver_terminal_prompt(
+        HostVendorAdapterRegistry::global(),
+        &binding,
+        cwd,
+        mode,
+        text,
+    )
+}
+
+/// The caller has admitted the route. Wire selects a live endpoint and enforces the requested
+/// transport limit before running a native fallback.
+fn deliver_terminal_prompt(
+    registry: &HostVendorAdapterRegistry,
+    route: &RouteEnvelope<serde_json::Value>,
+    cwd: Option<&Path>,
+    mode: TerminalPromptMode,
+    text: &str,
+) -> Result<(), String> {
+    let adapter = registry
+        .terminal_prompt_route(&route.vendor)
+        .ok_or_else(|| format!("{} terminal prompt route is not configured", route.vendor))?;
+    let headless_override = if mode == TerminalPromptMode::Prompt {
+        adapter
+            .headless_override_variable()
+            .and_then(std::env::var_os)
+    } else {
+        None
+    };
+    let plan = adapter.plan_prompt(
+        route,
+        mode,
+        std::env::var_os("FL_WIRE_TMUX_BIN").is_some(),
+        headless_override.as_deref(),
+    )?;
+    if let Some(target) = plan
+        .targets
+        .into_iter()
+        .find(|target| tmux_target_alive(target))
+    {
         return deliver_via_tmux_paste(&target, text);
     }
-    // A live-window placeholder has no session file yet. Headless `grok -r` with an empty id
-    // would create or resume the wrong session, so it runs only after tmux delivery did not.
-    if session_id.trim().is_empty() {
-        return Err("grok route has no session id and tmux delivery did not run".to_string());
-    }
-
-    let bin = std::env::var_os("FL_WIRE_GROK_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("grok"));
-    run_grok_headless(&bin, session_id, cwd, text)
+    let executable = match plan.fallback {
+        TerminalPromptFallback::Refuse(reason) => return Err(reason.to_owned()),
+        TerminalPromptFallback::Headless { .. } if mode == TerminalPromptMode::LiveOnly => {
+            return Err("the route has no live terminal".to_owned());
+        }
+        TerminalPromptFallback::Headless { executable } => executable,
+    };
+    let native_id = route
+        .native_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| format!("{} route has no native session id", adapter.vendor_id()))?;
+    let dialect = adapter.headless_dialect().ok_or_else(|| {
+        format!(
+            "{} headless wire dialect is not configured",
+            adapter.vendor_id()
+        )
+    })?;
+    run_terminal_headless(
+        adapter.vendor_id(),
+        dialect,
+        &executable,
+        native_id,
+        cwd,
+        text,
+    )
 }
 
-/// The non-tmux fallback: `grok -p` runs the whole turn, so it gets the headless ceiling.
-///
-/// `-r <id>` resumes an existing session; `-s <id>` only creates one and fails on an id that is
-/// already in use. So the turn resumes first, and falls back to `-s` once when grok reports that
-/// the session is not found (its file is not on disk yet).
-fn run_grok_headless(
+/// Resume once, with a single retry only when the adapter recognizes the failed resume.
+fn run_terminal_headless(
+    vendor: &str,
+    dialect: &dyn HeadlessWireDialect,
     bin: &Path,
     session_id: &str,
-    cwd: Option<&PathBuf>,
+    cwd: Option<&Path>,
     text: &str,
 ) -> Result<(), String> {
-    let resumed = run_grok_turn(bin, "-r", session_id, cwd, text)?;
+    let kind = AdapterKind::from_wire(vendor);
+    let extra = dialect.extra_environment();
+    let resumed = run_terminal_turn(
+        bin,
+        kind,
+        dialect.resume_argv(session_id, text),
+        cwd,
+        &extra,
+    )?;
     if resumed.status.success() {
         return Ok(());
     }
-    if !grok_session_missing(&resumed) {
-        return Err(failure_with_output("grok", &resumed));
-    }
-    let created = run_grok_turn(bin, "-s", session_id, cwd, text)?;
-    if created.status.success() {
+    // Only stderr is native evidence. Stdout holds model output from a turn that may have run.
+    let Some(retry_argv) = dialect.retry_argv(session_id, text, &resumed.stderr) else {
+        return Err(failure_with_output(vendor, &resumed));
+    };
+    let retried = run_terminal_turn(bin, kind, retry_argv, cwd, &extra)?;
+    if retried.status.success() {
         return Ok(());
     }
-    Err(failure_with_output("grok", &created))
+    Err(failure_with_output(vendor, &retried))
 }
 
-/// One `grok -p` turn with `session_flag` (`-r` or `-s`) naming the session.
-fn run_grok_turn(
+fn run_terminal_turn(
     bin: &Path,
-    session_flag: &str,
-    session_id: &str,
-    cwd: Option<&PathBuf>,
-    text: &str,
+    kind: Option<AdapterKind>,
+    argv: Vec<String>,
+    cwd: Option<&Path>,
+    extra: &[(OsString, OsString)],
 ) -> Result<CapturedRun, String> {
     #[cfg(feature = "wire-test-isolation")]
     crate::test_isolation::ensure_executable(bin).map_err(|err| err.to_string())?;
     let mut cmd = Command::new(bin);
-    cmd.args([
-        "--no-auto-update",
-        "--no-alt-screen",
-        "--always-approve",
-        session_flag,
-        session_id,
-        "-p",
-        text,
-    ]);
+    cmd.args(argv);
     if let Some(dir) = cwd
         && dir.exists()
     {
         cmd.current_dir(dir);
     }
-    run_vendor_cli_captured(&mut cmd, AdapterKind::Grok, &[], CliKind::Headless)
+    run_vendor_cli_captured(&mut cmd, kind, extra, CliKind::Headless)
         .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))
-}
-
-/// Whether a failed `grok -r` run says the session does not exist. Only stderr counts: in
-/// headless `-p` mode stdout is the model's own output, so a turn that ran and then failed
-/// (a tool printing "file not found") must not start a second turn. grok 1.0.70 prints
-/// `Session "<id>" not found locally` and `Failed to restore session from remote` to stderr.
-fn grok_session_missing(run: &CapturedRun) -> bool {
-    let said = run.stderr.to_ascii_lowercase();
-    (said.contains("session") && said.contains("not found"))
-        || said.contains("failed to restore session")
 }
 
 fn resolve_agy_host_fallback_target(
@@ -1669,24 +1680,23 @@ fn deliver_to_agy_route(
             OsString::from(&csrf),
         ));
     }
-    let run =
-        match run_vendor_cli_captured(&mut cmd, AdapterKind::Antigravity, &extra, CliKind::Enqueue)
-        {
-            Ok(run) => run,
-            Err(e) => {
-                if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
-                    && let Some(host_target) =
-                        resolve_agy_host_fallback_target(persona, conversation_id)
-                {
-                    return deliver_via_tmux_paste_opts(
-                        &host_target,
-                        &sanitize_for_paste(body),
-                        true,
-                    );
-                }
-                return Err(format!("failed to spawn {}: {e}", exe.display()));
+    let run = match run_vendor_cli_captured(
+        &mut cmd,
+        Some(AdapterKind::Antigravity),
+        &extra,
+        CliKind::Enqueue,
+    ) {
+        Ok(run) => run,
+        Err(e) => {
+            if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
+                && let Some(host_target) =
+                    resolve_agy_host_fallback_target(persona, conversation_id)
+            {
+                return deliver_via_tmux_paste_opts(&host_target, &sanitize_for_paste(body), true);
             }
-        };
+            return Err(format!("failed to spawn {}: {e}", exe.display()));
+        }
+    };
     if !run.status.success() {
         if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
             && let Some(host_target) = resolve_agy_host_fallback_target(persona, conversation_id)
@@ -8367,18 +8377,9 @@ pub fn dispatch_operator_prompt_to_route(
             tmux_pane.as_deref(),
             body,
         ),
-        VendorRoute::Grok {
-            session_id,
-            cwd,
-            tmux_target,
-            tmux_pane,
-        } => deliver_to_grok_route(
-            session_id,
-            cwd.as_ref(),
-            tmux_target.as_deref(),
-            tmux_pane.as_deref(),
-            body,
-        ),
+        VendorRoute::Grok { .. } => {
+            deliver_legacy_terminal_prompt(route, TerminalPromptMode::Prompt, body)
+        }
         VendorRoute::HostCli {
             vendor,
             session_id,
@@ -10098,7 +10099,14 @@ mod tests {
             std::env::remove_var("FL_WIRE_TMUX_BIN");
             std::env::set_var("FL_WIRE_GROK_BIN", "grok-not-invoked");
         }
-        let err = deliver_to_grok_route("", None, Some("Felicia:grok"), None, "hello").unwrap_err();
+        let route = VendorRoute::Grok {
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: Some("Felicia:grok".to_owned()),
+            tmux_pane: None,
+        };
+        let err = deliver_legacy_terminal_prompt(&route, TerminalPromptMode::Prompt, "hello")
+            .unwrap_err();
         unsafe {
             match prev_tmux {
                 Some(v) => std::env::set_var("FL_WIRE_TMUX_BIN", v),
@@ -10635,6 +10643,160 @@ mod tests {
             fs::read_to_string(stdin_out).unwrap().trim(),
             "/context-window 500000"
         );
+    }
+
+    #[test]
+    fn grok_push_and_operator_prompts_paste_into_the_preferred_live_pane() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (tmux_bin, tmux_out, stdin_out) = write_fake_tmux(tmp.path(), true);
+        let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
+        let _grok = EnvGuard::set("FL_WIRE_GROK_BIN", Path::new("fixture-must-not-run"));
+
+        let route = VendorRoute::Grok {
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: Some("grok:ada".into()),
+            tmux_pane: Some("%12".into()),
+        };
+        let msg = claude_fallback_msg(&MemStore::default(), "ada");
+        assert_eq!(
+            dispatch_to_route_with_status(&route, &msg).unwrap(),
+            DeliveryStatus::Acked
+        );
+        assert_eq!(
+            fs::read_to_string(&stdin_out).unwrap(),
+            format!("{}\n", format_push_message(&msg))
+        );
+
+        dispatch_operator_prompt_to_route(&route, "Owner", "hello").unwrap();
+        assert_eq!(fs::read_to_string(stdin_out).unwrap(), "hello\n");
+        let cmds = fs::read_to_string(tmux_out).unwrap();
+        assert!(cmds.contains("display-message -p -t %12"), "{cmds}");
+        assert!(!cmds.contains("list-panes"), "{cmds}");
+    }
+
+    #[test]
+    fn grok_operator_prompt_uses_the_live_window_when_the_pane_is_gone() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let commands = tmp.path().join("tmux-commands");
+        let input = tmp.path().join("tmux-input");
+        let binary = write_script(
+            tmp.path(),
+            "fake-tmux-window.sh",
+            &format!(
+                "echo \"$*\" >> \"{}\"\ncase \"$1\" in\ndisplay-message) exit 1;;\nlist-panes) echo '%24';;\nload-buffer) cat > \"{}\";;\nesac",
+                commands.display(),
+                input.display()
+            ),
+        );
+        let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &binary);
+
+        dispatch_operator_prompt_to_route(&grok_route_in_pane(), "Owner", "hello").unwrap();
+        assert_eq!(fs::read_to_string(input).unwrap(), "hello\n");
+        let commands = fs::read_to_string(commands).unwrap();
+        let pane = commands.find("display-message -p -t %12").unwrap();
+        let window = commands.find("list-panes -t =grok:=ada").unwrap();
+        assert!(pane < window, "{commands}");
+        assert!(
+            commands.contains("send-keys -t =grok:=ada Enter"),
+            "{commands}"
+        );
+    }
+
+    #[test]
+    fn injected_prompt_route_uses_the_shared_executor_and_live_only_fence() {
+        use ferrohost_contracts::{TerminalPromptPlan, TerminalPromptRoute};
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct FixtureRoute(PathBuf);
+
+        impl crate::vendor_adapter::Adapter for FixtureRoute {
+            fn vendor_id(&self) -> &'static str {
+                "terminal-fixture"
+            }
+        }
+
+        impl TerminalPromptRoute for FixtureRoute {
+            fn headless_dialect(&self) -> Option<&dyn HeadlessWireDialect> {
+                Some(self)
+            }
+
+            fn plan_prompt(
+                &self,
+                route: &RouteEnvelope<serde_json::Value>,
+                _mode: TerminalPromptMode,
+                _terminal_override_set: bool,
+                _headless_override: Option<&OsStr>,
+            ) -> Result<TerminalPromptPlan, String> {
+                let destination = route.payload["destination"]
+                    .as_str()
+                    .ok_or("missing target")?;
+                Ok(TerminalPromptPlan {
+                    targets: vec![destination.to_owned()],
+                    fallback: TerminalPromptFallback::Headless {
+                        executable: self.0.clone(),
+                    },
+                })
+            }
+        }
+
+        impl HeadlessWireDialect for FixtureRoute {
+            fn resume_argv(&self, native_id: &str, text: &str) -> Vec<String> {
+                [native_id, text].map(str::to_owned).into()
+            }
+        }
+
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let live_dir = TempDir::new().unwrap();
+        let dead_dir = TempDir::new().unwrap();
+        let (live_tmux, tmux_out, input) = write_fake_tmux(live_dir.path(), true);
+        let (dead_tmux, _, _) = write_fake_tmux(dead_dir.path(), false);
+        let marker = dead_dir.path().join("native-input");
+        let command = write_script(
+            dead_dir.path(),
+            "fixture-terminal.sh",
+            &format!("printf '%s\\n' \"$@\" > \"{}\"", marker.display()),
+        );
+        let adapter = Arc::new(FixtureRoute(command));
+        let registry = HostVendorAdapterRegistry::default()
+            .with_terminal_prompt_routes([adapter as Arc<dyn TerminalPromptRoute>]);
+        let route = RouteEnvelope {
+            vendor: "terminal-fixture".into(),
+            native_id: Some("native-id".into()),
+            payload: serde_json::json!({ "destination": "%12" }),
+        };
+
+        {
+            let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &live_tmux);
+            deliver_terminal_prompt(&registry, &route, None, TerminalPromptMode::Prompt, "hello")
+                .unwrap();
+        }
+        assert!(
+            fs::read_to_string(tmux_out)
+                .unwrap()
+                .contains("display-message -p -t %12")
+        );
+        assert_eq!(fs::read_to_string(input).unwrap(), "hello\n");
+        assert!(!marker.exists());
+
+        let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &dead_tmux);
+        let error = deliver_terminal_prompt(
+            &registry,
+            &route,
+            None,
+            TerminalPromptMode::LiveOnly,
+            "hello",
+        )
+        .unwrap_err();
+        assert_eq!(error, "the route has no live terminal");
+        assert!(!marker.exists());
+        deliver_terminal_prompt(&registry, &route, None, TerminalPromptMode::Prompt, "hello")
+            .unwrap();
+        assert_eq!(fs::read_to_string(marker).unwrap(), "native-id\nhello\n");
     }
 
     #[test]
@@ -13710,6 +13872,26 @@ exit 1"#,
             "bounded: {}",
             err.chars().count()
         );
+    }
+
+    fn run_grok_headless(
+        bin: &Path,
+        session_id: &str,
+        cwd: Option<&Path>,
+        text: &str,
+    ) -> Result<(), String> {
+        use ferrohost_contracts::{Adapter, TerminalPromptRoute};
+        use ferrohost_grok_route_evidence::GrokTerminalPromptRoute;
+
+        let adapter = GrokTerminalPromptRoute;
+        run_terminal_headless(
+            adapter.vendor_id(),
+            adapter.headless_dialect().unwrap(),
+            bin,
+            session_id,
+            cwd,
+            text,
+        )
     }
 
     /// A fake grok that logs each launch's flags to `calls` and reports according to `body`.
