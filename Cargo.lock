@@ -597,6 +597,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-claude-transcript-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ferrohost-codex-attempt"
 version = "0.1.0"
 dependencies = [
@@ -940,6 +947,7 @@ dependencies = [
  "ferrohost-claude-quota-evidence",
  "ferrohost-claude-route-evidence",
  "ferrohost-claude-terminal",
+ "ferrohost-claude-transcript-evidence",
  "ferrohost-codex-config-syntax",
  "ferrohost-codex-route-evidence",
  "ferrohost-grok-route-evidence",

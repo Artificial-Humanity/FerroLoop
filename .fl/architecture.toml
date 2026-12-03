@@ -257,6 +257,14 @@ package = "ferrohost-claude-terminal"
 paths = ["submodules/FerroHost/adapters/claude/terminal/**"]
 
 [[components]]
+id = "ferrohost_claude_transcript_evidence"
+title = "Claude Transcript Evidence"
+kind = "crate"
+description = "Decodes native usage evidence from Claude assistant rows"
+package = "ferrohost-claude-transcript-evidence"
+paths = ["submodules/FerroHost/adapters/claude/transcript-evidence/**"]
+
+[[components]]
 id = "ferrohost_adapter_codex"
 title = "FerroHost Codex Adapter"
 kind = "crate"
@@ -820,6 +828,11 @@ label = "uses native Claude account quota request metadata"
 from = "fl_hub"
 to = "ferrohost_claude_route_evidence"
 label = "uses native Claude transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_claude_transcript_evidence"
+label = "uses native Claude assistant usage evidence"
 
 [[edges]]
 from = "fl_hub"
