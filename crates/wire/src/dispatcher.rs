@@ -13942,7 +13942,7 @@ exit 0"#,
         let tmp = TempDir::new().unwrap();
         let (bin, calls) = grok_call_log(
             tmp.path(),
-            r#"if [ "$4" = "-r" ]; then echo 'tool error: file not found'; echo 'turn failed' >&2; exit 1; fi
+            r#"if [ "$4" = "-r" ]; then echo 'Session "sid-5" not found locally'; echo 'turn failed' >&2; exit 1; fi
 echo 'Error: Session ID sid-5 is already in use' >&2
 exit 1"#,
         );
