@@ -395,6 +395,7 @@ name = "ferrohost-adapter-antigravity"
 version = "0.1.0"
 dependencies = [
  "ferrohost-antigravity-mcp-target",
+ "ferrohost-antigravity-model-evidence",
  "ferrohost-contracts",
 ]
 
@@ -533,6 +534,13 @@ name = "ferrohost-antigravity-mcp-target"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-antigravity-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -926,6 +934,7 @@ dependencies = [
  "ferrohost-adapter-grok",
  "ferrohost-adapter-muse",
  "ferrohost-antigravity-connect-rpc",
+ "ferrohost-antigravity-model-evidence",
  "ferrohost-antigravity-route-evidence",
  "ferrohost-claude-quota-evidence",
  "ferrohost-claude-route-evidence",
@@ -1067,6 +1076,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ferrohost-antigravity-model-evidence",
  "ferrohost-antigravity-route-evidence",
  "ferrohost-claude-route-evidence",
  "ferrohost-claude-terminal",

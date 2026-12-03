@@ -40,6 +40,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
+use ferrohost_antigravity_model_evidence as agy_model;
 use fl_core::arch::{
     ArchConformanceReport, ArchitectureModel, PackageDep, SourceReference,
     check_architecture_conformance,
@@ -50,7 +51,6 @@ use fl_core::vendor_adapter::ModelContextLookup;
 use fl_exec::stamp;
 use fl_store::AnyStore;
 use fl_wire::identity::{RouteTable, VendorRoute, is_native_session_id};
-use fl_wire::vendor_adapter::split_agy_thinking_suffix;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use walkdir::WalkDir;
@@ -1364,450 +1364,20 @@ fn toml_non_empty_str(table: &toml::Table, key: &str) -> Option<String> {
 
 // --- Antigravity ------------------------------------------------------------
 
-/// One `clientModelConfigs[]` entry: the full model id (with thinking suffix), the
-/// `MODEL_PLACEHOLDER_*` name that trajectory steps use for it, and its display `label`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AgyConfiguredModel {
-    model_id: String,
-    placeholder: Option<String>,
-    label: Option<String>,
+fn agy_built_in_model_ids() -> Vec<String> {
+    crate::vendors_api::built_in_model_ids(AdapterKind::Antigravity.vendor_id())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AgyModelConfig {
-    models: Vec<AgyConfiguredModel>,
-    default_placeholder: Option<String>,
-}
-
-/// Parse a `GetCascadeModelConfigData` response. `None` when it is not JSON or lists no model.
-fn parse_agy_model_config(body: &str) -> Option<AgyModelConfig> {
-    let val: Value = serde_json::from_str(body).ok()?;
-    let models: Vec<AgyConfiguredModel> = val
-        .get("clientModelConfigs")?
-        .as_array()?
-        .iter()
-        .filter_map(|entry| {
-            Some(AgyConfiguredModel {
-                model_id: non_empty_str(entry.get("modelId"))?,
-                placeholder: non_empty_str(entry.pointer("/modelOrAlias/model")),
-                label: non_empty_str(entry.get("label")),
-            })
-        })
-        .collect();
-    if models.is_empty() {
-        return None;
-    }
-    Some(AgyModelConfig {
-        models,
-        default_placeholder: non_empty_str(
-            val.pointer("/defaultOverrideModelConfig/modelOrAlias/model"),
-        ),
-    })
-}
-
-/// Model of the newest step that names one in a `GetCascadeTrajectory` response
-/// (`trajectory.steps`) or a `GetCascadeTrajectorySteps` response (`steps`): see
-/// [`trajectory_model_from_json`]. A body cut off by the size cap is not valid JSON; the last
-/// `"generatorModel"` string in the text that did arrive is used then.
-fn parse_agy_generator_model(body: &str) -> Option<String> {
-    if let Ok(val) = serde_json::from_str::<Value>(body) {
-        return trajectory_model_from_json(&val);
-    }
-    const KEY: &str = "\"generatorModel\"";
-    let mut latest = None;
-    let mut rest = body;
-    while let Some(at) = rest.find(KEY) {
-        rest = &rest[at + KEY.len()..];
-        let after = rest.trim_start().strip_prefix(':').map(str::trim_start);
-        if let Some(value) = after.and_then(|a| a.strip_prefix('"'))
-            && let Some(end) = value.find('"')
-            && !value[..end].trim().is_empty()
-        {
-            latest = Some(value[..end].trim().to_string());
-        }
-    }
-    latest
-}
-
-/// The steps of a trajectory body: `steps` (a `GetCascadeTrajectorySteps` response), else
-/// `trajectory.steps` (a `GetCascadeTrajectory` response).
-fn agy_steps(val: &Value) -> Option<&Vec<Value>> {
-    val.pointer("/steps")
-        .or_else(|| val.pointer("/trajectory/steps"))
-        .and_then(Value::as_array)
-}
-
-/// Where a step says which model RAN it, in order of precedence on one step: the
-/// `generatorModel` of any planner or tool step, then the `modelUsage.model` that only a
-/// `PLANNER_RESPONSE` step carries (same placeholder form).
-const AGY_RUNNING_MODEL_POINTERS: [&str; 2] =
-    ["/metadata/generatorModel", "/metadata/modelUsage/model"];
-
-/// Where a `CORTEX_STEP_TYPE_USER_INPUT` step says which model the user REQUESTED for the turn
-/// it starts: `userConfig`, else `lastUserConfig`. An input sent while a tool step runs
-/// (`metadata.isInterruptingStep`) is not applied to that turn.
-const AGY_REQUESTED_MODEL_POINTERS: [&str; 2] = [
-    "/userInput/userConfig/plannerConfig/planModel",
-    "/userInput/lastUserConfig/plannerConfig/planModel",
-];
-
-/// Normalize an Antigravity display base name (e.g. `"Gemini 4 Argon"`, `"Claude Sonnet 5.5"`)
-/// to its canonical base model id (`"gemini-4-argon"`, `"claude-sonnet-5-5"`).
-fn normalize_agy_base_model_name(raw: &str) -> String {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    if tokens.is_empty() {
-        return String::new();
-    }
-    for default_id in crate::vendors_api::built_in_model_ids(AdapterKind::Antigravity.vendor_id()) {
-        let default_tokens: Vec<String> = default_id
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase)
-            .collect();
-        if tokens == default_tokens {
-            return default_id;
-        }
-    }
-    let slug = raw
-        .trim()
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-");
-    let (base, _) =
-        split_agy_thinking_suffix(&fl_wire::vendor_adapter::agy_cli_model_id(&slug, None));
-    base
-}
-
-/// Normalize the target of a `Model Selection` `<USER_SETTINGS_CHANGE>` notice (for example
-/// `"Gemini 4 Argon (Low)"` or `"claude-sonnet-5-5-high"`) into a placeholder or
-/// effort-suffixed model id (`"gemini-4-argon-low"`). Rejects truncated or unbalanced
-/// parentheticals (such as `"Gemini 4 Argon (Hi"`).
-fn normalize_agy_settings_model_target(raw: &str) -> Option<String> {
-    let target = raw
-        .trim()
-        .trim_matches(|c: char| matches!(c, '`' | '\'' | '"'))
-        .trim();
-    if target.is_empty() {
-        return None;
-    }
-    if target.contains('(') || target.contains(')') {
-        let (prefix, paren) = target.split_once('(')?;
-        let prefix = prefix.trim();
-        if prefix.is_empty() || prefix.contains('(') || prefix.contains(')') {
-            return None;
-        }
-        let level_raw = paren.trim().strip_suffix(')')?;
-        if level_raw.contains('(') || level_raw.contains(')') {
-            return None;
-        }
-        let level = level_raw.trim().to_ascii_lowercase();
-        if !matches!(level.as_str(), "low" | "medium" | "high") {
-            return None;
-        }
-        let base = normalize_agy_base_model_name(prefix);
-        return (!base.is_empty()).then(|| format!("{base}-{level}"));
-    }
-    if target.starts_with("MODEL_") {
-        return Some(target.to_string());
-    }
-    let lowered = target.to_ascii_lowercase();
-    let (base_raw, suffix) = split_agy_thinking_suffix(&lowered);
-    let base = normalize_agy_base_model_name(&base_raw);
-    if base.is_empty() {
-        return None;
-    }
-    Some(match suffix {
-        Some(level) => format!("{base}-{level}"),
-        None => base,
-    })
-}
-
-/// Strip all case-insensitive `open_tag ... close_tag` blocks from `text` (and any unclosed
-/// trailing `open_tag` block) so embedded user or system blocks cannot spoof top-level tags.
-fn strip_case_insensitive_tag_blocks(text: &str, open_tag: &str, close_tag: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while let Some(rel_open) = lower[cursor..].find(open_tag) {
-        let open_pos = cursor + rel_open;
-        out.push_str(&text[cursor..open_pos]);
-        let after_open = open_pos + open_tag.len();
-        if let Some(rel_close) = lower[after_open..].find(close_tag) {
-            cursor = after_open + rel_close + close_tag.len();
-        } else {
-            return out;
-        }
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
-
-/// Extract the target model from the latest `<USER_SETTINGS_CHANGE>` block in `text` that
-/// records a `Model Selection` change. Ignores `<USER_SETTINGS_CHANGE>` text quoted inside
-/// `<SYSTEM_MESSAGE>` or `<USER_REQUEST>` blocks, and requires a closing tag.
-fn parse_agy_user_settings_change_model(text: &str) -> Option<String> {
-    const OPEN: &str = "<user_settings_change>";
-    const CLOSE: &str = "</user_settings_change>";
-    let without_sys =
-        strip_case_insensitive_tag_blocks(text, "<system_message>", "</system_message>");
-    let cleaned =
-        strip_case_insensitive_tag_blocks(&without_sys, "<user_request>", "</user_request>");
-    let lower = cleaned.to_ascii_lowercase();
-    let mut search_end = lower.len();
-    while let Some(open_pos) = lower[..search_end].rfind(OPEN) {
-        let content_start = open_pos + OPEN.len();
-        let Some(rel_close) = lower[content_start..].find(CLOSE) else {
-            search_end = open_pos;
-            continue;
-        };
-        let block_end = content_start + rel_close;
-        let block = &cleaned[content_start..block_end];
-        let block_lower = &lower[content_start..block_end];
-        if let Some(sel_pos) = block_lower.find("model selection") {
-            let after_sel = &block[sel_pos + "model selection".len()..];
-            let after_sel_lower = &block_lower[sel_pos + "model selection".len()..];
-            if let Some(to_pos) = after_sel_lower.find(" to ") {
-                let rest = after_sel[to_pos + 4..].trim_start();
-                let mut end = rest.len();
-                for (idx, ch) in rest.char_indices() {
-                    if ch == '\n' || ch == '\r' || rest[idx..].starts_with("</") {
-                        end = idx;
-                        break;
-                    }
-                    if ch == '.' {
-                        let after_dot = &rest[idx + 1..];
-                        if after_dot.is_empty()
-                            || after_dot.starts_with(char::is_whitespace)
-                            || after_dot.starts_with('<')
-                        {
-                            end = idx;
-                            break;
-                        }
-                    }
-                }
-                if let Some(model) = normalize_agy_settings_model_target(&rest[..end]) {
-                    return Some(model);
-                }
-            }
-        }
-        search_end = open_pos;
-    }
-    None
-}
-
-/// True only when `step` is an explicit `USER_INPUT` step (`type` is `USER_INPUT` or
-/// `CORTEX_STEP_TYPE_USER_INPUT`, and any `source` field is `USER_EXPLICIT`).
-fn is_agy_explicit_user_input_step(step: &Value) -> bool {
-    let Some(step_type) = step.get("type").and_then(Value::as_str) else {
-        return false;
-    };
-    if !step_type.eq_ignore_ascii_case("USER_INPUT")
-        && !step_type.eq_ignore_ascii_case("CORTEX_STEP_TYPE_USER_INPUT")
-    {
-        return false;
-    }
-    if let Some(source) = step.get("source").and_then(Value::as_str)
-        && !source.eq_ignore_ascii_case("USER_EXPLICIT")
-    {
-        return false;
-    }
-    true
-}
-
-/// Check an explicit `USER_INPUT` step or transcript line JSON object for a
-/// `<USER_SETTINGS_CHANGE>` model selection. Tool-output (`GENERIC`/`MODEL`) and
-/// `SYSTEM_MESSAGE` steps are ignored.
-fn step_user_settings_change_model(step: &Value) -> Option<String> {
-    if !is_agy_explicit_user_input_step(step) {
-        return None;
-    }
-    for pointer in [
-        "/content",
-        "/userInput/userResponse",
-        "/userInput/query",
-        "/userInput/text",
-    ] {
-        if let Some(text) = step.pointer(pointer).and_then(Value::as_str)
-            && let Some(model) = parse_agy_user_settings_change_model(text)
-        {
-            return Some(model);
-        }
-    }
-    if let Some(items) = step.pointer("/userInput/items").and_then(Value::as_array) {
-        for item in items.iter().rev() {
-            let text = item
-                .get("text")
-                .and_then(Value::as_str)
-                .or_else(|| item.as_str());
-            if let Some(text) = text
-                && let Some(model) = parse_agy_user_settings_change_model(text)
-            {
-                return Some(model);
-            }
-        }
-    }
-    None
-}
-
-/// Model attested by a single trajectory step: its running model (`generatorModel`, else
-/// `modelUsage.model`), or on a non-interrupting user-input step its `<USER_SETTINGS_CHANGE>`
-/// selection or `planModel`.
-fn step_model(step: &Value) -> Option<String> {
-    if let Some(running) = AGY_RUNNING_MODEL_POINTERS
-        .iter()
-        .find_map(|pointer| non_empty_str(step.pointer(pointer)))
-    {
-        return Some(running);
-    }
-    if step
-        .pointer("/metadata/isInterruptingStep")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return None;
-    }
-    step_user_settings_change_model(step).or_else(|| {
-        AGY_REQUESTED_MODEL_POINTERS
-            .iter()
-            .find_map(|pointer| non_empty_str(step.pointer(pointer)))
-    })
-}
-
-/// Newest evidence wins by step order: a non-interrupting `USER_INPUT` `planModel` or
-/// `<USER_SETTINGS_CHANGE>` newer than the last generator step reflects the selection;
-/// otherwise the generator step's model is the attested value.
-fn trajectory_model_from_json(val: &Value) -> Option<String> {
-    agy_steps(val)?.iter().rev().find_map(step_model)
-}
-
-/// Step index of the newest generator step (`generatorModel` or `modelUsage.model`) in a
-/// trajectory JSON response whose first step is at `step_offset`.
-fn last_generator_step_index_from_json(val: &Value, step_offset: u64) -> Option<u64> {
-    let steps = agy_steps(val)?;
-    steps.iter().enumerate().rev().find_map(|(index, step)| {
-        AGY_RUNNING_MODEL_POINTERS
-            .iter()
-            .any(|pointer| non_empty_str(step.pointer(pointer)).is_some())
-            .then_some(step_offset + index as u64)
-    })
-}
-
-/// [`parse_agy_generator_model`] for a body that must be complete. A `GetCascadeTrajectory`
-/// body cut off by the size cap holds the OLDEST steps, so its last `generatorModel` is a
-/// stale early model: a body that is not valid JSON names no model.
-#[cfg(test)]
-fn parse_agy_complete_generator_model(body: &str) -> Option<String> {
-    trajectory_model_from_json(&serde_json::from_str::<Value>(body).ok()?)
-}
-
-/// Match `wanted` against `config.models` by `modelId`, `placeholder`, or `label`. When
-/// multiple configured entries with different thinking suffixes share one `MODEL_PLACEHOLDER_*`
-/// or base label without an explicit level in `wanted`, return `(base, None)` rather than
-/// guessing effort from config order.
-fn match_agy_config_model(
-    config: &AgyModelConfig,
-    wanted: &str,
-) -> Option<(String, Option<String>)> {
-    if let Some(entry) = config
-        .models
-        .iter()
-        .find(|entry| entry.model_id.eq_ignore_ascii_case(wanted))
-    {
-        return Some(split_agy_thinking_suffix(&entry.model_id));
-    }
-    let placeholder_matches: Vec<(String, Option<String>)> = config
-        .models
-        .iter()
-        .filter(|entry| entry.placeholder.as_deref() == Some(wanted))
-        .map(|entry| split_agy_thinking_suffix(&entry.model_id))
-        .collect();
-    if let Some((first_base, first_level)) = placeholder_matches.first() {
-        let unambiguous_level = placeholder_matches
-            .iter()
-            .all(|(base, level)| base == first_base && level == first_level)
-            .then(|| first_level.clone())
-            .flatten();
-        return Some((first_base.clone(), unambiguous_level));
-    }
-    if !wanted.starts_with("MODEL_")
-        && let Some(wanted_norm) = normalize_agy_settings_model_target(wanted)
-    {
-        let (wanted_base, wanted_level) = split_agy_thinking_suffix(&wanted_norm);
-        let label_matches: Vec<(String, Option<String>)> = config
-            .models
-            .iter()
-            .filter_map(|entry| {
-                let label = entry.label.as_deref()?;
-                let label_norm = normalize_agy_settings_model_target(label)?;
-                let (label_base, _) = split_agy_thinking_suffix(&label_norm);
-                let (entry_base, entry_level) = split_agy_thinking_suffix(&entry.model_id);
-                if label.eq_ignore_ascii_case(wanted) || label_norm == wanted_norm {
-                    return Some((entry_base, wanted_level.clone().or(entry_level)));
-                }
-                if label_base == wanted_base
-                    && (wanted_level.is_none() || entry_level == wanted_level)
-                {
-                    return Some((entry_base, wanted_level.clone().or(entry_level)));
-                }
-                None
-            })
-            .collect();
-        if let Some((first_base, first_level)) = label_matches.first() {
-            let unambiguous_level = label_matches
-                .iter()
-                .all(|(base, level)| base == first_base && level == first_level)
-                .then(|| first_level.clone())
-                .flatten();
-            return Some((first_base.clone(), unambiguous_level));
-        }
-    }
-    None
-}
-
-/// Match the trajectory's model (then the config's default placeholder) against the
-/// configured models. The trajectory value is a placeholder, or an effort-suffixed model id
-/// (`claude-sonnet-5-5-high`) as the user's pending choice can be; an id the config does not
-/// list still keeps its base model and effort. A `MODEL_` value the config does not know is
-/// skipped. `available_models` lists each base id once, in config order.
-fn resolve_agy_model_info(config: &AgyModelConfig, placeholder: Option<&str>) -> SessionModelInfo {
-    let mut available_models: Vec<String> = Vec::new();
-    for entry in &config.models {
-        let (base, _) = split_agy_thinking_suffix(&entry.model_id);
-        if !available_models.contains(&base) {
-            available_models.push(base);
-        }
-    }
-    let mut model_is_default = false;
-    let matched = [placeholder, config.default_placeholder.as_deref()]
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, wanted)| wanted.map(|wanted| (index == 1, wanted)))
-        .find_map(|(is_default, wanted)| {
-            let found = match match_agy_config_model(config, wanted) {
-                Some(found) => Some(found),
-                None if !wanted.starts_with("MODEL_") => {
-                    normalize_agy_settings_model_target(wanted)
-                        .map(|normalized| split_agy_thinking_suffix(&normalized))
-                }
-                None => None,
-            };
-            model_is_default = found.is_some() && is_default;
-            found
-        });
-    let (model, thinking_level) = match matched {
-        Some((base, level)) => (Some(base), level),
-        None => (None, None),
-    };
+fn resolve_agy_model_info(
+    config: &agy_model::ModelConfig,
+    placeholder: Option<&str>,
+) -> SessionModelInfo {
+    let resolved = agy_model::resolve_model(config, placeholder, &agy_built_in_model_ids);
     SessionModelInfo {
-        model,
-        thinking_level,
-        available_models,
-        model_is_default,
+        model: resolved.model,
+        thinking_level: resolved.thinking_level,
+        available_models: resolved.available_models,
+        model_is_default: resolved.source == Some(agy_model::ModelSource::ConfigDefault),
     }
 }
 
@@ -1815,16 +1385,14 @@ fn offline_agy_model_info() -> SessionModelInfo {
     SessionModelInfo {
         model: None,
         thinking_level: None,
-        available_models: crate::vendors_api::built_in_model_ids(
-            AdapterKind::Antigravity.vendor_id(),
-        ),
+        available_models: agy_built_in_model_ids(),
         model_is_default: false,
     }
 }
 
 type AgyCache<K, V> = Mutex<BTreeMap<K, (Instant, Option<V>)>>;
 
-static AGY_CONFIG_CACHE: AgyCache<u16, AgyModelConfig> = Mutex::new(BTreeMap::new());
+static AGY_CONFIG_CACHE: AgyCache<u16, agy_model::ModelConfig> = Mutex::new(BTreeMap::new());
 static AGY_PLACEHOLDER_CACHE: AgyCache<(u16, String), String> = Mutex::new(BTreeMap::new());
 
 /// `Some(entry)` while `key` has a live cache entry. A cached miss lives for the shorter
@@ -1898,54 +1466,14 @@ fn agy_model_rpc(
     agy_rpc(port, csrf, method, &body, max_bytes)
 }
 
-fn agy_cached_model_config(port: u16, csrf: &str) -> Option<AgyModelConfig> {
+fn agy_cached_model_config(port: u16, csrf: &str) -> Option<agy_model::ModelConfig> {
     if let Some(hit) = agy_cache_get(&AGY_CONFIG_CACHE, &port) {
         return hit;
     }
     let config = agy_model_rpc(port, csrf, ModelObservationRequest::Config, 1024 * 1024)
-        .and_then(|body| parse_agy_model_config(&body));
+        .and_then(|body| agy_model::parse_model_config(&body));
     agy_cache_put(&AGY_CONFIG_CACHE, port, config.clone());
     config
-}
-
-/// `step_index` of the newest complete JSON line in an Antigravity transcript tail.
-/// A cut-off first line or a half-written last line is not valid JSON and is skipped.
-fn agy_last_step_index(tail: &str) -> Option<u64> {
-    tail.lines().rev().find_map(|line| {
-        let val: Value = serde_json::from_str(line.trim()).ok()?;
-        val.get("step_index").and_then(Value::as_u64)
-    })
-}
-
-/// Model from a `<USER_SETTINGS_CHANGE>` in the transcript tail when that line is newer
-/// than the last generator (`PLANNER_RESPONSE`) line in the transcript tail, along with
-/// its `step_index`.
-fn agy_transcript_tail_settings_model(tail: &str) -> Option<(Option<u64>, String)> {
-    for line in tail.lines().rev() {
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        let step_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-        if step_type.eq_ignore_ascii_case("PLANNER_RESPONSE")
-            || step_type.eq_ignore_ascii_case("CORTEX_STEP_TYPE_PLANNER_RESPONSE")
-            || AGY_RUNNING_MODEL_POINTERS
-                .iter()
-                .any(|pointer| non_empty_str(val.pointer(pointer)).is_some())
-        {
-            return None;
-        }
-        if val
-            .pointer("/metadata/isInterruptingStep")
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            continue;
-        }
-        if let Some(model) = step_user_settings_change_model(&val) {
-            return Some((val.get("step_index").and_then(Value::as_u64), model));
-        }
-    }
-    None
 }
 
 /// First step the tail-steps call asks for: [`AGY_STEPS_TAIL_MARGIN`] before the transcript's
@@ -1954,30 +1482,8 @@ fn agy_transcript_tail_settings_model(tail: &str) -> Option<(Option<u64>, String
 fn agy_tail_step_offset(transcript_path: Option<&str>) -> u64 {
     transcript_path
         .and_then(|p| read_file_tail(Path::new(p), AGY_TRANSCRIPT_TAIL_BYTES))
-        .and_then(|tail| agy_last_step_index(&tail))
+        .and_then(|tail| agy_model::last_step_index(&tail))
         .map_or(0, |index| index.saturating_sub(AGY_STEPS_TAIL_MARGIN))
-}
-
-/// Resolve a trajectory RPC response body against an optional newer `<USER_SETTINGS_CHANGE>`
-/// from the transcript tail.
-fn parse_agy_trajectory_with_transcript_settings(
-    body: &str,
-    step_offset: u64,
-    tx_settings: Option<&(Option<u64>, String)>,
-    allow_truncated_scan: bool,
-) -> Option<String> {
-    if let Ok(val) = serde_json::from_str::<Value>(body) {
-        if let Some((tx_idx, tx_model)) = tx_settings {
-            let last_gen = last_generator_step_index_from_json(&val, step_offset);
-            if last_gen.is_none_or(|gen_idx| tx_idx.is_none_or(|idx| idx >= gen_idx)) {
-                return Some(tx_model.clone());
-            }
-        }
-        return trajectory_model_from_json(&val);
-    }
-    allow_truncated_scan
-        .then(|| parse_agy_generator_model(body))
-        .flatten()
 }
 
 /// Latest model from `GetCascadeTrajectorySteps`, which returns only the newest steps.
@@ -2003,7 +1509,13 @@ fn agy_tail_generator_model(
         AGY_TRAJECTORY_MAX_BYTES,
     )
     .and_then(|resp| {
-        parse_agy_trajectory_with_transcript_settings(&resp, step_offset, tx_settings, true)
+        agy_model::trajectory_model(
+            &resp,
+            step_offset,
+            tx_settings,
+            true,
+            &agy_built_in_model_ids,
+        )
     })
 }
 
@@ -2019,7 +1531,7 @@ fn agy_cached_generator_model(
     }
     let tx_settings = transcript_path
         .and_then(|p| read_file_tail(Path::new(p), AGY_TRANSCRIPT_TAIL_BYTES))
-        .and_then(|tail| agy_transcript_tail_settings_model(&tail));
+        .and_then(|tail| agy_model::transcript_settings_model(&tail, &agy_built_in_model_ids));
     // A long conversation's full trajectory can be tens of megabytes, so ask for the newest
     // steps first. The full call runs only when that fast path finds no model.
     let placeholder = agy_tail_generator_model(
@@ -2039,7 +1551,13 @@ fn agy_cached_generator_model(
             AGY_TRAJECTORY_MAX_BYTES,
         )
         .and_then(|resp| {
-            parse_agy_trajectory_with_transcript_settings(&resp, 0, tx_settings.as_ref(), false)
+            agy_model::trajectory_model(
+                &resp,
+                0,
+                tx_settings.as_ref(),
+                false,
+                &agy_built_in_model_ids,
+            )
         })
     })
     .or_else(|| tx_settings.map(|(_, model)| model));
@@ -6625,7 +6143,8 @@ fn scan_workspace_for_arch_inner(
         let mut recorded_any = false;
         let evidence_leaf = fl_core::install::ROUTE_EVIDENCE_PACKAGES.contains(&pkg_name.trim())
             || pkg_name == fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE
-            || pkg_name == fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE;
+            || pkg_name == fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
+            || pkg_name == fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE;
         let strict_leaf = evidence_leaf
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
             || pkg_name == fl_core::install::CLAUDE_SESSION_MAINTENANCE_PACKAGE
@@ -7882,6 +7401,11 @@ mod tests {
     #[test]
     fn antigravity_connect_rpc_isolation_allows_only_serde_json() {
         assert_isolated_evidence_leaf(fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE, true);
+    }
+
+    #[test]
+    fn antigravity_model_evidence_isolation_allows_only_serde_json() {
+        assert_isolated_evidence_leaf(fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE, true);
     }
 
     #[test]
@@ -9245,82 +8769,25 @@ inherited.workspace = true
     #[test]
     fn agy_thinking_suffix_splits_only_known_levels() {
         assert_eq!(
-            split_agy_thinking_suffix("gemini-4-argon-high"),
+            agy_model::split_agy_thinking_suffix("gemini-4-argon-high"),
             ("gemini-4-argon".to_string(), Some("high".to_string()))
         );
         assert_eq!(
-            split_agy_thinking_suffix("gemini-3.8-flash-medium"),
+            agy_model::split_agy_thinking_suffix("gemini-3.8-flash-medium"),
             ("gemini-3.8-flash".to_string(), Some("medium".to_string()))
         );
         assert_eq!(
-            split_agy_thinking_suffix("claude-opus-5-5-low"),
+            agy_model::split_agy_thinking_suffix("claude-opus-5-5-low"),
             ("claude-opus-5-5".to_string(), Some("low".to_string()))
         );
         assert_eq!(
-            split_agy_thinking_suffix("bare-model"),
+            agy_model::split_agy_thinking_suffix("bare-model"),
             ("bare-model".to_string(), None)
         );
         assert_eq!(
-            split_agy_thinking_suffix("-high"),
+            agy_model::split_agy_thinking_suffix("-high"),
             ("-high".to_string(), None)
         );
-    }
-
-    #[test]
-    fn agy_config_and_trajectory_fixtures_resolve_the_live_model() {
-        let config = parse_agy_model_config(AGY_CONFIG_FIXTURE).expect("config parses");
-        assert_eq!(
-            config.models.len(),
-            6,
-            "an entry with no modelId is skipped"
-        );
-        let placeholder = parse_agy_generator_model(AGY_TRAJECTORY_FIXTURE);
-        assert_eq!(placeholder.as_deref(), Some("MODEL_PLACEHOLDER_M417"));
-
-        let info = resolve_agy_model_info(&config, placeholder.as_deref());
-        assert_eq!(info.model.as_deref(), Some("gemini-4-argon"));
-        assert_eq!(info.thinking_level.as_deref(), Some("high"));
-        assert_eq!(
-            info.available_models,
-            strings(&[
-                "gemini-4-argon",
-                "gemini-3.8-flash",
-                "claude-opus-5-5",
-                "gpt-oss-120b",
-                "bare-model"
-            ]),
-            "base ids are deduplicated in config order"
-        );
-
-        // No trajectory model falls back to the default override.
-        let info = resolve_agy_model_info(&config, None);
-        assert_eq!(info.model.as_deref(), Some("gemini-3.8-flash"));
-        assert_eq!(info.thinking_level.as_deref(), Some("medium"));
-        // An unknown placeholder falls back too.
-        let info = resolve_agy_model_info(&config, Some("MODEL_PLACEHOLDER_M000"));
-        assert_eq!(info.model.as_deref(), Some("gemini-3.8-flash"));
-        // A model with no thinking suffix keeps the whole id.
-        let info = resolve_agy_model_info(&config, Some("MODEL_PLACEHOLDER_M450"));
-        assert_eq!(info.model.as_deref(), Some("bare-model"));
-        assert_eq!(info.thinking_level, None);
-    }
-
-    #[test]
-    fn agy_parsers_reject_malformed_bodies_and_read_truncated_trajectories() {
-        assert!(parse_agy_model_config("not json").is_none());
-        assert!(parse_agy_model_config(r#"{"clientModelConfigs":[]}"#).is_none());
-        assert!(parse_agy_model_config(r#"{"other":1}"#).is_none());
-        assert!(
-            parse_agy_generator_model(r#"{"trajectory":{"steps":[{"metadata":{}}]}}"#).is_none()
-        );
-        assert!(parse_agy_generator_model(r#"{"trajectory":{}}"#).is_none());
-        // A body cut off by the size cap is invalid JSON; the last generatorModel that arrived wins.
-        let truncated = r#"{"trajectory":{"steps":[{"metadata":{"generatorModel":"MODEL_PLACEHOLDER_M416"}},{"metadata":{"generatorModel": "MODEL_PLACEHOLDER_M417"}},{"metadata":{"generatorMo"#;
-        assert_eq!(
-            parse_agy_generator_model(truncated).as_deref(),
-            Some("MODEL_PLACEHOLDER_M417")
-        );
-        assert!(parse_agy_generator_model("garbage").is_none());
     }
 
     /// A model config that names the placeholders a trajectory's pending choice can carry, with
@@ -9401,479 +8868,6 @@ inherited.workspace = true
         ]
     }
 
-    /// A planner or tool step with only a `modelUsage.model`, as a `PLANNER_RESPONSE` step can
-    /// carry it when `generatorModel` is absent.
-    fn model_usage_step(model: &str) -> Value {
-        serde_json::json!({
-            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-            "metadata": { "modelUsage": { "model": model } },
-        })
-    }
-
-    /// A tool step that ran under `model`: it has a `generatorModel` and no `modelUsage`.
-    fn tool_step_with_model(model: &str) -> Value {
-        serde_json::json!({
-            "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
-            "status": "CORTEX_STEP_STATUS_RUNNING",
-            "metadata": { "generatorModel": model, "toolCall": { "name": "run_command" } },
-        })
-    }
-
-    /// Assert that a step list names the model `want` through both the tail parser and
-    /// the complete-body parser, in both body shapes.
-    fn assert_agy_steps_model(steps: &[Value], want: Option<&str>) {
-        for body in agy_step_bodies(steps) {
-            assert_eq!(parse_agy_generator_model(&body).as_deref(), want, "{body}");
-            assert_eq!(
-                parse_agy_complete_generator_model(&body).as_deref(),
-                want,
-                "{body}"
-            );
-        }
-    }
-
-    #[test]
-    fn agy_newer_non_interrupting_user_input_replaces_an_older_generator_step_by_recency() {
-        let steps = [
-            user_input_step(Some("MODEL_PLACEHOLDER_M417"), None),
-            planner_step("MODEL_PLACEHOLDER_M418"),
-            tool_step_with_model("MODEL_PLACEHOLDER_M418"),
-            user_input_step(Some("MODEL_PLACEHOLDER_M401"), None),
-        ];
-        assert_agy_steps_model(&steps, Some("MODEL_PLACEHOLDER_M401"));
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M418"),
-                user_input_step(None, Some("MODEL_PLACEHOLDER_M401")),
-            ],
-            Some("MODEL_PLACEHOLDER_M401"),
-        );
-        // An input sent while a tool step runs is flagged (`isInterruptingStep`), and the
-        // planner keeps its running model.
-        let mut interrupting = user_input_step(Some("MODEL_PLACEHOLDER_M401"), None);
-        interrupting["metadata"] = serde_json::json!({ "isInterruptingStep": true });
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M418"),
-                tool_step_with_model("MODEL_PLACEHOLDER_M418"),
-                interrupting,
-            ],
-            Some("MODEL_PLACEHOLDER_M418"),
-        );
-        // On a single step that carries both `generatorModel` and `userInput`, the step's
-        // own `generatorModel` takes precedence.
-        let mut same_step = user_input_step(Some("MODEL_PLACEHOLDER_M401"), None);
-        same_step["metadata"] = serde_json::json!({ "generatorModel": "MODEL_PLACEHOLDER_M418" });
-        assert_agy_steps_model(&[same_step], Some("MODEL_PLACEHOLDER_M418"));
-    }
-
-    #[test]
-    fn agy_a_planner_step_after_a_user_input_shows_the_model_that_ran() {
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M418"),
-                user_input_step(Some("MODEL_PLACEHOLDER_M401"), None),
-                planner_step("MODEL_PLACEHOLDER_M401"),
-            ],
-            Some("MODEL_PLACEHOLDER_M401"),
-        );
-        assert_agy_steps_model(
-            &[
-                user_input_step(Some("MODEL_PLACEHOLDER_M405"), None),
-                planner_step("MODEL_PLACEHOLDER_M400"),
-            ],
-            Some("MODEL_PLACEHOLDER_M400"),
-        );
-    }
-
-    #[test]
-    fn agy_the_latest_step_with_a_running_model_wins_over_newer_silent_steps() {
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M400"),
-                planner_step("MODEL_PLACEHOLDER_M319"),
-                tool_step(),
-                serde_json::json!({ "type": "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE" }),
-                tool_step(),
-            ],
-            Some("MODEL_PLACEHOLDER_M319"),
-        );
-        // A tool step with a generatorModel and no modelUsage counts.
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M400"),
-                tool_step_with_model("MODEL_PLACEHOLDER_M319"),
-                tool_step(),
-            ],
-            Some("MODEL_PLACEHOLDER_M319"),
-        );
-        // A user input with no model signal hides nothing.
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M400"),
-                tool_step(),
-                user_input_step(None, None),
-                tool_step(),
-            ],
-            Some("MODEL_PLACEHOLDER_M400"),
-        );
-    }
-
-    #[test]
-    fn agy_model_usage_names_the_running_model_when_generator_model_is_absent() {
-        assert_agy_steps_model(
-            &[model_usage_step("MODEL_PLACEHOLDER_M420")],
-            Some("MODEL_PLACEHOLDER_M420"),
-        );
-        // A newer step with only modelUsage beats an older generatorModel.
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M418"),
-                model_usage_step("MODEL_PLACEHOLDER_M420"),
-                tool_step(),
-            ],
-            Some("MODEL_PLACEHOLDER_M420"),
-        );
-        // generatorModel is preferred when both are present on one step.
-        let both = serde_json::json!({
-            "metadata": {
-                "generatorModel": "MODEL_PLACEHOLDER_M418",
-                "modelUsage": { "model": "MODEL_PLACEHOLDER_M420" },
-            },
-        });
-        assert_agy_steps_model(&[both], Some("MODEL_PLACEHOLDER_M418"));
-        // A blank generatorModel falls back to the same step's modelUsage.
-        let blank = serde_json::json!({
-            "metadata": {
-                "generatorModel": "  ",
-                "modelUsage": { "model": "MODEL_PLACEHOLDER_M420" },
-            },
-        });
-        assert_agy_steps_model(
-            &[planner_step("MODEL_PLACEHOLDER_M418"), blank],
-            Some("MODEL_PLACEHOLDER_M420"),
-        );
-    }
-
-    #[test]
-    fn agy_before_the_first_turn_the_requested_model_is_the_only_signal() {
-        assert_agy_steps_model(
-            &[user_input_step(Some("MODEL_PLACEHOLDER_M405"), None)],
-            Some("MODEL_PLACEHOLDER_M405"),
-        );
-        // lastUserConfig is used when userConfig is absent, empty or blank on the step.
-        assert_agy_steps_model(
-            &[user_input_step(None, Some("MODEL_PLACEHOLDER_M417"))],
-            Some("MODEL_PLACEHOLDER_M417"),
-        );
-        for blank in ["", "   "] {
-            assert_agy_steps_model(
-                &[user_input_step(Some(blank), Some("claude-sonnet-5-5-high"))],
-                Some("claude-sonnet-5-5-high"),
-            );
-        }
-        // userConfig wins over lastUserConfig on one step.
-        assert_agy_steps_model(
-            &[user_input_step(
-                Some("MODEL_PLACEHOLDER_M405"),
-                Some("MODEL_PLACEHOLDER_M417"),
-            )],
-            Some("MODEL_PLACEHOLDER_M405"),
-        );
-        // The newest user-input step comes first, and steps with no model do not hide it.
-        assert_agy_steps_model(
-            &[
-                user_input_step(Some("MODEL_PLACEHOLDER_M417"), None),
-                user_input_step(Some("MODEL_PLACEHOLDER_M405"), None),
-                tool_step(),
-            ],
-            Some("MODEL_PLACEHOLDER_M405"),
-        );
-        // A newest step with only blank requests falls back to an older step's request.
-        assert_agy_steps_model(
-            &[
-                user_input_step(Some("MODEL_PLACEHOLDER_M417"), None),
-                user_input_step(Some("  "), Some("")),
-            ],
-            Some("MODEL_PLACEHOLDER_M417"),
-        );
-        // The value is trimmed.
-        assert_agy_steps_model(
-            &[user_input_step(Some(" gpt-oss-120b-medium "), None)],
-            Some("gpt-oss-120b-medium"),
-        );
-    }
-
-    #[test]
-    fn agy_shared_placeholder_across_different_thinking_suffixes_returns_unknown_thinking_level() {
-        let shared_config_json = r#"{
-            "clientModelConfigs": [
-                {"label":"Gemini 4 Argon (High)","modelId":"gemini-4-argon-high","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M417"}},
-                {"label":"Gemini 4 Argon (Medium)","modelId":"gemini-4-argon-medium","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M417"}},
-                {"label":"Gemini 4 Argon (Low)","modelId":"gemini-4-argon-low","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M417"}},
-                {"label":"Gemini 3.8 Flash (High)","modelId":"gemini-3.8-flash-high","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M318"}}
-            ],
-            "defaultOverrideModelConfig": {"modelOrAlias":{"model":"MODEL_PLACEHOLDER_M417"}}
-        }"#;
-        let config = parse_agy_model_config(shared_config_json).expect("shared config parses");
-        // Ambiguous shared placeholder must never guess effort from config order (`high`).
-        let info = resolve_agy_model_info(&config, Some("MODEL_PLACEHOLDER_M417"));
-        assert_eq!(info.model.as_deref(), Some("gemini-4-argon"));
-        assert_eq!(info.thinking_level, None);
-
-        // Default fallback through the shared placeholder also leaves `thinking_level: None`.
-        let fallback = resolve_agy_model_info(&config, None);
-        assert_eq!(fallback.model.as_deref(), Some("gemini-4-argon"));
-        assert_eq!(fallback.thinking_level, None);
-        assert!(fallback.model_is_default);
-
-        // An explicit effort-suffixed id (e.g. from `<USER_SETTINGS_CHANGE>` or `planModel`)
-        // still resolves its concrete thinking level even when the placeholder is shared.
-        let low = resolve_agy_model_info(&config, Some("gemini-4-argon-low"));
-        assert_eq!(low.model.as_deref(), Some("gemini-4-argon"));
-        assert_eq!(low.thinking_level.as_deref(), Some("low"));
-    }
-
-    #[test]
-    fn agy_user_settings_change_parses_model_selection_and_follows_step_recency() {
-        let _catalog = TestCatalogRegistry::install_defaults();
-        let change_to_argon_low = "<USER_REQUEST>\nContinue\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Gemini 3.8 Flash (High) to Gemini 4 Argon (Low). No need to comment on this change; just continue fulfilling the user's request.\n</USER_SETTINGS_CHANGE>";
-        assert_eq!(
-            parse_agy_user_settings_change_model(change_to_argon_low).as_deref(),
-            Some("gemini-4-argon-low")
-        );
-        let change_to_sonnet_high = "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Gemini 4 Argon (Low) to Claude Sonnet 5.5 (High).\n</USER_SETTINGS_CHANGE>";
-        assert_eq!(
-            parse_agy_user_settings_change_model(change_to_sonnet_high).as_deref(),
-            Some("claude-sonnet-5-5-high")
-        );
-
-        let settings_step = serde_json::json!({
-            "type": "CORTEX_STEP_TYPE_USER_INPUT",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "content": change_to_argon_low,
-        });
-        // `<USER_SETTINGS_CHANGE>` newer than the last generator step wins.
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M318"),
-                settings_step.clone(),
-            ],
-            Some("gemini-4-argon-low"),
-        );
-        // Generator step newer than `<USER_SETTINGS_CHANGE>` wins.
-        assert_agy_steps_model(
-            &[settings_step, planner_step("MODEL_PLACEHOLDER_M318")],
-            Some("MODEL_PLACEHOLDER_M318"),
-        );
-
-        // Tool-output (`GENERIC` / `MODEL` / `CORTEX_STEP_TYPE_RUN_COMMAND`) and `SYSTEM_MESSAGE`
-        // steps carrying `<USER_SETTINGS_CHANGE>` are ignored and never override `PLANNER_RESPONSE`.
-        for non_user_step in [
-            serde_json::json!({
-                "step_index": 2,
-                "type": "GENERIC",
-                "source": "MODEL",
-                "content": change_to_argon_low,
-            }),
-            serde_json::json!({
-                "step_index": 2,
-                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
-                "content": change_to_argon_low,
-            }),
-            serde_json::json!({
-                "step_index": 2,
-                "type": "SYSTEM_MESSAGE",
-                "source": "SYSTEM",
-                "content": change_to_argon_low,
-            }),
-            serde_json::json!({
-                "step_index": 2,
-                "type": "USER_INPUT",
-                "source": "SYSTEM",
-                "content": change_to_argon_low,
-            }),
-            serde_json::json!({
-                "step_index": 2,
-                "type": "USER_INPUT",
-                "source": "USER_EXPLICIT",
-                "content": format!("<SYSTEM_MESSAGE>\n{change_to_sonnet_high}\n</SYSTEM_MESSAGE>"),
-            }),
-            serde_json::json!({
-                "step_index": 2,
-                "type": "USER_INPUT",
-                "source": "USER_EXPLICIT",
-                "content": format!("<USER_REQUEST>\n{change_to_sonnet_high}\n</USER_REQUEST>"),
-            }),
-        ] {
-            assert_eq!(
-                step_user_settings_change_model(&non_user_step),
-                None,
-                "{non_user_step}"
-            );
-            assert_agy_steps_model(
-                &[
-                    planner_step("MODEL_PLACEHOLDER_M318"),
-                    non_user_step.clone(),
-                ],
-                Some("MODEL_PLACEHOLDER_M318"),
-            );
-            let tail = format!(
-                "{}\n{}\n",
-                serde_json::json!({
-                    "step_index": 1,
-                    "type": "PLANNER_RESPONSE",
-                    "source": "MODEL",
-                    "content": "ok"
-                }),
-                non_user_step
-            );
-            assert_eq!(
-                agy_transcript_tail_settings_model(&tail),
-                None,
-                "{non_user_step}"
-            );
-        }
-
-        // Truncated parentheticals (`"(Hi"`) or unclosed `<USER_SETTINGS_CHANGE>` tags return `None`.
-        for malformed in [
-            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from A to Gemini 4 Argon (Hi",
-            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from A to Gemini 4 Argon (Hi\n</USER_SETTINGS_CHANGE>",
-            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from A to (Hi.\n</USER_SETTINGS_CHANGE>",
-            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from A to Gemini 4 Argon (Unknown).\n</USER_SETTINGS_CHANGE>",
-        ] {
-            assert_eq!(
-                parse_agy_user_settings_change_model(malformed),
-                None,
-                "{malformed}"
-            );
-        }
-
-        // `resolve_agy_model_info` matches configured models by `label` (e.g. `"GPT-OSS"` -> `gpt-oss-120b`)
-        // and rejects truncated parenthetical strings.
-        let config = parse_agy_model_config(AGY_CONFIG_FIXTURE).expect("config parses");
-        let gpt_oss = resolve_agy_model_info(&config, Some("GPT-OSS"));
-        assert_eq!(gpt_oss.model.as_deref(), Some("gpt-oss-120b"));
-        assert_eq!(gpt_oss.thinking_level.as_deref(), Some("medium"));
-        let argon_label = resolve_agy_model_info(&config, Some("Gemini 4 Argon (Low)"));
-        assert_eq!(argon_label.model.as_deref(), Some("gemini-4-argon"));
-        assert_eq!(argon_label.thinking_level.as_deref(), Some("low"));
-        let truncated_info = resolve_agy_model_info(&config, Some("Gemini 4 Argon (Hi"));
-        assert!(truncated_info.model_is_default);
-        assert_eq!(truncated_info.model.as_deref(), Some("gemini-3.8-flash"));
-    }
-
-    #[test]
-    fn agy_steps_without_a_usable_model_signal_name_no_model() {
-        assert_agy_steps_model(&[], None);
-        assert_agy_steps_model(&[tool_step(), tool_step()], None);
-        // Whitespace-only and non-string values are ignored.
-        assert_agy_steps_model(&[user_input_step(Some("  "), Some(""))], None);
-        assert_agy_steps_model(
-            &[
-                serde_json::json!({ "metadata": { "generatorModel": "  " } }),
-                serde_json::json!({ "metadata": { "modelUsage": { "model": " " } } }),
-                serde_json::json!({ "metadata": { "generatorModel": 7 } }),
-                serde_json::json!({
-                    "userInput": { "userConfig": { "plannerConfig": { "planModel": 7 } } }
-                }),
-                serde_json::json!({ "userInput": { "userConfig": { "plannerConfig": {} } } }),
-            ],
-            None,
-        );
-        // A blank signal on a newer step does not hide an older one.
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M400"),
-                serde_json::json!({ "metadata": { "generatorModel": "" } }),
-                user_input_step(Some("  "), Some("")),
-            ],
-            Some("MODEL_PLACEHOLDER_M400"),
-        );
-        // No steps array at all.
-        assert_eq!(parse_agy_generator_model(r#"{"trajectory":{}}"#), None);
-        assert_eq!(parse_agy_generator_model(r#"{"status":"IDLE"}"#), None);
-        // `userInput` is read from steps only, never from the body root or the trajectory.
-        let misplaced = r#"{"userInput":{"userConfig":{"plannerConfig":{"planModel":"MODEL_PLACEHOLDER_M405"}}},"trajectory":{"userInput":{"userConfig":{"plannerConfig":{"planModel":"MODEL_PLACEHOLDER_M405"}}},"steps":[]}}"#;
-        assert_eq!(parse_agy_generator_model(misplaced), None);
-        assert_eq!(parse_agy_complete_generator_model(misplaced), None);
-    }
-
-    #[test]
-    fn agy_cut_off_bodies_ignore_the_requested_plan_model() {
-        // The string scan is for the tail-steps call; it never reads planModel.
-        let cut = r#"{"trajectory":{"steps":[{"type":"CORTEX_STEP_TYPE_USER_INPUT","userInput":{"userConfig":{"plannerConfig":{"planModel":"MODEL_PLACEHOLDER_M405"}}}},{"metadata":{"generatorMo"#;
-        assert_eq!(parse_agy_generator_model(cut), None);
-        assert_eq!(parse_agy_complete_generator_model(cut), None);
-        let cut_with_step = r#"{"trajectory":{"steps":[{"type":"CORTEX_STEP_TYPE_USER_INPUT","userInput":{"userConfig":{"plannerConfig":{"planModel":"MODEL_PLACEHOLDER_M405"}}}},{"metadata":{"generatorModel":"MODEL_PLACEHOLDER_M400"}},{"metadata":{"generatorMo"#;
-        assert_eq!(
-            parse_agy_generator_model(cut_with_step).as_deref(),
-            Some("MODEL_PLACEHOLDER_M400")
-        );
-        assert_eq!(parse_agy_complete_generator_model(cut_with_step), None);
-    }
-
-    #[test]
-    fn agy_requested_plan_model_from_a_step_resolves_as_a_placeholder_or_an_effort_suffixed_id() {
-        let config = parse_agy_model_config(AGY_PENDING_CONFIG_FIXTURE).expect("config parses");
-        for (value, model, level) in [
-            ("MODEL_PLACEHOLDER_M417", "gemini-4-argon", Some("high")),
-            ("MODEL_PLACEHOLDER_M405", "claude-sonnet-5-5", Some("high")),
-            ("claude-sonnet-5-5-high", "claude-sonnet-5-5", Some("high")),
-            ("gpt-oss-120b-medium", "gpt-oss-120b", Some("medium")),
-        ] {
-            let [body, _] = agy_step_bodies(&[user_input_step(Some(value), None)]);
-            let found = parse_agy_complete_generator_model(&body);
-            assert_eq!(found.as_deref(), Some(value));
-            let info = resolve_agy_model_info(&config, found.as_deref());
-            assert_eq!(info.model.as_deref(), Some(model), "{value}");
-            assert_eq!(info.thinking_level.as_deref(), level, "{value}");
-        }
-    }
-
-    #[test]
-    fn agy_pending_plan_model_resolves_as_a_placeholder_or_an_effort_suffixed_id() {
-        let config = parse_agy_model_config(AGY_PENDING_CONFIG_FIXTURE).expect("config parses");
-        for (value, model, level) in [
-            // Placeholders come from the model config.
-            ("MODEL_PLACEHOLDER_M417", "gemini-4-argon", Some("high")),
-            ("MODEL_PLACEHOLDER_M405", "claude-sonnet-5-5", Some("high")),
-            ("MODEL_PLACEHOLDER_M400", "claude-opus-5-5", Some("low")),
-            ("MODEL_PLACEHOLDER_M319", "gemini-3.8-flash", Some("medium")),
-            ("MODEL_PLACEHOLDER_M318", "gemini-3.8-flash", Some("high")),
-            ("MODEL_PLACEHOLDER_M320", "gemini-3.8-flash", Some("low")),
-            ("MODEL_PLACEHOLDER_M401", "claude-opus-5-5", Some("medium")),
-            ("MODEL_PLACEHOLDER_M402", "claude-opus-5-5", Some("high")),
-            ("MODEL_PLACEHOLDER_M403", "claude-sonnet-5-5", Some("low")),
-            (
-                "MODEL_PLACEHOLDER_M404",
-                "claude-sonnet-5-5",
-                Some("medium"),
-            ),
-            ("MODEL_PLACEHOLDER_M418", "gemini-4-argon", Some("medium")),
-            ("MODEL_PLACEHOLDER_M419", "gemini-4-argon", Some("low")),
-            (
-                "MODEL_OPENAI_GPT_OSS_120B_MEDIUM",
-                "gpt-oss-120b",
-                Some("medium"),
-            ),
-            // Effort-suffixed ids, in the config or not, keep their effort.
-            ("claude-sonnet-5-5-high", "claude-sonnet-5-5", Some("high")),
-            ("gemini-4-argon-medium", "gemini-4-argon", Some("medium")),
-            ("gpt-oss-120b-medium", "gpt-oss-120b", Some("medium")),
-            ("Claude-Sonnet-5-5-HIGH", "claude-sonnet-5-5", Some("high")),
-            ("claude-opus-5-5-low", "claude-opus-5-5", Some("low")),
-        ] {
-            let info = resolve_agy_model_info(&config, Some(value));
-            assert_eq!(info.model.as_deref(), Some(model), "{value}");
-            assert_eq!(info.thinking_level.as_deref(), level, "{value}");
-        }
-        // An unknown placeholder still falls back to the config default.
-        let info = resolve_agy_model_info(&config, Some("MODEL_PLACEHOLDER_M9999"));
-        assert_eq!(info.model.as_deref(), Some("gemini-3.8-flash"));
-        assert_eq!(info.thinking_level.as_deref(), Some("medium"));
-    }
-
     #[test]
     fn agy_offline_models_come_from_the_installed_catalog() {
         use std::sync::Arc;
@@ -9911,7 +8905,15 @@ inherited.workspace = true
             offline_agy_model_info().available_models,
             ["fixture-z", "fixture-3.8"]
         );
-        assert_eq!(normalize_agy_base_model_name("Fixture 3 8"), "fixture-3.8");
+        let config =
+            agy_model::parse_model_config(r#"{"clientModelConfigs":[{"modelId":"unrelated"}]}"#)
+                .unwrap();
+        assert_eq!(
+            resolve_agy_model_info(&config, Some("Fixture 3 8"))
+                .model
+                .as_deref(),
+            Some("fixture-3.8")
+        );
     }
 
     #[test]
@@ -10151,29 +9153,6 @@ inherited.workspace = true
     }
 
     #[test]
-    fn agy_default_model_fallback_is_flagged_and_a_trajectory_model_is_not() {
-        let config = parse_agy_model_config(AGY_CONFIG_FIXTURE).expect("config parses");
-        // The trajectory's own model, by placeholder or as a plain id: not a guess.
-        for found in [Some("MODEL_PLACEHOLDER_M417"), Some("Some-Model-Low")] {
-            let info = resolve_agy_model_info(&config, found);
-            assert!(info.model.is_some(), "{found:?}");
-            assert!(!info.model_is_default, "{found:?}");
-        }
-        // No trajectory model, or one the config does not know: the default stands in.
-        for found in [None, Some("MODEL_PLACEHOLDER_M000")] {
-            let info = resolve_agy_model_info(&config, found);
-            assert_eq!(info.model.as_deref(), Some("gemini-3.8-flash"), "{found:?}");
-            assert!(info.model_is_default, "{found:?}");
-        }
-        // With no default either, there is no model and nothing to flag.
-        let mut bare = config.clone();
-        bare.default_placeholder = None;
-        let info = resolve_agy_model_info(&bare, None);
-        assert_eq!(info.model, None);
-        assert!(!info.model_is_default);
-    }
-
-    #[test]
     fn agy_discovery_flags_a_session_whose_trajectory_gave_no_model() {
         // The config call succeeds and the trajectory body is unusable.
         let stub = spawn_agy_stub(AGY_CONFIG_FIXTURE, "not json");
@@ -10235,24 +9214,6 @@ inherited.workspace = true
         {"metadata":{"generatorModel":"MODEL_PLACEHOLDER_M417"}},
         {"type":"USER_INPUT"}
     ]}"#;
-
-    #[test]
-    fn agy_steps_responses_parse_under_steps_and_trajectory_steps() {
-        assert_eq!(
-            parse_agy_generator_model(AGY_STEPS_FIXTURE).as_deref(),
-            Some("MODEL_PLACEHOLDER_M417")
-        );
-        assert_eq!(
-            parse_agy_generator_model(
-                r#"{"trajectory":{"steps":[{"metadata":{"generatorModel":"MODEL_PLACEHOLDER_M420"}}]}}"#
-            )
-            .as_deref(),
-            Some("MODEL_PLACEHOLDER_M420")
-        );
-        assert!(parse_agy_generator_model(r#"{"steps":[{"metadata":{}}]}"#).is_none());
-        assert!(parse_agy_generator_model(r#"{"steps":[]}"#).is_none());
-        assert!(parse_agy_generator_model("{}").is_none());
-    }
 
     fn write_agy_transcript(dir: &Path, body: &str) -> String {
         let path = dir.join("transcript.jsonl");
@@ -10798,13 +9759,23 @@ inherited.workspace = true
 
         // The strict parser accepts a complete body and refuses a cut one.
         assert_eq!(
-            parse_agy_complete_generator_model(AGY_TRAJECTORY_FIXTURE).as_deref(),
+            agy_model::trajectory_model(
+                AGY_TRAJECTORY_FIXTURE,
+                0,
+                None,
+                false,
+                &agy_built_in_model_ids
+            )
+            .as_deref(),
             Some("MODEL_PLACEHOLDER_M417")
         );
         let cut = r#"{"trajectory":{"steps":[{"metadata":{"generatorModel":"MODEL_PLACEHOLDER_M416"}},{"metadata":{"generatorMo"#;
-        assert_eq!(parse_agy_complete_generator_model(cut), None);
         assert_eq!(
-            parse_agy_generator_model(cut).as_deref(),
+            agy_model::trajectory_model(cut, 0, None, false, &agy_built_in_model_ids),
+            None
+        );
+        assert_eq!(
+            agy_model::trajectory_model(cut, 10, None, true, &agy_built_in_model_ids).as_deref(),
             Some("MODEL_PLACEHOLDER_M416"),
             "the lenient parser still reads a cut body for the tail-steps call"
         );

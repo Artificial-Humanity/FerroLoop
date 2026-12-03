@@ -12,6 +12,7 @@ pub use fl_core::vendor_adapter::{
 
 // The launch and screen data types live in `ferrohost-contracts`. These re-exports keep the old
 // paths.
+pub use ferrohost_antigravity_model_evidence::{agy_cli_model_id, split_agy_thinking_suffix};
 pub use ferrohost_claude_terminal::{
     CLAUDE_AUTO_MODE_PROMPT, CLAUDE_AUTO_MODE_RULE, normalize_plain_model,
     plain_terminal_effort as plain_thinking_level, split_window_tag,
@@ -361,42 +362,6 @@ static AGY_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
     response_keys: "Enter",
     warn_on_miss: false,
 }];
-
-/// Split a trailing `-low`, `-medium` or `-high` off a model id. An id with no such suffix
-/// is returned whole with no thinking level.
-pub fn split_agy_thinking_suffix(model_id: &str) -> (String, Option<String>) {
-    for level in ["low", "medium", "high"] {
-        if let Some(base) = model_id.strip_suffix(&format!("-{level}"))
-            && !base.is_empty()
-        {
-            return (base.to_string(), Some(level.to_string()));
-        }
-    }
-    (model_id.to_string(), None)
-}
-
-/// The `agy --model` id for `model`.
-pub fn agy_cli_model_id(model: &str, thinking_level: Option<&str>) -> String {
-    let model = model.trim().to_ascii_lowercase();
-    if model.is_empty() {
-        return String::new();
-    }
-    let (base, existing) = split_agy_thinking_suffix(&model);
-    let base = match base.as_str() {
-        "argon" | "argon-4" | "argon-4.0" | "gemini-4.0-argon" => "gemini-4-argon",
-        other => other,
-    };
-    if base == "gpt-oss-120b" {
-        return format!("{base}-medium");
-    }
-    let explicit = thinking_level
-        .map(|level| level.trim().to_ascii_lowercase())
-        .filter(|level| matches!(level.as_str(), "low" | "medium" | "high"));
-    let effort = explicit
-        .or(existing)
-        .unwrap_or_else(|| "medium".to_string());
-    format!("{base}-{effort}")
-}
 
 /// `AGENT_PERSONA` (omitted for `codex`, which shares one `codex app-server` daemon across
 /// sessions), `MUSE_NO_AUTO_UPDATE=1` for `muse` (so the `~/.local/bin/muse` launcher never forks
