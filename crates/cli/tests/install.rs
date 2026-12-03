@@ -635,6 +635,24 @@ fn install_manifest_matches_the_code() {
         "the workspace scan did not find {}",
         fl_core::install::CONTRACTS_PACKAGE
     );
+    let claude_terminal = fl_core::install::CLAUDE_TERMINAL_PACKAGE;
+    for (from, to) in [
+        ("fl-wire", claude_terminal),
+        (claude_terminal, fl_core::install::CONTRACTS_PACKAGE),
+    ] {
+        assert!(
+            scan.package_deps
+                .iter()
+                .any(|dep| dep.from_package == from && dep.to_package == to),
+            "missing package edge {from} -> {to}"
+        );
+    }
+    let claude_problems = fl_core::install::check_claude_terminal_isolation(&scan.package_deps);
+    assert!(
+        claude_problems.is_empty(),
+        "Claude terminal leaf depends on more than the contracts:\n{}",
+        claude_problems.join("\n")
+    );
     let codex_terminal = fl_core::install::CODEX_TERMINAL_PACKAGE;
     for (from, to) in [
         (codex_terminal, fl_core::install::CONTRACTS_PACKAGE),

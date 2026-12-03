@@ -12,6 +12,10 @@ pub use fl_core::vendor_adapter::{
 
 // The launch and screen data types live in `ferrohost-contracts`. These re-exports keep the old
 // paths.
+pub use ferrohost_claude_terminal::{
+    CLAUDE_AUTO_MODE_PROMPT, CLAUDE_AUTO_MODE_RULE, normalize_plain_model,
+    plain_terminal_effort as plain_thinking_level, split_window_tag,
+};
 pub use ferrohost_contracts::argv::{
     is_plain_model_id, positional_prompt_argument as muse_prompt_argument,
 };
@@ -34,6 +38,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use ferrohost_claude_terminal::{ClaudeTerminalAdapter, ClaudeTerminalLaunch, build_terminal_args};
 use ferrohost_codex_terminal::CodexTerminalAdapter;
 use ferrohost_grok_terminal::GrokTerminalAdapter;
 use ferrohost_lemonade_terminal::LemonadeTerminalAdapter;
@@ -336,46 +341,11 @@ pub trait VendorCliAdapter: Launch + Session + Screen {
 /// The text Antigravity CLI prints when launching in an untrusted workspace directory.
 pub const AGY_PROJECT_TRUST_PROMPT: &str = "Do you trust the contents of this project?";
 
-/// The modal Claude Code prints on first launch when auto mode asks for environment setup.
-pub const CLAUDE_AUTO_MODE_PROMPT: &str = "Teach auto mode about your environment";
-
-// The Claude rule is dead data: `apply_startup_prompt_rules` in fl-hub handles Claude
-// before it reads `Screen::startup_prompt_rules`. Phase 4 of the FerroHost migration
-// (#635) removes the duplicate.
-static CLAUDE_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
-    match_text: CLAUDE_AUTO_MODE_PROMPT,
-    response_keys: "Escape",
-    warn_on_miss: false,
-}];
-
 static AGY_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
     match_text: AGY_PROJECT_TRUST_PROMPT,
     response_keys: "Enter",
     warn_on_miss: false,
 }];
-
-/// Split a trailing context-window tag (`[1m]`, `[200k]`: one to four digits, then lower-case
-/// `k` or `m`) off a model id. `None` for an id with no such tag.
-pub fn split_window_tag(id: &str) -> Option<(&str, &str)> {
-    let open = id.rfind('[')?;
-    let (base, tag) = id.split_at(open);
-    let inner = tag.strip_prefix('[')?.strip_suffix(']')?;
-    let bytes = inner.as_bytes();
-    let (&unit, digits) = bytes.split_last()?;
-    let valid = matches!(unit, b'k' | b'm')
-        && (1..=4).contains(&digits.len())
-        && digits.iter().all(u8::is_ascii_digit);
-    valid.then_some((base, tag))
-}
-
-/// A plain model id cannot be interpreted as a command-line option. It may end in ONE
-/// context-window tag (`opus[1m]`, `sonnet[1m]`: [`split_window_tag`]); no other bracket is
-/// accepted.
-pub fn normalize_plain_model(requested: Option<&str>) -> Option<String> {
-    let id = requested?.trim();
-    let base = split_window_tag(id).map_or(id, |(base, _)| base);
-    is_plain_model_id(base).then(|| id.to_string())
-}
 
 /// Split a trailing `-low`, `-medium` or `-high` off a model id. An id with no such suffix
 /// is returned whole with no thinking level.
@@ -411,13 +381,6 @@ pub fn agy_cli_model_id(model: &str, thinking_level: Option<&str>) -> String {
         .or(existing)
         .unwrap_or_else(|| "medium".to_string());
     format!("{base}-{effort}")
-}
-
-/// `level` trimmed, when it is a plain token ([`is_plain_model_id`]) that is safe as one argv
-/// element or one config value. Empty and non-plain values (quotes, spaces, `;`, newlines) are
-/// dropped, never escaped.
-pub fn plain_thinking_level(level: Option<&str>) -> Option<&str> {
-    level.map(str::trim).filter(|l| is_plain_model_id(l))
 }
 
 /// `AGENT_PERSONA` (omitted for `codex`, which shares one `codex app-server` daemon across
@@ -500,36 +463,7 @@ pub fn resolve_vendor_bin(
 // 7 Built-in Vendor CLI Adapters
 // ---------------------------------------------------------------------------
 
-fn claude_display_name_for_persona(persona: &str) -> Option<String> {
-    let trimmed = persona.trim();
-    if trimmed.is_empty() || !is_plain_model_id(trimmed) {
-        return None;
-    }
-    let mut chars = trimmed.chars();
-    let first = chars.next()?;
-    let mut out = String::with_capacity(trimmed.len());
-    out.push(first.to_ascii_uppercase());
-    out.push_str(chars.as_str());
-    Some(out)
-}
-
-fn normalize_claude_resume_effort(level: Option<&str>) -> Result<Option<String>, String> {
-    let Some(raw) = level.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if raw.len() > 32 || !is_plain_model_id(raw) {
-        return Err(format!(
-            "thinking_effort `{raw}` is not a valid plain token"
-        ));
-    }
-    let lower = raw.to_ascii_lowercase();
-    if ["low", "medium", "high", "xhigh", "max"].contains(&lower.as_str()) {
-        Ok(Some(lower))
-    } else {
-        Ok(Some(raw.to_string()))
-    }
-}
-
+/// Claude's native terminal capability with Wire-owned registration and session operations.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClaudeCliAdapter;
 
@@ -594,19 +528,17 @@ impl ClaudeRegistrationBinding {
 
 impl Adapter for ClaudeCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "claude"
+        ClaudeTerminalAdapter.vendor_id()
     }
 }
 
 impl Launch for ClaudeCliAdapter {
     fn default_binary(&self) -> &str {
-        "claude"
+        ClaudeTerminalAdapter.default_binary()
     }
 
-    /// Any plain token is passed through (`--effort` / reasoning effort); it applies with or
-    /// without `--model`.
-    fn check_thinking_level(&self, _model: Option<&str>, _level: &str) -> Result<(), String> {
-        Ok(())
+    fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {
+        ClaudeTerminalAdapter.check_thinking_level(model, level)
     }
 }
 
@@ -637,19 +569,19 @@ impl VendorCliAdapter for ClaudeCliAdapter {
     }
 
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_CLAUDE_BIN")
+        ClaudeTerminalAdapter.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        normalize_plain_model(requested)
+        ClaudeTerminalAdapter.normalize_model(requested)
     }
 
     fn supports_remote_control(&self) -> bool {
-        true
+        ClaudeTerminalAdapter.supports_remote_control()
     }
 
     fn remote_control_args(&self, _persona: &str) -> Vec<String> {
-        vec!["--remote-control".to_string()]
+        ClaudeTerminalAdapter.remote_control_args()
     }
 
     fn build_launch_spec_with_options(
@@ -682,32 +614,19 @@ impl VendorCliAdapter for ClaudeCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        // Place `--remote-control` before `--permission-mode <mode>` so `--remote-control [name]`
-        // (which accepts an optional name in Commander.js) is always followed by a `--` flag
-        // and never consumes the trailing positional `<prompt>` when `model` and
-        // `thinking_level` are both `None`.
-        let perms = self.launch_permission_args(&options)?;
+        let permissions = self.launch_permission_args(&options)?;
         let mut argv = vec![self.resolve_binary(home)];
-        if options.remote_control {
-            argv.extend(self.remote_control_args(persona));
-        }
-        argv.extend(perms);
-        if let Some(raw_sid) = vendor_session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let sid =
-                fl_core::vendor_adapter::validate_claude_session_id(raw_sid, "prepare_launch")
-                    .map_err(|e| e.to_string())?;
-            argv.extend(["--session-id".to_string(), sid.to_string()]);
-            if let Some(display_name) = claude_display_name_for_persona(persona) {
-                argv.extend(["--name".to_string(), display_name]);
-            }
-        }
-        if let Some(m) = self.normalize_model(model) {
-            argv.extend(["--model".to_string(), m]);
-        }
-        if let Some(level) = plain_thinking_level(thinking_level) {
-            argv.extend(["--effort".to_string(), level.to_string()]);
-        }
-        argv.push(muse_prompt_argument(prompt));
+        argv.extend(build_terminal_args(
+            options.remote_control,
+            &permissions,
+            model,
+            thinking_level,
+            ClaudeTerminalLaunch::New {
+                session_id: vendor_session_id,
+                persona,
+                prompt,
+            },
+        )?);
         Ok(LaunchSpec {
             env: launch_env_for_vendor(self.vendor_id(), persona, home),
             argv,
@@ -723,38 +642,19 @@ impl VendorCliAdapter for ClaudeCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let session_id = fl_core::vendor_adapter::validate_claude_session_id(
-            vendor_session_id,
-            "prepare_resume",
-        )
-        .map_err(|e| e.to_string())?;
-        let normalized_model = match model.map(str::trim).filter(|s| !s.is_empty()) {
-            None => None,
-            Some(raw) => Some(normalize_plain_model(Some(raw)).ok_or_else(|| {
-                format!(
-                    "model `{raw}` is not a valid plain Claude model ID \
-                     (expected plain model ID with optional [1m] or [200k] window tag)"
-                )
-            })?),
-        };
-        let normalized_effort = normalize_claude_resume_effort(thinking_level)?;
-
+        let permissions = self.launch_permission_args(&options)?;
+        let args = build_terminal_args(
+            options.remote_control,
+            &permissions,
+            model,
+            thinking_level,
+            ClaudeTerminalLaunch::Resume {
+                session_id: vendor_session_id,
+                persona,
+            },
+        )?;
         let mut argv = vec![self.resolve_binary(home)];
-        if options.remote_control {
-            argv.extend(self.remote_control_args(persona));
-        }
-        argv.extend(perms);
-        argv.extend(["--resume".to_string(), session_id.to_string()]);
-        if let Some(display_name) = claude_display_name_for_persona(persona) {
-            argv.extend(["--name".to_string(), display_name]);
-        }
-        if let Some(m) = normalized_model {
-            argv.extend(["--model".to_string(), m]);
-        }
-        if let Some(effort) = normalized_effort {
-            argv.extend(["--effort".to_string(), effort]);
-        }
+        argv.extend(args);
         Ok(LaunchSpec {
             env: launch_env_for_vendor(self.vendor_id(), persona, home),
             argv,
@@ -788,7 +688,7 @@ impl Session for ClaudeCliAdapter {
 
 impl Screen for ClaudeCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
-        &CLAUDE_STARTUP_RULES
+        ClaudeTerminalAdapter.startup_prompt_rules()
     }
 }
 

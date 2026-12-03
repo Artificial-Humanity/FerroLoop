@@ -6351,9 +6351,6 @@ fn poll_startup_prompt(
     false
 }
 
-/// The modal Claude Code prints on first launch when auto mode asks for environment setup.
-const CLAUDE_AUTO_MODE_PROMPT: &str = "Teach auto mode about your environment";
-
 fn dismiss_claude_auto_mode_prompt(runtime: &dyn SessionRuntime, target: &str) {
     poll_claude_auto_mode_prompt(
         runtime.settle_delay(),
@@ -6366,18 +6363,15 @@ fn dismiss_claude_auto_mode_prompt(runtime: &dyn SessionRuntime, target: &str) {
 
 fn poll_claude_auto_mode_prompt(
     delay: Duration,
-    mut capture: impl FnMut() -> String,
-    mut send_keys: impl FnMut(&str),
+    capture: impl FnMut() -> String,
+    send_keys: impl FnMut(&str),
 ) {
-    for attempt in 0..STARTUP_PROMPT_CAPTURES {
-        if capture().contains(CLAUDE_AUTO_MODE_PROMPT) {
-            send_keys("Escape");
-            return;
-        }
-        if attempt + 1 < STARTUP_PROMPT_CAPTURES && !delay.is_zero() {
-            std::thread::sleep(delay);
-        }
-    }
+    poll_startup_prompt(
+        &fl_wire::vendor_adapter::CLAUDE_AUTO_MODE_RULE,
+        delay,
+        capture,
+        send_keys,
+    );
 }
 
 fn apply_startup_prompt_rules(runtime: &dyn SessionRuntime, vendor: &str, target: &str) {

@@ -460,6 +460,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-claude-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
 name = "ferrohost-codex-terminal"
 version = "0.1.0"
 dependencies = [
@@ -790,6 +797,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ferrohost-claude-terminal",
  "ferrohost-codex-terminal",
  "ferrohost-contracts",
  "ferrohost-grok-terminal",

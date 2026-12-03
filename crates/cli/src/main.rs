@@ -1716,6 +1716,76 @@ fn run(cli: Cli) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn composed_claude_terminal_preserves_bound_launch_and_resume() {
+        use fl_wire::vendor_adapter::{HostVendorAdapterRegistry, VendorLaunchOptions};
+
+        for registry in [
+            composed_terminal_adapters(),
+            HostVendorAdapterRegistry::default(),
+        ] {
+            let claude = registry.lookup("claude").unwrap();
+            let options = VendorLaunchOptions {
+                permission_args: Some(vec!["--add-dir".into(), "a directory".into()]),
+                ..VendorLaunchOptions::default()
+            };
+            let launch = claude
+                .build_launch_spec_with_session_options(
+                    "ada",
+                    Some(" fixture-session "),
+                    Some(" opus[1m] "),
+                    Some(" XHigh "),
+                    "--fixture prompt",
+                    None,
+                    options.clone(),
+                )
+                .unwrap();
+            let resume = claude
+                .build_resume_spec_with_options(
+                    "ada",
+                    " fixture-session ",
+                    Some(" opus[1m] "),
+                    Some(" XHigh "),
+                    None,
+                    options,
+                )
+                .unwrap();
+            assert_eq!(
+                &launch.argv[1..],
+                [
+                    "--remote-control",
+                    "--add-dir",
+                    "a directory",
+                    "--session-id",
+                    "fixture-session",
+                    "--name",
+                    "Ada",
+                    "--model",
+                    "opus[1m]",
+                    "--effort",
+                    "XHigh",
+                    "Prompt: --fixture prompt",
+                ],
+            );
+            assert_eq!(
+                &resume.argv[1..],
+                [
+                    "--remote-control",
+                    "--add-dir",
+                    "a directory",
+                    "--resume",
+                    "fixture-session",
+                    "--name",
+                    "Ada",
+                    "--model",
+                    "opus[1m]",
+                    "--effort",
+                    "xhigh",
+                ],
+            );
+        }
+    }
+
+    #[test]
     fn composed_codex_terminal_keeps_wire_launch_and_admission_behavior() {
         use fl_core::At;
         use fl_core::permissions::{AutoApproval, Posture};

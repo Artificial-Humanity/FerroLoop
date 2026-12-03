@@ -23,6 +23,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_host_proto",
     "fl_vendor_adapters",
     "ferrohost_adapter_antigravity",
+    CLAUDE_TERMINAL_COMPONENT,
     CODEX_TERMINAL_COMPONENT,
     "ferrohost_adapter_grok",
     GROK_TERMINAL_COMPONENT,
@@ -48,6 +49,11 @@ pub const CONTRACTS_COMPONENT: &str = "ferrohost_contracts";
 
 /// Workspace Cargo package name of the FerroHost vendor adapter contracts crate.
 pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
+
+const CLAUDE_TERMINAL_COMPONENT: &str = "ferrohost_claude_terminal";
+
+/// Workspace Cargo package name of the shared Claude terminal leaf.
+pub const CLAUDE_TERMINAL_PACKAGE: &str = "ferrohost-claude-terminal";
 
 const CODEX_TERMINAL_COMPONENT: &str = "ferrohost_codex_terminal";
 
@@ -205,6 +211,11 @@ pub fn check_contracts_isolation(package_deps: &[PackageDep]) -> Vec<String> {
     problems.sort();
     problems.dedup();
     problems
+}
+
+/// Verify that the Claude terminal leaf has no Cargo dependencies beyond the adapter contracts.
+pub fn check_claude_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    check_terminal_isolation(package_deps, CLAUDE_TERMINAL_PACKAGE)
 }
 
 /// Verify that the Codex terminal leaf has no Cargo dependencies beyond the adapter contracts.
@@ -402,7 +413,8 @@ impl<'a> ArchitectureCheck<'a> {
         for edge in self.model.edges.iter().filter(|edge| {
             matches!(
                 edge.from.as_str(),
-                CODEX_TERMINAL_COMPONENT
+                CLAUDE_TERMINAL_COMPONENT
+                    | CODEX_TERMINAL_COMPONENT
                     | GROK_TERMINAL_COMPONENT
                     | LEMONADE_TERMINAL_COMPONENT
                     | MUSE_TERMINAL_COMPONENT
@@ -706,6 +718,44 @@ mod tests {
                 "package `fl-wire` must not depend on `{catalog}` (found path `fl-wire -> {package} -> {catalog}`)"
             )));
         }
+    }
+
+    #[test]
+    fn claude_terminal_only_depends_on_contracts() {
+        let dependency = |to: &str| PackageDep {
+            from_package: CLAUDE_TERMINAL_PACKAGE.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let manifest = default_manifest();
+        let mut model = good_model();
+        model.edges.extend([
+            edge("fl_wire", CLAUDE_TERMINAL_COMPONENT),
+            edge(CLAUDE_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .is_empty()
+        );
+        assert!(check_claude_terminal_isolation(&[dependency(CONTRACTS_PACKAGE)]).is_empty());
+
+        model.edges.push(edge(CLAUDE_TERMINAL_COMPONENT, "fl_core"));
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .iter()
+                .any(|problem| {
+                    problem == "component `ferrohost_claude_terminal` must not depend on `fl_core`"
+                })
+        );
+        assert_eq!(
+            check_claude_terminal_isolation(&[
+                dependency(CONTRACTS_PACKAGE),
+                dependency("fl-core")
+            ]),
+            ["package `ferrohost-claude-terminal` must not depend on `fl-core` (in `Cargo.toml`)"],
+        );
     }
 
     #[test]
