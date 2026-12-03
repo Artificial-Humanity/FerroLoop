@@ -5274,6 +5274,7 @@ fn scan_workspace_for_arch_inner(
                     | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
                     | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                     | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
                     | fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE
                     | fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
             );
@@ -5325,6 +5326,7 @@ fn scan_workspace_for_arch_inner(
                             | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
                             | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                             | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
+                            | fl_core::install::CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
                             | fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
                     )
                 {
@@ -6667,11 +6669,10 @@ mod tests {
     }
 
     #[test]
-    fn codex_transcript_evidence_is_serde_json_only_and_hub_only() {
-        assert_hub_only_evidence_leaf(
-            fl_core::install::CODEX_TRANSCRIPT_EVIDENCE_PACKAGE,
-            &["serde_json"],
-        );
+    fn codex_transcript_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::CODEX_TRANSCRIPT_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
     }
 
     #[test]
@@ -7003,6 +7004,7 @@ not json
 {"type":"response_item","payload":{"type":"function_call_output","output":"function result"}}
 {"type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"thinking","text":"discard thinking"},{"type":"tool_use","name":"discard call"},{"type":"tool_result","content":[{"type":"text","text":"nested result"}]},"tail"]}}
 {"type":"response_item","payload":{"type":"custom_tool_call_output","output":{}}}
+{"type":"response_item","role":"user","content":"ignore tool output without output","payload":{"type":"function_call_output"}}
 {"type":"response_item","payload":{"type":"message","role":"developer","content":"instruction"}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /project"}]}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":"<user_shell_command>output</user_shell_command>"}}

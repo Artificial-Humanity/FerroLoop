@@ -11,6 +11,7 @@ use ferrohost_antigravity_route_evidence as antigravity_route;
 use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_claude_route_evidence::project_transcript_candidates;
 use ferrohost_codex_route_evidence::{self as codex_route, DirectRouteBinding};
+use ferrohost_codex_transcript_evidence::{IdentityInput, ResponseItem, is_tool_output_kind};
 use ferrohost_contracts::RouteEnvelope;
 use ferrohost_grok_route_evidence as grok_route;
 use ferrohost_muse_route_evidence as muse_route;
@@ -5207,30 +5208,11 @@ fn tool_call_argument_text(val: &serde_json::Value) -> String {
     parts.join("\n")
 }
 
-fn response_item_tool_input_text(val: &serde_json::Value) -> String {
-    let mut parts = Vec::new();
-    if let Some(payload) = val.get("payload") {
-        for key in ["input", "arguments", "args", "command"] {
-            if let Some(arg) = payload.get(key) {
-                push_json_text(&mut parts, arg);
-            }
-        }
-    }
-    parts.join("\n")
-}
-
 fn is_tool_output_type(kind: Option<&str>) -> bool {
-    matches!(
-        kind,
-        Some(
-            "tool_result"
-                | "TOOL_RESULT"
-                | "custom_tool_call_output"
-                | "function_call_output"
-                | "GENERIC"
-                | "generic"
-        )
-    )
+    kind.is_some_and(|kind| {
+        matches!(kind, "tool_result" | "TOOL_RESULT" | "GENERIC" | "generic")
+            || is_tool_output_kind(kind)
+    })
 }
 
 /// Retain the bounded scan's rejection reason without reading the source a second time.
@@ -5371,9 +5353,7 @@ fn scan_text_for_persona(text: &str, max_lines: usize) -> Option<String> {
         if line.trim().is_empty() {
             continue;
         }
-        let candidate_text: String = if let Ok(val) =
-            serde_json::from_str::<serde_json::Value>(line)
-        {
+        let candidate_text = if let Ok(val) = serde_json::from_str::<Value>(line) {
             if val.get("isMeta").and_then(|v| v.as_bool()) == Some(true)
                 || val.get("isSidechain").and_then(|v| v.as_bool()) == Some(true)
                 || val.get("synthetic_reason").is_some()
@@ -5381,10 +5361,12 @@ fn scan_text_for_persona(text: &str, max_lines: usize) -> Option<String> {
                 continue;
             }
             let t = val.get("type").and_then(|v| v.as_str());
-            let pt = val.pointer("/payload/type").and_then(|v| v.as_str());
+            let response_item = ResponseItem::from_row(&val);
             // Tool output includes repository source and test fixtures that name
             // other personas. Reject the whole row before reading even identity fields.
-            if is_tool_output_type(t) || (t == Some("response_item") && is_tool_output_type(pt)) {
+            if is_tool_output_type(t)
+                || is_tool_output_type(response_item.as_ref().and_then(ResponseItem::kind))
+            {
                 continue;
             }
             for field in ["agentName", "customTitle", "persona"] {
@@ -5394,31 +5376,34 @@ fn scan_text_for_persona(text: &str, max_lines: usize) -> Option<String> {
                     latest_field = Some(norm);
                 }
             }
-            if t == Some("response_item") {
-                if matches!(pt, Some("custom_tool_call" | "function_call")) {
-                    let args = response_item_tool_input_text(&val);
-                    if args.is_empty() {
-                        continue;
+            if let Some(item) = response_item {
+                match item.identity_input() {
+                    Some(IdentityInput::ToolInput(fields)) => {
+                        let mut parts = Vec::new();
+                        for field in fields.into_iter().flatten() {
+                            push_json_text(&mut parts, field);
+                        }
+                        if parts.is_empty() {
+                            continue;
+                        }
+                        parts.join("\n")
                     }
-                    args
-                } else if pt == Some("message")
-                    && val.pointer("/payload/role").and_then(|v| v.as_str()) == Some("user")
-                    && let Some(c) = val
-                        .pointer("/payload/content")
-                        .and_then(extract_text_from_json_content)
-                {
-                    let trimmed_c = c.trim_start();
-                    if trimmed_c.starts_with("# AGENTS.md instructions for ")
-                        || trimmed_c.starts_with("<environment_context>")
-                        || trimmed_c.starts_with("<INSTRUCTIONS>")
-                        || trimmed_c.starts_with("<permissions instructions>")
-                        || trimmed_c.starts_with("<user_shell_command>")
-                    {
-                        continue;
+                    Some(IdentityInput::UserMessage(content)) => {
+                        let Some(c) = extract_text_from_json_content(content) else {
+                            continue;
+                        };
+                        let trimmed_c = c.trim_start();
+                        if trimmed_c.starts_with("# AGENTS.md instructions for ")
+                            || trimmed_c.starts_with("<environment_context>")
+                            || trimmed_c.starts_with("<INSTRUCTIONS>")
+                            || trimmed_c.starts_with("<permissions instructions>")
+                            || trimmed_c.starts_with("<user_shell_command>")
+                        {
+                            continue;
+                        }
+                        c
                     }
-                    c
-                } else {
-                    continue;
+                    None => continue,
                 }
             } else if matches!(
                 t,
@@ -7377,6 +7362,128 @@ mod tests {
                 assert_eq!(scan_text_for_persona(&wrapped.to_string(), 50), None);
             }
         }
+    }
+
+    #[test]
+    fn scan_preserves_codex_rollout_identity_evidence_order_and_trust() {
+        use serde_json::json;
+
+        let named = |content: &str| json!({"type": "user", "content": content});
+        let response = |payload: Value| json!({"type": "response_item", "payload": payload});
+        let scan = |rows: &[Value], limit| {
+            let text = rows.iter().map(Value::to_string).collect::<Vec<_>>();
+            scan_text_for_persona(&text.join("\n"), limit)
+        };
+
+        for kind in ["custom_tool_call", "function_call"] {
+            let keys = ["input", "arguments", "args", "command"];
+            let names = ["Fiona", "Feira", "Kayla", "Jarvis"];
+            for (position, name) in names.into_iter().enumerate() {
+                let expected = name.to_ascii_lowercase();
+                let mut payload = json!({"type": kind});
+                for (key, candidate) in keys.into_iter().zip(names).skip(position) {
+                    payload[key] =
+                        json!([false, {"nested": [null, format!("fl wire register {candidate}")]}]);
+                }
+                assert_eq!(
+                    scan(&[response(payload.clone())], 50).as_deref(),
+                    Some(expected.as_str()),
+                    "{kind} registration from {}",
+                    keys[position]
+                );
+                if position > 0 {
+                    for key in &keys[..position] {
+                        payload[*key] = json!([false, {"nested": [null, "pwd"]}]);
+                    }
+                    assert_eq!(
+                        scan(&[response(payload)], 50).as_deref(),
+                        Some(expected.as_str()),
+                        "{kind} registration from {} after non-registration fields",
+                        keys[position]
+                    );
+                }
+            }
+        }
+
+        let first = response(json!({
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "You are Fiona"}]
+        }));
+        for preamble in [
+            "# AGENTS.md instructions for fixture",
+            "<environment_context>",
+            "<INSTRUCTIONS>",
+            "<permissions instructions>",
+            "<user_shell_command>",
+        ] {
+            let row = response(json!({
+                "type": "message", "role": "user", "content": format!(" {preamble}\nfl wire register Kayla")
+            }));
+            assert_eq!(scan(&[first.clone(), row], 50).as_deref(), Some("fiona"));
+        }
+
+        for kind in [
+            "custom_tool_call_output",
+            "function_call_output",
+            "tool_result",
+            "TOOL_RESULT",
+            "GENERIC",
+            "generic",
+        ] {
+            let top =
+                json!({"type": kind, "agentName": "Kayla", "content": "fl wire register Kayla"});
+            let nested = json!({
+                "type": "response_item", "persona": "Kayla", "content": "fl wire register Kayla",
+                "payload": {"type": kind, "input": "fl wire register Kayla"}
+            });
+            assert_eq!(
+                scan(&[first.clone(), top, nested], 50).as_deref(),
+                Some("fiona")
+            );
+        }
+
+        for payload in [
+            json!(null),
+            json!(true),
+            json!({"type": 42, "role": "user", "content": "fl wire register Kayla"}),
+            json!({"type": "message", "role": "User", "content": "fl wire register Kayla"}),
+            json!({"type": "message", "role": true, "content": "fl wire register Kayla"}),
+            json!({"type": "message", "role": "user", "content": [null, 7]}),
+            json!({"type": "function_call", "input": [false, {"nested": null}], "function": {"arguments": "fl wire register Kayla"}}),
+        ] {
+            let mut row = response(payload);
+            row["content"] = json!("fl wire register Kayla");
+            assert_eq!(scan(&[first.clone(), row], 50).as_deref(), Some("fiona"));
+        }
+
+        let valid = response(json!({"type": "function_call", "command": "fl wire register Feira"}));
+        let ignored = json!({"type": "response_item", "agentName": "Jarvis"});
+        let synthetic =
+            json!({"type": "response_item", "synthetic_reason": null, "persona": "Kayla"});
+        assert_eq!(
+            scan(&[first.clone(), valid.clone()], 1).as_deref(),
+            Some("fiona")
+        );
+        assert_eq!(
+            scan(&[first.clone(), valid.clone()], 2).as_deref(),
+            Some("feira")
+        );
+        assert_eq!(
+            scan(&[first.clone(), valid, ignored, synthetic], 50).as_deref(),
+            Some("jarvis")
+        );
+
+        let generic = json!({"type": ["response_item"], "content": "fl wire register Kayla"});
+        let non_envelope = json!({
+            "content": "fl wire register Feira", "payload": {"type": "function_call_output"}
+        });
+        assert_eq!(
+            scan(&[first.clone(), generic], 50).as_deref(),
+            Some("kayla")
+        );
+        assert_eq!(
+            scan(&[first, non_envelope, named("You are Jarvis")], 50).as_deref(),
+            Some("feira")
+        );
     }
 
     #[test]
