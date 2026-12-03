@@ -51,6 +51,7 @@ use ferrohost_codex_model_evidence::{
     context_window_for_model as codex_context_window_for_model,
     listed_model_slugs as codex_listed_models, rollout_settings as codex_rollout_settings,
 };
+use ferrohost_codex_transcript_evidence::{RolloutRecord, rollout_record};
 use ferrohost_codex_usage_evidence::{normalize_codex_plan, quota_records};
 use ferrohost_grok_model_evidence as grok_model_evidence;
 use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
@@ -4067,29 +4068,19 @@ fn handle_codex_rollout_line(
     created_at: Option<String>,
     turns: &mut Vec<TranscriptTurn>,
 ) -> bool {
-    let Some(top_type) = val.get("type").and_then(Value::as_str) else {
+    let Some(record) = rollout_record(val) else {
         return false;
     };
-    if matches!(top_type, "session_meta" | "turn_context" | "event_msg") {
-        return true;
-    }
-    if top_type != "response_item" {
-        return false;
-    }
-    let Some(payload) = val.get("payload") else {
-        return true;
-    };
-    let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
-    match ptype {
-        "message" => {
-            let raw_role = payload
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("assistant");
+    match record {
+        RolloutRecord::Ignored => {}
+        RolloutRecord::Message {
+            role: raw_role,
+            content,
+        } => {
             let mut content_parts = Vec::new();
             let mut thinking_parts = Vec::new();
             let mut tool_calls = Vec::new();
-            if let Some(c) = payload.get("content") {
+            if let Some(c) = content {
                 extract_content_and_tools(
                     c,
                     &mut content_parts,
@@ -4149,23 +4140,8 @@ fn handle_codex_rollout_line(
                 tool_calls,
                 created_at,
             });
-            true
         }
-        "reasoning" => {
-            let mut thinking_parts = Vec::new();
-            if let Some(summary_arr) = payload.get("summary").and_then(Value::as_array) {
-                for item in summary_arr {
-                    if let Some(s) = item.as_str() {
-                        if !s.trim().is_empty() {
-                            thinking_parts.push(s.to_string());
-                        }
-                    } else if let Some(t) = item.get("text").and_then(Value::as_str)
-                        && !t.trim().is_empty()
-                    {
-                        thinking_parts.push(t.to_string());
-                    }
-                }
-            }
+        RolloutRecord::Reasoning(thinking_parts) => {
             if !thinking_parts.is_empty() {
                 let index = turns.len();
                 turns.push(TranscriptTurn {
@@ -4177,41 +4153,29 @@ fn handle_codex_rollout_line(
                     created_at,
                 });
             }
-            true
         }
-        "custom_tool_call" | "function_call" => {
-            if let Some(tc) = parse_tool_call_item(payload) {
-                if let Some(prev) = turns.last_mut()
-                    && prev.role == "assistant"
-                    && prev.tool_calls.is_empty()
-                {
-                    prev.tool_calls.push(tc);
-                } else {
-                    let index = turns.len();
-                    turns.push(TranscriptTurn {
-                        index,
-                        role: "assistant".to_string(),
-                        content: String::new(),
-                        thinking: None,
-                        tool_calls: vec![tc],
-                        created_at,
-                    });
-                }
+        RolloutRecord::ToolCall { name, arguments } => {
+            let call = transcript_tool_call(name, arguments);
+            if let Some(prev) = turns.last_mut()
+                && prev.role == "assistant"
+                && prev.tool_calls.is_empty()
+            {
+                prev.tool_calls.push(call);
+            } else {
+                let index = turns.len();
+                turns.push(TranscriptTurn {
+                    index,
+                    role: "assistant".to_string(),
+                    content: String::new(),
+                    thinking: None,
+                    tool_calls: vec![call],
+                    created_at,
+                });
             }
-            true
         }
-        "custom_tool_call_output" | "function_call_output" => {
+        RolloutRecord::ToolOutput(output) => {
             let mut content_parts = Vec::new();
-            let mut thinking_parts = Vec::new();
-            let mut tool_calls = Vec::new();
-            if let Some(out) = payload.get("output") {
-                extract_content_and_tools(
-                    out,
-                    &mut content_parts,
-                    &mut thinking_parts,
-                    &mut tool_calls,
-                );
-            }
+            extract_content_and_tools(output, &mut content_parts, &mut Vec::new(), &mut Vec::new());
             let content = content_parts.join("\n");
             if !content.is_empty() {
                 let index = turns.len();
@@ -4224,10 +4188,9 @@ fn handle_codex_rollout_line(
                     created_at,
                 });
             }
-            true
         }
-        _ => true,
     }
+    true
 }
 
 /// Return `true` when the latest turn in `turns` indicates the agent session is actively working
@@ -4956,20 +4919,27 @@ fn parse_tool_call_item(v: &Value) -> Option<TranscriptToolCall> {
         .get("name")
         .or_else(|| obj.get("tool_name"))
         .or_else(|| v.pointer("/function/name"))
-        .and_then(Value::as_str)?
-        .to_string();
-    let raw_args = obj
+        .and_then(Value::as_str)?;
+    let arguments = obj
         .get("arguments")
         .or_else(|| obj.get("input"))
         .or_else(|| obj.get("args"))
-        .or_else(|| v.pointer("/function/arguments"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let arguments = match raw_args {
-        Value::String(ref s) => serde_json::from_str::<Value>(s).unwrap_or(raw_args),
-        other => other,
+        .or_else(|| v.pointer("/function/arguments"));
+    Some(transcript_tool_call(name, arguments))
+}
+
+fn transcript_tool_call(name: &str, arguments: Option<&Value>) -> TranscriptToolCall {
+    let arguments = match arguments {
+        Some(Value::String(json)) => {
+            serde_json::from_str(json).unwrap_or_else(|_| Value::String(json.clone()))
+        }
+        Some(value) => value.clone(),
+        None => Value::Null,
     };
-    Some(TranscriptToolCall { name, arguments })
+    TranscriptToolCall {
+        name: name.to_string(),
+        arguments,
+    }
 }
 
 fn format_unix_micros_iso8601(micros: i64) -> Option<String> {
@@ -6731,6 +6701,14 @@ mod tests {
     }
 
     #[test]
+    fn codex_transcript_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::CODEX_TRANSCRIPT_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
     fn codex_usage_evidence_is_serde_json_only_and_hub_only() {
         assert_hub_only_evidence_leaf(
             fl_core::install::CODEX_USAGE_EVIDENCE_PACKAGE,
@@ -7028,6 +7006,67 @@ inherited.workspace = true
         }
         fs::write(&workspace_manifest, &allowed).unwrap();
         assert_eq!(forbidden(&model), expected_components);
+    }
+
+    #[test]
+    fn codex_rollout_records_preserve_ordered_turns_and_generic_fallback() {
+        let jsonl = r##"
+not json
+[]
+{"role":"user","content":"generic missing type"}
+{"type":42,"role":"user","content":"generic nonstring type"}
+{"type":"other","role":"user","content":"generic unknown type"}
+{"type":"session_meta","role":"user","content":"ignore metadata"}
+{"type":"turn_context","role":"user","content":"ignore context"}
+{"type":"event_msg","role":"user","content":"ignore event"}
+{"type":"response_item","role":"user","content":"ignore missing payload"}
+{"type":"response_item","payload":false,"role":"user","content":"ignore malformed payload"}
+{"type":"response_item","payload":{"type":"future"},"role":"user","content":"ignore unknown payload type"}
+{"type":"response_item","payload":{"type":"message"}}
+{"type":"response_item","payload":{"type":"reasoning","summary":["   ",{"text":false},25]}}
+{"type":"response_item","payload":{"type":"reasoning","summary":[" first ",{"text":"second"},{"text":"  "},null,"third"]}}
+{"type":"response_item","timestamp":"message-time","payload":{"type":"message","role":42,"content":[{"type":"output_text","text":"answer"}]}}
+{"type":"response_item","timestamp":"attached-time","payload":{"type":"function_call","name":"primary","tool_name":"shadowed","arguments":"{\"answer\":42}","input":false}}
+{"type":"response_item","timestamp":"standalone-time","payload":{"type":"custom_tool_call","tool_name":"custom","input":"raw input","args":false}}
+{"type":"response_item","payload":{"type":"function_call","function":{"name":"nested","arguments":"[1,2]"}}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"args","args":{"x":1}}}
+{"type":"response_item","payload":{"type":"function_call","name":"null-wins","arguments":null,"input":{"shadowed":true}}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":null,"tool_name":"suppressed"}}
+{"type":"response_item","payload":{"type":"function_call","name":"defaults"}}
+{"type":"response_item","payload":{"type":"function_call_output","output":"function result"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"thinking","text":"discard thinking"},{"type":"tool_use","name":"discard call"},{"type":"tool_result","content":[{"type":"text","text":"nested result"}]},"tail"]}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","output":{}}}
+{"type":"response_item","payload":{"type":"message","role":"developer","content":"instruction"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /project"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"<user_shell_command>output</user_shell_command>"}}
+{"type":"response_item","created_at":"reasoning-time","timestamp":"shadowed-time","payload":{"type":"reasoning","summary":[{"text":"follow-up"}]}}
+{"type":"response_item","timestamp":"answer-time","payload":{"type":"message","role":"assistant","content":"merged"}}
+{"type":"response_item","payload":{"type":"reasoning","summary":[{"text":"standalone"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"thinking","thinking":"explicit"},{"type":"output_text","text":"separate"}]}}
+"##;
+        let turns = parse_jsonl_transcript(jsonl);
+        assert_eq!(
+            serde_json::to_value(turns).unwrap(),
+            serde_json::json!([
+                {"index":0,"role":"user","content":"generic missing type","tool_calls":[]},
+                {"index":1,"role":"user","content":"generic nonstring type","tool_calls":[]},
+                {"index":2,"role":"user","content":"generic unknown type","tool_calls":[]},
+                {"index":3,"role":"assistant","content":"answer","thinking":" first \nsecond\nthird","tool_calls":[{"name":"primary","arguments":{"answer":42}}],"created_at":"message-time"},
+                {"index":4,"role":"assistant","content":"","tool_calls":[{"name":"custom","arguments":"raw input"}],"created_at":"standalone-time"},
+                {"index":5,"role":"assistant","content":"","tool_calls":[{"name":"nested","arguments":[1,2]}]},
+                {"index":6,"role":"assistant","content":"","tool_calls":[{"name":"args","arguments":{"x":1}}]},
+                {"index":7,"role":"assistant","content":"","tool_calls":[{"name":"null-wins","arguments":null}]},
+                {"index":8,"role":"assistant","content":"","tool_calls":[{"name":"defaults","arguments":null}]},
+                {"index":9,"role":"tool","content":"function result","tool_calls":[]},
+                {"index":10,"role":"tool","content":"nested result\ntail","tool_calls":[]},
+                {"index":11,"role":"system","content":"instruction","tool_calls":[]},
+                {"index":12,"role":"system","content":"# AGENTS.md instructions for /project","tool_calls":[]},
+                {"index":13,"role":"tool","content":"<user_shell_command>output</user_shell_command>","tool_calls":[]},
+                {"index":14,"role":"assistant","content":"merged","thinking":"follow-up","tool_calls":[],"created_at":"reasoning-time"},
+                {"index":15,"role":"assistant","content":"","thinking":"standalone","tool_calls":[]},
+                {"index":16,"role":"assistant","content":"separate","thinking":"explicit","tool_calls":[]}
+            ])
+        );
     }
 
     #[test]
