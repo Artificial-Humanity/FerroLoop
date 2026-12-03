@@ -10,6 +10,7 @@ use super::{Field, Fields, FileRefusal, Rendered, Vendor, VendorFile, VendorRefu
 use super::{Kind, args, command, env, headers, refuse, url};
 use crate::catalog::{EnvValue, HeaderValue, Server, Transport, VendorName};
 use crate::project_paths::{read_bounded_file, resolve_git_project};
+use ferrohost_codex_config_syntax::{project_trust_entry, trusted_project_key};
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
@@ -25,12 +26,13 @@ pub struct CodexProjectTrust {
 /// Safe, actionable refusal; never contains configuration text.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "Codex trust check for {cwd}: {reason} ({config_path}). To trust this project, add or correct in {config_path}:\n[projects.{key}]\ntrust_level = \"trusted\""
+    "Codex trust check for {cwd}: {reason} ({config_path}). To trust this project, add or correct in {config_path}:\n{entry}",
+    entry = project_trust_entry(.key)
 )]
 pub struct CodexTrustError {
     cwd: PathBuf,
     config_path: PathBuf,
-    key: toml::Value,
+    key: PathBuf,
     reason: String,
 }
 
@@ -42,7 +44,7 @@ pub fn check_codex_project_trust(
     let mut error = CodexTrustError {
         cwd: cwd.into(),
         config_path: config_path.into(),
-        key: toml::Value::String(cwd.display().to_string()),
+        key: cwd.into(),
         reason: String::new(),
     };
     let mut check = || -> Result<CodexProjectTrust, String> {
@@ -55,43 +57,21 @@ pub fn check_codex_project_trust(
         error.cwd = cwd.clone();
         let layout = resolve_git_project(&cwd).map_err(|why| {
             if let Some(project) = &why.worktree_root {
-                error.key = toml::Value::String(project.display().to_string());
+                error.key = project.clone();
             }
             why.to_string()
         })?;
         let project = layout.as_ref().map_or(&cwd, |layout| &layout.worktree_root);
-        error.key = toml::Value::String(project.display().to_string());
-        let mut keys = vec![project.clone()];
-        if let Some(main) = layout
+        error.key = project.clone();
+        let fallback = layout
             .as_ref()
-            .and_then(|layout| layout.main_checkout_root.as_ref())
-            && main != project
-        {
-            keys.push(main.clone());
-        }
+            .and_then(|layout| layout.main_checkout_root.as_deref())
+            .filter(|main| *main != project);
         let text = read_bounded_file(config_path, 1024 * 1024)?;
-        let config = text.parse::<toml::Table>().map_err(|e| {
-            let at = e.span().map_or(0, |s| s.start).min(text.len());
-            let line = text.as_bytes()[..at]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count()
-                + 1;
-            format!("is not valid TOML (line {line})")
-        })?;
-        let projects = config.get("projects").and_then(toml::Value::as_table);
-        for key in keys {
-            if let Some(entry) = key.to_str().and_then(|key| projects?.get(key)) {
-                if entry.get("trust_level").and_then(toml::Value::as_str) == Some("trusted") {
-                    return Ok(CodexProjectTrust {
-                        cwd,
-                        trust_key: key,
-                    });
-                }
-                break;
-            }
-        }
-        Err("does not trust this project".into())
+        let trust_key =
+            trusted_project_key(&text, std::iter::once(project.as_path()).chain(fallback))?
+                .to_path_buf();
+        Ok(CodexProjectTrust { cwd, trust_key })
     };
     check().map_err(|reason| {
         error.reason = reason;

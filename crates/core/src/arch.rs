@@ -357,6 +357,10 @@ pub fn check_architecture_conformance(
     violations.extend(
         crate::install::check_permission_syntax_isolation(package_deps, model)
             .into_iter()
+            .chain(crate::install::check_codex_config_syntax_isolation(
+                package_deps,
+                model,
+            ))
             .map(|evidence| ArchViolation::ForbiddenDependency { evidence }),
     );
     let mut unmapped_packages_seen = BTreeSet::new();

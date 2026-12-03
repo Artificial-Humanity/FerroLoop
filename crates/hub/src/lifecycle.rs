@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use ferrohost_codex_config_syntax as codex_config;
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
     get_role, normalize_role_slug,
@@ -1165,25 +1166,28 @@ fn prepare_vendor_launch(
     }
     let base = std::env::current_dir()
         .map_err(|_| invalid_field("cwd", "cannot resolve current directory"))?;
-    let explicit = std::env::var_os("CODEX_HOME");
+    let explicit = std::env::var_os(codex_config::HOME_ENV);
     #[cfg(test)]
     let explicit = TEST_CODEX_HOME.with(|slot| slot.borrow().clone().unwrap_or(explicit));
     let home = std::env::var_os("HOME");
-    let config_home = codex_config_home(
+    let config_home = codex_config::launch_config_home(
         &base,
         explicit.as_deref(),
         env.home_override,
         home.as_deref(),
-    )?;
+    )
+    .map_err(|reason| LifecycleError::Invalid(reason.into()))?;
     if config_home.to_str().is_none() {
         return Err(LifecycleError::Invalid(
             "Codex config home must be valid UTF-8".into(),
         ));
     }
     let effective = cwd.as_ref().map(PathBuf::from).unwrap_or(base);
-    let checked =
-        fl_mcp::vendor::check_codex_project_trust(&effective, &config_home.join("config.toml"))
-            .map_err(|e| LifecycleError::Invalid(e.to_string()))?;
+    let checked = fl_mcp::vendor::check_codex_project_trust(
+        &effective,
+        &codex_config::config_path(&config_home),
+    )
+    .map_err(|e| LifecycleError::Invalid(e.to_string()))?;
     *cwd = Some(
         checked
             .cwd
@@ -1325,28 +1329,6 @@ fn bounded_prerequisite_detail(detail: &str) -> String {
     result
 }
 
-fn codex_config_home(
-    base: &Path,
-    explicit: Option<&std::ffi::OsStr>,
-    home_override: Option<&Path>,
-    home: Option<&std::ffi::OsStr>,
-) -> Result<PathBuf, LifecycleError> {
-    let home = explicit
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_override.map(|home| home.join(".codex")))
-        .or_else(|| {
-            home.filter(|v| !v.is_empty())
-                .map(|home| Path::new(home).join(".codex"))
-        })
-        .ok_or_else(|| {
-            LifecycleError::Invalid(
-                "Codex trust check requires CODEX_HOME or HOME to locate config.toml".into(),
-            )
-        })?;
-    Ok(base.join(home))
-}
-
 #[cfg(test)]
 type LaunchPrerequisiteCheck = Result<(), fl_core::LaunchPrerequisiteRefusal>;
 
@@ -1396,10 +1378,10 @@ impl Drop for IsolatedCodexHome {
 
 fn pin_launch_config(launch: &mut Option<LaunchSpec>, config_home: Option<&Path>) {
     if let (Some(launch), Some(home)) = (launch, config_home) {
-        launch.env.retain(|(key, _)| key != "CODEX_HOME");
+        launch.env.retain(|(key, _)| key != codex_config::HOME_ENV);
         // preflight accepted only UTF-8 paths.
         launch.env.push((
-            "CODEX_HOME".into(),
+            codex_config::HOME_ENV.into(),
             home.to_str().expect("checked config home").into(),
         ));
     }
@@ -12811,7 +12793,7 @@ mod tests {
             (None, None, Some("/ambient"), "/ambient/.codex"),
         ] {
             assert_eq!(
-                codex_config_home(
+                codex_config::launch_config_home(
                     base,
                     explicit.map(OsStr::new),
                     override_home.map(Path::new),
@@ -12821,7 +12803,10 @@ mod tests {
                 Path::new(expected)
             );
         }
-        assert!(codex_config_home(base, None, None, None).is_err());
+        assert_eq!(
+            codex_config::launch_config_home(base, None, None, None),
+            Err("Codex trust check requires CODEX_HOME or HOME to locate config.toml")
+        );
     }
 
     #[test]

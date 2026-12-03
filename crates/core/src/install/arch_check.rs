@@ -31,6 +31,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_grok_permission_syntax",
     "ferrohost_muse_permission_syntax",
     "ferrohost_adapter_codex",
+    CODEX_CONFIG_SYNTAX_COMPONENT,
     CODEX_TERMINAL_COMPONENT,
     "ferrohost_adapter_grok",
     GROK_TERMINAL_COMPONENT,
@@ -66,6 +67,11 @@ const CODEX_TERMINAL_COMPONENT: &str = "ferrohost_codex_terminal";
 
 /// Workspace Cargo package name of the shared Codex terminal leaf.
 pub const CODEX_TERMINAL_PACKAGE: &str = "ferrohost-codex-terminal";
+
+const CODEX_CONFIG_SYNTAX_COMPONENT: &str = "ferrohost_codex_config_syntax";
+
+/// Workspace Cargo package name of the TOML-only Codex configuration leaf.
+pub const CODEX_CONFIG_SYNTAX_PACKAGE: &str = "ferrohost-codex-config-syntax";
 
 const GROK_TERMINAL_COMPONENT: &str = "ferrohost_grok_terminal";
 
@@ -140,6 +146,35 @@ pub fn check_permission_syntax_isolation(
     problems.sort();
     problems.dedup();
     problems
+}
+
+/// Keep Codex configuration and trust syntax independent of workspace crates.
+pub(crate) fn check_codex_config_syntax_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    let mut problems = BTreeSet::new();
+    for dep in package_deps {
+        let from = dep.from_package.trim();
+        let to = dep.to_package.trim();
+        if from == CODEX_CONFIG_SYNTAX_PACKAGE && to != from && to != "toml" {
+            problems.insert(format!(
+                "package `{from}` must not depend on `{to}` (in `{}`)",
+                dep.manifest_path
+            ));
+        }
+    }
+    for component in &model.components {
+        if component.package.as_deref() == Some(CODEX_CONFIG_SYNTAX_PACKAGE) {
+            for edge in model.edges.iter().filter(|edge| edge.from == component.id) {
+                problems.insert(format!(
+                    "component `{}` must not depend on `{}`",
+                    edge.from, edge.to
+                ));
+            }
+        }
+    }
+    problems.into_iter().collect()
 }
 
 const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[

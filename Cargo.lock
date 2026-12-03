@@ -506,6 +506,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-codex-config-syntax"
+version = "0.1.0"
+dependencies = [
+ "toml",
+]
+
+[[package]]
 name = "ferrohost-codex-permission-syntax"
 version = "0.1.0"
 dependencies = [
@@ -740,6 +747,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ferrohost-codex-config-syntax",
  "fl-core",
  "fl-exec",
  "fl-gate",
@@ -786,6 +794,7 @@ dependencies = [
 name = "fl-mcp"
 version = "0.1.0"
 dependencies = [
+ "ferrohost-codex-config-syntax",
  "flate2",
  "indexmap",
  "serde",

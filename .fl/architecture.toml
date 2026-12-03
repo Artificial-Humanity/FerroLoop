@@ -181,6 +181,14 @@ paths = [
 ]
 
 [[components]]
+id = "ferrohost_codex_config_syntax"
+title = "Codex Config Syntax"
+kind = "crate"
+description = "Codex launch configuration paths and read-only project trust syntax"
+package = "ferrohost-codex-config-syntax"
+paths = ["submodules/FerroHost/adapters/codex/config-syntax/**"]
+
+[[components]]
 id = "ferrohost_codex_permission_syntax"
 title = "Codex Permission Syntax"
 kind = "crate"
@@ -780,6 +788,16 @@ label = "declares native permission support using shared contract types"
 from = "fl_core"
 to = "ferrohost_codex_permission_syntax"
 label = "delegates Codex native permission syntax and transport and reviewer declarations"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_codex_config_syntax"
+label = "uses native Codex launch configuration paths"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_codex_config_syntax"
+label = "interprets and formats native Codex project trust"
 
 [[edges]]
 from = "ferrohost_codex_permission_syntax"

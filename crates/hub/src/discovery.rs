@@ -6605,7 +6605,8 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
         workspace_packages.insert(ident, pkg_name.to_string());
 
         let mut recorded_any = false;
-        let syntax_leaf = fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name);
+        let syntax_leaf = fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
+            || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE;
         let inherited_deps = std::cell::OnceCell::new();
         for deps_table in manifest_dependency_tables(&parsed, syntax_leaf) {
             for (dep_key, dep_val) in deps_table {
@@ -7487,6 +7488,82 @@ mod tests {
             }
         }
         assert_eq!(forbidden(&model), expected);
+    }
+
+    #[test]
+    fn arch_scan_keeps_codex_config_syntax_toml_only() {
+        let tmp = arch_scan_fixture(
+            "exclude = [\"submodules/FerroHost\"]\n\
+             [workspace.metadata.ferroloop.architecture]\n\
+             include = [\"submodules/FerroHost\"]\n\
+             [workspace.dependencies]\ntoml = \"1\"\n",
+        );
+        let workspace_manifest = tmp.path().join("submodules/FerroHost/Cargo.toml");
+        let manifest_path = "submodules/FerroHost/adapters/codex/config-syntax/Cargo.toml";
+        let manifest = tmp.path().join(manifest_path);
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        let workspace = "[workspace]\nmembers = [\"adapters/codex/config-syntax\"]\n\
+                         [workspace.dependencies]\n";
+        let leaf = fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE;
+        let package = format!("[package]\nname = {leaf:?}\nversion = \"0.1.0\"\n");
+        fs::write(&workspace_manifest, format!("{workspace}toml = \"1\"\n")).unwrap();
+        fs::write(
+            &manifest,
+            format!("{package}[dependencies]\ntoml.workspace = true\n"),
+        )
+        .unwrap();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
+                .unwrap();
+        assert!(
+            scan_cargo_architecture_conformance(tmp.path(), &model)
+                .unwrap()
+                .violations
+                .iter()
+                .all(|violation| !matches!(
+                    violation,
+                    fl_core::ArchViolation::ForbiddenDependency { .. }
+                ))
+        );
+
+        fs::write(
+            &workspace_manifest,
+            format!(
+                "{workspace}toml = {{ package = \"ferrohost-contracts\", path = \"contracts\" }}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &manifest,
+            format!("{package}[target.'cfg(windows)'.dev-dependencies]\ntoml.workspace = true\n"),
+        )
+        .unwrap();
+        model.edges.push(fl_core::ArchEdge {
+            from: "ferrohost_codex_config_syntax".into(),
+            to: "ferrohost_contracts".into(),
+            label: "invalid model edge".into(),
+        });
+        let violations = scan_cargo_architecture_conformance(tmp.path(), &model)
+            .unwrap()
+            .violations;
+        let forbidden: BTreeSet<_> = violations
+            .into_iter()
+            .filter_map(|violation| match violation {
+                fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            forbidden,
+            BTreeSet::from([
+                "component `ferrohost_codex_config_syntax` must not depend on `ferrohost_contracts`"
+                    .to_owned(),
+                format!(
+                    "package `{leaf}` must not depend on `ferrohost-contracts` (in `{manifest_path}`)"
+                ),
+            ])
+        );
     }
 
     #[test]
