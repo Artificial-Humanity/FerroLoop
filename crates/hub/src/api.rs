@@ -9094,10 +9094,8 @@ fn handle_post_session_spin_up(
         let caller = caller_of(authority);
         let assignments = lifecycle::protect_hosted_launch(&store)?;
         let scope_root = resolve_workspace_root(&state.config.repo_root);
-        let env = LifecycleEnv {
-            spin_up_scope_root: Some(&scope_root),
-            ..*env
-        };
+        let mut env = *env;
+        env.spin_up_scope_root = Some(&scope_root);
         if payload.context_window.is_none() {
             payload.context_window = default_context_window_for(state, &payload);
         }
