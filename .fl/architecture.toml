@@ -1053,6 +1053,11 @@ label = "reads native Codex session environment names and direct route bindings"
 
 [[edges]]
 from = "fl_wire"
+to = "ferrohost_codex_transcript_evidence"
+label = "reads native Codex rollout evidence for persona identification"
+
+[[edges]]
+from = "fl_wire"
 to = "ferrohost_grok_route_evidence"
 label = "reads native Grok session IDs, summaries and route markers, and uses native terminal prompt plans"
 

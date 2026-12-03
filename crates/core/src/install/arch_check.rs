@@ -212,7 +212,6 @@ pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
     CLAUDE_MODEL_EVIDENCE_PACKAGE,
     CLAUDE_QUOTA_EVIDENCE_PACKAGE,
     CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
-    CODEX_TRANSCRIPT_EVIDENCE_PACKAGE,
     CODEX_USAGE_EVIDENCE_PACKAGE,
     GROK_MODEL_EVIDENCE_PACKAGE,
     GROK_QUOTA_EVIDENCE_PACKAGE,
@@ -379,7 +378,9 @@ pub(crate) fn check_config_and_evidence_isolation(
             _ if HUB_ONLY_EVIDENCE_PACKAGES.contains(&to) => from == "fl-hub",
             _ if matches!(
                 to,
-                ANTIGRAVITY_CONNECT_RPC_PACKAGE | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
+                ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                    | CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
+                    | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
             ) =>
             {
                 matches!(from, "fl-hub" | "fl-wire")
@@ -413,7 +414,6 @@ pub(crate) fn check_config_and_evidence_isolation(
                 | CLAUDE_MODEL_EVIDENCE_COMPONENT
                 | CLAUDE_QUOTA_EVIDENCE_COMPONENT
                 | CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT
-                | CODEX_TRANSCRIPT_EVIDENCE_COMPONENT
                 | CODEX_USAGE_EVIDENCE_COMPONENT
                 | GROK_MODEL_EVIDENCE_COMPONENT
                 | GROK_QUOTA_EVIDENCE_COMPONENT
@@ -425,10 +425,16 @@ pub(crate) fn check_config_and_evidence_isolation(
             Some(&["fl_hub"])
         } else if matches!(
             component.id.as_str(),
-            ANTIGRAVITY_CONNECT_RPC_COMPONENT | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
+            ANTIGRAVITY_CONNECT_RPC_COMPONENT
+                | CODEX_TRANSCRIPT_EVIDENCE_COMPONENT
+                | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
         ) || matches!(
             package,
-            Some(ANTIGRAVITY_CONNECT_RPC_PACKAGE | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE)
+            Some(
+                ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                    | CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
+                    | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
+            )
         ) {
             Some(&["fl_hub", "fl_wire"])
         } else if component.id == CODEX_APP_SERVER_CLIENT_COMPONENT

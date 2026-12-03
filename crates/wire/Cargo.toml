@@ -20,6 +20,7 @@ ferrohost-claude-terminal = { path = "../../submodules/FerroHost/adapters/claude
 ferrohost-codex-app-server-client = { path = "../../submodules/FerroHost/adapters/codex/app-server-client" }
 ferrohost-codex-route-evidence = { path = "../../submodules/FerroHost/adapters/codex/route-evidence" }
 ferrohost-codex-terminal = { path = "../../submodules/FerroHost/adapters/codex/terminal" }
+ferrohost-codex-transcript-evidence = { path = "../../submodules/FerroHost/adapters/codex/transcript-evidence" }
 ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
 ferrohost-grok-route-evidence = { path = "../../submodules/FerroHost/adapters/grok/route-evidence" }
 ferrohost-grok-terminal = { path = "../../submodules/FerroHost/adapters/grok/terminal" }

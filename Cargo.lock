@@ -1224,6 +1224,7 @@ dependencies = [
  "ferrohost-codex-app-server-client",
  "ferrohost-codex-route-evidence",
  "ferrohost-codex-terminal",
+ "ferrohost-codex-transcript-evidence",
  "ferrohost-contracts",
  "ferrohost-grok-route-evidence",
  "ferrohost-grok-terminal",
