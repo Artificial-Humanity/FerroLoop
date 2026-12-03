@@ -7711,6 +7711,47 @@ mod tests {
     }
 
     #[test]
+    fn grok_active_sessions_keep_pid_and_discovery_selection_order() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let grok = home.join(".grok");
+        let sid = "sid-active-order";
+        write_grok_summary(&grok.join("sessions").join(sid), sid, serde_json::json!({}));
+        let active_file = grok.join("active_sessions.json");
+        let pid = std::process::id();
+        let wrapped_pid = u64::from(pid) + u64::from(u32::MAX) + 1;
+        let records = [
+            serde_json::json!({"pid": wrapped_pid, "session_id": null, "sessionId": sid}),
+            serde_json::json!({"pid": pid, "sessionId": format!(" {sid} "), "cwd": " first/./cwd "}),
+            serde_json::json!({"pid": pid, "session_id": sid, "cwd": " last//cwd/../target "}),
+            serde_json::json!({"pid": pid, "session_id": 42, "sessionId": sid, "cwd": "ignored"}),
+        ];
+        fs::write(&active_file, serde_json::to_vec(&records).unwrap()).unwrap();
+
+        assert!(resolve_grok_pid_session(home, pid).is_none());
+
+        let mut table = RouteTable::default();
+        let at = At::parse("2026-10-29T04:00:00.000Z").unwrap();
+        table.discover_grok_routes(home, false, &at);
+        let VendorRoute::Grok {
+            session_id, cwd, ..
+        } = &table.get("wendy").unwrap().route
+        else {
+            panic!("expected Grok route");
+        };
+        assert_eq!(session_id, sid);
+        assert_eq!(
+            cwd.as_deref().and_then(Path::to_str),
+            Some("last//cwd/../target")
+        );
+
+        fs::write(&active_file, serde_json::to_vec(&records[1..]).unwrap()).unwrap();
+        let (session_id, cwd, _) = resolve_grok_pid_session(home, pid).unwrap();
+        assert_eq!(session_id, sid);
+        assert_eq!(cwd.as_deref().and_then(Path::to_str), Some("first/./cwd"));
+    }
+
+    #[test]
     fn headless_grok_summary_is_not_a_route_but_interactive_is() {
         let at = At::parse("2026-10-29T04:00:00.000Z").unwrap();
         // Nested (`sessions/<proj>/<sid>`), top-level and `/info/` spellings.
