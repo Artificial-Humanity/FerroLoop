@@ -393,6 +393,14 @@ package = "ferrohost-grok-permission-syntax"
 paths = ["submodules/FerroHost/adapters/grok/permission-syntax/**"]
 
 [[components]]
+id = "ferrohost_grok_quota_evidence"
+title = "Grok Quota Evidence"
+kind = "crate"
+description = "Billing log paths and native account quota record fields"
+package = "ferrohost-grok-quota-evidence"
+paths = ["submodules/FerroHost/adapters/grok/quota-evidence/**"]
+
+[[components]]
 id = "ferrohost_grok_route_evidence"
 title = "Grok Route Evidence"
 kind = "crate"
@@ -893,6 +901,11 @@ label = "uses native Codex transcript discovery facts for Usage"
 from = "fl_hub"
 to = "ferrohost_codex_usage_evidence"
 label = "uses native Codex transcript usage evidence"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_grok_quota_evidence"
+label = "uses native Grok account quota evidence"
 
 [[edges]]
 from = "fl_hub"

@@ -45,6 +45,7 @@ use ferrohost_codex_model_evidence::{
     context_window_for_model as codex_context_window_for_model,
     listed_model_slugs as codex_listed_models, rollout_settings as codex_rollout_settings,
 };
+use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
 use ferrohost_muse_model_evidence::context_limit_for_model as muse_context_limit_for_model;
 use ferrohost_muse_transcript_evidence::latest_model_id as muse_transcript_model_id;
 use fl_core::arch::{
@@ -2888,44 +2889,13 @@ fn codex_quota_from_rollout(raw: &str) -> Option<SessionQuotaUsage> {
 
 fn grok_quota_from_home(home: &Path) -> Option<SessionQuotaUsage> {
     let now_ms = fl_exec::stamp::now().unix_millis();
-    let raw = read_transcript_lossy(
-        &home.join(".grok").join("logs").join("unified.jsonl"),
-        QUOTA_LOG_TAIL_BYTES,
-    )
-    .ok()?;
+    let raw = read_transcript_lossy(&billing_log_path(home), QUOTA_LOG_TAIL_BYTES).ok()?;
     let mut latest: Option<SessionQuotaUsage> = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if !trimmed.contains("billing: fetched credits config") {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if val.get("msg").and_then(Value::as_str) != Some("billing: fetched credits config") {
-            continue;
-        }
-        let Some(ctx) = val.get("ctx") else {
-            continue;
-        };
-        let line_observed_ms = val
-            .get("time")
-            .or_else(|| val.get("timestamp"))
-            .and_then(parse_timestamp_value_ms);
-        let tier = ctx
-            .get("subscriptionTier")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let used_percent = json_f64(ctx.pointer("/config/creditUsagePercent"));
-        let resets_at_ms = ctx
-            .pointer("/config/currentPeriod/end")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                ctx.pointer("/config/billingPeriodEnd")
-                    .and_then(Value::as_str)
-            })
-            .and_then(parse_iso8601_unix_millis);
+    for record in billing_records(&raw) {
+        let line_observed_ms = record.observed_at().and_then(parse_timestamp_value_ms);
+        let tier = record.tier().map(str::to_string);
+        let used_percent = json_f64(record.credit_usage_percent());
+        let resets_at_ms = record.reset_at().and_then(parse_iso8601_unix_millis);
         let had_usage_entry = used_percent.is_some();
         let secondary_window = used_percent
             .map(|used_percent| QuotaWindowUsage {
@@ -7355,6 +7325,11 @@ mod tests {
     #[test]
     fn claude_quota_evidence_is_dependency_free_and_hub_only() {
         assert_hub_only_evidence_leaf(fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE, false);
+    }
+
+    #[test]
+    fn grok_quota_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(fl_core::install::GROK_QUOTA_EVIDENCE_PACKAGE, true);
     }
 
     #[test]
@@ -13147,6 +13122,110 @@ inherited.workspace = true
                 .secondary_window
                 .is_none()
         );
+    }
+
+    #[test]
+    fn grok_quota_preserves_reset_and_observation_alias_precedence() {
+        use serde_json::json;
+
+        let home = TempDir::new().unwrap();
+        let path = home.path().join(".grok/logs/unified.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let preferred = "2099-11-05T01:11:25.780Z";
+        let fallback = "2099-12-01T00:00:00Z";
+        let preferred_ms = fl_core::At::parse(preferred).unwrap().unix_millis();
+        let fallback_ms = fl_core::At::parse(fallback).unwrap().unix_millis();
+        for (time, end, expected_observed, expected_reset) in [
+            (None, Value::Null, Some(9_000), Some(fallback_ms)),
+            (Some(Value::Null), json!(false), None, Some(fallback_ms)),
+            (Some(json!("invalid")), json!("invalid"), None, None),
+            (
+                Some(json!(8)),
+                json!(preferred),
+                Some(8_000),
+                Some(preferred_ms),
+            ),
+        ] {
+            let mut entry = json!({
+                "msg": "billing: fetched credits config",
+                "timestamp": 9,
+                "ctx": {
+                    "config": {
+                        "creditUsagePercent": 12.5,
+                        "currentPeriod": {"end": end},
+                        "billingPeriodEnd": fallback
+                    }
+                }
+            });
+            if let Some(time) = time {
+                entry["time"] = time;
+            }
+            fs::write(&path, entry.to_string()).unwrap();
+            let quota = grok_quota_from_home(home.path()).unwrap();
+            assert_eq!(quota.observed_at_ms, expected_observed, "{entry}");
+            assert_eq!(
+                quota.secondary_window,
+                Some(QuotaWindowUsage {
+                    used_percent: 12.5,
+                    window_minutes: Some(10_080),
+                    resets_at_ms: expected_reset,
+                }),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn grok_quota_expired_numeric_usage_replaces_window_and_observation() {
+        use serde_json::json;
+
+        let home = TempDir::new().unwrap();
+        let path = home.path().join(".grok/logs/unified.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let billed = |fields: Value| {
+            let mut entry = fields;
+            entry["msg"] = json!("billing: fetched credits config");
+            entry
+        };
+        let first = billed(json!({
+            "ctx": {
+                "subscriptionTier": "SuperGrok",
+                "config": {"creditUsagePercent": 40, "billingPeriodEnd": "2099-12-01T00:00:00Z"}
+            }
+        }));
+        let partial = billed(json!({
+            "time": "10",
+            "ctx": {"subscriptionTier": "   ", "config": {"creditUsagePercent": "65"}}
+        }));
+        let expired = billed(json!({
+            "time": 8,
+            "ctx": {
+                "subscriptionTier": "",
+                "config": {"creditUsagePercent": 99, "billingPeriodEnd": "2000-01-01T00:00:00Z"}
+            }
+        }));
+        let unstamped = billed(json!({"ctx": {"config": {"creditUsagePercent": 0}}}));
+        let prior = format!("{first}\n{partial}\n");
+        fs::write(&path, &prior).unwrap();
+        let quota = grok_quota_from_home(home.path()).unwrap();
+        assert_eq!(quota.tier.as_deref(), Some("   "));
+        assert_eq!(quota.observed_at_ms, Some(10_000));
+        assert_eq!(quota.secondary_window.unwrap().used_percent, 40.0);
+
+        fs::write(&path, format!("{prior}{expired}\n{partial}\n")).unwrap();
+        let quota = grok_quota_from_home(home.path()).unwrap();
+        assert_eq!(quota.tier.as_deref(), Some("   "));
+        assert_eq!(quota.observed_at_ms, Some(8_000));
+        assert!(quota.secondary_window.is_none());
+
+        fs::write(&path, format!("{prior}{expired}\n{unstamped}\n")).unwrap();
+        let quota = grok_quota_from_home(home.path()).unwrap();
+        assert_eq!(quota.tier.as_deref(), Some("   "));
+        assert_eq!(quota.observed_at_ms, None);
+        assert_eq!(quota.secondary_window.unwrap().used_percent, 0.0);
+
+        fs::write(&path, expired.to_string()).unwrap();
+        assert_eq!(grok_quota_from_home(home.path()), None);
     }
 
     #[test]

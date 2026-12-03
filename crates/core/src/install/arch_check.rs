@@ -37,6 +37,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     CODEX_MODEL_EVIDENCE_COMPONENT,
     CODEX_ROUTE_EVIDENCE_COMPONENT,
     CODEX_USAGE_EVIDENCE_COMPONENT,
+    GROK_QUOTA_EVIDENCE_COMPONENT,
     GROK_ROUTE_EVIDENCE_COMPONENT,
     MUSE_MODEL_EVIDENCE_COMPONENT,
     MUSE_ROUTE_EVIDENCE_COMPONENT,
@@ -150,6 +151,11 @@ const CODEX_USAGE_EVIDENCE_COMPONENT: &str = "ferrohost_codex_usage_evidence";
 /// Workspace Cargo package name of the Codex transcript usage observation leaf.
 pub const CODEX_USAGE_EVIDENCE_PACKAGE: &str = "ferrohost-codex-usage-evidence";
 
+const GROK_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_grok_quota_evidence";
+
+/// Workspace Cargo package name of the Grok account quota observation leaf.
+pub const GROK_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-grok-quota-evidence";
+
 const MUSE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_muse_model_evidence";
 const MUSE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_muse_transcript_evidence";
 
@@ -164,6 +170,7 @@ pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
     CLAUDE_QUOTA_EVIDENCE_PACKAGE,
     CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
     CODEX_USAGE_EVIDENCE_PACKAGE,
+    GROK_QUOTA_EVIDENCE_PACKAGE,
     MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
 ];
 
@@ -293,6 +300,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             | CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
             | CODEX_MODEL_EVIDENCE_PACKAGE
             | CODEX_USAGE_EVIDENCE_PACKAGE
+            | GROK_QUOTA_EVIDENCE_PACKAGE
             | MUSE_MODEL_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
             CLAUDE_QUOTA_EVIDENCE_PACKAGE | CODEX_APP_SERVER_PROTOCOL_PACKAGE => to.is_empty(),
@@ -321,6 +329,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             CLAUDE_QUOTA_EVIDENCE_COMPONENT
                 | CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT
                 | CODEX_USAGE_EVIDENCE_COMPONENT
+                | GROK_QUOTA_EVIDENCE_COMPONENT
                 | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
         ) || package
             .is_some_and(|p| HUB_ONLY_EVIDENCE_PACKAGES.contains(&p))

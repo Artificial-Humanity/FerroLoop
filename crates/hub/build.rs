@@ -37,6 +37,7 @@ fn main() {
         "../../submodules/FerroHost/adapters/claude/transcript-evidence",
         "../../submodules/FerroHost/adapters/codex/route-evidence",
         "../../submodules/FerroHost/adapters/codex/usage-evidence",
+        "../../submodules/FerroHost/adapters/grok/quota-evidence",
         "../../submodules/FerroHost/adapters/grok/route-evidence",
         "../../submodules/FerroHost/adapters/muse/route-evidence",
         "../../submodules/FerroHost/adapters/muse/model-evidence",

@@ -702,6 +702,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-grok-quota-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ferrohost-grok-route-evidence"
 version = "0.1.0"
 
@@ -988,6 +995,7 @@ dependencies = [
  "ferrohost-codex-model-evidence",
  "ferrohost-codex-route-evidence",
  "ferrohost-codex-usage-evidence",
+ "ferrohost-grok-quota-evidence",
  "ferrohost-grok-route-evidence",
  "ferrohost-lemonade-model-evidence",
  "ferrohost-muse-model-evidence",

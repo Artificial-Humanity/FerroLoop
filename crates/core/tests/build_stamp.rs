@@ -382,10 +382,15 @@ mod closure {
         );
         let cli = closure(&crates.join("cli"));
         let hub = closure(&crates.join("hub"));
-        let claude_quota_evidence = ferrohost.join("adapters/claude/quota-evidence");
         assert!(cli.contains(&crates.join("hub")));
-        assert!(cli.contains(&claude_quota_evidence));
         assert!(hub.contains(&crates.join("store")));
-        assert!(hub.contains(&claude_quota_evidence));
+        for vendor in ["claude", "grok"] {
+            let quota_evidence = ferrohost
+                .join("adapters")
+                .join(vendor)
+                .join("quota-evidence");
+            assert!(cli.contains(&quota_evidence));
+            assert!(hub.contains(&quota_evidence));
+        }
     }
 }
