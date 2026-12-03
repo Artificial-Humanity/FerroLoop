@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_connect_rpc::{ModelObservationRequest, language_server_procedure};
 use ferrohost_antigravity_model_evidence as agy_model;
-use ferrohost_antigravity_route_evidence::compact_transcript_path as agy_compact_transcript_path;
+use ferrohost_antigravity_route_evidence as agy_route;
 use ferrohost_antigravity_transcript_evidence::{self as agy_transcript, WrapperKind};
 use ferrohost_claude_model_evidence::{
     ModelSettings, latest_transcript_signal as latest_claude_transcript_signal,
@@ -1062,7 +1062,7 @@ fn discover_sessions_from_routes(
                     .as_deref()
                     .filter(|_| is_safe_path_component(conversation_id))
                     .and_then(|h| {
-                        let p = agy_compact_transcript_path(h, conversation_id);
+                        let p = agy_route::compact_transcript_path(h, conversation_id);
                         p.is_file().then(|| p.display().to_string())
                     });
                 ("antigravity", None, tpath)
@@ -1853,7 +1853,7 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
     if !is_safe_path_component(session_id) {
         return None;
     }
-    let agy = agy_compact_transcript_path(home, session_id);
+    let agy = agy_route::compact_transcript_path(home, session_id);
     if agy.is_file() {
         return Some(agy.display().to_string());
     }
@@ -1969,10 +1969,6 @@ pub(crate) fn json_f64(value: Option<&Value>) -> Option<f64> {
         .as_f64()
         .or_else(|| value.as_i64().map(|n| n as f64))
         .or_else(|| value.as_u64().map(|n| n as f64))
-}
-
-fn json_u64_token(value: Option<&Value>) -> u64 {
-    json_f64(value).map(|n| n.max(0.0) as u64).unwrap_or(0)
 }
 
 /// Normalize an ISO-8601 timestamp to Unix milliseconds.
@@ -2646,196 +2642,32 @@ fn muse_quota_from_session(raw: &str) -> Option<SessionQuotaUsage> {
     })
 }
 
-fn is_antigravity_transcript(path: &Path) -> bool {
-    let lossy = path.to_string_lossy();
-    lossy.contains(".system_generated/logs/transcript.jsonl")
-        || lossy.contains(".system_generated\\logs\\transcript.jsonl")
-}
-
-/// Hydrate truncated `content` and `thinking` fields on Antigravity `transcript.jsonl` turns
-/// from the sibling `transcript_full.jsonl` when present, while keeping tool outputs (`GENERIC`,
-/// `TOOL_RESULT`, `CHECKPOINT`) and `tool_calls` compact.
 fn hydrate_agy_truncated_turns(path: &Path, compact_raw: &str) -> std::io::Result<Option<String>> {
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufReader, Read};
 
-    if !is_antigravity_transcript(path) || !compact_raw.contains("\"truncated_fields\"") {
+    if !agy_route::is_compact_transcript(path)
+        || !agy_transcript::has_truncation_marker(compact_raw)
+    {
         return Ok(None);
     }
-    let full_path = path.with_file_name("transcript_full.jsonl");
+    let full_path = agy_route::full_transcript_path(path);
     if !fs::metadata(&full_path).is_ok_and(|m| m.is_file()) {
         return Ok(None);
     }
 
-    struct PendingHydration {
-        compact_idx: usize,
-        step_index: Option<u64>,
-        created_at: Option<String>,
-        line_type: Option<String>,
-        needs_content: bool,
-        needs_thinking: bool,
-        val: Value,
-        hydrated: bool,
-    }
-
-    let compact_lines: Vec<&str> = compact_raw.lines().collect();
-    let mut pending = Vec::new();
-    for (compact_idx, line) in compact_lines.iter().enumerate() {
-        if !line.contains("\"truncated_fields\"") {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        let line_type = val.get("type").and_then(Value::as_str).map(str::to_string);
-        if matches!(
-            line_type.as_deref(),
-            Some("GENERIC" | "TOOL_RESULT" | "tool_result" | "tool" | "CHECKPOINT")
-        ) {
-            continue;
-        }
-        let Some(trunc_arr) = val.get("truncated_fields").and_then(Value::as_array) else {
-            continue;
-        };
-        let needs_content = trunc_arr.iter().any(|v| v.as_str() == Some("content"));
-        let needs_thinking = trunc_arr.iter().any(|v| v.as_str() == Some("thinking"));
-        if !needs_content && !needs_thinking {
-            continue;
-        }
-        let step_index = agy_transcript::step_index(&val);
-        let created_at = val
-            .get("created_at")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        pending.push(PendingHydration {
-            compact_idx,
-            step_index,
-            created_at,
-            line_type,
-            needs_content,
-            needs_thinking,
-            val,
-            hydrated: false,
-        });
-    }
-
-    if pending.is_empty() {
-        return Ok(None);
-    }
-
-    let file = fs::File::open(&full_path)?;
-    let mut reader = BufReader::new(file.take(TRANSCRIPT_READ_MAX_BYTES * 2));
-    let mut buf = Vec::new();
-    let mut full_idx = 0usize;
-    loop {
-        if reader.read_until(b'\n', &mut buf)? == 0 {
-            break;
-        }
-        let full_line = String::from_utf8_lossy(&buf);
-        let trimmed = full_line.trim();
-        if !trimmed.is_empty() {
-            let candidate = pending.iter().any(|p| {
-                !p.hydrated
-                    && (p.compact_idx == full_idx
-                        || p.created_at
-                            .as_deref()
-                            .is_some_and(|ca| trimmed.contains(ca))
-                        || (p.created_at.is_none() && p.step_index.is_some()))
-            });
-            if candidate && let Ok(full_val) = serde_json::from_str::<Value>(trimmed) {
-                let full_step = agy_transcript::step_index(&full_val);
-                let full_ca = full_val.get("created_at").and_then(Value::as_str);
-                let full_type = full_val.get("type").and_then(Value::as_str);
-                if let Some(p) = pending.iter_mut().find(|p| {
-                    !p.hydrated
-                        && p.step_index == full_step
-                        && p.created_at.as_deref() == full_ca
-                        && p.line_type.as_deref() == full_type
-                }) {
-                    if let Some(obj) = p.val.as_object_mut() {
-                        if p.needs_content
-                            && let Some(full_content) = full_val.get("content")
-                        {
-                            obj.insert("content".to_string(), full_content.clone());
-                        }
-                        if p.needs_thinking
-                            && let Some(full_thinking) = full_val.get("thinking")
-                        {
-                            obj.insert("thinking".to_string(), full_thinking.clone());
-                        }
-                        if let Some(trunc) = obj
-                            .get_mut("truncated_fields")
-                            .and_then(Value::as_array_mut)
-                        {
-                            trunc.retain(|v| !matches!(v.as_str(), Some("content" | "thinking")));
-                        }
-                    }
-                    p.hydrated = true;
-                    if pending.iter().all(|p| p.hydrated) {
-                        break;
-                    }
-                }
-            }
-        }
-        buf.clear();
-        full_idx += 1;
-    }
-
-    if !pending.iter().any(|p| p.hydrated) {
-        return Ok(None);
-    }
-
-    let mut out_lines: Vec<String> = compact_lines.iter().map(|&s| s.to_string()).collect();
-    for p in pending {
-        if p.hydrated
-            && let Ok(serialized) = serde_json::to_string(&p.val)
-        {
-            out_lines[p.compact_idx] = serialized;
-        }
-    }
-    Ok(Some(out_lines.join("\n")))
+    agy_transcript::hydrate_truncated_turns(compact_raw, || {
+        let file = fs::File::open(&full_path)?;
+        Ok(BufReader::new(file.take(TRANSCRIPT_READ_MAX_BYTES * 2)))
+    })
 }
 
 fn antigravity_context_from_transcript(raw: &str) -> Option<SessionContextUsage> {
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut steps = agy_transcript::StepSequence::default();
-    let mut segment_start = 0usize;
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if steps.observe(&val).is_some_and(|step| step.rewound) {
-            segment_start = index;
-        }
-    }
-
-    let mut latest: Option<SessionContextUsage> = None;
-    for line in lines.iter().skip(segment_start) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains("PLANNER_RESPONSE") {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if val.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
-            continue;
-        }
-        let used_tokens = json_u64_token(val.get("input_tokens"))
-            .saturating_add(json_u64_token(val.get("cache_read_tokens")))
-            .saturating_add(json_u64_token(val.get("output_tokens")));
-        if used_tokens > 0 {
-            // No file on this machine names an Antigravity model's window: assumed.
-            latest = Some(SessionContextUsage::assumed(
-                used_tokens,
-                ASSUMED_LARGE_CONTEXT_WINDOW,
-            ));
-        }
-    }
-    latest
+    let used_tokens = agy_transcript::latest_planner_context_tokens(raw)?;
+    // No file on this machine names an Antigravity model's window: assumed.
+    Some(SessionContextUsage::assumed(
+        used_tokens,
+        ASSUMED_LARGE_CONTEXT_WINDOW,
+    ))
 }
 
 #[cfg(test)]
@@ -2892,8 +2724,8 @@ impl TranscriptReads {
         }
         let path = Path::new(path);
         let main = one(path).ok()?;
-        let agy_full = if is_antigravity_transcript(path) {
-            match one(&path.with_file_name("transcript_full.jsonl")) {
+        let agy_full = if agy_route::is_compact_transcript(path) {
+            match one(&agy_route::full_transcript_path(path)) {
                 Ok(stamp) => Some(stamp),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => return None,
@@ -3208,7 +3040,7 @@ fn adapter_for_transcript(path: &Path) -> Option<String> {
     if lossy.contains(".claude") {
         return Some("claude".to_string());
     }
-    if is_antigravity_transcript(path) {
+    if agy_route::is_compact_transcript(path) {
         return Some("antigravity".to_string());
     }
     None
@@ -3545,7 +3377,7 @@ fn context_usage_for_transcript(
         }
     }
 
-    if is_antigravity_transcript(&tpath)
+    if agy_route::is_compact_transcript(&tpath)
         && let Some(raw) = files.raw(tpath_str)
         && let Some(usage) = antigravity_context_from_transcript(raw)
     {
