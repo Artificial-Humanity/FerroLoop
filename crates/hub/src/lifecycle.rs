@@ -12526,6 +12526,7 @@ mod restore_source_tests;
 mod tests {
     use super::*;
     use fl_core::MemStore;
+    use fl_core::agent::AreaRecord;
     use fl_core::at::At;
     use tempfile::TempDir;
 
@@ -13754,7 +13755,6 @@ mod tests {
 
     #[test]
     fn hydration_launch_and_fresh_restart_dispatch_ancestor_paths() {
-        use fl_core::agent::AreaRecord;
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
         let root = home.path().canonicalize().unwrap();
