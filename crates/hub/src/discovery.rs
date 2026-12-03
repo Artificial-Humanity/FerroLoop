@@ -6609,6 +6609,7 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
             pkg_name.trim() == fl_core::install::ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE;
         let strict_leaf = dependency_free_leaf
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
+            || pkg_name == fl_core::install::CLAUDE_SESSION_MAINTENANCE_PACKAGE
             || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE
             || fl_core::install::MCP_TARGET_PACKAGES.contains(&pkg_name)
             || fl_core::install::LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&pkg_name.trim());

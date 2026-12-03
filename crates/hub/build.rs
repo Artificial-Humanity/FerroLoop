@@ -12,6 +12,7 @@ fn main() {
     stamp::emit(&[
         ".",
         "../../submodules/FerroHost/adapters/claude/terminal",
+        "../../submodules/FerroHost/adapters/claude/session-maintenance",
         "../../submodules/FerroHost/adapters/codex/config-syntax",
         "../../submodules/FerroHost/adapters/codex/terminal",
         "../../submodules/FerroHost/adapters/grok/terminal",

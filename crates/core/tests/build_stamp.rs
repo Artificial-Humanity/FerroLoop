@@ -370,6 +370,7 @@ mod closure {
                 ferrohost.join("adapters/antigravity/permission-syntax"),
                 ferrohost.join("adapters/claude/settings-syntax"),
                 ferrohost.join("adapters/claude/terminal"),
+                ferrohost.join("adapters/claude/session-maintenance"),
                 ferrohost.join("adapters/codex/permission-syntax"),
                 ferrohost.join("adapters/grok/permission-syntax"),
                 ferrohost.join("adapters/muse/permission-syntax"),

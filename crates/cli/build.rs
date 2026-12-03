@@ -14,6 +14,7 @@ fn main() {
         "../../submodules/FerroHost/adapters/antigravity",
         "../../submodules/FerroHost/adapters/claude",
         "../../submodules/FerroHost/adapters/claude/terminal",
+        "../../submodules/FerroHost/adapters/claude/session-maintenance",
         "../../submodules/FerroHost/adapters/codex",
         "../../submodules/FerroHost/adapters/codex/config-syntax",
         "../../submodules/FerroHost/adapters/codex/terminal",

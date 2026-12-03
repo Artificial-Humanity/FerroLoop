@@ -24,6 +24,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_vendor_adapters",
     "ferrohost_adapter_antigravity",
     "ferrohost_adapter_claude",
+    CLAUDE_SESSION_MAINTENANCE_COMPONENT,
     CLAUDE_TERMINAL_COMPONENT,
     "ferrohost_antigravity_permission_syntax",
     ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT,
@@ -70,6 +71,11 @@ const ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_route_
 
 /// Workspace Cargo package name of the dependency-free Antigravity hosted route evidence leaf.
 pub const ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-antigravity-route-evidence";
+
+const CLAUDE_SESSION_MAINTENANCE_COMPONENT: &str = "ferrohost_claude_session_maintenance";
+
+/// Workspace Cargo package name of the shared Claude transcript maintenance leaf.
+pub const CLAUDE_SESSION_MAINTENANCE_PACKAGE: &str = "ferrohost-claude-session-maintenance";
 
 const CLAUDE_TERMINAL_COMPONENT: &str = "ferrohost_claude_terminal";
 
@@ -210,6 +216,52 @@ pub(crate) fn check_config_and_evidence_isolation(
             })
         {
             for edge in model.edges.iter().filter(|edge| edge.from == component.id) {
+                problems.insert(format!(
+                    "component `{}` must not depend on `{}`",
+                    edge.from, edge.to
+                ));
+            }
+        }
+    }
+    problems.into_iter().collect()
+}
+
+/// Keep Claude transcript mechanics independent of composition and runtime authority.
+pub(crate) fn check_claude_session_maintenance_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    let mut problems = BTreeSet::new();
+    for dep in package_deps {
+        let from = dep.from_package.trim();
+        let to = dep.to_package.trim();
+        if from == CLAUDE_SESSION_MAINTENANCE_PACKAGE
+            && !matches!(
+                to,
+                CLAUDE_SESSION_MAINTENANCE_PACKAGE
+                    | CLAUDE_TERMINAL_PACKAGE
+                    | CONTRACTS_PACKAGE
+                    | "serde_json"
+            )
+        {
+            problems.insert(format!(
+                "package `{from}` must not depend on `{to}` (in `{}`)",
+                dep.manifest_path
+            ));
+        }
+    }
+    for component in &model.components {
+        if component.id == CLAUDE_SESSION_MAINTENANCE_COMPONENT
+            || component.package.as_deref().map(str::trim)
+                == Some(CLAUDE_SESSION_MAINTENANCE_PACKAGE)
+        {
+            for edge in model.edges.iter().filter(|edge| {
+                edge.from == component.id
+                    && !matches!(
+                        edge.to.as_str(),
+                        CLAUDE_TERMINAL_COMPONENT | CONTRACTS_COMPONENT
+                    )
+            }) {
                 problems.insert(format!(
                     "component `{}` must not depend on `{}`",
                     edge.from, edge.to
@@ -904,6 +956,47 @@ mod tests {
                 "package `fl-wire` must not depend on `{catalog}` (found path `fl-wire -> {package} -> {catalog}`)"
             )));
         }
+    }
+
+    #[test]
+    fn claude_session_maintenance_stays_below_composition() {
+        let dependency = |to: &str| PackageDep {
+            from_package: CLAUDE_SESSION_MAINTENANCE_PACKAGE.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let mut model = good_model();
+        model
+            .components
+            .iter_mut()
+            .find(|component| component.id == CLAUDE_SESSION_MAINTENANCE_COMPONENT)
+            .unwrap()
+            .package = Some(CLAUDE_SESSION_MAINTENANCE_PACKAGE.into());
+        model.edges.extend([
+            edge(
+                CLAUDE_SESSION_MAINTENANCE_COMPONENT,
+                CLAUDE_TERMINAL_COMPONENT,
+            ),
+            edge(CLAUDE_SESSION_MAINTENANCE_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        let mut deps = vec![
+            dependency(CLAUDE_TERMINAL_PACKAGE),
+            dependency(CONTRACTS_PACKAGE),
+            dependency("serde_json"),
+        ];
+        assert!(check_claude_session_maintenance_isolation(&deps, &model).is_empty());
+
+        deps.push(dependency("ferrohost-adapter-claude"));
+        model
+            .edges
+            .push(edge(CLAUDE_SESSION_MAINTENANCE_COMPONENT, "fl_wire"));
+        assert_eq!(
+            check_claude_session_maintenance_isolation(&deps, &model),
+            [
+                "component `ferrohost_claude_session_maintenance` must not depend on `fl_wire`",
+                "package `ferrohost-claude-session-maintenance` must not depend on `ferrohost-adapter-claude` (in `Cargo.toml`)",
+            ],
+        );
     }
 
     #[test]

@@ -361,6 +361,10 @@ pub fn check_architecture_conformance(
                 package_deps,
                 model,
             ))
+            .chain(crate::install::check_claude_session_maintenance_isolation(
+                package_deps,
+                model,
+            ))
             .chain(crate::install::check_mcp_target_isolation(
                 package_deps,
                 model,

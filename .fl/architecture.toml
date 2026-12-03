@@ -161,7 +161,7 @@ paths = ["submodules/FerroHost/adapters/antigravity/route-evidence/**"]
 id = "ferrohost_adapter_claude"
 title = "FerroHost Claude Adapter"
 kind = "crate"
-description = "Claude native model and effort catalog, hosted launch arguments, and Doctor evidence"
+description = "Claude native catalog, hosted launch, transcript operations, and Doctor evidence"
 package = "ferrohost-adapter-claude"
 paths = [
     "submodules/FerroHost/adapters/claude/Cargo.toml",
@@ -175,6 +175,14 @@ kind = "crate"
 description = "Static project MCP destination and file layout"
 package = "ferrohost-claude-mcp-target"
 paths = ["submodules/FerroHost/adapters/claude/mcp-target/**"]
+
+[[components]]
+id = "ferrohost_claude_session_maintenance"
+title = "FerroHost Claude Session Maintenance"
+kind = "crate"
+description = "Exact Claude transcript lookup, bounded tail repair, and post-compaction context"
+package = "ferrohost-claude-session-maintenance"
+paths = ["submodules/FerroHost/adapters/claude/session-maintenance/**"]
 
 [[components]]
 id = "ferrohost_claude_settings_syntax"
@@ -713,6 +721,11 @@ label = "uses shared effort labels, settings readers, and ordered MCP fields"
 
 [[edges]]
 from = "ferrohost_adapter_claude"
+to = "ferrohost_claude_session_maintenance"
+label = "implements native Claude Session transcript operations"
+
+[[edges]]
+from = "ferrohost_adapter_claude"
 to = "ferrohost_claude_terminal"
 label = "shares native Claude launch argument rendering"
 
@@ -832,6 +845,16 @@ to = "ferrohost_adapter_support"
 label = "reuses endpoint and model-list parsing primitives"
 
 [[edges]]
+from = "ferrohost_claude_session_maintenance"
+to = "ferrohost_claude_terminal"
+label = "validates Claude session IDs and project transcript paths"
+
+[[edges]]
+from = "ferrohost_claude_session_maintenance"
+to = "ferrohost_contracts"
+label = "uses shared transcript context and typed errors"
+
+[[edges]]
 from = "ferrohost_claude_terminal"
 to = "ferrohost_contracts"
 label = "implements the TerminalLaunch contract"
@@ -887,6 +910,11 @@ label = "delegates Antigravity native permission syntax and transport and review
 from = "ferrohost_antigravity_permission_syntax"
 to = "ferrohost_contracts"
 label = "declares native permission support using shared contract types"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_claude_session_maintenance"
+label = "keeps public Claude transcript helpers backed by native mechanics"
 
 [[edges]]
 from = "fl_core"

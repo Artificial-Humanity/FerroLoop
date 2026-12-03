@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+ferrohost-claude-session-maintenance = { path = "../../submodules/FerroHost/adapters/claude/session-maintenance" }
 ferrohost-antigravity-mcp-target = { path = "../../submodules/FerroHost/adapters/antigravity/mcp-target" }
 ferrohost-claude-mcp-target = { path = "../../submodules/FerroHost/adapters/claude/mcp-target" }
 ferrohost-codex-mcp-target = { path = "../../submodules/FerroHost/adapters/codex/mcp-target" }

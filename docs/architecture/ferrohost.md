@@ -191,8 +191,11 @@ FerroHost's Claude adapter supplies the built-in model IDs, context windows, eff
 and catalog descriptor. FerroLoop adds its compiled permission choices to the composed catalog.
 The native Doctor reads Claude's version and update settings and selects the hosted update
 policy. FerroLoop supplies the merger for that policy and any compiled launch settings.
-The hosted Claude adapter delegates exact-session transcript archival to FerroHost. The Hub
-keeps teardown authorization and tombstone handling.
+The hosted Claude Session delegates exact active and archived transcript lookup, bounded tail
+repair, and post-compaction context to the vendor's session maintenance crate. FerroLoop's
+public transcript helpers use the same crate for embedded Wire callers. The hosted Session
+archives the selected session. The Hub keeps resume eligibility, teardown authorization, and
+tombstone handling.
 
 The native terminal crate interprets context-window tags and versioned Claude model IDs from the
 hosted record and transcript. The Hub applies a positive stored window first, then uses the model

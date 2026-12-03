@@ -26,8 +26,6 @@ use fl_core::vendor_adapter::{
     Adapter, AdapterDescriptor, AttachOrResumeRequest, Catalog, ConfigEffectiveScope, Launch,
     Provenance, Session, TeardownOutcome, TeardownTarget, VendorAdapterError, VendorCatalog,
     VendorConfigSpec, VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
-    estimate_claude_post_compaction_context, find_claude_active_session_transcript_path,
-    find_claude_session_transcript_path, repair_claude_session_transcript_tail,
     validate_claude_session_id,
 };
 use fl_core::{VendorDoctorContext, VendorUpdateStatus};
@@ -64,7 +62,7 @@ impl ClaudeHostAdapter {
         home_dir: &Path,
         vendor_session_id: &str,
     ) -> Result<Option<PathBuf>, VendorAdapterError> {
-        find_claude_session_transcript_path(home_dir, vendor_session_id, true)
+        ClaudeSessionAdapter.find_session_transcript_path(home_dir, vendor_session_id)
     }
 
     /// Locate the active `<session-uuid>.jsonl` transcript file strictly under
@@ -75,7 +73,7 @@ impl ClaudeHostAdapter {
         home_dir: &Path,
         vendor_session_id: &str,
     ) -> Result<Option<PathBuf>, VendorAdapterError> {
-        find_claude_active_session_transcript_path(home_dir, vendor_session_id)
+        ClaudeSessionAdapter.find_active_session_transcript_path(home_dir, vendor_session_id)
     }
 
     /// Inspect only the final non-empty line of `<session-uuid>.jsonl` and truncate any torn
@@ -87,7 +85,7 @@ impl ClaudeHostAdapter {
         &self,
         transcript_path: &Path,
     ) -> Result<usize, VendorAdapterError> {
-        repair_claude_session_transcript_tail(transcript_path)
+        ClaudeSessionAdapter.repair_session_transcript_tail(transcript_path)
     }
 
     /// Estimate post-compaction active context tokens, conversational byte volume, latest real
@@ -96,7 +94,7 @@ impl ClaudeHostAdapter {
         &self,
         transcript_path: &Path,
     ) -> Result<ClaudePostCompactionContext, VendorAdapterError> {
-        estimate_claude_post_compaction_context(transcript_path)
+        ClaudeSessionAdapter.estimate_post_compaction_context(transcript_path)
     }
 }
 
