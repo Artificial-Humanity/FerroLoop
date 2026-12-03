@@ -535,6 +535,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-claude-route-evidence"
+version = "0.1.0"
+
+[[package]]
 name = "ferrohost-claude-session-maintenance"
 version = "0.1.0"
 dependencies = [
@@ -587,6 +591,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-codex-route-evidence"
+version = "0.1.0"
+
+[[package]]
 name = "ferrohost-codex-terminal"
 version = "0.1.0"
 dependencies = [
@@ -623,6 +631,10 @@ version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
 ]
+
+[[package]]
+name = "ferrohost-grok-route-evidence"
+version = "0.1.0"
 
 [[package]]
 name = "ferrohost-grok-terminal"
@@ -665,6 +677,10 @@ version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
 ]
+
+[[package]]
+name = "ferrohost-muse-route-evidence"
+version = "0.1.0"
 
 [[package]]
 name = "ferrohost-muse-terminal"
@@ -870,9 +886,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ferrohost-antigravity-route-evidence",
+ "ferrohost-claude-route-evidence",
  "ferrohost-claude-terminal",
  "ferrohost-codex-config-syntax",
+ "ferrohost-codex-route-evidence",
+ "ferrohost-grok-route-evidence",
  "ferrohost-lemonade-model-evidence",
+ "ferrohost-muse-route-evidence",
  "ferrohost-ollama-model-evidence",
  "fl-core",
  "fl-exec",

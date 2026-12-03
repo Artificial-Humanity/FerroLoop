@@ -161,7 +161,7 @@ paths = ["submodules/FerroHost/adapters/antigravity/permission-syntax/**"]
 id = "ferrohost_antigravity_route_evidence"
 title = "Antigravity Hosted Route Evidence"
 kind = "crate"
-description = "Lexical persona hints and transcript paths for hosted fallback"
+description = "Lexical persona hints and transcript paths for hosted fallback and Usage discovery"
 package = "ferrohost-antigravity-route-evidence"
 paths = ["submodules/FerroHost/adapters/antigravity/route-evidence/**"]
 
@@ -191,6 +191,14 @@ kind = "crate"
 description = "Static project MCP destination and file layout"
 package = "ferrohost-claude-mcp-target"
 paths = ["submodules/FerroHost/adapters/claude/mcp-target/**"]
+
+[[components]]
+id = "ferrohost_claude_route_evidence"
+title = "Claude Route Evidence"
+kind = "crate"
+description = "Lexical transcript paths and candidate identity"
+package = "ferrohost-claude-route-evidence"
+paths = ["submodules/FerroHost/adapters/claude/route-evidence/**"]
 
 [[components]]
 id = "ferrohost_claude_session_maintenance"
@@ -261,6 +269,14 @@ package = "ferrohost-codex-permission-syntax"
 paths = ["submodules/FerroHost/adapters/codex/permission-syntax/**"]
 
 [[components]]
+id = "ferrohost_codex_route_evidence"
+title = "Codex Route Evidence"
+kind = "crate"
+description = "Lexical transcript paths and candidate identity"
+package = "ferrohost-codex-route-evidence"
+paths = ["submodules/FerroHost/adapters/codex/route-evidence/**"]
+
+[[components]]
 id = "ferrohost_codex_terminal"
 title = "FerroHost Codex Terminal"
 kind = "crate"
@@ -303,6 +319,14 @@ kind = "crate"
 description = "Renders Grok permission arguments and declares native permission support"
 package = "ferrohost-grok-permission-syntax"
 paths = ["submodules/FerroHost/adapters/grok/permission-syntax/**"]
+
+[[components]]
+id = "ferrohost_grok_route_evidence"
+title = "Grok Route Evidence"
+kind = "crate"
+description = "Lexical transcript paths and candidate identity"
+package = "ferrohost-grok-route-evidence"
+paths = ["submodules/FerroHost/adapters/grok/route-evidence/**"]
 
 [[components]]
 id = "ferrohost_grok_terminal"
@@ -382,6 +406,14 @@ kind = "crate"
 description = "Selects native approval, sandbox and profile forms and renders Muse permission arguments"
 package = "ferrohost-muse-permission-syntax"
 paths = ["submodules/FerroHost/adapters/muse/permission-syntax/**"]
+
+[[components]]
+id = "ferrohost_muse_route_evidence"
+title = "Muse Route Evidence"
+kind = "crate"
+description = "Lexical transcript paths and candidate identity"
+package = "ferrohost-muse-route-evidence"
+paths = ["submodules/FerroHost/adapters/muse/route-evidence/**"]
 
 [[components]]
 id = "ferrohost_muse_terminal"
@@ -728,6 +760,31 @@ label = "re-exports Doctor, TerminalLaunch, and vendor launch, session and permi
 from = "fl_wire"
 to = "ferrohost_contracts"
 label = "adapts the native terminal capability to Wire launch and admission"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_antigravity_route_evidence"
+label = "uses native Antigravity transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_claude_route_evidence"
+label = "uses native Claude transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_codex_route_evidence"
+label = "uses native Codex transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_grok_route_evidence"
+label = "uses native Grok transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_muse_route_evidence"
+label = "uses native Muse transcript discovery facts for Usage"
 
 [[edges]]
 from = "fl_wire"

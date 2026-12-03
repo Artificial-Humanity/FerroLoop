@@ -28,6 +28,10 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     CLAUDE_TERMINAL_COMPONENT,
     "ferrohost_antigravity_permission_syntax",
     ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT,
+    CLAUDE_ROUTE_EVIDENCE_COMPONENT,
+    CODEX_ROUTE_EVIDENCE_COMPONENT,
+    GROK_ROUTE_EVIDENCE_COMPONENT,
+    MUSE_ROUTE_EVIDENCE_COMPONENT,
     "ferrohost_claude_settings_syntax",
     "ferrohost_codex_permission_syntax",
     "ferrohost_grok_permission_syntax",
@@ -73,9 +77,30 @@ pub const CONTRACTS_COMPONENT: &str = "ferrohost_contracts";
 pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
 
 const ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_route_evidence";
+const CLAUDE_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_claude_route_evidence";
+const CODEX_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_codex_route_evidence";
+const GROK_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_grok_route_evidence";
+const MUSE_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_muse_route_evidence";
+
+const ROUTE_EVIDENCE_COMPONENTS: &[&str] = &[
+    ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT,
+    CLAUDE_ROUTE_EVIDENCE_COMPONENT,
+    CODEX_ROUTE_EVIDENCE_COMPONENT,
+    GROK_ROUTE_EVIDENCE_COMPONENT,
+    MUSE_ROUTE_EVIDENCE_COMPONENT,
+];
 
 /// Workspace Cargo package name of the dependency-free Antigravity hosted route evidence leaf.
 pub const ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-antigravity-route-evidence";
+
+/// Workspace Cargo package names of the dependency-free lexical route evidence leaves.
+pub const ROUTE_EVIDENCE_PACKAGES: &[&str] = &[
+    ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE,
+    "ferrohost-claude-route-evidence",
+    "ferrohost-codex-route-evidence",
+    "ferrohost-grok-route-evidence",
+    "ferrohost-muse-route-evidence",
+];
 
 const CLAUDE_SESSION_MAINTENANCE_COMPONENT: &str = "ferrohost_claude_session_maintenance";
 
@@ -192,7 +217,7 @@ pub(crate) fn check_config_and_evidence_isolation(
         let to = dep.to_package.trim();
         let allowed = match from {
             CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
-            ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE => to.is_empty(),
+            _ if ROUTE_EVIDENCE_PACKAGES.contains(&from) => to.is_empty(),
             _ if LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&from) => to == from || to == "serde_json",
             _ => continue,
         };
@@ -207,18 +232,18 @@ pub(crate) fn check_config_and_evidence_isolation(
         if matches!(
             component.id.as_str(),
             CODEX_CONFIG_SYNTAX_COMPONENT
-                | ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT
                 | LEMONADE_MODEL_EVIDENCE_COMPONENT
                 | OLLAMA_MODEL_EVIDENCE_COMPONENT
-        ) || component
-            .package
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|package| {
-                package == CODEX_CONFIG_SYNTAX_PACKAGE
-                    || package == ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE
-                    || LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package)
-            })
+        ) || ROUTE_EVIDENCE_COMPONENTS.contains(&component.id.as_str())
+            || component
+                .package
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|package| {
+                    package == CODEX_CONFIG_SYNTAX_PACKAGE
+                        || ROUTE_EVIDENCE_PACKAGES.contains(&package)
+                        || LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package)
+                })
         {
             for edge in model.edges.iter().filter(|edge| edge.from == component.id) {
                 problems.insert(format!(
