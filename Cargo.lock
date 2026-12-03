@@ -1010,6 +1010,7 @@ dependencies = [
  "ferrohost-claude-model-evidence",
  "ferrohost-claude-quota-evidence",
  "ferrohost-claude-route-evidence",
+ "ferrohost-claude-settings-syntax",
  "ferrohost-claude-terminal",
  "ferrohost-claude-transcript-evidence",
  "ferrohost-codex-config-syntax",
