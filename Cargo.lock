@@ -557,6 +557,9 @@ dependencies = [
 [[package]]
 name = "ferrohost-claude-route-evidence"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "ferrohost-claude-session-maintenance"
@@ -1052,6 +1055,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "ferrohost-antigravity-route-evidence",
+ "ferrohost-claude-route-evidence",
  "ferrohost-claude-terminal",
  "ferrohost-codex-terminal",
  "ferrohost-contracts",

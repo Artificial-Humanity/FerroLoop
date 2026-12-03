@@ -212,7 +212,7 @@ paths = ["submodules/FerroHost/adapters/claude/mcp-target/**"]
 id = "ferrohost_claude_route_evidence"
 title = "Claude Route Evidence"
 kind = "crate"
-description = "Lexical transcript paths and candidate identity"
+description = "Lexical transcript paths and recorded pane syntax"
 package = "ferrohost-claude-route-evidence"
 paths = ["submodules/FerroHost/adapters/claude/route-evidence/**"]
 
@@ -806,6 +806,11 @@ label = "uses native Muse transcript discovery facts for Usage"
 from = "fl_wire"
 to = "ferrohost_antigravity_route_evidence"
 label = "reads native Antigravity hosted fallback route evidence"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_claude_route_evidence"
+label = "reads native Claude transcript and recorded pane evidence"
 
 [[edges]]
 from = "fl_wire"

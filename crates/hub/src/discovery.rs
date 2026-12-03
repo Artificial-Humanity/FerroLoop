@@ -6613,9 +6613,9 @@ fn scan_workspace_for_arch_inner(
         workspace_packages.insert(ident, pkg_name.to_string());
 
         let mut recorded_any = false;
-        let dependency_free_leaf =
+        let route_evidence_leaf =
             fl_core::install::ROUTE_EVIDENCE_PACKAGES.contains(&pkg_name.trim());
-        let strict_leaf = dependency_free_leaf
+        let strict_leaf = route_evidence_leaf
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
             || pkg_name == fl_core::install::CLAUDE_SESSION_MAINTENANCE_PACKAGE
             || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE
@@ -6665,7 +6665,7 @@ fn scan_workspace_for_arch_inner(
             package_deps.push(PackageDep {
                 from_package: pkg_name.to_string(),
                 // Distinguish manifest presence from a real self dev-dependency.
-                to_package: if dependency_free_leaf {
+                to_package: if route_evidence_leaf {
                     String::new()
                 } else {
                     pkg_name.to_string()
@@ -7912,7 +7912,7 @@ inherited = { package = "ferrohost-adapter-antigravity", version = "1" }
             format!(
                 r#"{clean}
 [dependencies]
-serde_json = "1"
+json_syntax = {{ package = "serde_json", version = "1" }}
 
 [dev-dependencies]
 {package} = {{ path = "." }}
@@ -7932,8 +7932,11 @@ inherited.workspace = true
             "fl-mcp",
             "ferrohost-adapter-antigravity",
         ]
-        .map(|dep| format!("package `{package}` must not depend on `{dep}` (in `{rel_manifest}`)"));
-        assert_eq!(forbidden(&model), BTreeSet::from(expected));
+        .into_iter()
+        .filter(|dep| package != "ferrohost-claude-route-evidence" || *dep != "serde_json")
+        .map(|dep| format!("package `{package}` must not depend on `{dep}` (in `{rel_manifest}`)"))
+        .collect::<BTreeSet<_>>();
+        assert_eq!(forbidden(&model), expected);
 
         fs::write(&manifest, &clean).unwrap();
         model.edges.push(fl_core::ArchEdge {

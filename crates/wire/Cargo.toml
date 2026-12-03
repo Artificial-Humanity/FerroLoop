@@ -13,6 +13,7 @@ tempfile = { workspace = true, optional = true }
 anyhow.workspace = true
 base64.workspace = true
 ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/route-evidence" }
+ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
 ferrohost-claude-terminal = { path = "../../submodules/FerroHost/adapters/claude/terminal" }
 ferrohost-codex-terminal = { path = "../../submodules/FerroHost/adapters/codex/terminal" }
 ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }

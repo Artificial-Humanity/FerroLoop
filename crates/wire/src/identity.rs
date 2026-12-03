@@ -7,6 +7,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ferrohost_claude_route_evidence::project_transcript_candidates;
 use fl_core::agent::{AgentRole, AgentStatus};
 use fl_core::at::At;
 use fl_core::state::validate_slug;
@@ -6175,19 +6176,9 @@ fn resolve_claude_session_persona(
         }
     }
 
-    let projects_dir = home.join(".claude").join("projects");
-    let target_fname = format!("{sid}.jsonl");
-    if let Ok(proj_dirs) = fs::read_dir(&projects_dir) {
-        for pentry in proj_dirs.flatten() {
-            let candidate = pentry.path().join(&target_fname);
-            if candidate.exists()
-                && let Some(norm) = scan_transcript_for_persona(&candidate, 100)
-            {
-                return Some(norm);
-            }
-        }
-    }
-    None
+    project_transcript_candidates(home, sid)
+        .filter(|candidate| candidate.exists())
+        .find_map(|candidate| scan_transcript_for_persona(&candidate, 100))
 }
 
 fn resolve_claude_pid_persona(
@@ -6196,7 +6187,6 @@ fn resolve_claude_pid_persona(
     known_personas: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     let sessions_dir = home.join(".claude").join("sessions");
-    let projects_dir = home.join(".claude").join("projects");
     let mut pid = start_pid;
     for _ in 0..8 {
         if pid <= 1 {
@@ -6215,18 +6205,13 @@ fn resolve_claude_pid_persona(
                 .filter_map(|s| std::str::from_utf8(s).ok())
                 .collect();
             for win in args.windows(2) {
-                if (win[0] == "--session-id" || win[0] == "--resume") && !win[1].is_empty() {
-                    let target_fname = format!("{}.jsonl", win[1]);
-                    if let Ok(proj_dirs) = fs::read_dir(&projects_dir) {
-                        for pentry in proj_dirs.flatten() {
-                            let candidate = pentry.path().join(&target_fname);
-                            if candidate.exists()
-                                && let Some(norm) = scan_transcript_for_persona(&candidate, 50)
-                            {
-                                return Some(norm);
-                            }
-                        }
-                    }
+                if (win[0] == "--session-id" || win[0] == "--resume")
+                    && !win[1].is_empty()
+                    && let Some(norm) = project_transcript_candidates(home, win[1])
+                        .filter(|candidate| candidate.exists())
+                        .find_map(|candidate| scan_transcript_for_persona(&candidate, 50))
+                {
+                    return Some(norm);
                 }
             }
         }
@@ -7137,6 +7122,65 @@ mod tests {
                 session_id,
                 ..
             }) if session_id == "wendy-session-uuid"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_route_identity_continues_after_an_existing_transcript_without_persona() {
+        use std::os::unix::fs::symlink;
+
+        const RAW_ID: &str = "  legacy-session-id  ";
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let sessions = home.join(".claude/sessions");
+        let projects = home.join(".claude/projects");
+        fs::create_dir_all(&sessions).unwrap();
+        for name in ["first", "second"] {
+            fs::create_dir_all(projects.join(name)).unwrap();
+        }
+        let candidates: Vec<_> = fs::read_dir(&projects)
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .join(format!("{}.jsonl", RAW_ID.trim()))
+            })
+            .collect();
+        fs::write(&candidates[0], "{}\n").unwrap();
+        let transcript = home.join("transcript.jsonl");
+        symlink(&transcript, &candidates[1]).unwrap();
+        fs::write(
+            sessions.join("4242.json"),
+            serde_json::json!({
+                "pid": 1,
+                "name": "derived",
+                "nameSource": "derived",
+                "sessionId": RAW_ID,
+                "messagingSocketPath": home.join("unused.sock"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let declaration = r#"{"type":"user","message":{"role":"user","content":"You are Riley and you are an assistant on the Website project."}}"#;
+        let discover = |prefix_lines| {
+            fs::write(
+                &transcript,
+                format!("{}{declaration}\n", "{}\n".repeat(prefix_lines)),
+            )
+            .unwrap();
+            let mut table = RouteTable::default();
+            table.discover_claude_routes(home, false, &At::from_unix_millis(100));
+            table
+        };
+        assert!(
+            discover(100).get("riley").is_none(),
+            "line 101 is out of bounds"
+        );
+        assert!(matches!(
+            discover(99).get("riley").map(|entry| &entry.route),
+            Some(VendorRoute::Claude { pid: 4242, session_id, .. }) if session_id == RAW_ID
         ));
     }
 

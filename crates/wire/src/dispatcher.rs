@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use ferrohost_antigravity_route_evidence::{
     VENDOR_ID as AGY_VENDOR_ID, host_fallback_persona_hint, host_fallback_transcript_path,
 };
+use ferrohost_claude_route_evidence::{
+    project_transcript_candidates, session_ids_for_reported_tmux_pane,
+};
 use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
 use ferrohost_contracts::is_horizontal_rule_line;
 use sha2::{Digest, Sha256};
@@ -6899,41 +6902,13 @@ fn resolve_claude_transcript_for_target(
         }
     }
 
-    if candidate_sid.is_none()
-        && cleaned_trimmed.starts_with('%')
-        && let Ok(entries) = fs::read_dir(home.join(".claude").join("sessions"))
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                && val
-                    .get("tmux")
-                    .and_then(|v| v.as_str())
-                    .and_then(|t| t.trim().rsplit('.').next())
-                    == Some(cleaned_trimmed)
-                && let Some(sid) = val.get("sessionId").and_then(|v| v.as_str()).map(str::trim)
-                && is_valid_uuid_str(sid)
-            {
-                candidate_sid = Some(sid.to_string());
-                break;
-            }
-        }
+    if candidate_sid.is_none() && cleaned_trimmed.starts_with('%') {
+        candidate_sid = session_ids_for_reported_tmux_pane(&home, cleaned_trimmed)
+            .find(|sid| is_valid_uuid_str(sid));
     }
 
     let sid = candidate_sid?;
-    let target_fname = format!("{sid}.jsonl");
-    let projects_dir = home.join(".claude").join("projects");
-    for pentry in fs::read_dir(&projects_dir).ok()?.flatten() {
-        let candidate = pentry.path().join(&target_fname);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    project_transcript_candidates(&home, &sid).find(|candidate| candidate.is_file())
 }
 
 fn resolve_muse_transcript_for_target(
@@ -18731,6 +18706,156 @@ exit 1"#,
         .expect_err("dialog appearing during confirmation must abort without retry Enter");
         assert_eq!(dialog_retries, 0);
         assert!(err.contains("unconfirmed"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_route_transcript_preserves_precedence_and_lexical_candidates() {
+        use std::os::unix::fs::symlink;
+
+        const FIRST: &str = "550E8400-E29B-41D4-A716-446655440044";
+        const SECOND: &str = "550e8400-e29b-41d4-a716-446655440055";
+        const PANE: &str = "%legacy-pane";
+
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let _home = EnvGuard::set("HOME", tmp.path());
+        let _no_disable = EnvGuard::remove("FL_WIRE_DISABLE_HOST_DISCOVERY");
+        let routes_path = tmp.path().join("routes.json");
+        let _routes = EnvGuard::set("FL_WIRE_ROUTES", &routes_path);
+        let mut table = RouteTable::default();
+        table.upsert_explicit(
+            "riley",
+            VendorRoute::Claude {
+                pid: 42,
+                session_id: SECOND.into(),
+                socket_path: tmp.path().join("unused.sock"),
+                key_path: None,
+            },
+            At::from_unix_millis(100),
+        );
+        table.upsert_explicit(
+            "other",
+            VendorRoute::Codex {
+                thread_id: FIRST.into(),
+                cwd: None,
+            },
+            At::from_unix_millis(100),
+        );
+        table.save(Some(&routes_path)).unwrap();
+
+        let sessions = tmp.path().join(".claude/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        for index in 0..7 {
+            fs::write(sessions.join(format!("session-{index}.json")), "").unwrap();
+        }
+        fs::write(
+            sessions.join("ignored.JSON"),
+            serde_json::json!({"tmux": PANE, "sessionId": SECOND}).to_string(),
+        )
+        .unwrap();
+        fs::create_dir(sessions.join("directory.json")).unwrap();
+        let sidecars: Vec<_> = fs::read_dir(&sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("session-")
+            })
+            .collect();
+        fs::write(&sidecars[0], [0xff]).unwrap();
+        fs::write(&sidecars[1], "malformed JSON").unwrap();
+        for (path, sidecar) in sidecars[2..].iter().zip([
+            serde_json::json!({"tmux": PANE, "sessionId": 42}),
+            serde_json::json!({"tmux": PANE, "sessionId": " invalid UUID "}),
+            serde_json::json!({"tmux": format!("{PANE}.%unmatched"), "sessionId": SECOND}),
+            serde_json::json!({
+                "tmux": format!(" main:@0.{PANE}  "),
+                "sessionId": format!("  {FIRST} "),
+                "pid": {"unrelated": "field"},
+            }),
+            serde_json::json!({"tmux": PANE, "sessionId": SECOND}),
+        ]) {
+            fs::write(path, sidecar.to_string()).unwrap();
+        }
+
+        let projects = tmp.path().join(".claude/projects");
+        for name in ["one", "two", "three", "four"] {
+            fs::create_dir_all(projects.join(name)).unwrap();
+        }
+        let candidates: Vec<_> = fs::read_dir(&projects)
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join(format!("{FIRST}.jsonl")))
+            .collect();
+        fs::create_dir(&candidates[0]).unwrap();
+        symlink(tmp.path().join("absent"), &candidates[1]).unwrap();
+        let transcript = tmp.path().join("transcript.jsonl");
+        fs::write(&transcript, "{}\n").unwrap();
+        symlink(&transcript, &candidates[2]).unwrap();
+        fs::write(&candidates[3], "{}\n").unwrap();
+        let second = candidates[0].with_file_name(format!("{SECOND}.jsonl"));
+        fs::write(&second, "{}\n").unwrap();
+
+        for target in [PANE, &format!("  ={FIRST}=  ")] {
+            assert_eq!(
+                resolve_claude_transcript_for_target(target, Some("invalid-id")).as_ref(),
+                Some(&candidates[2])
+            );
+            assert_eq!(
+                resolve_claude_transcript_for_target(target, Some(&format!("  {SECOND}  ")))
+                    .as_ref(),
+                Some(&second)
+            );
+        }
+        for target in ["Claude:RiLey", "riley.Claude"] {
+            assert_eq!(
+                resolve_claude_transcript_for_target(target, None).as_ref(),
+                Some(&second)
+            );
+            assert_eq!(
+                resolve_claude_transcript_for_target(target, Some(FIRST)).as_ref(),
+                Some(&candidates[2])
+            );
+        }
+        assert_eq!(
+            resolve_claude_transcript_for_target("claude:other", None),
+            None
+        );
+        {
+            let _disabled = EnvGuard::set("FL_WIRE_DISABLE_HOST_DISCOVERY", Path::new("1"));
+            assert_eq!(
+                resolve_claude_transcript_for_target(PANE, Some(SECOND)),
+                None
+            );
+        }
+        {
+            let _no_home = EnvGuard::remove("HOME");
+            assert_eq!(
+                resolve_claude_transcript_for_target(PANE, Some(SECOND)),
+                None
+            );
+        }
+
+        for path in &candidates[2..] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::create_dir_all(candidates[0].parent().unwrap().join("nested")).unwrap();
+        fs::write(
+            candidates[0]
+                .parent()
+                .unwrap()
+                .join("nested")
+                .join(format!("{FIRST}.jsonl")),
+            "{}\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_claude_transcript_for_target(PANE, None), None);
+        assert_eq!(
+            resolve_claude_transcript_for_target(PANE, Some(SECOND)),
+            Some(second)
+        );
     }
 
     #[test]

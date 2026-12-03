@@ -101,10 +101,12 @@ const ROUTE_EVIDENCE_COMPONENTS: &[&str] = &[
 /// Workspace Cargo package name of the dependency-free Antigravity hosted route evidence leaf.
 pub const ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-antigravity-route-evidence";
 
-/// Workspace Cargo package names of the dependency-free lexical route evidence leaves.
+const CLAUDE_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-claude-route-evidence";
+
+/// Workspace Cargo package names of the native route evidence leaves.
 pub const ROUTE_EVIDENCE_PACKAGES: &[&str] = &[
     ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE,
-    "ferrohost-claude-route-evidence",
+    CLAUDE_ROUTE_EVIDENCE_PACKAGE,
     "ferrohost-codex-route-evidence",
     "ferrohost-grok-route-evidence",
     "ferrohost-muse-route-evidence",
@@ -225,6 +227,7 @@ pub(crate) fn check_config_and_evidence_isolation(
         let to = dep.to_package.trim();
         let allowed = match from {
             CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
+            CLAUDE_ROUTE_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
             _ if ROUTE_EVIDENCE_PACKAGES.contains(&from) => to.is_empty(),
             _ if LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&from) => to == from || to == "serde_json",
             _ => continue,
