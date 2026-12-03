@@ -7104,20 +7104,18 @@ fn resolve_project_cwd_for_area<S: Catalog>(
                     .slug()
                     .is_some_and(|slug| slug.eq_ignore_ascii_case(project))
             });
-            let linked_exact = if let Some(path) = linked_path
-                && bindings.clone().all(|entry| entry.cwd.is_none())
-            {
-                match anchored_registered_dir(path) {
-                    Some(registered) => registered == root,
-                    // A config entry with the same path cannot make a redirected root
-                    // valid. A distinct local binding can provide a replica-local root.
-                    None if bindings
-                        .any(|entry| same_registered_path(Path::new(&entry.root), path)) =>
-                    {
-                        return Err(unavailable());
-                    }
-                    None => false,
+            let linked_exact = if let Some(path) = linked_path {
+                let registered = anchored_registered_dir(path);
+                // A policy chooses the launch directory within a valid binding. A
+                // same-path config entry cannot vouch for a redirected registry root.
+                if registered.is_none()
+                    && bindings
+                        .clone()
+                        .any(|entry| same_registered_path(Path::new(&entry.root), path))
+                {
+                    return Err(unavailable());
                 }
+                registered.as_ref() == Some(&root) && bindings.all(|entry| entry.cwd.is_none())
             } else {
                 false
             };
@@ -15331,18 +15329,26 @@ mod tests {
         std::fs::create_dir(&original).unwrap();
         std::fs::create_dir(&decoy).unwrap();
         let original = original.canonicalize().unwrap();
-        write_project_bindings(home.path(), std::slice::from_ref(&original));
         let store = MemStore::default();
         register_linked_project(&store, &original);
         std::fs::remove_dir(&original).unwrap();
         std::os::unix::fs::symlink(decoy, &original).unwrap();
-        let error =
-            resolve_project_cwd(&store, "audio-suite", Some(home.path()), Some(home.path()))
-                .unwrap_err();
-        assert_eq!(
-            error,
-            LifecycleError::Invalid("registered project root unavailable for audio-suite".into())
-        );
+        for policy in ["", "cwd='exact'", "cwd='workspace'"] {
+            write_project_bindings(home.path(), std::slice::from_ref(&original));
+            let config = home.path().join(".config/fl/config.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(config, format!("{text}{policy}\n")).unwrap();
+            let error =
+                resolve_project_cwd(&store, "audio-suite", Some(home.path()), Some(home.path()))
+                    .unwrap_err();
+            assert_eq!(
+                error,
+                LifecycleError::Invalid(
+                    "registered project root unavailable for audio-suite".into()
+                ),
+                "{policy:?}",
+            );
+        }
     }
 
     #[test]
