@@ -260,7 +260,7 @@ paths = ["submodules/FerroHost/adapters/claude/session-maintenance/**"]
 id = "ferrohost_claude_settings_syntax"
 title = "Claude Settings Syntax"
 kind = "crate"
-description = "Merges and renders inline Claude settings and declares native permission support"
+description = "Reads and renders Claude permission settings and declares native permission support"
 package = "ferrohost-claude-settings-syntax"
 paths = ["submodules/FerroHost/adapters/claude/settings-syntax/**"]
 
@@ -276,7 +276,7 @@ paths = ["submodules/FerroHost/adapters/claude/terminal/**"]
 id = "ferrohost_claude_transcript_evidence"
 title = "Claude Transcript Evidence"
 kind = "crate"
-description = "Decodes native usage evidence from Claude assistant rows"
+description = "Decodes usage, rate-limit, and permission mode evidence from Claude transcripts"
 package = "ferrohost-claude-transcript-evidence"
 paths = ["submodules/FerroHost/adapters/claude/transcript-evidence/**"]
 
@@ -304,7 +304,7 @@ paths = ["submodules/FerroHost/adapters/codex/app-server-protocol/**"]
 id = "ferrohost_codex_config_syntax"
 title = "Codex Config Syntax"
 kind = "crate"
-description = "Codex launch configuration paths and read-only project trust syntax"
+description = "Codex configuration paths, project trust, and approval policy syntax"
 package = "ferrohost-codex-config-syntax"
 paths = ["submodules/FerroHost/adapters/codex/config-syntax/**"]
 
@@ -905,13 +905,18 @@ label = "uses native Claude transcript discovery facts for Usage"
 
 [[edges]]
 from = "fl_hub"
+to = "ferrohost_claude_settings_syntax"
+label = "reads the native default permission mode from Claude settings"
+
+[[edges]]
+from = "fl_hub"
 to = "ferrohost_claude_transcript_evidence"
-label = "uses native Claude assistant usage evidence"
+label = "uses native Claude transcript usage, rate-limit, and permission evidence"
 
 [[edges]]
 from = "fl_hub"
 to = "ferrohost_codex_model_evidence"
-label = "uses native Codex session model and context observations"
+label = "uses native Codex session model, context, and permission observations"
 
 [[edges]]
 from = "fl_hub"
@@ -1393,7 +1398,7 @@ label = "interprets Claude model context evidence for resume policy"
 [[edges]]
 from = "fl_hub"
 to = "ferrohost_codex_config_syntax"
-label = "uses native Codex launch configuration paths"
+label = "uses native Codex configuration paths and observed approval behavior"
 
 [[edges]]
 from = "fl_mcp"
