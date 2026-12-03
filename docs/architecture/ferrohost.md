@@ -191,6 +191,8 @@ FerroHost's Claude adapter supplies the built-in model IDs, context windows, eff
 and catalog descriptor. FerroLoop adds its compiled permission choices to the composed catalog.
 The native Doctor reads Claude's version and update settings and selects the hosted update
 policy. FerroLoop supplies the merger for that policy and any compiled launch settings.
+The hosted Claude adapter delegates exact-session transcript archival to FerroHost. The Hub
+keeps teardown authorization and tombstone handling.
 
 ### Native Codex catalog and passive Doctor
 
