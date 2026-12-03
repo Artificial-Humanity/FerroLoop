@@ -816,7 +816,12 @@ label = "implements the TerminalLaunch contract"
 [[edges]]
 from = "ferrohost_adapter_muse"
 to = "ferrohost_contracts"
-label = "implements the Doctor contract"
+label = "implements the Doctor and MCP render contracts"
+
+[[edges]]
+from = "ferrohost_adapter_muse"
+to = "ferrohost_muse_mcp_target"
+label = "uses the native Muse project MCP destination"
 
 [[edges]]
 from = "ferrohost_adapter_muse"

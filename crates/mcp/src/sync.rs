@@ -288,8 +288,9 @@ impl fmt::Display for Plan {
 /// directory of ownership records; `replace` names the refused entries to
 /// overwrite. Reads, never writes.
 ///
-/// Call [`vendor::install_grok_mcp_adapter`] before planning an enabled server
-/// whose catalog permits Grok.
+/// Install the [Grok](vendor::install_grok_mcp_adapter) and
+/// [Muse](vendor::install_muse_mcp_adapter) renderers before planning an enabled
+/// server whose catalog permits the corresponding vendor.
 pub fn plan(
     root: &Path,
     catalog: &Catalog,
@@ -697,10 +698,7 @@ fn desired(
             if !server.is_for(v) {
                 continue;
             }
-            if v == VendorName::Grok {
-                // A regular refusal omits the desired entry and can remove owned entries.
-                vendor::grok_mcp_adapter()?;
-            }
+            vendor::require_renderer(v)?;
             match vendor::vendor(v).render(name, server) {
                 Ok(entry) => {
                     desired
@@ -954,7 +952,7 @@ env.NOTES_TOKEN = { secret = true }
     }
 
     fn fixture() -> Fixture {
-        vendor::fixtures::install_grok_test_renderer();
+        vendor::fixtures::install_test_renderers();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("app");
         fs::create_dir(&root).unwrap();

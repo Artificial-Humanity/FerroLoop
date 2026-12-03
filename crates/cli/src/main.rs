@@ -787,9 +787,11 @@ fn composed_terminal_adapters() -> fl_wire::vendor_adapter::HostVendorAdapterReg
     )
 }
 
-fn compose_grok_mcp_adapter() {
+fn compose_project_mcp_adapters() {
     fl_mcp::vendor::install_grok_mcp_adapter(fl_vendor_adapters::default_grok_mcp_adapter())
         .expect("could not install the Grok MCP renderer before command dispatch");
+    fl_mcp::vendor::install_muse_mcp_adapter(fl_vendor_adapters::default_muse_mcp_adapter())
+        .expect("could not install the Muse MCP renderer before command dispatch");
 }
 
 fn main() {
@@ -811,7 +813,7 @@ fn main() {
         _ => {}
     }
 
-    compose_grok_mcp_adapter();
+    compose_project_mcp_adapters();
 
     // Wire and Hub look up CLI adapters through the same registry. Compose it before
     // parsing either the normal command line or an alternate executable name.

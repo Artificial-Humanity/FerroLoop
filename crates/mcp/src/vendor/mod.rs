@@ -11,6 +11,7 @@ mod custom;
 mod grok;
 mod json;
 mod muse;
+mod native;
 
 pub use antigravity::Antigravity;
 pub use claude::Claude;
@@ -22,12 +23,13 @@ pub use custom::{
     register_target, target_file_key,
 };
 pub(crate) use custom::{custom_name, custom_names, custom_vendor};
-pub(crate) use grok::grok_mcp_adapter;
-pub use grok::{Grok, install_grok_mcp_adapter};
+pub use grok::Grok;
 pub use muse::Muse;
+pub(crate) use native::require_renderer;
+pub use native::{install_grok_mcp_adapter, install_muse_mcp_adapter};
 
 use crate::catalog::{EnvValue, HeaderValue, Server, VendorName};
-use ferrohost_contracts::{McpProjectLayout, McpProjectTarget};
+use ferrohost_contracts::{McpConfig, McpConfigValue, McpProjectLayout, McpProjectTarget};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -206,6 +208,31 @@ enum Field {
 #[derive(Default)]
 struct Fields(Vec<(&'static str, Field)>);
 
+impl From<McpConfig<'_>> for Fields {
+    fn from(config: McpConfig<'_>) -> Self {
+        Self(
+            config
+                .into_iter()
+                .map(|(key, value)| {
+                    let field = match value {
+                        McpConfigValue::Text(value) => Field::Text(value.to_owned()),
+                        McpConfigValue::List(values) => {
+                            Field::List(values.into_iter().map(str::to_owned).collect())
+                        }
+                        McpConfigValue::Map(values) => Field::Map(
+                            values
+                                .into_iter()
+                                .map(|(key, value)| (key.to_owned(), value.into_owned()))
+                                .collect(),
+                        ),
+                    };
+                    (key, field)
+                })
+                .collect(),
+        )
+    }
+}
+
 impl Fields {
     fn text(&mut self, key: &'static str, value: &str) {
         self.0.push((key, Field::Text(value.to_string())));
@@ -268,25 +295,25 @@ fn refuse(vendor: VendorName, server: &str, reason: String) -> VendorRefusal {
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::Vendor;
-    use crate::catalog::{Catalog, Server};
+    use crate::catalog::{Catalog, Server, VendorName};
     use ferrohost_contracts::{Adapter, Mcp, McpConfig, McpConfigValue, McpServer};
     use std::path::Path;
     use std::sync::Once;
 
     /// Exercises the shared writer without linking any concrete adapter in this crate.
-    pub(crate) fn install_grok_test_renderer() {
+    pub(crate) fn install_test_renderers() {
         #[derive(Debug)]
-        struct TestRenderer;
+        struct TestRenderer(VendorName, &'static [&'static str]);
 
         impl Adapter for TestRenderer {
             fn vendor_id(&self) -> &'static str {
-                "grok"
+                self.0.as_str()
             }
         }
 
         impl Mcp for TestRenderer {
             fn config_targets(&self) -> &'static [&'static str] {
-                &[".grok/config.toml"]
+                self.1
             }
 
             fn write_config<'a>(&self, server: McpServer<'a>) -> Result<McpConfig<'a>, String> {
@@ -297,15 +324,27 @@ pub(crate) mod fixtures {
                         ("args", List(args.iter().map(String::as_str).collect())),
                     ]),
                     McpServer::Http { url, .. } => Ok(vec![("url", Text(url))]),
-                    McpServer::Sse { .. } => {
+                    McpServer::Sse { .. } if self.0 == VendorName::Grok => {
                         Err("Grok connects to streamable HTTP servers only, not SSE".into())
                     }
+                    McpServer::Sse { url, .. } => Ok(vec![("url", Text(url))]),
                 }
             }
         }
 
         static INSTALL: Once = Once::new();
-        INSTALL.call_once(|| super::install_grok_mcp_adapter(&TestRenderer).unwrap());
+        INSTALL.call_once(|| {
+            super::install_grok_mcp_adapter(&TestRenderer(
+                VendorName::Grok,
+                &[".grok/config.toml"],
+            ))
+            .unwrap();
+            super::install_muse_mcp_adapter(&TestRenderer(
+                VendorName::Muse,
+                &[".muse/settings.json"],
+            ))
+            .unwrap();
+        });
     }
 
     /// A stdio server with a literal and a secret environment variable.
@@ -411,7 +450,7 @@ mod tests {
 
     #[test]
     fn an_entry_fl_writes_reads_back_as_the_bytes_it_rendered() {
-        install_grok_test_renderer();
+        install_test_renderers();
         for v in VendorName::ALL {
             let v = vendor(v);
             let foreign = match v.name() {
@@ -459,7 +498,7 @@ mod tests {
 
     #[test]
     fn removing_what_was_added_leaves_the_file_as_it_was() {
-        install_grok_test_renderer();
+        install_test_renderers();
         for v in VendorName::ALL {
             let v = vendor(v);
             let text = match v.name() {
@@ -489,7 +528,7 @@ mod tests {
 
     #[test]
     fn a_secret_value_in_the_environment_reaches_no_rendered_entry() {
-        install_grok_test_renderer();
+        install_test_renderers();
         // Set for every test run by cargo, so a vendor that read the
         // environment would find a value here.
         let value = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
@@ -524,6 +563,7 @@ mod tests {
             include_str!("codex.rs"),
             include_str!("antigravity.rs"),
             include_str!("muse.rs"),
+            include_str!("native.rs"),
             include_str!("grok.rs"),
         ] {
             for read in ["env::var", "var_os"] {

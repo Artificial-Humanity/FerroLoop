@@ -869,7 +869,7 @@ env.NOTES_TOKEN = { secret = true }
         /// A git repository ignoring every file `fl mcp` writes, with this catalog.
         fn new(catalog: &str) -> Project {
             static COMPOSE_MCP: std::sync::Once = std::sync::Once::new();
-            COMPOSE_MCP.call_once(crate::compose_grok_mcp_adapter);
+            COMPOSE_MCP.call_once(crate::compose_project_mcp_adapters);
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("app");
             fs::create_dir_all(root.join(".fl")).unwrap();

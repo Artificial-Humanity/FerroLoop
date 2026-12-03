@@ -2,27 +2,47 @@ use ferrohost_contracts::{Adapter, Mcp, McpConfig, McpServer};
 use fl_mcp::McpError;
 use fl_mcp::catalog::{Catalog, VendorName};
 use fl_mcp::sync::{self, Action, Owned, Record, Switches};
-use fl_mcp::vendor::install_grok_mcp_adapter;
+use fl_mcp::vendor::{install_grok_mcp_adapter, install_muse_mcp_adapter, vendor};
 use sha2::{Digest, Sha256};
 use std::fs;
 
 #[test]
 fn missing_renderer_refuses_the_plan_and_preserves_an_owned_grok_entry() {
+    missing_renderer_preserves_owned_entry(
+        VendorName::Grok,
+        b"[mcp_servers.tool]\ncommand = \"old-command\"\n",
+    );
+}
+
+#[test]
+fn missing_renderer_refuses_the_plan_and_preserves_an_owned_muse_entry() {
+    missing_renderer_preserves_owned_entry(
+        VendorName::Muse,
+        br#"{"schema_version":1,"mcp_servers":{"tool":{"command":"old-command"}}}"#,
+    );
+}
+
+fn missing_renderer_preserves_owned_entry(vendor_name: VendorName, old_bytes: &[u8]) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let records = root.join("records");
-    let target = root.join(".grok/config.toml");
+    let vendor = vendor(vendor_name);
+    let target = root.join(vendor.target());
     fs::create_dir_all(target.parent().unwrap()).unwrap();
     fs::create_dir(&records).unwrap();
-    let old_bytes = b"[mcp_servers.tool]\ncommand = \"old-command\"\n";
     fs::write(&target, old_bytes).unwrap();
+    let entry = vendor
+        .open(&target, Some(old_bytes))
+        .unwrap()
+        .entry("tool")
+        .unwrap();
     let record = Record {
         target: target.clone(),
         entries: [(
             "tool".into(),
             Owned {
                 root: root.clone(),
-                sha256: format!("{:x}", Sha256::digest(old_bytes)),
+                sha256: format!("{:x}", Sha256::digest(entry)),
             },
         )]
         .into(),
@@ -34,20 +54,26 @@ fn missing_renderer_refuses_the_plan_and_preserves_an_owned_grok_entry() {
     let record_bytes = serde_json::to_vec(&record).unwrap();
     fs::write(&record_file, &record_bytes).unwrap();
     let catalog = Catalog::parse(
-        "[server.tool]\ntransport = \"stdio\"\ncommand = \"new-command\"\n",
+        &format!(
+            "[server.tool]\ntransport = \"stdio\"\ncommand = \"new-command\"\n\
+             vendors = [\"claude\", \"{}\"]\n",
+            vendor_name.as_str(),
+        ),
         &Catalog::path(&root),
     )
     .unwrap();
 
     let err = sync::plan(&root, &catalog, &Switches::default(), &records, &[]).unwrap_err();
-    assert!(matches!(err, McpError::MissingRenderer { vendor: "Grok" }));
+    assert!(
+        matches!(err, McpError::MissingRenderer { vendor: missing } if missing == vendor.title())
+    );
     assert_eq!(fs::read(&target).unwrap(), old_bytes);
     assert_eq!(fs::read(&record_file).unwrap(), record_bytes);
     assert!(!root.join(".mcp.json").exists());
 }
 
 #[test]
-fn a_catalog_without_eligible_grok_servers_can_plan_and_sync() {
+fn a_catalog_without_eligible_native_renderers_can_plan_and_sync() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let catalog = Catalog::parse(
@@ -73,16 +99,17 @@ fn a_catalog_without_eligible_grok_servers_can_plan_and_sync() {
     sync::apply(&plan).unwrap();
     assert!(root.join(".mcp.json").is_file());
     assert!(!root.join(".grok/config.toml").exists());
+    assert!(!root.join(".muse/settings.json").exists());
 }
 
 #[test]
-fn a_grok_renderer_with_the_wrong_target_is_refused() {
+fn a_renderer_with_the_wrong_target_is_refused() {
     #[derive(Debug)]
-    struct WrongTarget;
+    struct WrongTarget(VendorName);
 
     impl Adapter for WrongTarget {
         fn vendor_id(&self) -> &'static str {
-            "grok"
+            self.0.as_str()
         }
     }
 
@@ -97,13 +124,17 @@ fn a_grok_renderer_with_the_wrong_target_is_refused() {
     }
 
     assert_eq!(
-        install_grok_mcp_adapter(&WrongTarget),
+        install_grok_mcp_adapter(&WrongTarget(VendorName::Grok)),
         Err("the Grok MCP renderer does not match the Grok project target")
+    );
+    assert_eq!(
+        install_muse_mcp_adapter(&WrongTarget(VendorName::Muse)),
+        Err("the Muse MCP renderer does not match the Muse project target")
     );
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let catalog = Catalog::parse(
-        "[server.tool]\ntransport = \"stdio\"\ncommand = \"tool\"\n",
+        "[server.tool]\ntransport = \"stdio\"\ncommand = \"tool\"\nvendors = [\"grok\"]\n",
         &Catalog::path(root),
     )
     .unwrap();

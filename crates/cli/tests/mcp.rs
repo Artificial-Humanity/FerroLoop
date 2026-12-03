@@ -382,6 +382,122 @@ env_vars = ["A_TOKEN", "Z_TOKEN"]
 }
 
 #[test]
+fn muse_sync_creates_exact_native_json_defaults() {
+    let w = World::new();
+    let root = w.app();
+    fs::create_dir_all(root.join(".fl")).unwrap();
+    fs::write(
+        root.join(CATALOG),
+        "[server.tool]\ntransport = \"stdio\"\ncommand = \"tool\"\nvendors = [\"muse\"]\n",
+    )
+    .unwrap();
+
+    w.ok(&["sync"]);
+    assert_eq!(
+        w.read(MUSE),
+        r#"{
+  "schema_version": 1,
+  "mcp_servers": {
+    "tool": {
+      "command": "tool"
+    }
+  }
+}
+"#
+    );
+}
+
+#[test]
+fn muse_sync_preserves_native_fields_escaping_and_foreign_json() {
+    let w = World::new();
+    let root = w.app();
+    fs::create_dir_all(root.join(".fl")).unwrap();
+    fs::write(
+        root.join(CATALOG),
+        r#"[server.stdio]
+transport = "stdio"
+command = 'C:\path\tool'
+args = ['a"b', "line\nbreak"]
+vendors = ["muse"]
+env.Z_LITERAL = 'slash\'
+env.TOKEN = { secret = true }
+env.A_TOKEN = { secret = true, env = "RENAMED_TOKEN" }
+
+[server.remote]
+transport = "http"
+url = "https://mcp.example.com"
+vendors = ["muse"]
+headers.X-Z = "a\tb"
+headers.X-Token = { secret = true, env = "HTTP_TOKEN" }
+headers.Authorization = { secret = true, env = "AUTH_TOKEN", scheme = "bEaReR" }
+
+[server.events]
+transport = "sse"
+url = "https://mcp.example.com/sse"
+vendors = ["muse"]
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".muse")).unwrap();
+    fs::write(
+        root.join(MUSE),
+        r#"{
+  "schema_version": 7,
+  "other": [  1, "unchanged"  ],
+  "mcp_servers": {
+    "their.tool": {"command" : "foreign", "args": [ "leave alone" ]}
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    w.fl_in(&root)
+        .args(["mcp", "sync"])
+        .env("RENAMED_TOKEN", "test-only-env-value")
+        .env("AUTH_TOKEN", "test-only-auth-value")
+        .assert()
+        .success();
+    let expected = r#"{
+  "schema_version": 7,
+  "other": [  1, "unchanged"  ],
+  "mcp_servers": {
+    "their.tool": {"command" : "foreign", "args": [ "leave alone" ]},
+    "events": {
+      "type": "sse",
+      "url": "https://mcp.example.com/sse"
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://mcp.example.com",
+      "headers": {
+        "Authorization": "bEaReR ${AUTH_TOKEN}",
+        "X-Token": "${HTTP_TOKEN}",
+        "X-Z": "a\tb"
+      }
+    },
+    "stdio": {
+      "command": "C:\\path\\tool",
+      "args": [
+        "a\"b",
+        "line\nbreak"
+      ],
+      "env": {
+        "A_TOKEN": "${RENAMED_TOKEN}",
+        "TOKEN": "${TOKEN}",
+        "Z_LITERAL": "slash\\"
+      }
+    }
+  }
+}
+"#;
+    assert_eq!(w.read(MUSE), expected);
+    w.ok(&["check"]);
+    w.ok(&["sync"]);
+    assert_eq!(w.read(MUSE), expected);
+}
+
+#[test]
 fn check_exits_0_when_synced_1_after_a_catalog_change_and_2_on_a_refusal() {
     let w = World::new();
     w.with_registry();
