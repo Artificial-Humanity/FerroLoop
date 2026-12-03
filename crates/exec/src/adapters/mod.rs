@@ -1,5 +1,6 @@
 pub mod antigravity;
 pub mod api;
+mod built_in;
 pub mod claude;
 pub mod codex;
 pub mod grok;
@@ -8,6 +9,7 @@ pub mod muse;
 
 pub use antigravity::AntigravityAdapter;
 pub use api::{ApiKeyError, ApiKeyResolver, HttpApiAdapter, env_key_resolver};
+pub use built_in::install_attempt_dialects;
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
 pub use grok::GrokAdapter;
@@ -15,6 +17,7 @@ pub use harness::{CliDialect, GitSnapshot, LivenessSink, ParsedOutput, ProcessHa
 pub use muse::MuseAdapter;
 
 use crate::runner::{AttemptError, AttemptOutcome, AttemptSpec, DynamicRunner, Runner};
+use built_in::BuiltinRunner;
 use fl_core::ids::ProjectId;
 use fl_core::iri::Iri;
 use fl_core::telemetry::{AdapterKind, RateCard};
@@ -117,15 +120,13 @@ impl AnyAdapter {
         binary_override: Option<String>,
         rate_card: Option<RateCard>,
     ) -> Self {
-        let bin = binary_override.unwrap_or_else(|| kind.default_binary().to_owned());
+        let runner = BuiltinRunner::new(kind, binary_override).with_rate_card(rate_card);
         match kind {
-            AdapterKind::Claude => Self::Claude(ClaudeAdapter::new(bin).with_rate_card(rate_card)),
-            AdapterKind::Codex => Self::Codex(CodexAdapter::new(bin).with_rate_card(rate_card)),
-            AdapterKind::Antigravity => {
-                Self::Antigravity(AntigravityAdapter::new(bin).with_rate_card(rate_card))
-            }
-            AdapterKind::Muse => Self::Muse(MuseAdapter::new(bin).with_rate_card(rate_card)),
-            AdapterKind::Grok => Self::Grok(GrokAdapter::new(bin).with_rate_card(rate_card)),
+            AdapterKind::Antigravity => Self::Antigravity(AntigravityAdapter(runner)),
+            AdapterKind::Claude => Self::Claude(ClaudeAdapter(runner)),
+            AdapterKind::Codex => Self::Codex(CodexAdapter(runner)),
+            AdapterKind::Grok => Self::Grok(GrokAdapter(runner)),
+            AdapterKind::Muse => Self::Muse(MuseAdapter(runner)),
         }
     }
 

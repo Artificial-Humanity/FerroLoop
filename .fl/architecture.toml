@@ -134,6 +134,14 @@ paths = [
 ]
 
 [[components]]
+id = "ferrohost_antigravity_attempt"
+title = "FerroHost Antigravity CLI Attempt"
+kind = "crate"
+description = "Native arguments and output decoding for standalone Antigravity CLI attempts"
+package = "ferrohost-antigravity-attempt"
+paths = ["submodules/FerroHost/adapters/antigravity/attempt/**"]
+
+[[components]]
 id = "ferrohost_antigravity_mcp_target"
 title = "FerroHost Antigravity MCP Target"
 kind = "crate"
@@ -167,6 +175,14 @@ paths = [
     "submodules/FerroHost/adapters/claude/Cargo.toml",
     "submodules/FerroHost/adapters/claude/src/**",
 ]
+
+[[components]]
+id = "ferrohost_claude_attempt"
+title = "FerroHost Claude CLI Attempt"
+kind = "crate"
+description = "Native arguments and output decoding for standalone Claude CLI attempts"
+package = "ferrohost-claude-attempt"
+paths = ["submodules/FerroHost/adapters/claude/attempt/**"]
 
 [[components]]
 id = "ferrohost_claude_mcp_target"
@@ -213,6 +229,14 @@ package = "ferrohost-codex-config-syntax"
 paths = ["submodules/FerroHost/adapters/codex/config-syntax/**"]
 
 [[components]]
+id = "ferrohost_codex_attempt"
+title = "FerroHost Codex CLI Attempt"
+kind = "crate"
+description = "Native arguments and output decoding for standalone Codex CLI attempts"
+package = "ferrohost-codex-attempt"
+paths = ["submodules/FerroHost/adapters/codex/attempt/**"]
+
+[[components]]
 id = "ferrohost_codex_mcp_target"
 title = "FerroHost Codex MCP Target"
 kind = "crate"
@@ -247,6 +271,14 @@ paths = [
     "submodules/FerroHost/adapters/grok/src/**",
     "submodules/FerroHost/adapters/grok/tests/**",
 ]
+
+[[components]]
+id = "ferrohost_grok_attempt"
+title = "FerroHost Grok CLI Attempt"
+kind = "crate"
+description = "Native arguments and output decoding for standalone Grok CLI attempts"
+package = "ferrohost-grok-attempt"
+paths = ["submodules/FerroHost/adapters/grok/attempt/**"]
 
 [[components]]
 id = "ferrohost_grok_mcp_target"
@@ -318,6 +350,14 @@ paths = [
     "submodules/FerroHost/adapters/muse/src/**",
     "submodules/FerroHost/adapters/muse/tests/**",
 ]
+
+[[components]]
+id = "ferrohost_muse_attempt"
+title = "FerroHost Muse CLI Attempt"
+kind = "crate"
+description = "Native arguments and output decoding for standalone Muse CLI attempts"
+package = "ferrohost-muse-attempt"
+paths = ["submodules/FerroHost/adapters/muse/attempt/**"]
 
 [[components]]
 id = "ferrohost_muse_mcp_target"
@@ -415,6 +455,91 @@ label = "implements tracker, ledger, and PR policy traits"
 from = "fl_exec"
 to = "fl_core"
 label = "executes gates, adapters, state sync, and workflow graphs"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_contracts"
+label = "executes standalone CLI attempts through a composed dialect"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_antigravity_attempt"
+label = "preserves standalone Antigravity runners for embedded callers"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_contracts"
+label = "composes the native standalone CLI attempt dialects"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_antigravity_attempt"
+label = "composes the native Antigravity attempt dialect"
+
+[[edges]]
+from = "ferrohost_antigravity_attempt"
+to = "ferrohost_contracts"
+label = "implements the AttemptDialect contract"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_claude_attempt"
+label = "preserves standalone Claude runners for embedded callers"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_claude_attempt"
+label = "composes the native Claude attempt dialect"
+
+[[edges]]
+from = "ferrohost_claude_attempt"
+to = "ferrohost_contracts"
+label = "implements the AttemptDialect contract"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_codex_attempt"
+label = "preserves standalone Codex runners for embedded callers"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_codex_attempt"
+label = "composes the native Codex attempt dialect"
+
+[[edges]]
+from = "ferrohost_codex_attempt"
+to = "ferrohost_contracts"
+label = "implements the AttemptDialect contract"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_grok_attempt"
+label = "preserves standalone Grok runners for embedded callers"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_grok_attempt"
+label = "composes the native Grok attempt dialect"
+
+[[edges]]
+from = "ferrohost_grok_attempt"
+to = "ferrohost_contracts"
+label = "implements the AttemptDialect contract"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_muse_attempt"
+label = "preserves standalone Muse runners for embedded callers"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_muse_attempt"
+label = "composes the native Muse attempt dialect"
+
+[[edges]]
+from = "ferrohost_muse_attempt"
+to = "ferrohost_contracts"
+label = "implements the AttemptDialect contract"
 
 [[edges]]
 from = "fl_wire"

@@ -822,6 +822,8 @@ fn main() {
     }
 
     compose_project_mcp_adapters();
+    fl_exec::adapters::install_attempt_dialects(fl_vendor_adapters::default_attempt_dialects())
+        .expect("attempt dialects already initialized before command dispatch");
 
     // Wire and Hub look up CLI adapters through the same registry. Compose it before
     // parsing either the normal command line or an alternate executable name.

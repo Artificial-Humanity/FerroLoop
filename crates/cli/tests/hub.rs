@@ -381,7 +381,7 @@ start_step = "draft"
 step_id = "draft"
 title = "Draft Step"
 prompt = "Write implementation"
-assignee = { kind = "manual" }
+assignee = { kind = "agent", name = "felicia" }
 completion = { mode = "human_sign_off", approval_tier = "lead" }
 
 [[edges]]
@@ -518,6 +518,42 @@ on = "pass"
         }))
         .unwrap();
     assert_eq!(start_run_resp.status().as_u16(), 200);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let started: Value = start_run_resp.into_body().read_json().unwrap();
+        let run_id = started["run"]["id"].as_str().unwrap();
+        let executable = env.work_dir.join("muse-workflow-fixture.sh");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+test "$#" = 3 && test "$1" = exec && test "$2" = --json || exit 7
+printf '%s\n' '{"text":"drafted","usage":{"input_tokens":7,"output_tokens":3}}'
+printf '%s\n' '{"text":"done","usage":{"input_tokens":11,"output_tokens":5},"cost_usd_micros":4}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let step = http
+            .post(&format!("{base_url}/api/v1/workflow-runs/{run_id}/step"))
+            .header("Cookie", &cookie_pair)
+            .send_json(json!({
+                "adapter": "muse",
+                "binary": &executable,
+                "timeout_secs": 5,
+            }))
+            .unwrap();
+        let status = step.status().as_u16();
+        let step: Value = step.into_body().read_json().unwrap();
+        assert_eq!(status, 200, "{step}");
+        assert_eq!(step["action"]["action"], "executed", "{step}");
+        assert_eq!(step["action"]["adapter"], "muse", "{step}");
+        assert_eq!(step["run"]["total_tokens"], 26, "{step}");
+        assert_eq!(step["run"]["total_cost_usd_micros"], 4, "{step}");
+    }
 
     let runs_resp: Value = http
         .get(&format!("{base_url}/api/v1/workflow-runs"))

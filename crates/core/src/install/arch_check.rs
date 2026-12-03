@@ -51,6 +51,11 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_codex_mcp_target",
     "ferrohost_grok_mcp_target",
     "ferrohost_muse_mcp_target",
+    "ferrohost_antigravity_attempt",
+    "ferrohost_claude_attempt",
+    "ferrohost_codex_attempt",
+    "ferrohost_grok_attempt",
+    "ferrohost_muse_attempt",
     "ferrohost_contracts",
 ];
 
@@ -229,12 +234,37 @@ pub const MCP_TARGET_PACKAGES: &[&str] = &[
     "ferrohost-muse-mcp-target",
 ];
 
+/// Cargo packages that implement standalone CLI attempt dialects.
+pub const ATTEMPT_DIALECT_PACKAGES: &[&str] = &[
+    "ferrohost-antigravity-attempt",
+    "ferrohost-claude-attempt",
+    "ferrohost-codex-attempt",
+    "ferrohost-grok-attempt",
+    "ferrohost-muse-attempt",
+];
+
+/// Keep native attempt formatting and parsing independent of process runners and host adapters.
+pub(crate) fn check_attempt_dialect_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    check_contract_leaf_isolation(package_deps, model, ATTEMPT_DIALECT_PACKAGES)
+}
+
 /// Keep project target metadata independent of the MCP writer and executable adapters.
 pub fn check_mcp_target_isolation(
     package_deps: &[PackageDep],
     model: &ArchitectureModel,
 ) -> Vec<String> {
-    let mut problems: Vec<_> = MCP_TARGET_PACKAGES
+    check_contract_leaf_isolation(package_deps, model, MCP_TARGET_PACKAGES)
+}
+
+fn check_contract_leaf_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+    leaf_packages: &[&str],
+) -> Vec<String> {
+    let mut problems: Vec<_> = leaf_packages
         .iter()
         .flat_map(|package| check_contract_leaf_dependencies(package_deps, package))
         .collect();
@@ -242,7 +272,7 @@ pub fn check_mcp_target_isolation(
         if component
             .package
             .as_deref()
-            .is_some_and(|package| MCP_TARGET_PACKAGES.contains(&package.trim()))
+            .is_some_and(|package| leaf_packages.contains(&package.trim()))
         {
             for edge in model
                 .edges
@@ -264,6 +294,10 @@ pub fn check_mcp_target_isolation(
 const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[
     ("fl_cli", "fl-cli"),
     (VENDOR_ADAPTER_COMPONENT, VENDOR_ADAPTER_PACKAGE),
+    (
+        "ferrohost_adapter_antigravity",
+        "ferrohost-adapter-antigravity",
+    ),
     ("ferrohost_adapter_claude", "ferrohost-adapter-claude"),
     ("ferrohost_adapter_codex", "ferrohost-adapter-codex"),
     ("ferrohost_adapter_grok", "ferrohost-adapter-grok"),
@@ -279,6 +313,7 @@ const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[
 /// `ferrohost-contracts` (#635). `VendorHostAdapter` (which extends `Launch` and `Session`) and
 /// `RuntimePort` stay in `fl-core`.
 pub const FORBIDDEN_VENDOR_ADAPTER_CONSUMERS: &[(&str, &str)] = &[
+    ("fl_exec", "fl-exec"),
     ("fl_hub", "fl-hub"),
     ("fl_wire", "fl-wire"),
     ("fl_host", "fl-host"),

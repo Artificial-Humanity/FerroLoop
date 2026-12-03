@@ -1,89 +1,11 @@
-//! The Google Antigravity (`agy`) CLI adapter.
+//! Compatibility runner and dialect for standalone Antigravity CLI attempts.
 
-use crate::adapters::harness::{
-    CliDialect, LivenessSink, ParsedOutput, ProcessHarness, parse_json_or_jsonl_envelope,
-};
-use crate::runner::{AttemptError, AttemptOutcome, AttemptSpec, Runner};
-use fl_core::ids::ProjectId;
-use fl_core::iri::Iri;
-use fl_core::telemetry::{AdapterKind, RateCard};
-use tokio::time::Duration;
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AntigravityDialect;
-
-impl CliDialect for AntigravityDialect {
-    fn kind(&self) -> AdapterKind {
-        AdapterKind::Antigravity
-    }
-
-    fn default_binary(&self) -> &'static str {
-        "agy"
-    }
-
-    fn argv(&self, spec: &AttemptSpec) -> Vec<String> {
-        vec![
-            "-p".into(),
-            spec.instruction.clone(),
-            "--output-format".into(),
-            "json".into(),
-        ]
-    }
-
-    fn parse_output(&self, stdout: &[u8], stderr: &[u8]) -> ParsedOutput {
-        parse_json_or_jsonl_envelope(stdout, stderr, false)
-    }
-}
-
-/// Drives the `agy` CLI as a [`Runner`].
-pub struct AntigravityAdapter {
-    harness: ProcessHarness<AntigravityDialect>,
-}
-
-impl AntigravityAdapter {
-    pub fn new(binary: String) -> Self {
-        Self {
-            harness: ProcessHarness::new(binary, AntigravityDialect),
-        }
-    }
-
-    pub fn with_rate_card(mut self, rate_card: Option<RateCard>) -> Self {
-        self.harness = self.harness.with_rate_card(rate_card);
-        self
-    }
-
-    /// Names parent variables to copy to the child (see [`crate::child_env`]).
-    pub fn with_env_pass(mut self, names: Vec<String>) -> Self {
-        self.harness = self.harness.with_env_pass(names);
-        self
-    }
-
-    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
-        self.harness = self.harness.with_heartbeat_interval(interval);
-        self
-    }
-
-    pub fn with_liveness(
-        mut self,
-        attempt_id: Iri,
-        project: ProjectId,
-        agent: Option<String>,
-        sink: LivenessSink,
-    ) -> Self {
-        self.harness = self.harness.with_liveness(attempt_id, project, agent, sink);
-        self
-    }
-}
-
-impl Runner for AntigravityAdapter {
-    fn id(&self) -> &str {
-        "antigravity"
-    }
-
-    async fn attempt(&self, spec: AttemptSpec) -> Result<AttemptOutcome, AttemptError> {
-        Ok(self.harness.run(spec).await)
-    }
-}
+super::built_in::builtin_runner!(
+    AntigravityAdapter,
+    AntigravityDialect,
+    Antigravity,
+    ferrohost_antigravity_attempt::AntigravityAttemptDialect
+);
 
 #[cfg(test)]
 mod tests {
@@ -102,15 +24,9 @@ mod tests {
     }
 
     #[test]
-    fn dialect_metadata_and_argv() {
-        let d = tempfile::tempdir().unwrap();
-        let s = spec(d.path(), 5);
+    fn public_dialect_keeps_its_runner_identity() {
         assert_eq!(AntigravityDialect.kind(), AdapterKind::Antigravity);
         assert_eq!(AntigravityDialect.default_binary(), "agy");
-        assert_eq!(
-            AntigravityDialect.argv(&s),
-            vec!["-p", "say hello", "--output-format", "json"]
-        );
         assert_eq!(AntigravityAdapter::new("agy".into()).id(), "antigravity");
     }
 

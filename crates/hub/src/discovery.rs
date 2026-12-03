@@ -6611,6 +6611,7 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
             || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE
             || fl_core::install::MCP_TARGET_PACKAGES.contains(&pkg_name)
+            || fl_core::install::ATTEMPT_DIALECT_PACKAGES.contains(&pkg_name)
             || fl_core::install::LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&pkg_name.trim());
         let inherited_deps = std::cell::OnceCell::new();
         for deps_table in manifest_dependency_tables(&parsed, strict_leaf) {
@@ -7588,13 +7589,17 @@ mod tests {
     }
 
     #[test]
-    fn mcp_target_isolation_resolves_inherited_aliases_and_checks_all_target_kinds() {
+    fn contract_leaf_isolation_resolves_inherited_aliases_and_checks_all_target_kinds() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut model: ArchitectureModel =
             toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
                 .unwrap();
         let tmp = TempDir::new().unwrap();
-        let leaves = fl_core::install::MCP_TARGET_PACKAGES;
+        let leaves = [
+            fl_core::install::MCP_TARGET_PACKAGES,
+            fl_core::install::ATTEMPT_DIALECT_PACKAGES,
+        ]
+        .concat();
         let padded = model
             .components
             .iter_mut()
@@ -7610,7 +7615,7 @@ mod tests {
             ),
         )
         .unwrap();
-        for leaf in leaves {
+        for leaf in &leaves {
             fs::create_dir(tmp.path().join(leaf)).unwrap();
             fs::write(
                 tmp.path().join(leaf).join("Cargo.toml"),
@@ -7632,7 +7637,7 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         };
         let scan = scan_workspace_for_arch(tmp.path()).unwrap();
-        for &leaf in leaves {
+        for &leaf in &leaves {
             assert!(scan.package_deps.iter().any(|dep| {
                 dep.from_package == leaf && dep.to_package == fl_core::install::CONTRACTS_PACKAGE
             }));
@@ -7640,7 +7645,7 @@ mod tests {
         assert!(forbidden(&model).is_empty());
 
         let mut expected = BTreeSet::new();
-        for leaf in leaves {
+        for leaf in &leaves {
             let manifest = tmp.path().join(leaf).join("Cargo.toml");
             let text = fs::read_to_string(&manifest).unwrap();
             fs::write(

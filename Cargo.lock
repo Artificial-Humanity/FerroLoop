@@ -489,6 +489,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-antigravity-attempt"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
 name = "ferrohost-antigravity-mcp-target"
 version = "0.1.0"
 dependencies = [
@@ -508,6 +515,13 @@ name = "ferrohost-antigravity-route-evidence"
 version = "0.1.0"
 
 [[package]]
+name = "ferrohost-claude-attempt"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
 name = "ferrohost-claude-mcp-target"
 version = "0.1.0"
 dependencies = [
@@ -524,6 +538,13 @@ dependencies = [
 
 [[package]]
 name = "ferrohost-claude-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-codex-attempt"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
@@ -563,7 +584,15 @@ version = "0.1.0"
 dependencies = [
  "semver",
  "serde",
+ "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "ferrohost-grok-attempt"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
 ]
 
 [[package]]
@@ -596,6 +625,13 @@ dependencies = [
 
 [[package]]
 name = "ferrohost-lemonade-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-muse-attempt"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
@@ -725,6 +761,12 @@ dependencies = [
 name = "fl-exec"
 version = "0.1.0"
 dependencies = [
+ "ferrohost-antigravity-attempt",
+ "ferrohost-claude-attempt",
+ "ferrohost-codex-attempt",
+ "ferrohost-contracts",
+ "ferrohost-grok-attempt",
+ "ferrohost-muse-attempt",
  "fl-core",
  "globset",
  "libc",
@@ -918,7 +960,13 @@ dependencies = [
  "ferrohost-adapter-muse",
  "ferrohost-adapter-ollama",
  "ferrohost-adapter-support",
+ "ferrohost-antigravity-attempt",
+ "ferrohost-claude-attempt",
+ "ferrohost-codex-attempt",
  "ferrohost-codex-terminal",
+ "ferrohost-contracts",
+ "ferrohost-grok-attempt",
+ "ferrohost-muse-attempt",
  "fl-core",
  "libc",
  "ring",

@@ -1,111 +1,11 @@
-//! The Claude Code adapter.
-//!
-//! ⚠ Flags below were read from `claude --help` and `claude --version` on
-//! **this machine**, version `2.1.273 (Claude Code)`, on 2026-09-20. Re-read
-//! them before changing anything here: the flags are a property of the
-//! installed binary, not of this file.
-//!
-//! Verified flags this adapter relies on (all present in the real `--help`
-//! output, none carried over from memory):
-//! - `prompt` — a positional argument: "Your prompt".
-//! - `-p, --print` — "Print response and exit (useful for pipes)"; without
-//!   it the CLI "starts an interactive session by default", which is not
-//!   usable from a piped, non-tty child process.
-//! - `--output-format json` — structured JSON output envelope containing
-//!   `result`, `total_cost_usd`, and `usage` fields.
-//! - `--max-budget-usd <amount>` — "Maximum dollar amount to spend on API
-//!   calls (only works with --print)". This adapter derives it from
-//!   `AttemptSpec::budget_usd_micros` and passes it through so the vendor
-//!   binary enforces the same ceiling this adapter already refuses on at
-//!   zero — defense in depth, not a substitute for the pre-flight check.
+//! Compatibility runner and dialect for standalone Claude CLI attempts.
 
-use crate::adapters::harness::{
-    CliDialect, LivenessSink, ParsedOutput, ProcessHarness, parse_json_or_jsonl_envelope,
-};
-use crate::runner::{AttemptError, AttemptOutcome, AttemptSpec, Runner};
-use fl_core::ids::ProjectId;
-use fl_core::iri::Iri;
-use fl_core::telemetry::{AdapterKind, RateCard};
-use tokio::time::Duration;
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ClaudeDialect;
-
-impl CliDialect for ClaudeDialect {
-    fn kind(&self) -> AdapterKind {
-        AdapterKind::Claude
-    }
-
-    fn default_binary(&self) -> &'static str {
-        AdapterKind::Claude.default_binary()
-    }
-
-    fn argv(&self, spec: &AttemptSpec) -> Vec<String> {
-        let budget_usd = spec.budget_usd_micros as f64 / 1_000_000.0;
-        vec![
-            "-p".into(),
-            spec.instruction.clone(),
-            "--output-format".into(),
-            "json".into(),
-            "--max-budget-usd".into(),
-            format!("{budget_usd:.6}"),
-        ]
-    }
-
-    fn parse_output(&self, stdout: &[u8], stderr: &[u8]) -> ParsedOutput {
-        parse_json_or_jsonl_envelope(stdout, stderr, false)
-    }
-}
-
-/// Drives the real `claude` CLI as a [`Runner`].
-pub struct ClaudeAdapter {
-    harness: ProcessHarness<ClaudeDialect>,
-}
-
-impl ClaudeAdapter {
-    pub fn new(binary: String) -> Self {
-        Self {
-            harness: ProcessHarness::new(binary, ClaudeDialect),
-        }
-    }
-
-    pub fn with_rate_card(mut self, rate_card: Option<RateCard>) -> Self {
-        self.harness = self.harness.with_rate_card(rate_card);
-        self
-    }
-
-    /// Names parent variables to copy to the child (see [`crate::child_env`]).
-    pub fn with_env_pass(mut self, names: Vec<String>) -> Self {
-        self.harness = self.harness.with_env_pass(names);
-        self
-    }
-
-    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
-        self.harness = self.harness.with_heartbeat_interval(interval);
-        self
-    }
-
-    pub fn with_liveness(
-        mut self,
-        attempt_id: Iri,
-        project: ProjectId,
-        agent: Option<String>,
-        sink: LivenessSink,
-    ) -> Self {
-        self.harness = self.harness.with_liveness(attempt_id, project, agent, sink);
-        self
-    }
-}
-
-impl Runner for ClaudeAdapter {
-    fn id(&self) -> &str {
-        "claude"
-    }
-
-    async fn attempt(&self, spec: AttemptSpec) -> Result<AttemptOutcome, AttemptError> {
-        Ok(self.harness.run(spec).await)
-    }
-}
+super::built_in::builtin_runner!(
+    ClaudeAdapter,
+    ClaudeDialect,
+    Claude,
+    ferrohost_claude_attempt::ClaudeAttemptDialect
+);
 
 #[cfg(test)]
 mod tests {

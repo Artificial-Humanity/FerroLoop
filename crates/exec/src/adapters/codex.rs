@@ -1,94 +1,11 @@
-//! The OpenAI Codex CLI adapter.
-//!
-//! Runs `codex exec --json --skip-git-repo-check -C <project_root> <instruction>`
-//! and parses its JSONL event stream (`item.completed` and `turn.completed`).
+//! Compatibility runner and dialect for standalone Codex CLI attempts.
 
-use crate::adapters::harness::{
-    CliDialect, LivenessSink, ParsedOutput, ProcessHarness, parse_json_or_jsonl_envelope,
-};
-use crate::runner::{AttemptError, AttemptOutcome, AttemptSpec, Runner};
-use fl_core::ids::ProjectId;
-use fl_core::iri::Iri;
-use fl_core::telemetry::{AdapterKind, RateCard};
-use tokio::time::Duration;
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CodexDialect;
-
-impl CliDialect for CodexDialect {
-    fn kind(&self) -> AdapterKind {
-        AdapterKind::Codex
-    }
-
-    fn default_binary(&self) -> &'static str {
-        "codex"
-    }
-
-    fn argv(&self, spec: &AttemptSpec) -> Vec<String> {
-        vec![
-            "exec".into(),
-            "--json".into(),
-            "--skip-git-repo-check".into(),
-            "-C".into(),
-            spec.project_root.to_string_lossy().into_owned(),
-            spec.instruction.clone(),
-        ]
-    }
-
-    fn parse_output(&self, stdout: &[u8], stderr: &[u8]) -> ParsedOutput {
-        parse_json_or_jsonl_envelope(stdout, stderr, true)
-    }
-}
-
-/// Drives the `codex` CLI as a [`Runner`].
-pub struct CodexAdapter {
-    harness: ProcessHarness<CodexDialect>,
-}
-
-impl CodexAdapter {
-    pub fn new(binary: String) -> Self {
-        Self {
-            harness: ProcessHarness::new(binary, CodexDialect),
-        }
-    }
-
-    pub fn with_rate_card(mut self, rate_card: Option<RateCard>) -> Self {
-        self.harness = self.harness.with_rate_card(rate_card);
-        self
-    }
-
-    /// Names parent variables to copy to the child (see [`crate::child_env`]).
-    pub fn with_env_pass(mut self, names: Vec<String>) -> Self {
-        self.harness = self.harness.with_env_pass(names);
-        self
-    }
-
-    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
-        self.harness = self.harness.with_heartbeat_interval(interval);
-        self
-    }
-
-    pub fn with_liveness(
-        mut self,
-        attempt_id: Iri,
-        project: ProjectId,
-        agent: Option<String>,
-        sink: LivenessSink,
-    ) -> Self {
-        self.harness = self.harness.with_liveness(attempt_id, project, agent, sink);
-        self
-    }
-}
-
-impl Runner for CodexAdapter {
-    fn id(&self) -> &str {
-        "codex"
-    }
-
-    async fn attempt(&self, spec: AttemptSpec) -> Result<AttemptOutcome, AttemptError> {
-        Ok(self.harness.run(spec).await)
-    }
-}
+super::built_in::builtin_runner!(
+    CodexAdapter,
+    CodexDialect,
+    Codex,
+    ferrohost_codex_attempt::CodexAttemptDialect
+);
 
 #[cfg(test)]
 mod tests {
@@ -107,21 +24,7 @@ mod tests {
     }
 
     #[test]
-    fn dialect_constructs_expected_argv() {
-        let d = tempfile::tempdir().unwrap();
-        let s = spec(d.path(), 10);
-        let argv = CodexDialect.argv(&s);
-        assert_eq!(
-            argv,
-            vec![
-                "exec".to_string(),
-                "--json".to_string(),
-                "--skip-git-repo-check".to_string(),
-                "-C".to_string(),
-                d.path().to_string_lossy().into_owned(),
-                "say hello".to_string(),
-            ]
-        );
+    fn public_dialect_keeps_its_runner_identity() {
         assert_eq!(CodexDialect.kind(), AdapterKind::Codex);
         assert_eq!(CodexDialect.default_binary(), "codex");
         assert_eq!(CodexAdapter::new("codex".into()).id(), "codex");
