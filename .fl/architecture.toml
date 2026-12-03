@@ -341,6 +341,14 @@ package = "ferrohost-codex-terminal"
 paths = ["submodules/FerroHost/adapters/codex/terminal/**"]
 
 [[components]]
+id = "ferrohost_codex_usage_evidence"
+title = "Codex Usage Evidence"
+kind = "crate"
+description = "Decodes Codex session metadata, turn context, and token counter rows"
+package = "ferrohost-codex-usage-evidence"
+paths = ["submodules/FerroHost/adapters/codex/usage-evidence/**"]
+
+[[components]]
 id = "ferrohost_adapter_grok"
 title = "FerroHost Grok Adapter"
 kind = "crate"
@@ -859,6 +867,11 @@ label = "uses native Claude assistant usage evidence"
 from = "fl_hub"
 to = "ferrohost_codex_route_evidence"
 label = "uses native Codex transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_codex_usage_evidence"
+label = "uses native Codex transcript usage evidence"
 
 [[edges]]
 from = "fl_hub"

@@ -13,6 +13,7 @@ ferrohost-claude-quota-evidence = { path = "../../submodules/FerroHost/adapters/
 ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
 ferrohost-claude-transcript-evidence = { path = "../../submodules/FerroHost/adapters/claude/transcript-evidence" }
 ferrohost-codex-route-evidence = { path = "../../submodules/FerroHost/adapters/codex/route-evidence" }
+ferrohost-codex-usage-evidence = { path = "../../submodules/FerroHost/adapters/codex/usage-evidence" }
 ferrohost-grok-route-evidence = { path = "../../submodules/FerroHost/adapters/grok/route-evidence" }
 ferrohost-muse-route-evidence = { path = "../../submodules/FerroHost/adapters/muse/route-evidence" }
 ferrohost-muse-transcript-evidence = { path = "../../submodules/FerroHost/adapters/muse/transcript-evidence" }

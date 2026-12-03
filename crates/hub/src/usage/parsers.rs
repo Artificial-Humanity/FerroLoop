@@ -1,4 +1,5 @@
 use ferrohost_claude_transcript_evidence::{AssistantUsage, decode_assistant_usage};
+use ferrohost_codex_usage_evidence::{UsageCounters, UsageEvidence, decode_usage};
 use ferrohost_muse_transcript_evidence::{CompletedUsage, decode_completed_usage};
 use fl_watch::usage::{ParserState, TokenCounts, UsageBucket, UsageVendor};
 
@@ -41,6 +42,16 @@ fn counts(
         cache_write: token(v, write),
     }
 }
+
+fn codex_counts(counters: UsageCounters) -> TokenCounts {
+    TokenCounts {
+        input: counters.input,
+        output: counters.output,
+        cache_read: counters.cache_read,
+        cache_write: counters.cache_write,
+    }
+}
+
 fn difference(
     now: &fl_watch::usage::TokenCounts,
     prev: &fl_watch::usage::TokenCounts,
@@ -281,63 +292,41 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
             ParseOutcome::Observation(bucket(identifier(v.get("model")), hour, c, 0))
         }
         UsageVendor::Codex => {
-            if kind == Some("session_meta") {
-                if let Some(parent) = v
-                    .pointer("/payload/parent_thread_id")
-                    .and_then(Value::as_str)
-                {
-                    state.codex_parent_id =
-                        uuid::Uuid::parse_str(parent).ok().map(|id| id.to_string());
-                    state.codex_launch_time_ms = v
-                        .pointer("/payload/timestamp")
-                        .and_then(crate::discovery::parse_timestamp_value_ms);
-                    state.codex_fork_start_ordinal = v
-                        .pointer("/payload/subagent_history_start_ordinal")
-                        .and_then(Value::as_u64);
-                    state.codex_fork_unbounded = state.codex_fork_start_ordinal.is_none();
+            let (c, last, ordinal) = match decode_usage(&v) {
+                UsageEvidence::SessionMeta {
+                    parent_thread_id,
+                    timestamp,
+                    history_start_ordinal,
+                } => {
+                    if let Some(parent) = parent_thread_id {
+                        state.codex_parent_id =
+                            uuid::Uuid::parse_str(parent).ok().map(|id| id.to_string());
+                        state.codex_launch_time_ms =
+                            timestamp.and_then(crate::discovery::parse_timestamp_value_ms);
+                        state.codex_fork_start_ordinal = history_start_ordinal;
+                        state.codex_fork_unbounded = state.codex_fork_start_ordinal.is_none();
+                    }
+                    return ParseOutcome::Ignore;
                 }
-                return ParseOutcome::Ignore;
-            }
-            if kind == Some("turn_context") {
-                let model = identifier(v.pointer("/payload/model"));
-                if state.codex_totals.is_some() && state.model != model {
-                    state.codex_model_changed = true;
+                UsageEvidence::TurnContext { model } => {
+                    let model = model.and_then(identifier_text);
+                    if state.codex_totals.is_some() && state.model != model {
+                        state.codex_model_changed = true;
+                    }
+                    state.model = model;
+                    return ParseOutcome::Ignore;
                 }
-                state.model = model;
-                return ParseOutcome::Ignore;
-            }
-            if kind != Some("event_msg")
-                || v.pointer("/payload/type").and_then(Value::as_str) != Some("token_count")
-            {
-                return ParseOutcome::Ignore;
-            }
-            let Some(total) = v
-                .pointer("/payload/info/total_token_usage")
-                .filter(|x| x.is_object())
-            else {
-                return ParseOutcome::Ignore;
+                UsageEvidence::TokenCount {
+                    ordinal,
+                    total: Some(total),
+                    last,
+                } => (codex_counts(total), last.map(codex_counts), ordinal),
+                UsageEvidence::Other | UsageEvidence::TokenCount { total: None, .. } => {
+                    return ParseOutcome::Ignore;
+                }
             };
-            let c = counts(
-                total,
-                "input_tokens",
-                "output_tokens",
-                "cached_input_tokens",
-                "cache_write_input_tokens",
-            );
             if state.codex_fork_unbounded {
                 state.codex_fork_unbounded = false;
-                let last = v
-                    .pointer("/payload/info/last_token_usage")
-                    .filter(|value| value.is_object())
-                    .map(|value| {
-                        counts(
-                            value,
-                            "input_tokens",
-                            "output_tokens",
-                            "cached_input_tokens",
-                            "cache_write_input_tokens",
-                        )
-                    });
                 if last.as_ref() != Some(&c)
                     || [c.input, c.output, c.cache_read, c.cache_write]
                         .iter()
@@ -348,7 +337,7 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
                 }
             }
             if let Some(start) = state.codex_fork_start_ordinal {
-                match v.get("ordinal").and_then(Value::as_u64) {
+                match ordinal {
                     Some(ordinal) if ordinal < start => {
                         state.codex_totals = Some(c);
                         state.codex_fork_baseline_seen = true;
@@ -397,18 +386,6 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
                 state.codex_model_changed = false;
                 // The last-response counters prove the entire delta belongs to
                 // the new model. Otherwise a late snapshot may straddle models.
-                let last = v
-                    .pointer("/payload/info/last_token_usage")
-                    .filter(|value| value.is_object())
-                    .map(|value| {
-                        counts(
-                            value,
-                            "input_tokens",
-                            "output_tokens",
-                            "cached_input_tokens",
-                            "cache_write_input_tokens",
-                        )
-                    });
                 if last.as_ref() != Some(&delta) {
                     return ParseOutcome::IncompleteObservation(bucket(None, hour, delta, 0));
                 }

@@ -656,6 +656,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-codex-usage-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ferrohost-contracts"
 version = "0.1.0"
 dependencies = [
@@ -964,6 +971,7 @@ dependencies = [
  "ferrohost-claude-transcript-evidence",
  "ferrohost-codex-config-syntax",
  "ferrohost-codex-route-evidence",
+ "ferrohost-codex-usage-evidence",
  "ferrohost-grok-route-evidence",
  "ferrohost-lemonade-model-evidence",
  "ferrohost-muse-route-evidence",
