@@ -52,7 +52,7 @@ use ferrohost_codex_model_evidence::{
     listed_model_slugs as codex_listed_models, rollout_settings as codex_rollout_settings,
 };
 use ferrohost_codex_transcript_evidence::{RolloutRecord, rollout_record};
-use ferrohost_codex_usage_evidence::{normalize_codex_plan, quota_records};
+use ferrohost_codex_usage_evidence::{account_plan_from_auth, normalize_codex_plan, quota_records};
 use ferrohost_grok_model_evidence as grok_model_evidence;
 use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
 use ferrohost_grok_route_evidence as grok_route;
@@ -2210,7 +2210,6 @@ fn open_sandboxed_codex_auth(_home: &Path) -> Option<fs::File> {
 /// Read only the plan claim from Codex's current account file. The token is never returned
 /// or included in an error. A home override is hermetic and ignores ambient CODEX_HOME.
 fn codex_auth_plan(home_override: Option<&Path>) -> Option<String> {
-    use base64::Engine as _;
     use std::io::Read as _;
 
     const MAX_AUTH_BYTES: u64 = 256 * 1024;
@@ -2250,34 +2249,7 @@ fn codex_auth_plan(home_override: Option<&Path>) -> Option<String> {
     if bytes.len() as u64 > MAX_AUTH_BYTES {
         return None;
     }
-    let auth: Value = serde_json::from_slice(&bytes).ok()?;
-    let token = auth.pointer("/tokens/id_token")?.as_str()?;
-    let mut segments = token.split('.');
-    let _header = segments.next()?;
-    let payload = segments.next()?;
-    let _signature = segments.next()?;
-    if segments.next().is_some() || payload.is_empty() {
-        return None;
-    }
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
-        .ok()?;
-    let claims: Value = serde_json::from_slice(&payload).ok()?;
-    let plan = claims
-        .get("https://api.openai.com/auth")?
-        .get("chatgpt_plan_type")?
-        .as_str()?
-        .trim();
-    if plan.is_empty()
-        || plan.len() > 64
-        || !plan
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
-        return None;
-    }
-    Some(normalize_codex_plan(plan))
+    account_plan_from_auth(&bytes)
 }
 
 /// Home binding prevents mixing different credential directories. It cannot prove that
@@ -6703,10 +6675,10 @@ mod tests {
     }
 
     #[test]
-    fn codex_usage_evidence_is_serde_json_only_and_hub_only() {
+    fn codex_usage_evidence_is_hub_only_and_allows_only_base64_and_serde_json() {
         assert_hub_only_evidence_leaf(
             fl_core::install::CODEX_USAGE_EVIDENCE_PACKAGE,
-            &["serde_json"],
+            &["base64", "serde_json"],
         );
     }
 
@@ -6870,6 +6842,7 @@ inherited = { package = "ferrohost-adapter-antigravity", version = "1" }
                 r#"{clean}
 [dependencies]
 json_syntax = {{ package = "serde_json", version = "1" }}
+base64_codec = {{ package = "base64", version = "0.22" }}
 serde_syntax = {{ package = "serde", version = "1" }}
 contracts = {{ package = "ferrohost-contracts", version = "1" }}
 toml_syntax = {{ package = "toml", version = "1" }}
@@ -6888,6 +6861,7 @@ inherited.workspace = true
         .unwrap();
         let expected = [
             "serde_json",
+            "base64",
             "serde",
             "ferrohost-contracts",
             "toml",
@@ -12542,6 +12516,124 @@ not json
         .to_string();
         let quota = codex_quota_from_rollout(&format!("{rollout}\n")).expect("rollout quota");
         assert_eq!(quota.tier.as_deref(), Some("pro"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_auth_reads_only_normalized_plan_evidence_from_the_id_token_payload() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+        use serde_json::json;
+
+        let home = TempDir::new().unwrap();
+        let codex = home.path().join(".codex");
+        fs::create_dir(&codex).unwrap();
+        let auth_path = codex.join("auth.json");
+        let claims = |plan: &str| json!({"https://api.openai.com/auth":{"chatgpt_plan_type":plan}});
+        let auth = |id_token: &str| {
+            json!({"tokens":{"id_token":id_token,"access_token":"unused-fixture"}}).to_string()
+        };
+        let token = |payload: &str| auth(&format!("header.{payload}.signature"));
+        let encoded_claims = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
+
+        let mut plan_json = claims("  T-1_A  ").to_string();
+        while plan_json.len() % 3 != 1 {
+            plan_json.push(' ');
+        }
+        let unpadded = URL_SAFE_NO_PAD.encode(&plan_json);
+        let padded = URL_SAFE.encode(&plan_json);
+        assert!(padded.ends_with("=="));
+        let max_plan = "x".repeat(64);
+        let oversize_plan = "x".repeat(65);
+        let cases = [
+            ("unpadded", token(&unpadded), Some("T-1_A")),
+            ("padded", token(&padded), Some("T-1_A")),
+            (
+                "outer empty segments",
+                auth(&format!(".{unpadded}.")),
+                Some("T-1_A"),
+            ),
+            (
+                "legacy spelling",
+                token(&encoded_claims(claims("\t PRO_LITE \n"))),
+                Some("pro"),
+            ),
+            (
+                "maximum length after trim",
+                token(&encoded_claims(claims(&format!(" {max_plan} ")))),
+                Some(max_plan.as_str()),
+            ),
+            (
+                "oversize plan",
+                token(&encoded_claims(claims(&oversize_plan))),
+                None,
+            ),
+            (
+                "internal space",
+                token(&encoded_claims(claims("pro plus"))),
+                None,
+            ),
+            (
+                "punctuation",
+                token(&encoded_claims(claims("pro.plus"))),
+                None,
+            ),
+            ("non-ASCII", token(&encoded_claims(claims("plús"))), None),
+            (
+                "empty after trim",
+                token(&encoded_claims(claims(" \t "))),
+                None,
+            ),
+            ("missing segments", auth(&unpadded), None),
+            (
+                "missing signature segment",
+                auth(&format!("header.{unpadded}")),
+                None,
+            ),
+            (
+                "extra segment",
+                auth(&format!("header.{unpadded}.signature.")),
+                None,
+            ),
+            ("empty payload", auth("header..signature"), None),
+            ("invalid encoding", token("!!!"), None),
+            (
+                "invalid payload JSON",
+                token(&URL_SAFE_NO_PAD.encode("not json")),
+                None,
+            ),
+            ("malformed auth JSON", "{".to_owned(), None),
+            (
+                "missing namespaced claim",
+                token(&encoded_claims(json!({"chatgpt_plan_type":"test"}))),
+                None,
+            ),
+            (
+                "wrong claim type",
+                token(&encoded_claims(
+                    json!({"https://api.openai.com/auth":{"chatgpt_plan_type":1}}),
+                )),
+                None,
+            ),
+            (
+                "wrong token type",
+                json!({"tokens":{"id_token":[unpadded]}}).to_string(),
+                None,
+            ),
+            (
+                "claim in access token",
+                json!({"tokens":{"access_token":format!("header.{unpadded}.signature")}})
+                    .to_string(),
+                None,
+            ),
+        ];
+
+        for (label, bytes, expected) in cases {
+            fs::write(&auth_path, bytes).unwrap();
+            let actual = codex_auth_plan(Some(home.path()));
+            assert_eq!(actual.as_deref(), expected, "{label}");
+            println!("{label}: {actual:?}");
+        }
     }
 
     #[cfg(unix)]
