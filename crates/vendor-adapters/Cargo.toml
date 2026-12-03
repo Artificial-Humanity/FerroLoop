@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-base64.workspace = true
 ferrohost-adapter-antigravity = { path = "../../submodules/FerroHost/adapters/antigravity" }
 ferrohost-adapter-claude = { path = "../../submodules/FerroHost/adapters/claude" }
 ferrohost-adapter-codex = { path = "../../submodules/FerroHost/adapters/codex" }
@@ -18,12 +17,8 @@ ferrohost-adapter-ollama = { path = "../../submodules/FerroHost/adapters/ollama"
 ferrohost-adapter-support = { path = "../../submodules/FerroHost/adapters/support" }
 ferrohost-codex-terminal = { path = "../../submodules/FerroHost/adapters/codex/terminal" }
 fl-core = { path = "../core" }
-libc.workspace = true
-ring.workspace = true
-semver.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-socket2 = "0.6"
 
 [dev-dependencies]
+libc.workspace = true
 tempfile.workspace = true

@@ -45,7 +45,7 @@ pub mod local_wire_copies {
 
 use std::sync::Arc;
 
-use fl_core::vendor_adapter::{CatalogRegistry, TerminalLaunch, valid_release_version};
+use fl_core::vendor_adapter::{CatalogRegistry, TerminalLaunch};
 use fl_core::{VendorHostAdapterRegistry, VendorVersionRegistry};
 
 /// The permission arguments of a host launch or resume plan. The caller's precompiled
@@ -132,7 +132,7 @@ pub fn default_vendor_version_registry() -> VendorVersionRegistry {
     let mut registry = VendorVersionRegistry::default();
     registry.register(ferrohost_adapter_antigravity::AntigravityVersionAdapter);
     registry.register(claude::version_adapter());
-    registry.register(codex::CodexHostAdapter::new());
+    registry.register(ferrohost_adapter_codex::CodexVersionAdapter);
     registry.register(ferrohost_adapter_grok::GrokVersionAdapter);
     registry.register(ferrohost_adapter_muse::MuseVersionAdapter);
     registry

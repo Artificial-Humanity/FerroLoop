@@ -414,13 +414,18 @@ dependencies = [
 name = "ferrohost-adapter-codex"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "ferrohost-adapter-support",
  "ferrohost-codex-mcp-target",
  "ferrohost-codex-terminal",
  "ferrohost-contracts",
+ "libc",
+ "ring",
+ "semver",
  "serde",
  "serde_json",
+ "socket2",
  "toml",
 ]
 
@@ -919,7 +924,6 @@ dependencies = [
 name = "fl-vendor-adapters"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "ferrohost-adapter-antigravity",
  "ferrohost-adapter-claude",
  "ferrohost-adapter-codex",
@@ -932,11 +936,7 @@ dependencies = [
  "ferrohost-codex-terminal",
  "fl-core",
  "libc",
- "ring",
- "semver",
- "serde",
  "serde_json",
- "socket2",
  "tempfile",
 ]
 

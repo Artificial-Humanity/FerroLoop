@@ -940,6 +940,147 @@ fn codex_client_and_shared_daemon_have_independent_versions_and_update_settings(
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn stock_codex_doctor_preserves_passive_facts_and_observes_the_expected_daemon() {
+    use fl_core::vendor_adapter::{
+        VendorDoctorContext, VendorInstalledVersion, VendorRuntimeFacts, VendorUpdateStatus,
+    };
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let world = World::new();
+    let daemon = world.fake_vendor(
+        ".codex/packages/app-server-daemon/releases/0.172.0-x86_64-unknown-linux-gnu/bin/codex",
+    );
+    let release = daemon.parent().unwrap().parent().unwrap();
+    let package = release.parent().unwrap().parent().unwrap();
+    std::os::unix::fs::symlink(release, package.join("current")).unwrap();
+
+    let config = world.home.path().join(".codex");
+    let settings = config.join("app-server-daemon/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        settings,
+        r#"{"updater":{"autoUpdateEnabled":true,"updateIntervalMinutes":15}}"#,
+    )
+    .unwrap();
+
+    let socket = config.join("app-server-control/app-server-control.sock");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let registry = fl_vendor_adapters::default_vendor_version_registry();
+    let codex = registry.lookup("codex").unwrap();
+    assert_eq!(
+        registry.lookup_by_binary_name("codex").unwrap().vendor_id(),
+        "codex"
+    );
+    assert_eq!(
+        codex.doctor_daemon_facts(&VendorDoctorContext {
+            home: Some(world.home.path()),
+            path: None,
+            env: &|_| None,
+            system_root: Some(world.root.path()),
+        }),
+        Some(VendorRuntimeFacts {
+            installed_version: VendorInstalledVersion::Known("0.172.0".into()),
+            configured_updates: VendorUpdateStatus::Enabled,
+        })
+    );
+    assert_eq!(
+        codex.daemon_version_from_executable(&daemon).as_deref(),
+        Some("0.172.0")
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "passive facts must not contact the daemon"
+    );
+    assert_eq!(
+        codex.observe_launched_daemon_version(&config, std::process::id() + 1),
+        None
+    );
+    let (mut refused, _) = listener.accept().unwrap();
+    refused
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    assert_eq!(
+        refused.read(&mut [0]).unwrap(),
+        0,
+        "PID mismatch before the handshake"
+    );
+    listener.set_nonblocking(false).unwrap();
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                header.push(byte[0]);
+            }
+            let header = String::from_utf8(header).unwrap();
+            let key = header
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("Sec-WebSocket-Key")
+                        .then(|| value.trim())
+                })
+                .unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                fl_hub::compute_accept_key(key),
+            )
+            .unwrap();
+
+            let mut buffered = Vec::new();
+            let frame = loop {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                buffered.push(byte[0]);
+                if let Some(frame) = fl_hub::try_parse_ws_frame(&mut buffered).unwrap() {
+                    break frame;
+                }
+            };
+            assert_eq!(
+                serde_json::from_slice::<Value>(&frame.payload).unwrap(),
+                json!({
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"clientInfo": {"name": "codex_app_server_daemon", "version": "0.1.0"}}
+                })
+            );
+            let reply = br#"{"id":1,"result":{"userAgent":"codex_cli_rs/0.173.0 (codex_app_server_daemon; 0.1.0)"}}"#;
+            stream
+                .write_all(&[0x81, u8::try_from(reply.len()).unwrap()])
+                .unwrap();
+            stream.write_all(reply).unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0, "initialize only");
+        }
+    });
+
+    assert_eq!(
+        codex.observe_daemon_version(&config).as_deref(),
+        Some("0.173.0")
+    );
+    assert_eq!(
+        codex
+            .observe_launched_daemon_version(&config, std::process::id())
+            .as_deref(),
+        Some("0.173.0")
+    );
+    server.join().unwrap();
+}
+
 #[test]
 fn hub_owner_doctor_uses_the_isolated_home_and_store() {
     const ISOLATED_HOME: &str = "FL_TEST_DOCTOR_ISOLATED_HOME";

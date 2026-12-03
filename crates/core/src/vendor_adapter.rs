@@ -49,10 +49,10 @@ pub use ferrohost_contracts::{
 // The Launch and Session contracts and their data types live in `ferrohost-contracts` too,
 // under the same names.
 pub use ferrohost_contracts::{
-    Adapter, AdapterIdentityBinding, AttachOrResumeRequest, Launch, LaunchPrerequisiteRefusal,
-    LaunchSignInIssue, PostCompactionContext, Session, TeardownOutcome, TeardownTarget,
-    TerminalLaunch, VendorAdapterError, VendorDaemonLaunchEvidence, VendorLaunchPlan,
-    VendorLaunchRequest,
+    Adapter, AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, Launch,
+    LaunchPrerequisiteRefusal, LaunchSignInIssue, PostCompactionContext, Session, TeardownOutcome,
+    TeardownTarget, TerminalLaunch, TurnDeliveryOutcome, VendorAdapterError,
+    VendorDaemonLaunchEvidence, VendorLaunchPlan, VendorLaunchRequest,
 };
 
 // The Catalog contract is new in phase 2 and keeps its `ferrohost-contracts` names. They are
@@ -65,46 +65,6 @@ pub use ferrohost_contracts::{
     MAX_SELECTABLE_WINDOWS, ModelContextLookup, ModelOption, PermissionModeOption,
     PermissionPreset, Provenance, VendorCatalog,
 };
-
-/// Readiness and turn-state classification of a hosted vendor session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum AdapterReadiness {
-    #[default]
-    Unknown,
-    Starting,
-    ReadyIdle,
-    Busy,
-    Exiting,
-    Exited,
-}
-
-/// Three-valued delivery outcome distinguishing definite acceptance, definite pre-write
-/// refusal, and post-write ambiguity (`OutcomeUnknown`).
-///
-/// When `OutcomeUnknown` is returned, bytes may already have reached the vendor server or TUI;
-/// callers MUST NOT automatically retry or re-enqueue the same turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum TurnDeliveryOutcome {
-    Accepted { turn_id: Option<String> },
-    Rejected { reason: String },
-    OutcomeUnknown { stage: String, message: String },
-}
-
-impl TurnDeliveryOutcome {
-    pub fn is_accepted(&self) -> bool {
-        matches!(self, Self::Accepted { .. })
-    }
-
-    pub fn is_rejected(&self) -> bool {
-        matches!(self, Self::Rejected { .. })
-    }
-
-    pub fn is_outcome_unknown(&self) -> bool {
-        matches!(self, Self::OutcomeUnknown { .. })
-    }
-}
 
 /// When a configuration change (such as model or thinking-effort level) takes effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
