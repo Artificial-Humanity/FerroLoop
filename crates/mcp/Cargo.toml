@@ -33,6 +33,8 @@ flate2 = { version = "1.1", optional = true }
 fake = ["dep:tiny_http", "dep:flate2"]
 
 [dev-dependencies]
+ferrohost-adapter-antigravity = { path = "../../submodules/FerroHost/adapters/antigravity" }
+ferrohost-adapter-claude = { path = "../../submodules/FerroHost/adapters/claude" }
 tempfile.workspace = true
 tiny_http.workspace = true
 flate2 = "1.1"

@@ -27,7 +27,10 @@ pub(crate) use custom::{custom_name, custom_names, custom_vendor};
 pub use grok::Grok;
 pub use muse::Muse;
 pub(crate) use native::require_renderer;
-pub use native::{install_codex_mcp_adapter, install_grok_mcp_adapter, install_muse_mcp_adapter};
+pub use native::{
+    install_antigravity_mcp_adapter, install_claude_mcp_adapter, install_codex_mcp_adapter,
+    install_grok_mcp_adapter, install_muse_mcp_adapter,
+};
 
 use crate::catalog::{EnvValue, HeaderValue, Server, VendorName};
 use ferrohost_contracts::{McpConfig, McpConfigValue, McpProjectLayout, McpProjectTarget};
@@ -301,7 +304,7 @@ pub(crate) mod fixtures {
     use std::path::Path;
     use std::sync::Once;
 
-    /// Exercises the shared writer without linking any concrete adapter in this crate.
+    /// Uses the concrete Claude and Antigravity renderers for their exact JSON fixtures.
     pub(crate) fn install_test_renderers() {
         #[derive(Debug)]
         struct TestRenderer(VendorName, &'static [&'static str]);
@@ -343,6 +346,11 @@ pub(crate) mod fixtures {
 
         static INSTALL: Once = Once::new();
         INSTALL.call_once(|| {
+            super::install_claude_mcp_adapter(&ferrohost_adapter_claude::ClaudeMcpAdapter).unwrap();
+            super::install_antigravity_mcp_adapter(
+                &ferrohost_adapter_antigravity::AntigravityMcpAdapter,
+            )
+            .unwrap();
             super::install_codex_mcp_adapter(&TestRenderer(
                 VendorName::Codex,
                 &[".codex/config.toml"],
@@ -422,6 +430,7 @@ url = "https://events.example.com/sse"
 
     /// A new vendor file holding one entry, as fl writes it.
     pub(crate) fn file_with(vendor: &dyn Vendor, name: &str, body: &str) -> String {
+        install_test_renderers();
         let entry = vendor.render(name, &server(body)).unwrap();
         let mut file = vendor.open(Path::new("f"), None).unwrap();
         file.set(name, &entry);
@@ -430,6 +439,7 @@ url = "https://events.example.com/sse"
 
     /// Why `vendor` refuses the entry.
     pub(crate) fn refusal(vendor: &dyn Vendor, body: &str) -> String {
+        install_test_renderers();
         vendor.render("s", &server(body)).unwrap_err().reason
     }
 }

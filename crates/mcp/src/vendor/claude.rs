@@ -2,9 +2,10 @@
 //! and in headers, so a secret is written as a reference to its variable. A
 //! remote entry always carries `type`: Claude Code skips a `url` without one.
 
+use super::native::CLAUDE;
 use super::{Fields, FileRefusal, Rendered, Vendor, VendorFile, VendorRefusal};
-use super::{args, command, env, headers, json, open_project, url};
-use crate::catalog::{EnvValue, HeaderValue, Server, Transport, VendorName};
+use super::{json, open_project};
+use crate::catalog::{Server, VendorName};
 use ferrohost_claude_mcp_target::PROJECT_MCP_TARGET;
 use std::path::Path;
 
@@ -23,41 +24,8 @@ impl Vendor for Claude {
         PROJECT_MCP_TARGET.path
     }
 
-    fn render(&self, _name: &str, server: &Server) -> Result<Rendered, VendorRefusal> {
-        let mut fields = Fields::default();
-        match server.transport {
-            Transport::Stdio => {
-                fields.text("command", command(server));
-                fields.list("args", args(server));
-                let env = env(server).map(|(key, value)| {
-                    let value = match value {
-                        EnvValue::Literal(v) => v.clone(),
-                        EnvValue::Secret { .. } => {
-                            let var = value.secret_var(key).expect("a secret names a variable");
-                            format!("${{{var}}}")
-                        }
-                    };
-                    (key.clone(), value)
-                });
-                fields.map("env", env.collect());
-            }
-            Transport::Http | Transport::Sse => {
-                fields.text("type", server.transport.as_str());
-                fields.text("url", url(server));
-                let headers = headers(server).map(|(name, value)| {
-                    let value = match value {
-                        HeaderValue::Literal(v) => v.clone(),
-                        HeaderValue::Secret { env, scheme: None } => format!("${{{env}}}"),
-                        HeaderValue::Secret {
-                            env,
-                            scheme: Some(scheme),
-                        } => format!("{scheme} ${{{env}}}"),
-                    };
-                    (name.clone(), value)
-                });
-                fields.map("headers", headers.collect());
-            }
-        }
+    fn render(&self, name: &str, server: &Server) -> Result<Rendered, VendorRefusal> {
+        let fields = Fields::from(CLAUDE.render(name, server)?);
         Ok(json::render(&fields.0))
     }
 

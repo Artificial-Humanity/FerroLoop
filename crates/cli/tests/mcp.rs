@@ -304,6 +304,137 @@ fn registry_and_add_from_it_then_sync_write_every_vendor_file() {
 }
 
 #[test]
+fn claude_and_antigravity_sync_preserve_native_json_and_foreign_entries() {
+    let w = World::new();
+    let root = w.app();
+    fs::create_dir_all(root.join(".fl")).unwrap();
+    fs::write(
+        root.join(CATALOG),
+        r#"[server.stdio]
+transport = "stdio"
+command = 'C:\tools\server'
+args = ['a"b', "line\nbreak"]
+vendors = ["claude", "antigravity"]
+env.TOKEN = { secret = true }
+env.LOG_LEVEL = "debug"
+
+[server.remote]
+transport = "http"
+url = "https://mcp.example.com"
+vendors = ["claude", "antigravity"]
+headers.X-Client = "fl"
+
+[server.secret]
+transport = "http"
+url = "https://mcp.example.com/secret"
+vendors = ["claude", "antigravity"]
+headers.Authorization = { secret = true, env = "AUTH_TOKEN", scheme = "bEaReR" }
+
+[server.events]
+transport = "sse"
+url = "https://mcp.example.com/events"
+vendors = ["claude", "antigravity"]
+"#,
+    )
+    .unwrap();
+    let foreign = r#"{
+  "theme": [  1, "unchanged"  ],
+  "mcpServers": {
+    "their.tool": {"command" : "foreign", "args": [ "leave alone" ]}
+  }
+}
+"#;
+    fs::create_dir_all(root.join(".agents")).unwrap();
+    for target in [CLAUDE, AGY] {
+        fs::write(root.join(target), foreign).unwrap();
+    }
+
+    let output = w
+        .fl_in(&root)
+        .args(["mcp", "sync"])
+        .env("TOKEN", "test-only-stdio-value")
+        .env("AUTH_TOKEN", "test-only-auth-value")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let output = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.contains("Antigravity cannot run server `events`"),
+        "{output}"
+    );
+    assert!(
+        output.contains("Antigravity cannot run server `secret`"),
+        "{output}"
+    );
+    assert!(!output.contains("test-only-"), "{output}");
+
+    let claude = r#"{
+  "theme": [  1, "unchanged"  ],
+  "mcpServers": {
+    "their.tool": {"command" : "foreign", "args": [ "leave alone" ]},
+    "events": {
+      "type": "sse",
+      "url": "https://mcp.example.com/events"
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://mcp.example.com",
+      "headers": {
+        "X-Client": "fl"
+      }
+    },
+    "secret": {
+      "type": "http",
+      "url": "https://mcp.example.com/secret",
+      "headers": {
+        "Authorization": "bEaReR ${AUTH_TOKEN}"
+      }
+    },
+    "stdio": {
+      "command": "C:\\tools\\server",
+      "args": [
+        "a\"b",
+        "line\nbreak"
+      ],
+      "env": {
+        "LOG_LEVEL": "debug",
+        "TOKEN": "${TOKEN}"
+      }
+    }
+  }
+}
+"#;
+    let antigravity = r#"{
+  "theme": [  1, "unchanged"  ],
+  "mcpServers": {
+    "their.tool": {"command" : "foreign", "args": [ "leave alone" ]},
+    "remote": {
+      "serverUrl": "https://mcp.example.com",
+      "headers": {
+        "X-Client": "fl"
+      }
+    },
+    "stdio": {
+      "command": "C:\\tools\\server",
+      "args": [
+        "a\"b",
+        "line\nbreak"
+      ],
+      "env": {
+        "LOG_LEVEL": "debug"
+      }
+    }
+  }
+}
+"#;
+    assert_eq!(w.read(CLAUDE), claude);
+    assert_eq!(w.read(AGY), antigravity);
+    w.ok(&["sync"]);
+    assert_eq!(w.read(CLAUDE), claude);
+    assert_eq!(w.read(AGY), antigravity);
+}
+
+#[test]
 fn codex_and_grok_sync_preserve_order_escaping_and_foreign_toml() {
     let w = World::new();
     fs::create_dir_all(w.app().join(".fl")).unwrap();

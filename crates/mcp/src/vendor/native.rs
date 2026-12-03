@@ -8,6 +8,14 @@ use ferrohost_contracts::{
 };
 use std::sync::OnceLock;
 
+pub(super) static CLAUDE: Renderer = Renderer::new(
+    VendorName::Claude,
+    ferrohost_claude_mcp_target::PROJECT_MCP_TARGET,
+);
+pub(super) static ANTIGRAVITY: Renderer = Renderer::new(
+    VendorName::Antigravity,
+    ferrohost_antigravity_mcp_target::PROJECT_MCP_TARGET,
+);
 pub(super) static CODEX: Renderer = Renderer::new(
     VendorName::Codex,
     ferrohost_codex_mcp_target::PROJECT_MCP_TARGET,
@@ -75,6 +83,26 @@ impl Renderer {
     }
 }
 
+/// Installs the project MCP renderer once, before the application plans enabled Claude servers.
+pub fn install_claude_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'static str> {
+    CLAUDE.install(adapter).map_err(|error| match error {
+        InstallError::ConflictingTarget => {
+            "the Claude MCP renderer does not match the Claude project target"
+        }
+        InstallError::AlreadyInstalled => "the Claude MCP renderer is already installed",
+    })
+}
+
+/// Installs the project MCP renderer once, before the application plans enabled Antigravity servers.
+pub fn install_antigravity_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'static str> {
+    ANTIGRAVITY.install(adapter).map_err(|error| match error {
+        InstallError::ConflictingTarget => {
+            "the Antigravity MCP renderer does not match the Antigravity project target"
+        }
+        InstallError::AlreadyInstalled => "the Antigravity MCP renderer is already installed",
+    })
+}
+
 /// Installs the project MCP renderer once, before the application plans enabled Codex servers.
 pub fn install_codex_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'static str> {
     CODEX.install(adapter).map_err(|error| match error {
@@ -108,10 +136,12 @@ pub fn install_muse_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'stati
 /// A missing native renderer must stop planning before a refusal can be treated as a deletion.
 pub(crate) fn require_renderer(vendor: VendorName) -> Result<(), McpError> {
     match vendor {
+        VendorName::Claude => CLAUDE.get().map(|_| ()),
+        VendorName::Antigravity => ANTIGRAVITY.get().map(|_| ()),
         VendorName::Codex => CODEX.get().map(|_| ()),
         VendorName::Grok => GROK.get().map(|_| ()),
         VendorName::Muse => MUSE.get().map(|_| ()),
-        _ => Ok(()),
+        VendorName::Custom(_) => Ok(()),
     }
 }
 

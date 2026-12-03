@@ -107,6 +107,17 @@ pub fn default_codex_mcp_adapter() -> &'static ferrohost_adapter_codex::CodexMcp
 }
 
 /// Project MCP renderer shared by the executable's MCP commands and Hub.
+pub fn default_claude_mcp_adapter() -> &'static ferrohost_adapter_claude::ClaudeMcpAdapter {
+    &ferrohost_adapter_claude::ClaudeMcpAdapter
+}
+
+/// Project MCP renderer shared by the executable's MCP commands and Hub.
+pub fn default_antigravity_mcp_adapter()
+-> &'static ferrohost_adapter_antigravity::AntigravityMcpAdapter {
+    &ferrohost_adapter_antigravity::AntigravityMcpAdapter
+}
+
+/// Project MCP renderer shared by the executable's MCP commands and Hub.
 pub fn default_grok_mcp_adapter() -> &'static ferrohost_adapter_grok::GrokMcpAdapter {
     &ferrohost_adapter_grok::GrokMcpAdapter
 }

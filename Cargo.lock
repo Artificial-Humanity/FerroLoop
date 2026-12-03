@@ -394,6 +394,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 name = "ferrohost-adapter-antigravity"
 version = "0.1.0"
 dependencies = [
+ "ferrohost-antigravity-mcp-target",
  "ferrohost-contracts",
 ]
 
@@ -402,6 +403,7 @@ name = "ferrohost-adapter-claude"
 version = "0.1.0"
 dependencies = [
  "ferrohost-adapter-support",
+ "ferrohost-claude-mcp-target",
  "ferrohost-claude-terminal",
  "ferrohost-contracts",
  "serde_json",
@@ -854,6 +856,8 @@ dependencies = [
 name = "fl-mcp"
 version = "0.1.0"
 dependencies = [
+ "ferrohost-adapter-antigravity",
+ "ferrohost-adapter-claude",
  "ferrohost-antigravity-mcp-target",
  "ferrohost-claude-mcp-target",
  "ferrohost-codex-config-syntax",

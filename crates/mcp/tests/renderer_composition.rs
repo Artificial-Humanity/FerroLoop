@@ -3,10 +3,28 @@ use fl_mcp::McpError;
 use fl_mcp::catalog::{Catalog, VendorName};
 use fl_mcp::sync::{self, Action, Owned, Record, Switches};
 use fl_mcp::vendor::{
-    install_codex_mcp_adapter, install_grok_mcp_adapter, install_muse_mcp_adapter, vendor,
+    CustomTarget, install_antigravity_mcp_adapter, install_claude_mcp_adapter,
+    install_codex_mcp_adapter, install_grok_mcp_adapter, install_muse_mcp_adapter, register_target,
+    vendor,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
+
+#[test]
+fn missing_renderer_refuses_the_plan_and_preserves_an_owned_claude_entry() {
+    missing_renderer_preserves_owned_entry(
+        VendorName::Claude,
+        br#"{"mcpServers":{"tool":{"command":"old-command"}}}"#,
+    );
+}
+
+#[test]
+fn missing_renderer_refuses_the_plan_and_preserves_an_owned_antigravity_entry() {
+    missing_renderer_preserves_owned_entry(
+        VendorName::Antigravity,
+        br#"{"mcpServers":{"tool":{"command":"old-command"}}}"#,
+    );
+}
 
 #[test]
 fn missing_renderer_refuses_the_plan_and_preserves_an_owned_codex_entry() {
@@ -36,12 +54,12 @@ fn missing_renderer_preserves_owned_entry(vendor_name: VendorName, old_bytes: &[
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let records = root.join("records");
-    let vendor = vendor(vendor_name);
-    let target = root.join(vendor.target());
+    let renderer = vendor(vendor_name);
+    let target = root.join(renderer.target());
     fs::create_dir_all(target.parent().unwrap()).unwrap();
     fs::create_dir(&records).unwrap();
     fs::write(&target, old_bytes).unwrap();
-    let entry = vendor
+    let entry = renderer
         .open(&target, Some(old_bytes))
         .unwrap()
         .entry("tool")
@@ -66,7 +84,7 @@ fn missing_renderer_preserves_owned_entry(vendor_name: VendorName, old_bytes: &[
     let catalog = Catalog::parse(
         &format!(
             "[server.tool]\ntransport = \"stdio\"\ncommand = \"new-command\"\n\
-             vendors = [\"claude\", \"{}\"]\n",
+             vendors = [\"{}\"]\n",
             vendor_name.as_str(),
         ),
         &Catalog::path(&root),
@@ -75,19 +93,36 @@ fn missing_renderer_preserves_owned_entry(vendor_name: VendorName, old_bytes: &[
 
     let err = sync::plan(&root, &catalog, &Switches::default(), &records, &[]).unwrap_err();
     assert!(
-        matches!(err, McpError::MissingRenderer { vendor: missing } if missing == vendor.title())
+        matches!(err, McpError::MissingRenderer { vendor: missing } if missing == renderer.title())
     );
     assert_eq!(fs::read(&target).unwrap(), old_bytes);
     assert_eq!(fs::read(&record_file).unwrap(), record_bytes);
-    assert!(!root.join(".mcp.json").exists());
+    for other in VendorName::ALL
+        .into_iter()
+        .filter(|&name| name != vendor_name)
+    {
+        assert!(!root.join(vendor(other).target()).exists());
+    }
 }
 
 #[test]
 fn a_catalog_without_eligible_native_renderers_can_plan_and_sync() {
+    let custom_target = ".custom/composition-mcp.json";
+    register_target(
+        CustomTarget::new(
+            "compose-test",
+            "Composition fixture",
+            custom_target,
+            "mcpServers",
+            true,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let catalog = Catalog::parse(
-        "[server.tool]\ntransport = \"stdio\"\ncommand = \"tool\"\nvendors = [\"claude\"]\n\
+        "[server.tool]\ntransport = \"stdio\"\ncommand = \"tool\"\nvendors = [\"compose-test\"]\n\
          [server.disabled]\nenabled = false\ntransport = \"stdio\"\ncommand = \"disabled\"\n",
         &Catalog::path(root),
     )
@@ -100,17 +135,17 @@ fn a_catalog_without_eligible_native_renderers_can_plan_and_sync() {
         &[],
     )
     .unwrap();
-    let claude = plan
+    let custom = plan
         .targets()
         .iter()
-        .find(|t| t.vendor == VendorName::Claude)
+        .find(|t| t.vendor.as_str() == "compose-test")
         .unwrap();
-    assert_eq!(claude.entries[0].action, Action::Add);
+    assert_eq!(custom.entries[0].action, Action::Add);
     sync::apply(&plan).unwrap();
-    assert!(root.join(".mcp.json").is_file());
-    assert!(!root.join(".codex/config.toml").exists());
-    assert!(!root.join(".grok/config.toml").exists());
-    assert!(!root.join(".muse/settings.json").exists());
+    assert!(root.join(custom_target).is_file());
+    for name in VendorName::ALL {
+        assert!(!root.join(vendor(name).target()).exists());
+    }
 }
 
 #[test]
@@ -134,6 +169,14 @@ fn a_renderer_with_the_wrong_target_is_refused() {
         }
     }
 
+    assert_eq!(
+        install_claude_mcp_adapter(&WrongTarget(VendorName::Claude)),
+        Err("the Claude MCP renderer does not match the Claude project target")
+    );
+    assert_eq!(
+        install_antigravity_mcp_adapter(&WrongTarget(VendorName::Antigravity)),
+        Err("the Antigravity MCP renderer does not match the Antigravity project target")
+    );
     assert_eq!(
         install_codex_mcp_adapter(&WrongTarget(VendorName::Codex)),
         Err("the Codex MCP renderer does not match the Codex project target")

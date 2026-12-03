@@ -676,17 +676,27 @@ label = "reuses bounded readers and catalog parse primitives"
 [[edges]]
 from = "ferrohost_adapter_antigravity"
 to = "ferrohost_contracts"
-label = "implements the Catalog, TerminalLaunch, and Doctor contracts"
+label = "implements the Catalog, TerminalLaunch, Doctor, and MCP render contracts"
+
+[[edges]]
+from = "ferrohost_adapter_antigravity"
+to = "ferrohost_antigravity_mcp_target"
+label = "uses the native Antigravity project MCP destination"
 
 [[edges]]
 from = "ferrohost_adapter_claude"
 to = "ferrohost_contracts"
-label = "implements the Catalog and Doctor contracts"
+label = "implements the Catalog, Doctor, and MCP render contracts"
+
+[[edges]]
+from = "ferrohost_adapter_claude"
+to = "ferrohost_claude_mcp_target"
+label = "uses the native Claude project MCP destination"
 
 [[edges]]
 from = "ferrohost_adapter_claude"
 to = "ferrohost_adapter_support"
-label = "uses shared effort labels and bounded settings readers"
+label = "uses shared effort labels, settings readers, and ordered MCP fields"
 
 [[edges]]
 from = "ferrohost_adapter_claude"

@@ -244,6 +244,7 @@ mod tests {
 
     #[test]
     fn foreign_entries_and_key_order_survive_a_rewrite() {
+        install_test_renderers();
         let mut file = Claude
             .open(Path::new("f"), Some(FOREIGN.as_bytes()))
             .unwrap();
@@ -373,6 +374,7 @@ mod tests {
 
     #[test]
     fn a_file_without_mcp_servers_gains_it_only_when_an_entry_is_added() {
+        install_test_renderers();
         let text = "{\"theme\": \"dark\"}";
         let mut file = Claude.open(Path::new("f"), Some(text.as_bytes())).unwrap();
         assert!(file.names().is_empty());

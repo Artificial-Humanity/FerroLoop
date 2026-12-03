@@ -788,6 +788,12 @@ fn composed_terminal_adapters() -> fl_wire::vendor_adapter::HostVendorAdapterReg
 }
 
 fn compose_project_mcp_adapters() {
+    fl_mcp::vendor::install_claude_mcp_adapter(fl_vendor_adapters::default_claude_mcp_adapter())
+        .expect("could not install the Claude MCP renderer before command dispatch");
+    fl_mcp::vendor::install_antigravity_mcp_adapter(
+        fl_vendor_adapters::default_antigravity_mcp_adapter(),
+    )
+    .expect("could not install the Antigravity MCP renderer before command dispatch");
     fl_mcp::vendor::install_codex_mcp_adapter(fl_vendor_adapters::default_codex_mcp_adapter())
         .expect("could not install the Codex MCP renderer before command dispatch");
     fl_mcp::vendor::install_grok_mcp_adapter(fl_vendor_adapters::default_grok_mcp_adapter())
