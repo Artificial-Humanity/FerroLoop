@@ -99,7 +99,7 @@ fn decode_route(value: Value) -> Option<VendorRoute> {
         vendor,
         native_id,
         payload,
-    } = RouteEnvelope::deserialize(value).ok()?;
+    } = RouteEnvelope::<Value>::deserialize(value).ok()?;
     payload.as_object()?;
 
     if vendor == "webhook" {
