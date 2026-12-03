@@ -35,6 +35,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     CODEX_ROUTE_EVIDENCE_COMPONENT,
     GROK_ROUTE_EVIDENCE_COMPONENT,
     MUSE_ROUTE_EVIDENCE_COMPONENT,
+    MUSE_TRANSCRIPT_EVIDENCE_COMPONENT,
     "ferrohost_claude_settings_syntax",
     "ferrohost_codex_permission_syntax",
     "ferrohost_grok_permission_syntax",
@@ -123,6 +124,17 @@ const CLAUDE_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_claude_quota_evidence";
 
 /// Workspace Cargo package name of the Claude account quota request leaf.
 pub const CLAUDE_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-claude-quota-evidence";
+
+const MUSE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_muse_transcript_evidence";
+
+/// Workspace Cargo package name of the Muse transcript observation leaf.
+pub const MUSE_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-muse-transcript-evidence";
+
+/// Native evidence leaves with Hub as their only permitted consumer.
+pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
+    CLAUDE_QUOTA_EVIDENCE_PACKAGE,
+    MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
+];
 
 const CLAUDE_SESSION_MAINTENANCE_COMPONENT: &str = "ferrohost_claude_session_maintenance";
 
@@ -239,11 +251,11 @@ pub(crate) fn check_config_and_evidence_isolation(
         let to = dep.to_package.trim();
         let allowed = match from {
             CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
-            ANTIGRAVITY_CONNECT_RPC_PACKAGE | CLAUDE_ROUTE_EVIDENCE_PACKAGE => {
-                to.is_empty() || to == "serde_json"
-            }
+            ANTIGRAVITY_CONNECT_RPC_PACKAGE
+            | CLAUDE_ROUTE_EVIDENCE_PACKAGE
+            | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
             CLAUDE_QUOTA_EVIDENCE_PACKAGE => to.is_empty(),
-            _ if to == CLAUDE_QUOTA_EVIDENCE_PACKAGE => from == "fl-hub",
+            _ if HUB_ONLY_EVIDENCE_PACKAGES.contains(&to) => from == "fl-hub",
             _ if ROUTE_EVIDENCE_PACKAGES.contains(&from) => to.is_empty(),
             _ if LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&from) => to == from || to == "serde_json",
             _ => continue,
@@ -256,9 +268,14 @@ pub(crate) fn check_config_and_evidence_isolation(
         }
     }
     for component in &model.components {
-        let is_claude_quota_evidence = component.id == CLAUDE_QUOTA_EVIDENCE_COMPONENT
-            || component.package.as_deref().map(str::trim) == Some(CLAUDE_QUOTA_EVIDENCE_PACKAGE);
-        if is_claude_quota_evidence {
+        let is_hub_only_evidence = matches!(
+            component.id.as_str(),
+            CLAUDE_QUOTA_EVIDENCE_COMPONENT | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
+        ) || component
+            .package
+            .as_deref()
+            .is_some_and(|package| HUB_ONLY_EVIDENCE_PACKAGES.contains(&package.trim()));
+        if is_hub_only_evidence {
             for edge in model
                 .edges
                 .iter()
@@ -270,7 +287,7 @@ pub(crate) fn check_config_and_evidence_isolation(
                 ));
             }
         }
-        if is_claude_quota_evidence
+        if is_hub_only_evidence
             || matches!(
                 component.id.as_str(),
                 ANTIGRAVITY_CONNECT_RPC_COMPONENT

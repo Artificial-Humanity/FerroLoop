@@ -456,6 +456,14 @@ package = "ferrohost-muse-terminal"
 paths = ["submodules/FerroHost/adapters/muse/terminal/**"]
 
 [[components]]
+id = "ferrohost_muse_transcript_evidence"
+title = "Muse Transcript Evidence"
+kind = "crate"
+description = "Decodes Muse session metadata and completed model usage rows"
+package = "ferrohost-muse-transcript-evidence"
+paths = ["submodules/FerroHost/adapters/muse/transcript-evidence/**"]
+
+[[components]]
 id = "ferrohost_adapter_ollama"
 title = "FerroHost Ollama Catalog Adapter"
 kind = "crate"
@@ -827,6 +835,11 @@ label = "uses native Grok transcript discovery facts for Usage"
 from = "fl_hub"
 to = "ferrohost_muse_route_evidence"
 label = "uses native Muse transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_muse_transcript_evidence"
+label = "uses native Muse model and usage evidence"
 
 [[edges]]
 from = "fl_wire"

@@ -34,6 +34,7 @@ fn main() {
         "../../submodules/FerroHost/adapters/codex/route-evidence",
         "../../submodules/FerroHost/adapters/grok/route-evidence",
         "../../submodules/FerroHost/adapters/muse/route-evidence",
+        "../../submodules/FerroHost/adapters/muse/transcript-evidence",
         "../../submodules/FerroHost/adapters/claude/settings-syntax",
         "../../submodules/FerroHost/adapters/codex/permission-syntax",
         "../../submodules/FerroHost/adapters/grok/permission-syntax",

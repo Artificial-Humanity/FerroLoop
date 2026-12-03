@@ -1,4 +1,5 @@
-use fl_watch::usage::{ParserState, UsageBucket, UsageVendor};
+use ferrohost_muse_transcript_evidence::{CompletedUsage, decode_completed_usage};
+use fl_watch::usage::{ParserState, TokenCounts, UsageBucket, UsageVendor};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseOutcome {
@@ -11,7 +12,10 @@ pub enum ParseOutcome {
 }
 
 fn identifier(v: Option<&serde_json::Value>) -> Option<String> {
-    let s = v?.as_str()?;
+    identifier_text(v?.as_str()?)
+}
+
+fn identifier_text(s: &str) -> Option<String> {
     (s.len() <= 256
         && !s.is_empty()
         && s.bytes()
@@ -453,26 +457,21 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
             });
             ParseOutcome::Observation(new)
         }
-        UsageVendor::Muse => {
-            if v.pointer("/payload/event/kind").and_then(Value::as_str) != Some("model_completed") {
-                return ParseOutcome::Ignore;
-            }
-            let Some(usage) = v.pointer("/payload/event/usage").filter(|x| x.is_object()) else {
-                return ParseOutcome::Incomplete;
-            };
-            ParseOutcome::Observation(bucket(
-                identifier(v.pointer("/payload/event/model")),
+        UsageVendor::Muse => match decode_completed_usage(&v) {
+            CompletedUsage::OtherRow => ParseOutcome::Ignore,
+            CompletedUsage::MissingUsage => ParseOutcome::Incomplete,
+            CompletedUsage::Observed(observation) => ParseOutcome::Observation(bucket(
+                observation.model.and_then(identifier_text),
                 hour,
-                counts(
-                    usage,
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_read_tokens",
-                    "cache_write_tokens",
-                ),
+                TokenCounts {
+                    input: observation.input,
+                    output: observation.output,
+                    cache_read: observation.cache_read,
+                    cache_write: observation.cache_write,
+                },
                 0,
-            ))
-        }
+            )),
+        },
         UsageVendor::Grok => unreachable!(),
     }
 }
@@ -736,6 +735,71 @@ mod tests {
         assert_eq!(b.counts, counts(Some(11), Some(4), None, None));
         assert_eq!(b.model.as_deref(), Some("muse-model"));
     }
+    #[test]
+    fn muse_usage_parity_preserves_order_and_serialized_state() {
+        use serde_json::json;
+
+        let mut state = ParserState {
+            parser_revision: Some(3),
+            observed_len: Some(83),
+            model: Some("saved-state".into()),
+            ..ParserState::default()
+        };
+        let persisted = serde_json::to_string(&state).unwrap();
+        let valid = br#"{"timestamp":null,"recorded_at":1794313800000000,"payload":{"event":{"kind":"model_completed","model":"model:v1","usage":{"input_tokens":0,"output_tokens":18446744073709551615,"cache_read_tokens":5,"cache_write_tokens":8}}}}"#;
+        let invalid_values = br#"{"payload":{"event":{"kind":"model_completed","model":" padded ","usage":{"input_tokens":-1,"output_tokens":1.25,"cache_read_tokens":"5","cache_write_tokens":null}}}}"#;
+        let long_model = json!({"payload":{"event":{"kind":"model_completed","model":"x".repeat(257),"usage":{}}}}).to_string();
+        let cases: &[(&[u8], ParseOutcome)] = &[
+            (b"{", ParseOutcome::Malformed),
+            (
+                br#"{"payload":{"event":{"kind":"MODEL_COMPLETED","usage":{}}}}"#,
+                ParseOutcome::Ignore,
+            ),
+            (
+                br#"{"payload":{"event":{"kind":"model_completed"}}}"#,
+                ParseOutcome::Incomplete,
+            ),
+            (
+                br#"{"payload":{"event":{"kind":"model_completed","usage":[]}}}"#,
+                ParseOutcome::Incomplete,
+            ),
+            (
+                valid,
+                ParseOutcome::Observation(bucket(
+                    Some("model:v1".into()),
+                    Some(1794312000000),
+                    counts(Some(0), Some(u64::MAX), Some(5), Some(8)),
+                    0,
+                )),
+            ),
+            (
+                invalid_values,
+                ParseOutcome::Observation(bucket(None, None, TokenCounts::default(), 0)),
+            ),
+            (
+                long_model.as_bytes(),
+                ParseOutcome::Observation(bucket(None, None, TokenCounts::default(), 0)),
+            ),
+        ];
+        let mut outputs = Vec::new();
+        for (index, (line, expected)) in cases.iter().enumerate() {
+            if index == 4 {
+                state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            }
+            let outcome = parse_line(UsageVendor::Muse, line, &mut state);
+            assert_eq!(&outcome, expected);
+            outputs.push(match outcome {
+                ParseOutcome::Malformed => json!("malformed"),
+                ParseOutcome::Ignore => json!("ignore"),
+                ParseOutcome::Incomplete => json!("incomplete"),
+                ParseOutcome::Observation(bucket) => json!(bucket),
+                unexpected => panic!("unexpected Muse outcome: {unexpected:?}"),
+            });
+        }
+        assert_eq!(serde_json::to_string(&state).unwrap(), persisted);
+        println!("MUSE_USAGE_PARITY {}", json!([outputs, state]));
+    }
+
     #[test]
     fn grok_does_not_invent_counts() {
         assert_eq!(

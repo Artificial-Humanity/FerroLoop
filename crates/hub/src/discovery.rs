@@ -40,6 +40,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
+use ferrohost_muse_transcript_evidence::latest_model_id as muse_transcript_model_id;
 use fl_core::arch::{
     ArchConformanceReport, ArchitectureModel, PackageDep, SourceReference,
     check_architecture_conformance,
@@ -1305,18 +1306,6 @@ fn muse_model_info(transcript_path: Option<&str>, files: &mut TranscriptReads) -
         thinking_level: None,
         available_models: owned_strings(&crate::lifecycle::MUSE_CATALOG_MODELS),
     }
-}
-
-/// `payload.record.model_id` of the last `runtime.session.metadata` record in `raw`.
-fn muse_transcript_model_id(raw: &str) -> Option<String> {
-    raw.lines()
-        .rev()
-        .filter(|line| line.contains("runtime.session.metadata"))
-        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .filter(|val| {
-            val.get("payload_type").and_then(Value::as_str) == Some("runtime.session.metadata")
-        })
-        .find_map(|val| non_empty_str(val.pointer("/payload/record/model_id")))
 }
 
 fn non_empty_str(value: Option<&Value>) -> Option<String> {
@@ -6624,7 +6613,7 @@ fn scan_workspace_for_arch_inner(
 
         let mut recorded_any = false;
         let evidence_leaf = fl_core::install::ROUTE_EVIDENCE_PACKAGES.contains(&pkg_name.trim())
-            || pkg_name == fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE
+            || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&pkg_name.trim())
             || pkg_name == fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE;
         let strict_leaf = evidence_leaf
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
@@ -6665,7 +6654,7 @@ fn scan_workspace_for_arch_inner(
                     to_package: target_pkg.to_string(),
                     manifest_path: rel_manifest.clone(),
                 };
-                if in_model || target_pkg == fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE {
+                if in_model || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&target_pkg) {
                     package_deps.push(dep);
                     recorded_any = true;
                 } else if let Some(deps) = registry_only_deps.as_deref_mut() {
@@ -6795,7 +6784,7 @@ fn cargo_workspace_pointer(directory: &Path, manifest: &toml::Value) -> Option<P
 
 /// Dependency tables at the package level and for each target. Strict native leaves
 /// include every table in the model. Other packages use extra tables for registry
-/// and quota evidence ingress checks.
+/// and evidence ingress checks.
 fn manifest_dependency_tables(
     parsed: &toml::Value,
     strict_leaf: bool,
@@ -7886,11 +7875,19 @@ mod tests {
 
     #[test]
     fn claude_quota_evidence_is_dependency_free_and_hub_only() {
-        const QUOTA: &str = fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE;
-        assert_isolated_evidence_leaf(QUOTA, false);
+        assert_hub_only_evidence_leaf(fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE, false);
+    }
+
+    #[test]
+    fn muse_transcript_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE, true);
+    }
+
+    fn assert_hub_only_evidence_leaf(package: &str, allows_serde_json: bool) {
+        assert_isolated_evidence_leaf(package, allows_serde_json);
 
         let tmp = arch_scan_fixture(&format!(
-            "[workspace.dependencies]\nquota = {{ package = \"{QUOTA}\", version = \"0.1.0\" }}\n"
+            "[workspace.dependencies]\nevidence = {{ package = \"{package}\", version = \"0.1.0\" }}\n"
         ));
         let manifest = "crates/a/Cargo.toml";
         let model_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.fl/architecture.toml");
@@ -7916,14 +7913,14 @@ mod tests {
             fs::write(
                 tmp.path().join(manifest),
                 format!(
-                    "[package]\nname = {consumer:?}\nversion = \"0.1.0\"\n[{table}]\nquota.workspace = true\n"
+                    "[package]\nname = {consumer:?}\nversion = \"0.1.0\"\n[{table}]\nevidence.workspace = true\n"
                 ),
             )
             .unwrap();
             let mut expected = BTreeSet::new();
             if consumer != "fl-hub" {
                 expected.insert(format!(
-                    "package `{consumer}` must not depend on `{QUOTA}` (in `{manifest}`)"
+                    "package `{consumer}` must not depend on `{package}` (in `{manifest}`)"
                 ));
             }
             assert_eq!(forbidden(&model), expected);
@@ -7934,7 +7931,7 @@ mod tests {
             "[package]\nname = \"fl-wire\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        let to = QUOTA.replace('-', "_");
+        let to = package.replace('-', "_");
         model.edges.push(fl_core::ArchEdge {
             from: "fl_wire".into(),
             to: to.clone(),
@@ -12133,6 +12130,43 @@ inherited.workspace = true
         assert_eq!(
             session.available_models,
             strings(&["muse-wonder-full-1.0", "muse-wonder-1.0", "muse-spark-1.3"])
+        );
+    }
+
+    #[test]
+    fn muse_metadata_parity_keeps_the_newest_valid_trimmed_model() {
+        let invalid_id = muse_line(
+            "runtime.session.metadata",
+            serde_json::json!({"record": {"model_id": 42}}),
+        );
+        let wrong_type = muse_line(
+            "runtime.session",
+            serde_json::json!({"note": "runtime.session.metadata", "record": {"model_id": "wrong"}}),
+        );
+        let blank = muse_metadata_line("\t \u{2003}");
+        let malformed = r#"{"payload_type":"runtime.session.metadata""#.to_string();
+        let metadata = [
+            muse_metadata_line("older"),
+            muse_metadata_line("\u{2003} muse-spark-1.3\t"),
+            invalid_id.clone(),
+            wrong_type.clone(),
+            blank.clone(),
+            malformed.clone(),
+        ];
+        let defaults = [invalid_id, wrong_type, blank, malformed];
+        let observed = muse_session_with_transcript(Some(&metadata));
+        let fallback = muse_session_with_transcript(Some(&defaults));
+        assert_eq!(observed.model.as_deref(), Some("muse-spark-1.3"));
+        assert!(!observed.model_is_default);
+        assert_eq!(fallback.model.as_deref(), Some("muse-wonder-full-1.0"));
+        assert!(fallback.model_is_default);
+        println!(
+            "MUSE_DISCOVERY_PARITY {}",
+            serde_json::json!([
+                [observed.model.clone(), fallback.model.clone()],
+                [observed.model_is_default, fallback.model_is_default],
+                [observed.available_models, fallback.available_models],
+            ]),
         );
     }
 
