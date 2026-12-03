@@ -467,70 +467,11 @@ fn agy_live_endpoint(
     Some((port, csrf))
 }
 
-/// One `RetrieveUserQuotaSummary` bucket.
-#[derive(Debug, Clone, PartialEq)]
-struct AgyBucket {
-    id: String,
-    window: String,
-    used_percent: f64,
-    resets_at_ms: Option<u64>,
-}
-
-/// One model's `quotaInfo` from `GetUserStatus`.
-#[derive(Debug, Clone, PartialEq)]
-struct AgyModelQuota {
-    model_id: String,
-    used_percent: f64,
-    resets_at_ms: Option<u64>,
-}
-
-/// The parsed answers of the two language-server calls.
+/// The parsed language-server answers and the time Hub observed them.
 #[derive(Debug, Clone, PartialEq, Default)]
 struct AgyLive {
-    buckets: Vec<AgyBucket>,
-    models: Vec<AgyModelQuota>,
-    tier: Option<String>,
+    quota: agy_quota::LiveQuota,
     observed_at_ms: Option<u64>,
-}
-
-impl AgyLive {
-    fn from_responses(summary: Option<&str>, status: Option<&str>) -> Self {
-        let buckets = summary
-            .and_then(agy_quota::parse_summary)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|bucket| AgyBucket {
-                id: bucket.id,
-                window: bucket.window,
-                used_percent: bucket.used_percent,
-                resets_at_ms: bucket
-                    .reset_time
-                    .as_deref()
-                    .and_then(parse_iso8601_unix_millis),
-            })
-            .collect();
-        let status = status
-            .and_then(agy_quota::parse_user_status)
-            .unwrap_or_default();
-        let models = status
-            .models
-            .into_iter()
-            .map(|model| AgyModelQuota {
-                model_id: model.model_id,
-                used_percent: model.used_percent,
-                resets_at_ms: model
-                    .reset_time
-                    .as_deref()
-                    .and_then(parse_iso8601_unix_millis),
-            })
-            .collect();
-        Self {
-            buckets,
-            models,
-            tier: status.tier,
-            observed_at_ms: None,
-        }
-    }
 }
 
 const AGY_LIVE_NEGATIVE_TTL: Duration = Duration::from_secs(10);
@@ -584,69 +525,28 @@ fn fetch_agy_live(port: u16, csrf: &str) -> Option<AgyLive> {
     let summary = request(QuotaRpc::Summary);
     // A dead server costs one timeout, not two.
     let status = summary.as_ref().and_then(|_| request(QuotaRpc::UserStatus));
-    let mut live = AgyLive::from_responses(summary.as_deref(), status.as_deref());
-    if live.tier.is_some() || !live.buckets.is_empty() || !live.models.is_empty() {
-        live.observed_at_ms = Some(now_ms());
-        Some(live)
-    } else {
-        None
-    }
-}
-
-/// `claude-*` and `gpt-*` models draw on the shared third-party buckets (`3p-*`); every
-/// other model draws on the Gemini buckets.
-fn agy_bucket_prefix(model: Option<&str>) -> &'static str {
-    match model {
-        Some(m) if m.starts_with("claude-") || m.starts_with("gpt-") => "3p-",
-        _ => "gemini-",
-    }
-}
-
-/// The configured entry for `model`: an exact id, or the id with a thinking suffix.
-fn agy_model_quota<'a>(live: &'a AgyLive, model: &str) -> Option<&'a AgyModelQuota> {
-    live.models.iter().find(|entry| {
-        entry.model_id == model
-            || entry
-                .model_id
-                .strip_prefix(model)
-                .is_some_and(|rest| matches!(rest, "-low" | "-medium" | "-high"))
+    let quota = agy_quota::LiveQuota::from_responses(
+        summary.as_deref(),
+        status.as_deref(),
+        parse_iso8601_unix_millis,
+    );
+    (!quota.is_empty()).then(|| AgyLive {
+        quota,
+        observed_at_ms: Some(now_ms()),
     })
 }
 
 fn agy_live_usage(live: &AgyLive, model: Option<&str>) -> Option<SessionQuotaUsage> {
-    let now = now_ms();
-    let is_live = |reset: Option<u64>| reset.is_none_or(|r| r > now);
-    let prefix = agy_bucket_prefix(model);
-    let window = |name: &str, minutes: u64| {
-        live.buckets
-            .iter()
-            .find(|b| b.id.starts_with(prefix) && b.window == name && is_live(b.resets_at_ms))
-            .map(|b| QuotaWindowUsage {
-                used_percent: b.used_percent,
-                window_minutes: Some(minutes),
-                resets_at_ms: b.resets_at_ms,
-            })
+    let quota = live.quota.select(model, now_ms())?;
+    let window = |window: agy_quota::LiveQuotaWindow| QuotaWindowUsage {
+        used_percent: window.used_percent,
+        window_minutes: Some(window.window_minutes),
+        resets_at_ms: window.resets_at_ms,
     };
-    let mut primary_window = window("5h", 300);
-    let secondary_window = window("weekly", 10_080);
-    // The active model's own quota replaces the shared 5h bucket once it resets later.
-    if let Some(entry) = model.and_then(|m| agy_model_quota(live, m))
-        && is_live(entry.resets_at_ms)
-        && entry.resets_at_ms > primary_window.as_ref().and_then(|w| w.resets_at_ms)
-    {
-        primary_window = Some(QuotaWindowUsage {
-            used_percent: entry.used_percent,
-            window_minutes: Some(300),
-            resets_at_ms: entry.resets_at_ms,
-        });
-    }
-    if live.tier.is_none() && primary_window.is_none() && secondary_window.is_none() {
-        return None;
-    }
     Some(SessionQuotaUsage {
-        tier: live.tier.clone(),
-        primary_window,
-        secondary_window,
+        tier: quota.tier.map(str::to_owned),
+        primary_window: quota.primary_window.map(window),
+        secondary_window: quota.secondary_window.map(window),
         exhausted_reason: None,
         observed_at_ms: live.observed_at_ms,
     })
@@ -2045,8 +1945,11 @@ printf 'mock probe\n{"ok":true}\n'
         parse_iso8601_unix_millis(iso).unwrap()
     }
 
-    fn agy_fixture_live() -> AgyLive {
-        AgyLive::from_responses(Some(AGY_SUMMARY), Some(AGY_STATUS))
+    fn agy_fixture_live(summary: Option<&str>, status: Option<&str>) -> AgyLive {
+        AgyLive {
+            quota: agy_quota::LiveQuota::from_responses(summary, status, parse_iso8601_unix_millis),
+            observed_at_ms: None,
+        }
     }
 
     fn near(a: f64, b: f64) -> bool {
@@ -2055,9 +1958,7 @@ printf 'mock probe\n{"ok":true}\n'
 
     #[test]
     fn agy_live_picks_the_bucket_group_for_the_model() {
-        let live = agy_fixture_live();
-        assert_eq!(live.tier.as_deref(), Some("pro"));
-        assert_eq!(live.buckets.len(), 4);
+        let live = agy_fixture_live(Some(AGY_SUMMARY), Some(AGY_STATUS));
 
         // A Claude or GPT model reads the `3p-*` buckets.
         for model in ["claude-opus-5-5", "gpt-oss-120b"] {
@@ -2081,7 +1982,7 @@ printf 'mock probe\n{"ok":true}\n'
 
     #[test]
     fn agy_live_model_quota_replaces_the_5h_bucket_only_when_it_resets_later() {
-        let live = agy_fixture_live();
+        let live = agy_fixture_live(Some(AGY_SUMMARY), Some(AGY_STATUS));
         // The model resets 2099-11-02T17:46:15Z, after the 5h bucket's 2099-11-01T06:46:15Z.
         let q = agy_live_usage(&live, Some("gemini-4-argon")).unwrap();
         let five = q.primary_window.unwrap();
@@ -2098,8 +1999,8 @@ printf 'mock probe\n{"ok":true}\n'
         ));
 
         // An older model reset keeps the bucket.
-        let mut older = live.clone();
-        older.models[0].resets_at_ms = Some(ms("2099-11-01T06:00:00Z"));
+        let older_status = AGY_STATUS.replace("2099-11-02T17:46:15Z", "2099-11-01T06:00:00Z");
+        let older = agy_fixture_live(Some(AGY_SUMMARY), Some(&older_status));
         let five = agy_live_usage(&older, Some("gemini-4-argon"))
             .unwrap()
             .primary_window
@@ -2116,30 +2017,21 @@ printf 'mock probe\n{"ok":true}\n'
     #[test]
     fn agy_live_parsers_handle_odd_shapes() {
         // protobuf JSON omits a zero fraction: a bucket with a reset time and none is empty.
-        let doc = r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","resetTime":"2026-11-01T06:46:15Z"},
+        let doc = r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","resetTime":"2099-11-01T06:46:15Z"},
                 {"bucketId":"gemini-weekly"}, {"window":"5h","remainingFraction":0.5}]}]}"#;
-        let buckets = AgyLive::from_responses(Some(doc), None).buckets;
-        assert_eq!(
-            buckets.len(),
-            1,
-            "no id and no data are skipped: {buckets:?}"
-        );
-        assert_eq!(
-            buckets[0].window, "5h",
-            "window falls back to the id suffix"
-        );
-        assert!(near(buckets[0].used_percent, 100.0));
+        let quota = agy_live_usage(&agy_fixture_live(Some(doc), None), None).unwrap();
+        assert_eq!(quota.primary_window.unwrap().used_percent, 100.0);
+        assert_eq!(quota.secondary_window, None);
         // The fraction is clamped.
         let over = r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":1.5},
                 {"bucketId":"gemini-weekly","remainingFraction":-1}]}]}"#;
-        let used: Vec<f64> = AgyLive::from_responses(Some(over), None)
-            .buckets
-            .iter()
-            .map(|b| b.used_percent)
-            .collect();
-        assert_eq!(used, vec![0.0, 100.0]);
+        let quota = agy_live_usage(&agy_fixture_live(Some(over), None), None).unwrap();
+        assert_eq!(quota.primary_window.unwrap().used_percent, 0.0);
+        assert_eq!(quota.secondary_window.unwrap().used_percent, 100.0);
         // Tier: the plan name wins, the tier enum is the fallback, and neither is an error.
-        let tier = |s: &str| AgyLive::from_responses(None, Some(s)).tier;
+        let tier = |s: &str| {
+            agy_live_usage(&agy_fixture_live(None, Some(s)), None).and_then(|quota| quota.tier)
+        };
         assert_eq!(
             tier(r#"{"userStatus":{"planStatus":{"planInfo":{"planName":" Ultra "}}}}"#).as_deref(),
             Some("ultra")
@@ -2330,9 +2222,11 @@ printf 'mock probe\n{"ok":true}\n'
             assert_eq!(requests, expected);
             if expected_buckets || expected_tier.is_some() {
                 let live = result.expect("usable quota evidence");
-                assert_eq!(!live.buckets.is_empty(), expected_buckets);
-                assert_eq!(live.tier.as_deref(), expected_tier);
-                assert!(live.observed_at_ms.is_some());
+                let usage = agy_live_usage(&live, None).expect("reportable quota usage");
+                assert_eq!(usage.primary_window.is_some(), expected_buckets);
+                assert_eq!(usage.secondary_window.is_some(), expected_buckets);
+                assert_eq!(usage.tier.as_deref(), expected_tier);
+                assert!(usage.observed_at_ms.is_some());
             } else {
                 assert_eq!(result, None);
             }
