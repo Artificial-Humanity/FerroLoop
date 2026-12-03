@@ -2062,6 +2062,9 @@ fn real_host_live_vendor_hydration_register_confirms_and_routes() {
         let script = format!(
             r##"#!/bin/sh
 root='{root}'
+if [ '{vendor}' = codex ] && [ "$1" != --fixture-app-server ]; then
+  [ -t 0 ] && [ -t 1 ] || exit 1
+fi
 case '{vendor}' in
   claude) printf '%s\n' "${{DISABLE_AUTOUPDATER:-missing}}" "$1" "$2" ;;
   antigravity) printf '%s\n' "${{AGY_CLI_DISABLE_AUTO_UPDATE:-missing}}" ;;
@@ -2069,7 +2072,6 @@ case '{vendor}' in
   muse) printf '%s\n' "${{MUSE_NO_AUTO_UPDATE:-missing}}" ;;
   codex)
     if [ "$1" != --fixture-app-server ]; then
-      [ -t 0 ] && [ -t 1 ] || exit 1
       printf '%s\000' "$@" > codex.argv
       printf '%s\n' "$CODEX_HOME" "$PATH" "$FL_HOSTED_ID" "${{AGENT_PERSONA-<unset>}}" "${{AGENT_HYDRATION_GENERATION-<unset>}}" > codex.env
       printf '%s\n' "$1" "$2"
