@@ -1230,6 +1230,7 @@ dependencies = [
  "ferrohost-lemonade-terminal",
  "ferrohost-muse-route-evidence",
  "ferrohost-muse-terminal",
+ "ferrohost-muse-transcript-evidence",
  "ferrohost-ollama-terminal",
  "fl-core",
  "fl-host-proto",

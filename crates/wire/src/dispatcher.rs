@@ -26,6 +26,7 @@ use ferrohost_contracts::{
     HeadlessWireDialect, RouteEnvelope, TerminalPromptFallback, TerminalPromptHeadlessOutput,
     TerminalPromptMode, TerminalPromptSubmission, is_horizontal_rule_line,
 };
+use ferrohost_muse_transcript_evidence::accepted_user_intent_texts as muse_accepted_user_intent_texts;
 use sha2::{Digest, Sha256};
 
 use fl_core::at::At;
@@ -6336,81 +6337,6 @@ fn header_line_carries_wire_id(line: &str, wire_id: &str) -> bool {
         return false;
     };
     !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
-}
-
-fn muse_accepted_user_intent_texts(line: &str) -> Vec<String> {
-    let trimmed = line.trim();
-    if !trimmed.contains("runtime.user_intent.accepted") {
-        return Vec::new();
-    }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return Vec::new();
-    };
-    if val.get("payload_type").and_then(serde_json::Value::as_str)
-        != Some("runtime.user_intent.accepted")
-    {
-        return Vec::new();
-    }
-    let Some(payload) = val.get("payload") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str)
-        && !text.is_empty()
-    {
-        out.push(text.to_string());
-    }
-    if let Some(msgs) = payload
-        .get("model_messages")
-        .and_then(serde_json::Value::as_array)
-    {
-        let mut msg_parts = Vec::new();
-        for msg in msgs {
-            let role_ok = msg
-                .get("role")
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(|r| r == "user");
-            if !role_ok {
-                continue;
-            }
-            match msg.get("content") {
-                Some(serde_json::Value::String(s)) if !s.is_empty() => {
-                    msg_parts.push(s.to_string());
-                }
-                Some(serde_json::Value::Array(blocks)) => {
-                    let mut block_parts = Vec::new();
-                    for block in blocks {
-                        let kind_ok = block
-                            .get("kind")
-                            .and_then(serde_json::Value::as_str)
-                            .is_none_or(|k| k == "text");
-                        let type_ok = block
-                            .get("type")
-                            .and_then(serde_json::Value::as_str)
-                            .is_none_or(|t| t == "text");
-                        if kind_ok
-                            && type_ok
-                            && let Some(t) = block.get("text").and_then(serde_json::Value::as_str)
-                            && !t.is_empty()
-                        {
-                            block_parts.push(t);
-                        }
-                    }
-                    if !block_parts.is_empty() {
-                        msg_parts.push(block_parts.join("\n"));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !msg_parts.is_empty() {
-            let joined = msg_parts.join("\n");
-            if !out.contains(&joined) {
-                out.push(joined);
-            }
-        }
-    }
-    out
 }
 
 fn muse_user_intent_carries_wire_id(intent_text: &str, wire_id: &str) -> bool {
@@ -21009,6 +20935,59 @@ exit 1"#,
 
         let _ = stop_tx.send(());
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn muse_accepted_intent_texts_preserve_wire_content_filters() {
+        let mixed = serde_json::json!({
+            "payload_type": "runtime.user_intent.accepted",
+            "payload": {
+                "text": " root ",
+                "model_messages": [
+                    {"role": "user", "content": " first "},
+                    {"role": null, "content": " "},
+                    {"role": "USER", "content": "wrong case"},
+                    {"role": "assistant", "content": "assistant"},
+                    {"content": [
+                        {"text": "without tags"},
+                        {"kind": null, "type": 7, "text": "nonstring tags"},
+                        {"kind": "text", "type": "text", "text": "exact tags"},
+                        {"kind": "TEXT", "text": "wrong kind"},
+                        {"kind": "text", "type": "image", "text": "wrong type"},
+                        {"type": "text", "text": ""},
+                        {"type": "text", "text": 4},
+                        "not a block"
+                    ]},
+                    {"role": 7, "content": " last "},
+                    {"content": ""},
+                    {"content": {}}
+                ]
+            }
+        });
+        assert_eq!(
+            muse_accepted_user_intent_texts(&format!("  {mixed}  ")),
+            [
+                " root ",
+                " first \n \nwithout tags\nnonstring tags\nexact tags\n last "
+            ]
+        );
+
+        let duplicate = r#"{"payload_type":"runtime.user_intent.accepted","payload":{"text":"kept\nwords","model_messages":[{"content":["ignored",{"text":"kept"},{"text":"words"}]}]}}"#;
+        assert_eq!(muse_accepted_user_intent_texts(duplicate), ["kept\nwords"]);
+
+        for rejected in [
+            r#"{"payload_type":"runtime.user_intent.accepted"}"#,
+            r#"{"payload_type":"runtime.user_intent.accepted","payload":null}"#,
+            r#"{"payload_type":"runtime.user_intent.accepted","payload":{"text":"","model_messages":"ignored"}}"#,
+            r#"{"payload_type":"runtime.tool.completed","payload":{"text":"runtime.user_intent.accepted"}}"#,
+            r#"{"payload_type":"\u0072untime.user_intent.accepted","payload":{"text":"prefilter skips this"}}"#,
+            r#"{"payload_type":"runtime.user_intent.accepted","payload":"#,
+        ] {
+            assert!(
+                muse_accepted_user_intent_texts(rejected).is_empty(),
+                "{rejected}"
+            );
+        }
     }
 
     #[test]

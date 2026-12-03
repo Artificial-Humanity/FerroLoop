@@ -5311,6 +5311,7 @@ fn scan_workspace_for_arch_inner(
                     | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                     | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
                     | fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
             );
         let strict_leaf = uses_empty_dependency_marker
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
@@ -5360,6 +5361,7 @@ fn scan_workspace_for_arch_inner(
                             | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
                             | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                             | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
+                            | fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
                     )
                 {
                     package_deps.push(dep);
@@ -6725,11 +6727,10 @@ mod tests {
     }
 
     #[test]
-    fn muse_transcript_evidence_is_serde_json_only_and_hub_only() {
-        assert_hub_only_evidence_leaf(
-            fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
-            &["serde_json"],
-        );
+    fn muse_transcript_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
     }
 
     fn assert_hub_only_evidence_leaf(package: &str, allowed_dependencies: &[&str]) {

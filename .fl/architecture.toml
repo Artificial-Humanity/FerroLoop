@@ -571,7 +571,7 @@ paths = ["submodules/FerroHost/adapters/muse/terminal/**"]
 id = "ferrohost_muse_transcript_evidence"
 title = "Muse Transcript Evidence"
 kind = "crate"
-description = "Decodes Muse session metadata and completed model usage rows"
+description = "Decodes Muse session, display, usage, and accepted user intent evidence"
 package = "ferrohost-muse-transcript-evidence"
 paths = ["submodules/FerroHost/adapters/muse/transcript-evidence/**"]
 
@@ -1024,7 +1024,7 @@ label = "uses native Muse transcript discovery facts for Usage"
 [[edges]]
 from = "fl_hub"
 to = "ferrohost_muse_transcript_evidence"
-label = "uses native Muse model and usage evidence"
+label = "uses native Muse display, model and usage evidence"
 
 [[edges]]
 from = "fl_wire"
@@ -1060,6 +1060,11 @@ label = "reads native Grok session IDs, summaries and route markers, and uses na
 from = "fl_wire"
 to = "ferrohost_muse_route_evidence"
 label = "reads native session evidence and composes Muse terminal prompt planning"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_muse_transcript_evidence"
+label = "reads native Muse user intent evidence for identity and delivery confirmation"
 
 [[edges]]
 from = "fl_cli"
