@@ -766,7 +766,7 @@ pub fn find_binary(name: &str, path_env: &str, home: Option<&Path>) -> Option<Pa
         .find(|p| p.is_absolute() && is_executable_file(p))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };

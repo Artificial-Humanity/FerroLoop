@@ -138,7 +138,15 @@ impl Fixture {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     }
-    fn owner_spin_up(&self, mut command: Command, request: Value) -> Value {
+    fn owner_spin_up(&self, command: Command, request: Value) -> Value {
+        self.owner_spin_up_with_status(command, request, 200)
+    }
+    fn owner_spin_up_with_status(
+        &self,
+        mut command: Command,
+        request: Value,
+        expected_status: u16,
+    ) -> Value {
         let token = "private-host-fixture-owner-token";
         let token_file = self.root.path().join("owner.token");
         std::fs::write(&token_file, token).unwrap();
@@ -171,7 +179,7 @@ impl Fixture {
             .send_json(&request)
             .unwrap();
         let body: Value = reply.body_mut().read_json().unwrap();
-        assert_eq!(reply.status(), 200, "{request}: {body}");
+        assert_eq!(reply.status(), expected_status, "{request}: {body}");
         body
     }
     fn spin(&self, vendor: &str, no_spawn: bool) -> Value {
@@ -365,6 +373,261 @@ exec /bin/cat
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(trust, "\n");
+}
+
+#[test]
+fn hosted_vendor_path_launch_preserves_explicit_home_and_reused_slots() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let f = Fixture::new();
+    let root = f.root.path();
+    let project = root.join("project");
+    let relative = project.join("relative/bin/agy");
+    let blocked = root.join("nonexecutable/agy");
+    let other_only = root.join("other-execute-only/agy");
+    let non_utf8 = root.join(std::ffi::OsStr::from_bytes(b"non-utf8-\xff/agy"));
+    let path_binary = root.join("first with spaces/agy");
+    let later_binary = root.join("later/agy");
+    let home_binary = root.join(".local/bin/agy");
+    let explicit_binary = root.join("explicit/agy");
+    let bare_override = project.join("agy");
+    let stub = |binary: &Path, mode| {
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(
+            binary,
+            "#!/bin/sh\nprintf '%s\\n' \"$0\" > \"$AGENT_PERSONA.agy-launch\"\nexec /bin/cat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(binary, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for binary in [
+        &relative,
+        &non_utf8,
+        &path_binary,
+        &later_binary,
+        &bare_override,
+    ] {
+        stub(binary, 0o700);
+    }
+    stub(&blocked, 0o600);
+    // A privileged test runner may execute a file when any execute bit is set.
+    // SAFETY: geteuid takes no arguments and has no caller preconditions.
+    let mode = if unsafe { libc::geteuid() } == 0 {
+        0o600
+    } else {
+        0o601
+    };
+    stub(&other_only, mode);
+    let path = std::env::join_paths([
+        Path::new(""),
+        Path::new("relative/bin"),
+        blocked.parent().unwrap(),
+        other_only.parent().unwrap(),
+        non_utf8.parent().unwrap(),
+        path_binary.parent().unwrap(),
+        later_binary.parent().unwrap(),
+    ])
+    .unwrap();
+    let launch = |persona: &str, path: &std::ffi::OsStr, configured: Option<&Path>| -> Value {
+        let mut command = f.command();
+        command
+            .env_remove("FL_WIRE_AGY_BIN")
+            .env("PATH", path)
+            .current_dir(&project);
+        if let Some(binary) = configured {
+            command.env("FL_WIRE_AGY_BIN", binary);
+        }
+        let out = command
+            .args([
+                "agent",
+                "spin-up",
+                persona,
+                "--project",
+                "FerroLoop",
+                "--role",
+                "assistant",
+                "--vendor",
+                "antigravity",
+                "--by",
+                "owner",
+                "--json",
+                "--cwd",
+            ])
+            .arg(&project)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{persona}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let assert_executable = |persona: &str, binary: &Path, response: &Value| {
+        assert_eq!(response["runtime_spawned"], true, "{persona}: {response}");
+        let recorded =
+            std::fs::read_to_string(project.join(format!("{persona}.agy-launch"))).unwrap();
+        assert_eq!(recorded.trim_end(), binary.to_str().unwrap(), "{persona}");
+    };
+    let started = launch("from-path", &path, None);
+    assert_executable("from-path", &path_binary, &started);
+    let stream = f.rpc().list_sessions().unwrap()[0].stream.clone();
+    let reused = launch("from-path", std::ffi::OsStr::new(""), None);
+    assert_eq!(reused["runtime_spawned"], false, "{reused}");
+    assert!(f.running(stream.session.as_str()));
+    assert_eq!(
+        started["hydration_generation"],
+        reused["hydration_generation"]
+    );
+    assert_eq!(f.rpc().list_sessions().unwrap()[0].stream, stream);
+
+    stub(&home_binary, 0o700);
+    stub(&explicit_binary, 0o700);
+    assert_executable(
+        "explicit",
+        &explicit_binary,
+        &launch("explicit", &path, Some(&explicit_binary)),
+    );
+    assert_executable(
+        "same-name",
+        Path::new("agy"),
+        &launch("same-name", &path, Some(Path::new("agy"))),
+    );
+    assert_executable(
+        "from-home",
+        &home_binary,
+        &launch("from-home", &path, Some(Path::new(""))),
+    );
+}
+
+#[test]
+fn hosted_vendor_path_launch_checks_admission_before_registration() {
+    use fl_core::store::AgentRegistry;
+
+    let f = Fixture::new();
+    let root = f.root.path();
+    let path_dir = root.join("hub-only-bin");
+    std::fs::create_dir(&path_dir).unwrap();
+    let request = |persona, project| {
+        serde_json::json!({
+            "persona": persona,
+            "project": project,
+            "role": "assistant",
+            "vendor": "antigravity",
+            "cwd": root,
+        })
+    };
+    let command = || {
+        let mut command = f.command();
+        command.env_remove("FL_WIRE_AGY_BIN").env("PATH", &path_dir);
+        command
+    };
+    let refusal = f.owner_spin_up_with_status(command(), request("missing", "FerroLoop"), 400);
+    let error = refusal["error"].as_str().unwrap();
+    assert!(error.contains("`agy` is not executable"), "{error}");
+    assert!(error.contains("FL_WIRE_AGY_BIN"), "{error}");
+    {
+        let store = fl_store::open_store(&root.join("fl.fls")).unwrap();
+        assert!(store.agent_by_name("missing").unwrap().is_none());
+        assert!(
+            fl_hub::lifecycle::find_hosted_session(&store, &["antigravity:missing"])
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(f.rpc().list_sessions().unwrap().is_empty());
+
+    let external_id = "External.antigravity";
+    f.raw_spawn(external_id, None);
+    let before = f.rpc().list_sessions().unwrap()[0].stream.clone();
+    let external = f.owner_spin_up(command(), request("external", "FerroLoop"));
+    assert_eq!(external["runtime_spawned"], false, "{external}");
+    assert!(f.running(external_id));
+    assert_eq!(f.rpc().list_sessions().unwrap()[0].stream, before);
+
+    let mut unhosted_request = request("unhosted", "FerroLoop");
+    unhosted_request["hosted"] = false.into();
+    let unhosted = f.owner_spin_up(command(), unhosted_request);
+    assert_eq!(unhosted["runtime_spawned"], false, "{unhosted}");
+    let conflict = f.owner_spin_up_with_status(command(), request("unhosted", "Other"), 409);
+    assert!(
+        conflict["error"]
+            .as_str()
+            .unwrap()
+            .contains("already active"),
+        "{conflict}"
+    );
+
+    // Only the launching Hub has this directory on PATH. The already running Host does not.
+    let binary = path_dir.join("agy");
+    std::fs::write(&binary, "#!/bin/sh\nexec /bin/cat\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let started = f.owner_spin_up(command(), request("from-hub", "FerroLoop"));
+    assert_eq!(started["runtime_spawned"], true, "{started}");
+    assert!(f.running(started["host_session_id"].as_str().unwrap()));
+}
+
+#[test]
+fn hosted_vendor_path_launch_checks_exact_slot_despite_liveness_alias() {
+    let f = Fixture::new();
+    let root = f.root.path();
+    let path_dir = root.join("cli-only-bin");
+    std::fs::create_dir(&path_dir).unwrap();
+    let binary = path_dir.join("agy");
+    std::fs::write(&binary, "#!/bin/sh\nexec /bin/cat\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let spin_up = |hosted: &str| -> Value {
+        let out = f
+            .command()
+            .env_remove("FL_WIRE_AGY_BIN")
+            .env("PATH", &path_dir)
+            .args([
+                "agent",
+                "spin-up",
+                "codex",
+                "--project",
+                "FerroLoop",
+                "--role",
+                "assistant",
+                "--vendor",
+                "antigravity",
+                "--hosted",
+                hosted,
+                "--by",
+                "owner",
+                "--json",
+                "--cwd",
+            ])
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "hosted={hosted}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let seeded = spin_up("false");
+    assert_eq!(seeded["runtime_spawned"], false, "{seeded}");
+    let generation = seeded["hydration_generation"].as_str().unwrap();
+    assert!(f.rpc().list_sessions().unwrap().is_empty());
+
+    // Liveness accepts this alias for Codex:antigravity. Spawn uses the exact slot.
+    let alias = "Antigravity.codex";
+    let exact = "Codex.antigravity";
+    f.raw_spawn(alias, None);
+    let original = f.rpc().list_sessions().unwrap()[0].stream.clone();
+    assert!(!f.running(exact));
+
+    let started = spin_up("true");
+    assert_eq!(started["hydration_generation"], generation, "{started}");
+    assert_eq!(started["host_session_id"], exact, "{started}");
+    assert_eq!(started["runtime_spawned"], true, "{started}");
+    assert!(f.running(exact));
+    assert!(f.rpc().list_sessions().unwrap().iter().any(|session| {
+        session.stream == original && matches!(session.state, ChildState::Running(_))
+    }));
 }
 
 #[test]

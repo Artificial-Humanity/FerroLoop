@@ -34,7 +34,7 @@ use fl_wire::hosted_recovery_notice;
 use fl_wire::identity::{
     RouteTable, VendorRoute, is_native_session_id, legacy_routes_path, resolve_routes_path,
 };
-use fl_wire::vendor_adapter::StartupPromptRule;
+use fl_wire::vendor_adapter::{StartupPromptRule, VendorCliAdapter};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{reforge_role_label, route_matches_session_id, synthesize_decommission_prompt};
@@ -244,6 +244,8 @@ static HOST_ADAPTER_REGISTRY: std::sync::OnceLock<fl_core::VendorHostAdapterRegi
 thread_local! {
     pub(crate) static TEST_HOST_ADAPTER_REGISTRY: std::cell::RefCell<Option<fl_core::VendorHostAdapterRegistry>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_WIRE_ADAPTER_REGISTRY: std::cell::RefCell<Option<fl_wire::vendor_adapter::HostVendorAdapterRegistry>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Install the concrete [`fl_core::VendorHostAdapterRegistry`] composed at `fl-cli` into `fl-hub`.
@@ -330,6 +332,14 @@ impl<'a> LifecycleEnv<'a> {
         &self,
         vendor: &str,
     ) -> Option<std::sync::Arc<dyn fl_wire::vendor_adapter::VendorCliAdapter>> {
+        #[cfg(test)]
+        if let Some(adapter) = TEST_WIRE_ADAPTER_REGISTRY.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .and_then(|registry| registry.lookup(vendor))
+        }) {
+            return Some(adapter);
+        }
         fl_wire::vendor_adapter::HostVendorAdapterRegistry::global().lookup(vendor)
     }
 
@@ -554,6 +564,15 @@ pub enum RuntimePresence {
     Unknown,
 }
 
+/// Runtime decision for a single spin-up using an opted-in implicit vendor executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSpawnAdmission {
+    RuntimeDefault,
+    NativeVacant,
+    NativeOccupied,
+    LegacyTmux,
+}
+
 /// The runtime calls a lifecycle makes on a session's `tmux` runtime. Only
 /// [`LifecycleEnv::runtime`] makes them, and only when `spawn_runtime` is on.
 ///
@@ -581,6 +600,14 @@ pub trait SessionRuntime: std::fmt::Debug {
     /// Check launch compatibility before lifecycle state or routes are changed.
     fn preflight_spawn(&self, _hosted_id: &str) -> Result<(), LifecycleError> {
         Ok(())
+    }
+
+    /// Decide how an opted-in implicit command can launch before registering the persona.
+    fn preflight_implicit_spawn(
+        &self,
+        _target: &str,
+    ) -> Result<NativeSpawnAdmission, LifecycleError> {
+        Ok(NativeSpawnAdmission::RuntimeDefault)
     }
 
     /// Check stop authority before lifecycle cleanup. `recorded` means the durable record
@@ -635,6 +662,26 @@ pub trait SessionRuntime: std::fmt::Debug {
     ) -> (bool, Option<fl_host_proto::StreamId>, Option<u32>) {
         let (spawned, stream) = self.spawn_with_stream(session, window, cwd, launch, hosted_id);
         (spawned, stream, None)
+    }
+
+    /// Honor the admission from this spin-up even if the runtime inventory changes.
+    fn spawn_with_admission(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&LaunchSpec>,
+        hosted_id: &str,
+        admission: NativeSpawnAdmission,
+    ) -> (bool, Option<fl_host_proto::StreamId>, Option<u32>) {
+        match admission {
+            NativeSpawnAdmission::RuntimeDefault | NativeSpawnAdmission::NativeVacant => {
+                self.spawn_with_launch_identity(session, window, cwd, launch, hosted_id)
+            }
+            NativeSpawnAdmission::NativeOccupied | NativeSpawnAdmission::LegacyTmux => {
+                (false, None, None)
+            }
+        }
     }
 
     fn rollback_host_spawn(&self, _stream: &fl_host_proto::StreamId, unit: &str, hosted_id: &str) {
@@ -1518,6 +1565,39 @@ fn launch_spec_for_with_session(
     vendor_session_id: Option<&str>,
     hydration_generation: Option<&str>,
 ) -> Result<Option<LaunchSpec>, LifecycleError> {
+    prepare_vendor_launch_spec(
+        env,
+        vendor,
+        persona,
+        model,
+        thinking_level,
+        permission,
+        prompt,
+        cwd,
+        vendor_session_id,
+        hydration_generation,
+    )
+    .map(|launch| launch.map(|launch| launch.spec))
+}
+
+struct PreparedVendorLaunch {
+    spec: LaunchSpec,
+    implicit_binary: Option<std::sync::Arc<dyn VendorCliAdapter>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_vendor_launch_spec(
+    env: &LifecycleEnv<'_>,
+    vendor: &str,
+    persona: &str,
+    model: Option<&str>,
+    thinking_level: Option<&str>,
+    permission: &fl_core::permissions::LaunchPermission,
+    prompt: &str,
+    cwd: Option<&str>,
+    vendor_session_id: Option<&str>,
+    hydration_generation: Option<&str>,
+) -> Result<Option<PreparedVendorLaunch>, LifecycleError> {
     let home = env
         .home_override
         .map(Path::to_path_buf)
@@ -1563,7 +1643,10 @@ fn launch_spec_for_with_session(
                     home.as_deref(),
                     hydration_generation,
                 );
-                return Ok(Some(spec));
+                return Ok(Some(PreparedVendorLaunch {
+                    spec,
+                    implicit_binary: None,
+                }));
             }
             Err(fl_core::VendorAdapterError::PermissionRefused { reason, .. }) => {
                 let detail = reason
@@ -1573,38 +1656,17 @@ fn launch_spec_for_with_session(
                 return Err(invalid_field("posture", detail));
             }
             Err(host_err) => {
-                if vendor_session_id.is_some() {
+                if vendor_session_id.is_some() || env.vendor_adapter(vendor).is_none() {
                     return Err(LifecycleError::Invalid(host_err.to_string()));
                 }
-                let Some(adapter) = env.vendor_adapter(vendor) else {
-                    return Err(LifecycleError::Invalid(host_err.to_string()));
-                };
-                let mut spec = adapter
-                    .build_launch_spec_with_options(
-                        persona,
-                        model,
-                        thinking_level,
-                        prompt,
-                        home.as_deref(),
-                        options,
-                    )
-                    .map_err(|why| invalid_field("posture", &why))?;
-                finalize_vendor_launch_spec(
-                    &mut spec,
-                    vendor,
-                    persona,
-                    home.as_deref(),
-                    hydration_generation,
-                );
-                return Ok(Some(spec));
             }
         }
     }
     let Some(adapter) = env.vendor_adapter(vendor) else {
         return Ok(None);
     };
-    let mut spec = adapter
-        .build_launch_spec_with_options(
+    let (mut spec, implicit) = adapter
+        .build_launch_spec_with_binary_origin(
             persona,
             model,
             thinking_level,
@@ -1620,7 +1682,64 @@ fn launch_spec_for_with_session(
         home.as_deref(),
         hydration_generation,
     );
-    Ok(Some(spec))
+    Ok(Some(PreparedVendorLaunch {
+        spec,
+        implicit_binary: implicit.then_some(adapter),
+    }))
+}
+
+fn resolve_native_vendor_executable(
+    adapter: &dyn VendorCliAdapter,
+    spec: &mut LaunchSpec,
+) -> Result<(), LifecycleError> {
+    let default = adapter.default_binary();
+    let name = Path::new(default);
+    let executable = if cfg!(windows) && name.extension().is_none() {
+        name.with_extension("exe")
+    } else {
+        name.to_path_buf()
+    };
+    // Host receives UTF-8 argv and launches without a shell or PATH search.
+    if let Some(binary) = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(&executable))
+            .find_map(|path| {
+                let binary = path.to_str()?;
+                can_execute_native_vendor_binary(&path).then(|| binary.to_owned())
+            })
+    }) {
+        spec.argv[0] = binary;
+        return Ok(());
+    }
+    let setting = adapter
+        .binary_env_var()
+        .map(|var| format!(" or set {var} to an absolute executable path"))
+        .unwrap_or_default();
+    Err(LifecycleError::Invalid(format!(
+        "cannot launch {}: `{default}` is not executable in an absolute directory on the fl process PATH; install it{setting}",
+        adapter.vendor_id()
+    )))
+}
+
+fn can_execute_native_vendor_binary(path: &Path) -> bool {
+    if !crate::runtime_matrix::is_executable_file(path) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: The path is NUL-terminated and remains alive for the access check.
+        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2263,6 +2382,16 @@ fn host_supports_session_owner(client: &mut fl_host_proto::BlockingHostClient) -
     }
 }
 
+fn host_spawn_slot_is_free(
+    sessions: &[fl_host_proto::SessionSummary],
+    id: &fl_host_proto::SessionId,
+) -> bool {
+    !sessions.iter().any(|session| {
+        session.stream.session == *id
+            && !matches!(session.state, fl_host_proto::ChildState::CleanupComplete(_))
+    })
+}
+
 fn host_owner_upgrade_required() -> LifecycleError {
     LifecycleError::Conflict(
         "host lacks SESSION_OWNER_FEATURE; upgrade and restart ferroloop-host.service before launching or adopting a hosted session".to_string(),
@@ -2362,6 +2491,33 @@ impl SessionRuntime for HostRuntime {
         Ok(())
     }
 
+    fn preflight_implicit_spawn(
+        &self,
+        target: &str,
+    ) -> Result<NativeSpawnAdmission, LifecycleError> {
+        let id = fl_wire::vendor_adapter::unit_to_host_session_id(target)
+            .ok_or_else(|| LifecycleError::Invalid(format!("invalid host session `{target}`")))?;
+        let unavailable = || {
+            LifecycleError::Conflict(format!(
+                "cannot inspect native Host inventory for `{}`; retry Spin Up",
+                id.as_str()
+            ))
+        };
+        let Some(mut client) = connect_host_client() else {
+            return if std::env::var_os("FL_WIRE_TMUX_BIN").is_some() {
+                Ok(NativeSpawnAdmission::LegacyTmux)
+            } else {
+                Err(unavailable())
+            };
+        };
+        let sessions = client.list_sessions().map_err(|_| unavailable())?;
+        Ok(if host_spawn_slot_is_free(&sessions, &id) {
+            NativeSpawnAdmission::NativeVacant
+        } else {
+            NativeSpawnAdmission::NativeOccupied
+        })
+    }
+
     fn preflight_stop(
         &self,
         unit: &str,
@@ -2448,8 +2604,33 @@ impl SessionRuntime for HostRuntime {
         launch: Option<&LaunchSpec>,
         hosted_id: &str,
     ) -> (bool, Option<fl_host_proto::StreamId>, Option<u32>) {
-        if use_legacy_tmux_fallback() {
+        self.spawn_with_admission(
+            session,
+            window,
+            cwd,
+            launch,
+            hosted_id,
+            NativeSpawnAdmission::RuntimeDefault,
+        )
+    }
+
+    fn spawn_with_admission(
+        &self,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&LaunchSpec>,
+        hosted_id: &str,
+        admission: NativeSpawnAdmission,
+    ) -> (bool, Option<fl_host_proto::StreamId>, Option<u32>) {
+        if admission == NativeSpawnAdmission::NativeOccupied {
+            return (false, None, None);
+        }
+        if admission != NativeSpawnAdmission::NativeVacant && use_legacy_tmux_fallback() {
             return TmuxRuntime.spawn_with_launch_identity(session, window, cwd, launch, hosted_id);
+        }
+        if admission == NativeSpawnAdmission::LegacyTmux {
+            return (false, None, None);
         }
         let session = session.trim();
         let window = window.trim();
@@ -2482,10 +2663,7 @@ impl SessionRuntime for HostRuntime {
         let Ok(session_id) = fl_host_proto::SessionId::new(&raw_id) else {
             return (false, None, None);
         };
-        if sessions.iter().any(|s| {
-            s.stream.session == session_id
-                && !matches!(s.state, fl_host_proto::ChildState::CleanupComplete(_))
-        }) {
+        if !host_spawn_slot_is_free(&sessions, &session_id) {
             return (false, None, None);
         }
         let argv = match launch {
@@ -7357,7 +7535,7 @@ where
 {
     let persona = req.validate()?.persona;
     if env.lifecycle_fence.is_some_and(|f| f.covers(&persona)) {
-        return spin_up_fenced(
+        return spin_up_fenced_with_admission(
             store_guard,
             &mut reopen_store,
             env,
@@ -7365,12 +7543,13 @@ where
             by,
             caller,
             LaunchAuth::Observe,
+            true,
         );
     }
     drop(store_guard);
     with_lifecycle_fence(env, &persona, "spin-up", |env| {
         let store_guard = reopen_store()?;
-        spin_up_fenced(
+        spin_up_fenced_with_admission(
             store_guard,
             &mut reopen_store,
             env,
@@ -7378,11 +7557,39 @@ where
             by,
             caller,
             LaunchAuth::Observe,
+            true,
         )
     })
 }
 
 fn spin_up_fenced<S, G, F>(
+    store_guard: G,
+    reopen_store: F,
+    env: &LifecycleEnv<'_>,
+    req: &SpinUpRequest,
+    by: &str,
+    caller: Caller,
+    launch_auth: LaunchAuth<'_>,
+) -> Result<SpinUpResponse, LifecycleError>
+where
+    S: AgentRegistry + StateStore + Catalog + MessageStore,
+    G: std::ops::Deref<Target = S>,
+    F: FnMut() -> Result<G, LifecycleError>,
+{
+    spin_up_fenced_with_admission(
+        store_guard,
+        reopen_store,
+        env,
+        req,
+        by,
+        caller,
+        launch_auth,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spin_up_fenced_with_admission<S, G, F>(
     store_guard: G,
     mut reopen_store: F,
     env: &LifecycleEnv<'_>,
@@ -7390,6 +7597,7 @@ fn spin_up_fenced<S, G, F>(
     by: &str,
     caller: Caller,
     launch_auth: LaunchAuth<'_>,
+    admit_implicit_paths: bool,
 ) -> Result<SpinUpResponse, LifecycleError>
 where
     S: AgentRegistry + StateStore + Catalog + MessageStore,
@@ -7461,7 +7669,7 @@ where
         check_registration(store, &v, OwnAgent::AsIs, policy)?;
         drop(store_guard);
         let issue = target.probe(env);
-        return spin_up_fenced(
+        return spin_up_fenced_with_admission(
             reopen_store()?,
             reopen_store,
             env,
@@ -7469,6 +7677,7 @@ where
             by,
             caller,
             LaunchAuth::Observed(target, issue),
+            admit_implicit_paths,
         );
     }
     let mut warnings: Vec<_> = launch_auth
@@ -7554,6 +7763,7 @@ where
     warnings.append(&mut guidance.warnings);
 
     let mut is_claude_resume = false;
+    let mut admission = NativeSpawnAdmission::RuntimeDefault;
     let (mut vendor_session_id, mut launch) = match resume_decision.take() {
         Some(ClaudeResumeDecision::ResumeExisting {
             vendor_session_id: sid,
@@ -7600,7 +7810,7 @@ where
             let sid = (v.vendor == "claude").then(|| uuid::Uuid::now_v7().to_string());
             let spec = if has_runtime && v.hosted && env.spawn_runtime {
                 env.runtime.preflight_spawn(&session_id)?;
-                launch_spec_for_with_session(
+                let prepared = prepare_vendor_launch_spec(
                     env,
                     &v.vendor,
                     &v.persona,
@@ -7611,7 +7821,36 @@ where
                     v.cwd.as_deref(),
                     sid.as_deref(),
                     Some(&hydration_generation),
-                )?
+                )?;
+                if let Some(mut prepared) = prepared {
+                    if admit_implicit_paths
+                        && let Some(adapter) = prepared.implicit_binary
+                        && let Some(target) = tmux_target.as_deref()
+                    {
+                        let result =
+                            env.runtime
+                                .preflight_implicit_spawn(target)
+                                .and_then(|admission| {
+                                    if admission == NativeSpawnAdmission::NativeVacant {
+                                        resolve_native_vendor_executable(
+                                            adapter.as_ref(),
+                                            &mut prepared.spec,
+                                        )?;
+                                    }
+                                    Ok(admission)
+                                });
+                        admission = match result {
+                            Ok(admission) => admission,
+                            Err(error) => {
+                                check_registration(store, &v, OwnAgent::AsIs, policy)?;
+                                return Err(error);
+                            }
+                        };
+                    }
+                    Some(prepared.spec)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -7720,7 +7959,7 @@ where
     let mut raw_spawned = has_runtime
         && v.hosted
         && env.spawn_runtime
-        && exit_evidence::spawn_and_remember(
+        && exit_evidence::spawn_and_remember_admitted(
             store,
             env,
             &mut respawn_state,
@@ -7728,6 +7967,7 @@ where
             launch.as_ref(),
             config_home.as_ref(),
             by,
+            admission,
         )?;
     if raw_spawned && let Some(target) = tmux_target.as_deref() {
         apply_startup_prompt_rules(env.runtime, &v.vendor, target);

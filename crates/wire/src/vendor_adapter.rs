@@ -271,6 +271,21 @@ pub trait VendorCliAdapter: Launch + Session + Screen {
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String>;
 
+    /// Report whether an opted-in launch uses an implicit default that needs native PATH
+    /// admission. Other launches keep argv as supplied.
+    fn build_launch_spec_with_binary_origin(
+        &self,
+        persona: &str,
+        model: Option<&str>,
+        thinking_level: Option<&str>,
+        prompt: &str,
+        home: Option<&Path>,
+        options: VendorLaunchOptions,
+    ) -> Result<(LaunchSpec, bool), String> {
+        self.build_launch_spec_with_options(persona, model, thinking_level, prompt, home, options)
+            .map(|spec| (spec, false))
+    }
+
     /// Build the full `LaunchSpec` (`env` + `argv`) with an optional explicit `vendor_session_id`
     /// and [`VendorLaunchOptions`].
     #[allow(clippy::too_many_arguments)]
@@ -448,15 +463,20 @@ pub fn resolve_vendor_bin(
     home: Option<&Path>,
     bin_name: &str,
 ) -> String {
+    configured_vendor_bin(configured, home, bin_name).unwrap_or_else(|| bin_name.to_owned())
+}
+
+fn configured_vendor_bin(
+    configured: Option<OsString>,
+    home: Option<&Path>,
+    bin_name: &str,
+) -> Option<String> {
     if let Some(bin) = configured.filter(|b| !b.is_empty()) {
-        return bin.to_string_lossy().into_owned();
+        return Some(bin.to_string_lossy().into_owned());
     }
     home.map(|h| h.join(".local").join("bin").join(bin_name))
         .filter(|p| p.is_file())
-        .map_or_else(
-            || bin_name.to_string(),
-            |p| p.to_string_lossy().into_owned(),
-        )
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,6 +1146,7 @@ impl Screen for OllamaCliAdapter {}
 #[derive(Debug)]
 struct TerminalCliAdapter {
     terminal: Arc<dyn TerminalLaunch>,
+    admit_implicit_path: bool,
 }
 
 impl Adapter for TerminalCliAdapter {
@@ -1182,6 +1203,26 @@ impl VendorCliAdapter for TerminalCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
+        self.build_launch_spec_with_binary_origin(
+            persona,
+            model,
+            thinking_level,
+            prompt,
+            home,
+            options,
+        )
+        .map(|(spec, _)| spec)
+    }
+
+    fn build_launch_spec_with_binary_origin(
+        &self,
+        persona: &str,
+        model: Option<&str>,
+        thinking_level: Option<&str>,
+        prompt: &str,
+        home: Option<&Path>,
+        options: VendorLaunchOptions,
+    ) -> Result<(LaunchSpec, bool), String> {
         let mut permission_args = self.launch_permission_args(&options)?;
         if options.permission_args.is_none() {
             permission_args.extend(
@@ -1191,8 +1232,12 @@ impl VendorCliAdapter for TerminalCliAdapter {
                     .map(|&arg| arg.to_owned()),
             );
         }
+        let configured = self.binary_env_var().and_then(std::env::var_os);
+        let default = self.default_binary();
+        let selected = configured_vendor_bin(configured, home, default);
+        let implicit = selected.is_none();
         let mut spec = self.terminal.build_launch_spec(
-            self.resolve_binary(home),
+            selected.unwrap_or_else(|| default.to_owned()),
             model,
             thinking_level,
             prompt,
@@ -1200,7 +1245,11 @@ impl VendorCliAdapter for TerminalCliAdapter {
             options.remote_control,
         );
         spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
-        Ok(spec)
+        let implicit = self.admit_implicit_path
+            && implicit
+            && Path::new(default).file_name() == Some(std::ffi::OsStr::new(default))
+            && spec.argv.first().is_some_and(|binary| binary == default);
+        Ok((spec, implicit))
     }
 }
 
@@ -1237,12 +1286,28 @@ impl HostVendorAdapterRegistry {
     pub fn with_terminal_adapters(
         adapters: impl IntoIterator<Item = Arc<dyn TerminalLaunch>>,
     ) -> Self {
+        Self::compose_terminal_adapters(adapters, false)
+    }
+
+    /// Compose terminals whose implicit default executable requires PATH admission at native spin-up.
+    pub fn with_path_admitted_terminal_adapters(
+        adapters: impl IntoIterator<Item = Arc<dyn TerminalLaunch>>,
+    ) -> Self {
+        Self::compose_terminal_adapters(adapters, true)
+    }
+
+    fn compose_terminal_adapters(
+        adapters: impl IntoIterator<Item = Arc<dyn TerminalLaunch>>,
+        admit_implicit_path: bool,
+    ) -> Self {
         let mut registry = Self::default();
         for terminal in adapters {
             let key = terminal.vendor_id().trim().to_ascii_lowercase();
-            registry
-                .adapters
-                .insert(key, Arc::new(TerminalCliAdapter { terminal }));
+            let adapter = TerminalCliAdapter {
+                terminal,
+                admit_implicit_path,
+            };
+            registry.adapters.insert(key, Arc::new(adapter));
         }
         registry
     }

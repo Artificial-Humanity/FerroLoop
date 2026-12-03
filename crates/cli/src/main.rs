@@ -782,7 +782,7 @@ fn tracker_for(
 }
 
 fn composed_terminal_adapters() -> fl_wire::vendor_adapter::HostVendorAdapterRegistry {
-    fl_wire::vendor_adapter::HostVendorAdapterRegistry::with_terminal_adapters(
+    fl_wire::vendor_adapter::HostVendorAdapterRegistry::with_path_admitted_terminal_adapters(
         fl_vendor_adapters::default_terminal_adapters(),
     )
 }
