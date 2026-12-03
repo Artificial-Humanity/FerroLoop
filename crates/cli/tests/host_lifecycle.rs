@@ -569,6 +569,261 @@ exec /bin/cat
 }
 
 #[test]
+fn ollama_terminal_launch_keeps_native_argv_and_wire_environment() {
+    let f = Fixture::new();
+    let root = f.root.path();
+    let cwd = root.join("Ollama project");
+    std::fs::create_dir(&cwd).unwrap();
+    let local_bin = root.join(".local/bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    let shadowed_binary = local_bin.join("ollama");
+    std::fs::write(&shadowed_binary, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&shadowed_binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = root.join("custom ollama");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+test -t 0
+test -t 1
+printf '%s\000' "$@" > ollama.argv
+printf '%s\n' "$AGENT_PERSONA" "$FL_HOSTED_ID" "$AGENT_HYDRATION_GENERATION" "$PATH" > ollama.env
+printf '%s\n' "${AGENT_NAME-unset}" "${OLLAMA_HOST-unset}" "${OLLAMA_MODELS-unset}" "${FL_WIRE_OLLAMA_BIN-unset}" >> ollama.env
+: > ollama.ready
+exec /bin/cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let spawn = |posture, extra: &[&str]| {
+        f.command()
+            .env("FL_WIRE_OLLAMA_BIN", &binary)
+            .env("OLLAMA_HOST", "fixture.invalid")
+            .env("OLLAMA_MODELS", root.join("ambient models"))
+            .env("AGENT_NAME", "ambient-name")
+            .args([
+                "agent",
+                "spin-up",
+                "ada",
+                "--project",
+                "FerroLoop",
+                "--role",
+                "assistant",
+                "--vendor",
+                "ollama",
+                "--model",
+                " hf.co/org/model:Q4_K_M ",
+                "--posture",
+                posture,
+                "--by",
+                "owner",
+                "--json",
+                "--cwd",
+            ])
+            .arg(&cwd)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    for (posture, extra, reason) in [
+        ("plan", &[][..], "no permission flags exist for it"),
+        (
+            "auto",
+            &["--thinking-level", "high"][..],
+            "does not support thinking_level",
+        ),
+    ] {
+        let refused = spawn(posture, extra);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!cwd.join("ollama.argv").exists());
+        assert!(f.rpc().list_sessions().unwrap().is_empty());
+    }
+    let records = f.json(&["state", "list", "--concern", "runtime", "--json"], false);
+    assert!(records.as_array().unwrap().is_empty(), "{records}");
+
+    let started = spawn("auto", &[]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let response: Value = serde_json::from_slice(&started.stdout).unwrap();
+    assert_eq!(response["runtime_spawned"], true, "{response}");
+    assert_eq!(response["tmux_target"], "Ada:ollama");
+    assert_eq!(response["host_session_id"], "Ada.ollama");
+    assert!(f.running("Ada.ollama"));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cwd.join("ollama.ready").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "Ollama PTY did not run in its working directory"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let argv = std::fs::read_to_string(cwd.join("ollama.argv")).unwrap();
+    assert_eq!(
+        argv.split_terminator('\0').collect::<Vec<_>>(),
+        [
+            "run",
+            "hf.co/org/model:Q4_K_M",
+            response["prompt"].as_str().unwrap()
+        ]
+    );
+    let env = std::fs::read_to_string(cwd.join("ollama.env")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", root.join(".local/bin").display());
+    assert_eq!(
+        env.lines().collect::<Vec<_>>(),
+        [
+            "ada",
+            "ollama:ada",
+            response["hydration_generation"].as_str().unwrap(),
+            &path,
+            "unset",
+            "unset",
+            "unset",
+            "unset",
+        ]
+    );
+}
+
+#[test]
+fn lemonade_terminal_launch_keeps_native_argv_and_wire_environment() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let f = Fixture::new();
+    let root = f.root.path();
+    let cwd = root.join("Lemonade project");
+    std::fs::create_dir(&cwd).unwrap();
+    let local_bin = root.join(".local/bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    let shadowed_binary = local_bin.join("lemonade");
+    std::fs::write(&shadowed_binary, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&shadowed_binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = root.join("custom lemonade");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+test -t 0
+test -t 1
+printf '%s\000' "$@" > lemonade.argv
+printf '%s\n' "$AGENT_PERSONA" "$FL_HOSTED_ID" "$AGENT_HYDRATION_GENERATION" "$PATH" > lemonade.env
+printf '%s\n' "${FL_LEMONADE_HOST-unset}" "${LEMONADE_HOST-unset}" "${FL_LEMONADE_PORT-unset}" "${LEMONADE_PORT-unset}" "${FL_WIRE_LEMONADE_BIN-unset}" >> lemonade.env
+: > lemonade.ready
+exec /bin/cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let spawn = |posture, extra: &[&str]| {
+        f.command()
+            .env("FL_WIRE_LEMONADE_BIN", &binary)
+            .env("FL_LEMONADE_HOST", " \t::1 ")
+            .env("LEMONADE_HOST", "unused.invalid")
+            .env("FL_LEMONADE_PORT", OsStr::from_bytes(b"\xff"))
+            .env("LEMONADE_PORT", " 8097 ")
+            .args([
+                "agent",
+                "spin-up",
+                "ada",
+                "--project",
+                "FerroLoop",
+                "--role",
+                "assistant",
+                "--vendor",
+                "lemonade",
+                "--model",
+                " qwen3.5_9b ",
+                "--posture",
+                posture,
+                "--by",
+                "owner",
+                "--json",
+                "--cwd",
+            ])
+            .arg(&cwd)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    for (posture, extra, reason) in [
+        ("plan", &[][..], "no permission flags exist for it"),
+        (
+            "auto",
+            &["--thinking-level", "high"][..],
+            "does not support thinking_level",
+        ),
+    ] {
+        let refused = spawn(posture, extra);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!cwd.join("lemonade.argv").exists());
+        assert!(f.rpc().list_sessions().unwrap().is_empty());
+    }
+    let records = f.json(&["state", "list", "--concern", "runtime", "--json"], false);
+    assert!(records.as_array().unwrap().is_empty(), "{records}");
+
+    let started = spawn("auto", &[]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let response: Value = serde_json::from_slice(&started.stdout).unwrap();
+    assert_eq!(response["runtime_spawned"], true, "{response}");
+    assert_eq!(response["tmux_target"], "Ada:lemonade");
+    assert_eq!(response["host_session_id"], "Ada.lemonade");
+    assert!(f.running("Ada.lemonade"));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cwd.join("lemonade.ready").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "Lemonade PTY did not run in its working directory"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let argv = std::fs::read_to_string(cwd.join("lemonade.argv")).unwrap();
+    assert_eq!(
+        argv.split_terminator('\0').collect::<Vec<_>>(),
+        [
+            "--no-discovery",
+            "--host",
+            " \t::1 ",
+            "--port",
+            " 8097 ",
+            "chat",
+            "--system",
+            response["prompt"].as_str().unwrap(),
+            "qwen3.5_9b",
+        ]
+    );
+    let env = std::fs::read_to_string(cwd.join("lemonade.env")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", root.join(".local/bin").display());
+    assert_eq!(
+        env.lines().collect::<Vec<_>>(),
+        [
+            "ada",
+            "lemonade:ada",
+            response["hydration_generation"].as_str().unwrap(),
+            &path,
+            "unset",
+            "unset",
+            "unset",
+            "unset",
+            "unset",
+        ]
+    );
+}
+
+#[test]
 fn host_list_preserves_live_rows_without_migrating_a_store() {
     let f = Fixture::new();
     f.raw_spawn("Ada.claude", Some("claude:ada"));

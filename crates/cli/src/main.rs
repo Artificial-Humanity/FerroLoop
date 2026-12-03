@@ -2095,6 +2095,335 @@ mod tests {
     }
 
     #[test]
+    fn composed_ollama_terminal_keeps_wire_launch_and_admission_behavior() {
+        use fl_core::permissions::Posture;
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        use fl_wire::vendor_adapter::{HostVendorAdapterRegistry, VendorLaunchOptions};
+
+        let vendor_alias = " OLLAMA ";
+        let native = composed_terminal_adapters().lookup(vendor_alias).unwrap();
+        let embedded = HostVendorAdapterRegistry::default()
+            .lookup(vendor_alias)
+            .unwrap();
+        assert!(format!("{native:?}").contains("OllamaTerminalAdapter"));
+        assert_eq!(format!("{embedded:?}"), "OllamaCliAdapter");
+        assert_eq!(native.default_binary(), "ollama");
+        assert_eq!(native.binary_env_var(), Some("FL_WIRE_OLLAMA_BIN"));
+        assert!(!native.supports_remote_control());
+        assert!(native.remote_control_args("ada").is_empty());
+        assert!(native.startup_prompt_rules().is_empty());
+        assert!(native.tool_processes_descend_from_cli());
+        let effort = native.check_thinking_level(None, "high");
+        assert_eq!(effort, embedded.check_thinking_level(None, "high"));
+        assert!(
+            effort
+                .unwrap_err()
+                .contains("does not support thinking_level")
+        );
+
+        let route = VendorRoute::HostCli {
+            vendor: "ollama".into(),
+            session_id: "fixture-native".into(),
+            cwd: None,
+            tmux_target: Some("Ada:ollama".into()),
+            tmux_pane: None,
+        };
+        let mut routes = RouteTable::default();
+        routes.upsert("ada", route, fl_core::at::At::from_unix_millis(1));
+        let entry = routes.get("ada").unwrap();
+        for adapter in [&native, &embedded] {
+            assert_eq!(adapter.registration_native_id(&entry.route), None);
+            assert!(!adapter.validate_registration(entry, "ada", "fixture-native"));
+            assert_eq!(
+                adapter
+                    .build_resume_spec_with_options(
+                        "ada",
+                        "fixture-native",
+                        None,
+                        None,
+                        None,
+                        VendorLaunchOptions::default(),
+                    )
+                    .unwrap_err(),
+                "vendor `ollama` does not support CLI resume launch specs",
+            );
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let local_binary = home.join(".local/bin/ollama");
+        std::fs::create_dir_all(local_binary.parent().unwrap()).unwrap();
+        std::fs::write(&local_binary, "").unwrap();
+        let binary = embedded.resolve_binary(Some(home));
+        assert_eq!(native.resolve_binary(Some(home)), binary);
+        if std::env::var_os("FL_WIRE_OLLAMA_BIN").is_none_or(|path| path.is_empty()) {
+            assert_eq!(binary, local_binary.to_string_lossy());
+            assert_eq!(native.resolve_binary(None), "ollama");
+        }
+        let launch = |model, prompt, options: VendorLaunchOptions| {
+            let actual = native.build_launch_spec_with_options(
+                "ada",
+                model,
+                None,
+                prompt,
+                Some(home),
+                options.clone(),
+            );
+            let expected = embedded.build_launch_spec_with_options(
+                "ada",
+                model,
+                None,
+                prompt,
+                Some(home),
+                options,
+            );
+            assert_eq!(actual, expected);
+            actual
+        };
+        let check = |model, prompt, options, expected_args: &[&str]| {
+            let spec = launch(model, prompt, options).unwrap();
+            assert_eq!(spec.argv[0], binary);
+            assert_eq!(&spec.argv[1..], expected_args);
+            assert_eq!(
+                spec.env,
+                [
+                    ("AGENT_PERSONA".into(), "ada".into()),
+                    (
+                        "PATH".into(),
+                        fl_wire::vendor_adapter::with_local_bin(
+                            local_binary.parent().unwrap(),
+                            &std::env::var("PATH").unwrap_or_default(),
+                        )
+                    )
+                ]
+            );
+        };
+        let auto = VendorLaunchOptions {
+            remote_control: true,
+            ..VendorLaunchOptions::default()
+        };
+        let model = Some(" hf.co/org/model:Q4_K_M ");
+        check(
+            model,
+            "--fixture prompt\nsecond line  ",
+            auto.clone(),
+            &[
+                "run",
+                "hf.co/org/model:Q4_K_M",
+                "Prompt: --fixture prompt\nsecond line  ",
+            ],
+        );
+        for model in [None, Some("  "), Some("-invalid")] {
+            assert_eq!(native.normalize_model(model).as_deref(), Some("llama3.2"));
+            check(model, " \n\t", auto.clone(), &["run", "llama3.2"]);
+        }
+        let plan = VendorLaunchOptions {
+            posture: Posture::Plan,
+            ..auto
+        };
+        assert!(
+            launch(model, "", plan.clone())
+                .unwrap_err()
+                .contains("no permission flags exist for it")
+        );
+        check(
+            model,
+            "",
+            VendorLaunchOptions {
+                permission_args: Some(vec![]),
+                ..plan.clone()
+            },
+            &["run", "hf.co/org/model:Q4_K_M"],
+        );
+        check(
+            model,
+            "  fixture prompt  ",
+            VendorLaunchOptions {
+                permission_args: Some(vec!["--fixture-flag".into(), "fixture value".into()]),
+                ..plan
+            },
+            &[
+                "run",
+                "hf.co/org/model:Q4_K_M",
+                "--fixture-flag",
+                "fixture value",
+                "  fixture prompt  ",
+            ],
+        );
+    }
+
+    #[test]
+    fn composed_lemonade_terminal_keeps_wire_launch_and_admission_behavior() {
+        use fl_core::permissions::Posture;
+        use fl_wire::identity::{RouteTable, VendorRoute};
+        use fl_wire::vendor_adapter::{HostVendorAdapterRegistry, VendorLaunchOptions};
+
+        let vendor_alias = " LEMONADE ";
+        let native = composed_terminal_adapters().lookup(vendor_alias).unwrap();
+        let embedded = HostVendorAdapterRegistry::default()
+            .lookup(vendor_alias)
+            .unwrap();
+        assert!(format!("{native:?}").contains("LemonadeTerminalAdapter"));
+        assert_eq!(format!("{embedded:?}"), "LemonadeCliAdapter");
+        assert_eq!(native.default_binary(), "lemonade");
+        assert_eq!(native.binary_env_var(), Some("FL_WIRE_LEMONADE_BIN"));
+        assert!(!native.supports_remote_control());
+        assert!(native.remote_control_args("ada").is_empty());
+        assert!(native.startup_prompt_rules().is_empty());
+        assert!(native.tool_processes_descend_from_cli());
+        let effort = native.check_thinking_level(None, "high");
+        assert_eq!(effort, embedded.check_thinking_level(None, "high"));
+        assert!(
+            effort
+                .unwrap_err()
+                .contains("does not support thinking_level")
+        );
+
+        let route = VendorRoute::HostCli {
+            vendor: "lemonade".into(),
+            session_id: "fixture-native".into(),
+            cwd: None,
+            tmux_target: Some("Ada:lemonade".into()),
+            tmux_pane: None,
+        };
+        let mut routes = RouteTable::default();
+        routes.upsert("ada", route, fl_core::at::At::from_unix_millis(1));
+        let entry = routes.get("ada").unwrap();
+        for adapter in [&native, &embedded] {
+            assert_eq!(adapter.registration_native_id(&entry.route), None);
+            assert!(!adapter.validate_registration(entry, "ada", "fixture-native"));
+            assert_eq!(
+                adapter
+                    .build_resume_spec_with_options(
+                        "ada",
+                        "fixture-native",
+                        None,
+                        None,
+                        None,
+                        VendorLaunchOptions::default(),
+                    )
+                    .unwrap_err(),
+                "vendor `lemonade` does not support CLI resume launch specs",
+            );
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let local_bin = home.join(".local/bin");
+        let local_binary = local_bin.join("lemonade");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::write(&local_binary, "").unwrap();
+        let binary = embedded.resolve_binary(Some(home));
+        assert_eq!(native.resolve_binary(Some(home)), binary);
+        if std::env::var_os("FL_WIRE_LEMONADE_BIN").is_none_or(|path| path.is_empty()) {
+            assert_eq!(binary, local_binary.to_string_lossy());
+            assert_eq!(native.resolve_binary(None), "lemonade");
+        }
+
+        let launch = |model, prompt, options: VendorLaunchOptions| {
+            let actual = native.build_launch_spec_with_options(
+                "ada",
+                model,
+                None,
+                prompt,
+                Some(home),
+                options.clone(),
+            );
+            let expected = embedded.build_launch_spec_with_options(
+                "ada",
+                model,
+                None,
+                prompt,
+                Some(home),
+                options,
+            );
+            assert_eq!(actual, expected);
+            actual
+        };
+        let check = |model, prompt, options, expected_args: &[&str]| {
+            let spec = launch(model, prompt, options).unwrap();
+            assert_eq!(spec.argv[0], binary);
+            assert_eq!(&spec.argv[1..3], ["--no-discovery", "--host"]);
+            assert_eq!(spec.argv[4], "--port");
+            assert_eq!(spec.argv[6], "chat");
+            assert_eq!(&spec.argv[7..], expected_args);
+            assert_eq!(
+                spec.env,
+                [
+                    ("AGENT_PERSONA".into(), "ada".into()),
+                    (
+                        "PATH".into(),
+                        fl_wire::vendor_adapter::with_local_bin(
+                            &local_bin,
+                            &std::env::var("PATH").unwrap_or_default(),
+                        )
+                    )
+                ]
+            );
+        };
+        let auto = VendorLaunchOptions {
+            remote_control: true,
+            ..VendorLaunchOptions::default()
+        };
+        let model = Some(" qwen3.5_9b ");
+        let prompt = " --system fixture prompt\nsecond line  ";
+        check(
+            model,
+            prompt,
+            auto.clone(),
+            &["--system", prompt, "qwen3.5_9b"],
+        );
+        let long_model = "a".repeat(65);
+        for invalid in [
+            None,
+            Some("  "),
+            Some("-invalid"),
+            Some("org/model"),
+            Some("model[1m]"),
+            Some(long_model.as_str()),
+        ] {
+            assert_eq!(
+                native.normalize_model(invalid).as_deref(),
+                Some("Gemma-4-26B-A4B-it-GGUF")
+            );
+            check(invalid, " \n\t", auto.clone(), &["Gemma-4-26B-A4B-it-GGUF"]);
+        }
+        let plan = VendorLaunchOptions {
+            posture: Posture::Plan,
+            ..auto
+        };
+        assert!(
+            launch(model, "", plan.clone())
+                .unwrap_err()
+                .contains("no permission flags exist for it")
+        );
+        check(
+            model,
+            "",
+            VendorLaunchOptions {
+                permission_args: Some(vec![]),
+                ..plan.clone()
+            },
+            &["qwen3.5_9b"],
+        );
+        check(
+            model,
+            prompt,
+            VendorLaunchOptions {
+                permission_args: Some(vec!["--fixture-flag".into(), "fixture value".into()]),
+                ..plan
+            },
+            &[
+                "--fixture-flag",
+                "fixture value",
+                "--system",
+                prompt,
+                "qwen3.5_9b",
+            ],
+        );
+    }
+
+    #[test]
     fn a_hook_that_cannot_start_does_not_block_the_agent() {
         assert_eq!(hook_exit_code(Err(anyhow::anyhow!("bad config"))), 1);
         assert_eq!(hook_exit_code(Ok(0)), 0);

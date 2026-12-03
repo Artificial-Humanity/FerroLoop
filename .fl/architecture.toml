@@ -156,7 +156,18 @@ title = "FerroHost Lemonade Catalog Adapter"
 kind = "crate"
 description = "Lemonade endpoint settings, model-list parsing, and supported model IDs"
 package = "ferrohost-adapter-lemonade"
-paths = ["submodules/FerroHost/adapters/lemonade/**"]
+paths = [
+    "submodules/FerroHost/adapters/lemonade/Cargo.toml",
+    "submodules/FerroHost/adapters/lemonade/src/**",
+]
+
+[[components]]
+id = "ferrohost_lemonade_terminal"
+title = "FerroHost Lemonade Terminal"
+kind = "crate"
+description = "Native Lemonade launch arguments, endpoint setting selection, and model validation"
+package = "ferrohost-lemonade-terminal"
+paths = ["submodules/FerroHost/adapters/lemonade/terminal/**"]
 
 [[components]]
 id = "ferrohost_adapter_local"
@@ -192,7 +203,18 @@ title = "FerroHost Ollama Catalog Adapter"
 kind = "crate"
 description = "Ollama endpoint settings, model-list parsing, and supported model IDs"
 package = "ferrohost-adapter-ollama"
-paths = ["submodules/FerroHost/adapters/ollama/**"]
+paths = [
+    "submodules/FerroHost/adapters/ollama/Cargo.toml",
+    "submodules/FerroHost/adapters/ollama/src/**",
+]
+
+[[components]]
+id = "ferrohost_ollama_terminal"
+title = "FerroHost Ollama Terminal"
+kind = "crate"
+description = "Native Ollama launch arguments and model validation"
+package = "ferrohost-ollama-terminal"
+paths = ["submodules/FerroHost/adapters/ollama/terminal/**"]
 
 [[components]]
 id = "ferrohost_adapter_support"
@@ -417,8 +439,18 @@ label = "delegates Grok launch and screen rules"
 
 [[edges]]
 from = "fl_wire"
+to = "ferrohost_lemonade_terminal"
+label = "delegates Lemonade launch"
+
+[[edges]]
+from = "fl_wire"
 to = "ferrohost_muse_terminal"
 label = "delegates Muse launch, model validation, and hook-trust screen rules"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_ollama_terminal"
+label = "delegates Ollama launch"
 
 [[edges]]
 from = "fl_vendor_adapters"
@@ -437,6 +469,11 @@ label = "composes the native catalog, model context lookup, terminal adapter, an
 
 [[edges]]
 from = "fl_vendor_adapters"
+to = "ferrohost_adapter_lemonade"
+label = "composes native Lemonade terminal launch"
+
+[[edges]]
+from = "fl_vendor_adapters"
 to = "ferrohost_adapter_local"
 label = "composes the native local model catalog"
 
@@ -444,6 +481,11 @@ label = "composes the native local model catalog"
 from = "fl_vendor_adapters"
 to = "ferrohost_adapter_muse"
 label = "composes native Doctor evidence and terminal launch and shares the model and effort choices"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_adapter_ollama"
+label = "composes native Ollama terminal launch"
 
 [[edges]]
 from = "fl_vendor_adapters"
@@ -492,6 +534,16 @@ label = "reads Lemonade endpoint settings and parses model lists"
 
 [[edges]]
 from = "ferrohost_adapter_lemonade"
+to = "ferrohost_lemonade_terminal"
+label = "shares model validation and re-exports native Lemonade launch"
+
+[[edges]]
+from = "ferrohost_lemonade_terminal"
+to = "ferrohost_contracts"
+label = "implements the TerminalLaunch contract"
+
+[[edges]]
+from = "ferrohost_adapter_lemonade"
 to = "ferrohost_contracts"
 label = "reads catalog context settings"
 
@@ -504,6 +556,16 @@ label = "reuses endpoint and model-list parsing primitives"
 from = "ferrohost_adapter_local"
 to = "ferrohost_adapter_ollama"
 label = "reads Ollama endpoint settings and parses model lists"
+
+[[edges]]
+from = "ferrohost_adapter_ollama"
+to = "ferrohost_ollama_terminal"
+label = "shares model validation and re-exports native Ollama launch"
+
+[[edges]]
+from = "ferrohost_ollama_terminal"
+to = "ferrohost_contracts"
+label = "implements the TerminalLaunch contract"
 
 [[edges]]
 from = "ferrohost_adapter_ollama"

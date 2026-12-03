@@ -25,18 +25,16 @@ pub mod muse_wire_copies {
     pub use crate::muse_catalog::{MUSE_BUILT_IN_EFFORTS, TIER_ORDER, WITHHELD_TIERS};
 }
 
-/// FerroHost's copies of the local engine launch rules that `fl-wire` owns: which model ids a
-/// launch passes on unchanged, and the Lemonade address settings and defaults. The Ollama
-/// setting and port are the `ollama` CLI's own (`fl-wire` does not read them). This crate does
-/// not depend on `fl-wire`, so the composition test in `fl-cli` (`cmd::agent::tests`) checks
-/// them against `fl-wire`. Not an API: exposed only for that test.
+/// Local catalog model validation and Lemonade settings shared with the terminal adapters.
+/// The composition test in `fl-cli` checks that the catalog and Wire still agree.
+/// The Ollama CLI owns its server setting and default port.
 #[doc(hidden)]
 pub mod local_wire_copies {
-    /// The Ollama copies.
+    /// Ollama catalog settings and model validation.
     pub mod ollama {
         pub use ferrohost_adapter_local::ollama::{DEFAULT_PORT, HOST_VAR, launchable};
     }
-    /// The Lemonade copies.
+    /// Lemonade catalog settings and model validation.
     pub mod lemonade {
         pub use ferrohost_adapter_local::lemonade::{
             DEFAULT_HOST, DEFAULT_PORT, HOST_VARS, PORT_VARS, launchable,
@@ -94,6 +92,10 @@ pub fn default_terminal_adapters() -> impl IntoIterator<Item = Arc<dyn TerminalL
             as Arc<dyn TerminalLaunch>,
         Arc::new(ferrohost_adapter_grok::GrokTerminalAdapter),
         Arc::new(ferrohost_adapter_muse::MuseTerminalAdapter),
+        Arc::new(ferrohost_adapter_ollama::OllamaTerminalAdapter),
+        Arc::new(ferrohost_adapter_lemonade::LemonadeTerminalAdapter::new(
+            |name| std::env::var_os(name),
+        )),
     ]
 }
 

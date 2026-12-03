@@ -14,7 +14,9 @@ anyhow.workspace = true
 base64.workspace = true
 ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
 ferrohost-grok-terminal = { path = "../../submodules/FerroHost/adapters/grok/terminal" }
+ferrohost-lemonade-terminal = { path = "../../submodules/FerroHost/adapters/lemonade/terminal" }
 ferrohost-muse-terminal = { path = "../../submodules/FerroHost/adapters/muse/terminal" }
+ferrohost-ollama-terminal = { path = "../../submodules/FerroHost/adapters/ollama/terminal" }
 fl-core = { path = "../core" }
 fl-host-proto = { path = "../../submodules/FerroHost/proto" }
 fl-store = { path = "../store" }

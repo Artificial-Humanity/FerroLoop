@@ -664,6 +664,36 @@ fn install_manifest_matches_the_code() {
         "Muse terminal leaf depends on more than the contracts:\n{}",
         muse_problems.join("\n")
     );
+    for (catalog, terminal) in [
+        (
+            "ferrohost-adapter-lemonade",
+            fl_core::install::LEMONADE_TERMINAL_PACKAGE,
+        ),
+        (
+            "ferrohost-adapter-ollama",
+            fl_core::install::OLLAMA_TERMINAL_PACKAGE,
+        ),
+    ] {
+        for (from, to) in [
+            ("fl-vendor-adapters", catalog),
+            (catalog, terminal),
+            ("fl-wire", terminal),
+            (terminal, fl_core::install::CONTRACTS_PACKAGE),
+        ] {
+            assert!(
+                scan.package_deps
+                    .iter()
+                    .any(|dep| dep.from_package == from && dep.to_package == to),
+                "missing package edge {from} -> {to}"
+            );
+        }
+    }
+    let local_problems = fl_core::install::check_local_terminal_isolation(&scan.package_deps);
+    assert!(
+        local_problems.is_empty(),
+        "local terminal leaves depend on more than the contracts:\n{}",
+        local_problems.join("\n")
+    );
     let mod_problems = fl_core::install::check_legacy_vendor_module_allowlist(&scan.repo_files);
     assert!(
         mod_problems.is_empty(),

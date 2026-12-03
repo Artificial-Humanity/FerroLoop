@@ -12,7 +12,9 @@ fn main() {
     stamp::emit(&[
         ".",
         "../../submodules/FerroHost/adapters/grok/terminal",
+        "../../submodules/FerroHost/adapters/lemonade/terminal",
         "../../submodules/FerroHost/adapters/muse/terminal",
+        "../../submodules/FerroHost/adapters/ollama/terminal",
         "../../submodules/FerroHost/contracts",
         "../core",
         "../exec",

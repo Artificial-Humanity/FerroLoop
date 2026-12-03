@@ -26,10 +26,12 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_adapter_grok",
     GROK_TERMINAL_COMPONENT,
     "ferrohost_adapter_lemonade",
+    LEMONADE_TERMINAL_COMPONENT,
     "ferrohost_adapter_local",
     "ferrohost_adapter_muse",
     MUSE_TERMINAL_COMPONENT,
     "ferrohost_adapter_ollama",
+    OLLAMA_TERMINAL_COMPONENT,
     "ferrohost_adapter_support",
     "ferrohost_contracts",
 ];
@@ -51,16 +53,29 @@ const GROK_TERMINAL_COMPONENT: &str = "ferrohost_grok_terminal";
 /// Workspace Cargo package name of the shared Grok terminal leaf.
 pub const GROK_TERMINAL_PACKAGE: &str = "ferrohost-grok-terminal";
 
+const LEMONADE_TERMINAL_COMPONENT: &str = "ferrohost_lemonade_terminal";
+
+/// Workspace Cargo package name of the shared Lemonade terminal leaf.
+pub const LEMONADE_TERMINAL_PACKAGE: &str = "ferrohost-lemonade-terminal";
+
 const MUSE_TERMINAL_COMPONENT: &str = "ferrohost_muse_terminal";
 
 /// Workspace Cargo package name of the shared Muse terminal leaf.
 pub const MUSE_TERMINAL_PACKAGE: &str = "ferrohost-muse-terminal";
 
+const OLLAMA_TERMINAL_COMPONENT: &str = "ferrohost_ollama_terminal";
+
+/// Workspace Cargo package name of the shared Ollama terminal leaf.
+pub const OLLAMA_TERMINAL_PACKAGE: &str = "ferrohost-ollama-terminal";
+
 const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[
     ("fl_cli", "fl-cli"),
     (VENDOR_ADAPTER_COMPONENT, VENDOR_ADAPTER_PACKAGE),
     ("ferrohost_adapter_grok", "ferrohost-adapter-grok"),
+    ("ferrohost_adapter_lemonade", "ferrohost-adapter-lemonade"),
+    ("ferrohost_adapter_local", "ferrohost-adapter-local"),
     ("ferrohost_adapter_muse", "ferrohost-adapter-muse"),
+    ("ferrohost_adapter_ollama", "ferrohost-adapter-ollama"),
 ];
 
 /// Components (`(component_id, package_name)`) isolated from executable adapter composition.
@@ -132,7 +147,7 @@ fn reaches_in_graph<'a>(
     None
 }
 
-/// Verify that Hub, Wire, and Host cannot reach executable composition or the full Grok and Muse adapters.
+/// Verify that Hub, Wire, and Host cannot reach executable composition or full vendor adapters.
 pub fn check_package_dependency_isolation(package_deps: &[PackageDep]) -> Vec<String> {
     let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for dep in package_deps {
@@ -194,6 +209,14 @@ pub fn check_grok_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String>
 /// Verify that the Muse terminal leaf has no Cargo dependencies beyond the adapter contracts.
 pub fn check_muse_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
     check_terminal_isolation(package_deps, MUSE_TERMINAL_PACKAGE)
+}
+
+/// Verify that the Lemonade and Ollama terminal leaves depend only on the adapter contracts.
+pub fn check_local_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    [LEMONADE_TERMINAL_PACKAGE, OLLAMA_TERMINAL_PACKAGE]
+        .into_iter()
+        .flat_map(|package| check_terminal_isolation(package_deps, package))
+        .collect()
 }
 
 fn check_terminal_isolation(package_deps: &[PackageDep], terminal_package: &str) -> Vec<String> {
@@ -368,7 +391,10 @@ impl<'a> ArchitectureCheck<'a> {
         for edge in self.model.edges.iter().filter(|edge| {
             matches!(
                 edge.from.as_str(),
-                GROK_TERMINAL_COMPONENT | MUSE_TERMINAL_COMPONENT
+                GROK_TERMINAL_COMPONENT
+                    | LEMONADE_TERMINAL_COMPONENT
+                    | MUSE_TERMINAL_COMPONENT
+                    | OLLAMA_TERMINAL_COMPONENT
             ) && edge.to != CONTRACTS_COMPONENT
         }) {
             out.push(format!(
@@ -606,6 +632,68 @@ mod tests {
                 "package `fl-wire` must not depend on `ferrohost-adapter-grok` (found path `fl-wire -> ferrohost-grok-terminal -> ferrohost-adapter-grok`)",
             ]
         );
+    }
+
+    #[test]
+    fn local_terminals_only_depend_on_contracts() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let manifest = default_manifest();
+        let mut model = good_model();
+        model.edges.extend([
+            edge("fl_wire", LEMONADE_TERMINAL_COMPONENT),
+            edge("fl_wire", OLLAMA_TERMINAL_COMPONENT),
+            edge(LEMONADE_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+            edge(OLLAMA_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        let mut deps = vec![
+            dep("fl-wire", LEMONADE_TERMINAL_PACKAGE),
+            dep("fl-wire", OLLAMA_TERMINAL_PACKAGE),
+            dep(LEMONADE_TERMINAL_PACKAGE, CONTRACTS_PACKAGE),
+            dep(OLLAMA_TERMINAL_PACKAGE, CONTRACTS_PACKAGE),
+        ];
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .is_empty()
+        );
+        assert!(check_local_terminal_isolation(&deps).is_empty());
+        assert!(check_package_dependency_isolation(&deps).is_empty());
+
+        model.edges.extend([
+            edge(LEMONADE_TERMINAL_COMPONENT, "ferrohost_adapter_lemonade"),
+            edge(OLLAMA_TERMINAL_COMPONENT, "ferrohost_adapter_ollama"),
+        ]);
+        deps.extend([
+            dep(LEMONADE_TERMINAL_PACKAGE, "ferrohost-adapter-lemonade"),
+            dep(OLLAMA_TERMINAL_PACKAGE, "ferrohost-adapter-ollama"),
+        ]);
+        let problems = ArchitectureCheck::new(&manifest, &model).problems();
+        for (component, catalog) in [
+            (LEMONADE_TERMINAL_COMPONENT, "ferrohost_adapter_lemonade"),
+            (OLLAMA_TERMINAL_COMPONENT, "ferrohost_adapter_ollama"),
+        ] {
+            assert!(problems.contains(&format!(
+                "component `{component}` must not depend on `{catalog}`"
+            )));
+            assert!(problems.contains(&format!(
+                "component `fl_wire` must not depend on `{catalog}` (found path `fl_wire -> {component} -> {catalog}`)"
+            )));
+        }
+        for (package, catalog) in [
+            (LEMONADE_TERMINAL_PACKAGE, "ferrohost-adapter-lemonade"),
+            (OLLAMA_TERMINAL_PACKAGE, "ferrohost-adapter-ollama"),
+        ] {
+            assert!(check_local_terminal_isolation(&deps).contains(&format!(
+                "package `{package}` must not depend on `{catalog}` (in `Cargo.toml`)"
+            )));
+            assert!(check_package_dependency_isolation(&deps).contains(&format!(
+                "package `fl-wire` must not depend on `{catalog}` (found path `fl-wire -> {package} -> {catalog}`)"
+            )));
+        }
     }
 
     #[test]

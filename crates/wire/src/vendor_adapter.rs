@@ -17,10 +17,15 @@ pub use ferrohost_contracts::argv::{
 };
 pub use ferrohost_contracts::{LaunchSpec, StartupPromptRule, VendorLaunchOptions};
 pub use ferrohost_grok_terminal::GROK_DIRECTORY_TRUST_PROMPT;
+pub use ferrohost_lemonade_terminal::{
+    DEFAULT_HOST as LEMONADE_DEFAULT_HOST, DEFAULT_PORT as LEMONADE_DEFAULT_PORT,
+    HOST_VARS as LEMONADE_HOST_VARS, LEMONADE_DEFAULT_CLI_MODEL, PORT_VARS as LEMONADE_PORT_VARS,
+};
 pub use ferrohost_muse_terminal::{
     MUSE_CATALOG_MODELS, MUSE_DEFAULT_MODEL, TIER_ORDER as MUSE_REASONING_EFFORTS,
     normalize_muse_model, normalize_muse_reasoning_effort,
 };
+pub use ferrohost_ollama_terminal::OLLAMA_DEFAULT_CLI_MODEL;
 // The contracts the CLI tier implements. Re-exported so FerroLoop callers can name them here.
 pub use ferrohost_contracts::{Adapter, Launch, Screen, Session, TerminalLaunch};
 
@@ -30,7 +35,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use ferrohost_grok_terminal::GrokTerminalAdapter;
+use ferrohost_lemonade_terminal::LemonadeTerminalAdapter;
 use ferrohost_muse_terminal::MuseTerminalAdapter;
+use ferrohost_ollama_terminal::OllamaTerminalAdapter;
 use fl_core::VendorAdapterError;
 use fl_core::permissions::{
     AutoApproval, Effect, EvidenceClass, LaunchPermission, Origin, Posture, ReceiptClass,
@@ -324,26 +331,6 @@ pub trait VendorCliAdapter: Launch + Session + Screen {
         launch_permissions_with_auto_approval(self.vendor_id(), posture, auto_approval)
     }
 }
-
-/// Default model used when launching `lemonade chat` without an explicit model.
-pub const LEMONADE_DEFAULT_CLI_MODEL: &str = "Gemma-4-26B-A4B-it-GGUF";
-
-/// The settings `LemonadeCliAdapter` reads for `lemonade --host`, in order; a blank one is
-/// skipped. The `local` catalog in `fl-vendor-adapters` keeps a copy (checked in `fl-cli`).
-pub const LEMONADE_HOST_VARS: [&str; 2] = ["FL_LEMONADE_HOST", "LEMONADE_HOST"];
-
-/// The settings `LemonadeCliAdapter` reads for `lemonade --port`, in order; a blank one is
-/// skipped.
-pub const LEMONADE_PORT_VARS: [&str; 2] = ["FL_LEMONADE_PORT", "LEMONADE_PORT"];
-
-/// The `lemonade --host` value when no host setting is set.
-pub const LEMONADE_DEFAULT_HOST: &str = "127.0.0.1";
-
-/// The `lemonade --port` value when no port setting is set.
-pub const LEMONADE_DEFAULT_PORT: u16 = 13305;
-
-/// Default model used when launching `ollama run` without an explicit model.
-pub const OLLAMA_DEFAULT_CLI_MODEL: &str = "llama3.2";
 
 /// The text Antigravity CLI prints when launching in an untrusted workspace directory.
 pub const AGY_PROJECT_TRUST_PROMPT: &str = "Do you trust the contents of this project?";
@@ -1130,71 +1117,54 @@ impl Screen for MuseCliAdapter {
     }
 }
 
+static LEMONADE_TERMINAL: LemonadeTerminalAdapter =
+    LemonadeTerminalAdapter::new(|key| std::env::var_os(key));
+
+/// Wire compatibility facade over the native FerroHost Lemonade terminal adapter.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LemonadeCliAdapter;
 
 impl Adapter for LemonadeCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "lemonade"
+        LEMONADE_TERMINAL.vendor_id()
     }
 }
 
 impl Launch for LemonadeCliAdapter {
     fn default_binary(&self) -> &str {
-        "lemonade"
+        LEMONADE_TERMINAL.default_binary()
     }
 }
 
 impl VendorCliAdapter for LemonadeCliAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_LEMONADE_BIN")
+        LEMONADE_TERMINAL.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        normalize_plain_model(requested)
-            .filter(|m| split_window_tag(m).is_none())
-            .or_else(|| Some(LEMONADE_DEFAULT_CLI_MODEL.to_string()))
+        LEMONADE_TERMINAL.normalize_model(requested)
     }
 
     fn build_launch_spec_with_options(
         &self,
         persona: &str,
         model: Option<&str>,
-        _thinking_level: Option<&str>,
+        thinking_level: Option<&str>,
         prompt: &str,
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let first_set = |vars: [&str; 2]| {
-            vars.into_iter()
-                .find_map(|var| std::env::var(var).ok().filter(|s| !s.trim().is_empty()))
-        };
-        let host =
-            first_set(LEMONADE_HOST_VARS).unwrap_or_else(|| LEMONADE_DEFAULT_HOST.to_string());
-        let port =
-            first_set(LEMONADE_PORT_VARS).unwrap_or_else(|| LEMONADE_DEFAULT_PORT.to_string());
-        let mut argv = vec![
+        let permission_args = self.launch_permission_args(&options)?;
+        let mut spec = LEMONADE_TERMINAL.build_launch_spec(
             self.resolve_binary(home),
-            "--no-discovery".to_string(),
-            "--host".to_string(),
-            host,
-            "--port".to_string(),
-            port,
-            "chat".to_string(),
-        ];
-        argv.extend(perms);
-        if !prompt.trim().is_empty() {
-            argv.extend(["--system".to_string(), prompt.to_string()]);
-        }
-        argv.push(
-            self.normalize_model(model)
-                .unwrap_or_else(|| LEMONADE_DEFAULT_CLI_MODEL.to_string()),
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
         );
-        Ok(LaunchSpec {
-            env: launch_env_for_vendor(self.vendor_id(), persona, home),
-            argv,
-        })
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
     }
 }
 
@@ -1202,65 +1172,51 @@ impl Session for LemonadeCliAdapter {}
 
 impl Screen for LemonadeCliAdapter {}
 
+/// Wire compatibility facade over the native FerroHost Ollama terminal adapter.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OllamaCliAdapter;
 
 impl Adapter for OllamaCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "ollama"
+        OllamaTerminalAdapter.vendor_id()
     }
 }
 
 impl Launch for OllamaCliAdapter {
     fn default_binary(&self) -> &str {
-        "ollama"
+        OllamaTerminalAdapter.default_binary()
     }
 }
 
 impl VendorCliAdapter for OllamaCliAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_OLLAMA_BIN")
+        OllamaTerminalAdapter.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        requested
-            .map(str::trim)
-            .filter(|id| {
-                !id.is_empty()
-                    && id.len() <= 64
-                    && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-                    && id.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/')
-                    })
-            })
-            .map(str::to_string)
-            .or_else(|| Some(OLLAMA_DEFAULT_CLI_MODEL.to_string()))
+        OllamaTerminalAdapter.normalize_model(requested)
     }
 
     fn build_launch_spec_with_options(
         &self,
         persona: &str,
         model: Option<&str>,
-        _thinking_level: Option<&str>,
+        thinking_level: Option<&str>,
         prompt: &str,
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let mut argv = vec![
+        let permission_args = self.launch_permission_args(&options)?;
+        let mut spec = OllamaTerminalAdapter.build_launch_spec(
             self.resolve_binary(home),
-            "run".to_string(),
-            self.normalize_model(model)
-                .unwrap_or_else(|| OLLAMA_DEFAULT_CLI_MODEL.to_string()),
-        ];
-        argv.extend(perms);
-        if !prompt.trim().is_empty() {
-            argv.push(muse_prompt_argument(prompt));
-        }
-        Ok(LaunchSpec {
-            env: launch_env_for_vendor(self.vendor_id(), persona, home),
-            argv,
-        })
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
+        );
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
     }
 }
 

@@ -415,6 +415,7 @@ version = "0.1.0"
 dependencies = [
  "ferrohost-adapter-support",
  "ferrohost-contracts",
+ "ferrohost-lemonade-terminal",
  "serde_json",
 ]
 
@@ -444,6 +445,7 @@ version = "0.1.0"
 dependencies = [
  "ferrohost-adapter-support",
  "ferrohost-contracts",
+ "ferrohost-ollama-terminal",
  "serde_json",
 ]
 
@@ -474,7 +476,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-lemonade-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
 name = "ferrohost-muse-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-ollama-terminal"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
@@ -732,8 +748,10 @@ dependencies = [
  "chrono",
  "ferrohost-adapter-antigravity",
  "ferrohost-adapter-grok",
+ "ferrohost-adapter-lemonade",
  "ferrohost-adapter-local",
  "ferrohost-adapter-muse",
+ "ferrohost-adapter-ollama",
  "ferrohost-adapter-support",
  "fl-core",
  "libc",
@@ -766,7 +784,9 @@ dependencies = [
  "base64 0.22.1",
  "ferrohost-contracts",
  "ferrohost-grok-terminal",
+ "ferrohost-lemonade-terminal",
  "ferrohost-muse-terminal",
+ "ferrohost-ollama-terminal",
  "fl-core",
  "fl-host-proto",
  "fl-store",
