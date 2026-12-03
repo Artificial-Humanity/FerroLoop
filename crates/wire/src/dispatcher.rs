@@ -7734,9 +7734,7 @@ fn retained_fence_screen_gate(
     let busy = match vendor {
         "claude" => claude_screen_is_busy_main(contents),
         "codex" => return retained_fence_codex_gate(&cleaned),
-        "grok" => cleaned
-            .lines()
-            .any(|line| matches!(line.trim(), "Thinking..." | "Thinking…")),
+        "grok" => ferrohost_grok_terminal::screen_is_busy(&cleaned),
         _ => false,
     };
     if busy {

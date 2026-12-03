@@ -368,6 +368,90 @@ exec /bin/cat
 }
 
 #[test]
+fn grok_terminal_launch_uses_native_flags_wire_environment_and_trust_rule() {
+    let f = Fixture::new();
+    let root = f.root.path();
+    let binary = root.join("custom grok");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+printf '%s\000' "$@" > grok.argv
+printf '%s\n' "$AGENT_PERSONA" "$FL_HOSTED_ID" "$AGENT_HYDRATION_GENERATION" > grok.env
+stty -icanon -echo
+printf '%s\n' 'Do you trust the contents of this directory?'
+dd bs=1 count=1 of=grok.trust 2>/dev/null
+exec /bin/cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let started = f
+        .command()
+        .env("FL_WIRE_GROK_BIN", &binary)
+        .args([
+            "agent",
+            "spin-up",
+            "ada",
+            "--project",
+            "FerroLoop",
+            "--role",
+            "assistant",
+            "--vendor",
+            "grok",
+            "--model",
+            "Grok-fixture_4.7",
+            "--posture",
+            "plan",
+            "--by",
+            "owner",
+            "--json",
+            "--cwd",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let response: Value = serde_json::from_slice(&started.stdout).unwrap();
+    assert_eq!(response["runtime_spawned"], true, "{response}");
+    let argv = std::fs::read_to_string(root.join("grok.argv")).unwrap();
+    assert_eq!(
+        argv.split_terminator('\0').collect::<Vec<_>>(),
+        [
+            "--permission-mode",
+            "plan",
+            "--model",
+            "Grok-fixture_4.7",
+            response["prompt"].as_str().unwrap(),
+        ]
+    );
+    let env = std::fs::read_to_string(root.join("grok.env")).unwrap();
+    assert_eq!(
+        env.lines().collect::<Vec<_>>(),
+        [
+            "ada",
+            "grok:ada",
+            response["hydration_generation"].as_str().unwrap()
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(trust) = std::fs::read_to_string(root.join("grok.trust"))
+            && !trust.is_empty()
+        {
+            assert_eq!(trust, "y");
+            break;
+        }
+        assert!(Instant::now() < deadline, "trust prompt did not receive y");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn host_list_preserves_live_rows_without_migrating_a_store() {
     let f = Fixture::new();
     f.raw_spawn("Ada.claude", Some("claude:ada"));

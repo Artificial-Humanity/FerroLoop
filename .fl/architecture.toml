@@ -134,9 +134,21 @@ paths = ["submodules/FerroHost/adapters/antigravity/**"]
 id = "ferrohost_adapter_grok"
 title = "FerroHost Grok Adapter"
 kind = "crate"
-description = "Grok native model catalog, model context lookup, and Doctor evidence"
+description = "Grok native model catalog, model context lookup, terminal adapter, and Doctor evidence"
 package = "ferrohost-adapter-grok"
-paths = ["submodules/FerroHost/adapters/grok/**"]
+paths = [
+    "submodules/FerroHost/adapters/grok/Cargo.toml",
+    "submodules/FerroHost/adapters/grok/src/**",
+    "submodules/FerroHost/adapters/grok/tests/**",
+]
+
+[[components]]
+id = "ferrohost_grok_terminal"
+title = "FerroHost Grok Terminal"
+kind = "crate"
+description = "Native interactive Grok launch arguments, startup prompts, and busy-screen rules"
+package = "ferrohost-grok-terminal"
+paths = ["submodules/FerroHost/adapters/grok/terminal/**"]
 
 [[components]]
 id = "ferrohost_adapter_lemonade"
@@ -387,6 +399,11 @@ to = "ferrohost_contracts"
 label = "adapts the native terminal capability to Wire launch and admission"
 
 [[edges]]
+from = "fl_wire"
+to = "ferrohost_grok_terminal"
+label = "delegates Grok launch and screen rules"
+
+[[edges]]
 from = "fl_vendor_adapters"
 to = "fl_core"
 label = "implements VendorHostAdapter and RuntimePort domain contracts"
@@ -399,7 +416,7 @@ label = "provides the native catalog, terminal launch, and Doctor evidence"
 [[edges]]
 from = "fl_vendor_adapters"
 to = "ferrohost_adapter_grok"
-label = "composes the native catalog, model context lookup, and Doctor evidence"
+label = "composes the native catalog, model context lookup, terminal adapter, and Doctor evidence"
 
 [[edges]]
 from = "fl_vendor_adapters"
@@ -430,6 +447,16 @@ label = "implements the Catalog and Doctor contracts"
 from = "ferrohost_adapter_grok"
 to = "ferrohost_adapter_support"
 label = "reuses bounded readers and catalog parse primitives"
+
+[[edges]]
+from = "ferrohost_adapter_grok"
+to = "ferrohost_grok_terminal"
+label = "re-exports the native Grok terminal adapter"
+
+[[edges]]
+from = "ferrohost_grok_terminal"
+to = "ferrohost_contracts"
+label = "implements the TerminalLaunch and Screen contracts"
 
 [[edges]]
 from = "ferrohost_adapter_local"

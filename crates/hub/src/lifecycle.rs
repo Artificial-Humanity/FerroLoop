@@ -34,6 +34,7 @@ use fl_wire::hosted_recovery_notice;
 use fl_wire::identity::{
     RouteTable, VendorRoute, is_native_session_id, legacy_routes_path, resolve_routes_path,
 };
+use fl_wire::vendor_adapter::StartupPromptRule;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{reforge_role_label, route_matches_session_id, synthesize_decommission_prompt};
@@ -6329,45 +6330,25 @@ fn send_tmux_keys(target: &str, keys: &str) -> bool {
     !keys.is_empty() && tmux_ok(&["send-keys", "-t", &exact, keys])
 }
 
-/// The text Grok Build 1.0.70 prints when `--yolo` is not enough for a new directory.
-const GROK_DIRECTORY_TRUST_PROMPT: &str = "Do you trust the contents of this directory";
+/// A fresh pane may take several captures to show its startup prompt.
+const STARTUP_PROMPT_CAPTURES: u32 = 10;
 
-/// How many times a fresh Grok pane is read for [`GROK_DIRECTORY_TRUST_PROMPT`]. The prompt
-/// is not on screen the instant `tmux new-session -d` returns.
-const GROK_TRUST_CAPTURES: u32 = 10;
-
-fn accept_grok_directory_trust(runtime: &dyn SessionRuntime, target: &str) {
-    poll_grok_directory_trust(
-        target,
-        runtime.settle_delay(),
-        || runtime.capture(target),
-        |keys| {
-            let _ = runtime.send_keys(target, keys);
-        },
-    );
-}
-
-/// Reads `capture` up to [`GROK_TRUST_CAPTURES`] times, [`SessionRuntime::settle_delay`] apart
-/// after a miss. A zero delay does not sleep. Sends `y` on the first capture that contains
-/// [`GROK_DIRECTORY_TRUST_PROMPT`] and then returns. Ten misses send nothing and warn once.
-fn poll_grok_directory_trust(
-    target: &str,
+fn poll_startup_prompt(
+    rule: &StartupPromptRule,
     delay: Duration,
     mut capture: impl FnMut() -> String,
     mut send_keys: impl FnMut(&str),
-) {
-    for attempt in 0..GROK_TRUST_CAPTURES {
-        if capture().contains(GROK_DIRECTORY_TRUST_PROMPT) {
-            send_keys("y");
-            return;
+) -> bool {
+    for attempt in 0..STARTUP_PROMPT_CAPTURES {
+        if capture().contains(rule.match_text) {
+            send_keys(rule.response_keys);
+            return true;
         }
-        if attempt + 1 < GROK_TRUST_CAPTURES && !delay.is_zero() {
+        if attempt + 1 < STARTUP_PROMPT_CAPTURES && !delay.is_zero() {
             std::thread::sleep(delay);
         }
     }
-    eprintln!(
-        "warning: Grok directory trust prompt was not seen on `{target}` after {GROK_TRUST_CAPTURES} captures; the match text is the Grok Build 1.0.70 sentence `{GROK_DIRECTORY_TRUST_PROMPT}`"
-    );
+    false
 }
 
 /// The modal Claude Code prints on first launch when auto mode asks for environment setup.
@@ -6388,22 +6369,18 @@ fn poll_claude_auto_mode_prompt(
     mut capture: impl FnMut() -> String,
     mut send_keys: impl FnMut(&str),
 ) {
-    for attempt in 0..GROK_TRUST_CAPTURES {
+    for attempt in 0..STARTUP_PROMPT_CAPTURES {
         if capture().contains(CLAUDE_AUTO_MODE_PROMPT) {
             send_keys("Escape");
             return;
         }
-        if attempt + 1 < GROK_TRUST_CAPTURES && !delay.is_zero() {
+        if attempt + 1 < STARTUP_PROMPT_CAPTURES && !delay.is_zero() {
             std::thread::sleep(delay);
         }
     }
 }
 
 fn apply_startup_prompt_rules(runtime: &dyn SessionRuntime, vendor: &str, target: &str) {
-    if vendor == "grok" {
-        accept_grok_directory_trust(runtime, target);
-        return;
-    }
     if vendor == "claude" {
         dismiss_claude_auto_mode_prompt(runtime, target);
         return;
@@ -6413,22 +6390,26 @@ fn apply_startup_prompt_rules(runtime: &dyn SessionRuntime, vendor: &str, target
     };
     let delay = runtime.settle_delay();
     for rule in adapter.startup_prompt_rules() {
-        let mut matched = false;
-        for attempt in 0..GROK_TRUST_CAPTURES {
-            if runtime.capture(target).contains(rule.match_text) {
-                let _ = runtime.send_keys(target, rule.response_keys);
-                matched = true;
-                break;
-            }
-            if attempt + 1 < GROK_TRUST_CAPTURES && !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
-        }
+        let matched = poll_startup_prompt(
+            rule,
+            delay,
+            || runtime.capture(target),
+            |keys| {
+                let _ = runtime.send_keys(target, keys);
+            },
+        );
         if !matched && rule.warn_on_miss {
-            eprintln!(
-                "warning: startup prompt `{}` was not seen on `{target}` after {GROK_TRUST_CAPTURES} captures",
-                rule.match_text
-            );
+            if vendor == "grok" {
+                eprintln!(
+                    "warning: Grok directory trust prompt was not seen on `{target}` after {STARTUP_PROMPT_CAPTURES} captures; the match text is the Grok Build 1.0.70 sentence `{}`",
+                    rule.match_text
+                );
+            } else {
+                eprintln!(
+                    "warning: startup prompt `{}` was not seen on `{target}` after {STARTUP_PROMPT_CAPTURES} captures",
+                    rule.match_text
+                );
+            }
         }
     }
 }
@@ -16212,10 +16193,13 @@ mod tests {
 
     #[test]
     fn grok_trust_poll_sends_y_once_after_two_misses_and_nothing_after_ten() {
+        let registry = fl_wire::vendor_adapter::HostVendorAdapterRegistry::default();
+        let adapter = registry.lookup("grok").unwrap();
+        let rule = &adapter.startup_prompt_rules()[0];
         let mut seen = 0u32;
         let mut sent = Vec::new();
-        poll_grok_directory_trust(
-            "Ada:grok",
+        assert!(poll_startup_prompt(
+            rule,
             Duration::ZERO,
             || {
                 seen += 1;
@@ -16226,21 +16210,21 @@ mod tests {
                 }
             },
             |keys| sent.push(keys.to_string()),
-        );
+        ));
         assert_eq!(seen, 3, "a hit stops the poll");
         assert_eq!(sent, ["y".to_string()]);
 
         let mut misses = 0u32;
         let mut sent = Vec::new();
-        poll_grok_directory_trust(
-            "Ada:grok",
+        assert!(!poll_startup_prompt(
+            rule,
             Duration::ZERO,
             || {
                 misses += 1;
                 String::new()
             },
             |keys| sent.push(keys.to_string()),
-        );
+        ));
         assert_eq!(misses, 10);
         assert!(sent.is_empty());
     }
@@ -16332,6 +16316,8 @@ mod tests {
 
     #[test]
     fn hydration_prompt_does_not_contain_the_grok_trust_sentence() {
+        use fl_wire::vendor_adapter::GROK_DIRECTORY_TRUST_PROMPT;
+
         let prompt = prompt_for("Ada", "FerroLoop", "assistant");
         assert!(!prompt.contains(GROK_DIRECTORY_TRUST_PROMPT), "{prompt}");
         let canonical = canonical_reforge_prompt("Ada", "FerroLoop", "assistant");

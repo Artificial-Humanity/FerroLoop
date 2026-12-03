@@ -16,6 +16,7 @@ pub use ferrohost_contracts::argv::{
     is_plain_model_id, positional_prompt_argument as muse_prompt_argument,
 };
 pub use ferrohost_contracts::{LaunchSpec, StartupPromptRule, VendorLaunchOptions};
+pub use ferrohost_grok_terminal::GROK_DIRECTORY_TRUST_PROMPT;
 // The contracts the CLI tier implements. Re-exported so FerroLoop callers can name them here.
 pub use ferrohost_contracts::{Adapter, Launch, Screen, Session, TerminalLaunch};
 
@@ -24,6 +25,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use ferrohost_grok_terminal::GrokTerminalAdapter;
 use fl_core::VendorAdapterError;
 use fl_core::permissions::{
     AutoApproval, Effect, EvidenceClass, LaunchPermission, Origin, Posture, ReceiptClass,
@@ -366,28 +368,19 @@ pub const LEMONADE_DEFAULT_PORT: u16 = 13305;
 /// Default model used when launching `ollama run` without an explicit model.
 pub const OLLAMA_DEFAULT_CLI_MODEL: &str = "llama3.2";
 
-/// The text Grok Build 1.0.70 prints when `--yolo` is not enough for a new directory.
-pub const GROK_DIRECTORY_TRUST_PROMPT: &str = "Do you trust the contents of this directory";
-
 /// The text Antigravity CLI prints when launching in an untrusted workspace directory.
 pub const AGY_PROJECT_TRUST_PROMPT: &str = "Do you trust the contents of this project?";
 
 /// The modal Claude Code prints on first launch when auto mode asks for environment setup.
 pub const CLAUDE_AUTO_MODE_PROMPT: &str = "Teach auto mode about your environment";
 
-// The Claude and Grok rules are dead data: `apply_startup_prompt_rules` in fl-hub handles these
-// two vendors with its own code before it reads `Screen::startup_prompt_rules`. They stay
-// unchanged in phase 1; phase 4 of the FerroHost migration (#635) removes the duplicate.
+// The Claude rule is dead data: `apply_startup_prompt_rules` in fl-hub handles Claude
+// before it reads `Screen::startup_prompt_rules`. Phase 4 of the FerroHost migration
+// (#635) removes the duplicate.
 static CLAUDE_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
     match_text: CLAUDE_AUTO_MODE_PROMPT,
     response_keys: "Escape",
     warn_on_miss: false,
-}];
-
-static GROK_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
-    match_text: GROK_DIRECTORY_TRUST_PROMPT,
-    response_keys: "y",
-    warn_on_miss: true,
 }];
 
 static AGY_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
@@ -1037,50 +1030,67 @@ impl Screen for AntigravityCliAdapter {
     }
 }
 
+/// Wire compatibility facade over the native FerroHost Grok terminal adapter.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GrokCliAdapter;
 
 impl Adapter for GrokCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "grok"
+        GrokTerminalAdapter.vendor_id()
     }
 }
 
 impl Launch for GrokCliAdapter {
     fn default_binary(&self) -> &str {
-        "grok"
+        GrokTerminalAdapter.default_binary()
+    }
+
+    fn tool_processes_descend_from_cli(&self) -> bool {
+        GrokTerminalAdapter.tool_processes_descend_from_cli()
+    }
+
+    fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {
+        GrokTerminalAdapter.check_thinking_level(model, level)
     }
 }
 
 impl VendorCliAdapter for GrokCliAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_GROK_BIN")
+        GrokTerminalAdapter.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        normalize_plain_model(requested).filter(|m| split_window_tag(m).is_none())
+        GrokTerminalAdapter.normalize_model(requested)
+    }
+
+    fn supports_remote_control(&self) -> bool {
+        GrokTerminalAdapter.supports_remote_control()
+    }
+
+    fn remote_control_args(&self, _persona: &str) -> Vec<String> {
+        GrokTerminalAdapter.remote_control_args()
     }
 
     fn build_launch_spec_with_options(
         &self,
         persona: &str,
         model: Option<&str>,
-        _thinking_level: Option<&str>,
+        thinking_level: Option<&str>,
         prompt: &str,
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let mut argv = vec![self.resolve_binary(home)];
-        argv.extend(perms);
-        if let Some(m) = self.normalize_model(model) {
-            argv.extend(["--model".to_string(), m]);
-        }
-        argv.push(muse_prompt_argument(prompt));
-        Ok(LaunchSpec {
-            env: launch_env_for_vendor(self.vendor_id(), persona, home),
-            argv,
-        })
+        let permission_args = self.launch_permission_args(&options)?;
+        let mut spec = GrokTerminalAdapter.build_launch_spec(
+            self.resolve_binary(home),
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
+        );
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
     }
 }
 
@@ -1088,7 +1098,7 @@ impl Session for GrokCliAdapter {}
 
 impl Screen for GrokCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
-        &GROK_STARTUP_RULES
+        GrokTerminalAdapter.startup_prompt_rules()
     }
 }
 

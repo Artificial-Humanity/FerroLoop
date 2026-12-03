@@ -618,7 +618,7 @@ fn install_manifest_matches_the_code() {
     let pkg_problems = fl_core::install::check_package_dependency_isolation(&scan.package_deps);
     assert!(
         pkg_problems.is_empty(),
-        "forbidden package dependency on fl-vendor-adapters:\n{}",
+        "forbidden path to vendor adapter composition:\n{}",
         pkg_problems.join("\n")
     );
     let contracts_problems = fl_core::install::check_contracts_isolation(&scan.package_deps);
@@ -634,6 +634,16 @@ fn install_manifest_matches_the_code() {
             .any(|d| d.from_package == fl_core::install::CONTRACTS_PACKAGE),
         "the workspace scan did not find {}",
         fl_core::install::CONTRACTS_PACKAGE
+    );
+    let grok_terminal = fl_core::install::GROK_TERMINAL_PACKAGE;
+    assert!(scan.package_deps.iter().any(|dep| {
+        dep.from_package == grok_terminal && dep.to_package == fl_core::install::CONTRACTS_PACKAGE
+    }));
+    let grok_problems = fl_core::install::check_grok_terminal_isolation(&scan.package_deps);
+    assert!(
+        grok_problems.is_empty(),
+        "Grok terminal leaf depends on more than the contracts:\n{}",
+        grok_problems.join("\n")
     );
     let mod_problems = fl_core::install::check_legacy_vendor_module_allowlist(&scan.repo_files);
     assert!(

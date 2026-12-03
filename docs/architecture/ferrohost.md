@@ -160,16 +160,19 @@ The first submodule slice moves the vendor-neutral daemon, protocol and contract
 
 Phases 1 to 3 change shared files (dispatcher, identity, lifecycle). Each one needs a short pause on other PRs in those files. Phase 4 PRs are small and can run in parallel, one vendor each. Cross-repository changes publish the child commit before updating the parent pin.
 
-### Antigravity terminal composition
+### Native terminal composition
 
-`fl-cli` selects FerroHost's native Antigravity `TerminalLaunch` before dispatching the normal
-command line or an alternate executable name. Wire's facade resolves the binary, compiles
-permission arguments, sets the launch environment, and applies the existing route admission.
+`fl-cli` selects FerroHost's native Antigravity and Grok `TerminalLaunch` implementations before
+dispatching the normal command line or an alternate executable name. Wire's facade resolves the
+binary, compiles permission arguments, sets the launch environment, and applies the existing route
+admission.
 Wire and Hub use the same registry for launch, effort checks and startup prompt rules.
 
-Library callers retain `AntigravityCliAdapter` and the same entry in
-`HostVendorAdapterRegistry::default()`. An application that embeds Wire or Hub can select the
-native adapter from `fl-vendor-adapters` by constructing its registry with
+Library callers retain `AntigravityCliAdapter`, `GrokCliAdapter` and both entries in
+`HostVendorAdapterRegistry::default()`. Wire's `GrokCliAdapter` delegates launch and startup
+rules to the same contracts-only `ferrohost-grok-terminal` crate as the executable. Wire also
+uses that crate to recognize the Grok busy screen. An application that embeds Wire or Hub can
+select the native adapter from `fl-vendor-adapters` by constructing its registry with
 `HostVendorAdapterRegistry::with_terminal_adapters` and installing it with
 `HostVendorAdapterRegistry::install_global` before any global lookup or binary probe. Once either
 a caller installs the registry or a lookup initializes the default, that registry is fixed for

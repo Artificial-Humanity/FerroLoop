@@ -1857,6 +1857,137 @@ mod tests {
     }
 
     #[test]
+    fn composed_grok_terminal_keeps_wire_launch_and_admission_behavior() {
+        use fl_core::At;
+        use fl_core::permissions::Posture;
+        use fl_wire::identity::{RouteEntry, VendorRoute};
+        use fl_wire::vendor_adapter::{HostVendorAdapterRegistry, VendorLaunchOptions};
+
+        let registry = composed_terminal_adapters();
+        let native = registry.lookup(" GROK ").unwrap();
+        let embedded = HostVendorAdapterRegistry::default().lookup("grok").unwrap();
+        assert!(format!("{native:?}").contains("GrokTerminalAdapter"));
+        assert_eq!(format!("{embedded:?}"), "GrokCliAdapter");
+        assert_eq!(native.default_binary(), embedded.default_binary());
+        assert_eq!(native.binary_env_var(), Some("FL_WIRE_GROK_BIN"));
+        assert!(!native.supports_remote_control());
+        assert!(native.remote_control_args("ada").is_empty());
+        assert!(native.tool_processes_descend_from_cli());
+        assert_eq!(
+            native.startup_prompt_rules(),
+            embedded.startup_prompt_rules()
+        );
+        assert_eq!(
+            native.check_thinking_level(Some("grok-fixture"), "high"),
+            embedded.check_thinking_level(Some("grok-fixture"), "high")
+        );
+        let route = VendorRoute::Grok {
+            session_id: "fixture-native".into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let entry = RouteEntry {
+            persona: "ada".into(),
+            route,
+            updated_at: At::from_unix_millis(1),
+            identity_at: Some(At::from_unix_millis(1)),
+            explicit: true,
+            hosted_id: Some("grok:ada".into()),
+            hydration_generation: Some("fixture-generation".into()),
+            registered_hosted_native_id: Some("fixture-native".into()),
+            pid_start_time: Some(1),
+        };
+        for adapter in [&native, &embedded] {
+            assert_eq!(adapter.registration_native_id(&entry.route), None);
+            assert!(!adapter.validate_registration(&entry, "ada", "fixture-native"));
+            assert_eq!(
+                adapter
+                    .build_resume_spec_with_options(
+                        "ada",
+                        "fixture-native",
+                        None,
+                        None,
+                        None,
+                        VendorLaunchOptions::default(),
+                    )
+                    .unwrap_err(),
+                "vendor `grok` does not support CLI resume launch specs",
+            );
+        }
+
+        let launch = |model: &str, options: VendorLaunchOptions| {
+            let prompt = "--fixture prompt\nsecond line";
+            let actual = native
+                .build_launch_spec_with_options(
+                    "ada",
+                    Some(model),
+                    None,
+                    prompt,
+                    None,
+                    options.clone(),
+                )
+                .unwrap();
+            let expected = embedded
+                .build_launch_spec_with_options("ada", Some(model), None, prompt, None, options)
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(actual.env, [("AGENT_PERSONA".into(), "ada".into())]);
+            actual.argv
+        };
+        let options = VendorLaunchOptions {
+            posture: Posture::Plan,
+            remote_control: true,
+            ..VendorLaunchOptions::default()
+        };
+        assert_eq!(
+            &launch(" Grok-fixture_4.7 ", options.clone())[1..],
+            [
+                "--permission-mode",
+                "plan",
+                "--model",
+                "Grok-fixture_4.7",
+                "Prompt: --fixture prompt\nsecond line"
+            ]
+        );
+        let plan = launch(" Grok-fixture_4.7 ", options.clone());
+        assert_eq!(
+            launch(
+                " Grok-fixture_4.7 ",
+                VendorLaunchOptions {
+                    remote_control: false,
+                    ..options.clone()
+                }
+            ),
+            plan
+        );
+        assert_eq!(
+            &launch(
+                "grok-fixture[1m]",
+                VendorLaunchOptions {
+                    permission_args: Some(vec![]),
+                    ..options.clone()
+                }
+            )[1..],
+            ["Prompt: --fixture prompt\nsecond line"]
+        );
+        assert_eq!(
+            &launch(
+                "grok-fixture[1m]",
+                VendorLaunchOptions {
+                    permission_args: Some(vec!["--fixture-flag".into(), "fixture value".into()]),
+                    ..options
+                }
+            )[1..],
+            [
+                "--fixture-flag",
+                "fixture value",
+                "Prompt: --fixture prompt\nsecond line"
+            ]
+        );
+    }
+
+    #[test]
     fn a_hook_that_cannot_start_does_not_block_the_agent() {
         assert_eq!(hook_exit_code(Err(anyhow::anyhow!("bad config"))), 1);
         assert_eq!(hook_exit_code(Ok(0)), 0);

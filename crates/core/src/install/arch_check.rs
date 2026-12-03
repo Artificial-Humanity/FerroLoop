@@ -24,6 +24,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_vendor_adapters",
     "ferrohost_adapter_antigravity",
     "ferrohost_adapter_grok",
+    GROK_TERMINAL_COMPONENT,
     "ferrohost_adapter_lemonade",
     "ferrohost_adapter_local",
     "ferrohost_adapter_muse",
@@ -44,9 +45,20 @@ pub const CONTRACTS_COMPONENT: &str = "ferrohost_contracts";
 /// Workspace Cargo package name of the FerroHost vendor adapter contracts crate.
 pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
 
-/// Components (`(component_id, package_name)`) that must never depend directly or transitively
-/// on [`VENDOR_ADAPTER_COMPONENT`] / [`VENDOR_ADAPTER_PACKAGE`]. They depend only on the pure
-/// adapter traits. The `Doctor`, `Adapter`, `Launch`, `Session` and `Screen` contracts live in
+const GROK_TERMINAL_COMPONENT: &str = "ferrohost_grok_terminal";
+
+/// Workspace Cargo package name of the shared Grok terminal leaf.
+pub const GROK_TERMINAL_PACKAGE: &str = "ferrohost-grok-terminal";
+
+const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[
+    ("fl_cli", "fl-cli"),
+    (VENDOR_ADAPTER_COMPONENT, VENDOR_ADAPTER_PACKAGE),
+    ("ferrohost_adapter_grok", "ferrohost-adapter-grok"),
+];
+
+/// Components (`(component_id, package_name)`) isolated from executable adapter composition.
+/// They can use contracts and the shared Grok terminal leaf. The `Doctor`, `Adapter`, `Launch`,
+/// `Session` and `Screen` contracts live in
 /// `ferrohost-contracts` (#635). `VendorHostAdapter` (which extends `Launch` and `Session`) and
 /// `RuntimePort` stay in `fl-core`.
 pub const FORBIDDEN_VENDOR_ADAPTER_CONSUMERS: &[(&str, &str)] = &[
@@ -113,8 +125,7 @@ fn reaches_in_graph<'a>(
     None
 }
 
-/// Verify that no forbidden consumer package (`fl-hub`, `fl-wire`, `fl-host`) has a direct or
-/// transitive Cargo dependency on `fl-vendor-adapters`.
+/// Verify that Hub, Wire, and Host cannot reach executable composition or the full Grok adapter.
 pub fn check_package_dependency_isolation(package_deps: &[PackageDep]) -> Vec<String> {
     let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for dep in package_deps {
@@ -126,11 +137,13 @@ pub fn check_package_dependency_isolation(package_deps: &[PackageDep]) -> Vec<St
     }
     let mut problems = Vec::new();
     for &(_comp, pkg) in FORBIDDEN_VENDOR_ADAPTER_CONSUMERS {
-        if let Some(chain) = reaches_in_graph(&adj, pkg, VENDOR_ADAPTER_PACKAGE) {
-            problems.push(format!(
-                "package `{pkg}` must not depend on `{VENDOR_ADAPTER_PACKAGE}` (found path `{}`)",
-                chain.join(" -> ")
-            ));
+        for &(_, target) in VENDOR_COMPOSITION_TARGETS {
+            if let Some(chain) = reaches_in_graph(&adj, pkg, target) {
+                problems.push(format!(
+                    "package `{pkg}` must not depend on `{target}` (found path `{}`)",
+                    chain.join(" -> ")
+                ));
+            }
         }
     }
     problems.sort();
@@ -156,6 +169,26 @@ pub fn check_contracts_isolation(package_deps: &[PackageDep]) -> Vec<String> {
             forbidden.then(|| {
                 format!(
                     "package `{CONTRACTS_PACKAGE}` must not depend on `{to}` (in `{}`)",
+                    dep.manifest_path
+                )
+            })
+        })
+        .collect();
+    problems.sort();
+    problems.dedup();
+    problems
+}
+
+/// Verify that the Grok terminal leaf has no Cargo dependencies beyond the adapter contracts.
+pub fn check_grok_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    let mut problems: Vec<_> = package_deps
+        .iter()
+        .filter(|dep| dep.from_package.trim() == GROK_TERMINAL_PACKAGE)
+        .filter_map(|dep| {
+            let to = dep.to_package.trim();
+            (to != GROK_TERMINAL_PACKAGE && to != CONTRACTS_PACKAGE).then(|| {
+                format!(
+                    "package `{GROK_TERMINAL_PACKAGE}` must not depend on `{to}` (in `{}`)",
                     dep.manifest_path
                 )
             })
@@ -285,8 +318,7 @@ impl<'a> ArchitectureCheck<'a> {
             }
         }
 
-        // Enforce DI/IoC boundary: `fl_hub`, `fl_wire`, and `fl_host` must never reach
-        // `fl_vendor_adapters` directly or transitively in `.fl/architecture.toml`.
+        // Keep the executable's adapter composition above Hub, Wire, and Host.
         let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for edge in &self.model.edges {
             adj.entry(edge.from.as_str())
@@ -294,11 +326,13 @@ impl<'a> ArchitectureCheck<'a> {
                 .insert(edge.to.as_str());
         }
         for &(comp, _pkg) in FORBIDDEN_VENDOR_ADAPTER_CONSUMERS {
-            if let Some(chain) = reaches_in_graph(&adj, comp, VENDOR_ADAPTER_COMPONENT) {
-                out.push(format!(
-                    "component `{comp}` must not depend on `{VENDOR_ADAPTER_COMPONENT}` (found path `{}`)",
-                    chain.join(" -> ")
-                ));
+            for &(target, _) in VENDOR_COMPOSITION_TARGETS {
+                if let Some(chain) = reaches_in_graph(&adj, comp, target) {
+                    out.push(format!(
+                        "component `{comp}` must not depend on `{target}` (found path `{}`)",
+                        chain.join(" -> ")
+                    ));
+                }
             }
         }
 
@@ -311,6 +345,17 @@ impl<'a> ArchitectureCheck<'a> {
         {
             out.push(format!(
                 "component `{CONTRACTS_COMPONENT}` must not depend on `{}`; it depends on no FerroLoop component",
+                edge.to
+            ));
+        }
+
+        for edge in
+            self.model.edges.iter().filter(|edge| {
+                edge.from == GROK_TERMINAL_COMPONENT && edge.to != CONTRACTS_COMPONENT
+            })
+        {
+            out.push(format!(
+                "component `{GROK_TERMINAL_COMPONENT}` must not depend on `{}`",
                 edge.to
             ));
         }
@@ -490,6 +535,58 @@ mod tests {
             vec![
                 "package `ferrohost-contracts` must not depend on `ferrohost-adapters` (in `ferrohost/contracts/Cargo.toml`)".to_string(),
                 "package `ferrohost-contracts` must not depend on `fl-core` (in `ferrohost/contracts/Cargo.toml`)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn grok_terminal_can_be_shared_but_reaches_only_the_contracts() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let manifest = default_manifest();
+        let mut model = good_model();
+        model.edges.extend([
+            edge("fl_wire", GROK_TERMINAL_COMPONENT),
+            edge(GROK_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        let mut deps = vec![
+            dep("fl-hub", "fl-wire"),
+            dep("fl-wire", GROK_TERMINAL_PACKAGE),
+            dep(GROK_TERMINAL_PACKAGE, CONTRACTS_PACKAGE),
+        ];
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .is_empty()
+        );
+        assert!(check_grok_terminal_isolation(&deps).is_empty());
+        assert!(check_package_dependency_isolation(&deps).is_empty());
+
+        deps.push(dep(GROK_TERMINAL_PACKAGE, "ferrohost-adapter-grok"));
+        model
+            .edges
+            .push(edge(GROK_TERMINAL_COMPONENT, "ferrohost_adapter_grok"));
+        let problems = ArchitectureCheck::new(&manifest, &model).problems();
+        assert!(problems.iter().any(|p| p.starts_with(
+            "component `ferrohost_grok_terminal` must not depend on `ferrohost_adapter_grok`"
+        )));
+        assert!(problems.iter().any(|p| {
+            p.starts_with("component `fl_hub` must not depend on `ferrohost_adapter_grok`")
+        }));
+        assert_eq!(
+            check_grok_terminal_isolation(&deps),
+            [
+                "package `ferrohost-grok-terminal` must not depend on `ferrohost-adapter-grok` (in `Cargo.toml`)"
+            ]
+        );
+        assert_eq!(
+            check_package_dependency_isolation(&deps),
+            [
+                "package `fl-hub` must not depend on `ferrohost-adapter-grok` (found path `fl-hub -> fl-wire -> ferrohost-grok-terminal -> ferrohost-adapter-grok`)",
+                "package `fl-wire` must not depend on `ferrohost-adapter-grok` (found path `fl-wire -> ferrohost-grok-terminal -> ferrohost-adapter-grok`)",
             ]
         );
     }

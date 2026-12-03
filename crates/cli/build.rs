@@ -13,6 +13,7 @@ fn main() {
         ".",
         "../../submodules/FerroHost/adapters/antigravity",
         "../../submodules/FerroHost/adapters/grok",
+        "../../submodules/FerroHost/adapters/grok/terminal",
         "../../submodules/FerroHost/adapters/lemonade",
         "../../submodules/FerroHost/adapters/local",
         "../../submodules/FerroHost/adapters/muse",
