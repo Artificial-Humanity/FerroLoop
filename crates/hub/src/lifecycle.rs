@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ferrohost_antigravity_connect_rpc::CascadeControlRequest;
+use ferrohost_antigravity_connect_rpc::control::delete_trajectory;
 use ferrohost_codex_config_syntax as codex_config;
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
@@ -8900,8 +8900,7 @@ fn post_agy_delete_cascade_trajectory(
     )
 }
 
-/// Issue `POST /exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory` with
-/// `{"cascadeId": "<cascade_id>"}` against the Antigravity session's loopback language server.
+/// Admit the recorded language-server address before issuing the native deletion request.
 fn post_agy_delete_cascade_trajectory_with_timeout(
     ls_address: &str,
     csrf_token: Option<&str>,
@@ -8911,31 +8910,7 @@ fn post_agy_delete_cascade_trajectory_with_timeout(
     let Some(port) = fl_wire::identity::agy_ls_port(ls_address) else {
         return Err("non-loopback language-server address".to_string());
     };
-    let (procedure, body) = CascadeControlRequest::DeleteTrajectory {
-        conversation_id: cascade_id,
-    }
-    .request();
-    let url = format!("http://127.0.0.1:{port}{procedure}");
-    let cfg = ureq::config::Config::builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = cfg.into();
-    let mut req = agent
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("Connect-Protocol-Version", "1");
-    if let Some(token) = csrf_token.map(str::trim).filter(|t| !t.is_empty()) {
-        req = req.header("x-codeium-csrf-token", token);
-    }
-    let resp = req.send(body.as_bytes()).map_err(|e| e.to_string())?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("HTTP {}", status.as_u16()));
-    }
-    Ok(())
+    delete_trajectory(port, csrf_token, cascade_id, timeout)
 }
 
 /// Best-effort `DeleteCascadeTrajectory` RPC for an Antigravity session during teardown, invoked
@@ -18892,6 +18867,98 @@ mod tests {
             parsed.get("cascadeId").and_then(|v| v.as_str()),
             Some("conv-ada-cascade-159")
         );
+    }
+
+    #[test]
+    fn agy_delete_cascade_rpc_preserves_status_and_optional_csrf() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+        redirect.set_nonblocking(true).unwrap();
+        let redirect_addr = redirect.local_addr().unwrap();
+        let cases = [
+            (
+                "202 Accepted",
+                Some("  fixture-token \t"),
+                Some("fixture-token"),
+                Ok(()),
+            ),
+            ("204 No Content", Some(" \t "), None, Ok(())),
+            ("307 Temporary Redirect", None, None, Err("HTTP 307")),
+            ("409 Conflict", None, None, Err("HTTP 409")),
+        ];
+
+        for (status, csrf, expected_csrf, expected_result) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            listener.set_nonblocking(true).unwrap();
+            let server = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "missing teardown request");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("failed to accept teardown request: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut request = BufReader::new(&mut stream);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line,
+                    "POST /exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory HTTP/1.1\r\n"
+                );
+                let mut headers = std::collections::BTreeMap::new();
+                loop {
+                    line.clear();
+                    assert_ne!(
+                        request.read_line(&mut line).unwrap(),
+                        0,
+                        "incomplete headers"
+                    );
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                assert_eq!(headers["content-type"], "application/json");
+                assert_eq!(headers["connect-protocol-version"], "1");
+                assert_eq!(
+                    headers.get("x-codeium-csrf-token").map(String::as_str),
+                    expected_csrf
+                );
+                let mut body = vec![0; headers["content-length"].parse().unwrap()];
+                request.read_exact(&mut body).unwrap();
+                assert_eq!(body, br#"{"cascadeId":"cascade-\"fixture\""}"#);
+
+                // A successful response does not require a readable body.
+                let body_length = if status.starts_with("202") { 10 } else { 0 };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {body_length}\r\nLocation: http://{redirect_addr}/other\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            });
+
+            let result = post_agy_delete_cascade_trajectory(&address, csrf, "cascade-\"fixture\"");
+            server.join().unwrap();
+            assert_eq!(result, expected_result.map_err(str::to_owned));
+            assert_eq!(
+                redirect.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "teardown must not follow redirects"
+            );
+        }
     }
 
     #[test]

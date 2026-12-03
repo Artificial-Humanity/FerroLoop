@@ -342,8 +342,8 @@ pub(crate) fn check_config_and_evidence_isolation(
         let to = dep.to_package.trim();
         let allowed = match from {
             CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
-            ANTIGRAVITY_CONNECT_RPC_PACKAGE
-            | ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+            ANTIGRAVITY_CONNECT_RPC_PACKAGE => matches!(to, "" | "serde_json" | "ureq"),
+            ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
             | ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
             | CLAUDE_MODEL_EVIDENCE_PACKAGE
             | CLAUDE_QUOTA_EVIDENCE_PACKAGE

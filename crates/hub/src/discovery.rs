@@ -6590,9 +6590,9 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_connect_rpc_is_serde_json_only_and_shared_only_by_its_consumers() {
+    fn antigravity_connect_rpc_dependencies_are_limited_to_json_and_http() {
         const PACKAGE: &str = fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE;
-        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json", "ureq"]);
         assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
     }
 
