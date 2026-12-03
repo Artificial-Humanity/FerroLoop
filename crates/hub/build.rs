@@ -20,6 +20,7 @@ fn main() {
         "../../submodules/FerroHost/adapters/claude/session-maintenance",
         "../../submodules/FerroHost/adapters/codex/app-server-protocol",
         "../../submodules/FerroHost/adapters/codex/config-syntax",
+        "../../submodules/FerroHost/adapters/codex/model-evidence",
         "../../submodules/FerroHost/adapters/codex/terminal",
         "../../submodules/FerroHost/adapters/grok/terminal",
         "../../submodules/FerroHost/adapters/lemonade/model-evidence",
