@@ -180,7 +180,7 @@ paths = ["submodules/FerroHost/adapters/claude/settings-syntax/**"]
 id = "ferrohost_claude_terminal"
 title = "FerroHost Claude Terminal"
 kind = "crate"
-description = "Native Claude terminal launch arguments and startup rules"
+description = "Native Claude terminal launch, startup rules, and model context evidence"
 package = "ferrohost-claude-terminal"
 paths = ["submodules/FerroHost/adapters/claude/terminal/**"]
 
@@ -889,6 +889,11 @@ label = "declares native permission support using shared contract types"
 from = "fl_core"
 to = "ferrohost_codex_permission_syntax"
 label = "delegates Codex native permission syntax and transport and reviewer declarations"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_claude_terminal"
+label = "interprets Claude model context evidence for resume policy"
 
 [[edges]]
 from = "fl_hub"
