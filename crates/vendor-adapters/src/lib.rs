@@ -9,6 +9,7 @@ mod catalog_parse;
 pub mod claude;
 pub mod codex;
 mod codex_catalog;
+#[cfg(test)]
 mod doctor;
 mod grok;
 mod local;

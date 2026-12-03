@@ -153,7 +153,7 @@ paths = ["submodules/FerroHost/adapters/claude/terminal/**"]
 id = "ferrohost_adapter_codex"
 title = "FerroHost Codex Adapter"
 kind = "crate"
-description = "Codex native model and effort catalog"
+description = "Codex native model and effort catalog and passive Doctor evidence"
 package = "ferrohost-adapter-codex"
 paths = [
     "submodules/FerroHost/adapters/codex/Cargo.toml",
@@ -519,7 +519,7 @@ label = "composes the native Claude catalog and Doctor with compiled permission 
 [[edges]]
 from = "fl_vendor_adapters"
 to = "ferrohost_adapter_codex"
-label = "composes the native Codex catalog with compiled permission choices"
+label = "composes the native Codex catalog and passive Doctor evidence"
 
 [[edges]]
 from = "fl_vendor_adapters"
@@ -574,7 +574,7 @@ label = "uses shared effort labels and bounded settings readers"
 [[edges]]
 from = "ferrohost_adapter_codex"
 to = "ferrohost_contracts"
-label = "implements the Catalog contract"
+label = "implements the Catalog and passive Doctor contracts"
 
 [[edges]]
 from = "ferrohost_adapter_codex"

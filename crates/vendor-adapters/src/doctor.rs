@@ -1,11 +1,3 @@
-use ferrohost_adapter_support::settings::SettingsFile;
-pub(crate) use ferrohost_adapter_support::settings::configured_updates;
-use ferrohost_adapter_support::settings_file;
-
-pub(crate) const CONFIG_TOML: SettingsFile = settings_file!("config.toml");
-pub(crate) const SETTINGS_JSON: SettingsFile = settings_file!("settings.json");
-
-#[cfg(test)]
 mod tests {
     use std::ffi::{OsStr, OsString};
     use std::fs;

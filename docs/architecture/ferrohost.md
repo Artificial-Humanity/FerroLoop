@@ -192,11 +192,15 @@ and catalog descriptor. FerroLoop adds its compiled permission choices to the co
 The native Doctor reads Claude's version and update settings and selects the hosted update
 policy. FerroLoop supplies the merger for that policy and any compiled launch settings.
 
-### Native Codex catalog
+### Native Codex catalog and passive Doctor
 
 FerroHost's Codex adapter supplies the built-in model catalog and reads the bounded CLI model
 cache. FerroLoop logs parse diagnostics and compiles the permission choices when composing the
 executable's catalog. Hub discovery keeps its separate current-session observations.
+
+FerroHost owns startup update policy, settings reads, and passive installed-version evidence.
+FerroLoop's Codex host adapter still runs active app-server version observations and matches the
+observed peer to the launched process.
 
 ## 9. Decisions
 
