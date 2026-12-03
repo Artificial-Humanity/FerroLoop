@@ -11152,6 +11152,7 @@ mod tests {
             let workspace = tmp.path().join("workspace");
             let repo = workspace.join("portfolio/hub");
             fs::create_dir_all(&repo).unwrap();
+            fs::create_dir_all(state.config.home_override.as_deref().unwrap()).unwrap();
             if marked_workspace {
                 fs::create_dir(workspace.join("Notes")).unwrap();
             }

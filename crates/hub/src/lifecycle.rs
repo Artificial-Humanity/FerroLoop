@@ -7105,17 +7105,17 @@ fn resolve_project_cwd_for_area<S: Catalog>(
                     .is_some_and(|slug| slug.eq_ignore_ascii_case(project))
             });
             let linked_exact = if let Some(path) = linked_path {
-                let registered = anchored_registered_dir(path);
+                let matches_registered = anchored_registered_dir(path).as_ref() == Some(&root);
                 // A policy chooses the launch directory within a valid binding. A
                 // same-path config entry cannot vouch for a redirected registry root.
-                if registered.is_none()
+                if !matches_registered
                     && bindings
                         .clone()
                         .any(|entry| same_registered_path(Path::new(&entry.root), path))
                 {
                     return Err(unavailable());
                 }
-                registered.as_ref() == Some(&root) && bindings.all(|entry| entry.cwd.is_none())
+                matches_registered && bindings.all(|entry| entry.cwd.is_none())
             } else {
                 false
             };
