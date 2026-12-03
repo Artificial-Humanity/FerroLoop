@@ -914,6 +914,7 @@ dependencies = [
  "ferrohost-antigravity-route-evidence",
  "ferrohost-claude-route-evidence",
  "ferrohost-codex-route-evidence",
+ "ferrohost-grok-route-evidence",
  "fl-browse",
  "fl-core",
  "fl-exec",

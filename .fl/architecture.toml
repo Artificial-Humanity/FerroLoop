@@ -1087,6 +1087,11 @@ to = "ferrohost_codex_route_evidence"
 label = "reads the native Codex harness marker for Auth"
 
 [[edges]]
+from = "fl_cli"
+to = "ferrohost_grok_route_evidence"
+label = "reads the native Grok hook event marker"
+
+[[edges]]
 from = "fl_wire"
 to = "ferrohost_claude_terminal"
 label = "delegates Claude terminal launch and resume"

@@ -6,11 +6,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use ferrohost_antigravity_route_evidence as antigravity_route;
 use ferrohost_claude_route_evidence::{
-    MESSAGING_SOCKET_ENV,
+    MESSAGING_SOCKET_ENV, SESSION_ID_ENV as CLAUDE_SESSION_ID_ENV,
     hook::{self as claude_hook, HookEvent},
     messaging_socket_pid, sessions_root,
 };
+use ferrohost_grok_route_evidence::HOOK_EVENT_ENV as GROK_HOOK_EVENT_ENV;
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs, reports_to,
     validate_agent_identity,
@@ -2190,7 +2192,7 @@ fn vendor_hook_response(
     if claude_hook::stop_hook_active(&payload) {
         return Ok(json!({}));
     }
-    let env_grok_event = std::env::var("GROK_HOOK_EVENT").ok();
+    let env_grok_event = std::env::var(GROK_HOOK_EVENT_ENV).ok();
     let event = HookEvent::from_name(
         claude_hook::event_field(&payload)
             .or_else(|| payload.get("hookEventName"))
@@ -2225,7 +2227,7 @@ fn vendor_hook_response(
         .unwrap_or_default();
     let is_grok = vendor_str == Some("grok")
         || tp_str.contains(".grok")
-        || std::env::var_os("GROK_HOOK_EVENT").is_some()
+        || std::env::var_os(GROK_HOOK_EVENT_ENV).is_some()
         || payload.get("hookEventName").is_some();
     let is_codex = vendor_str == Some("codex") || tp_str.contains(".codex");
     // Muse's `.claude-plugin` (`agent-bus-claude-hook`) invokes `fl wire hook claude` with a
@@ -2334,8 +2336,9 @@ fn vendor_hook_response(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let has_foreign_agy_env = persona_source == PersonaSource::Env
-        && (std::env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("ANTIGRAVITY_AGENT").is_some_and(|v| !v.is_empty()));
+        && (std::env::var_os(antigravity_route::CONVERSATION_ID_ENV)
+            .is_some_and(|v| !v.is_empty())
+            || std::env::var_os(antigravity_route::AGENT_ENV).is_some_and(|v| !v.is_empty()));
     let claude_sock_pid = std::env::var_os(MESSAGING_SOCKET_ENV)
         .and_then(|sock| messaging_socket_pid(Path::new(&sock)));
     let hook_caller_pid = if canonical_hook_vendor == "claude" {
@@ -2940,7 +2943,7 @@ fn execute_register_with_hydration_env_output(
         .as_ref()
         .map(VendorRoute::canonical_vendor)
         .or_else(|| {
-            std::env::var_os("CLAUDE_SESSION_ID")
+            std::env::var_os(CLAUDE_SESSION_ID_ENV)
                 .is_some_and(|v| !v.is_empty())
                 .then_some("claude")
         });
@@ -2953,9 +2956,9 @@ fn execute_register_with_hydration_env_output(
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let has_foreign_agy_env = std::env::var_os("ANTIGRAVITY_CONVERSATION_ID")
+    let has_foreign_agy_env = std::env::var_os(antigravity_route::CONVERSATION_ID_ENV)
         .is_some_and(|v| !v.is_empty())
-        || std::env::var_os("ANTIGRAVITY_AGENT").is_some_and(|v| !v.is_empty());
+        || std::env::var_os(antigravity_route::AGENT_ENV).is_some_and(|v| !v.is_empty());
 
     let hid_persona_mismatch = trimmed_hid.is_some_and(|hid| {
         parse_hosted_identity(hid)
@@ -4334,6 +4337,71 @@ pub(crate) mod tests {
             rig.route_of("jarvis"),
             Some(VendorRoute::Grok { session_id, .. }) if session_id == "grok-from-env"
         ));
+    }
+
+    #[test]
+    fn grok_event_env_presence_selects_vendor_and_payload_event_takes_precedence() {
+        for (env_event, payload_event, expected_event) in [
+            (None, None, Some("Stop")),
+            (Some(""), None, None),
+            (Some("SessionStart"), None, Some("SessionStart")),
+            (
+                Some("SessionStart"),
+                Some("PostToolUse"),
+                Some("PostToolUse"),
+            ),
+        ] {
+            let rig = HookRig::new(Some("jarvis"));
+            if let Some(event) = env_event {
+                // SAFETY: the rig holds the env lock and restores the variable on drop.
+                unsafe { std::env::set_var("GROK_HOOK_EVENT", event) };
+            }
+            let env = StateEnv {
+                explicit_db: Some(&rig.db),
+                default_store: &rig.db,
+                cfg: &rig.cfg,
+                cwd: rig.dir.path(),
+            };
+            env.open_for_scope(Some(&StateScope::Workspace))
+                .unwrap()
+                .send_wire(SendWireArgs {
+                    id: None,
+                    sender_id: None,
+                    sender_name: "ferris".into(),
+                    sender_host: None,
+                    to: WireAddress::AgentName("jarvis".into()),
+                    kind: MessageKind::Mail,
+                    urgency: MessageUrgency::Normal,
+                    durable: true,
+                    subject: "Hook event selection".into(),
+                    body: "Check the selected event.".into(),
+                    reply_to: None,
+                    thread_id: None,
+                    deadline_at: None,
+                    at: now_at(),
+                })
+                .unwrap();
+
+            let mut payload = json!({"session_id": "grok-from-env"});
+            if let Some(event) = payload_event {
+                payload["hook_event_name"] = json!(event);
+            }
+            let out = rig.run("claude", payload);
+            match expected_event {
+                Some("Stop") => assert_eq!(out["decision"], "block"),
+                Some(event) => assert_eq!(out["hookSpecificOutput"]["hookEventName"], event),
+                None => assert_eq!(out, json!({})),
+            }
+            let route = rig.route_of("jarvis");
+            if env_event.is_some() {
+                assert!(matches!(
+                    route,
+                    Some(VendorRoute::Grok { session_id, .. }) if session_id == "grok-from-env"
+                ));
+            } else {
+                assert!(route.is_none());
+            }
+        }
     }
 
     #[test]
