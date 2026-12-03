@@ -428,7 +428,7 @@ paths = ["submodules/FerroHost/adapters/grok/quota-evidence/**"]
 id = "ferrohost_grok_route_evidence"
 title = "Grok Route Evidence"
 kind = "crate"
-description = "Lexical transcript paths and candidate identity"
+description = "Native transcript paths, summary fields and route marker grammar"
 package = "ferrohost-grok-route-evidence"
 paths = ["submodules/FerroHost/adapters/grok/route-evidence/**"]
 
@@ -1010,7 +1010,7 @@ label = "reads native Codex session environment names"
 [[edges]]
 from = "fl_wire"
 to = "ferrohost_grok_route_evidence"
-label = "reads native Grok session environment names"
+label = "reads native Grok session IDs, summaries and route markers"
 
 [[edges]]
 from = "fl_wire"

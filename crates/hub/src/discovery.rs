@@ -6826,7 +6826,9 @@ mod tests {
         for package in fl_core::install::ROUTE_EVIDENCE_PACKAGES {
             let allowed: &[&str] = if matches!(
                 *package,
-                "ferrohost-claude-route-evidence" | "ferrohost-codex-route-evidence"
+                "ferrohost-claude-route-evidence"
+                    | "ferrohost-codex-route-evidence"
+                    | "ferrohost-grok-route-evidence"
             ) {
                 &["serde_json"]
             } else {

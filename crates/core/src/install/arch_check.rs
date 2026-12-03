@@ -127,13 +127,14 @@ pub const ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-antigravity-rout
 
 const CLAUDE_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-claude-route-evidence";
 const CODEX_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-codex-route-evidence";
+const GROK_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-grok-route-evidence";
 
 /// Workspace Cargo package names of the native route evidence leaves.
 pub const ROUTE_EVIDENCE_PACKAGES: &[&str] = &[
     ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE,
     CLAUDE_ROUTE_EVIDENCE_PACKAGE,
     CODEX_ROUTE_EVIDENCE_PACKAGE,
-    "ferrohost-grok-route-evidence",
+    GROK_ROUTE_EVIDENCE_PACKAGE,
     "ferrohost-muse-route-evidence",
 ];
 
@@ -329,6 +330,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             | CODEX_ROUTE_EVIDENCE_PACKAGE
             | CODEX_USAGE_EVIDENCE_PACKAGE
             | GROK_QUOTA_EVIDENCE_PACKAGE
+            | GROK_ROUTE_EVIDENCE_PACKAGE
             | MUSE_MODEL_EVIDENCE_PACKAGE
             | MUSE_QUOTA_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
