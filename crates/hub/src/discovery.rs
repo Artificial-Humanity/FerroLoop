@@ -52,7 +52,10 @@ use ferrohost_codex_model_evidence::{
 use ferrohost_grok_model_evidence as grok_model_evidence;
 use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
 use ferrohost_muse_model_evidence::context_limit_for_model as muse_context_limit_for_model;
-use ferrohost_muse_transcript_evidence::latest_model_id as muse_transcript_model_id;
+use ferrohost_muse_transcript_evidence::{
+    self as muse_transcript, DisplayEvent as MuseDisplayEvent, QuotaEvent as MuseQuotaEvent,
+    latest_model_id as muse_transcript_model_id,
+};
 use fl_core::arch::{
     ArchConformanceReport, ArchitectureModel, PackageDep, SourceReference,
     check_architecture_conformance,
@@ -2076,10 +2079,7 @@ fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
 }
 
 fn parse_reset_instant_from_reason(reason: &str) -> Option<u64> {
-    const MARKER: &str = "resets at ";
-    let idx = reason.find(MARKER)?;
-    let token = reason[idx + MARKER.len()..].split_whitespace().next()?;
-    parse_iso8601_unix_millis(token)
+    muse_transcript::reset_token_from_reason(reason).and_then(parse_iso8601_unix_millis)
 }
 
 pub(crate) fn parse_timestamp_value_ms(raw: &Value) -> Option<u64> {
@@ -2717,39 +2717,22 @@ fn muse_quota_from_session(raw: &str) -> Option<SessionQuotaUsage> {
     let mut exhausted_reason = None;
     let mut resets_at_ms = None;
     let mut observed_at_ms = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains("runtime.session") {
-            continue;
+    for event in muse_transcript::quota_events(raw) {
+        match event {
+            MuseQuotaEvent::ModelCompleted => {
+                exhausted_reason = None;
+                resets_at_ms = None;
+                observed_at_ms = None;
+            }
+            MuseQuotaEvent::Exhausted {
+                reason,
+                observed_at,
+            } => {
+                resets_at_ms = parse_reset_instant_from_reason(&reason);
+                exhausted_reason = Some(reason);
+                observed_at_ms = observed_at.as_ref().and_then(parse_timestamp_value_ms);
+            }
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if val.get("payload_type").and_then(Value::as_str) != Some("runtime.session") {
-            continue;
-        }
-        let kind = val.pointer("/payload/event/kind").and_then(Value::as_str);
-        if kind == Some("model_completed") {
-            exhausted_reason = None;
-            resets_at_ms = None;
-            observed_at_ms = None;
-            continue;
-        }
-        if !matches!(kind, Some("model_failure_terminal_intent" | "failed")) {
-            continue;
-        }
-        let Some(reason) = val.pointer("/payload/event/reason").and_then(Value::as_str) else {
-            continue;
-        };
-        if !reason.contains("Subscription quota exhausted") {
-            continue;
-        }
-        resets_at_ms = parse_reset_instant_from_reason(reason);
-        exhausted_reason = Some(reason.to_string());
-        observed_at_ms = val
-            .get("recorded_at")
-            .or_else(|| val.get("timestamp"))
-            .and_then(parse_timestamp_value_ms);
     }
     let exhausted_reason = exhausted_reason?;
     if resets_at_ms.is_some_and(|reset| reset <= now_ms) {
@@ -3992,21 +3975,25 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
                     .and_then(format_unix_micros_iso8601)
             });
 
-        if let Some(muse_turn) = parse_muse_event_turn(&val, created_at.clone(), turns.len()) {
-            turns.push(muse_turn);
-            continue;
-        }
-        if is_muse_run_completed_terminal(&val) && is_transcript_busy(&turns) {
-            let index = turns.len();
-            turns.push(TranscriptTurn {
-                index,
-                role: "assistant".to_string(),
-                content: "(Run completed.)".to_string(),
-                thinking: None,
-                tool_calls: Vec::new(),
-                created_at,
-            });
-            continue;
+        match muse_transcript::display_event(&val) {
+            Some(MuseDisplayEvent::RunCompleted) if is_transcript_busy(&turns) => {
+                turns.push(TranscriptTurn {
+                    index: turns.len(),
+                    role: "assistant".to_string(),
+                    content: "(Run completed.)".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    created_at,
+                });
+                continue;
+            }
+            Some(event) => {
+                if let Some(turn) = muse_event_turn(event, created_at.clone(), turns.len()) {
+                    turns.push(turn);
+                    continue;
+                }
+            }
+            None => {}
         }
         if handle_codex_rollout_line(&val, created_at.clone(), &mut turns) {
             continue;
@@ -5316,177 +5303,64 @@ fn format_unix_micros_iso8601(micros: i64) -> Option<String> {
     Some(fl_core::At::from_unix_millis(millis).to_string())
 }
 
-fn parse_muse_event_turn(
-    val: &Value,
+fn muse_event_turn(
+    event: MuseDisplayEvent<'_>,
     created_at: Option<String>,
     index: usize,
 ) -> Option<TranscriptTurn> {
-    let pt = val.get("payload_type").and_then(Value::as_str)?;
-    match pt {
-        "runtime.user_intent.accepted" => {
-            let msgs = val.pointer("/payload/model_messages")?.as_array()?;
+    let mut thinking = None;
+    let mut tool_calls = Vec::new();
+    let (role, content) = match event {
+        MuseDisplayEvent::UserIntent(contents) => {
             let mut parts = Vec::new();
-            for m in msgs {
-                if let Some(c) = m.get("content") {
-                    let mut th = Vec::new();
-                    let mut tc = Vec::new();
-                    extract_content_and_tools(c, &mut parts, &mut th, &mut tc);
-                }
+            for content in contents {
+                extract_content_and_tools(content, &mut parts, &mut Vec::new(), &mut Vec::new());
             }
             let raw = parts.join("\n");
             if raw.trim().is_empty() {
                 return None;
             }
-            let (role, content) = normalize_system_turn("system", &raw);
-            let final_role = if role == "system" {
-                "user".to_string()
-            } else {
-                role
-            };
-            Some(TranscriptTurn {
-                index,
-                role: final_role,
-                content,
-                thinking: None,
-                tool_calls: Vec::new(),
-                created_at,
-            })
+            ("user", raw)
         }
-        "peer_message.admission.requested" => {
-            let body = val.pointer("/payload/body").and_then(Value::as_str)?.trim();
-            if body.is_empty() {
+        MuseDisplayEvent::PeerMessage(body) => ("user", body.to_string()),
+        MuseDisplayEvent::AssistantMessage(text) => ("assistant", text.to_string()),
+        MuseDisplayEvent::Reasoning(text) => {
+            thinking = Some(text.to_string());
+            ("assistant", String::new())
+        }
+        MuseDisplayEvent::ToolCalls(calls) => {
+            tool_calls = calls.iter().filter_map(parse_tool_call_item).collect();
+            if tool_calls.is_empty() {
                 return None;
             }
-            let (role, content) = normalize_system_turn("system", body);
-            let final_role = if role == "system" {
-                "user".to_string()
-            } else {
-                role
-            };
-            Some(TranscriptTurn {
-                index,
-                role: final_role,
-                content,
-                thinking: None,
-                tool_calls: Vec::new(),
-                created_at,
-            })
+            ("assistant", String::new())
         }
-        "runtime.session" => {
-            if val.pointer("/payload/kind").and_then(Value::as_str) != Some("run") {
-                return None;
-            }
-            let ev = val.pointer("/payload/event")?;
-            let ev_kind = ev.get("kind").and_then(Value::as_str)?;
-            match ev_kind {
-                "assistant_message_committed" => {
-                    let text = ev.get("text").and_then(Value::as_str)?.trim();
-                    if text.is_empty()
-                        || text == "[Previous turn ended without an assistant reply.]"
-                    {
-                        return None;
-                    }
-                    Some(TranscriptTurn {
-                        index,
-                        role: "assistant".to_string(),
-                        content: text.to_string(),
-                        thinking: None,
-                        tool_calls: Vec::new(),
-                        created_at,
-                    })
-                }
-                "reasoning_summary_committed" => {
-                    let text = ev.get("text").and_then(Value::as_str)?.trim();
-                    if text.is_empty() {
-                        return None;
-                    }
-                    Some(TranscriptTurn {
-                        index,
-                        role: "assistant".to_string(),
-                        content: String::new(),
-                        thinking: Some(text.to_string()),
-                        tool_calls: Vec::new(),
-                        created_at,
-                    })
-                }
-                "assistant_tool_calls_committed" => {
-                    let arr = ev.get("tool_calls").and_then(Value::as_array)?;
-                    let tool_calls: Vec<TranscriptToolCall> =
-                        arr.iter().filter_map(parse_tool_call_item).collect();
-                    if tool_calls.is_empty() {
-                        return None;
-                    }
-                    Some(TranscriptTurn {
-                        index,
-                        role: "assistant".to_string(),
-                        content: String::new(),
-                        thinking: None,
-                        tool_calls,
-                        created_at,
-                    })
-                }
-                "tool_result_batch_committed" => {
-                    let arr = ev.get("results").and_then(Value::as_array)?;
-                    let mut texts = Vec::new();
-                    for item in arr {
-                        if let Some(t) = item.get("text").and_then(Value::as_str)
-                            && !t.trim().is_empty()
-                        {
-                            texts.push(t.to_string());
-                        }
-                    }
-                    if texts.is_empty() {
-                        return None;
-                    }
-                    Some(TranscriptTurn {
-                        index,
-                        role: "tool".to_string(),
-                        content: texts.join("\n"),
-                        thinking: None,
-                        tool_calls: Vec::new(),
-                        created_at,
-                    })
-                }
-                "terminal" => {
-                    let terminal = ev
-                        .get("terminal")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    if matches!(terminal, "failed" | "cancelled" | "aborted") {
-                        let reason = ev
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Run ended without an assistant reply.");
-                        Some(TranscriptTurn {
-                            index,
-                            role: "assistant".to_string(),
-                            content: format!("⚠️ **Run {terminal}:** {reason}"),
-                            thinking: None,
-                            tool_calls: Vec::new(),
-                            created_at,
-                        })
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
+        MuseDisplayEvent::ToolResults(texts) => ("tool", texts.join("\n")),
+        MuseDisplayEvent::RunFailed { status, reason } => {
+            let reason = reason.unwrap_or("Run ended without an assistant reply.");
+            ("assistant", format!("⚠️ **Run {status}:** {reason}"))
         }
-        _ => None,
-    }
-}
-
-fn is_muse_run_completed_terminal(val: &Value) -> bool {
-    val.get("payload_type").and_then(Value::as_str) == Some("runtime.session")
-        && val.pointer("/payload/kind").and_then(Value::as_str) == Some("run")
-        && val.pointer("/payload/event/kind").and_then(Value::as_str) == Some("terminal")
-        && val
-            .pointer("/payload/event/terminal")
-            .and_then(Value::as_str)
-            == Some("completed")
+        MuseDisplayEvent::RunCompleted => return None,
+    };
+    let (role, content) = if role == "user" {
+        let (role, content) = normalize_system_turn("system", &content);
+        let role = if role == "system" {
+            "user".to_string()
+        } else {
+            role
+        };
+        (role, content)
+    } else {
+        (role.to_string(), content)
+    };
+    Some(TranscriptTurn {
+        index,
+        role,
+        content,
+        thinking,
+        tool_calls,
+        created_at,
+    })
 }
 
 fn slugify_worktree_path(path: &Path) -> String {
@@ -11767,6 +11641,36 @@ inherited.workspace = true
                 .contains("Subscription quota exhausted")
         );
         assert!(!is_transcript_busy(&failed_turns));
+    }
+
+    #[test]
+    fn muse_completed_run_closes_only_a_busy_transcript() {
+        let completed = |kind, status, created_at| {
+            serde_json::json!({
+                "payload_type": "runtime.session",
+                "created_at": created_at,
+                "payload": {"kind": kind, "event": {"kind": "terminal", "terminal": status}},
+            })
+        };
+        let mut idle = completed("run", "completed", "idle");
+        idle["role"] = serde_json::json!("assistant");
+        idle["content"] = serde_json::json!("generic fallback");
+        let raw = [
+            serde_json::json!({"role": "user", "content": "check status"}),
+            completed("run", " completed ", "padded"),
+            completed("summary", "completed", "summary"),
+            completed("run", "completed", "finished"),
+            idle,
+        ]
+        .map(|row| row.to_string())
+        .join("\n");
+
+        let turns = parse_jsonl_transcript(&raw);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[1].content, "(Run completed.)");
+        assert_eq!(turns[1].created_at.as_deref(), Some("finished"));
+        assert_eq!(turns[2].content, "generic fallback");
+        assert!(!is_transcript_busy(&turns));
     }
 
     #[test]
