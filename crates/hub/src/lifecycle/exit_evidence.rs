@@ -344,13 +344,37 @@ pub(super) fn spawn_and_remember<S: StateStore>(
     config: Option<&CheckedVendorConfig>,
     by: &str,
 ) -> Result<bool, LifecycleError> {
+    spawn_and_remember_admitted(
+        store,
+        env,
+        state,
+        record,
+        launch,
+        config,
+        by,
+        NativeSpawnAdmission::RuntimeDefault,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_and_remember_admitted<S: StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    state: &mut HostedRespawnState,
+    record: &HostedSessionRecord,
+    launch: Option<&LaunchSpec>,
+    config: Option<&CheckedVendorConfig>,
+    by: &str,
+    admission: NativeSpawnAdmission,
+) -> Result<bool, LifecycleError> {
     let (session, window) = runtime_names(&record.vendor, &record.persona);
-    let launched = env.runtime.spawn_with_launch_identity(
+    let launched = env.runtime.spawn_with_admission(
         &session,
         &window,
         record.cwd.as_deref(),
         launch,
         &record.session_id,
+        admission,
     );
     let (spawned, stream, leader_pid) = launched;
     if spawned {

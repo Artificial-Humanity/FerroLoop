@@ -361,14 +361,40 @@ mod closure {
             BTreeSet::from([
                 crates.join("store"),
                 crates.join("core"),
-                ferrohost.join("contracts")
+                ferrohost.join("contracts"),
+                ferrohost.join("adapters/antigravity/mcp-target"),
+                ferrohost.join("adapters/claude/mcp-target"),
+                ferrohost.join("adapters/codex/mcp-target"),
+                ferrohost.join("adapters/grok/mcp-target"),
+                ferrohost.join("adapters/muse/mcp-target"),
+                ferrohost.join("adapters/mcp-rendering"),
+                ferrohost.join("adapters/antigravity/permission-syntax"),
+                ferrohost.join("adapters/claude/settings-syntax"),
+                ferrohost.join("adapters/claude/terminal"),
+                ferrohost.join("adapters/claude/session-maintenance"),
+                ferrohost.join("adapters/codex/permission-syntax"),
+                ferrohost.join("adapters/grok/permission-syntax"),
+                ferrohost.join("adapters/muse/permission-syntax"),
             ])
         );
         assert_eq!(
             closure(&ferrohost.join("host")),
             BTreeSet::from([ferrohost.join("host"), ferrohost.join("proto")])
         );
-        assert!(closure(&crates.join("cli")).contains(&crates.join("hub")));
-        assert!(closure(&crates.join("hub")).contains(&crates.join("store")));
+        let cli = closure(&crates.join("cli"));
+        let hub = closure(&crates.join("hub"));
+        let grok_model_evidence = ferrohost.join("adapters/grok/model-evidence");
+        assert!(cli.contains(&crates.join("hub")));
+        assert!(cli.contains(&grok_model_evidence));
+        assert!(hub.contains(&crates.join("store")));
+        assert!(hub.contains(&grok_model_evidence));
+        for vendor in ["claude", "grok"] {
+            let quota_evidence = ferrohost
+                .join("adapters")
+                .join(vendor)
+                .join("quota-evidence");
+            assert!(cli.contains(&quota_evidence));
+            assert!(hub.contains(&quota_evidence));
+        }
     }
 }

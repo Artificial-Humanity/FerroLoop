@@ -65,7 +65,7 @@ FerroHost/
   contracts/            ferrohost-contracts: the contracts and their data types
   host/                 fl-host daemon                      (from crates/host)
   proto/                host protocol and client            (from crates/host-proto)
-  registry/             ferrohost-adapters: builds the list of all adapters
+  registry/             ferrohost-adapter-registry: native default factories
   testkit/              fake host, PTY harness, capture replay, contract conformance suite
   adapters/
     claude/
@@ -159,6 +159,88 @@ The first submodule slice moves the vendor-neutral daemon, protocol and contract
 | 6 | **Adapter split complete.** Put each decoupled adapter and its fixtures in the FerroHost workspace. Complete registry, conformance and release identity work (section 6). | FerroLoop composes independently testable vendor adapters |
 
 Phases 1 to 3 change shared files (dispatcher, identity, lifecycle). Each one needs a short pause on other PRs in those files. Phase 4 PRs are small and can run in parallel, one vendor each. Cross-repository changes publish the child commit before updating the parent pin.
+
+### Native terminal composition
+
+`fl-cli` selects FerroHost's native Antigravity, Codex, Grok, Lemonade, Muse, and Ollama
+`TerminalLaunch` implementations before dispatching the normal command line or an alternate
+executable name. Wire's facade resolves the binary, compiles permission arguments, sets the launch environment, and applies the existing route
+admission. The facade adds native posture-only flags when the caller supplies no precompiled
+arguments. Wire and Hub use the same registry for launch, effort checks, and startup prompt rules.
+
+Library callers retain the compatibility adapters and their entries in
+`HostVendorAdapterRegistry::default()`. Wire and the executable use the same contracts-only
+terminal crates for Claude, Codex, Grok, Lemonade, Muse, and Ollama. The default Claude entry
+delegates its fresh and resumed terminal arguments and its startup prompt rule to its native
+terminal crate. Wire keeps Claude registration and transcript operations in that entry. Wire
+uses the native terminal crates to recognize Claude footer and paste markers, the Grok busy
+screen, and the Muse hook-trust dialog. The Muse catalog uses the model IDs and native effort
+order from the Muse terminal crate. The Lemonade and Ollama catalogs share model validation with their
+terminal crates, and Lemonade shares endpoint setting selection. An application that embeds Wire
+or Hub can select the native adapter from
+`fl-vendor-adapters` by constructing its registry with
+`HostVendorAdapterRegistry::with_terminal_adapters` and installing it with
+`HostVendorAdapterRegistry::install_global` before any global lookup or binary probe. Once either
+a caller installs the registry or a lookup initializes the default, that registry is fixed for
+the process.
+
+The CLI facade, `fl-vendor-adapters`, re-exports the native terminal defaults, project MCP
+renderers and standalone attempt dialects from FerroHost's `ferrohost-adapter-registry`.
+The facade also exports catalog, hosted launch and Doctor defaults from FerroLoop's
+`fl-vendor-adapter-compat`, which supplies Core policy. Only the CLI depends on the facade.
+Hub tests exercise compatibility adapters and the built-in MCP renderers.
+
+Hub discovery uses FerroHost model-evidence crates for native model IDs, context windows,
+and session observations.
+
+### Native Claude catalog and Doctor
+
+FerroHost's Claude adapter supplies the built-in model IDs, context windows, effort choices,
+and catalog descriptor. FerroLoop adds its compiled permission choices to the composed catalog.
+The native Doctor reads Claude's version and update settings and selects the hosted update
+policy. FerroLoop supplies the merger for that policy and any compiled launch settings.
+The hosted Claude Session delegates exact active and archived transcript lookup, bounded tail
+repair, and post-compaction context to the vendor's session maintenance crate. FerroLoop's
+public transcript helpers use the same crate for embedded Wire callers. The hosted Session
+archives the selected session. The Hub keeps resume eligibility, teardown authorization, and
+tombstone handling.
+
+The native terminal crate interprets context-window tags and versioned Claude model IDs from the
+hosted record and transcript. The Hub applies a positive stored window first, then uses the model
+evidence to select its catalog default or fallback. Resume eligibility and token ceilings remain
+Hub policy.
+
+### Native Codex catalog and passive Doctor
+
+FerroHost's Codex adapter supplies the built-in model catalog and reads the bounded CLI model
+cache. FerroLoop logs parse diagnostics and compiles the permission choices when composing the
+executable's catalog. Hub discovery keeps its separate current-session observations.
+
+FerroHost owns startup update policy, settings reads, and passive installed-version evidence.
+FerroLoop's Codex host adapter still runs active app-server version observations and matches the
+observed peer to the launched process.
+
+### Native project MCP renderers
+
+FerroHost renders fields for each of the five built-in vendors' MCP project servers. FerroLoop
+selects servers, serializes the fields, edits TOML or JSON, and manages target checks and ownership
+records.
+
+The CLI, embedded Hub, and direct `fl-mcp` users can render all five built-in project targets
+without additional setup. The `fl` executable still installs the native registry's renderers
+during startup. An embedding application can install its own renderer once per vendor with the
+corresponding `fl_mcp::vendor::install_*_mcp_adapter` function. Its vendor ID and project target
+path must match the built-in target.
+
+### Native standalone CLI attempts
+
+FerroHost attempt crates own the arguments and output formats for the five standalone CLI
+vendors. FerroLoop Exec supervises the child and applies environment, timeout, budget, and
+telemetry rules. Workflow selection, admission and gates stay in FerroLoop.
+
+The `fl` executable composes these dialects at startup. The same native dialects are available
+to applications that use Exec or Hub as libraries, including callers of the typed runners
+and the public `CliDialect` implementations. Plugin runner registration is independent.
 
 ## 9. Decisions
 

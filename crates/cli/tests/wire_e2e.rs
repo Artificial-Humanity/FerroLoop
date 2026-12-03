@@ -1850,6 +1850,113 @@ fn claude_and_codex_hook_delivers_and_acks_unread_messages() {
 }
 
 #[test]
+fn claude_shaped_hook_preserves_response_bytes_alias_priority_and_acknowledgement() {
+    use fl_wire::identity::{RouteTable, VendorRoute};
+
+    let env = TestEnv::new();
+    let run_hook = |raw: &str| {
+        let mut child = env
+            .fl()
+            .args(["wire", "hook", "claude"])
+            .env("AGENT_PERSONA", "jarvis")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(raw.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let send = || {
+        let mut cmd = env.fl();
+        cmd.args([
+            "wire",
+            "send",
+            "jarvis",
+            "Check hook",
+            "Review the log.",
+            "--from",
+            "ferris",
+            "--json",
+        ]);
+        let sent = run_json(cmd);
+        sent["message"]["id"].as_str().unwrap().to_string()
+    };
+    let context = |id: &str| {
+        serde_json::to_string(&format!(
+            "Incoming FerroWire message(s) for 'jarvis':\n\n[fl-wire mail/normal] from ferris (id: {id}): Check hook\nReview the log."
+        ))
+        .unwrap()
+    };
+
+    let first = send();
+    assert_eq!(run_hook("  "), "{}\n");
+    assert_eq!(run_hook(r#"{"stop_hook_active":true}"#), "{}\n");
+    let expected = format!(
+        "{{\"decision\":\"block\",\"reason\":{}}}\n",
+        context(&first)
+    );
+    assert_eq!(
+        run_hook(
+            r#"{"hook_event_name":null,"hookEventName":"SessionStart","session_id":null,"sessionId":"masked-grok-session"}"#
+        ),
+        expected,
+    );
+    let routes = RouteTable::load(Some(&env.routes_file));
+    assert!(routes.get("jarvis").is_none());
+
+    let invalid = send();
+    let expected = format!(
+        "{{\"decision\":\"block\",\"reason\":{}}}\n",
+        context(&invalid)
+    );
+    assert_eq!(run_hook("{"), expected);
+
+    for name in ["SessionStart", "UserPromptSubmit", "PostToolUse"] {
+        let id = send();
+        let expected = format!(
+            "{{\"hookSpecificOutput\":{{\"additionalContext\":{},\"hookEventName\":\"{name}\"}}}}\n",
+            context(&id)
+        );
+        assert_eq!(
+            run_hook(&format!("{{\"hook_event_name\":\"{name}\"}}")),
+            expected
+        );
+    }
+
+    let unknown = send();
+    assert_eq!(
+        run_hook(
+            r#"{"hook_event_name":"UnknownEvent","event":"SessionStart","session_id":"unknown-muse-session"}"#
+        ),
+        "{}\n",
+    );
+    let routes = RouteTable::load(Some(&env.routes_file));
+    assert!(matches!(
+        &routes.get("jarvis").unwrap().route,
+        VendorRoute::Muse { session_id, .. } if session_id == "unknown-muse-session"
+    ));
+
+    let mut read = env.fl();
+    read.args(["wire", "read", "--for", "jarvis", "--all", "--json"]);
+    let inbox = run_json(read);
+    let item = inbox
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == unknown.as_str())
+        .unwrap();
+    assert_eq!(item["status"], "acked");
+}
+
+#[test]
 fn mcp_server_exposes_and_executes_all_ferrowire_tools() {
     let env = TestEnv::new();
     let mcp_bin = env.symlink_bin("agent-bus-mcp");

@@ -9,6 +9,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ferrohost_claude_terminal::{ClaudeContextEvidence, claude_context_evidence};
+use fl_core::vendor_adapter::ModelContextLookup;
+
 /// A validated window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedWindow {
@@ -51,7 +54,7 @@ pub(crate) fn validate_default(vendor: &str, tokens: u64) -> Result<(), String> 
 /// is valid). A model that is absent from the cache and a cache that cannot be read are
 /// different refusals.
 fn grok_window(model: Option<&str>, tokens: u64, home: Option<&Path>) -> Result<u64, String> {
-    use crate::discovery::{GrokCatalogLookup, grok_catalog_lookup_in};
+    use crate::discovery::grok_catalog_lookup_in;
     let Some(model) = model else {
         return Err(
             "the offered sizes for grok's default model are not available: name a model"
@@ -61,9 +64,9 @@ fn grok_window(model: Option<&str>, tokens: u64, home: Option<&Path>) -> Result<
     let unavailable = || format!("the offered sizes for {model} are not available");
     let grok_dir = grok_dir(home).ok_or_else(unavailable)?;
     let (window, mut offered) = match grok_catalog_lookup_in(&grok_dir, model) {
-        GrokCatalogLookup::Unreadable => return Err(unavailable()),
-        GrokCatalogLookup::Absent => return Err(format!("{model} is not in Grok's model list")),
-        GrokCatalogLookup::Found { window, offered } => (window, offered),
+        ModelContextLookup::Unreadable => return Err(unavailable()),
+        ModelContextLookup::Absent => return Err(format!("{model} is not in Grok's model list")),
+        ModelContextLookup::Found { window, offered } => (window, offered),
     };
     offered.extend(window);
     offered.sort_unstable();
@@ -131,52 +134,6 @@ pub(crate) fn applicable_default(
         .map(|valid| valid.tokens)
 }
 
-/// Parse a bracketed Claude context-window tag (`[200k]` -> `200_000`, `[1m]` -> `1_000_000`)
-/// validated via [`fl_wire::vendor_adapter::split_window_tag`].
-#[allow(dead_code)]
-pub(crate) fn parse_window_tag_tokens(tag: &str) -> Option<u64> {
-    let (base, bracketed) = fl_wire::vendor_adapter::split_window_tag(tag.trim())?;
-    if !base.is_empty() {
-        return None;
-    }
-    let inner = bracketed.strip_prefix('[')?.strip_suffix(']')?;
-    let (digits, mult) = if let Some(d) = inner.strip_suffix('k') {
-        (d, 1_000_u64)
-    } else {
-        let d = inner.strip_suffix('m')?;
-        (d, 1_000_000_u64)
-    };
-    let count = digits.parse::<u64>().ok().filter(|&n| n > 0)?;
-    count.checked_mul(mult)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClaudeMajor {
-    Pre5,
-    V5Plus,
-}
-
-fn classify_claude_major(raw_model: &str) -> Option<ClaudeMajor> {
-    let trimmed = raw_model.trim();
-    let base = fl_wire::vendor_adapter::split_window_tag(trimmed).map_or(trimmed, |(b, _)| b);
-    let base = base.split_once('[').map_or(base, |(b, _)| b);
-    let lower = base.trim().to_ascii_lowercase();
-    let rest = lower.strip_prefix("claude-")?;
-    let ver_seg = rest
-        .split('-')
-        .find(|seg| seg.bytes().next().is_some_and(|b| b.is_ascii_digit()))?;
-    let digits_len = ver_seg.bytes().take_while(u8::is_ascii_digit).count();
-    let major = ver_seg[..digits_len]
-        .parse::<u32>()
-        .ok()
-        .filter(|&n| n < 100)?;
-    match major {
-        3 | 4 => Some(ClaudeMajor::Pre5),
-        5.. => Some(ClaudeMajor::V5Plus),
-        _ => None,
-    }
-}
-
 /// Default active-token ceiling for `claude --resume` (`75%` of the 1M window).
 pub(crate) const MAX_CLAUDE_RESUME_ACTIVE_TOKENS: u64 = 750_000;
 /// Upper bound accepted for `FL_CLAUDE_MAX_RESUME_ACTIVE_TOKENS` overrides (`2,000,000` tokens).
@@ -203,16 +160,9 @@ pub fn parse_claude_max_resume_active_tokens_override(raw: Option<&str>) -> (u64
     }
 }
 
-/// Resolve the effective context window (in tokens) for a Claude session from existing catalog
-/// and session metadata sources:
-/// 1. Explicit positive `record_window` on the hosted session record.
-/// 2. Explicit `[Nk]` / `[Nm]` window tag on `record_model`, then `transcript_model`.
-/// 3. First versioned Claude major across `[record_model, transcript_model]`: pre-5.x (Claude
-///    3 / 4, including Vertex/Bedrock forms like `claude-sonnet-4@20250514` and unversioned
-///    `record_model` CLI aliases falling through to a versioned `transcript_model`) ->
-///    `anthropic-api` default window (`200_000`).
-/// 4. Otherwise (Claude 5.x+ models, unversioned CLI aliases `opus`/`sonnet`/`haiku`, or `None`)
-///    -> [`crate::discovery::ASSUMED_LARGE_CONTEXT_WINDOW`] (`1_000_000`).
+/// Prefer a positive stored window, then apply the configured windows to the native Claude
+/// model evidence. Legacy models use the catalog default. Unspecified evidence uses the
+/// large-window fallback.
 pub(crate) fn claude_session_context_window(
     record_window: Option<u64>,
     record_model: Option<&str>,
@@ -222,30 +172,14 @@ pub(crate) fn claude_session_context_window(
         return w;
     }
 
-    let record_model = record_model.map(str::trim).filter(|m| !m.is_empty());
-    let transcript_model = transcript_model.map(str::trim).filter(|m| !m.is_empty());
-
-    for candidate in [record_model, transcript_model].into_iter().flatten() {
-        if let Some((_, tag)) = fl_wire::vendor_adapter::split_window_tag(candidate)
-            && let Some(tokens) = parse_window_tag_tokens(tag)
-        {
-            return tokens;
-        }
-    }
-
-    if [record_model, transcript_model]
-        .into_iter()
-        .flatten()
-        .find_map(classify_claude_major)
-        == Some(ClaudeMajor::Pre5)
-    {
-        return fl_core::lookup_vendor("anthropic-api")
+    match claude_context_evidence(record_model, transcript_model) {
+        ClaudeContextEvidence::TaggedTokens(tokens) => tokens,
+        ClaudeContextEvidence::LegacyModel => fl_core::lookup_vendor("anthropic-api")
             .map(|d| d.default_context_window)
             .filter(|&w| w > 0)
-            .unwrap_or(200_000);
+            .unwrap_or(200_000),
+        ClaudeContextEvidence::Unspecified => crate::discovery::ASSUMED_LARGE_CONTEXT_WINDOW,
     }
-
-    crate::discovery::ASSUMED_LARGE_CONTEXT_WINDOW
 }
 
 /// Model-relative active-token ceiling for `claude --resume`: `min(ceiling, 75% of window_tokens)`.
@@ -256,6 +190,7 @@ pub(crate) fn claude_resume_active_token_cap(window_tokens: u64, ceiling: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vendors_api::TestCatalogRegistry;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -285,7 +220,24 @@ mod tests {
         tokens: u64,
         home: &TempDir,
     ) -> Result<ValidatedWindow, String> {
+        let _catalog = TestCatalogRegistry::install_defaults();
         validate_context_window(vendor, model, tokens, Some(home.path()))
+    }
+
+    #[test]
+    fn grok_validation_requires_the_configured_catalog() {
+        let home = grok_home(Some(cache()));
+        let _defaults = TestCatalogRegistry::install_defaults();
+        let validate =
+            || validate_context_window("grok", Some("grok-x"), 500_000, Some(home.path()));
+        {
+            let _empty = TestCatalogRegistry::install(Default::default());
+            assert_eq!(
+                validate().unwrap_err(),
+                "the offered sizes for grok-x are not available"
+            );
+        }
+        assert_eq!(validate().unwrap().tokens, 500_000);
     }
 
     #[test]
@@ -397,6 +349,7 @@ mod tests {
 
     #[test]
     fn a_stale_default_is_ignored_not_an_error() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let home = grok_home(Some(cache()));
         let defaults =
             BTreeMap::from([("grok".to_string(), 500_000), ("claude".into(), 1_000_000)]);
@@ -419,16 +372,6 @@ mod tests {
             applicable_default(&stale, "grok", Some("grok-x"), Some(home.path())),
             None
         );
-    }
-
-    #[test]
-    fn parse_window_tag_tokens_parses_bracketed_k_and_m_tags() {
-        assert_eq!(parse_window_tag_tokens("[200k]"), Some(200_000));
-        assert_eq!(parse_window_tag_tokens("[1m]"), Some(1_000_000));
-        assert_eq!(parse_window_tag_tokens(" [128k] "), Some(128_000));
-        for bad in ["", "[0k]", "[0m]", "[200K]", "[1M]", "200k", "opus[200k]"] {
-            assert_eq!(parse_window_tag_tokens(bad), None, "{bad:?}");
-        }
     }
 
     #[test]

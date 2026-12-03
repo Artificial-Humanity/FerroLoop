@@ -1,4 +1,9 @@
 use super::scan::{ScanLimits, UsageSource, scan_source};
+use ferrohost_antigravity_route_evidence as antigravity;
+use ferrohost_claude_route_evidence as claude;
+use ferrohost_codex_route_evidence as codex;
+use ferrohost_grok_route_evidence as grok;
+use ferrohost_muse_route_evidence as muse;
 use fl_store::AnyStore;
 use fl_watch::usage::{IdentityMappingDocument, SourceUsageDocument, UsageVendor};
 use sha2::{Digest, Sha256};
@@ -256,14 +261,11 @@ pub fn collect_once(
 /// Enumerate only canonical files; the full Antigravity sibling overlaps the compact log.
 fn discover_usage_sources(home: &std::path::Path) -> (Vec<UsageSource>, bool) {
     let roots = [
-        (
-            home.join(".gemini/antigravity-cli/brain"),
-            UsageVendor::Antigravity,
-        ),
-        (home.join(".codex/sessions"), UsageVendor::Codex),
-        (home.join(".claude/projects"), UsageVendor::Claude),
-        (home.join(".local/share/muse/sessions"), UsageVendor::Muse),
-        (home.join(".grok/sessions"), UsageVendor::Grok),
+        (antigravity::brain_root(home), UsageVendor::Antigravity),
+        (codex::usage_transcript_root(home), UsageVendor::Codex),
+        (claude::usage_transcript_root(home), UsageVendor::Claude),
+        (muse::default_sessions_root(home), UsageVendor::Muse),
+        (grok::usage_transcript_root(home), UsageVendor::Grok),
     ];
     let mut sources = Vec::new();
     let mut incomplete = false;
@@ -300,37 +302,23 @@ fn discover_usage_sources(home: &std::path::Path) -> (Vec<UsageSource>, bool) {
                 continue;
             };
             let session = match vendor {
-                UsageVendor::Antigravity if name == "transcript.jsonl" => path
-                    .strip_prefix(&root)
-                    .ok()
-                    .and_then(|p| p.components().next())
-                    .and_then(|p| p.as_os_str().to_str())
-                    .map(str::to_owned),
-                UsageVendor::Codex if name.starts_with("rollout-") && name.ends_with(".jsonl") => {
-                    name.strip_suffix(".jsonl")
-                        .and_then(|n| n.get(n.len().saturating_sub(36)..))
-                        .and_then(|n| uuid::Uuid::parse_str(n).ok())
-                        .map(|u| u.to_string())
+                UsageVendor::Antigravity => {
+                    antigravity::usage_compact_transcript_session_id(&root, path).map(str::to_owned)
                 }
-                UsageVendor::Claude if name.ends_with(".jsonl") && name != "journal.jsonl" => {
-                    path.file_stem().and_then(|n| n.to_str()).map(str::to_owned)
+                UsageVendor::Codex => codex::usage_rollout_uuid_candidate(name)
+                    .and_then(|n| uuid::Uuid::parse_str(n).ok())
+                    .map(|u| u.to_string()),
+                UsageVendor::Claude if name != "journal.jsonl" => {
+                    claude::usage_transcript_stem(path).map(str::to_owned)
                 }
-                UsageVendor::Muse if name == "session.jsonl" => path
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .map(str::to_owned),
-                UsageVendor::Grok
-                    if path.parent() == Some(root.as_path()) && name.ends_with(".jsonl") =>
-                {
-                    path.file_stem().and_then(|n| n.to_str()).map(str::to_owned)
+                UsageVendor::Claude => None,
+                UsageVendor::Muse => muse::usage_transcript_session_id(path).map(str::to_owned),
+                UsageVendor::Grok if path.parent() == Some(root.as_path()) => {
+                    grok::usage_flat_transcript_stem(path).map(str::to_owned)
                 }
-                UsageVendor::Grok if name == "chat_history.jsonl" => path
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .map(str::to_owned),
-                _ => None,
+                UsageVendor::Grok => {
+                    grok::usage_directory_transcript_session_id(path).map(str::to_owned)
+                }
             };
             if let Some(session_id) = session {
                 sources.push(UsageSource {
@@ -1818,6 +1806,252 @@ mod tests {
         collect_once(&store, &[source], &[], ScanLimits::default()).unwrap();
         assert_eq!(before, read_sources(&store).unwrap());
     }
+    fn usage_fixture_path(
+        home: &std::path::Path,
+        root: &str,
+        relative: &std::path::Path,
+    ) -> std::path::PathBuf {
+        relative
+            .components()
+            .fold(home.join(root), |mut path, component| {
+                path.push(component);
+                path
+            })
+    }
+
+    fn write_usage_fixture(path: &std::path::Path, contents: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn assert_usage_discovery(
+        home: &std::path::Path,
+        expected: Vec<(std::path::PathBuf, UsageVendor, &str)>,
+        expected_incomplete: bool,
+    ) {
+        let mut expected: Vec<_> = expected
+            .into_iter()
+            .map(|(path, vendor, id)| {
+                (
+                    path.as_os_str().to_owned(),
+                    path.to_string_lossy().into_owned(),
+                    vendor,
+                    id.to_owned(),
+                )
+            })
+            .collect();
+        expected.sort_by(|a, b| a.1.cmp(&b.1));
+        let (sources, incomplete) = discover_usage_sources(home);
+        let actual: Vec<_> = sources
+            .into_iter()
+            .map(|source| {
+                (
+                    source.path.into_os_string(),
+                    source.source_id,
+                    source.vendor,
+                    source.session_id,
+                )
+            })
+            .collect();
+        assert_eq!((actual, incomplete), (expected, expected_incomplete));
+    }
+
+    #[test]
+    fn usage_discovery_canonical_tuples() {
+        use UsageVendor::{Antigravity, Claude, Codex, Grok, Muse};
+        use std::path::Path;
+
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let antigravity = ".gemini/antigravity-cli/brain";
+        let claude = ".claude/projects";
+        let codex = ".codex/sessions";
+        let grok = ".grok/sessions";
+        let muse = ".local/share/muse/sessions";
+
+        let accepted = [
+            (
+                antigravity,
+                "child/.system_generated/logs/transcript.jsonl",
+                Antigravity,
+                "child",
+            ),
+            (
+                antigravity,
+                " café/other/nested/transcript.jsonl",
+                Antigravity,
+                " café",
+            ),
+            (
+                antigravity,
+                "transcript.jsonl",
+                Antigravity,
+                "transcript.jsonl",
+            ),
+            (claude, "p/ not-a-uuid .jsonl", Claude, " not-a-uuid "),
+            (
+                claude,
+                "p/s/subagents/agent-example.jsonl",
+                Claude,
+                "agent-example",
+            ),
+            (
+                claude,
+                "p/s/workflows/w/agent-example.jsonl",
+                Claude,
+                "agent-example",
+            ),
+            (claude, "p/.jsonl", Claude, ".jsonl"),
+            (
+                codex,
+                "2026/12/03/rollout-extra-ABCDEF01-2345-4678-8ABC-DEF012345678.jsonl",
+                Codex,
+                "abcdef01-2345-4678-8abc-def012345678",
+            ),
+            (grok, "chat_history.jsonl", Grok, "chat_history"),
+            (grok, " direct .jsonl", Grok, " direct "),
+            (
+                grok,
+                "legacy/a/b/ nested/chat_history.jsonl",
+                Grok,
+                " nested",
+            ),
+            (muse, "session.jsonl", Muse, "sessions"),
+            (
+                muse,
+                "a/.hidden/subagent phrase/session.jsonl",
+                Muse,
+                "subagent phrase",
+            ),
+            (
+                muse,
+                "a/b/c/d/e/f/ depth-eight/session.jsonl",
+                Muse,
+                " depth-eight",
+            ),
+        ];
+        let rejected = [
+            (
+                antigravity,
+                "child/.system_generated/logs/transcript_full.jsonl",
+            ),
+            (
+                antigravity,
+                "full-only/.system_generated/logs/transcript_full.jsonl",
+            ),
+            (antigravity, "child/Transcript.jsonl"),
+            (claude, "journal.jsonl"),
+            (claude, "p/journal.jsonl"),
+            (claude, "p/s/workflows/w/journal.jsonl"),
+            (claude, "p/s/workflows/w/skip.JSONL"),
+            (".claude/archive", "p/old.jsonl"),
+            (codex, "rollout-invalid.jsonl"),
+            (codex, "rollout-ABCDEF01-2345-4678-8ABC-DEF012345678.txt"),
+            (codex, "other-ABCDEF01-2345-4678-8ABC-DEF012345678.jsonl"),
+            (codex, "rollout-é12345678901234567890123456789012345.jsonl"),
+            (grok, "flat.json"),
+            (grok, "summary-only/summary.json"),
+            (grok, "not-a-history/flat.jsonl"),
+            (muse, "flat.jsonl"),
+            (muse, "a/b/c/d/e/f/g/depth-nine/session.jsonl"),
+            ("xdg/muse/sessions", "other/session.jsonl"),
+        ];
+
+        assert_usage_discovery(home, vec![], false);
+        for (root, relative) in rejected {
+            write_usage_fixture(&usage_fixture_path(home, root, Path::new(relative)), "");
+        }
+        let expected = accepted
+            .into_iter()
+            .map(|(root, relative, vendor, id)| {
+                let path = usage_fixture_path(home, root, Path::new(relative));
+                let contents = if vendor == Codex {
+                    r#"{"type":"session_meta","payload":{"id":"11111111-1111-4111-8111-111111111111","source":{"subagent":"fixture"}}}"#
+                } else {
+                    ""
+                };
+                write_usage_fixture(&path, contents);
+                (path, vendor, id)
+            })
+            .collect();
+        assert_usage_discovery(home, expected, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_discovery_lexical_paths_and_root_error() {
+        use std::ffi::OsStr;
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let target = home.join("actual-projects");
+        let claude = home.join(".claude/projects");
+        let broken = home.join(".codex/sessions");
+        let muse = home.join(".local/share/muse/sessions");
+        let antigravity = home.join(".gemini/antigravity-cli/brain");
+        let grok = home.join(".grok/sessions");
+        let non_utf8 = OsStr::from_bytes(b"raw-\xff");
+
+        write_usage_fixture(&target.join(non_utf8).join("real.jsonl"), "");
+        write_usage_fixture(&target.join(OsStr::from_bytes(b"raw-\xff.jsonl")), "");
+        std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        symlink(&target, &claude).unwrap();
+        symlink(
+            target.join(non_utf8).join("real.jsonl"),
+            target.join("file-link.jsonl"),
+        )
+        .unwrap();
+        symlink(target.join(non_utf8), target.join("dir-link")).unwrap();
+        symlink(target.join("missing"), target.join("dangling.jsonl")).unwrap();
+
+        write_usage_fixture(&antigravity.join(non_utf8).join("transcript.jsonl"), "");
+        write_usage_fixture(&muse.join(non_utf8).join("session.jsonl"), "");
+        write_usage_fixture(&muse.join(non_utf8).join("valid/session.jsonl"), "");
+        std::fs::create_dir_all(grok.parent().unwrap()).unwrap();
+        symlink(home.join("missing"), grok).unwrap();
+
+        let expected = vec![
+            (
+                claude.join(non_utf8).join("real.jsonl"),
+                UsageVendor::Claude,
+                "real",
+            ),
+            (
+                muse.join(non_utf8).join("valid/session.jsonl"),
+                UsageVendor::Muse,
+                "valid",
+            ),
+        ];
+        assert_usage_discovery(home, expected.clone(), false);
+
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        symlink("sessions", &broken).unwrap();
+        assert_usage_discovery(home, expected, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_discovery_entry_cap_is_per_root_and_counts_rejected_entries() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let antigravity = home.join(".gemini/antigravity-cli/brain");
+        let claude = home.join(".claude/projects/after-cap.jsonl");
+        write_usage_fixture(&claude, "");
+        std::fs::create_dir_all(&antigravity).unwrap();
+        // The root itself takes one entry. Descendant links take budget even when skipped.
+        for index in 1..100_000 {
+            symlink("missing", antigravity.join(index.to_string())).unwrap();
+        }
+        let expected = vec![(claude, UsageVendor::Claude, "after-cap")];
+        assert_usage_discovery(home, expected.clone(), false);
+
+        symlink("missing", antigravity.join("one-over")).unwrap();
+        assert_usage_discovery(home, expected, true);
+    }
+
     #[test]
     fn enumerates_canonical_transcript_and_retained_vendor_files() {
         let root = tempfile::tempdir().unwrap();

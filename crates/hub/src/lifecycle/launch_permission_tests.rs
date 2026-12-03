@@ -19,11 +19,12 @@ struct Registries;
 
 impl Registries {
     fn install(host_tier: bool) -> Self {
-        crate::vendors_api::TEST_CATALOG_REGISTRY
-            .with(|slot| *slot.borrow_mut() = Some(fl_vendor_adapters::default_catalog_registry()));
+        crate::vendors_api::TEST_CATALOG_REGISTRY.with(|slot| {
+            *slot.borrow_mut() = Some(fl_vendor_adapter_compat::default_catalog_registry())
+        });
         TEST_HOST_ADAPTER_REGISTRY.with(|slot| {
             *slot.borrow_mut() =
-                host_tier.then(fl_vendor_adapters::default_vendor_host_adapter_registry)
+                host_tier.then(fl_vendor_adapter_compat::default_vendor_host_adapter_registry)
         });
         Self
     }
@@ -70,6 +71,187 @@ fn req(persona: &str, vendor: &str) -> SpinUpRequest {
         role: "assistant".into(),
         vendor: vendor.into(),
         ..SpinUpRequest::default()
+    }
+}
+
+#[test]
+fn implicit_native_spin_up_binds_occupied_and_unavailable_inventory() {
+    use fl_wire::vendor_adapter::{
+        Adapter, HostVendorAdapterRegistry, Launch, Screen, TerminalLaunch, VendorLaunchOptions,
+    };
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct ImplicitTerminal;
+
+    impl Adapter for ImplicitTerminal {
+        fn vendor_id(&self) -> &'static str {
+            "antigravity"
+        }
+    }
+
+    impl Launch for ImplicitTerminal {
+        fn default_binary(&self) -> &str {
+            "agy"
+        }
+    }
+
+    impl Screen for ImplicitTerminal {}
+
+    impl TerminalLaunch for ImplicitTerminal {
+        fn binary_env_var(&self) -> Option<&str> {
+            None
+        }
+
+        fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
+            requested.map(str::to_owned)
+        }
+
+        fn supports_remote_control(&self) -> bool {
+            false
+        }
+
+        fn remote_control_args(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn build_launch_spec(
+            &self,
+            binary: String,
+            _model: Option<&str>,
+            _thinking_level: Option<&str>,
+            _prompt: &str,
+            _permission_args: Vec<String>,
+            _remote_control: bool,
+        ) -> LaunchSpec {
+            LaunchSpec {
+                argv: vec![binary],
+                env: Vec::new(),
+            }
+        }
+    }
+
+    struct ResetRegistry;
+    impl Drop for ResetRegistry {
+        fn drop(&mut self) {
+            TEST_WIRE_ADAPTER_REGISTRY.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    #[derive(Debug)]
+    struct InventoryChangingRuntime {
+        fake: FakeRuntime,
+        inventory: Cell<Result<NativeSpawnAdmission, &'static str>>,
+        preflight_reads: Cell<u32>,
+    }
+
+    impl SessionRuntime for InventoryChangingRuntime {
+        fn preflight_implicit_spawn(
+            &self,
+            target: &str,
+        ) -> Result<NativeSpawnAdmission, LifecycleError> {
+            assert_eq!(target, "Ada:antigravity");
+            self.preflight_reads.set(self.preflight_reads.get() + 1);
+            self.inventory
+                .replace(Ok(NativeSpawnAdmission::NativeVacant))
+                .map_err(|message| LifecycleError::Conflict(message.into()))
+        }
+
+        fn spawn(
+            &self,
+            session: &str,
+            window: &str,
+            cwd: Option<&str>,
+            launch: Option<&LaunchSpec>,
+            hosted_id: &str,
+        ) -> bool {
+            assert_eq!(self.inventory.get(), Ok(NativeSpawnAdmission::NativeVacant));
+            self.fake.spawn(session, window, cwd, launch, hosted_id)
+        }
+
+        fn kill(&self, unit: &str, hosted_id: &str) -> bool {
+            self.fake.kill(unit, hosted_id)
+        }
+
+        fn exists(&self, unit: &str) -> bool {
+            self.fake.exists(unit)
+        }
+
+        fn owns(&self, unit: &str, hosted_id: &str) -> bool {
+            self.fake.owns(unit, hosted_id)
+        }
+    }
+
+    let _tmux = crate::TMUX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let home = TempDir::new().unwrap();
+    let _registry = ResetRegistry;
+    let terminal: Arc<dyn TerminalLaunch> = Arc::new(ImplicitTerminal);
+    let embedded = HostVendorAdapterRegistry::with_terminal_adapters([Arc::clone(&terminal)]);
+    let managed = HostVendorAdapterRegistry::with_path_admitted_terminal_adapters([terminal]);
+    for (registry, expected_admission) in [(&embedded, false), (&managed, true)] {
+        let (spec, admit_path) = registry
+            .lookup("antigravity")
+            .unwrap()
+            .build_launch_spec_with_binary_origin(
+                "ada",
+                None,
+                None,
+                "",
+                None,
+                VendorLaunchOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(spec.argv, ["agy"]);
+        assert_eq!(admit_path, expected_admission);
+    }
+    TEST_WIRE_ADAPTER_REGISTRY.with(|slot| *slot.borrow_mut() = Some(managed));
+    for first_read in [
+        Ok(NativeSpawnAdmission::NativeOccupied),
+        Ok(NativeSpawnAdmission::LegacyTmux),
+        Err("native Host inventory unavailable; retry Spin Up"),
+    ] {
+        let store = MemStore::default();
+        let runtime = InventoryChangingRuntime {
+            fake: FakeRuntime::default(),
+            inventory: Cell::new(first_read),
+            preflight_reads: Cell::new(0),
+        };
+        let env = LifecycleEnv {
+            runtime: &runtime,
+            ..runtime.fake.env(home.path())
+        };
+        let result = spin_up(
+            &store,
+            &env,
+            &req("ada", "antigravity"),
+            "owner",
+            Caller::Owner,
+        );
+        let agent = store.agent_by_name("ada").unwrap();
+        let record = find_hosted_session(&store, &["antigravity:ada"]).unwrap();
+        match first_read {
+            Ok(_) => {
+                assert!(!result.unwrap().runtime_spawned);
+                assert!(agent.is_some());
+                assert!(!record.unwrap().runtime_spawned);
+            }
+            Err(message) => {
+                let error = result.unwrap_err();
+                assert_eq!(error.status(), 409);
+                assert_eq!(error.to_string(), message);
+                assert!(agent.is_none());
+                assert!(record.is_none());
+            }
+        }
+        assert_eq!(runtime.preflight_reads.get(), 1);
+        assert_eq!(
+            runtime.inventory.get(),
+            Ok(NativeSpawnAdmission::NativeVacant)
+        );
+        assert!(runtime.fake.launches.borrow().is_empty());
     }
 }
 
@@ -195,7 +377,7 @@ fn catalog_presets(vendor: &str) -> Vec<PermissionPreset> {
 
 /// The ids of the catalog vendors that can launch (a host or CLI adapter is registered).
 fn launchable_catalog_vendors(env: &LifecycleEnv<'_>) -> Vec<String> {
-    fl_vendor_adapters::default_catalog_registry()
+    fl_vendor_adapter_compat::default_catalog_registry()
         .iter()
         .map(|adapter| adapter.vendor_id().to_string())
         .filter(|id| env.vendor_adapter(id).is_some() || env.host_vendor_adapter(id).is_some())

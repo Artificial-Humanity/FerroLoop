@@ -8,10 +8,12 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use fl_core::arch::{
     ArchComponent, ArchComponentKind, ArchEdge, ArchitectureModel, DEFAULT_ARCH_MANIFEST_PATH,
-    check_architecture_conformance, export_likec4_dsl, validate_architecture_model,
+    export_likec4_dsl, validate_architecture_model,
 };
 use fl_core::state::validate_slug;
-use fl_hub::discovery::{arch_scan_walk, scan_workspace_for_arch};
+use fl_hub::discovery::{
+    arch_scan_walk, scan_cargo_architecture_conformance, scan_workspace_for_arch,
+};
 use serde_json::json;
 
 use crate::cmd::agent::write_atomic_non_symlink;
@@ -377,14 +379,7 @@ fn cmd_show(cwd: &Path, path_opt: Option<&Path>, json_out: bool) -> Result<i32, 
 
 fn cmd_check(cwd: &Path, path_opt: Option<&Path>, json_out: bool) -> Result<i32, (i32, String)> {
     let (_manifest_path, model) = load_architecture_manifest(cwd, path_opt)?;
-    let scan = scan_workspace_for_arch(cwd).map_err(|e| (2, e))?;
-    let report = check_architecture_conformance(
-        &model,
-        &scan.package_deps,
-        &scan.source_refs,
-        &scan.repo_files,
-    )
-    .map_err(|e| (2, format!("architecture conformance check failed: {e}")))?;
+    let report = scan_cargo_architecture_conformance(cwd, &model).map_err(|e| (2, e))?;
 
     if json_out {
         println!(

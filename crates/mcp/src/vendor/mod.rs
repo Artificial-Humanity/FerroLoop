@@ -11,6 +11,8 @@ mod custom;
 mod grok;
 mod json;
 mod muse;
+mod native;
+mod toml_file;
 
 pub use antigravity::Antigravity;
 pub use claude::Claude;
@@ -22,10 +24,22 @@ pub use custom::{
     register_target, target_file_key,
 };
 pub(crate) use custom::{custom_name, custom_names, custom_vendor};
+pub use ferrohost_antigravity_mcp_target::DEFAULT_HOME_MCP_PATH as ANTIGRAVITY_DEFAULT_HOME_MCP_PATH;
+pub use ferrohost_claude_mcp_target::DEFAULT_HOME_MCP_PATH as CLAUDE_DEFAULT_HOME_MCP_PATH;
+pub use ferrohost_codex_config_syntax::{
+    HOME_ENV as CODEX_HOME_ENV, config_path as codex_config_path,
+    default_home_config_path as codex_default_home_config_path,
+};
+pub use ferrohost_muse_mcp_target::DEFAULT_HOME_MCP_PATH as MUSE_DEFAULT_HOME_MCP_PATH;
 pub use grok::Grok;
 pub use muse::Muse;
+pub use native::{
+    install_antigravity_mcp_adapter, install_claude_mcp_adapter, install_codex_mcp_adapter,
+    install_grok_mcp_adapter, install_muse_mcp_adapter,
+};
 
 use crate::catalog::{EnvValue, HeaderValue, Server, VendorName};
+use ferrohost_contracts::{McpConfig, McpConfigValue, McpProjectLayout, McpProjectTarget};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -62,6 +76,23 @@ pub fn vendor(name: VendorName) -> &'static dyn Vendor {
         VendorName::Muse => &Muse,
         VendorName::Grok => &Grok,
     }
+}
+
+fn open_project(
+    target: McpProjectTarget,
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<VendorFile, FileRefusal> {
+    let kind = match target.layout {
+        McpProjectLayout::Json {
+            servers_key,
+            default_top,
+        } => Kind::Json(json::open_with(path, bytes, servers_key, default_top)?),
+        McpProjectLayout::Toml { servers_key } => {
+            Kind::Toml(toml_file::open(path, bytes, servers_key)?)
+        }
+    };
+    Ok(VendorFile { kind })
 }
 
 /// An entry as fl writes it. Its bytes are the entry's own bytes in the file
@@ -127,7 +158,7 @@ pub struct VendorFile {
 #[derive(Debug, Clone)]
 enum Kind {
     Json(json::JsonFile),
-    Toml(codex::TomlFile),
+    Toml(toml_file::TomlFile),
 }
 
 impl VendorFile {
@@ -186,6 +217,31 @@ enum Field {
 /// The fields of one entry, in the order the vendor writes them.
 #[derive(Default)]
 struct Fields(Vec<(&'static str, Field)>);
+
+impl From<McpConfig<'_>> for Fields {
+    fn from(config: McpConfig<'_>) -> Self {
+        Self(
+            config
+                .into_iter()
+                .map(|(key, value)| {
+                    let field = match value {
+                        McpConfigValue::Text(value) => Field::Text(value.to_owned()),
+                        McpConfigValue::List(values) => {
+                            Field::List(values.into_iter().map(str::to_owned).collect())
+                        }
+                        McpConfigValue::Map(values) => Field::Map(
+                            values
+                                .into_iter()
+                                .map(|(key, value)| (key.to_owned(), value.into_owned()))
+                                .collect(),
+                        ),
+                    };
+                    (key, field)
+                })
+                .collect(),
+        )
+    }
+}
 
 impl Fields {
     fn text(&mut self, key: &'static str, value: &str) {
@@ -465,7 +521,9 @@ mod tests {
             include_str!("codex.rs"),
             include_str!("antigravity.rs"),
             include_str!("muse.rs"),
+            include_str!("native.rs"),
             include_str!("grok.rs"),
+            include_str!("toml_file.rs"),
         ] {
             for read in ["env::var", "var_os"] {
                 assert!(

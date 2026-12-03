@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use ferrohost_antigravity_route_evidence::brain_root as antigravity_brain_root;
 
 use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RoleError, RoleRecord};
 use fl_core::arch::{
@@ -3726,7 +3727,7 @@ fn allowed_artifact_roots(state: &HubState) -> Vec<PathBuf> {
     }
 
     if let Some(home) = hub_home_dir(state) {
-        candidates.push(home.join(".gemini/antigravity-cli/brain"));
+        candidates.push(antigravity_brain_root(&home));
         candidates.push(home.join(".local/share/fl/attachments"));
         if state.config.home_override.is_none() {
             candidates.push(home.join("Projects/Artificial-Humanity"));
@@ -3972,9 +3973,7 @@ fn discover_session_artifact_candidates_from_snapshot(
             {
                 continue;
             }
-            let brain_dir = home
-                .join(".gemini/antigravity-cli/brain")
-                .join(candidate_id);
+            let brain_dir = antigravity_brain_root(&home).join(candidate_id);
             if brain_dir.is_dir()
                 && let Ok(entries) = fs::read_dir(&brain_dir)
             {
@@ -12593,6 +12592,13 @@ mod tests {
         assert_eq!(svg_resp.status, 200);
         let svg_body: Value = serde_json::from_slice(&svg_resp.body).unwrap();
         assert_eq!(svg_body["kind"], "svg");
+
+        let list = authed_get("/api/v1/artifacts/list?session_id=conv-1");
+        assert_eq!(list.status, 200);
+        let list_body: Value = serde_json::from_slice(&list.body).unwrap();
+        let artifacts = list_body["artifacts"].as_array().unwrap();
+        let brain_path = fs::canonicalize(&brain_svg).unwrap().display().to_string();
+        assert!(artifacts.iter().any(|item| item["path"] == brain_path));
 
         // 4. Reject sensitive paths (.git, secrets, .env, .fl/gate/vault.enc, gate-audit.jsonl, .redb) and outside files with 403.
         for forbidden in [

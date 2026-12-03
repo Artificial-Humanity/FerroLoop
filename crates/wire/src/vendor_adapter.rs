@@ -12,15 +12,39 @@ pub use fl_core::vendor_adapter::{
 
 // The launch and screen data types live in `ferrohost-contracts`. These re-exports keep the old
 // paths.
+pub use ferrohost_antigravity_model_evidence::{agy_cli_model_id, split_agy_thinking_suffix};
+pub use ferrohost_claude_terminal::{
+    CLAUDE_AUTO_MODE_PROMPT, CLAUDE_AUTO_MODE_RULE, normalize_plain_model,
+    plain_terminal_effort as plain_thinking_level, split_window_tag,
+};
+pub use ferrohost_contracts::argv::{
+    is_plain_model_id, positional_prompt_argument as muse_prompt_argument,
+};
 pub use ferrohost_contracts::{LaunchSpec, StartupPromptRule, VendorLaunchOptions};
+pub use ferrohost_grok_terminal::GROK_DIRECTORY_TRUST_PROMPT;
+pub use ferrohost_lemonade_terminal::{
+    DEFAULT_HOST as LEMONADE_DEFAULT_HOST, DEFAULT_PORT as LEMONADE_DEFAULT_PORT,
+    HOST_VARS as LEMONADE_HOST_VARS, LEMONADE_DEFAULT_CLI_MODEL, PORT_VARS as LEMONADE_PORT_VARS,
+};
+pub use ferrohost_muse_terminal::{
+    MUSE_CATALOG_MODELS, MUSE_DEFAULT_MODEL, TIER_ORDER as MUSE_REASONING_EFFORTS,
+    normalize_muse_model, normalize_muse_reasoning_effort,
+};
+pub use ferrohost_ollama_terminal::OLLAMA_DEFAULT_CLI_MODEL;
 // The contracts the CLI tier implements. Re-exported so FerroLoop callers can name them here.
-pub use ferrohost_contracts::{Adapter, Launch, Screen, Session};
+pub use ferrohost_contracts::{Adapter, Launch, Screen, Session, TerminalLaunch};
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
+use ferrohost_claude_terminal::{ClaudeTerminalAdapter, ClaudeTerminalLaunch, build_terminal_args};
+use ferrohost_codex_terminal::CodexTerminalAdapter;
+use ferrohost_grok_terminal::GrokTerminalAdapter;
+use ferrohost_lemonade_terminal::LemonadeTerminalAdapter;
+use ferrohost_muse_terminal::MuseTerminalAdapter;
+use ferrohost_ollama_terminal::OllamaTerminalAdapter;
 use fl_core::VendorAdapterError;
 use fl_core::permissions::{
     AutoApproval, Effect, EvidenceClass, LaunchPermission, Origin, Posture, ReceiptClass,
@@ -248,6 +272,21 @@ pub trait VendorCliAdapter: Launch + Session + Screen {
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String>;
 
+    /// Report whether an opted-in launch uses an implicit default that needs native PATH
+    /// admission. Other launches keep argv as supplied.
+    fn build_launch_spec_with_binary_origin(
+        &self,
+        persona: &str,
+        model: Option<&str>,
+        thinking_level: Option<&str>,
+        prompt: &str,
+        home: Option<&Path>,
+        options: VendorLaunchOptions,
+    ) -> Result<(LaunchSpec, bool), String> {
+        self.build_launch_spec_with_options(persona, model, thinking_level, prompt, home, options)
+            .map(|spec| (spec, false))
+    }
+
     /// Build the full `LaunchSpec` (`env` + `argv`) with an optional explicit `vendor_session_id`
     /// and [`VendorLaunchOptions`].
     #[allow(clippy::too_many_arguments)]
@@ -315,193 +354,14 @@ pub trait VendorCliAdapter: Launch + Session + Screen {
     }
 }
 
-/// The Muse model used when none is requested (or the request is unusable).
-pub const MUSE_DEFAULT_MODEL: &str = "muse-wonder-full-1.0";
-
-/// The Muse catalog model ids the CLI accepts for `--model`, default first.
-pub const MUSE_CATALOG_MODELS: [&str; 3] =
-    [MUSE_DEFAULT_MODEL, "muse-wonder-1.0", "muse-spark-1.3"];
-
-/// The Muse reasoning effort tiers the CLI accepts for `--reasoning-effort`.
-pub const MUSE_REASONING_EFFORTS: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
-
-/// Canonical lowercase Muse `--reasoning-effort` tier for `level`, or `None` when unsupported.
-pub fn normalize_muse_reasoning_effort(level: Option<&str>) -> Option<&'static str> {
-    let lower = level?.trim().to_ascii_lowercase();
-    MUSE_REASONING_EFFORTS
-        .iter()
-        .copied()
-        .find(|tier| *tier == lower)
-}
-
-/// Unversioned names the CLI rejects ("model ... does not exist"), with the catalog id each means.
-const MUSE_MODEL_ALIASES: [(&str, &str); 3] = [
-    ("muse-wonder-full", MUSE_DEFAULT_MODEL),
-    ("muse-wonder", "muse-wonder-1.0"),
-    ("muse-spark", "muse-spark-1.3"),
-];
-
-/// Default model used when launching `lemonade chat` without an explicit model.
-pub const LEMONADE_DEFAULT_CLI_MODEL: &str = "Gemma-4-26B-A4B-it-GGUF";
-
-/// The settings `LemonadeCliAdapter` reads for `lemonade --host`, in order; a blank one is
-/// skipped. The `local` catalog in `fl-vendor-adapters` keeps a copy (checked in `fl-cli`).
-pub const LEMONADE_HOST_VARS: [&str; 2] = ["FL_LEMONADE_HOST", "LEMONADE_HOST"];
-
-/// The settings `LemonadeCliAdapter` reads for `lemonade --port`, in order; a blank one is
-/// skipped.
-pub const LEMONADE_PORT_VARS: [&str; 2] = ["FL_LEMONADE_PORT", "LEMONADE_PORT"];
-
-/// The `lemonade --host` value when no host setting is set.
-pub const LEMONADE_DEFAULT_HOST: &str = "127.0.0.1";
-
-/// The `lemonade --port` value when no port setting is set.
-pub const LEMONADE_DEFAULT_PORT: u16 = 13305;
-
-/// Default model used when launching `ollama run` without an explicit model.
-pub const OLLAMA_DEFAULT_CLI_MODEL: &str = "llama3.2";
-
-/// The text Grok Build 1.0.70 prints when `--yolo` is not enough for a new directory.
-pub const GROK_DIRECTORY_TRUST_PROMPT: &str = "Do you trust the contents of this directory";
-
 /// The text Antigravity CLI prints when launching in an untrusted workspace directory.
 pub const AGY_PROJECT_TRUST_PROMPT: &str = "Do you trust the contents of this project?";
-
-/// The modal Claude Code prints on first launch when auto mode asks for environment setup.
-pub const CLAUDE_AUTO_MODE_PROMPT: &str = "Teach auto mode about your environment";
-
-// The Claude and Grok rules are dead data: `apply_startup_prompt_rules` in fl-hub handles these
-// two vendors with its own code before it reads `Screen::startup_prompt_rules`. They stay
-// unchanged in phase 1; phase 4 of the FerroHost migration (#635) removes the duplicate.
-static CLAUDE_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
-    match_text: CLAUDE_AUTO_MODE_PROMPT,
-    response_keys: "Escape",
-    warn_on_miss: false,
-}];
-
-static GROK_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
-    match_text: GROK_DIRECTORY_TRUST_PROMPT,
-    response_keys: "y",
-    warn_on_miss: true,
-}];
 
 static AGY_STARTUP_RULES: [StartupPromptRule; 1] = [StartupPromptRule {
     match_text: AGY_PROJECT_TRUST_PROMPT,
     response_keys: "Enter",
     warn_on_miss: false,
 }];
-
-/// The model id to hand to `muse --model` for a requested `model`.
-pub fn normalize_muse_model(requested: Option<&str>) -> String {
-    let trimmed = requested.map_or("", str::trim);
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(id) = MUSE_CATALOG_MODELS.iter().find(|id| **id == lower) {
-        return (*id).to_string();
-    }
-    if let Some((_, id)) = MUSE_MODEL_ALIASES.iter().find(|(alias, _)| *alias == lower) {
-        return (*id).to_string();
-    }
-    let plain = trimmed.len() <= 64
-        && trimmed
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if plain {
-        trimmed.to_string()
-    } else {
-        MUSE_DEFAULT_MODEL.to_string()
-    }
-}
-
-/// Split a trailing context-window tag (`[1m]`, `[200k]`: one to four digits, then lower-case
-/// `k` or `m`) off a model id. `None` for an id with no such tag.
-pub fn split_window_tag(id: &str) -> Option<(&str, &str)> {
-    let open = id.rfind('[')?;
-    let (base, tag) = id.split_at(open);
-    let inner = tag.strip_prefix('[')?.strip_suffix(']')?;
-    let bytes = inner.as_bytes();
-    let (&unit, digits) = bytes.split_last()?;
-    let valid = matches!(unit, b'k' | b'm')
-        && (1..=4).contains(&digits.len())
-        && digits.iter().all(u8::is_ascii_digit);
-    valid.then_some((base, tag))
-}
-
-/// `true` for `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
-pub fn is_plain_model_id(id: &str) -> bool {
-    id.len() <= 64
-        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// A plain model id cannot be interpreted as a command-line option. It may end in ONE
-/// context-window tag (`opus[1m]`, `sonnet[1m]`: [`split_window_tag`]); no other bracket is
-/// accepted.
-pub fn normalize_plain_model(requested: Option<&str>) -> Option<String> {
-    let id = requested?.trim();
-    let base = split_window_tag(id).map_or(id, |(base, _)| base);
-    is_plain_model_id(base).then(|| id.to_string())
-}
-
-/// Split a trailing `-low`, `-medium` or `-high` off a model id. An id with no such suffix
-/// is returned whole with no thinking level.
-pub fn split_agy_thinking_suffix(model_id: &str) -> (String, Option<String>) {
-    for level in ["low", "medium", "high"] {
-        if let Some(base) = model_id.strip_suffix(&format!("-{level}"))
-            && !base.is_empty()
-        {
-            return (base.to_string(), Some(level.to_string()));
-        }
-    }
-    (model_id.to_string(), None)
-}
-
-/// The `agy --model` id for `model`.
-pub fn agy_cli_model_id(model: &str, thinking_level: Option<&str>) -> String {
-    let model = model.trim().to_ascii_lowercase();
-    if model.is_empty() {
-        return String::new();
-    }
-    let (base, existing) = split_agy_thinking_suffix(&model);
-    let base = match base.as_str() {
-        "argon" | "argon-4" | "argon-4.0" | "gemini-4.0-argon" => "gemini-4-argon",
-        other => other,
-    };
-    if base == "gpt-oss-120b" {
-        return format!("{base}-medium");
-    }
-    let explicit = thinking_level
-        .map(|level| level.trim().to_ascii_lowercase())
-        .filter(|level| matches!(level.as_str(), "low" | "medium" | "high"));
-    let effort = explicit
-        .or(existing)
-        .unwrap_or_else(|| "medium".to_string());
-    format!("{base}-{effort}")
-}
-
-/// `level` trimmed, when it is a plain token ([`is_plain_model_id`]) that is safe as one argv
-/// element or one config value. Empty and non-plain values (quotes, spaces, `;`, newlines) are
-/// dropped, never escaped.
-pub fn plain_thinking_level(level: Option<&str>) -> Option<&str> {
-    level.map(str::trim).filter(|l| is_plain_model_id(l))
-}
-
-/// The prompt as a positional CLI argument. A prompt starting with `-` is given a neutral
-/// leading word so it cannot be read as a flag.
-pub fn muse_prompt_argument(prompt: &str) -> String {
-    if prompt.starts_with('-') {
-        format!("Prompt: {prompt}")
-    } else {
-        prompt.to_string()
-    }
-}
 
 /// `AGENT_PERSONA` (omitted for `codex`, which shares one `codex app-server` daemon across
 /// sessions), `MUSE_NO_AUTO_UPDATE=1` for `muse` (so the `~/.local/bin/muse` launcher never forks
@@ -568,51 +428,27 @@ pub fn resolve_vendor_bin(
     home: Option<&Path>,
     bin_name: &str,
 ) -> String {
+    configured_vendor_bin(configured, home, bin_name).unwrap_or_else(|| bin_name.to_owned())
+}
+
+fn configured_vendor_bin(
+    configured: Option<OsString>,
+    home: Option<&Path>,
+    bin_name: &str,
+) -> Option<String> {
     if let Some(bin) = configured.filter(|b| !b.is_empty()) {
-        return bin.to_string_lossy().into_owned();
+        return Some(bin.to_string_lossy().into_owned());
     }
     home.map(|h| h.join(".local").join("bin").join(bin_name))
         .filter(|p| p.is_file())
-        .map_or_else(
-            || bin_name.to_string(),
-            |p| p.to_string_lossy().into_owned(),
-        )
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 // ---------------------------------------------------------------------------
 // 7 Built-in Vendor CLI Adapters
 // ---------------------------------------------------------------------------
 
-fn claude_display_name_for_persona(persona: &str) -> Option<String> {
-    let trimmed = persona.trim();
-    if trimmed.is_empty() || !is_plain_model_id(trimmed) {
-        return None;
-    }
-    let mut chars = trimmed.chars();
-    let first = chars.next()?;
-    let mut out = String::with_capacity(trimmed.len());
-    out.push(first.to_ascii_uppercase());
-    out.push_str(chars.as_str());
-    Some(out)
-}
-
-fn normalize_claude_resume_effort(level: Option<&str>) -> Result<Option<String>, String> {
-    let Some(raw) = level.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if raw.len() > 32 || !is_plain_model_id(raw) {
-        return Err(format!(
-            "thinking_effort `{raw}` is not a valid plain token"
-        ));
-    }
-    let lower = raw.to_ascii_lowercase();
-    if ["low", "medium", "high", "xhigh", "max"].contains(&lower.as_str()) {
-        Ok(Some(lower))
-    } else {
-        Ok(Some(raw.to_string()))
-    }
-}
-
+/// Claude's native terminal capability with Wire-owned registration and session operations.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClaudeCliAdapter;
 
@@ -677,19 +513,17 @@ impl ClaudeRegistrationBinding {
 
 impl Adapter for ClaudeCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "claude"
+        ClaudeTerminalAdapter.vendor_id()
     }
 }
 
 impl Launch for ClaudeCliAdapter {
     fn default_binary(&self) -> &str {
-        "claude"
+        ClaudeTerminalAdapter.default_binary()
     }
 
-    /// Any plain token is passed through (`--effort` / reasoning effort); it applies with or
-    /// without `--model`.
-    fn check_thinking_level(&self, _model: Option<&str>, _level: &str) -> Result<(), String> {
-        Ok(())
+    fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {
+        ClaudeTerminalAdapter.check_thinking_level(model, level)
     }
 }
 
@@ -720,19 +554,19 @@ impl VendorCliAdapter for ClaudeCliAdapter {
     }
 
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_CLAUDE_BIN")
+        ClaudeTerminalAdapter.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        normalize_plain_model(requested)
+        ClaudeTerminalAdapter.normalize_model(requested)
     }
 
     fn supports_remote_control(&self) -> bool {
-        true
+        ClaudeTerminalAdapter.supports_remote_control()
     }
 
     fn remote_control_args(&self, _persona: &str) -> Vec<String> {
-        vec!["--remote-control".to_string()]
+        ClaudeTerminalAdapter.remote_control_args()
     }
 
     fn build_launch_spec_with_options(
@@ -765,32 +599,19 @@ impl VendorCliAdapter for ClaudeCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        // Place `--remote-control` before `--permission-mode <mode>` so `--remote-control [name]`
-        // (which accepts an optional name in Commander.js) is always followed by a `--` flag
-        // and never consumes the trailing positional `<prompt>` when `model` and
-        // `thinking_level` are both `None`.
-        let perms = self.launch_permission_args(&options)?;
+        let permissions = self.launch_permission_args(&options)?;
         let mut argv = vec![self.resolve_binary(home)];
-        if options.remote_control {
-            argv.extend(self.remote_control_args(persona));
-        }
-        argv.extend(perms);
-        if let Some(raw_sid) = vendor_session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let sid =
-                fl_core::vendor_adapter::validate_claude_session_id(raw_sid, "prepare_launch")
-                    .map_err(|e| e.to_string())?;
-            argv.extend(["--session-id".to_string(), sid.to_string()]);
-            if let Some(display_name) = claude_display_name_for_persona(persona) {
-                argv.extend(["--name".to_string(), display_name]);
-            }
-        }
-        if let Some(m) = self.normalize_model(model) {
-            argv.extend(["--model".to_string(), m]);
-        }
-        if let Some(level) = plain_thinking_level(thinking_level) {
-            argv.extend(["--effort".to_string(), level.to_string()]);
-        }
-        argv.push(muse_prompt_argument(prompt));
+        argv.extend(build_terminal_args(
+            options.remote_control,
+            &permissions,
+            model,
+            thinking_level,
+            ClaudeTerminalLaunch::New {
+                session_id: vendor_session_id,
+                persona,
+                prompt,
+            },
+        )?);
         Ok(LaunchSpec {
             env: launch_env_for_vendor(self.vendor_id(), persona, home),
             argv,
@@ -806,38 +627,19 @@ impl VendorCliAdapter for ClaudeCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let session_id = fl_core::vendor_adapter::validate_claude_session_id(
-            vendor_session_id,
-            "prepare_resume",
-        )
-        .map_err(|e| e.to_string())?;
-        let normalized_model = match model.map(str::trim).filter(|s| !s.is_empty()) {
-            None => None,
-            Some(raw) => Some(normalize_plain_model(Some(raw)).ok_or_else(|| {
-                format!(
-                    "model `{raw}` is not a valid plain Claude model ID \
-                     (expected plain model ID with optional [1m] or [200k] window tag)"
-                )
-            })?),
-        };
-        let normalized_effort = normalize_claude_resume_effort(thinking_level)?;
-
+        let permissions = self.launch_permission_args(&options)?;
+        let args = build_terminal_args(
+            options.remote_control,
+            &permissions,
+            model,
+            thinking_level,
+            ClaudeTerminalLaunch::Resume {
+                session_id: vendor_session_id,
+                persona,
+            },
+        )?;
         let mut argv = vec![self.resolve_binary(home)];
-        if options.remote_control {
-            argv.extend(self.remote_control_args(persona));
-        }
-        argv.extend(perms);
-        argv.extend(["--resume".to_string(), session_id.to_string()]);
-        if let Some(display_name) = claude_display_name_for_persona(persona) {
-            argv.extend(["--name".to_string(), display_name]);
-        }
-        if let Some(m) = normalized_model {
-            argv.extend(["--model".to_string(), m]);
-        }
-        if let Some(effort) = normalized_effort {
-            argv.extend(["--effort".to_string(), effort]);
-        }
+        argv.extend(args);
         Ok(LaunchSpec {
             env: launch_env_for_vendor(self.vendor_id(), persona, home),
             argv,
@@ -871,50 +673,49 @@ impl Session for ClaudeCliAdapter {
 
 impl Screen for ClaudeCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
-        &CLAUDE_STARTUP_RULES
+        ClaudeTerminalAdapter.startup_prompt_rules()
     }
 }
 
+/// Wire compatibility facade over the native FerroHost Codex terminal adapter.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CodexCliAdapter;
 
 impl Adapter for CodexCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "codex"
+        CodexTerminalAdapter.vendor_id()
     }
 }
 
 impl Launch for CodexCliAdapter {
     fn tool_processes_descend_from_cli(&self) -> bool {
-        false
+        CodexTerminalAdapter.tool_processes_descend_from_cli()
     }
 
     fn default_binary(&self) -> &str {
-        "codex"
+        CodexTerminalAdapter.default_binary()
     }
 
-    /// Any plain token is passed through (`--effort` / reasoning effort); it applies with or
-    /// without `--model`.
-    fn check_thinking_level(&self, _model: Option<&str>, _level: &str) -> Result<(), String> {
-        Ok(())
+    fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {
+        CodexTerminalAdapter.check_thinking_level(model, level)
     }
 }
 
 impl VendorCliAdapter for CodexCliAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_CODEX_BIN")
+        CodexTerminalAdapter.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        normalize_plain_model(requested).filter(|m| split_window_tag(m).is_none())
+        CodexTerminalAdapter.normalize_model(requested)
     }
 
     fn supports_remote_control(&self) -> bool {
-        true
+        CodexTerminalAdapter.supports_remote_control()
     }
 
     fn remote_control_args(&self, _persona: &str) -> Vec<String> {
-        vec!["--remote".to_string(), "unix://".to_string()]
+        CodexTerminalAdapter.remote_control_args()
     }
 
     fn build_launch_spec_with_options(
@@ -926,33 +727,30 @@ impl VendorCliAdapter for CodexCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let mut argv = vec![self.resolve_binary(home)];
-        argv.extend(perms);
-        if options.remote_control {
-            argv.extend(self.remote_control_args(persona));
-        }
-        if let Some(m) = self.normalize_model(model) {
-            argv.extend(["--model".to_string(), m]);
-        }
-        if let Some(level) = plain_thinking_level(thinking_level) {
-            argv.extend([
-                "-c".to_string(),
-                format!("model_reasoning_effort=\"{level}\""),
-            ]);
-        }
-        argv.push(muse_prompt_argument(prompt));
-        Ok(LaunchSpec {
-            env: launch_env_for_vendor(self.vendor_id(), persona, home),
-            argv,
-        })
+        let permission_args = self.launch_permission_args(&options)?;
+        let mut spec = CodexTerminalAdapter.build_launch_spec(
+            self.resolve_binary(home),
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
+        );
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
     }
 }
 
 impl Session for CodexCliAdapter {}
 
-impl Screen for CodexCliAdapter {}
+impl Screen for CodexCliAdapter {
+    fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
+        CodexTerminalAdapter.startup_prompt_rules()
+    }
+}
 
+/// Compatibility adapter for library callers using Wire without executable composition.
+/// The shipped executable supplies the native FerroHost terminal adapter at startup.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AntigravityCliAdapter;
 
@@ -1000,8 +798,7 @@ impl VendorCliAdapter for AntigravityCliAdapter {
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
         requested
             .map(|m| agy_cli_model_id(m, None))
-            .and_then(|m| normalize_plain_model(Some(&m)))
-            .filter(|m| split_window_tag(m).is_none())
+            .filter(|id| is_plain_model_id(id))
     }
 
     fn supports_remote_control(&self) -> bool {
@@ -1029,8 +826,7 @@ impl VendorCliAdapter for AntigravityCliAdapter {
         }
         let cli_model = model
             .map(|m| agy_cli_model_id(m, thinking_level))
-            .and_then(|m| normalize_plain_model(Some(&m)))
-            .filter(|m| split_window_tag(m).is_none());
+            .filter(|id| is_plain_model_id(id));
         if let Some(m) = cli_model {
             argv.extend(["--model".to_string(), m]);
         }
@@ -1051,97 +847,45 @@ impl Screen for AntigravityCliAdapter {
     }
 }
 
+/// Wire compatibility facade over the native FerroHost Grok terminal adapter.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GrokCliAdapter;
 
 impl Adapter for GrokCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "grok"
+        GrokTerminalAdapter.vendor_id()
     }
 }
 
 impl Launch for GrokCliAdapter {
     fn default_binary(&self) -> &str {
-        "grok"
+        GrokTerminalAdapter.default_binary()
+    }
+
+    fn tool_processes_descend_from_cli(&self) -> bool {
+        GrokTerminalAdapter.tool_processes_descend_from_cli()
+    }
+
+    fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {
+        GrokTerminalAdapter.check_thinking_level(model, level)
     }
 }
 
 impl VendorCliAdapter for GrokCliAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_GROK_BIN")
+        GrokTerminalAdapter.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        normalize_plain_model(requested).filter(|m| split_window_tag(m).is_none())
+        GrokTerminalAdapter.normalize_model(requested)
     }
 
-    fn build_launch_spec_with_options(
-        &self,
-        persona: &str,
-        model: Option<&str>,
-        _thinking_level: Option<&str>,
-        prompt: &str,
-        home: Option<&Path>,
-        options: VendorLaunchOptions,
-    ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let mut argv = vec![self.resolve_binary(home)];
-        argv.extend(perms);
-        if let Some(m) = self.normalize_model(model) {
-            argv.extend(["--model".to_string(), m]);
-        }
-        argv.push(muse_prompt_argument(prompt));
-        Ok(LaunchSpec {
-            env: launch_env_for_vendor(self.vendor_id(), persona, home),
-            argv,
-        })
-    }
-}
-
-impl Session for GrokCliAdapter {}
-
-impl Screen for GrokCliAdapter {
-    fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
-        &GROK_STARTUP_RULES
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct MuseCliAdapter;
-
-impl Adapter for MuseCliAdapter {
-    fn vendor_id(&self) -> &'static str {
-        "muse"
-    }
-}
-
-impl Launch for MuseCliAdapter {
-    fn default_binary(&self) -> &str {
-        "muse"
+    fn supports_remote_control(&self) -> bool {
+        GrokTerminalAdapter.supports_remote_control()
     }
 
-    /// Muse supports `--reasoning-effort <none|minimal|low|medium|high|xhigh|max|ultra>` with or
-    /// without `--model`.
-    fn check_thinking_level(&self, _model: Option<&str>, level: &str) -> Result<(), String> {
-        if normalize_muse_reasoning_effort(Some(level)).is_some() {
-            Ok(())
-        } else {
-            Err(format!(
-                "muse supports thinking_level {}, not `{}`",
-                MUSE_REASONING_EFFORTS.join(", "),
-                level.trim().to_ascii_lowercase()
-            ))
-        }
-    }
-}
-
-impl VendorCliAdapter for MuseCliAdapter {
-    fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_MUSE_BIN")
-    }
-
-    fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        Some(normalize_muse_model(requested))
+    fn remote_control_args(&self, _persona: &str) -> Vec<String> {
+        GrokTerminalAdapter.remote_control_args()
     }
 
     fn build_launch_spec_with_options(
@@ -1153,99 +897,152 @@ impl VendorCliAdapter for MuseCliAdapter {
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let mut argv = vec![
+        let permission_args = self.launch_permission_args(&options)?;
+        let mut spec = GrokTerminalAdapter.build_launch_spec(
             self.resolve_binary(home),
-            "--model".to_string(),
-            normalize_muse_model(model),
-        ];
-        if let Some(effort) = normalize_muse_reasoning_effort(thinking_level) {
-            argv.extend(["--reasoning-effort".to_string(), effort.to_string()]);
-        }
-        argv.extend(perms);
-        // The posture-only `auto` launch turns Muse's sandbox off, as it always has. A caller's
-        // precompiled permission arguments carry the sandbox choice themselves (a preset that
-        // keeps the sandbox must not be launched with it off), so nothing is added to them.
-        if options.permission_args.is_none() && options.posture == Posture::Auto {
-            argv.push("--disable-sandbox".to_string());
-        }
-        argv.push(muse_prompt_argument(prompt));
-        Ok(LaunchSpec {
-            env: launch_env_for_vendor(self.vendor_id(), persona, home),
-            argv,
-        })
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
+        );
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
     }
 }
 
-impl Session for MuseCliAdapter {}
+impl Session for GrokCliAdapter {}
 
-impl Screen for MuseCliAdapter {}
+impl Screen for GrokCliAdapter {
+    fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
+        GrokTerminalAdapter.startup_prompt_rules()
+    }
+}
 
+/// Wire compatibility facade over the native FerroHost Muse terminal adapter.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct LemonadeCliAdapter;
+pub struct MuseCliAdapter;
 
-impl Adapter for LemonadeCliAdapter {
+impl Adapter for MuseCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "lemonade"
+        MuseTerminalAdapter.vendor_id()
     }
 }
 
-impl Launch for LemonadeCliAdapter {
+impl Launch for MuseCliAdapter {
     fn default_binary(&self) -> &str {
-        "lemonade"
+        MuseTerminalAdapter.default_binary()
+    }
+
+    fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {
+        MuseTerminalAdapter.check_thinking_level(model, level)
     }
 }
 
-impl VendorCliAdapter for LemonadeCliAdapter {
+impl VendorCliAdapter for MuseCliAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_LEMONADE_BIN")
+        MuseTerminalAdapter.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        normalize_plain_model(requested)
-            .filter(|m| split_window_tag(m).is_none())
-            .or_else(|| Some(LEMONADE_DEFAULT_CLI_MODEL.to_string()))
+        MuseTerminalAdapter.normalize_model(requested)
+    }
+
+    fn supports_remote_control(&self) -> bool {
+        MuseTerminalAdapter.supports_remote_control()
+    }
+
+    fn remote_control_args(&self, _persona: &str) -> Vec<String> {
+        MuseTerminalAdapter.remote_control_args()
     }
 
     fn build_launch_spec_with_options(
         &self,
         persona: &str,
         model: Option<&str>,
-        _thinking_level: Option<&str>,
+        thinking_level: Option<&str>,
         prompt: &str,
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let first_set = |vars: [&str; 2]| {
-            vars.into_iter()
-                .find_map(|var| std::env::var(var).ok().filter(|s| !s.trim().is_empty()))
-        };
-        let host =
-            first_set(LEMONADE_HOST_VARS).unwrap_or_else(|| LEMONADE_DEFAULT_HOST.to_string());
-        let port =
-            first_set(LEMONADE_PORT_VARS).unwrap_or_else(|| LEMONADE_DEFAULT_PORT.to_string());
-        let mut argv = vec![
-            self.resolve_binary(home),
-            "--no-discovery".to_string(),
-            "--host".to_string(),
-            host,
-            "--port".to_string(),
-            port,
-            "chat".to_string(),
-        ];
-        argv.extend(perms);
-        if !prompt.trim().is_empty() {
-            argv.extend(["--system".to_string(), prompt.to_string()]);
+        let mut permission_args = self.launch_permission_args(&options)?;
+        if options.permission_args.is_none() {
+            permission_args.extend(
+                MuseTerminalAdapter
+                    .posture_only_launch_args(options.posture)
+                    .iter()
+                    .map(|&arg| arg.to_owned()),
+            );
         }
-        argv.push(
-            self.normalize_model(model)
-                .unwrap_or_else(|| LEMONADE_DEFAULT_CLI_MODEL.to_string()),
+        let mut spec = MuseTerminalAdapter.build_launch_spec(
+            self.resolve_binary(home),
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
         );
-        Ok(LaunchSpec {
-            env: launch_env_for_vendor(self.vendor_id(), persona, home),
-            argv,
-        })
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
+    }
+}
+
+impl Session for MuseCliAdapter {}
+
+impl Screen for MuseCliAdapter {
+    fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
+        MuseTerminalAdapter.startup_prompt_rules()
+    }
+}
+
+static LEMONADE_TERMINAL: LemonadeTerminalAdapter =
+    LemonadeTerminalAdapter::new(|key| std::env::var_os(key));
+
+/// Wire compatibility facade over the native FerroHost Lemonade terminal adapter.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LemonadeCliAdapter;
+
+impl Adapter for LemonadeCliAdapter {
+    fn vendor_id(&self) -> &'static str {
+        LEMONADE_TERMINAL.vendor_id()
+    }
+}
+
+impl Launch for LemonadeCliAdapter {
+    fn default_binary(&self) -> &str {
+        LEMONADE_TERMINAL.default_binary()
+    }
+}
+
+impl VendorCliAdapter for LemonadeCliAdapter {
+    fn binary_env_var(&self) -> Option<&str> {
+        LEMONADE_TERMINAL.binary_env_var()
+    }
+
+    fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
+        LEMONADE_TERMINAL.normalize_model(requested)
+    }
+
+    fn build_launch_spec_with_options(
+        &self,
+        persona: &str,
+        model: Option<&str>,
+        thinking_level: Option<&str>,
+        prompt: &str,
+        home: Option<&Path>,
+        options: VendorLaunchOptions,
+    ) -> Result<LaunchSpec, String> {
+        let permission_args = self.launch_permission_args(&options)?;
+        let mut spec = LEMONADE_TERMINAL.build_launch_spec(
+            self.resolve_binary(home),
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
+        );
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
     }
 }
 
@@ -1253,65 +1050,51 @@ impl Session for LemonadeCliAdapter {}
 
 impl Screen for LemonadeCliAdapter {}
 
+/// Wire compatibility facade over the native FerroHost Ollama terminal adapter.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OllamaCliAdapter;
 
 impl Adapter for OllamaCliAdapter {
     fn vendor_id(&self) -> &'static str {
-        "ollama"
+        OllamaTerminalAdapter.vendor_id()
     }
 }
 
 impl Launch for OllamaCliAdapter {
     fn default_binary(&self) -> &str {
-        "ollama"
+        OllamaTerminalAdapter.default_binary()
     }
 }
 
 impl VendorCliAdapter for OllamaCliAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_OLLAMA_BIN")
+        OllamaTerminalAdapter.binary_env_var()
     }
 
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
-        requested
-            .map(str::trim)
-            .filter(|id| {
-                !id.is_empty()
-                    && id.len() <= 64
-                    && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-                    && id.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/')
-                    })
-            })
-            .map(str::to_string)
-            .or_else(|| Some(OLLAMA_DEFAULT_CLI_MODEL.to_string()))
+        OllamaTerminalAdapter.normalize_model(requested)
     }
 
     fn build_launch_spec_with_options(
         &self,
         persona: &str,
         model: Option<&str>,
-        _thinking_level: Option<&str>,
+        thinking_level: Option<&str>,
         prompt: &str,
         home: Option<&Path>,
         options: VendorLaunchOptions,
     ) -> Result<LaunchSpec, String> {
-        let perms = self.launch_permission_args(&options)?;
-        let mut argv = vec![
+        let permission_args = self.launch_permission_args(&options)?;
+        let mut spec = OllamaTerminalAdapter.build_launch_spec(
             self.resolve_binary(home),
-            "run".to_string(),
-            self.normalize_model(model)
-                .unwrap_or_else(|| OLLAMA_DEFAULT_CLI_MODEL.to_string()),
-        ];
-        argv.extend(perms);
-        if !prompt.trim().is_empty() {
-            argv.push(muse_prompt_argument(prompt));
-        }
-        Ok(LaunchSpec {
-            env: launch_env_for_vendor(self.vendor_id(), persona, home),
-            argv,
-        })
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
+        );
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
     }
 }
 
@@ -1323,10 +1106,124 @@ impl Screen for OllamaCliAdapter {}
 // HostVendorAdapterRegistry
 // ---------------------------------------------------------------------------
 
+/// Adapt a native terminal capability to Wire's launch/admission boundary. Route registration,
+/// hosted session operations and resume keep their Wire defaults.
+#[derive(Debug)]
+struct TerminalCliAdapter {
+    terminal: Arc<dyn TerminalLaunch>,
+    admit_implicit_path: bool,
+}
+
+impl Adapter for TerminalCliAdapter {
+    fn vendor_id(&self) -> &'static str {
+        self.terminal.vendor_id()
+    }
+}
+
+impl Launch for TerminalCliAdapter {
+    fn default_binary(&self) -> &str {
+        self.terminal.default_binary()
+    }
+
+    fn tool_processes_descend_from_cli(&self) -> bool {
+        self.terminal.tool_processes_descend_from_cli()
+    }
+
+    fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {
+        self.terminal.check_thinking_level(model, level)
+    }
+}
+
+impl Session for TerminalCliAdapter {}
+
+impl Screen for TerminalCliAdapter {
+    fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
+        self.terminal.startup_prompt_rules()
+    }
+}
+
+impl VendorCliAdapter for TerminalCliAdapter {
+    fn binary_env_var(&self) -> Option<&str> {
+        self.terminal.binary_env_var()
+    }
+
+    fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
+        self.terminal.normalize_model(requested)
+    }
+
+    fn supports_remote_control(&self) -> bool {
+        self.terminal.supports_remote_control()
+    }
+
+    fn remote_control_args(&self, _persona: &str) -> Vec<String> {
+        self.terminal.remote_control_args()
+    }
+
+    fn build_launch_spec_with_options(
+        &self,
+        persona: &str,
+        model: Option<&str>,
+        thinking_level: Option<&str>,
+        prompt: &str,
+        home: Option<&Path>,
+        options: VendorLaunchOptions,
+    ) -> Result<LaunchSpec, String> {
+        self.build_launch_spec_with_binary_origin(
+            persona,
+            model,
+            thinking_level,
+            prompt,
+            home,
+            options,
+        )
+        .map(|(spec, _)| spec)
+    }
+
+    fn build_launch_spec_with_binary_origin(
+        &self,
+        persona: &str,
+        model: Option<&str>,
+        thinking_level: Option<&str>,
+        prompt: &str,
+        home: Option<&Path>,
+        options: VendorLaunchOptions,
+    ) -> Result<(LaunchSpec, bool), String> {
+        let mut permission_args = self.launch_permission_args(&options)?;
+        if options.permission_args.is_none() {
+            permission_args.extend(
+                self.terminal
+                    .posture_only_launch_args(options.posture)
+                    .iter()
+                    .map(|&arg| arg.to_owned()),
+            );
+        }
+        let configured = self.binary_env_var().and_then(std::env::var_os);
+        let default = self.default_binary();
+        let selected = configured_vendor_bin(configured, home, default);
+        let implicit = selected.is_none();
+        let mut spec = self.terminal.build_launch_spec(
+            selected.unwrap_or_else(|| default.to_owned()),
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
+        );
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        let implicit = self.admit_implicit_path
+            && implicit
+            && Path::new(default).file_name() == Some(std::ffi::OsStr::new(default))
+            && spec.argv.first().is_some_and(|binary| binary == default);
+        Ok((spec, implicit))
+    }
+}
+
 #[derive(Debug)]
 pub struct HostVendorAdapterRegistry {
-    adapters: RwLock<BTreeMap<String, Arc<dyn VendorCliAdapter>>>,
+    adapters: BTreeMap<String, Arc<dyn VendorCliAdapter>>,
 }
+
+static VENDOR_CLI_ADAPTERS: OnceLock<HostVendorAdapterRegistry> = OnceLock::new();
 
 impl Default for HostVendorAdapterRegistry {
     fn default() -> Self {
@@ -1343,34 +1240,61 @@ impl Default for HostVendorAdapterRegistry {
         for adapter in builtins {
             map.insert(adapter.vendor_id().to_string(), adapter);
         }
-        Self {
-            adapters: RwLock::new(map),
-        }
+        Self { adapters: map }
     }
 }
 
 impl HostVendorAdapterRegistry {
+    /// Compose terminal capabilities into a registry before publishing it. An adapter for an
+    /// existing vendor replaces the whole Wire CLI entry, so use this for vendors whose route
+    /// admission and hosted session operations use the Wire defaults.
+    pub fn with_terminal_adapters(
+        adapters: impl IntoIterator<Item = Arc<dyn TerminalLaunch>>,
+    ) -> Self {
+        Self::compose_terminal_adapters(adapters, false)
+    }
+
+    /// Compose terminals whose implicit default executable requires PATH admission at native spin-up.
+    pub fn with_path_admitted_terminal_adapters(
+        adapters: impl IntoIterator<Item = Arc<dyn TerminalLaunch>>,
+    ) -> Self {
+        Self::compose_terminal_adapters(adapters, true)
+    }
+
+    fn compose_terminal_adapters(
+        adapters: impl IntoIterator<Item = Arc<dyn TerminalLaunch>>,
+        admit_implicit_path: bool,
+    ) -> Self {
+        let mut registry = Self::default();
+        for terminal in adapters {
+            let key = terminal.vendor_id().trim().to_ascii_lowercase();
+            let adapter = TerminalCliAdapter {
+                terminal,
+                admit_implicit_path,
+            };
+            registry.adapters.insert(key, Arc::new(adapter));
+        }
+        registry
+    }
+
+    /// Use `registry` for global Wire and Hub CLI operations. Call before the first global
+    /// lookup, list or binary probe. If there is already a global registry, return the proposed
+    /// registry and keep using the original.
+    pub fn install_global(registry: Self) -> Result<(), Self> {
+        VENDOR_CLI_ADAPTERS.set(registry)
+    }
+
     pub fn global() -> &'static Self {
-        static REGISTRY: OnceLock<HostVendorAdapterRegistry> = OnceLock::new();
-        REGISTRY.get_or_init(Self::default)
+        VENDOR_CLI_ADAPTERS.get_or_init(Self::default)
     }
 
     pub fn lookup(&self, vendor: &str) -> Option<Arc<dyn VendorCliAdapter>> {
         let key = vendor.trim().to_ascii_lowercase();
-        self.adapters
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
+        self.adapters.get(&key).cloned()
     }
 
     pub fn list(&self) -> Vec<Arc<dyn VendorCliAdapter>> {
-        self.adapters
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect()
+        self.adapters.values().cloned().collect()
     }
 }
 
@@ -1589,6 +1513,21 @@ mod tests {
     use fl_host_proto::{
         ChildRecord, HostInstance, InputState, SessionEpoch, SessionMode, SpawnKind, StreamId,
     };
+
+    #[test]
+    fn global_terminal_install_after_first_use_keeps_the_embedded_default() {
+        let before = lookup_vendor_cli_adapter("antigravity").unwrap();
+        assert!(
+            HostVendorAdapterRegistry::install_global(HostVendorAdapterRegistry::default())
+                .is_err()
+        );
+        let after = lookup_vendor_cli_adapter("antigravity").unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
+        assert_eq!(
+            after.normalize_model(Some("argon")),
+            Some("gemini-4-argon-medium".into())
+        );
+    }
 
     /// Every CLI launch spec builder puts the caller's precompiled permission arguments where
     /// its permission flags go, and compiles or adds none of its own: neither a `bypass` posture

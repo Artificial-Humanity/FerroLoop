@@ -7,6 +7,12 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_route_evidence as antigravity_route;
+use ferrohost_claude_route_evidence as claude_route;
+use ferrohost_claude_route_evidence::project_transcript_candidates;
+use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_grok_route_evidence as grok_route;
+use ferrohost_muse_route_evidence as muse_route;
 use fl_core::agent::{AgentRole, AgentStatus};
 use fl_core::at::At;
 use fl_core::state::validate_slug;
@@ -3063,35 +3069,24 @@ impl RouteTable {
                     }
             });
         }
-        let sessions_dir = home.join(".claude").join("sessions");
+        let sessions_dir = claude_route::sessions_root(home);
         let Ok(read_dir) = fs::read_dir(&sessions_dir) else {
             return;
         };
         for entry in read_dir.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Ok(pid) = stem.parse::<u32>() else {
+            let Some(pid) = claude_route::session_record_pid(&path) else {
                 continue;
             };
             if check_proc && !Path::new(&format!("/proc/{pid}")).exists() {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(&path) else {
+            let Some(record) = claude_route::read_session_record(&path) else {
                 continue;
             };
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                continue;
-            };
-            if val.get("nameSource").and_then(|v| v.as_str()) == Some("derived")
-                && let Some(derived_key) = val
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .and_then(normalize_persona)
+            if claude_route::session_name_source(&record) == Some("derived")
+                && let Some(derived_key) =
+                    claude_route::session_name(&record).and_then(normalize_persona)
                 && self.entries.get(&derived_key).is_some_and(|entry| {
                     !entry.explicit && matches!(entry.route, VendorRoute::Claude { .. })
                 })
@@ -3100,19 +3095,15 @@ impl RouteTable {
             }
             let known = |persona: &str| self.entries.contains_key(persona);
             let Some(persona) =
-                resolve_claude_session_persona(home, &val, Some(&self.entries), &known)
+                resolve_claude_session_persona(home, &record, Some(&self.entries), &known)
             else {
                 continue;
             };
-            let Some(sock_str) = val.get("messagingSocketPath").and_then(|v| v.as_str()) else {
+            let Some(sock_str) = claude_route::messaging_socket_path(&record) else {
                 continue;
             };
             let socket_path = PathBuf::from(sock_str);
-            let session_id = val
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let session_id = claude_route::session_id(&record).unwrap_or("").to_string();
             let key_path = resolve_claude_key_path(&sessions_dir, pid, &socket_path);
             self.upsert_passive(
                 &persona,
@@ -3563,9 +3554,12 @@ impl RouteTable {
     }
 
     fn discover_codex_routes(&mut self, home: &Path, at: &At) {
-        let codex_dir = home.join(".codex");
         let mut rollout_files = Vec::new();
-        collect_codex_rollout_files(&codex_dir.join("sessions"), 0, &mut rollout_files);
+        collect_codex_rollout_files(
+            &codex_route::route_transcript_root(home),
+            0,
+            &mut rollout_files,
+        );
         // Index `updated_at` and the index file mtime move when the index is rewritten.
         // The rollout file mtime is the session age the later pass also uses.
         let mut rollout_mtime_by_thread: BTreeMap<String, u64> = BTreeMap::new();
@@ -3588,25 +3582,14 @@ impl RouteTable {
                 .or_insert(file_ms);
         }
 
-        let index_path = codex_dir.join("session_index.jsonl");
+        let index_path = codex_route::session_index_path(home);
         if let Ok(text) = fs::read_to_string(&index_path) {
             let index_ms = mtime_ms(&index_path);
             for line in text.lines() {
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+                let Some(record) = codex_route::session_index_route_record(line) else {
                     continue;
                 };
-                let Some(thread_id) = val
-                    .get("id")
-                    .or_else(|| val.get("thread_id"))
-                    .and_then(|v| v.as_str())
-                else {
-                    continue;
-                };
-                let persona_raw = val
-                    .get("agentName")
-                    .or_else(|| val.get("persona"))
-                    .and_then(|v| v.as_str());
-                let Some(persona) = persona_raw.and_then(normalize_persona) else {
+                let Some(persona) = normalize_persona(&record.persona) else {
                     continue;
                 };
                 if matches!(
@@ -3622,17 +3605,16 @@ impl RouteTable {
                 ) {
                     continue;
                 }
-                let cwd = val.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
-                let line_updated_ms = val
-                    .get("updated_at")
-                    .and_then(|v| v.as_str())
+                let line_updated_ms = record
+                    .updated_at
+                    .as_deref()
                     .and_then(parse_flexible_at)
                     .map(|stamp| stamp.unix_millis())
                     .filter(|ms| *ms > 0);
                 // Prefer the matching rollout mtime. Fall back to the line's `updated_at`,
                 // then the index mtime.
                 let updated_ms = rollout_mtime_by_thread
-                    .get(thread_id)
+                    .get(&record.thread_id)
                     .copied()
                     .filter(|ms| *ms > 0)
                     .or(line_updated_ms)
@@ -3640,8 +3622,8 @@ impl RouteTable {
                 self.upsert_discovered(
                     &persona,
                     VendorRoute::Codex {
-                        thread_id: thread_id.to_string(),
-                        cwd,
+                        thread_id: record.thread_id,
+                        cwd: record.cwd,
                     },
                     updated_ms,
                     at,
@@ -4427,69 +4409,9 @@ fn collect_codex_rollout_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>)
     }
 }
 
-/// A Codex subagent rollout is not its own session. `source.subagent` is an object,
-/// `thread_source` is `"subagent"`, or `parent_thread_id` is present.
-fn codex_rollout_is_subagent(val: &serde_json::Value) -> bool {
-    val.pointer("/payload/source/subagent")
-        .is_some_and(serde_json::Value::is_object)
-        || val
-            .pointer("/payload/thread_source")
-            .and_then(|v| v.as_str())
-            == Some("subagent")
-        || val.pointer("/payload/parent_thread_id").is_some()
-}
-
 fn extract_codex_rollout_meta(path: &Path) -> (String, Option<PathBuf>) {
-    let fallback_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let mut thread_id = String::new();
-    let mut cwd = None;
-    if let Some(text) = read_head_lines(path, 20) {
-        for line in text.lines().take(20) {
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            if codex_rollout_is_subagent(&val) {
-                return (String::new(), None);
-            }
-            let is_response_item =
-                val.get("type").and_then(|v| v.as_str()) == Some("response_item");
-            if thread_id.is_empty()
-                && !is_response_item
-                && let Some(sid) = val
-                    .pointer("/payload/session_id")
-                    .or_else(|| val.pointer("/payload/id"))
-                    .or_else(|| val.get("session_id"))
-                    .or_else(|| val.get("id"))
-                    .and_then(|v| v.as_str())
-                && !sid.is_empty()
-            {
-                thread_id = sid.to_string();
-            }
-            if cwd.is_none()
-                && let Some(dir) = val
-                    .pointer("/payload/cwd")
-                    .or_else(|| val.get("cwd"))
-                    .and_then(|v| v.as_str())
-                && !dir.is_empty()
-            {
-                cwd = Some(PathBuf::from(dir));
-            }
-            if !thread_id.is_empty() && cwd.is_some() {
-                break;
-            }
-        }
-    }
-    if thread_id.is_empty() {
-        if let Some(rest) = fallback_stem.strip_prefix("rollout-")
-            && let Some(tail) = rest.get(rest.len().saturating_sub(36)..)
-            && tail.len() == 36
-        {
-            thread_id = tail.to_string();
-        } else {
-            thread_id = fallback_stem.to_string();
-        }
-    }
-    (thread_id, cwd)
+    let head = read_head_lines(path, codex_route::ROLLOUT_METADATA_MAX_LINES);
+    codex_route::rollout_route_metadata(path, head.as_deref().unwrap_or_default())
 }
 
 /// A live tmux window: `(session name, window name)`.
@@ -5737,7 +5659,7 @@ fn capture_env_route_from(
     let get_str = |k: &str| get_env(k).and_then(|v| v.into_string().ok());
     let set = |k: &str| get_str(k).filter(|v| !v.trim().is_empty());
     let tmux_pane = || get_str("TMUX_PANE").filter(|s| !s.trim().is_empty());
-    if let Some(sock) = get_env("CLAUDE_CODE_MESSAGING_SOCKET") {
+    if let Some(sock) = get_env(claude_route::MESSAGING_SOCKET_ENV) {
         let socket_path = PathBuf::from(sock);
         let pid = socket_path
             .file_stem()
@@ -5745,28 +5667,23 @@ fn capture_env_route_from(
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or_else(std::process::id);
         let home = get_env("HOME").map(PathBuf::from);
-        let session_id = set("CLAUDE_SESSION_ID")
+        let session_id = set(claude_route::SESSION_ID_ENV)
             .or_else(|| {
-                let sessions_dir = home.as_ref()?.join(".claude").join("sessions");
-                let raw = fs::read_to_string(sessions_dir.join(format!("{pid}.json"))).ok()?;
-                let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-                if val
-                    .get("messagingSocketPath")
-                    .and_then(|v| v.as_str())
-                    .map(Path::new)
+                let sessions_dir = claude_route::sessions_root(home.as_deref()?);
+                let record = claude_route::read_pid_session_record(&sessions_dir, pid)?;
+                if claude_route::messaging_socket_path(&record).map(Path::new)
                     != Some(socket_path.as_path())
                 {
                     return None;
                 }
-                val.get("sessionId")
-                    .and_then(|v| v.as_str())
+                claude_route::session_id(&record)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             })
             .unwrap_or_default();
         let key_path = home.and_then(|h| {
-            resolve_claude_key_path(&h.join(".claude").join("sessions"), pid, &socket_path)
+            resolve_claude_key_path(&claude_route::sessions_root(&h), pid, &socket_path)
         });
         return Some(VendorRoute::Claude {
             pid,
@@ -5775,13 +5692,13 @@ fn capture_env_route_from(
             key_path,
         });
     }
-    if let Some(thread_id) = set("CODEX_THREAD_ID") {
+    if let Some(thread_id) = set(codex_route::THREAD_ID_ENV) {
         return Some(VendorRoute::Codex {
             thread_id,
             cwd: std::env::current_dir().ok(),
         });
     }
-    if let Some(session_id) = set("MUSE_SESSION_ID") {
+    if let Some(session_id) = set(muse_route::SESSION_ID_ENV) {
         return Some(VendorRoute::Muse {
             session_id,
             cwd: std::env::current_dir().ok(),
@@ -5789,22 +5706,22 @@ fn capture_env_route_from(
             tmux_pane: tmux_pane(),
         });
     }
-    if let Some(session_id) = set("GROK_SESSION_ID") {
+    if let Some(session_id) = set(grok_route::SESSION_ID_ENV) {
         let home = get_env("HOME").map(PathBuf::from);
         // A headless `grok -p` session is not a route: fall through to the other probes.
         if let Some(route) = grok_env_route(home.as_deref(), session_id) {
             return Some(route);
         }
     }
-    if set("CLAUDE_SESSION_ID").is_none()
-        && let Some(conv_id) = set("ANTIGRAVITY_CONVERSATION_ID")
+    if set(claude_route::SESSION_ID_ENV).is_none()
+        && let Some(conv_id) = set(antigravity_route::CONVERSATION_ID_ENV)
     {
         return Some(VendorRoute::Agy {
             conversation_id: conv_id,
             ls_pid: None,
-            ls_address: get_str("ANTIGRAVITY_LS_ADDRESS"),
-            csrf_token: get_str("ANTIGRAVITY_CSRF_TOKEN"),
-            agentapi_exe: get_env("ANTIGRAVITY_AGENTAPI_EXE").map(PathBuf::from),
+            ls_address: get_str(antigravity_route::LS_ADDRESS_ENV),
+            csrf_token: get_str(antigravity_route::CSRF_TOKEN_ENV),
+            agentapi_exe: get_env(antigravity_route::AGENTAPI_EXE_ENV).map(PathBuf::from),
         });
     }
     if get_str("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() != Some("1")
@@ -5977,7 +5894,7 @@ fn resolve_persona_traced(
     let inferred = |persona: String| (persona, PersonaSource::Inferred);
 
     if let Some(home) = get_env("HOME").map(PathBuf::from) {
-        if let Some(sock) = get_env("CLAUDE_CODE_MESSAGING_SOCKET") {
+        if let Some(sock) = get_env(claude_route::MESSAGING_SOCKET_ENV) {
             let sock_path = PathBuf::from(sock);
             if let Some(pid) = sock_path
                 .file_stem()
@@ -6004,14 +5921,14 @@ fn resolve_persona_traced(
 
     let routes = load_routes();
     for (env_var, kind) in [
-        ("CLAUDE_SESSION_ID", "claude"),
-        ("CODEX_THREAD_ID", "codex"),
-        ("MUSE_SESSION_ID", "muse"),
-        ("GROK_SESSION_ID", "grok"),
+        (claude_route::SESSION_ID_ENV, "claude"),
+        (codex_route::THREAD_ID_ENV, "codex"),
+        (muse_route::SESSION_ID_ENV, "muse"),
+        (grok_route::SESSION_ID_ENV, "grok"),
         // Last: every subshell of an Antigravity session inherits this id, so an explicit
         // CLAUDE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID or GROK_SESSION_ID takes
         // precedence over it (same rule as `capture_env_route_from`).
-        ("ANTIGRAVITY_CONVERSATION_ID", "agy"),
+        (antigravity_route::CONVERSATION_ID_ENV, "agy"),
     ] {
         if let Some(sid) = get_str(env_var)
             && !sid.trim().is_empty()
@@ -6123,20 +6040,18 @@ fn agy_live_http_ports(log_text: &str) -> Vec<String> {
 /// a persona the caller already knows (a route-table key, a registered agent).
 fn resolve_claude_session_persona(
     home: &Path,
-    val: &serde_json::Value,
+    record: &serde_json::Value,
     existing_entries: Option<&BTreeMap<String, RouteEntry>>,
     known_personas: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    let name_source = val.get("nameSource").and_then(|v| v.as_str());
+    let name_source = claude_route::session_name_source(record);
     let derived_name = if name_source == Some("derived") {
-        val.get("name")
-            .and_then(|v| v.as_str())
-            .and_then(normalize_persona)
+        claude_route::session_name(record).and_then(normalize_persona)
     } else {
         None
     };
     if name_source != Some("derived")
-        && let Some(name) = val.get("name").and_then(|v| v.as_str())
+        && let Some(name) = claude_route::session_name(record)
         && let Some(persona) = normalize_claude_session_name(name)
     {
         return Some(persona);
@@ -6146,9 +6061,7 @@ fn resolve_claude_session_persona(
     // session the agent runs in does when it is one: `"tmux": "Felix:@5.%5"` is
     // `<session>:<window>.<pane>`.
     if name_source == Some("derived")
-        && let Some(persona) = val
-            .get("tmux")
-            .and_then(|v| v.as_str())
+        && let Some(persona) = claude_route::session_tmux(record)
             .and_then(|tmux| tmux.split(':').next())
             .and_then(normalize_claude_session_name)
         && known_personas(&persona)
@@ -6156,9 +6069,7 @@ fn resolve_claude_session_persona(
         return Some(persona);
     }
 
-    let sid = val
-        .get("sessionId")
-        .and_then(|v| v.as_str())
+    let sid = claude_route::session_id(record)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
 
@@ -6175,19 +6086,9 @@ fn resolve_claude_session_persona(
         }
     }
 
-    let projects_dir = home.join(".claude").join("projects");
-    let target_fname = format!("{sid}.jsonl");
-    if let Ok(proj_dirs) = fs::read_dir(&projects_dir) {
-        for pentry in proj_dirs.flatten() {
-            let candidate = pentry.path().join(&target_fname);
-            if candidate.exists()
-                && let Some(norm) = scan_transcript_for_persona(&candidate, 100)
-            {
-                return Some(norm);
-            }
-        }
-    }
-    None
+    project_transcript_candidates(home, sid)
+        .filter(|candidate| candidate.exists())
+        .find_map(|candidate| scan_transcript_for_persona(&candidate, 100))
 }
 
 fn resolve_claude_pid_persona(
@@ -6195,17 +6096,14 @@ fn resolve_claude_pid_persona(
     start_pid: u32,
     known_personas: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    let sessions_dir = home.join(".claude").join("sessions");
-    let projects_dir = home.join(".claude").join("projects");
+    let sessions_dir = claude_route::sessions_root(home);
     let mut pid = start_pid;
     for _ in 0..8 {
         if pid <= 1 {
             break;
         }
-        let session_file = sessions_dir.join(format!("{pid}.json"));
-        if let Ok(raw) = fs::read_to_string(&session_file)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-            && let Some(norm) = resolve_claude_session_persona(home, &val, None, known_personas)
+        if let Some(record) = claude_route::read_pid_session_record(&sessions_dir, pid)
+            && let Some(norm) = resolve_claude_session_persona(home, &record, None, known_personas)
         {
             return Some(norm);
         }
@@ -6215,18 +6113,13 @@ fn resolve_claude_pid_persona(
                 .filter_map(|s| std::str::from_utf8(s).ok())
                 .collect();
             for win in args.windows(2) {
-                if (win[0] == "--session-id" || win[0] == "--resume") && !win[1].is_empty() {
-                    let target_fname = format!("{}.jsonl", win[1]);
-                    if let Ok(proj_dirs) = fs::read_dir(&projects_dir) {
-                        for pentry in proj_dirs.flatten() {
-                            let candidate = pentry.path().join(&target_fname);
-                            if candidate.exists()
-                                && let Some(norm) = scan_transcript_for_persona(&candidate, 50)
-                            {
-                                return Some(norm);
-                            }
-                        }
-                    }
+                if (win[0] == "--session-id" || win[0] == "--resume")
+                    && !win[1].is_empty()
+                    && let Some(norm) = project_transcript_candidates(home, win[1])
+                        .filter(|candidate| candidate.exists())
+                        .find_map(|candidate| scan_transcript_for_persona(&candidate, 50))
+                {
+                    return Some(norm);
                 }
             }
         }
@@ -7137,6 +7030,65 @@ mod tests {
                 session_id,
                 ..
             }) if session_id == "wendy-session-uuid"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_route_identity_continues_after_an_existing_transcript_without_persona() {
+        use std::os::unix::fs::symlink;
+
+        const RAW_ID: &str = "  legacy-session-id  ";
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let sessions = home.join(".claude/sessions");
+        let projects = home.join(".claude/projects");
+        fs::create_dir_all(&sessions).unwrap();
+        for name in ["first", "second"] {
+            fs::create_dir_all(projects.join(name)).unwrap();
+        }
+        let candidates: Vec<_> = fs::read_dir(&projects)
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .join(format!("{}.jsonl", RAW_ID.trim()))
+            })
+            .collect();
+        fs::write(&candidates[0], "{}\n").unwrap();
+        let transcript = home.join("transcript.jsonl");
+        symlink(&transcript, &candidates[1]).unwrap();
+        fs::write(
+            sessions.join("004242.json"),
+            serde_json::json!({
+                "pid": 1,
+                "name": "derived",
+                "nameSource": "derived",
+                "sessionId": RAW_ID,
+                "messagingSocketPath": home.join("unused.sock"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let declaration = r#"{"type":"user","message":{"role":"user","content":"You are Riley and you are an assistant on the Website project."}}"#;
+        let discover = |prefix_lines| {
+            fs::write(
+                &transcript,
+                format!("{}{declaration}\n", "{}\n".repeat(prefix_lines)),
+            )
+            .unwrap();
+            let mut table = RouteTable::default();
+            table.discover_claude_routes(home, false, &At::from_unix_millis(100));
+            table
+        };
+        assert!(
+            discover(100).get("riley").is_none(),
+            "line 101 is out of bounds"
+        );
+        assert!(matches!(
+            discover(99).get("riley").map(|entry| &entry.route),
+            Some(VendorRoute::Claude { pid: 4242, session_id, .. }) if session_id == RAW_ID
         ));
     }
 
@@ -9081,6 +9033,75 @@ mod tests {
     }
 
     #[test]
+    fn capture_env_route_keeps_native_field_values_and_order() {
+        let env = [
+            ("FL_WIRE_DISABLE_HOST_DISCOVERY", "1"),
+            ("ANTIGRAVITY_CONVERSATION_ID", " conversation "),
+            ("ANTIGRAVITY_LS_ADDRESS", " localhost:1824 "),
+            ("ANTIGRAVITY_CSRF_TOKEN", ""),
+            ("ANTIGRAVITY_AGENTAPI_EXE", " native executable "),
+            ("GROK_SESSION_ID", " gr "),
+            ("MUSE_SESSION_ID", " mu "),
+            ("CODEX_THREAD_ID", " cd "),
+            ("CLAUDE_SESSION_ID", " cl "),
+            ("CLAUDE_CODE_MESSAGING_SOCKET", "9876.sock"),
+        ];
+        assert_eq!(
+            capture_env_route_from(&env_of(&env[..5])),
+            Some(VendorRoute::Agy {
+                conversation_id: " conversation ".into(),
+                ls_pid: None,
+                ls_address: Some(" localhost:1824 ".into()),
+                csrf_token: Some(String::new()),
+                agentapi_exe: Some(PathBuf::from(" native executable ")),
+            }),
+        );
+        assert!(matches!(
+            capture_env_route_from(&env_of(&env[..6])),
+            Some(VendorRoute::Grok { session_id, .. }) if session_id == " gr "
+        ));
+        assert!(matches!(
+            capture_env_route_from(&env_of(&env[..7])),
+            Some(VendorRoute::Muse { session_id, .. }) if session_id == " mu "
+        ));
+        assert!(matches!(
+            capture_env_route_from(&env_of(&env[..8])),
+            Some(VendorRoute::Codex { thread_id, .. }) if thread_id == " cd "
+        ));
+        assert!(matches!(
+            capture_env_route_from(&env_of(&env)),
+            Some(VendorRoute::Claude { pid: 9876, session_id, socket_path, key_path: None })
+                if session_id == " cl " && socket_path == Path::new("9876.sock")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_env_route_skips_non_utf8_ids_but_keeps_native_path_bytes() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = OsString::from_vec(b"agentapi-\xff".to_vec());
+        let get = |key: &str| match key {
+            "CODEX_THREAD_ID" => Some(OsString::from_vec(vec![0xff])),
+            "ANTIGRAVITY_CONVERSATION_ID" => Some("conversation".into()),
+            "ANTIGRAVITY_AGENTAPI_EXE" => Some(path.clone()),
+            "ANTIGRAVITY_LS_ADDRESS" => Some(OsString::from_vec(vec![0xff])),
+            _ => None,
+        };
+        assert_eq!(
+            capture_env_route_from(&get),
+            Some(VendorRoute::Agy {
+                conversation_id: "conversation".into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: Some(PathBuf::from(path)),
+            }),
+        );
+    }
+
+    #[test]
     fn an_inherited_antigravity_id_does_not_preempt_an_explicit_session_id_for_the_persona() {
         let route = |route: VendorRoute| {
             let mut routes = RouteTable::default();
@@ -9098,7 +9119,7 @@ mod tests {
         });
         let env = env_of(&[
             ("ANTIGRAVITY_CONVERSATION_ID", "conv-1"),
-            ("CODEX_THREAD_ID", "thread-7"),
+            ("CODEX_THREAD_ID", " thread-7 "),
         ]);
         let cwd = TempDir::new().unwrap();
         let r = resolve_persona_traced(None, None, cwd.path(), None, || routes, &env);
@@ -10733,6 +10754,54 @@ mod tests {
     }
 
     #[test]
+    fn codex_rollout_metadata_preserves_legacy_scan_and_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ordinary.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "malformed\n",
+                "{\"type\":\"response_item\",\"payload\":{\"id\":\"item\",\"cwd\":\" ./raw/../cwd \"},\"cwd\":\"other\"}\n",
+                "{\"payload\":{\"session_id\":null,\"id\":\"masked\"},\"id\":\"also-masked\"}\n",
+                "{\"payload\":{\"session_id\":\" raw-id \",\"id\":\"other\"},\"cwd\":\"later\"}\n",
+                "{\"payload\":{\"parent_thread_id\":null}}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_codex_rollout_meta(&path),
+            (" raw-id ".into(), Some(PathBuf::from(" ./raw/../cwd ")))
+        );
+
+        fs::write(
+            &path,
+            "{\"id\":\"incomplete\"}\n{\"type\":\"response_item\",\"payload\":{\"parent_thread_id\":null}}\n",
+        )
+        .unwrap();
+        assert_eq!(extract_codex_rollout_meta(&path), (String::new(), None));
+
+        let mut head = "malformed\n".repeat(19);
+        head.push_str("{\"id\":\"twentieth\"}\n{\"payload\":{\"parent_thread_id\":null}}\n");
+        fs::write(&path, head).unwrap();
+        assert_eq!(
+            extract_codex_rollout_meta(&path),
+            ("twentieth".into(), None)
+        );
+
+        let tail = "x".repeat(36);
+        let tail_path = tmp.path().join(format!("rollout-prefix-{tail}.jsonl"));
+        assert_eq!(extract_codex_rollout_meta(&tail_path), (tail, None));
+
+        // The attempted 36-byte suffix starts inside `é` and must use the full stem.
+        let stem = format!("rollout-prefix-é{}", "x".repeat(35));
+        let unicode_path = tmp.path().join(format!("{stem}.jsonl"));
+        let mut oversized_head = vec![b'x'; TRANSCRIPT_HEAD_MAX_BYTES as usize];
+        oversized_head.extend_from_slice(b"\n{\"id\":\"past-byte-limit\"}\n");
+        fs::write(&unicode_path, oversized_head).unwrap();
+        assert_eq!(extract_codex_rollout_meta(&unicode_path), (stem, None));
+    }
+
+    #[test]
     fn parse_tmux_windows_splits_at_the_first_colon() {
         assert_eq!(
             parse_tmux_windows("Kacey:muse\nFelix:a:b\n\nnocolon\n:x\ny:\n"),
@@ -10845,6 +10914,58 @@ mod tests {
             table.get("kage").map(|e| &e.route),
             Some(VendorRoute::Codex { thread_id, .. }) if thread_id == "thread-kage"
         ));
+    }
+
+    #[test]
+    fn discover_codex_routes_keeps_session_index_aliases_and_recency_order() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let codex = home.join(".codex");
+        let sessions = codex.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join("rollout-matching.jsonl");
+        fs::write(&rollout, r#"{"id":"matching","cwd":"rollout-cwd"}"#).unwrap();
+        set_mtime(&rollout, 2_000);
+
+        let index = codex.join("session_index.jsonl");
+        fs::write(
+            &index,
+            [
+                r#"{"id":" primary ","thread_id":"fallback","agentName":" Primary ","persona":"fallback","cwd":" ./raw ","updated_at":"1970-01-01T00:00:03.500Z"}"#,
+                r#"{"thread_id":"","persona":"legacy","cwd":"","updated_at":"1970-01-01T00:00:00Z"}"#,
+                r#"{"id":"matching","agentName":"recent","cwd":7,"updated_at":"1970-01-01T00:00:04Z"}"#,
+                r#"{"id":null,"thread_id":"ignored","agentName":"null-id"}"#,
+                r#"{"id":7,"thread_id":"ignored","agentName":"numeric-id"}"#,
+                r#"{"id":"ignored","agentName":null,"persona":"null-persona"}"#,
+                r#"{"id":"ignored","agentName":7,"persona":"numeric-persona"}"#,
+                r#"{"id":"ignored","agentName":" ","persona":"blank-persona"}"#,
+                r#"{"id":"ignored","agentName":" Status "}"#,
+                r#"{"id":"ignored","agentName":"broken"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        set_mtime(&index, 1_000);
+
+        let mut table = RouteTable::default();
+        table.discover_codex_routes(home, &At::from_unix_millis(5_000));
+        assert_eq!(table.entries.len(), 3, "{:?}", table.entries);
+        for (persona, thread_id, cwd, millis) in [
+            ("primary", " primary ", Some(" ./raw "), 3_500),
+            ("legacy", "", Some(""), 1_000),
+            ("recent", "matching", None, 2_000),
+        ] {
+            let entry = table.get(persona).unwrap();
+            assert_eq!(
+                entry.route,
+                VendorRoute::Codex {
+                    thread_id: thread_id.into(),
+                    cwd: cwd.map(PathBuf::from),
+                },
+                "{persona}",
+            );
+            assert_eq!(entry.updated_at.unix_millis(), millis, "{persona}");
+        }
     }
 
     #[test]
@@ -11642,7 +11763,7 @@ mod tests {
             sessions_dir.join("4242.json"),
             serde_json::json!({
                 "pid": 4242,
-                "sessionId": "claude-native-session-uuid",
+                "sessionId": "  claude-native-session-uuid  ",
                 "messagingSocketPath": sock_path,
             })
             .to_string(),
@@ -11651,7 +11772,12 @@ mod tests {
 
         let home_str = home.to_str().unwrap();
         let sock_str = sock_path.to_str().unwrap();
-        for env_sid in [None, Some(""), Some("   ")] {
+        for (env_sid, expected_sid) in [
+            (None, "claude-native-session-uuid"),
+            (Some(""), "claude-native-session-uuid"),
+            (Some("   "), "claude-native-session-uuid"),
+            (Some("  exported  "), "  exported  "),
+        ] {
             let mut pairs = vec![
                 ("HOME", home_str),
                 ("CLAUDE_CODE_MESSAGING_SOCKET", sock_str),
@@ -11668,7 +11794,7 @@ mod tests {
                     ..
                 } => {
                     assert_eq!(pid, 4242);
-                    assert_eq!(session_id, "claude-native-session-uuid");
+                    assert_eq!(session_id, expected_sid);
                     assert_eq!(key_path.as_deref(), Some(key_file.as_path()));
                 }
                 other => panic!("expected Claude route, got {other:?}"),

@@ -12,8 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Components that belong to no product: the ones that serve every product (the binary's entry
 /// point, the MCP catalog writer and the installer's I/O), FerroBrowse, which ships inside
 /// the `fl` binary and has no product of its own, the standalone host crates, the concrete
-/// vendor host adapters (`fl_vendor_adapters`) composed at `fl_cli`, and the adapter
-/// contracts and libraries from FerroHost.
+/// adapter composition at `fl_cli`, and the adapter contracts and libraries from FerroHost.
 pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_cli",
     "fl_mcp",
@@ -21,19 +20,78 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_browse",
     "fl_host",
     "fl_host_proto",
-    "fl_vendor_adapters",
+    VENDOR_ADAPTER_COMPONENT,
+    VENDOR_ADAPTER_COMPAT_COMPONENT,
+    NATIVE_ADAPTER_REGISTRY_COMPONENT,
     "ferrohost_adapter_antigravity",
+    "ferrohost_adapter_claude",
+    CLAUDE_SESSION_MAINTENANCE_COMPONENT,
+    CLAUDE_TERMINAL_COMPONENT,
+    ANTIGRAVITY_CONNECT_RPC_COMPONENT,
+    ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT,
+    "ferrohost_antigravity_permission_syntax",
+    ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT,
+    CLAUDE_MODEL_EVIDENCE_COMPONENT,
+    CLAUDE_QUOTA_EVIDENCE_COMPONENT,
+    CLAUDE_ROUTE_EVIDENCE_COMPONENT,
+    CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT,
+    CODEX_MODEL_EVIDENCE_COMPONENT,
+    CODEX_ROUTE_EVIDENCE_COMPONENT,
+    CODEX_USAGE_EVIDENCE_COMPONENT,
+    GROK_MODEL_EVIDENCE_COMPONENT,
+    GROK_QUOTA_EVIDENCE_COMPONENT,
+    GROK_ROUTE_EVIDENCE_COMPONENT,
+    MUSE_MODEL_EVIDENCE_COMPONENT,
+    MUSE_QUOTA_EVIDENCE_COMPONENT,
+    MUSE_ROUTE_EVIDENCE_COMPONENT,
+    MUSE_TRANSCRIPT_EVIDENCE_COMPONENT,
+    "ferrohost_claude_settings_syntax",
+    "ferrohost_codex_permission_syntax",
+    "ferrohost_grok_permission_syntax",
+    "ferrohost_muse_permission_syntax",
+    "ferrohost_adapter_codex",
+    CODEX_APP_SERVER_CLIENT_COMPONENT,
+    CODEX_APP_SERVER_PROTOCOL_COMPONENT,
+    CODEX_CONFIG_SYNTAX_COMPONENT,
+    CODEX_TERMINAL_COMPONENT,
     "ferrohost_adapter_grok",
+    GROK_TERMINAL_COMPONENT,
+    "ferrohost_adapter_lemonade",
+    LEMONADE_MODEL_EVIDENCE_COMPONENT,
+    LEMONADE_TERMINAL_COMPONENT,
+    "ferrohost_adapter_local",
     "ferrohost_adapter_muse",
+    MUSE_TERMINAL_COMPONENT,
+    "ferrohost_adapter_ollama",
+    OLLAMA_MODEL_EVIDENCE_COMPONENT,
+    OLLAMA_TERMINAL_COMPONENT,
     "ferrohost_adapter_support",
+    MCP_RENDERING_COMPONENT,
+    "ferrohost_antigravity_mcp_target",
+    "ferrohost_claude_mcp_target",
+    "ferrohost_codex_mcp_target",
+    "ferrohost_grok_mcp_target",
+    "ferrohost_muse_mcp_target",
+    "ferrohost_antigravity_attempt",
+    "ferrohost_claude_attempt",
+    "ferrohost_codex_attempt",
+    "ferrohost_grok_attempt",
+    "ferrohost_muse_attempt",
     "ferrohost_contracts",
 ];
 
-/// Architecture component id of the concrete vendor host adapters crate.
+/// Architecture component id of the CLI adapter composition facade.
 pub const VENDOR_ADAPTER_COMPONENT: &str = "fl_vendor_adapters";
 
-/// Workspace Cargo package name of the concrete vendor host adapters crate.
+/// Workspace Cargo package name of the CLI adapter composition facade.
 pub const VENDOR_ADAPTER_PACKAGE: &str = "fl-vendor-adapters";
+
+const VENDOR_ADAPTER_COMPAT_COMPONENT: &str = "fl_vendor_adapter_compat";
+const VENDOR_ADAPTER_COMPAT_PACKAGE: &str = "fl-vendor-adapter-compat";
+const NATIVE_ADAPTER_REGISTRY_COMPONENT: &str = "ferrohost_adapter_registry";
+const NATIVE_ADAPTER_REGISTRY_PACKAGE: &str = "ferrohost-adapter-registry";
+const CLI_COMPONENT: &str = "fl_cli";
+const CLI_PACKAGE: &str = "fl-cli";
 
 /// Architecture component id of the FerroHost vendor adapter contracts crate.
 pub const CONTRACTS_COMPONENT: &str = "ferrohost_contracts";
@@ -41,12 +99,534 @@ pub const CONTRACTS_COMPONENT: &str = "ferrohost_contracts";
 /// Workspace Cargo package name of the FerroHost vendor adapter contracts crate.
 pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
 
-/// Components (`(component_id, package_name)`) that must never depend directly or transitively
-/// on [`VENDOR_ADAPTER_COMPONENT`] / [`VENDOR_ADAPTER_PACKAGE`]. They depend only on the pure
-/// adapter traits. The `Doctor`, `Adapter`, `Launch`, `Session` and `Screen` contracts live in
+const ANTIGRAVITY_CONNECT_RPC_COMPONENT: &str = "ferrohost_antigravity_connect_rpc";
+const ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_model_evidence";
+
+/// Workspace Cargo package name of the Antigravity language-server request leaf.
+pub const ANTIGRAVITY_CONNECT_RPC_PACKAGE: &str = "ferrohost-antigravity-connect-rpc";
+
+/// Workspace package for native Antigravity model ID and observation decoding.
+pub const ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-antigravity-model-evidence";
+
+const ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_route_evidence";
+const CLAUDE_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_claude_route_evidence";
+const CODEX_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_codex_route_evidence";
+const GROK_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_grok_route_evidence";
+const MUSE_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_muse_route_evidence";
+
+const ROUTE_EVIDENCE_COMPONENTS: &[&str] = &[
+    ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT,
+    CLAUDE_ROUTE_EVIDENCE_COMPONENT,
+    CODEX_ROUTE_EVIDENCE_COMPONENT,
+    GROK_ROUTE_EVIDENCE_COMPONENT,
+    MUSE_ROUTE_EVIDENCE_COMPONENT,
+];
+
+/// Workspace Cargo package name of the dependency-free Antigravity hosted route evidence leaf.
+pub const ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-antigravity-route-evidence";
+
+const CLAUDE_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-claude-route-evidence";
+const CODEX_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-codex-route-evidence";
+
+/// Workspace Cargo package names of the native route evidence leaves.
+pub const ROUTE_EVIDENCE_PACKAGES: &[&str] = &[
+    ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE,
+    CLAUDE_ROUTE_EVIDENCE_PACKAGE,
+    CODEX_ROUTE_EVIDENCE_PACKAGE,
+    "ferrohost-grok-route-evidence",
+    "ferrohost-muse-route-evidence",
+];
+
+const CLAUDE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_claude_model_evidence";
+
+/// Workspace Cargo package name of the Claude model and effort evidence leaf.
+pub const CLAUDE_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-claude-model-evidence";
+
+const CLAUDE_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_claude_quota_evidence";
+
+/// Workspace Cargo package name of the Claude account quota request leaf.
+pub const CLAUDE_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-claude-quota-evidence";
+
+const CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_claude_transcript_evidence";
+
+/// Workspace Cargo package name of the Claude assistant usage evidence leaf.
+pub const CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-claude-transcript-evidence";
+
+const CODEX_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_codex_model_evidence";
+
+/// Workspace Cargo package name of the Codex rollout and model-cache evidence leaf.
+pub const CODEX_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-codex-model-evidence";
+
+const CODEX_USAGE_EVIDENCE_COMPONENT: &str = "ferrohost_codex_usage_evidence";
+
+/// Workspace Cargo package name of the Codex transcript usage observation leaf.
+pub const CODEX_USAGE_EVIDENCE_PACKAGE: &str = "ferrohost-codex-usage-evidence";
+
+const GROK_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_grok_model_evidence";
+
+/// Workspace Cargo package name of the Grok session model observation leaf.
+pub const GROK_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-grok-model-evidence";
+
+const GROK_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_grok_quota_evidence";
+
+/// Workspace Cargo package name of the Grok account quota observation leaf.
+pub const GROK_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-grok-quota-evidence";
+
+const MUSE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_muse_model_evidence";
+const MUSE_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_muse_quota_evidence";
+const MUSE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_muse_transcript_evidence";
+
+/// Workspace Cargo package name of the Muse model catalog evidence leaf.
+pub const MUSE_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-muse-model-evidence";
+
+/// Workspace Cargo package name of the Muse account quota evidence leaf.
+pub const MUSE_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-muse-quota-evidence";
+
+/// Workspace Cargo package name of the Muse transcript observation leaf.
+pub const MUSE_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-muse-transcript-evidence";
+
+/// Native evidence leaves with Hub as their only permitted consumer.
+pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
+    CLAUDE_MODEL_EVIDENCE_PACKAGE,
+    CLAUDE_QUOTA_EVIDENCE_PACKAGE,
+    CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
+    CODEX_USAGE_EVIDENCE_PACKAGE,
+    GROK_MODEL_EVIDENCE_PACKAGE,
+    GROK_QUOTA_EVIDENCE_PACKAGE,
+    MUSE_QUOTA_EVIDENCE_PACKAGE,
+    MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
+];
+
+const CLAUDE_SESSION_MAINTENANCE_COMPONENT: &str = "ferrohost_claude_session_maintenance";
+
+/// Workspace Cargo package name of the shared Claude transcript maintenance leaf.
+pub const CLAUDE_SESSION_MAINTENANCE_PACKAGE: &str = "ferrohost-claude-session-maintenance";
+
+const CLAUDE_TERMINAL_COMPONENT: &str = "ferrohost_claude_terminal";
+
+/// Workspace Cargo package name of the shared Claude terminal leaf.
+pub const CLAUDE_TERMINAL_PACKAGE: &str = "ferrohost-claude-terminal";
+
+const CODEX_APP_SERVER_CLIENT_COMPONENT: &str = "ferrohost_codex_app_server_client";
+const CODEX_APP_SERVER_PROTOCOL_COMPONENT: &str = "ferrohost_codex_app_server_protocol";
+
+/// Workspace Cargo package name of the native Codex local control client.
+pub const CODEX_APP_SERVER_CLIENT_PACKAGE: &str = "ferrohost-codex-app-server-client";
+/// Workspace Cargo package name of the native Codex app-server framing leaf.
+pub const CODEX_APP_SERVER_PROTOCOL_PACKAGE: &str = "ferrohost-codex-app-server-protocol";
+
+const CODEX_TERMINAL_COMPONENT: &str = "ferrohost_codex_terminal";
+
+/// Workspace Cargo package name of the shared Codex terminal leaf.
+pub const CODEX_TERMINAL_PACKAGE: &str = "ferrohost-codex-terminal";
+
+const CODEX_CONFIG_SYNTAX_COMPONENT: &str = "ferrohost_codex_config_syntax";
+
+/// Workspace Cargo package name of the TOML-only Codex configuration leaf.
+pub const CODEX_CONFIG_SYNTAX_PACKAGE: &str = "ferrohost-codex-config-syntax";
+
+const GROK_TERMINAL_COMPONENT: &str = "ferrohost_grok_terminal";
+
+/// Workspace Cargo package name of the shared Grok terminal leaf.
+pub const GROK_TERMINAL_PACKAGE: &str = "ferrohost-grok-terminal";
+
+const LEMONADE_TERMINAL_COMPONENT: &str = "ferrohost_lemonade_terminal";
+const LEMONADE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_lemonade_model_evidence";
+
+/// Workspace Cargo package name of the shared Lemonade terminal leaf.
+pub const LEMONADE_TERMINAL_PACKAGE: &str = "ferrohost-lemonade-terminal";
+
+const MUSE_TERMINAL_COMPONENT: &str = "ferrohost_muse_terminal";
+
+/// Workspace Cargo package name of the shared Muse terminal leaf.
+pub const MUSE_TERMINAL_PACKAGE: &str = "ferrohost-muse-terminal";
+
+const OLLAMA_TERMINAL_COMPONENT: &str = "ferrohost_ollama_terminal";
+const OLLAMA_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_ollama_model_evidence";
+
+/// Workspace Cargo package name of the shared Ollama terminal leaf.
+pub const OLLAMA_TERMINAL_PACKAGE: &str = "ferrohost-ollama-terminal";
+
+/// Cargo packages whose dependency boundary includes development and target manifests.
+pub const PERMISSION_SYNTAX_PACKAGES: &[&str] = &[
+    "ferrohost-antigravity-permission-syntax",
+    "ferrohost-claude-settings-syntax",
+    "ferrohost-codex-permission-syntax",
+    "ferrohost-grok-permission-syntax",
+    "ferrohost-muse-permission-syntax",
+];
+
+/// Keep permission syntax declarations independent of policy, launch, and executable adapters.
+pub fn check_permission_syntax_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for dep in package_deps {
+        let from = dep.from_package.trim();
+        let to = dep.to_package.trim();
+        if !PERMISSION_SYNTAX_PACKAGES.contains(&from) || to == from || to == CONTRACTS_PACKAGE {
+            continue;
+        }
+        let renders_json_settings = matches!(
+            from,
+            "ferrohost-claude-settings-syntax" | "ferrohost-antigravity-permission-syntax"
+        );
+        if !(renders_json_settings && to == "serde_json") {
+            problems.push(format!(
+                "package `{from}` must not depend on `{to}` (in `{}`)",
+                dep.manifest_path
+            ));
+        }
+    }
+    for component in &model.components {
+        if component
+            .package
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|package| PERMISSION_SYNTAX_PACKAGES.contains(&package))
+        {
+            for edge in model
+                .edges
+                .iter()
+                .filter(|edge| edge.from == component.id && edge.to != CONTRACTS_COMPONENT)
+            {
+                problems.push(format!(
+                    "component `{}` must not depend on `{}`",
+                    edge.from, edge.to
+                ));
+            }
+        }
+    }
+    problems.sort();
+    problems.dedup();
+    problems
+}
+
+/// Cargo packages that only interpret native local model-list JSON.
+pub const LOCAL_MODEL_EVIDENCE_PACKAGES: &[&str] = &[
+    "ferrohost-lemonade-model-evidence",
+    "ferrohost-ollama-model-evidence",
+];
+
+/// Keep native configuration syntax and evidence leaves isolated from workspace crates.
+pub(crate) fn check_config_and_evidence_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    let mut problems = BTreeSet::new();
+    for dep in package_deps {
+        let from = dep.from_package.trim();
+        let to = dep.to_package.trim();
+        let allowed = match from {
+            CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
+            ANTIGRAVITY_CONNECT_RPC_PACKAGE
+            | ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+            | CLAUDE_MODEL_EVIDENCE_PACKAGE
+            | CLAUDE_ROUTE_EVIDENCE_PACKAGE
+            | CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
+            | CODEX_MODEL_EVIDENCE_PACKAGE
+            | CODEX_ROUTE_EVIDENCE_PACKAGE
+            | CODEX_USAGE_EVIDENCE_PACKAGE
+            | GROK_QUOTA_EVIDENCE_PACKAGE
+            | MUSE_MODEL_EVIDENCE_PACKAGE
+            | MUSE_QUOTA_EVIDENCE_PACKAGE
+            | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
+            GROK_MODEL_EVIDENCE_PACKAGE => matches!(to, "" | "serde_json" | "toml"),
+            CLAUDE_QUOTA_EVIDENCE_PACKAGE | CODEX_APP_SERVER_PROTOCOL_PACKAGE => to.is_empty(),
+            CODEX_APP_SERVER_CLIENT_PACKAGE => matches!(
+                to,
+                "" | "base64"
+                    | CODEX_APP_SERVER_PROTOCOL_PACKAGE
+                    | "libc"
+                    | "ring"
+                    | "semver"
+                    | "serde"
+                    | "serde_json"
+                    | "socket2"
+                    | "tempfile"
+            ),
+            _ if HUB_ONLY_EVIDENCE_PACKAGES.contains(&to) => from == "fl-hub",
+            _ if to == CODEX_APP_SERVER_CLIENT_PACKAGE => from == "fl-wire",
+            _ if to == CODEX_APP_SERVER_PROTOCOL_PACKAGE => {
+                matches!(
+                    from,
+                    "ferrohost-adapter-codex" | CODEX_APP_SERVER_CLIENT_PACKAGE
+                )
+            }
+            _ if to == CODEX_MODEL_EVIDENCE_PACKAGE => {
+                matches!(from, "ferrohost-adapter-codex" | "fl-hub")
+            }
+            _ if ROUTE_EVIDENCE_PACKAGES.contains(&from) => to.is_empty(),
+            _ if LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&from) => to == from || to == "serde_json",
+            _ => continue,
+        };
+        if !allowed {
+            problems.insert(format!(
+                "package `{from}` must not depend on `{to}` (in `{}`)",
+                dep.manifest_path
+            ));
+        }
+    }
+    for component in &model.components {
+        let package = component.package.as_deref().map(str::trim);
+        let permitted_incoming: Option<&[&str]> = if matches!(
+            component.id.as_str(),
+            CLAUDE_MODEL_EVIDENCE_COMPONENT
+                | CLAUDE_QUOTA_EVIDENCE_COMPONENT
+                | CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT
+                | CODEX_USAGE_EVIDENCE_COMPONENT
+                | GROK_MODEL_EVIDENCE_COMPONENT
+                | GROK_QUOTA_EVIDENCE_COMPONENT
+                | MUSE_QUOTA_EVIDENCE_COMPONENT
+                | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
+        ) || package
+            .is_some_and(|p| HUB_ONLY_EVIDENCE_PACKAGES.contains(&p))
+        {
+            Some(&["fl_hub"])
+        } else if component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
+            || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE)
+        {
+            Some(&["fl_wire"])
+        } else if component.id == CODEX_APP_SERVER_PROTOCOL_COMPONENT
+            || package == Some(CODEX_APP_SERVER_PROTOCOL_PACKAGE)
+        {
+            Some(&["ferrohost_adapter_codex", CODEX_APP_SERVER_CLIENT_COMPONENT])
+        } else if component.id == CODEX_MODEL_EVIDENCE_COMPONENT
+            || package == Some(CODEX_MODEL_EVIDENCE_PACKAGE)
+        {
+            Some(&["ferrohost_adapter_codex", "fl_hub"])
+        } else {
+            None
+        };
+        if let Some(permitted) = permitted_incoming {
+            for edge in model
+                .edges
+                .iter()
+                .filter(|edge| edge.to == component.id && !permitted.contains(&edge.from.as_str()))
+            {
+                problems.insert(format!(
+                    "component `{}` must not depend on `{}`",
+                    edge.from, edge.to
+                ));
+            }
+        }
+        if permitted_incoming.is_some()
+            || matches!(
+                component.id.as_str(),
+                ANTIGRAVITY_CONNECT_RPC_COMPONENT
+                    | ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT
+                    | CODEX_CONFIG_SYNTAX_COMPONENT
+                    | LEMONADE_MODEL_EVIDENCE_COMPONENT
+                    | MUSE_MODEL_EVIDENCE_COMPONENT
+                    | OLLAMA_MODEL_EVIDENCE_COMPONENT
+            )
+            || ROUTE_EVIDENCE_COMPONENTS.contains(&component.id.as_str())
+            || package.is_some_and(|package| {
+                package == ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                    || package == ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+                    || package == CODEX_CONFIG_SYNTAX_PACKAGE
+                    || package == MUSE_MODEL_EVIDENCE_PACKAGE
+                    || ROUTE_EVIDENCE_PACKAGES.contains(&package)
+                    || LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package)
+            })
+        {
+            let permits_protocol = component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
+                || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE);
+            for edge in model.edges.iter().filter(|edge| {
+                edge.from == component.id
+                    && !(permits_protocol && edge.to == CODEX_APP_SERVER_PROTOCOL_COMPONENT)
+            }) {
+                problems.insert(format!(
+                    "component `{}` must not depend on `{}`",
+                    edge.from, edge.to
+                ));
+            }
+        }
+    }
+    problems.into_iter().collect()
+}
+
+/// Keep Claude transcript mechanics independent of composition and runtime authority.
+pub(crate) fn check_claude_session_maintenance_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    let mut problems = BTreeSet::new();
+    for dep in package_deps {
+        let from = dep.from_package.trim();
+        let to = dep.to_package.trim();
+        if from == CLAUDE_SESSION_MAINTENANCE_PACKAGE
+            && !matches!(
+                to,
+                CLAUDE_SESSION_MAINTENANCE_PACKAGE
+                    | CLAUDE_TERMINAL_PACKAGE
+                    | CONTRACTS_PACKAGE
+                    | "serde_json"
+            )
+        {
+            problems.insert(format!(
+                "package `{from}` must not depend on `{to}` (in `{}`)",
+                dep.manifest_path
+            ));
+        }
+    }
+    for component in &model.components {
+        if component.id == CLAUDE_SESSION_MAINTENANCE_COMPONENT
+            || component.package.as_deref().map(str::trim)
+                == Some(CLAUDE_SESSION_MAINTENANCE_PACKAGE)
+        {
+            for edge in model.edges.iter().filter(|edge| {
+                edge.from == component.id
+                    && !matches!(
+                        edge.to.as_str(),
+                        CLAUDE_TERMINAL_COMPONENT | CONTRACTS_COMPONENT
+                    )
+            }) {
+                problems.insert(format!(
+                    "component `{}` must not depend on `{}`",
+                    edge.from, edge.to
+                ));
+            }
+        }
+    }
+    problems.into_iter().collect()
+}
+
+/// Native project MCP target metadata and rendering packages.
+pub const MCP_TARGET_PACKAGES: &[&str] = &[
+    "ferrohost-antigravity-mcp-target",
+    "ferrohost-claude-mcp-target",
+    "ferrohost-codex-mcp-target",
+    "ferrohost-grok-mcp-target",
+    "ferrohost-muse-mcp-target",
+];
+
+const MCP_RENDERING_COMPONENT: &str = "ferrohost_mcp_rendering";
+
+/// The contracts-only helper for shared MCP field layouts.
+pub const MCP_RENDERING_PACKAGE: &str = "ferrohost-mcp-rendering";
+
+const MCP_TARGETS_USING_SHARED_RENDERING: &[&str] = &[
+    "ferrohost-claude-mcp-target",
+    "ferrohost-codex-mcp-target",
+    "ferrohost-grok-mcp-target",
+    "ferrohost-muse-mcp-target",
+];
+
+/// Cargo packages that implement standalone CLI attempt dialects.
+pub const ATTEMPT_DIALECT_PACKAGES: &[&str] = &[
+    "ferrohost-antigravity-attempt",
+    "ferrohost-claude-attempt",
+    "ferrohost-codex-attempt",
+    "ferrohost-grok-attempt",
+    "ferrohost-muse-attempt",
+];
+
+/// Keep native attempt formatting and parsing independent of process runners and host adapters.
+pub(crate) fn check_attempt_dialect_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    check_contract_leaf_isolation(package_deps, model, ATTEMPT_DIALECT_PACKAGES, None)
+}
+
+/// Keep project target metadata and rendering independent of the MCP writer and executable adapters.
+pub fn check_mcp_target_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    let leaves = [MCP_TARGET_PACKAGES, &[MCP_RENDERING_PACKAGE]].concat();
+    check_contract_leaf_isolation(
+        package_deps,
+        model,
+        &leaves,
+        Some(ContractLeafDependency {
+            from_packages: MCP_TARGETS_USING_SHARED_RENDERING,
+            to_package: MCP_RENDERING_PACKAGE,
+            to_component: MCP_RENDERING_COMPONENT,
+        }),
+    )
+}
+
+struct ContractLeafDependency {
+    from_packages: &'static [&'static str],
+    to_package: &'static str,
+    to_component: &'static str,
+}
+
+fn check_contract_leaf_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+    leaf_packages: &[&str],
+    allowed_dependency: Option<ContractLeafDependency>,
+) -> Vec<String> {
+    let extra_dependency = |package: &str| {
+        allowed_dependency
+            .as_ref()
+            .filter(|extra| extra.from_packages.contains(&package))
+    };
+    let mut problems: Vec<_> = leaf_packages
+        .iter()
+        .flat_map(|package| {
+            let extra_package = extra_dependency(package).map(|extra| extra.to_package);
+            check_contract_leaf_dependencies(package_deps, package, extra_package)
+        })
+        .collect();
+    for component in &model.components {
+        let Some(package) = component.package.as_deref().map(str::trim) else {
+            continue;
+        };
+        if leaf_packages.contains(&package) {
+            let extra_component = extra_dependency(package).map(|extra| extra.to_component);
+            for edge in model.edges.iter().filter(|edge| {
+                edge.from == component.id
+                    && edge.to != CONTRACTS_COMPONENT
+                    && Some(edge.to.as_str()) != extra_component
+            }) {
+                problems.push(format!(
+                    "component `{}` must not depend on `{}`",
+                    edge.from, edge.to
+                ));
+            }
+        }
+    }
+    problems.sort();
+    problems.dedup();
+    problems
+}
+
+const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[
+    (CLI_COMPONENT, CLI_PACKAGE),
+    (VENDOR_ADAPTER_COMPONENT, VENDOR_ADAPTER_PACKAGE),
+    (
+        VENDOR_ADAPTER_COMPAT_COMPONENT,
+        VENDOR_ADAPTER_COMPAT_PACKAGE,
+    ),
+    (
+        NATIVE_ADAPTER_REGISTRY_COMPONENT,
+        NATIVE_ADAPTER_REGISTRY_PACKAGE,
+    ),
+    (
+        "ferrohost_adapter_antigravity",
+        "ferrohost-adapter-antigravity",
+    ),
+    ("ferrohost_adapter_claude", "ferrohost-adapter-claude"),
+    ("ferrohost_adapter_codex", "ferrohost-adapter-codex"),
+    ("ferrohost_adapter_grok", "ferrohost-adapter-grok"),
+    ("ferrohost_adapter_lemonade", "ferrohost-adapter-lemonade"),
+    ("ferrohost_adapter_local", "ferrohost-adapter-local"),
+    ("ferrohost_adapter_muse", "ferrohost-adapter-muse"),
+    ("ferrohost_adapter_ollama", "ferrohost-adapter-ollama"),
+];
+
+/// Components (`(component_id, package_name)`) isolated from executable adapter composition.
+/// They can use contracts and the shared terminal leaves. The `Doctor`, `Adapter`, `Launch`,
+/// `Session` and `Screen` contracts live in
 /// `ferrohost-contracts` (#635). `VendorHostAdapter` (which extends `Launch` and `Session`) and
 /// `RuntimePort` stay in `fl-core`.
 pub const FORBIDDEN_VENDOR_ADAPTER_CONSUMERS: &[(&str, &str)] = &[
+    ("fl_exec", "fl-exec"),
     ("fl_hub", "fl-hub"),
     ("fl_wire", "fl-wire"),
     ("fl_host", "fl-host"),
@@ -54,7 +634,7 @@ pub const FORBIDDEN_VENDOR_ADAPTER_CONSUMERS: &[(&str, &str)] = &[
 
 /// Non-growing allowlist of pre-existing legacy vendor module paths in `crates/hub`,
 /// `crates/wire`, and the FerroHost daemon. No new vendor-specific module files may be added to
-/// those crates; all new vendor host adapters belong in `crates/vendor-adapters`.
+/// those crates; new native vendor adapters belong in FerroHost.
 pub const LEGACY_VENDOR_MODULE_ALLOWLIST: &[&str] = &[
     "crates/hub/src/cloud_adapters.rs",
     "crates/hub/src/lifecycle/muse_launch_tests.rs",
@@ -110,8 +690,7 @@ fn reaches_in_graph<'a>(
     None
 }
 
-/// Verify that no forbidden consumer package (`fl-hub`, `fl-wire`, `fl-host`) has a direct or
-/// transitive Cargo dependency on `fl-vendor-adapters`.
+/// Verify that Hub, Wire, and Host cannot reach executable composition or full vendor adapters.
 pub fn check_package_dependency_isolation(package_deps: &[PackageDep]) -> Vec<String> {
     let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for dep in package_deps {
@@ -123,15 +702,101 @@ pub fn check_package_dependency_isolation(package_deps: &[PackageDep]) -> Vec<St
     }
     let mut problems = Vec::new();
     for &(_comp, pkg) in FORBIDDEN_VENDOR_ADAPTER_CONSUMERS {
-        if let Some(chain) = reaches_in_graph(&adj, pkg, VENDOR_ADAPTER_PACKAGE) {
-            problems.push(format!(
-                "package `{pkg}` must not depend on `{VENDOR_ADAPTER_PACKAGE}` (found path `{}`)",
-                chain.join(" -> ")
-            ));
+        for &(_, target) in VENDOR_COMPOSITION_TARGETS {
+            if let Some(chain) = reaches_in_graph(&adj, pkg, target) {
+                problems.push(format!(
+                    "package `{pkg}` must not depend on `{target}` (found path `{}`)",
+                    chain.join(" -> ")
+                ));
+            }
         }
     }
     problems.sort();
     problems.dedup();
+    problems
+}
+
+/// Keep the native registry on the CLI -> facade -> registry composition path.
+pub fn check_native_registry_isolation<'a>(
+    package_deps: impl IntoIterator<Item = &'a PackageDep>,
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    let mut problems = native_registry_ingress_problems(
+        package_deps
+            .into_iter()
+            .map(|dep| (dep.from_package.trim(), dep.to_package.trim(), dep)),
+        |dep| {
+            format!(
+                "package `{}` must not depend on `{}` (in `{}`)",
+                dep.from_package, dep.to_package, dep.manifest_path
+            )
+        },
+    );
+    let packages: BTreeMap<_, _> = model
+        .components
+        .iter()
+        .map(|component| {
+            let id = component.id.as_str();
+            let package = component
+                .package
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or(match id {
+                    CLI_COMPONENT => CLI_PACKAGE,
+                    VENDOR_ADAPTER_COMPONENT => VENDOR_ADAPTER_PACKAGE,
+                    NATIVE_ADAPTER_REGISTRY_COMPONENT => NATIVE_ADAPTER_REGISTRY_PACKAGE,
+                    _ => id,
+                });
+            (id, package)
+        })
+        .collect();
+    problems.extend(native_registry_ingress_problems(
+        model.edges.iter().filter_map(|edge| {
+            Some((
+                *packages.get(edge.from.as_str())?,
+                *packages.get(edge.to.as_str())?,
+                edge,
+            ))
+        }),
+        |edge| format!("component `{}` must not depend on `{}`", edge.from, edge.to),
+    ));
+    problems.sort();
+    problems.dedup();
+    problems
+}
+
+fn native_registry_ingress_problems<'a, T>(
+    edges: impl IntoIterator<Item = (&'a str, &'a str, T)>,
+    evidence: impl Fn(T) -> String,
+) -> Vec<String> {
+    let mut incoming = BTreeMap::<_, Vec<_>>::new();
+    for (from, to, edge) in edges {
+        if from != to
+            && matches!(
+                to,
+                NATIVE_ADAPTER_REGISTRY_PACKAGE | VENDOR_ADAPTER_PACKAGE | CLI_PACKAGE
+            )
+        {
+            incoming.entry(to).or_default().push((from, edge));
+        }
+    }
+
+    // Report the first edge that crosses the boundary on each path into the registry.
+    let mut problems = Vec::new();
+    let mut targets = vec![NATIVE_ADAPTER_REGISTRY_PACKAGE];
+    while let Some(target) = targets.pop() {
+        for (from, edge) in incoming.remove(target).into_iter().flatten() {
+            if matches!(
+                (from, target),
+                (VENDOR_ADAPTER_PACKAGE, NATIVE_ADAPTER_REGISTRY_PACKAGE)
+                    | (CLI_PACKAGE, VENDOR_ADAPTER_PACKAGE)
+            ) {
+                targets.push(from);
+            } else {
+                problems.push(evidence(edge));
+            }
+        }
+    }
     problems
 }
 
@@ -156,6 +821,59 @@ pub fn check_contracts_isolation(package_deps: &[PackageDep]) -> Vec<String> {
                     dep.manifest_path
                 )
             })
+        })
+        .collect();
+    problems.sort();
+    problems.dedup();
+    problems
+}
+
+/// Verify that the Claude terminal leaf has no Cargo dependencies beyond the adapter contracts.
+pub fn check_claude_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    check_contract_leaf_dependencies(package_deps, CLAUDE_TERMINAL_PACKAGE, None)
+}
+
+/// Verify that the Codex terminal leaf has no Cargo dependencies beyond the adapter contracts.
+pub fn check_codex_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    check_contract_leaf_dependencies(package_deps, CODEX_TERMINAL_PACKAGE, None)
+}
+
+/// Verify that the Grok terminal leaf has no Cargo dependencies beyond the adapter contracts.
+pub fn check_grok_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    check_contract_leaf_dependencies(package_deps, GROK_TERMINAL_PACKAGE, None)
+}
+
+/// Verify that the Muse terminal leaf has no Cargo dependencies beyond the adapter contracts.
+pub fn check_muse_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    check_contract_leaf_dependencies(package_deps, MUSE_TERMINAL_PACKAGE, None)
+}
+
+/// Verify that the Lemonade and Ollama terminal leaves depend only on the adapter contracts.
+pub fn check_local_terminal_isolation(package_deps: &[PackageDep]) -> Vec<String> {
+    [LEMONADE_TERMINAL_PACKAGE, OLLAMA_TERMINAL_PACKAGE]
+        .into_iter()
+        .flat_map(|package| check_contract_leaf_dependencies(package_deps, package, None))
+        .collect()
+}
+
+fn check_contract_leaf_dependencies(
+    package_deps: &[PackageDep],
+    leaf_package: &str,
+    extra_package: Option<&str>,
+) -> Vec<String> {
+    let mut problems: Vec<_> = package_deps
+        .iter()
+        .filter(|dep| dep.from_package.trim() == leaf_package)
+        .filter_map(|dep| {
+            let to = dep.to_package.trim();
+            (to != leaf_package && to != CONTRACTS_PACKAGE && Some(to) != extra_package).then(
+                || {
+                    format!(
+                        "package `{leaf_package}` must not depend on `{to}` (in `{}`)",
+                        dep.manifest_path
+                    )
+                },
+            )
         })
         .collect();
     problems.sort();
@@ -203,7 +921,7 @@ pub fn check_legacy_vendor_module_allowlist(repo_files: &[String]) -> Vec<String
         });
         if is_vendor_named && !allowed.contains(norm) {
             problems.push(format!(
-                "unallowed vendor module `{norm}` in hub/wire/host; add concrete vendor adapters to `crates/vendor-adapters` instead"
+                "unallowed vendor module `{norm}` in hub/wire/host; add native vendor adapters to FerroHost or FerroLoop wrappers to `crates/vendor-adapter-compat`"
             ));
         }
     }
@@ -282,8 +1000,7 @@ impl<'a> ArchitectureCheck<'a> {
             }
         }
 
-        // Enforce DI/IoC boundary: `fl_hub`, `fl_wire`, and `fl_host` must never reach
-        // `fl_vendor_adapters` directly or transitively in `.fl/architecture.toml`.
+        // Keep the executable's adapter composition above Hub, Wire, and Host.
         let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for edge in &self.model.edges {
             adj.entry(edge.from.as_str())
@@ -291,13 +1008,20 @@ impl<'a> ArchitectureCheck<'a> {
                 .insert(edge.to.as_str());
         }
         for &(comp, _pkg) in FORBIDDEN_VENDOR_ADAPTER_CONSUMERS {
-            if let Some(chain) = reaches_in_graph(&adj, comp, VENDOR_ADAPTER_COMPONENT) {
-                out.push(format!(
-                    "component `{comp}` must not depend on `{VENDOR_ADAPTER_COMPONENT}` (found path `{}`)",
-                    chain.join(" -> ")
-                ));
+            for &(target, _) in VENDOR_COMPOSITION_TARGETS {
+                if let Some(chain) = reaches_in_graph(&adj, comp, target) {
+                    out.push(format!(
+                        "component `{comp}` must not depend on `{target}` (found path `{}`)",
+                        chain.join(" -> ")
+                    ));
+                }
             }
         }
+
+        out.extend(check_native_registry_isolation(
+            std::iter::empty(),
+            self.model,
+        ));
 
         // The contracts depend on nothing else in the model.
         for edge in self
@@ -309,6 +1033,23 @@ impl<'a> ArchitectureCheck<'a> {
             out.push(format!(
                 "component `{CONTRACTS_COMPONENT}` must not depend on `{}`; it depends on no FerroLoop component",
                 edge.to
+            ));
+        }
+
+        for edge in self.model.edges.iter().filter(|edge| {
+            matches!(
+                edge.from.as_str(),
+                CLAUDE_TERMINAL_COMPONENT
+                    | CODEX_TERMINAL_COMPONENT
+                    | GROK_TERMINAL_COMPONENT
+                    | LEMONADE_TERMINAL_COMPONENT
+                    | MUSE_TERMINAL_COMPONENT
+                    | OLLAMA_TERMINAL_COMPONENT
+            ) && edge.to != CONTRACTS_COMPONENT
+        }) {
+            out.push(format!(
+                "component `{}` must not depend on `{}`",
+                edge.from, edge.to
             ));
         }
 
@@ -492,6 +1233,305 @@ mod tests {
     }
 
     #[test]
+    fn grok_terminal_can_be_shared_but_reaches_only_the_contracts() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let manifest = default_manifest();
+        let mut model = good_model();
+        model.edges.extend([
+            edge("fl_wire", GROK_TERMINAL_COMPONENT),
+            edge(GROK_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        let mut deps = vec![
+            dep("fl-hub", "fl-wire"),
+            dep("fl-wire", GROK_TERMINAL_PACKAGE),
+            dep(GROK_TERMINAL_PACKAGE, CONTRACTS_PACKAGE),
+        ];
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .is_empty()
+        );
+        assert!(check_grok_terminal_isolation(&deps).is_empty());
+        assert!(check_package_dependency_isolation(&deps).is_empty());
+
+        deps.push(dep(GROK_TERMINAL_PACKAGE, "ferrohost-adapter-grok"));
+        model
+            .edges
+            .push(edge(GROK_TERMINAL_COMPONENT, "ferrohost_adapter_grok"));
+        let problems = ArchitectureCheck::new(&manifest, &model).problems();
+        assert!(problems.iter().any(|p| p.starts_with(
+            "component `ferrohost_grok_terminal` must not depend on `ferrohost_adapter_grok`"
+        )));
+        assert!(problems.iter().any(|p| {
+            p.starts_with("component `fl_hub` must not depend on `ferrohost_adapter_grok`")
+        }));
+        assert_eq!(
+            check_grok_terminal_isolation(&deps),
+            [
+                "package `ferrohost-grok-terminal` must not depend on `ferrohost-adapter-grok` (in `Cargo.toml`)"
+            ]
+        );
+        assert_eq!(
+            check_package_dependency_isolation(&deps),
+            [
+                "package `fl-hub` must not depend on `ferrohost-adapter-grok` (found path `fl-hub -> fl-wire -> ferrohost-grok-terminal -> ferrohost-adapter-grok`)",
+                "package `fl-wire` must not depend on `ferrohost-adapter-grok` (found path `fl-wire -> ferrohost-grok-terminal -> ferrohost-adapter-grok`)",
+            ]
+        );
+    }
+
+    #[test]
+    fn local_terminals_only_depend_on_contracts() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let manifest = default_manifest();
+        let mut model = good_model();
+        model.edges.extend([
+            edge("fl_wire", LEMONADE_TERMINAL_COMPONENT),
+            edge("fl_wire", OLLAMA_TERMINAL_COMPONENT),
+            edge(LEMONADE_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+            edge(OLLAMA_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        let mut deps = vec![
+            dep("fl-wire", LEMONADE_TERMINAL_PACKAGE),
+            dep("fl-wire", OLLAMA_TERMINAL_PACKAGE),
+            dep(LEMONADE_TERMINAL_PACKAGE, CONTRACTS_PACKAGE),
+            dep(OLLAMA_TERMINAL_PACKAGE, CONTRACTS_PACKAGE),
+        ];
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .is_empty()
+        );
+        assert!(check_local_terminal_isolation(&deps).is_empty());
+        assert!(check_package_dependency_isolation(&deps).is_empty());
+
+        model.edges.extend([
+            edge(LEMONADE_TERMINAL_COMPONENT, "ferrohost_adapter_lemonade"),
+            edge(OLLAMA_TERMINAL_COMPONENT, "ferrohost_adapter_ollama"),
+        ]);
+        deps.extend([
+            dep(LEMONADE_TERMINAL_PACKAGE, "ferrohost-adapter-lemonade"),
+            dep(OLLAMA_TERMINAL_PACKAGE, "ferrohost-adapter-ollama"),
+        ]);
+        let problems = ArchitectureCheck::new(&manifest, &model).problems();
+        for (component, catalog) in [
+            (LEMONADE_TERMINAL_COMPONENT, "ferrohost_adapter_lemonade"),
+            (OLLAMA_TERMINAL_COMPONENT, "ferrohost_adapter_ollama"),
+        ] {
+            assert!(problems.contains(&format!(
+                "component `{component}` must not depend on `{catalog}`"
+            )));
+            assert!(problems.contains(&format!(
+                "component `fl_wire` must not depend on `{catalog}` (found path `fl_wire -> {component} -> {catalog}`)"
+            )));
+        }
+        for (package, catalog) in [
+            (LEMONADE_TERMINAL_PACKAGE, "ferrohost-adapter-lemonade"),
+            (OLLAMA_TERMINAL_PACKAGE, "ferrohost-adapter-ollama"),
+        ] {
+            assert!(check_local_terminal_isolation(&deps).contains(&format!(
+                "package `{package}` must not depend on `{catalog}` (in `Cargo.toml`)"
+            )));
+            assert!(check_package_dependency_isolation(&deps).contains(&format!(
+                "package `fl-wire` must not depend on `{catalog}` (found path `fl-wire -> {package} -> {catalog}`)"
+            )));
+        }
+    }
+
+    #[test]
+    fn claude_session_maintenance_stays_below_composition() {
+        let dependency = |to: &str| PackageDep {
+            from_package: CLAUDE_SESSION_MAINTENANCE_PACKAGE.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let mut model = good_model();
+        model
+            .components
+            .iter_mut()
+            .find(|component| component.id == CLAUDE_SESSION_MAINTENANCE_COMPONENT)
+            .unwrap()
+            .package = Some(CLAUDE_SESSION_MAINTENANCE_PACKAGE.into());
+        model.edges.extend([
+            edge(
+                CLAUDE_SESSION_MAINTENANCE_COMPONENT,
+                CLAUDE_TERMINAL_COMPONENT,
+            ),
+            edge(CLAUDE_SESSION_MAINTENANCE_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        let mut deps = vec![
+            dependency(CLAUDE_TERMINAL_PACKAGE),
+            dependency(CONTRACTS_PACKAGE),
+            dependency("serde_json"),
+        ];
+        assert!(check_claude_session_maintenance_isolation(&deps, &model).is_empty());
+
+        deps.push(dependency("ferrohost-adapter-claude"));
+        model
+            .edges
+            .push(edge(CLAUDE_SESSION_MAINTENANCE_COMPONENT, "fl_wire"));
+        assert_eq!(
+            check_claude_session_maintenance_isolation(&deps, &model),
+            [
+                "component `ferrohost_claude_session_maintenance` must not depend on `fl_wire`",
+                "package `ferrohost-claude-session-maintenance` must not depend on `ferrohost-adapter-claude` (in `Cargo.toml`)",
+            ],
+        );
+    }
+
+    #[test]
+    fn claude_terminal_only_depends_on_contracts() {
+        let dependency = |to: &str| PackageDep {
+            from_package: CLAUDE_TERMINAL_PACKAGE.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let manifest = default_manifest();
+        let mut model = good_model();
+        model.edges.extend([
+            edge("fl_wire", CLAUDE_TERMINAL_COMPONENT),
+            edge(CLAUDE_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .is_empty()
+        );
+        assert!(check_claude_terminal_isolation(&[dependency(CONTRACTS_PACKAGE)]).is_empty());
+
+        model.edges.push(edge(CLAUDE_TERMINAL_COMPONENT, "fl_core"));
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .iter()
+                .any(|problem| {
+                    problem == "component `ferrohost_claude_terminal` must not depend on `fl_core`"
+                })
+        );
+        assert_eq!(
+            check_claude_terminal_isolation(&[
+                dependency(CONTRACTS_PACKAGE),
+                dependency("fl-core")
+            ]),
+            ["package `ferrohost-claude-terminal` must not depend on `fl-core` (in `Cargo.toml`)"],
+        );
+    }
+
+    #[test]
+    fn codex_terminal_only_depends_on_contracts() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let manifest = default_manifest();
+        let mut model = good_model();
+        model.edges.extend([
+            edge("fl_hub", "fl_wire"),
+            edge("fl_wire", CODEX_TERMINAL_COMPONENT),
+            edge("fl_vendor_adapters", CODEX_TERMINAL_COMPONENT),
+            edge(CODEX_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        let mut deps = vec![
+            dep("fl-hub", "fl-wire"),
+            dep("fl-wire", CODEX_TERMINAL_PACKAGE),
+            dep("fl-vendor-adapters", CODEX_TERMINAL_PACKAGE),
+            dep(CODEX_TERMINAL_PACKAGE, CONTRACTS_PACKAGE),
+        ];
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .is_empty()
+        );
+        assert!(check_codex_terminal_isolation(&deps).is_empty());
+        assert!(check_package_dependency_isolation(&deps).is_empty());
+
+        deps.push(dep(CODEX_TERMINAL_PACKAGE, "fl-vendor-adapters"));
+        model
+            .edges
+            .push(edge(CODEX_TERMINAL_COMPONENT, "fl_vendor_adapters"));
+        let problems = ArchitectureCheck::new(&manifest, &model).problems();
+        assert!(problems.iter().any(|p| p.starts_with(
+            "component `ferrohost_codex_terminal` must not depend on `fl_vendor_adapters`"
+        )));
+        assert!(
+            problems.iter().any(
+                |p| p.starts_with("component `fl_hub` must not depend on `fl_vendor_adapters`")
+            )
+        );
+        assert_eq!(
+            check_codex_terminal_isolation(&deps),
+            [
+                "package `ferrohost-codex-terminal` must not depend on `fl-vendor-adapters` (in `Cargo.toml`)"
+            ]
+        );
+        assert_eq!(
+            check_package_dependency_isolation(&deps),
+            [
+                "package `fl-hub` must not depend on `fl-vendor-adapters` (found path `fl-hub -> fl-wire -> ferrohost-codex-terminal -> fl-vendor-adapters`)",
+                "package `fl-wire` must not depend on `fl-vendor-adapters` (found path `fl-wire -> ferrohost-codex-terminal -> fl-vendor-adapters`)",
+            ]
+        );
+    }
+
+    #[test]
+    fn muse_terminal_only_depends_on_contracts() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let manifest = default_manifest();
+        let mut model = good_model();
+        model.edges.extend([
+            edge("fl_wire", MUSE_TERMINAL_COMPONENT),
+            edge("ferrohost_adapter_muse", MUSE_TERMINAL_COMPONENT),
+            edge(MUSE_TERMINAL_COMPONENT, CONTRACTS_COMPONENT),
+        ]);
+        let mut deps = vec![
+            dep("fl-wire", MUSE_TERMINAL_PACKAGE),
+            dep("ferrohost-adapter-muse", MUSE_TERMINAL_PACKAGE),
+            dep(MUSE_TERMINAL_PACKAGE, CONTRACTS_PACKAGE),
+        ];
+        assert!(
+            ArchitectureCheck::new(&manifest, &model)
+                .problems()
+                .is_empty()
+        );
+        assert!(check_muse_terminal_isolation(&deps).is_empty());
+        assert!(check_package_dependency_isolation(&deps).is_empty());
+
+        deps.push(dep(MUSE_TERMINAL_PACKAGE, "ferrohost-adapter-muse"));
+        model
+            .edges
+            .push(edge(MUSE_TERMINAL_COMPONENT, "ferrohost_adapter_muse"));
+        let problems = ArchitectureCheck::new(&manifest, &model).problems();
+        assert!(problems.iter().any(|p| p.starts_with(
+            "component `ferrohost_muse_terminal` must not depend on `ferrohost_adapter_muse`"
+        )));
+        assert_eq!(
+            check_muse_terminal_isolation(&deps),
+            [
+                "package `ferrohost-muse-terminal` must not depend on `ferrohost-adapter-muse` (in `Cargo.toml`)"
+            ]
+        );
+        assert_eq!(
+            check_package_dependency_isolation(&deps),
+            [
+                "package `fl-wire` must not depend on `ferrohost-adapter-muse` (found path `fl-wire -> ferrohost-muse-terminal -> ferrohost-adapter-muse`)"
+            ]
+        );
+    }
+
+    #[test]
     fn package_dependency_isolation_and_legacy_vendor_allowlist_enforce_boundary() {
         let clean_deps = vec![
             PackageDep {
@@ -531,7 +1571,7 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        allowed_files.push("crates/vendor-adapters/src/codex.rs".into());
+        allowed_files.push("crates/vendor-adapter-compat/src/codex.rs".into());
         assert!(check_legacy_vendor_module_allowlist(&allowed_files).is_empty());
 
         allowed_files.push("crates/wire/src/agy_adapter.rs".into());

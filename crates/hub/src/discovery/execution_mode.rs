@@ -9,7 +9,7 @@
 //! |-------------|-------------------------------------------------------------------------------------|
 //! | Claude Code | newest `permissionMode` in the transcript (`permission-mode` records, user turns), |
 //! |             | else `~/.claude/settings.json` `permissions.defaultMode`                            |
-//! | Codex       | newest `turn_context` (else `session_meta`) `collaboration_mode.mode == plan`, or   |
+//! | Codex       | newest stating `turn_context` or `session_meta`: `collaboration_mode.mode == plan`, or |
 //! |             | `approval_policy` + `sandbox_policy.type`; else `~/.codex/config.toml`              |
 //! |             | `approval_policy` + `sandbox_mode`                                                  |
 //! | Grok        | `~/.grok/config.toml` `[ui] yolo = true`, else `[ui] permission_mode`               |
@@ -17,6 +17,11 @@
 //! | Muse        | `~/.config/muse/settings.json` `permissions.default_profile`                        |
 
 use super::*;
+use ferrohost_claude_model_evidence::settings_path as claude_settings_path;
+use ferrohost_claude_settings_syntax::default_permission_mode as claude_default_permission_mode;
+use ferrohost_claude_transcript_evidence as claude_transcript;
+use ferrohost_codex_config_syntax::{self as codex_config, ApprovalBehavior};
+use ferrohost_codex_model_evidence::{self as codex_rollout, RolloutPermissionMode};
 
 /// Longest accepted vendor mode value.
 const EXECUTION_MODE_MAX_CHARS: usize = 64;
@@ -69,31 +74,8 @@ pub(super) fn session_execution_mode(
 
 // --- Claude Code ------------------------------------------------------------
 
-/// Newest `permissionMode` in Claude transcript JSONL. Claude writes a
-/// `{"type":"permission-mode","permissionMode":...}` record when the mode starts or changes,
-/// and stamps `permissionMode` on each user turn. Subagent (sidechain) lines and lines that
-/// do not parse are skipped. The newest remaining record that carries a `permissionMode` key
-/// decides: if its value is not a usable mode the answer is `None`, never an older record's.
-///
-/// Only the transcript text handed in is read, and the caller reads a bounded tail of the
-/// file, so in a very long session the newest record may fall outside it; the caller then
-/// falls back to the settings default.
 fn claude_transcript_mode(jsonl: &str) -> Option<String> {
-    jsonl
-        .lines()
-        .rev()
-        .find_map(|line| {
-            if !line.contains("\"permissionMode\"") {
-                return None;
-            }
-            let val: Value = serde_json::from_str(line.trim()).ok()?;
-            if val.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-                return None;
-            }
-            let mode = val.get("permissionMode")?;
-            Some(mode.as_str().and_then(normalize_execution_mode))
-        })
-        .flatten()
+    normalize_execution_mode(&claude_transcript::latest_permission_mode(jsonl)?)
 }
 
 /// Transcript first, else the user-level `~/.claude/settings.json` `permissions.defaultMode`.
@@ -101,84 +83,36 @@ fn claude_transcript_mode(jsonl: &str) -> Option<String> {
 /// not, so a project that overrides the default can differ from what is reported here.
 fn claude_execution_mode(transcript: Option<&str>, home: Option<&Path>) -> Option<String> {
     transcript.and_then(claude_transcript_mode).or_else(|| {
-        let settings = read_json_file(&home?.join(".claude").join("settings.json"))?;
-        normalize_execution_mode(settings.pointer("/permissions/defaultMode")?.as_str()?)
+        let settings = read_json_file(&claude_settings_path(home?))?;
+        normalize_execution_mode(claude_default_permission_mode(&settings)?)
     })
 }
 
 // --- Codex ------------------------------------------------------------------
 
-/// The mode for a Codex `approval_policy` and sandbox (`sandbox_policy.type` in a rollout,
-/// `sandbox_mode` in `config.toml`; the spellings match).
-///
-/// `never` approval with `danger-full-access` is `yolo` (Codex's "bypass approvals and
-/// sandbox"). `full-auto` is `auto`. `on-request`, `on-failure` and `untrusted` ask the user,
-/// so they are `default`. Any other approval value passes through. A sandbox with no
-/// approval policy states no mode.
-fn codex_mode_from(approval: Option<&str>, sandbox: Option<&str>) -> Option<String> {
-    let approval = approval?.trim().to_ascii_lowercase();
-    let sandbox = sandbox.map(|s| s.trim().to_ascii_lowercase());
-    match approval.as_str() {
-        "never" if sandbox.as_deref() == Some("danger-full-access") => Some("yolo".to_string()),
-        "full-auto" => Some("auto".to_string()),
-        "on-request" | "on-failure" | "untrusted" => Some("default".to_string()),
-        other => normalize_execution_mode(other),
+fn codex_display_mode(behavior: ApprovalBehavior<'_>) -> Option<String> {
+    match behavior {
+        ApprovalBehavior::Bypass => Some("yolo".to_owned()),
+        ApprovalBehavior::Automatic => Some("auto".to_owned()),
+        ApprovalBehavior::Prompt => Some("default".to_owned()),
+        ApprovalBehavior::Other(policy) => normalize_execution_mode(policy),
     }
 }
 
-/// Mode from the newest rollout line that states one. `collaboration_mode.mode` `plan` wins
-/// over the approval and sandbox pair. Lines that are not `turn_context` or `session_meta`,
-/// do not parse, or carry neither `approval_policy` nor `collaboration_mode` are skipped. The
-/// newest line that carries either one decides: if it yields no mode (a structured approval
-/// policy, a missing one, an unusable value) the answer is `None`, never an older line's.
 fn codex_rollout_mode(jsonl: &str) -> Option<String> {
-    jsonl
-        .lines()
-        .rev()
-        .find_map(|line| {
-            if !line.contains("approval_policy") && !line.contains("collaboration_mode") {
-                return None;
-            }
-            let val: Value = serde_json::from_str(line.trim()).ok()?;
-            if !matches!(
-                val.get("type").and_then(Value::as_str),
-                Some("turn_context" | "session_meta")
-            ) {
-                return None;
-            }
-            let payload = val.get("payload")?;
-            if payload.get("approval_policy").is_none()
-                && payload.get("collaboration_mode").is_none()
-            {
-                return None;
-            }
-            if payload
-                .pointer("/collaboration_mode/mode")
-                .and_then(Value::as_str)
-                .is_some_and(|m| m.eq_ignore_ascii_case("plan"))
-            {
-                return Some(Some("plan".to_string()));
-            }
-            let sandbox = payload
-                .pointer("/sandbox_policy/type")
-                .or_else(|| payload.get("sandbox_policy"))
-                .or_else(|| payload.get("sandbox_mode"))
-                .and_then(Value::as_str);
-            Some(codex_mode_from(
-                payload.get("approval_policy").and_then(Value::as_str),
-                sandbox,
-            ))
-        })
-        .flatten()
+    match codex_rollout::latest_permission_mode(jsonl)? {
+        RolloutPermissionMode::Plan => Some("plan".to_owned()),
+        RolloutPermissionMode::Approval { policy, sandbox } => {
+            codex_display_mode(codex_config::approval_behavior(&policy, sandbox.as_deref()))
+        }
+    }
 }
 
 fn codex_execution_mode(transcript: Option<&str>, home: Option<&Path>) -> Option<String> {
     transcript.and_then(codex_rollout_mode).or_else(|| {
-        let config = read_toml_file(&home?.join(".codex").join("config.toml"))?;
-        codex_mode_from(
-            toml_non_empty_str(&config, "approval_policy").as_deref(),
-            toml_non_empty_str(&config, "sandbox_mode").as_deref(),
-        )
+        let path = codex_config::config_path(&codex_config::default_config_home(home?));
+        let config = read_toml_file(&path)?;
+        codex_display_mode(codex_config::configured_approval_behavior(&config)?)
     })
 }
 
@@ -369,6 +303,7 @@ mod tests {
     fn codex_maps_approval_and_sandbox_pairs() {
         for (approval, sandbox, want) in [
             ("never", "danger-full-access", Some("yolo")),
+            (" NeVeR ", " DANGER-FULL-ACCESS ", Some("yolo")),
             ("on-request", "workspace-write", Some("default")),
             ("on-failure", "workspace-write", Some("default")),
             ("untrusted", "read-only", Some("default")),
@@ -377,6 +312,7 @@ mod tests {
             // Not in the table: the vendor's word, never a guess.
             ("never", "workspace-write", Some("never")),
             ("Granular-Thing", "read-only", Some("granular-thing")),
+            (" Accept_Edits ", "read-only", Some("accept-edits")),
         ] {
             let jsonl = lines(&[turn_context(approval.into(), sandbox, "default")]);
             assert_eq!(
@@ -411,6 +347,39 @@ mod tests {
             )])
         );
         assert_eq!(codex_rollout_mode(&back).as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn codex_rollout_sandbox_aliases_respect_presence_and_precedence() {
+        use serde_json::json;
+
+        for (mut payload, want) in [
+            (json!({"sandbox_mode": "danger-full-access"}), "yolo"),
+            (
+                json!({"sandbox_policy": "danger-full-access", "sandbox_mode": "read-only"}),
+                "yolo",
+            ),
+            (
+                json!({"sandbox_policy": {"type": "read-only"}, "sandbox_mode": "danger-full-access"}),
+                "never",
+            ),
+            (
+                json!({"sandbox_policy": {"type": null}, "sandbox_mode": "danger-full-access"}),
+                "never",
+            ),
+            (
+                json!({"sandbox_policy": null, "sandbox_mode": "danger-full-access"}),
+                "never",
+            ),
+        ] {
+            payload["approval_policy"] = json!("never");
+            let rollout = lines(&[json!({"type": "session_meta", "payload": payload})]);
+            assert_eq!(
+                codex_rollout_mode(&rollout).as_deref(),
+                Some(want),
+                "{rollout}"
+            );
+        }
     }
 
     #[test]

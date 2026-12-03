@@ -6,6 +6,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use ferrohost_claude_route_evidence::{
+    MESSAGING_SOCKET_ENV,
+    hook::{self as claude_hook, HookEvent},
+    sessions_root,
+};
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs, reports_to,
     validate_agent_identity,
@@ -2182,32 +2187,22 @@ fn vendor_hook_response(
         return Ok(json!({}));
     }
     let payload: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
-    if payload
-        .get("stop_hook_active")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if claude_hook::stop_hook_active(&payload) {
         return Ok(json!({}));
     }
     let env_grok_event = std::env::var("GROK_HOOK_EVENT").ok();
-    let event_name = payload
-        .get("hook_event_name")
-        .or_else(|| payload.get("hookEventName"))
-        .or_else(|| payload.get("event"))
-        .and_then(Value::as_str)
-        .or(env_grok_event.as_deref())
-        .unwrap_or("Stop");
-    let mut transcript_path = payload
-        .get("transcript_path")
-        .and_then(Value::as_str)
-        .map(PathBuf::from);
-    let hook_cwd = payload
-        .get("cwd")
-        .and_then(Value::as_str)
+    let event = HookEvent::from_name(
+        claude_hook::event_field(&payload)
+            .or_else(|| payload.get("hookEventName"))
+            .or_else(|| payload.get("event"))
+            .and_then(Value::as_str)
+            .or(env_grok_event.as_deref()),
+    );
+    let mut transcript_path = claude_hook::transcript_path(&payload).map(PathBuf::from);
+    let hook_cwd = claude_hook::working_directory(&payload)
         .map(PathBuf::from)
         .unwrap_or_else(|| env.cwd.to_path_buf());
-    let session_id = payload
-        .get("session_id")
+    let session_id = claude_hook::session_field(&payload)
         .or_else(|| payload.get("sessionId"))
         .or_else(|| payload.get("thread_id"))
         .and_then(Value::as_str)
@@ -2341,7 +2336,7 @@ fn vendor_hook_response(
     let has_foreign_agy_env = persona_source == PersonaSource::Env
         && (std::env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some_and(|v| !v.is_empty())
             || std::env::var_os("ANTIGRAVITY_AGENT").is_some_and(|v| !v.is_empty()));
-    let claude_sock_pid = std::env::var_os("CLAUDE_CODE_MESSAGING_SOCKET").and_then(|sock| {
+    let claude_sock_pid = std::env::var_os(MESSAGING_SOCKET_ENV).and_then(|sock| {
         Path::new(&sock)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -2387,7 +2382,7 @@ fn vendor_hook_response(
     } else if !is_muse
         && !is_grok
         && !is_codex
-        && let Some(sock) = std::env::var_os("CLAUDE_CODE_MESSAGING_SOCKET")
+        && let Some(sock) = std::env::var_os(MESSAGING_SOCKET_ENV)
     {
         let socket_path = PathBuf::from(sock);
         let pid = socket_path
@@ -2395,9 +2390,9 @@ fn vendor_hook_response(
             .and_then(|s| s.to_str())
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or_else(std::process::id);
-        let key_path = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| {
-            resolve_claude_key_path(&h.join(".claude").join("sessions"), pid, &socket_path)
-        });
+        let key_path = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|h| resolve_claude_key_path(&sessions_root(&h), pid, &socket_path));
         Some(VendorRoute::Claude {
             pid,
             session_id: session_id.clone(),
@@ -2435,9 +2430,13 @@ fn vendor_hook_response(
             native_session_id: session_id.clone(),
         };
         return Ok(
-            match execute_hosted_claude_hook(&hook_env, claim, route, event_name == "SessionStart")
-            {
-                Ok(items) => vendor_hook_output(event_name, &persona, &items),
+            match execute_hosted_claude_hook(
+                &hook_env,
+                claim,
+                route,
+                event == HookEvent::SessionStart,
+            ) {
+                Ok(items) => vendor_hook_output(event, &persona, &items),
                 Err(error) => {
                     eprintln!("fl wire: {error}");
                     json!({})
@@ -2518,10 +2517,10 @@ fn vendor_hook_response(
         true,
     )
     .unwrap_or_default();
-    Ok(vendor_hook_output(event_name, &persona, &items))
+    Ok(vendor_hook_output(event, &persona, &items))
 }
 
-fn vendor_hook_output(event_name: &str, persona: &str, items: &[WireInboxItem]) -> Value {
+fn vendor_hook_output(event: HookEvent, persona: &str, items: &[WireInboxItem]) -> Value {
     if items.is_empty() {
         return json!({});
     }
@@ -2540,19 +2539,9 @@ fn vendor_hook_output(event_name: &str, persona: &str, items: &[WireInboxItem]) 
     }
     let combined = formatted.join("\n\n---\n\n");
 
-    match event_name {
-        "Stop" => json!({
-            "decision": "block",
-            "reason": format!("Incoming FerroWire message(s) for '{persona}':\n\n{combined}"),
-        }),
-        "UserPromptSubmit" | "PostToolUse" | "SessionStart" => json!({
-            "hookSpecificOutput": {
-                "hookEventName": event_name,
-                "additionalContext": format!("Incoming FerroWire message(s) for '{persona}':\n\n{combined}"),
-            }
-        }),
-        _ => json!({}),
-    }
+    event.render_response(&format!(
+        "Incoming FerroWire message(s) for '{persona}':\n\n{combined}"
+    ))
 }
 
 fn execute_hosted_claude_hook(
@@ -4308,6 +4297,51 @@ pub(crate) mod tests {
         let out = rig.run("grok", grok_hook_payload("sid-h"));
         assert_eq!(out, json!({}));
         assert_eq!(rig.route_of("jarvis"), Some(agy_route("conv-1")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_grok_event_signal_does_not_supply_an_event_name() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let rig = HookRig::new(Some("jarvis"));
+        // SAFETY: the rig holds the env lock and restores the variable on drop.
+        unsafe {
+            std::env::set_var("GROK_HOOK_EVENT", std::ffi::OsString::from_vec(vec![0xff]));
+        }
+        let env = StateEnv {
+            explicit_db: Some(&rig.db),
+            default_store: &rig.db,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        env.open_for_scope(Some(&StateScope::Workspace))
+            .unwrap()
+            .send_wire(SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "ferris".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("jarvis".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: true,
+                subject: "Hook fallback".into(),
+                body: "Check the default reply.".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: now_at(),
+            })
+            .unwrap();
+
+        let out = rig.run("claude", json!({"session_id": "grok-from-env"}));
+        assert_eq!(out["decision"], "block");
+        assert!(out["reason"].as_str().unwrap().contains("Hook fallback"));
+        assert!(matches!(
+            rig.route_of("jarvis"),
+            Some(VendorRoute::Grok { session_id, .. }) if session_id == "grok-from-env"
+        ));
     }
 
     #[test]

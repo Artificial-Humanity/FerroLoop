@@ -109,6 +109,9 @@ pub enum ArchViolation {
         to_component: String,
         evidence: String,
     },
+    ForbiddenDependency {
+        evidence: String,
+    },
     UnmappedPackage {
         package: String,
         manifest_path: String,
@@ -129,6 +132,7 @@ impl fmt::Display for ArchViolation {
                 f,
                 "undeclared dependency `{from_component} -> {to_component}` ({evidence})"
             ),
+            Self::ForbiddenDependency { evidence } => write!(f, "forbidden dependency: {evidence}"),
             Self::UnmappedPackage {
                 package,
                 manifest_path,
@@ -350,6 +354,27 @@ pub fn check_architecture_conformance(
     let matchers = compile_component_matchers(model)?;
 
     let mut violations = Vec::new();
+    violations.extend(
+        crate::install::check_permission_syntax_isolation(package_deps, model)
+            .into_iter()
+            .chain(crate::install::check_config_and_evidence_isolation(
+                package_deps,
+                model,
+            ))
+            .chain(crate::install::check_claude_session_maintenance_isolation(
+                package_deps,
+                model,
+            ))
+            .chain(crate::install::check_mcp_target_isolation(
+                package_deps,
+                model,
+            ))
+            .chain(crate::install::check_attempt_dialect_isolation(
+                package_deps,
+                model,
+            ))
+            .map(|evidence| ArchViolation::ForbiddenDependency { evidence }),
+    );
     let mut unmapped_packages_seen = BTreeSet::new();
     let mut distinct_packages = BTreeSet::new();
 
@@ -764,6 +789,54 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn config_and_model_evidence_edges_are_guarded_by_component_id_or_package_name() {
+        for (stable_id, package_name) in [
+            (
+                "ferrohost_codex_config_syntax",
+                "ferrohost-codex-config-syntax",
+            ),
+            (
+                "ferrohost_lemonade_model_evidence",
+                "ferrohost-lemonade-model-evidence",
+            ),
+            (
+                "ferrohost_ollama_model_evidence",
+                "ferrohost-ollama-model-evidence",
+            ),
+        ] {
+            let padded_package = format!(" {package_name} ");
+            for (id, package) in [
+                (stable_id, None),
+                (stable_id, Some("different-leaf-package")),
+                ("alternate_leaf", Some(padded_package.as_str())),
+            ] {
+                let mut model = sample_model();
+                model.components.push(ArchComponent {
+                    id: id.into(),
+                    title: "Native leaf".into(),
+                    kind: ArchComponentKind::Crate,
+                    description: String::new(),
+                    package: package.map(str::to_owned),
+                    paths: vec!["native/leaf/**".into()],
+                });
+                model.edges.push(ArchEdge {
+                    from: id.into(),
+                    to: "fl_core".into(),
+                    label: "forbidden dependency".into(),
+                });
+                let report = check_architecture_conformance(&model, &[], &[], &[]).unwrap();
+                assert_eq!(
+                    report.violations,
+                    vec![ArchViolation::ForbiddenDependency {
+                        evidence: format!("component `{id}` must not depend on `fl_core`"),
+                    }],
+                    "{stable_id}, component {id}, package {package:?}"
+                );
+            }
+        }
     }
 
     #[test]

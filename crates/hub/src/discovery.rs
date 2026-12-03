@@ -39,11 +39,33 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
+use ferrohost_antigravity_model_evidence as agy_model;
+use ferrohost_antigravity_route_evidence::compact_transcript_path as agy_compact_transcript_path;
+use ferrohost_claude_model_evidence::{
+    ModelSettings, latest_transcript_signal as latest_claude_transcript_signal,
+    settings_path as claude_settings_path,
+};
+use ferrohost_codex_model_evidence::{
+    context_window_for_model as codex_context_window_for_model,
+    listed_model_slugs as codex_listed_models, rollout_settings as codex_rollout_settings,
+};
+use ferrohost_codex_usage_evidence::{normalize_codex_plan, quota_records};
+use ferrohost_grok_model_evidence as grok_model_evidence;
+use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
+use ferrohost_muse_model_evidence::session_catalog_context_limit as muse_catalog_context_limit;
+use ferrohost_muse_route_evidence::is_session_transcript as is_muse_session_transcript;
+use ferrohost_muse_transcript_evidence::{
+    self as muse_transcript, DisplayEvent as MuseDisplayEvent, QuotaEvent as MuseQuotaEvent,
+    latest_model_id as muse_transcript_model_id,
+};
 use fl_core::arch::{
     ArchConformanceReport, ArchitectureModel, PackageDep, SourceReference,
     check_architecture_conformance,
 };
 use fl_core::store::{AgentRegistry, Catalog, Ledger};
+use fl_core::telemetry::AdapterKind;
+use fl_core::vendor_adapter::ModelContextLookup;
 use fl_exec::stamp;
 use fl_store::AnyStore;
 use fl_wire::identity::{RouteTable, VendorRoute, is_native_session_id};
@@ -771,11 +793,16 @@ pub struct WorkspaceArchScan {
 }
 
 /// Discover active sessions from `RouteTable` and recorded `Attempt` runs in `store` (spec §3.2).
+///
+/// Direct `fl-hub` embedders can include the Antigravity and Grok fallback model lists by
+/// installing a registry with their catalog adapters once via [`crate::set_global_catalog_adapters`].
+/// The `fl` CLI installs the registry at Hub startup.
 pub fn discover_sessions(store: &AnyStore) -> Vec<DiscoveredSessionSummary> {
     discover_sessions_with_home(store, None)
 }
 
 /// Discover active sessions with an optional `HOME` directory override for hermetic tests.
+/// See [`discover_sessions`] for catalog adapter setup.
 pub fn discover_sessions_with_home(
     store: &AnyStore,
     home_override: Option<&Path>,
@@ -786,6 +813,7 @@ pub fn discover_sessions_with_home(
 
 /// Discover sessions from a store snapshot. Filesystem route discovery runs here, with no
 /// live [`AnyStore`] borrow.
+/// See [`discover_sessions`] for catalog adapter setup.
 pub fn discover_sessions_from_snapshot(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
@@ -1030,14 +1058,7 @@ fn discover_sessions_from_routes(
                     .as_deref()
                     .filter(|_| is_safe_path_component(conversation_id))
                     .and_then(|h| {
-                        let p = h
-                            .join(".gemini")
-                            .join("antigravity-cli")
-                            .join("brain")
-                            .join(conversation_id)
-                            .join(".system_generated")
-                            .join("logs")
-                            .join("transcript.jsonl");
+                        let p = agy_compact_transcript_path(h, conversation_id);
                         p.is_file().then(|| p.display().to_string())
                     });
                 ("antigravity", None, tpath)
@@ -1208,13 +1229,6 @@ fn discover_sessions_from_routes(
 // Live model discovery (per-adapter model, thinking level, and selectable models)
 // ---------------------------------------------------------------------------
 
-const AGY_DEFAULT_MODELS: [&str; 5] = [
-    "gemini-4-argon",
-    "gemini-3.8-flash",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "gpt-oss-120b",
-];
 const CLAUDE_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"];
 const CODEX_DEFAULT_MODELS: [&str; 5] = [
     "gpt-6.1-terra",
@@ -1223,9 +1237,7 @@ const CODEX_DEFAULT_MODELS: [&str; 5] = [
     "gpt-6-sol",
     "gpt-6-luna",
 ];
-const GROK_DEFAULT_MODELS: [&str; 4] = ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"];
 
-const AGY_LS_SERVICE: &str = "/exa.language_server_pb.LanguageServerService";
 /// Connect and per-read timeout for each language-server call.
 const AGY_RPC_TIMEOUT: Duration = Duration::from_secs(1);
 /// A trajectory grows with the conversation, so it gets a larger body cap than a reset call.
@@ -1306,26 +1318,6 @@ fn muse_model_info(transcript_path: Option<&str>, files: &mut TranscriptReads) -
     }
 }
 
-/// `payload.record.model_id` of the last `runtime.session.metadata` record in `raw`.
-fn muse_transcript_model_id(raw: &str) -> Option<String> {
-    raw.lines()
-        .rev()
-        .filter(|line| line.contains("runtime.session.metadata"))
-        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .filter(|val| {
-            val.get("payload_type").and_then(Value::as_str) == Some("runtime.session.metadata")
-        })
-        .find_map(|val| non_empty_str(val.pointer("/payload/record/model_id")))
-}
-
-fn non_empty_str(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-}
-
 /// Largest config or cache file (`settings.json`, `config.toml`, `models_cache.json`,
 /// `summary.json`) read on a poll. A bigger file counts as unreadable.
 const MODEL_FILE_MAX_BYTES: u64 = 1024 * 1024;
@@ -1363,463 +1355,20 @@ fn toml_non_empty_str(table: &toml::Table, key: &str) -> Option<String> {
 
 // --- Antigravity ------------------------------------------------------------
 
-/// One `clientModelConfigs[]` entry: the full model id (with thinking suffix), the
-/// `MODEL_PLACEHOLDER_*` name that trajectory steps use for it, and its display `label`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AgyConfiguredModel {
-    model_id: String,
-    placeholder: Option<String>,
-    label: Option<String>,
+fn agy_built_in_model_ids() -> Vec<String> {
+    crate::vendors_api::built_in_model_ids(AdapterKind::Antigravity.vendor_id())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AgyModelConfig {
-    models: Vec<AgyConfiguredModel>,
-    default_placeholder: Option<String>,
-}
-
-/// Parse a `GetCascadeModelConfigData` response. `None` when it is not JSON or lists no model.
-fn parse_agy_model_config(body: &str) -> Option<AgyModelConfig> {
-    let val: Value = serde_json::from_str(body).ok()?;
-    let models: Vec<AgyConfiguredModel> = val
-        .get("clientModelConfigs")?
-        .as_array()?
-        .iter()
-        .filter_map(|entry| {
-            Some(AgyConfiguredModel {
-                model_id: non_empty_str(entry.get("modelId"))?,
-                placeholder: non_empty_str(entry.pointer("/modelOrAlias/model")),
-                label: non_empty_str(entry.get("label")),
-            })
-        })
-        .collect();
-    if models.is_empty() {
-        return None;
-    }
-    Some(AgyModelConfig {
-        models,
-        default_placeholder: non_empty_str(
-            val.pointer("/defaultOverrideModelConfig/modelOrAlias/model"),
-        ),
-    })
-}
-
-/// Model of the newest step that names one in a `GetCascadeTrajectory` response
-/// (`trajectory.steps`) or a `GetCascadeTrajectorySteps` response (`steps`): see
-/// [`trajectory_model_from_json`]. A body cut off by the size cap is not valid JSON; the last
-/// `"generatorModel"` string in the text that did arrive is used then.
-fn parse_agy_generator_model(body: &str) -> Option<String> {
-    if let Ok(val) = serde_json::from_str::<Value>(body) {
-        return trajectory_model_from_json(&val);
-    }
-    const KEY: &str = "\"generatorModel\"";
-    let mut latest = None;
-    let mut rest = body;
-    while let Some(at) = rest.find(KEY) {
-        rest = &rest[at + KEY.len()..];
-        let after = rest.trim_start().strip_prefix(':').map(str::trim_start);
-        if let Some(value) = after.and_then(|a| a.strip_prefix('"'))
-            && let Some(end) = value.find('"')
-            && !value[..end].trim().is_empty()
-        {
-            latest = Some(value[..end].trim().to_string());
-        }
-    }
-    latest
-}
-
-/// The steps of a trajectory body: `steps` (a `GetCascadeTrajectorySteps` response), else
-/// `trajectory.steps` (a `GetCascadeTrajectory` response).
-fn agy_steps(val: &Value) -> Option<&Vec<Value>> {
-    val.pointer("/steps")
-        .or_else(|| val.pointer("/trajectory/steps"))
-        .and_then(Value::as_array)
-}
-
-/// Where a step says which model RAN it, in order of precedence on one step: the
-/// `generatorModel` of any planner or tool step, then the `modelUsage.model` that only a
-/// `PLANNER_RESPONSE` step carries (same placeholder form).
-const AGY_RUNNING_MODEL_POINTERS: [&str; 2] =
-    ["/metadata/generatorModel", "/metadata/modelUsage/model"];
-
-/// Where a `CORTEX_STEP_TYPE_USER_INPUT` step says which model the user REQUESTED for the turn
-/// it starts: `userConfig`, else `lastUserConfig`. An input sent while a tool step runs
-/// (`metadata.isInterruptingStep`) is not applied to that turn.
-const AGY_REQUESTED_MODEL_POINTERS: [&str; 2] = [
-    "/userInput/userConfig/plannerConfig/planModel",
-    "/userInput/lastUserConfig/plannerConfig/planModel",
-];
-
-/// Normalize an Antigravity display base name (e.g. `"Gemini 4 Argon"`, `"Claude Sonnet 5.5"`)
-/// to its canonical base model id (`"gemini-4-argon"`, `"claude-sonnet-5-5"`).
-fn normalize_agy_base_model_name(raw: &str) -> String {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    if tokens.is_empty() {
-        return String::new();
-    }
-    for &default_id in &AGY_DEFAULT_MODELS {
-        let default_tokens: Vec<String> = default_id
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase)
-            .collect();
-        if tokens == default_tokens {
-            return default_id.to_string();
-        }
-    }
-    let slug = raw
-        .trim()
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-");
-    let (base, _) =
-        split_agy_thinking_suffix(&fl_wire::vendor_adapter::agy_cli_model_id(&slug, None));
-    base
-}
-
-/// Normalize the target of a `Model Selection` `<USER_SETTINGS_CHANGE>` notice (for example
-/// `"Gemini 4 Argon (Low)"` or `"claude-sonnet-5-5-high"`) into a placeholder or
-/// effort-suffixed model id (`"gemini-4-argon-low"`). Rejects truncated or unbalanced
-/// parentheticals (such as `"Gemini 4 Argon (Hi"`).
-fn normalize_agy_settings_model_target(raw: &str) -> Option<String> {
-    let target = raw
-        .trim()
-        .trim_matches(|c: char| matches!(c, '`' | '\'' | '"'))
-        .trim();
-    if target.is_empty() {
-        return None;
-    }
-    if target.contains('(') || target.contains(')') {
-        let (prefix, paren) = target.split_once('(')?;
-        let prefix = prefix.trim();
-        if prefix.is_empty() || prefix.contains('(') || prefix.contains(')') {
-            return None;
-        }
-        let level_raw = paren.trim().strip_suffix(')')?;
-        if level_raw.contains('(') || level_raw.contains(')') {
-            return None;
-        }
-        let level = level_raw.trim().to_ascii_lowercase();
-        if !matches!(level.as_str(), "low" | "medium" | "high") {
-            return None;
-        }
-        let base = normalize_agy_base_model_name(prefix);
-        return (!base.is_empty()).then(|| format!("{base}-{level}"));
-    }
-    if target.starts_with("MODEL_") {
-        return Some(target.to_string());
-    }
-    let lowered = target.to_ascii_lowercase();
-    let (base_raw, suffix) = split_agy_thinking_suffix(&lowered);
-    let base = normalize_agy_base_model_name(&base_raw);
-    if base.is_empty() {
-        return None;
-    }
-    Some(match suffix {
-        Some(level) => format!("{base}-{level}"),
-        None => base,
-    })
-}
-
-/// Strip all case-insensitive `open_tag ... close_tag` blocks from `text` (and any unclosed
-/// trailing `open_tag` block) so embedded user or system blocks cannot spoof top-level tags.
-fn strip_case_insensitive_tag_blocks(text: &str, open_tag: &str, close_tag: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while let Some(rel_open) = lower[cursor..].find(open_tag) {
-        let open_pos = cursor + rel_open;
-        out.push_str(&text[cursor..open_pos]);
-        let after_open = open_pos + open_tag.len();
-        if let Some(rel_close) = lower[after_open..].find(close_tag) {
-            cursor = after_open + rel_close + close_tag.len();
-        } else {
-            return out;
-        }
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
-
-/// Extract the target model from the latest `<USER_SETTINGS_CHANGE>` block in `text` that
-/// records a `Model Selection` change. Ignores `<USER_SETTINGS_CHANGE>` text quoted inside
-/// `<SYSTEM_MESSAGE>` or `<USER_REQUEST>` blocks, and requires a closing tag.
-fn parse_agy_user_settings_change_model(text: &str) -> Option<String> {
-    const OPEN: &str = "<user_settings_change>";
-    const CLOSE: &str = "</user_settings_change>";
-    let without_sys =
-        strip_case_insensitive_tag_blocks(text, "<system_message>", "</system_message>");
-    let cleaned =
-        strip_case_insensitive_tag_blocks(&without_sys, "<user_request>", "</user_request>");
-    let lower = cleaned.to_ascii_lowercase();
-    let mut search_end = lower.len();
-    while let Some(open_pos) = lower[..search_end].rfind(OPEN) {
-        let content_start = open_pos + OPEN.len();
-        let Some(rel_close) = lower[content_start..].find(CLOSE) else {
-            search_end = open_pos;
-            continue;
-        };
-        let block_end = content_start + rel_close;
-        let block = &cleaned[content_start..block_end];
-        let block_lower = &lower[content_start..block_end];
-        if let Some(sel_pos) = block_lower.find("model selection") {
-            let after_sel = &block[sel_pos + "model selection".len()..];
-            let after_sel_lower = &block_lower[sel_pos + "model selection".len()..];
-            if let Some(to_pos) = after_sel_lower.find(" to ") {
-                let rest = after_sel[to_pos + 4..].trim_start();
-                let mut end = rest.len();
-                for (idx, ch) in rest.char_indices() {
-                    if ch == '\n' || ch == '\r' || rest[idx..].starts_with("</") {
-                        end = idx;
-                        break;
-                    }
-                    if ch == '.' {
-                        let after_dot = &rest[idx + 1..];
-                        if after_dot.is_empty()
-                            || after_dot.starts_with(char::is_whitespace)
-                            || after_dot.starts_with('<')
-                        {
-                            end = idx;
-                            break;
-                        }
-                    }
-                }
-                if let Some(model) = normalize_agy_settings_model_target(&rest[..end]) {
-                    return Some(model);
-                }
-            }
-        }
-        search_end = open_pos;
-    }
-    None
-}
-
-/// True only when `step` is an explicit `USER_INPUT` step (`type` is `USER_INPUT` or
-/// `CORTEX_STEP_TYPE_USER_INPUT`, and any `source` field is `USER_EXPLICIT`).
-fn is_agy_explicit_user_input_step(step: &Value) -> bool {
-    let Some(step_type) = step.get("type").and_then(Value::as_str) else {
-        return false;
-    };
-    if !step_type.eq_ignore_ascii_case("USER_INPUT")
-        && !step_type.eq_ignore_ascii_case("CORTEX_STEP_TYPE_USER_INPUT")
-    {
-        return false;
-    }
-    if let Some(source) = step.get("source").and_then(Value::as_str)
-        && !source.eq_ignore_ascii_case("USER_EXPLICIT")
-    {
-        return false;
-    }
-    true
-}
-
-/// Check an explicit `USER_INPUT` step or transcript line JSON object for a
-/// `<USER_SETTINGS_CHANGE>` model selection. Tool-output (`GENERIC`/`MODEL`) and
-/// `SYSTEM_MESSAGE` steps are ignored.
-fn step_user_settings_change_model(step: &Value) -> Option<String> {
-    if !is_agy_explicit_user_input_step(step) {
-        return None;
-    }
-    for pointer in [
-        "/content",
-        "/userInput/userResponse",
-        "/userInput/query",
-        "/userInput/text",
-    ] {
-        if let Some(text) = step.pointer(pointer).and_then(Value::as_str)
-            && let Some(model) = parse_agy_user_settings_change_model(text)
-        {
-            return Some(model);
-        }
-    }
-    if let Some(items) = step.pointer("/userInput/items").and_then(Value::as_array) {
-        for item in items.iter().rev() {
-            let text = item
-                .get("text")
-                .and_then(Value::as_str)
-                .or_else(|| item.as_str());
-            if let Some(text) = text
-                && let Some(model) = parse_agy_user_settings_change_model(text)
-            {
-                return Some(model);
-            }
-        }
-    }
-    None
-}
-
-/// Model attested by a single trajectory step: its running model (`generatorModel`, else
-/// `modelUsage.model`), or on a non-interrupting user-input step its `<USER_SETTINGS_CHANGE>`
-/// selection or `planModel`.
-fn step_model(step: &Value) -> Option<String> {
-    if let Some(running) = AGY_RUNNING_MODEL_POINTERS
-        .iter()
-        .find_map(|pointer| non_empty_str(step.pointer(pointer)))
-    {
-        return Some(running);
-    }
-    if step
-        .pointer("/metadata/isInterruptingStep")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return None;
-    }
-    step_user_settings_change_model(step).or_else(|| {
-        AGY_REQUESTED_MODEL_POINTERS
-            .iter()
-            .find_map(|pointer| non_empty_str(step.pointer(pointer)))
-    })
-}
-
-/// Newest evidence wins by step order: a non-interrupting `USER_INPUT` `planModel` or
-/// `<USER_SETTINGS_CHANGE>` newer than the last generator step reflects the selection;
-/// otherwise the generator step's model is the attested value.
-fn trajectory_model_from_json(val: &Value) -> Option<String> {
-    agy_steps(val)?.iter().rev().find_map(step_model)
-}
-
-/// Step index of the newest generator step (`generatorModel` or `modelUsage.model`) in a
-/// trajectory JSON response whose first step is at `step_offset`.
-fn last_generator_step_index_from_json(val: &Value, step_offset: u64) -> Option<u64> {
-    let steps = agy_steps(val)?;
-    steps.iter().enumerate().rev().find_map(|(index, step)| {
-        AGY_RUNNING_MODEL_POINTERS
-            .iter()
-            .any(|pointer| non_empty_str(step.pointer(pointer)).is_some())
-            .then_some(step_offset + index as u64)
-    })
-}
-
-/// [`parse_agy_generator_model`] for a body that must be complete. A `GetCascadeTrajectory`
-/// body cut off by the size cap holds the OLDEST steps, so its last `generatorModel` is a
-/// stale early model: a body that is not valid JSON names no model.
-#[cfg(test)]
-fn parse_agy_complete_generator_model(body: &str) -> Option<String> {
-    trajectory_model_from_json(&serde_json::from_str::<Value>(body).ok()?)
-}
-
-/// Split a trailing `-low`, `-medium` or `-high` off a model id. An id with no such suffix
-/// is returned whole with no thinking level.
-pub(crate) fn split_agy_thinking_suffix(model_id: &str) -> (String, Option<String>) {
-    for level in ["low", "medium", "high"] {
-        if let Some(base) = model_id.strip_suffix(&format!("-{level}"))
-            && !base.is_empty()
-        {
-            return (base.to_string(), Some(level.to_string()));
-        }
-    }
-    (model_id.to_string(), None)
-}
-
-/// Match `wanted` against `config.models` by `modelId`, `placeholder`, or `label`. When
-/// multiple configured entries with different thinking suffixes share one `MODEL_PLACEHOLDER_*`
-/// or base label without an explicit level in `wanted`, return `(base, None)` rather than
-/// guessing effort from config order.
-fn match_agy_config_model(
-    config: &AgyModelConfig,
-    wanted: &str,
-) -> Option<(String, Option<String>)> {
-    if let Some(entry) = config
-        .models
-        .iter()
-        .find(|entry| entry.model_id.eq_ignore_ascii_case(wanted))
-    {
-        return Some(split_agy_thinking_suffix(&entry.model_id));
-    }
-    let placeholder_matches: Vec<(String, Option<String>)> = config
-        .models
-        .iter()
-        .filter(|entry| entry.placeholder.as_deref() == Some(wanted))
-        .map(|entry| split_agy_thinking_suffix(&entry.model_id))
-        .collect();
-    if let Some((first_base, first_level)) = placeholder_matches.first() {
-        let unambiguous_level = placeholder_matches
-            .iter()
-            .all(|(base, level)| base == first_base && level == first_level)
-            .then(|| first_level.clone())
-            .flatten();
-        return Some((first_base.clone(), unambiguous_level));
-    }
-    if !wanted.starts_with("MODEL_")
-        && let Some(wanted_norm) = normalize_agy_settings_model_target(wanted)
-    {
-        let (wanted_base, wanted_level) = split_agy_thinking_suffix(&wanted_norm);
-        let label_matches: Vec<(String, Option<String>)> = config
-            .models
-            .iter()
-            .filter_map(|entry| {
-                let label = entry.label.as_deref()?;
-                let label_norm = normalize_agy_settings_model_target(label)?;
-                let (label_base, _) = split_agy_thinking_suffix(&label_norm);
-                let (entry_base, entry_level) = split_agy_thinking_suffix(&entry.model_id);
-                if label.eq_ignore_ascii_case(wanted) || label_norm == wanted_norm {
-                    return Some((entry_base, wanted_level.clone().or(entry_level)));
-                }
-                if label_base == wanted_base
-                    && (wanted_level.is_none() || entry_level == wanted_level)
-                {
-                    return Some((entry_base, wanted_level.clone().or(entry_level)));
-                }
-                None
-            })
-            .collect();
-        if let Some((first_base, first_level)) = label_matches.first() {
-            let unambiguous_level = label_matches
-                .iter()
-                .all(|(base, level)| base == first_base && level == first_level)
-                .then(|| first_level.clone())
-                .flatten();
-            return Some((first_base.clone(), unambiguous_level));
-        }
-    }
-    None
-}
-
-/// Match the trajectory's model (then the config's default placeholder) against the
-/// configured models. The trajectory value is a placeholder, or an effort-suffixed model id
-/// (`claude-sonnet-5-5-high`) as the user's pending choice can be; an id the config does not
-/// list still keeps its base model and effort. A `MODEL_` value the config does not know is
-/// skipped. `available_models` lists each base id once, in config order.
-fn resolve_agy_model_info(config: &AgyModelConfig, placeholder: Option<&str>) -> SessionModelInfo {
-    let mut available_models: Vec<String> = Vec::new();
-    for entry in &config.models {
-        let (base, _) = split_agy_thinking_suffix(&entry.model_id);
-        if !available_models.contains(&base) {
-            available_models.push(base);
-        }
-    }
-    let mut model_is_default = false;
-    let matched = [placeholder, config.default_placeholder.as_deref()]
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, wanted)| wanted.map(|wanted| (index == 1, wanted)))
-        .find_map(|(is_default, wanted)| {
-            let found = match match_agy_config_model(config, wanted) {
-                Some(found) => Some(found),
-                None if !wanted.starts_with("MODEL_") => {
-                    normalize_agy_settings_model_target(wanted)
-                        .map(|normalized| split_agy_thinking_suffix(&normalized))
-                }
-                None => None,
-            };
-            model_is_default = found.is_some() && is_default;
-            found
-        });
-    let (model, thinking_level) = match matched {
-        Some((base, level)) => (Some(base), level),
-        None => (None, None),
-    };
+fn resolve_agy_model_info(
+    config: &agy_model::ModelConfig,
+    placeholder: Option<&str>,
+) -> SessionModelInfo {
+    let resolved = agy_model::resolve_model(config, placeholder, &agy_built_in_model_ids);
     SessionModelInfo {
-        model,
-        thinking_level,
-        available_models,
-        model_is_default,
+        model: resolved.model,
+        thinking_level: resolved.thinking_level,
+        available_models: resolved.available_models,
+        model_is_default: resolved.source == Some(agy_model::ModelSource::ConfigDefault),
     }
 }
 
@@ -1827,14 +1376,14 @@ fn offline_agy_model_info() -> SessionModelInfo {
     SessionModelInfo {
         model: None,
         thinking_level: None,
-        available_models: owned_strings(&AGY_DEFAULT_MODELS),
+        available_models: agy_built_in_model_ids(),
         model_is_default: false,
     }
 }
 
 type AgyCache<K, V> = Mutex<BTreeMap<K, (Instant, Option<V>)>>;
 
-static AGY_CONFIG_CACHE: AgyCache<u16, AgyModelConfig> = Mutex::new(BTreeMap::new());
+static AGY_CONFIG_CACHE: AgyCache<u16, agy_model::ModelConfig> = Mutex::new(BTreeMap::new());
 static AGY_PLACEHOLDER_CACHE: AgyCache<(u16, String), String> = Mutex::new(BTreeMap::new());
 
 /// `Some(entry)` while `key` has a live cache entry. A cached miss lives for the shorter
@@ -1885,7 +1434,7 @@ pub(crate) fn agy_rpc(
     body: &str,
     max_bytes: usize,
 ) -> Option<String> {
-    let procedure = format!("{AGY_LS_SERVICE}/{method}");
+    let procedure = format!("{LANGUAGE_SERVER_SERVICE}/{method}");
     let (code, _, resp) = fl_wire::dispatcher::post_agy_connect_rpc_limited(
         port,
         csrf,
@@ -1898,54 +1447,24 @@ pub(crate) fn agy_rpc(
     (code == 200).then_some(resp)
 }
 
-fn agy_cached_model_config(port: u16, csrf: &str) -> Option<AgyModelConfig> {
+fn agy_model_rpc(
+    port: u16,
+    csrf: &str,
+    request: ModelObservationRequest<'_>,
+    max_bytes: usize,
+) -> Option<String> {
+    let (method, body) = request.request();
+    agy_rpc(port, csrf, method, &body, max_bytes)
+}
+
+fn agy_cached_model_config(port: u16, csrf: &str) -> Option<agy_model::ModelConfig> {
     if let Some(hit) = agy_cache_get(&AGY_CONFIG_CACHE, &port) {
         return hit;
     }
-    let config = agy_rpc(port, csrf, "GetCascadeModelConfigData", "{}", 1024 * 1024)
-        .and_then(|body| parse_agy_model_config(&body));
+    let config = agy_model_rpc(port, csrf, ModelObservationRequest::Config, 1024 * 1024)
+        .and_then(|body| agy_model::parse_model_config(&body));
     agy_cache_put(&AGY_CONFIG_CACHE, port, config.clone());
     config
-}
-
-/// `step_index` of the newest complete JSON line in an Antigravity transcript tail.
-/// A cut-off first line or a half-written last line is not valid JSON and is skipped.
-fn agy_last_step_index(tail: &str) -> Option<u64> {
-    tail.lines().rev().find_map(|line| {
-        let val: Value = serde_json::from_str(line.trim()).ok()?;
-        val.get("step_index").and_then(Value::as_u64)
-    })
-}
-
-/// Model from a `<USER_SETTINGS_CHANGE>` in the transcript tail when that line is newer
-/// than the last generator (`PLANNER_RESPONSE`) line in the transcript tail, along with
-/// its `step_index`.
-fn agy_transcript_tail_settings_model(tail: &str) -> Option<(Option<u64>, String)> {
-    for line in tail.lines().rev() {
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        let step_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-        if step_type.eq_ignore_ascii_case("PLANNER_RESPONSE")
-            || step_type.eq_ignore_ascii_case("CORTEX_STEP_TYPE_PLANNER_RESPONSE")
-            || AGY_RUNNING_MODEL_POINTERS
-                .iter()
-                .any(|pointer| non_empty_str(val.pointer(pointer)).is_some())
-        {
-            return None;
-        }
-        if val
-            .pointer("/metadata/isInterruptingStep")
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            continue;
-        }
-        if let Some(model) = step_user_settings_change_model(&val) {
-            return Some((val.get("step_index").and_then(Value::as_u64), model));
-        }
-    }
-    None
 }
 
 /// First step the tail-steps call asks for: [`AGY_STEPS_TAIL_MARGIN`] before the transcript's
@@ -1954,30 +1473,8 @@ fn agy_transcript_tail_settings_model(tail: &str) -> Option<(Option<u64>, String
 fn agy_tail_step_offset(transcript_path: Option<&str>) -> u64 {
     transcript_path
         .and_then(|p| read_file_tail(Path::new(p), AGY_TRANSCRIPT_TAIL_BYTES))
-        .and_then(|tail| agy_last_step_index(&tail))
+        .and_then(|tail| agy_model::last_step_index(&tail))
         .map_or(0, |index| index.saturating_sub(AGY_STEPS_TAIL_MARGIN))
-}
-
-/// Resolve a trajectory RPC response body against an optional newer `<USER_SETTINGS_CHANGE>`
-/// from the transcript tail.
-fn parse_agy_trajectory_with_transcript_settings(
-    body: &str,
-    step_offset: u64,
-    tx_settings: Option<&(Option<u64>, String)>,
-    allow_truncated_scan: bool,
-) -> Option<String> {
-    if let Ok(val) = serde_json::from_str::<Value>(body) {
-        if let Some((tx_idx, tx_model)) = tx_settings {
-            let last_gen = last_generator_step_index_from_json(&val, step_offset);
-            if last_gen.is_none_or(|gen_idx| tx_idx.is_none_or(|idx| idx >= gen_idx)) {
-                return Some(tx_model.clone());
-            }
-        }
-        return trajectory_model_from_json(&val);
-    }
-    allow_truncated_scan
-        .then(|| parse_agy_generator_model(body))
-        .flatten()
 }
 
 /// Latest model from `GetCascadeTrajectorySteps`, which returns only the newest steps.
@@ -1993,17 +1490,23 @@ fn agy_tail_generator_model(
     if step_offset == 0 {
         return None;
     }
-    let body =
-        serde_json::json!({ "cascadeId": session_id, "stepOffset": step_offset }).to_string();
-    agy_rpc(
+    agy_model_rpc(
         port,
         csrf,
-        "GetCascadeTrajectorySteps",
-        &body,
+        ModelObservationRequest::TrajectorySteps {
+            conversation_id: session_id,
+            step_offset,
+        },
         AGY_TRAJECTORY_MAX_BYTES,
     )
     .and_then(|resp| {
-        parse_agy_trajectory_with_transcript_settings(&resp, step_offset, tx_settings, true)
+        agy_model::trajectory_model(
+            &resp,
+            step_offset,
+            tx_settings,
+            true,
+            &agy_built_in_model_ids,
+        )
     })
 }
 
@@ -2019,7 +1522,7 @@ fn agy_cached_generator_model(
     }
     let tx_settings = transcript_path
         .and_then(|p| read_file_tail(Path::new(p), AGY_TRANSCRIPT_TAIL_BYTES))
-        .and_then(|tail| agy_transcript_tail_settings_model(&tail));
+        .and_then(|tail| agy_model::transcript_settings_model(&tail, &agy_built_in_model_ids));
     // A long conversation's full trajectory can be tens of megabytes, so ask for the newest
     // steps first. The full call runs only when that fast path finds no model.
     let placeholder = agy_tail_generator_model(
@@ -2030,16 +1533,22 @@ fn agy_cached_generator_model(
         tx_settings.as_ref(),
     )
     .or_else(|| {
-        let body = serde_json::json!({ "cascadeId": session_id }).to_string();
-        agy_rpc(
+        agy_model_rpc(
             port,
             csrf,
-            "GetCascadeTrajectory",
-            &body,
+            ModelObservationRequest::Trajectory {
+                conversation_id: session_id,
+            },
             AGY_TRAJECTORY_MAX_BYTES,
         )
         .and_then(|resp| {
-            parse_agy_trajectory_with_transcript_settings(&resp, 0, tx_settings.as_ref(), false)
+            agy_model::trajectory_model(
+                &resp,
+                0,
+                tx_settings.as_ref(),
+                false,
+                &agy_built_in_model_ids,
+            )
         })
     })
     .or_else(|| tx_settings.map(|(_, model)| model));
@@ -2181,193 +1690,10 @@ fn str_tail(text: &str, max_bytes: u64) -> &str {
     &text[start..]
 }
 
-/// Canonical Claude model id for a `/model` display name (`Opus 5.5`), a `settings.json`
-/// shorthand (`opus`) or a dated id (`claude-sonnet-5-5-20261001`), compared case-insensitively.
-/// A bare family name means that family's current model. Any other id passes through unchanged.
-fn normalize_claude_model(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    for id in [
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-haiku-5-5",
-        "claude-haiku-4-5",
-    ] {
-        if lower == id
-            || lower
-                .strip_prefix(id)
-                .is_some_and(|rest| rest.starts_with('-'))
-        {
-            return id.to_string();
-        }
-    }
-    let mut words = lower.split_whitespace();
-    let (Some(family), version) = (words.next(), words.next()) else {
-        return trimmed.to_string();
-    };
-    let current = match family {
-        "opus" | "sonnet" => "5-5",
-        "haiku" => "4-5",
-        _ => return trimmed.to_string(),
-    };
-    let version = match version {
-        None => current.to_string(),
-        Some(v) => match v.split_once('.') {
-            Some((major, minor))
-                if !major.is_empty()
-                    && !minor.is_empty()
-                    && major
-                        .bytes()
-                        .chain(minor.bytes())
-                        .all(|b| b.is_ascii_digit()) =>
-            {
-                format!("{major}-{minor}")
-            }
-            _ => return trimmed.to_string(),
-        },
-    };
-    format!("claude-{family}-{version}")
-}
-
-/// The model and effort a `/model` command left in a transcript line:
-/// ``<local-command-stdout>Set model to `Opus 5.5` ... with `high` effort</local-command-stdout>``.
-/// Only a genuine user turn whose whole text is that local-command output counts, so a prompt
-/// that merely quotes the sentence, or an API-request blob that embeds one, is not a model change.
-fn claude_local_command_stdout(val: &Value) -> Option<String> {
-    if val.get("type").and_then(Value::as_str) != Some("user") {
-        return None;
-    }
-    let content = val.pointer("/message/content")?;
-    let text = match content {
-        Value::String(s) => s.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|b| {
-                (b.get("type").and_then(Value::as_str) == Some("text"))
-                    .then(|| b.get("text").and_then(Value::as_str))
-                    .flatten()
-            })
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => return None,
-    };
-    text.trim()
-        .strip_prefix("<local-command-stdout>")?
-        .strip_suffix("</local-command-stdout>")
-        .map(str::to_string)
-}
-
-/// The level an `/effort` command left in a transcript line:
-/// `<local-command-stdout>Set effort level to medium (saved ...): ...</local-command-stdout>`.
-fn claude_effort_command(val: &Value) -> Option<String> {
-    let inner = claude_local_command_stdout(val)?;
-    let rest = inner.trim().strip_prefix("Set effort level to ")?;
-    let token = rest
-        .split_whitespace()
-        .next()?
-        .trim_matches(|c: char| c == '`' || c.is_ascii_punctuation());
-    plain_bounded_str(
-        Some(&Value::String(token.to_string())),
-        CODEX_EFFORT_MAX_CHARS,
-    )
-}
-
-fn claude_model_command(val: &Value) -> Option<(String, Option<String>)> {
-    let inner = claude_local_command_stdout(val)?;
-    let rest = inner.trim().strip_prefix("Set model to `")?;
-    let (name, after) = rest.split_once('`')?;
-    let name = plain_bounded_str(Some(&Value::String(name.to_string())), MODEL_ID_MAX_CHARS)?;
-    let effort = after
-        .split_once("with `")
-        .and_then(|(_, tail)| tail.split_once("` effort"))
-        .and_then(|(level, _)| {
-            plain_bounded_str(
-                Some(&Value::String(level.to_string())),
-                CODEX_EFFORT_MAX_CHARS,
-            )
-        });
-    Some((normalize_claude_model(&name), effort))
-}
-
-/// The newest model signal in Claude transcript JSONL: a `/model` command's `Set model to`
-/// output or an assistant turn's `message.model` (or top-level `model`), whichever is last in the
-/// file. The effort is the newest `/model` command's, when that command names the same model.
-/// Claude Code's `<synthetic>` placeholder is not a model name and is skipped.
-fn latest_claude_transcript_signal(jsonl: &str) -> Option<(String, Option<String>)> {
-    let mut winner: Option<String> = None;
-    // The newest `/effort` command seen so far (the scan runs newest to oldest).
-    let mut effort_cmd: Option<String> = None;
-    // The winning assistant turn's own `effort` / `perTurnEffort` (a session launched with
-    // `--effort` writes no `/effort` command), and the `/effort` command newer than that turn.
-    let mut turn_effort: Option<String> = None;
-    let mut newer_cmd: Option<String> = None;
-    for line in jsonl.lines().rev() {
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if effort_cmd.is_none() {
-            effort_cmd = claude_effort_command(&val);
-        }
-        if let Some((model, effort)) = claude_model_command(&val) {
-            // The turn's effort beats any command older than the turn; a newer command beats it.
-            let in_use = newer_cmd.clone().or(turn_effort.clone());
-            return match &winner {
-                // An assistant turn after the command names the model in use now.
-                Some(w) if *w != model => Some((w.clone(), in_use.or(effort_cmd))),
-                Some(_) => Some((model, in_use.or(effort_cmd).or(effort))),
-                None => Some((model, effort_cmd.or(effort))),
-            };
-        }
-        if winner.is_none()
-            && let Some(model) =
-                plain_bounded_str(val.pointer("/message/model"), MODEL_ID_MAX_CHARS)
-                    .or_else(|| plain_bounded_str(val.get("model"), MODEL_ID_MAX_CHARS))
-                    .filter(|model| !model.starts_with('<'))
-        {
-            winner = Some(normalize_claude_model(&model));
-            turn_effort = plain_bounded_str(val.get("effort"), CODEX_EFFORT_MAX_CHARS)
-                .or_else(|| plain_bounded_str(val.get("perTurnEffort"), CODEX_EFFORT_MAX_CHARS));
-            newer_cmd = effort_cmd.clone();
-        }
-    }
-    winner.map(|model| (model, newer_cmd.or(turn_effort).or(effort_cmd)))
-}
-
 /// Latest model named in Claude transcript JSONL (see [`latest_claude_transcript_signal`]).
 #[cfg(test)]
 fn latest_claude_transcript_model(jsonl: &str) -> Option<String> {
     latest_claude_transcript_signal(jsonl).map(|(model, _)| model)
-}
-
-/// `~/.claude/settings.json` `model`: `(normalized, as written)`.
-fn claude_settings_model(settings: &Value) -> (Option<String>, Option<String>) {
-    let raw = plain_bounded_str(settings.get("model"), MODEL_ID_MAX_CHARS);
-    let model = raw.as_deref().map(normalize_claude_model);
-    (model, raw)
-}
-
-/// The `settings.json` effort for `model`: the global `effortLevel`, else
-/// `modelSettings.<model>.effortLevel`. The per-model entry is looked up by the canonical id,
-/// and by `settings_raw` (the spelling `settings.json` uses for its own model) only when
-/// `model` is that settings model.
-fn claude_settings_effort(
-    settings: &Value,
-    model: &str,
-    settings_model: Option<&str>,
-    settings_raw: Option<&str>,
-) -> Option<String> {
-    let raw = settings_raw.filter(|_| settings_model == Some(model));
-    plain_bounded_str(settings.get("effortLevel"), CODEX_EFFORT_MAX_CHARS).or_else(|| {
-        [Some(model), raw].into_iter().flatten().find_map(|key| {
-            plain_bounded_str(
-                settings
-                    .get("modelSettings")
-                    .and_then(|m| m.get(key))
-                    .and_then(|m| m.get("effortLevel")),
-                CODEX_EFFORT_MAX_CHARS,
-            )
-        })
-    })
 }
 
 fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
@@ -2388,16 +1714,11 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
     let from_transcript = transcript
         .and_then(|p| read_file_tail(p, CLAUDE_TRANSCRIPT_TAIL_BYTES))
         .and_then(|tail| latest_claude_transcript_signal(&tail));
-    let settings_path = home.map(|h| h.join(".claude").join("settings.json"));
+    let settings_path = home.map(claude_settings_path);
     let settings = settings_path.as_deref().and_then(read_json_file);
-    let (settings_model, settings_raw) = settings
-        .as_ref()
-        .map_or((None, None), claude_settings_model);
-    let settings_effort = |model: &str| {
-        settings.as_ref().and_then(|v| {
-            claude_settings_effort(v, model, settings_model.as_deref(), settings_raw.as_deref())
-        })
-    };
+    let settings = settings.as_ref().map(ModelSettings::decode);
+    let settings_model = settings.as_ref().and_then(ModelSettings::model);
+    let settings_effort = |model: &str| settings.as_ref().and_then(|v| v.effort_for(model));
     let settings_newer = match (
         settings_path.as_deref().and_then(file_mtime),
         transcript.and_then(file_mtime),
@@ -2407,7 +1728,7 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
     };
     let (model, thinking_level, model_is_default) = match from_transcript {
         Some((signal, effort)) if settings_newer && settings_model.is_some() => {
-            let model = settings_model.clone().unwrap_or_default();
+            let model = settings_model.unwrap_or_default().to_owned();
             // The transcript's command effort still holds when settings.json names that model.
             let effort = settings_effort(&model).or(effort.filter(|_| signal == model));
             // It shows, but it is the global default and says nothing about this session
@@ -2419,11 +1740,11 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
             (Some(model), effort, false)
         }
         None => {
-            let effort = settings_model.as_deref().and_then(settings_effort);
+            let effort = settings_model.and_then(settings_effort);
             // No transcript signal: settings.json is the global default, not what this
             // session runs, whether or not it is newer than the transcript.
             let is_default = settings_model.is_some();
-            (settings_model, effort, is_default)
+            (settings_model.map(str::to_owned), effort, is_default)
         }
     };
     SessionModelInfo {
@@ -2435,78 +1756,6 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
 }
 
 // --- Codex ------------------------------------------------------------------
-
-/// `models[].slug` entries whose `visibility` is `list`.
-fn codex_listed_models(cache: &Value) -> Vec<String> {
-    cache
-        .get("models")
-        .and_then(Value::as_array)
-        .map(|models| {
-            models
-                .iter()
-                .filter(|m| m.get("visibility").and_then(Value::as_str) == Some("list"))
-                .filter_map(|m| non_empty_str(m.get("slug")))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Longest accepted per-session model id (Claude and Codex).
-const MODEL_ID_MAX_CHARS: usize = 128;
-/// Longest accepted per-session Codex reasoning effort.
-const CODEX_EFFORT_MAX_CHARS: usize = 32;
-
-/// A trimmed, non-empty, single-line string of at most `max_chars` characters with no
-/// control characters. Anything else is `None`.
-fn plain_bounded_str(value: Option<&Value>, max_chars: usize) -> Option<String> {
-    non_empty_str(value)
-        .filter(|s| s.chars().count() <= max_chars && !s.chars().any(char::is_control))
-}
-
-/// Per-session `(model, thinking_level)` from the newest Codex rollout lines. Each field is
-/// the most recent valid value, found independently across `turn_context` and
-/// `thread_settings_applied` lines: a later line may carry only one of them. A cut-off first
-/// line of a tail is not valid JSON and is skipped like any other malformed line.
-fn codex_rollout_settings(jsonl: &str) -> (Option<String>, Option<String>) {
-    const MODEL_POINTERS: [&str; 4] = [
-        "/payload/model",
-        "/payload/thread_settings/model",
-        "/payload/collaboration_mode/settings/model",
-        "/payload/thread_settings/collaboration_mode/settings/model",
-    ];
-    const EFFORT_POINTERS: [&str; 6] = [
-        "/payload/effort",
-        "/payload/reasoning_effort",
-        "/payload/collaboration_mode/settings/reasoning_effort",
-        "/payload/thread_settings/effort",
-        "/payload/thread_settings/reasoning_effort",
-        "/payload/thread_settings/collaboration_mode/settings/reasoning_effort",
-    ];
-    let (mut model, mut effort) = (None, None);
-    for line in jsonl.lines().rev() {
-        if model.is_some() && effort.is_some() {
-            break;
-        }
-        // Cheap prefilter: a line that names neither key cannot carry a value.
-        if !line.contains("\"model\"") && !line.contains("effort") {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if model.is_none() {
-            model = MODEL_POINTERS
-                .iter()
-                .find_map(|pointer| plain_bounded_str(val.pointer(pointer), MODEL_ID_MAX_CHARS));
-        }
-        if effort.is_none() {
-            effort = EFFORT_POINTERS.iter().find_map(|pointer| {
-                plain_bounded_str(val.pointer(pointer), CODEX_EFFORT_MAX_CHARS)
-            });
-        }
-    }
-    (model, effort)
-}
 
 /// Model and thinking level of a Codex session. The session's rollout transcript names what
 /// the session runs; `~/.codex/config.toml` is only the default when the rollout does not
@@ -2553,56 +1802,31 @@ fn codex_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessi
 
 // --- Grok -------------------------------------------------------------------
 
-/// Keys of the cache's `models` object whose `info.hidden` is not true.
-fn grok_visible_models(cache: &Value) -> Vec<String> {
-    cache
-        .get("models")
-        .and_then(Value::as_object)
-        .map(|models| {
-            models
-                .iter()
-                .filter(|(_, m)| m.pointer("/info/hidden").and_then(Value::as_bool) != Some(true))
-                .map(|(id, _)| id.clone())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn grok_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> SessionModelInfo {
-    let grok_dir = home.map(|h| h.join(".grok"));
     let session_model = transcript_path
         .map(Path::new)
-        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("chat_history.jsonl"))
-        .and_then(Path::parent)
-        .and_then(|dir| read_json_file(&dir.join("summary.json")))
-        .and_then(|summary| non_empty_str(summary.get("current_model_id")));
-    let config = grok_dir
+        .and_then(grok_model_evidence::session_summary_path)
+        .and_then(|path| read_json_file(&path))
         .as_ref()
-        .and_then(|d| read_toml_file(&d.join("config.toml")));
-    // The CLI writes these under `[models]`; accept them at the top level too.
-    let config_str = |key: &str| {
-        let models = config
-            .as_ref()?
-            .get("models")
-            .and_then(toml::Value::as_table);
-        models
-            .and_then(|t| toml_non_empty_str(t, key))
-            .or_else(|| toml_non_empty_str(config.as_ref()?, key))
-    };
-    let mut available_models = grok_dir
+        .and_then(grok_model_evidence::reported_model);
+    let config = home.and_then(|home| read_toml_file(&grok_model_evidence::config_path(home)));
+    let mut available_models = home
+        .and_then(|home| read_json_file(&grok_model_evidence::model_cache_path(home)))
         .as_ref()
-        .and_then(|d| read_json_file(&d.join("models_cache.json")))
-        .map(|cache| grok_visible_models(&cache))
+        .map(grok_model_evidence::visible_model_ids)
         .unwrap_or_default();
     if available_models.is_empty() {
-        available_models = owned_strings(&GROK_DEFAULT_MODELS);
+        available_models = crate::vendors_api::built_in_model_ids(AdapterKind::Grok.vendor_id());
     }
-    let config_model = config_str("default");
+    let defaults = config
+        .as_ref()
+        .map(grok_model_evidence::model_defaults)
+        .unwrap_or_default();
     // The config default stands in when summary.json names no model; it is no live report.
-    let model_is_default = session_model.is_none() && config_model.is_some();
+    let model_is_default = session_model.is_none() && defaults.model.is_some();
     SessionModelInfo {
-        model: session_model.or(config_model),
-        thinking_level: config_str("default_reasoning_effort"),
+        model: session_model.or(defaults.model),
+        thinking_level: defaults.reasoning_effort,
         available_models,
         model_is_default,
     }
@@ -2625,14 +1849,7 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
     if !is_safe_path_component(session_id) {
         return None;
     }
-    let agy = home
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("brain")
-        .join(session_id)
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
+    let agy = agy_compact_transcript_path(home, session_id);
     if agy.is_file() {
         return Some(agy.display().to_string());
     }
@@ -2843,10 +2060,7 @@ fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
 }
 
 fn parse_reset_instant_from_reason(reason: &str) -> Option<u64> {
-    const MARKER: &str = "resets at ";
-    let idx = reason.find(MARKER)?;
-    let token = reason[idx + MARKER.len()..].split_whitespace().next()?;
-    parse_iso8601_unix_millis(token)
+    muse_transcript::reset_token_from_reason(reason).and_then(parse_iso8601_unix_millis)
 }
 
 pub(crate) fn parse_timestamp_value_ms(raw: &Value) -> Option<u64> {
@@ -2882,38 +2096,6 @@ fn normalize_epoch_number_ms(n: u64) -> Option<u64> {
         Some(n / 1000)
     } else {
         Some(n / 1_000_000)
-    }
-}
-
-fn codex_window(value: Option<&Value>, window_minutes: u64) -> Option<QuotaWindowUsage> {
-    let value = value?;
-    let used_percent = json_f64(value.get("used_percent"))?;
-    let window_minutes = value
-        .get("window_minutes")
-        .and_then(Value::as_u64)
-        .filter(|minutes| *minutes > 0)
-        .unwrap_or(window_minutes);
-    let resets_at_ms = value.get("resets_at").and_then(|raw| {
-        raw.as_i64()
-            .or_else(|| raw.as_u64().map(|n| n as i64))
-            .or_else(|| raw.as_f64().map(|n| n as i64))
-            .filter(|secs| *secs > 0)
-            .map(|secs| (secs as u64).saturating_mul(1000))
-    });
-    Some(QuotaWindowUsage {
-        used_percent,
-        window_minutes: Some(window_minutes),
-        resets_at_ms,
-    })
-}
-
-/// Normalize Codex's legacy plan spelling for display.
-pub(crate) fn normalize_codex_plan(plan: &str) -> String {
-    let key = plan.trim().to_ascii_lowercase();
-    if matches!(key.as_str(), "prolite" | "pro_lite" | "pro-lite") {
-        "pro".to_owned()
-    } else {
-        plan.to_owned()
     }
 }
 
@@ -3343,41 +2525,20 @@ pub(crate) fn propagate_codex_sibling_quota(
 fn codex_quota_from_rollout(raw: &str) -> Option<SessionQuotaUsage> {
     let now_ms = fl_exec::stamp::now().unix_millis();
     let mut latest = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || !trimmed.contains("\"token_count\"")
-            || !trimmed.contains("rate_limits")
-        {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if val.get("type").and_then(Value::as_str) != Some("event_msg")
-            || val.pointer("/payload/type").and_then(Value::as_str) != Some("token_count")
-        {
-            continue;
-        }
-        let Some(limits) = val
-            .pointer("/payload/rate_limits")
-            .filter(|v| v.is_object())
-        else {
-            continue;
-        };
-        let observed_at_ms = val.get("timestamp").and_then(parse_timestamp_value_ms);
-        let tier = limits
-            .get("plan_type")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(normalize_codex_plan);
-        let mut exhausted_reason = limits
-            .get("rate_limit_reached_type")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let mut raw_primary = codex_window(limits.get("primary"), 300);
-        let mut raw_secondary = codex_window(limits.get("secondary"), 10_080);
+    for record in quota_records(raw) {
+        let observed_at_ms = record.timestamp.as_ref().and_then(parse_timestamp_value_ms);
+        let tier = record.tier;
+        let mut exhausted_reason = record.exhausted_reason;
+        let mut raw_primary = record.primary.map(|window| QuotaWindowUsage {
+            used_percent: window.used_percent,
+            window_minutes: Some(window.window_minutes.unwrap_or(300)),
+            resets_at_ms: window.resets_at_ms,
+        });
+        let mut raw_secondary = record.secondary.map(|window| QuotaWindowUsage {
+            used_percent: window.used_percent,
+            window_minutes: Some(window.window_minutes.unwrap_or(10_080)),
+            resets_at_ms: window.resets_at_ms,
+        });
         if raw_secondary.is_none()
             && raw_primary
                 .as_ref()
@@ -3436,44 +2597,13 @@ fn codex_quota_from_rollout(raw: &str) -> Option<SessionQuotaUsage> {
 
 fn grok_quota_from_home(home: &Path) -> Option<SessionQuotaUsage> {
     let now_ms = fl_exec::stamp::now().unix_millis();
-    let raw = read_transcript_lossy(
-        &home.join(".grok").join("logs").join("unified.jsonl"),
-        QUOTA_LOG_TAIL_BYTES,
-    )
-    .ok()?;
+    let raw = read_transcript_lossy(&billing_log_path(home), QUOTA_LOG_TAIL_BYTES).ok()?;
     let mut latest: Option<SessionQuotaUsage> = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if !trimmed.contains("billing: fetched credits config") {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if val.get("msg").and_then(Value::as_str) != Some("billing: fetched credits config") {
-            continue;
-        }
-        let Some(ctx) = val.get("ctx") else {
-            continue;
-        };
-        let line_observed_ms = val
-            .get("time")
-            .or_else(|| val.get("timestamp"))
-            .and_then(parse_timestamp_value_ms);
-        let tier = ctx
-            .get("subscriptionTier")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let used_percent = json_f64(ctx.pointer("/config/creditUsagePercent"));
-        let resets_at_ms = ctx
-            .pointer("/config/currentPeriod/end")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                ctx.pointer("/config/billingPeriodEnd")
-                    .and_then(Value::as_str)
-            })
-            .and_then(parse_iso8601_unix_millis);
+    for record in billing_records(&raw) {
+        let line_observed_ms = record.observed_at().and_then(parse_timestamp_value_ms);
+        let tier = record.tier().map(str::to_string);
+        let used_percent = json_f64(record.credit_usage_percent());
+        let resets_at_ms = record.reset_at().and_then(parse_iso8601_unix_millis);
         let had_usage_entry = used_percent.is_some();
         let secondary_window = used_percent
             .map(|used_percent| QuotaWindowUsage {
@@ -3515,39 +2645,22 @@ fn muse_quota_from_session(raw: &str) -> Option<SessionQuotaUsage> {
     let mut exhausted_reason = None;
     let mut resets_at_ms = None;
     let mut observed_at_ms = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains("runtime.session") {
-            continue;
+    for event in muse_transcript::quota_events(raw) {
+        match event {
+            MuseQuotaEvent::ModelCompleted => {
+                exhausted_reason = None;
+                resets_at_ms = None;
+                observed_at_ms = None;
+            }
+            MuseQuotaEvent::Exhausted {
+                reason,
+                observed_at,
+            } => {
+                resets_at_ms = parse_reset_instant_from_reason(&reason);
+                exhausted_reason = Some(reason);
+                observed_at_ms = observed_at.as_ref().and_then(parse_timestamp_value_ms);
+            }
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if val.get("payload_type").and_then(Value::as_str) != Some("runtime.session") {
-            continue;
-        }
-        let kind = val.pointer("/payload/event/kind").and_then(Value::as_str);
-        if kind == Some("model_completed") {
-            exhausted_reason = None;
-            resets_at_ms = None;
-            observed_at_ms = None;
-            continue;
-        }
-        if !matches!(kind, Some("model_failure_terminal_intent" | "failed")) {
-            continue;
-        }
-        let Some(reason) = val.pointer("/payload/event/reason").and_then(Value::as_str) else {
-            continue;
-        };
-        if !reason.contains("Subscription quota exhausted") {
-            continue;
-        }
-        resets_at_ms = parse_reset_instant_from_reason(reason);
-        exhausted_reason = Some(reason.to_string());
-        observed_at_ms = val
-            .get("recorded_at")
-            .or_else(|| val.get("timestamp"))
-            .and_then(parse_timestamp_value_ms);
     }
     let exhausted_reason = exhausted_reason?;
     if resets_at_ms.is_some_and(|reset| reset <= now_ms) {
@@ -4127,7 +3240,7 @@ fn adapter_for_transcript(path: &Path) -> Option<String> {
     if lossy.contains(".grok") {
         return Some("grok".to_string());
     }
-    if file_name == "session.jsonl" && lossy.contains("muse") {
+    if is_muse_session_transcript(path) && lossy.contains("muse") {
         return Some("muse".to_string());
     }
     if lossy.contains(".claude") {
@@ -4173,51 +3286,13 @@ fn grok_catalog_windows(tpath: &Path, model_id: &str) -> Option<(Option<u64>, Ve
     grok_catalog_windows_in(grok_dir, model_id)
 }
 
-/// What Grok's `models_cache.json` says about one model id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum GrokCatalogLookup {
-    /// The cache is missing, cannot be parsed, has no `models` table, or the model's entry has
-    /// no `info`.
-    Unreadable,
-    /// The cache was read and has no model with exactly this id.
-    Absent,
-    /// The model's own `context_window` and its sorted, de-duplicated `context_windows`.
-    Found {
-        window: Option<u64>,
-        offered: Vec<u64>,
-    },
-}
-
-/// Look `model_id` up in `<grok_dir>/models_cache.json`. The match is exact: case-sensitive, no
-/// alias.
-pub(crate) fn grok_catalog_lookup_in(grok_dir: &Path, model_id: &str) -> GrokCatalogLookup {
+/// Look `model_id` up in the native catalog using the discovery file reader.
+pub(crate) fn grok_catalog_lookup_in(grok_dir: &Path, model_id: &str) -> ModelContextLookup {
     #[cfg(test)]
     cost_counters::bump(&cost_counters::GROK_CATALOG_READS);
-    let Some(cache) = read_json_file(&grok_dir.join("models_cache.json")) else {
-        return GrokCatalogLookup::Unreadable;
-    };
-    let Some(models) = cache.get("models") else {
-        return GrokCatalogLookup::Unreadable;
-    };
-    let Some(entry) = models.get(model_id) else {
-        return GrokCatalogLookup::Absent;
-    };
-    let Some(info) = entry.get("info") else {
-        return GrokCatalogLookup::Unreadable;
-    };
-    let window = info
-        .get("context_window")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0);
-    let offered = info
-        .get("context_windows")
-        .and_then(Value::as_array)
-        .map(|list| list.iter().filter_map(Value::as_u64).collect())
-        .unwrap_or_default();
-    GrokCatalogLookup::Found {
-        window,
-        offered: normalized_windows(offered),
-    }
+    crate::vendors_api::lookup_model_context(AdapterKind::Grok.vendor_id(), model_id, &|name| {
+        read_capped_string(&grok_dir.join(name), MODEL_FILE_MAX_BYTES)
+    })
 }
 
 /// [`grok_catalog_windows`] for a known Grok data directory (`<home>/.grok`).
@@ -4226,7 +3301,7 @@ pub(crate) fn grok_catalog_windows_in(
     model_id: &str,
 ) -> Option<(Option<u64>, Vec<u64>)> {
     match grok_catalog_lookup_in(grok_dir, model_id) {
-        GrokCatalogLookup::Found { window, offered } => Some((window, offered)),
+        ModelContextLookup::Found { window, offered } => Some((window, offered)),
         _ => None,
     }
 }
@@ -4245,60 +3320,16 @@ fn codex_catalog_window(tpath: &Path, raw: &str) -> Option<u64> {
                 .and_then(|c| toml_non_empty_str(&c, "model"))
         })?;
     let cache = read_json_file(&codex_dir.join("models_cache.json"))?;
-    cache
-        .get("models")?
-        .as_array()?
-        .iter()
-        .find(|m| m.get("slug").and_then(Value::as_str) == Some(model.as_str()))?
-        .get("context_window")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
-}
-
-/// A Muse model's `context_limit` from the `model-catalog/*.json` rows (`rows[].model_id`) in
-/// the Muse data directory above `tpath` (the one holding `model-catalog`). The search climbs
-/// from the transcript and stops at the Muse data directory itself (the first ancestor named
-/// `muse` or holding a `sessions` directory), so an unrelated `model-catalog` further up is never
-/// read. Files are read in name order; when several list the same model the first file by name
-/// wins, and within a file the first row naming `model_id` with a positive limit.
-fn muse_catalog_context_limit(tpath: &Path, model_id: &str) -> Option<u64> {
-    let mut catalog_dir = None;
-    for ancestor in tpath.ancestors() {
-        let candidate = ancestor.join("model-catalog");
-        if candidate.is_dir() {
-            catalog_dir = Some(candidate);
-            break;
-        }
-        let is_muse_data_dir =
-            ancestor.file_name().is_some_and(|n| n == "muse") || ancestor.join("sessions").is_dir();
-        if is_muse_data_dir {
-            break;
-        }
-    }
-    let catalog_dir = catalog_dir?;
-    let mut files: Vec<PathBuf> = fs::read_dir(catalog_dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
-    files.sort();
-    files.iter().find_map(|file| {
-        read_json_file(file)?
-            .get("rows")?
-            .as_array()?
-            .iter()
-            .filter(|row| row.get("model_id").and_then(Value::as_str) == Some(model_id))
-            .find_map(|row| {
-                row.get("context_limit")
-                    .and_then(Value::as_u64)
-                    .filter(|&n| n > 0)
-            })
-    })
+    codex_context_window_for_model(&cache, &model)
 }
 
 /// Read server-measured context window token usage for `session_id` when vendor session
 /// metadata (such as Grok `signals.json`/`summary.json`, Claude `message.usage`, Codex `token_count`,
 /// Antigravity `PLANNER_RESPONSE`, or Muse `model_completed`) is available.
+///
+/// Direct `fl-hub` embedders can include Grok context window evidence from `models_cache.json`
+/// by installing a registry with the Grok catalog adapter once via
+/// [`crate::set_global_catalog_adapters`]. The `fl` CLI installs the registry at Hub startup.
 pub fn read_session_context_usage_with_home(
     session_id: &str,
     store: &AnyStore,
@@ -4364,56 +3395,26 @@ fn context_usage_for_transcript(
     files: &mut TranscriptReads,
 ) -> Option<SessionContextUsage> {
     let tpath = PathBuf::from(tpath_str);
-    if tpath.file_name().and_then(|s| s.to_str()) == Some("chat_history.jsonl")
-        && let Some(dir) = tpath.parent()
-    {
-        let signals_val = fs::read_to_string(dir.join("signals.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let summary_val = fs::read_to_string(dir.join("summary.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let usage_val = fs::read_to_string(dir.join("usage.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-
-        let used_tokens = signals_val
-            .as_ref()
-            .and_then(|v| v.get("contextTokensUsed").and_then(Value::as_u64))
-            .filter(|&n| n > 0)
-            .or_else(|| {
-                usage_val.as_ref().and_then(|v| {
-                    v.pointer("/session/totalTokens")
-                        .and_then(Value::as_u64)
-                        .filter(|&n| n > 0)
-                })
-            });
-        // The model the session ran: `summary.json`, else the one `signals.json` counts most.
-        let model_id = summary_val
-            .as_ref()
-            .and_then(|v| non_empty_str(v.get("current_model_id")))
-            .or_else(|| {
-                signals_val
-                    .as_ref()
-                    .and_then(|v| non_empty_str(v.get("primaryModelId")))
-            });
-        // Without token usage this branch answers nothing, so the catalog is not read for it.
-        if let Some(used_tokens) = used_tokens {
-            let (catalog_window, offered_windows) = model_id
+    if let Some(paths) = grok_model_evidence::context_sidecar_paths(&tpath) {
+        let read_sidecar = |path: PathBuf| {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        };
+        let signals = read_sidecar(paths.signals);
+        let summary = read_sidecar(paths.summary);
+        let usage = read_sidecar(paths.usage);
+        if let Some(observation) = grok_model_evidence::context_observation(
+            signals.as_ref(),
+            summary.as_ref(),
+            usage.as_ref(),
+        ) {
+            let (catalog_window, offered_windows) = observation
+                .model_id
                 .as_deref()
                 .and_then(|id| grok_catalog_windows(&tpath, id))
                 .unwrap_or_default();
-            let reported_max = signals_val
-                .as_ref()
-                .and_then(|v| v.get("contextWindowTokens").and_then(Value::as_u64))
-                .filter(|&n| n > 0)
-                .or_else(|| {
-                    summary_val
-                        .as_ref()
-                        .and_then(|v| v.get("context_window").and_then(Value::as_u64))
-                        .filter(|&n| n > 0)
-                });
-            let (max_tokens, source) = match (reported_max, catalog_window) {
+            let (max_tokens, source) = match (observation.reported_max, catalog_window) {
                 (Some(n), _) => (n, ContextWindowSource::Reported),
                 (None, Some(n)) => (n, ContextWindowSource::Catalog),
                 (None, None) => (
@@ -4423,7 +3424,7 @@ fn context_usage_for_transcript(
             };
 
             return Some(SessionContextUsage::new(
-                used_tokens,
+                observation.used_tokens,
                 max_tokens,
                 source,
                 offered_windows,
@@ -4494,56 +3495,25 @@ fn context_usage_for_transcript(
         }
     }
 
-    if tpath.file_name().and_then(|s| s.to_str()) == Some("session.jsonl")
+    if is_muse_session_transcript(&tpath)
         && let Some(raw) = files.raw(tpath_str)
+        && let Some(usage) = muse_transcript::latest_completed_context_usage(raw)
     {
-        for line in raw.lines().rev() {
-            let trimmed_line = line.trim();
-            if trimmed_line.is_empty() || !trimmed_line.contains("\"model_completed\"") {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed_line) else {
-                continue;
-            };
-            if val.pointer("/payload/event/kind").and_then(Value::as_str) == Some("model_completed")
-            {
-                let input = val
-                    .pointer("/payload/event/usage/input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let output = val
-                    .pointer("/payload/event/usage/output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let estimated = val
-                    .pointer("/payload/event/estimated_prompt_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let used_tokens = if input.saturating_add(output) > 0 {
-                    input.saturating_add(output)
-                } else {
-                    estimated
-                };
-                if used_tokens > 0 {
-                    let model_id = non_empty_str(val.pointer("/payload/event/model"))
-                        .or_else(|| muse_transcript_model_id(raw));
-                    let catalog_limit = model_id
-                        .as_deref()
-                        .and_then(|id| muse_catalog_context_limit(&tpath, id));
-                    return Some(match catalog_limit {
-                        Some(limit) => SessionContextUsage::new(
-                            used_tokens,
-                            limit,
-                            ContextWindowSource::Catalog,
-                            Vec::new(),
-                        ),
-                        None => {
-                            SessionContextUsage::assumed(used_tokens, ASSUMED_LARGE_CONTEXT_WINDOW)
-                        }
-                    });
-                }
-            }
-        }
+        let model_id = usage
+            .reported_model
+            .or_else(|| muse_transcript_model_id(raw));
+        let catalog_limit = model_id
+            .as_deref()
+            .and_then(|id| muse_catalog_context_limit(&tpath, id, read_json_file));
+        return Some(match catalog_limit {
+            Some(limit) => SessionContextUsage::new(
+                usage.used_tokens,
+                limit,
+                ContextWindowSource::Catalog,
+                Vec::new(),
+            ),
+            None => SessionContextUsage::assumed(usage.used_tokens, ASSUMED_LARGE_CONTEXT_WINDOW),
+        });
     }
 
     if tpath.to_string_lossy().contains(".claude")
@@ -4870,21 +3840,25 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
                     .and_then(format_unix_micros_iso8601)
             });
 
-        if let Some(muse_turn) = parse_muse_event_turn(&val, created_at.clone(), turns.len()) {
-            turns.push(muse_turn);
-            continue;
-        }
-        if is_muse_run_completed_terminal(&val) && is_transcript_busy(&turns) {
-            let index = turns.len();
-            turns.push(TranscriptTurn {
-                index,
-                role: "assistant".to_string(),
-                content: "(Run completed.)".to_string(),
-                thinking: None,
-                tool_calls: Vec::new(),
-                created_at,
-            });
-            continue;
+        match muse_transcript::display_event(&val) {
+            Some(MuseDisplayEvent::RunCompleted) if is_transcript_busy(&turns) => {
+                turns.push(TranscriptTurn {
+                    index: turns.len(),
+                    role: "assistant".to_string(),
+                    content: "(Run completed.)".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    created_at,
+                });
+                continue;
+            }
+            Some(event) => {
+                if let Some(turn) = muse_event_turn(event, created_at.clone(), turns.len()) {
+                    turns.push(turn);
+                    continue;
+                }
+            }
+            None => {}
         }
         if handle_codex_rollout_line(&val, created_at.clone(), &mut turns) {
             continue;
@@ -6194,177 +5168,64 @@ fn format_unix_micros_iso8601(micros: i64) -> Option<String> {
     Some(fl_core::At::from_unix_millis(millis).to_string())
 }
 
-fn parse_muse_event_turn(
-    val: &Value,
+fn muse_event_turn(
+    event: MuseDisplayEvent<'_>,
     created_at: Option<String>,
     index: usize,
 ) -> Option<TranscriptTurn> {
-    let pt = val.get("payload_type").and_then(Value::as_str)?;
-    match pt {
-        "runtime.user_intent.accepted" => {
-            let msgs = val.pointer("/payload/model_messages")?.as_array()?;
+    let mut thinking = None;
+    let mut tool_calls = Vec::new();
+    let (role, content) = match event {
+        MuseDisplayEvent::UserIntent(contents) => {
             let mut parts = Vec::new();
-            for m in msgs {
-                if let Some(c) = m.get("content") {
-                    let mut th = Vec::new();
-                    let mut tc = Vec::new();
-                    extract_content_and_tools(c, &mut parts, &mut th, &mut tc);
-                }
+            for content in contents {
+                extract_content_and_tools(content, &mut parts, &mut Vec::new(), &mut Vec::new());
             }
             let raw = parts.join("\n");
             if raw.trim().is_empty() {
                 return None;
             }
-            let (role, content) = normalize_system_turn("system", &raw);
-            let final_role = if role == "system" {
-                "user".to_string()
-            } else {
-                role
-            };
-            Some(TranscriptTurn {
-                index,
-                role: final_role,
-                content,
-                thinking: None,
-                tool_calls: Vec::new(),
-                created_at,
-            })
+            ("user", raw)
         }
-        "peer_message.admission.requested" => {
-            let body = val.pointer("/payload/body").and_then(Value::as_str)?.trim();
-            if body.is_empty() {
+        MuseDisplayEvent::PeerMessage(body) => ("user", body.to_string()),
+        MuseDisplayEvent::AssistantMessage(text) => ("assistant", text.to_string()),
+        MuseDisplayEvent::Reasoning(text) => {
+            thinking = Some(text.to_string());
+            ("assistant", String::new())
+        }
+        MuseDisplayEvent::ToolCalls(calls) => {
+            tool_calls = calls.iter().filter_map(parse_tool_call_item).collect();
+            if tool_calls.is_empty() {
                 return None;
             }
-            let (role, content) = normalize_system_turn("system", body);
-            let final_role = if role == "system" {
-                "user".to_string()
-            } else {
-                role
-            };
-            Some(TranscriptTurn {
-                index,
-                role: final_role,
-                content,
-                thinking: None,
-                tool_calls: Vec::new(),
-                created_at,
-            })
+            ("assistant", String::new())
         }
-        "runtime.session" => {
-            if val.pointer("/payload/kind").and_then(Value::as_str) != Some("run") {
-                return None;
-            }
-            let ev = val.pointer("/payload/event")?;
-            let ev_kind = ev.get("kind").and_then(Value::as_str)?;
-            match ev_kind {
-                "assistant_message_committed" => {
-                    let text = ev.get("text").and_then(Value::as_str)?.trim();
-                    if text.is_empty()
-                        || text == "[Previous turn ended without an assistant reply.]"
-                    {
-                        return None;
-                    }
-                    Some(TranscriptTurn {
-                        index,
-                        role: "assistant".to_string(),
-                        content: text.to_string(),
-                        thinking: None,
-                        tool_calls: Vec::new(),
-                        created_at,
-                    })
-                }
-                "reasoning_summary_committed" => {
-                    let text = ev.get("text").and_then(Value::as_str)?.trim();
-                    if text.is_empty() {
-                        return None;
-                    }
-                    Some(TranscriptTurn {
-                        index,
-                        role: "assistant".to_string(),
-                        content: String::new(),
-                        thinking: Some(text.to_string()),
-                        tool_calls: Vec::new(),
-                        created_at,
-                    })
-                }
-                "assistant_tool_calls_committed" => {
-                    let arr = ev.get("tool_calls").and_then(Value::as_array)?;
-                    let tool_calls: Vec<TranscriptToolCall> =
-                        arr.iter().filter_map(parse_tool_call_item).collect();
-                    if tool_calls.is_empty() {
-                        return None;
-                    }
-                    Some(TranscriptTurn {
-                        index,
-                        role: "assistant".to_string(),
-                        content: String::new(),
-                        thinking: None,
-                        tool_calls,
-                        created_at,
-                    })
-                }
-                "tool_result_batch_committed" => {
-                    let arr = ev.get("results").and_then(Value::as_array)?;
-                    let mut texts = Vec::new();
-                    for item in arr {
-                        if let Some(t) = item.get("text").and_then(Value::as_str)
-                            && !t.trim().is_empty()
-                        {
-                            texts.push(t.to_string());
-                        }
-                    }
-                    if texts.is_empty() {
-                        return None;
-                    }
-                    Some(TranscriptTurn {
-                        index,
-                        role: "tool".to_string(),
-                        content: texts.join("\n"),
-                        thinking: None,
-                        tool_calls: Vec::new(),
-                        created_at,
-                    })
-                }
-                "terminal" => {
-                    let terminal = ev
-                        .get("terminal")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    if matches!(terminal, "failed" | "cancelled" | "aborted") {
-                        let reason = ev
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Run ended without an assistant reply.");
-                        Some(TranscriptTurn {
-                            index,
-                            role: "assistant".to_string(),
-                            content: format!("⚠️ **Run {terminal}:** {reason}"),
-                            thinking: None,
-                            tool_calls: Vec::new(),
-                            created_at,
-                        })
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
+        MuseDisplayEvent::ToolResults(texts) => ("tool", texts.join("\n")),
+        MuseDisplayEvent::RunFailed { status, reason } => {
+            let reason = reason.unwrap_or("Run ended without an assistant reply.");
+            ("assistant", format!("⚠️ **Run {status}:** {reason}"))
         }
-        _ => None,
-    }
-}
-
-fn is_muse_run_completed_terminal(val: &Value) -> bool {
-    val.get("payload_type").and_then(Value::as_str) == Some("runtime.session")
-        && val.pointer("/payload/kind").and_then(Value::as_str) == Some("run")
-        && val.pointer("/payload/event/kind").and_then(Value::as_str) == Some("terminal")
-        && val
-            .pointer("/payload/event/terminal")
-            .and_then(Value::as_str)
-            == Some("completed")
+        MuseDisplayEvent::RunCompleted => return None,
+    };
+    let (role, content) = if role == "user" {
+        let (role, content) = normalize_system_turn("system", &content);
+        let role = if role == "system" {
+            "user".to_string()
+        } else {
+            role
+        };
+        (role, content)
+    } else {
+        (role.to_string(), content)
+    };
+    Some(TranscriptTurn {
+        index,
+        role,
+        content,
+        thinking,
+        tool_calls,
+        created_at,
+    })
 }
 
 fn slugify_worktree_path(path: &Path) -> String {
@@ -6553,14 +5414,15 @@ fn workspace_paths(repo_root: &Path, value: Option<&toml::Value>) -> Vec<PathBuf
         .collect()
 }
 
+fn read_cargo_manifest(path: &Path) -> Option<toml::Value> {
+    toml::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
 /// Cargo exclusions are plain paths relative to the workspace. An independent
 /// workspace that the parent builds against can opt back into architecture
 /// checks via `[workspace.metadata.ferroloop.architecture] include`.
 fn workspace_arch_paths(repo_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let Some(manifest) = fs::read_to_string(repo_root.join("Cargo.toml"))
-        .ok()
-        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
-    else {
+    let Some(manifest) = read_cargo_manifest(&repo_root.join("Cargo.toml")) else {
         return (Vec::new(), Vec::new());
     };
     let workspace = manifest.get("workspace");
@@ -6600,6 +5462,14 @@ pub fn arch_scan_walk(repo_root: &Path) -> impl Iterator<Item = walkdir::DirEntr
 /// Scan `repo_root` for Cargo package dependencies, Rust source crate references, and
 /// repository files for architecture conformance checking (spec §1.3).
 pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, String> {
+    scan_workspace_for_arch_inner(repo_root, None)
+}
+
+fn scan_workspace_for_arch_inner(
+    repo_root: &Path,
+    mut registry_only_deps: Option<&mut Vec<PackageDep>>,
+) -> Result<WorkspaceArchScan, String> {
+    let check_registry = registry_only_deps.is_some();
     let (_, included) = workspace_arch_paths(repo_root);
     for dir in &included {
         if !dir.join("Cargo.toml").is_file() {
@@ -6628,10 +5498,7 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
     let mut workspace_packages = BTreeMap::new();
 
     for manifest in &manifest_paths {
-        let Ok(raw) = fs::read_to_string(manifest) else {
-            continue;
-        };
-        let Ok(parsed) = toml::from_str::<toml::Value>(&raw) else {
+        let Some(parsed) = read_cargo_manifest(manifest) else {
             continue;
         };
         let Some(pkg_name) = parsed
@@ -6651,25 +5518,83 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
         workspace_packages.insert(ident, pkg_name.to_string());
 
         let mut recorded_any = false;
-        for deps_table in manifest_dependency_tables(&parsed) {
+        let uses_empty_dependency_marker = fl_core::install::ROUTE_EVIDENCE_PACKAGES
+            .contains(&pkg_name.trim())
+            || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&pkg_name.trim())
+            || matches!(
+                pkg_name,
+                fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                    | fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
+                    | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
+                    | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE
+            );
+        let strict_leaf = uses_empty_dependency_marker
+            || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
+            || pkg_name == fl_core::install::CLAUDE_SESSION_MAINTENANCE_PACKAGE
+            || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE
+            || pkg_name == fl_core::install::MCP_RENDERING_PACKAGE
+            || fl_core::install::MCP_TARGET_PACKAGES.contains(&pkg_name)
+            || fl_core::install::ATTEMPT_DIALECT_PACKAGES.contains(&pkg_name)
+            || fl_core::install::LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&pkg_name.trim());
+        let inherited_deps = std::cell::OnceCell::new();
+        for (in_model, deps_table) in manifest_dependency_tables(&parsed, strict_leaf) {
+            if !in_model && !check_registry {
+                continue;
+            }
             for (dep_key, dep_val) in deps_table {
+                // Cargo inherits the workspace package name as well as the dependency source.
+                let dep_val = if (strict_leaf || check_registry)
+                    && dep_val.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+                {
+                    inherited_deps
+                        .get_or_init(|| owning_workspace_dependencies(manifest, &parsed))
+                        .as_ref()
+                        .and_then(|deps| deps.get(dep_key))
+                        .ok_or_else(|| {
+                            format!(
+                                "cannot resolve inherited dependency `{dep_key}` in `{rel_manifest}` from its owning workspace"
+                            )
+                        })?
+                } else {
+                    dep_val
+                };
                 let target_pkg = dep_val
                     .as_table()
                     .and_then(|t| t.get("package"))
                     .and_then(toml::Value::as_str)
                     .unwrap_or(dep_key.as_str());
-                package_deps.push(PackageDep {
+                let dep = PackageDep {
                     from_package: pkg_name.to_string(),
                     to_package: target_pkg.to_string(),
                     manifest_path: rel_manifest.clone(),
-                });
-                recorded_any = true;
+                };
+                if in_model
+                    || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&target_pkg)
+                    || matches!(
+                        target_pkg,
+                        fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
+                            | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
+                            | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
+                    )
+                {
+                    package_deps.push(dep);
+                    recorded_any = true;
+                } else if let Some(deps) = registry_only_deps.as_deref_mut() {
+                    deps.push(dep);
+                }
             }
         }
         if !recorded_any {
             package_deps.push(PackageDep {
                 from_package: pkg_name.to_string(),
-                to_package: pkg_name.to_string(),
+                // Distinguish manifest presence from a real self dev-dependency.
+                to_package: if uses_empty_dependency_marker {
+                    String::new()
+                } else {
+                    pkg_name.to_string()
+                },
                 manifest_path: rel_manifest,
             });
         }
@@ -6722,24 +5647,93 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
     })
 }
 
-/// The `[dependencies]` and `[build-dependencies]` tables of a parsed manifest, then the same
-/// two tables under every `[target.<cfg>]` table. Dev-dependencies are not read.
-fn manifest_dependency_tables(parsed: &toml::Value) -> Vec<&toml::value::Table> {
-    const SECTIONS: [&str; 2] = ["dependencies", "build-dependencies"];
-    let mut tables: Vec<&toml::value::Table> = SECTIONS
-        .iter()
-        .filter_map(|section| parsed.get(section).and_then(toml::Value::as_table))
-        .collect();
-    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
-        for target in targets.values() {
-            tables.extend(
-                SECTIONS
-                    .iter()
-                    .filter_map(|section| target.get(section).and_then(toml::Value::as_table)),
-            );
+fn owning_workspace_dependencies(
+    manifest: &Path,
+    parsed: &toml::Value,
+) -> Option<toml::value::Table> {
+    let dependencies = |cargo: &toml::Value| {
+        cargo
+            .get("workspace")?
+            .get("dependencies")?
+            .as_table()
+            .cloned()
+    };
+    if parsed.get("workspace").is_some() {
+        return dependencies(parsed);
+    }
+
+    let directory = fs::canonicalize(manifest.parent()?).ok()?;
+    if let Some(root) = cargo_workspace_pointer(&directory, parsed) {
+        return dependencies(&read_cargo_manifest(&root)?);
+    }
+
+    let manifest = directory.join("Cargo.toml");
+    for ancestor in directory.ancestors().skip(1) {
+        let Some(candidate) = read_cargo_manifest(&ancestor.join("Cargo.toml")) else {
+            continue;
+        };
+        if let Some(workspace) = candidate.get("workspace") {
+            let matches_path = |section| {
+                workspace
+                    .get(section)
+                    .and_then(toml::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(toml::Value::as_str)
+                    .any(|entry| manifest.starts_with(ancestor.join(entry)))
+            };
+            if !matches_path("exclude") || matches_path("members") {
+                return dependencies(&candidate);
+            }
+        } else if let Some(root) = cargo_workspace_pointer(ancestor, &candidate) {
+            return dependencies(&read_cargo_manifest(&root)?);
         }
     }
-    tables
+    None
+}
+
+fn cargo_workspace_pointer(directory: &Path, manifest: &toml::Value) -> Option<PathBuf> {
+    let root = manifest.get("package")?.get("workspace")?.as_str()?;
+    // Cargo removes parent components before opening a workspace pointer.
+    let mut normalized = PathBuf::new();
+    for component in directory.join(root).components() {
+        if component == std::path::Component::ParentDir {
+            normalized.pop();
+        } else {
+            normalized.push(component.as_os_str());
+        }
+    }
+    Some(normalized.join("Cargo.toml"))
+}
+
+/// Dependency tables at the package level and for each target. Strict native leaves
+/// include every table in the model. Other packages use extra tables for registry
+/// and native leaf ingress checks.
+fn manifest_dependency_tables(
+    parsed: &toml::Value,
+    strict_leaf: bool,
+) -> impl Iterator<Item = (bool, &toml::value::Table)> {
+    let targets = parsed
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values());
+    std::iter::once(parsed)
+        .chain(targets)
+        .flat_map(move |scope| {
+            [
+                ("dependencies", true),
+                ("build-dependencies", true),
+                ("dev-dependencies", strict_leaf),
+                // Cargo accepts underscore spellings before edition 2024.
+                ("build_dependencies", strict_leaf),
+                ("dev_dependencies", strict_leaf),
+            ]
+            .into_iter()
+            .filter_map(move |(section, in_model)| {
+                Some((in_model, scope.get(section)?.as_table()?))
+            })
+        })
 }
 
 fn extract_rust_crate_imports(
@@ -6780,19 +5774,32 @@ pub fn scan_cargo_architecture_conformance(
     repo_root: &Path,
     model: &ArchitectureModel,
 ) -> Result<ArchConformanceReport, String> {
-    let scan = scan_workspace_for_arch(repo_root)?;
-    check_architecture_conformance(
+    let mut registry_only_deps = Vec::new();
+    let scan = scan_workspace_for_arch_inner(repo_root, Some(&mut registry_only_deps))?;
+    let mut report = check_architecture_conformance(
         model,
         &scan.package_deps,
         &scan.source_refs,
         &scan.repo_files,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    report.violations.extend(
+        fl_core::install::check_native_registry_isolation(
+            scan.package_deps.iter().chain(&registry_only_deps),
+            model,
+        )
+        .into_iter()
+        .map(|evidence| fl_core::arch::ArchViolation::ForbiddenDependency { evidence }),
+    );
+    report.passed = report.violations.is_empty();
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vendors_api::TestCatalogRegistry;
+    use fl_core::arch::ArchViolation;
     use tempfile::TempDir;
 
     #[test]
@@ -7115,6 +6122,158 @@ mod tests {
         tmp
     }
 
+    #[test]
+    fn native_registry_ingress_checks_cargo_aliases_in_every_dependency_kind() {
+        let tmp = arch_scan_fixture(
+            "[workspace.dependencies]\nregistry_alias = { package = \"ferrohost-adapter-registry\", path = \"registry\" }\n",
+        );
+        let consumer = "fl-exec";
+        let file = "crates/a/Cargo.toml";
+        let model: ArchitectureModel = serde_json::from_value(serde_json::json!({
+            "system_id": "registry-fixture",
+            "title": "Native registry boundary",
+            "components": [{"id": "exec", "title": "Exec", "package": "fl-exec"}]
+        }))
+        .unwrap();
+        let manifest = tmp.path().join(file);
+        for table in [
+            "dependencies",
+            "build-dependencies",
+            "dev-dependencies",
+            "dev_dependencies",
+            "target.'cfg(unix)'.dependencies",
+            "target.'cfg(unix)'.build-dependencies",
+            "target.'cfg(unix)'.dev-dependencies",
+            "target.'cfg(unix)'.build_dependencies",
+        ] {
+            fs::write(
+                &manifest,
+                format!(
+                    "[package]\nname = {consumer:?}\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                     [{table}]\nregistry_alias.workspace = true\n"
+                ),
+            )
+            .unwrap();
+            let report = scan_cargo_architecture_conformance(tmp.path(), &model).unwrap();
+            assert_eq!(
+                report.violations,
+                [ArchViolation::ForbiddenDependency {
+                    evidence: format!(
+                        "package `{consumer}` must not depend on `ferrohost-adapter-registry` (in `{file}`)"
+                    ),
+                }],
+                "[{table}]"
+            );
+            if table.contains("dev") || table.ends_with("build_dependencies") {
+                let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+                assert!(
+                    scan.package_deps.iter().all(|dep| {
+                        dep.from_package != consumer
+                            || dep.to_package != "ferrohost-adapter-registry"
+                    }),
+                    "[{table}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_registry_ingress_checks_paths_through_facade_and_cli_in_cargo_and_model() {
+        let tmp = arch_scan_fixture("");
+        let write = |dir: &str, package: &str, dependencies: &str| {
+            let dir = tmp.path().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = {package:?}\nversion = \"0.1.0\"\n{dependencies}"),
+            )
+            .unwrap();
+        };
+        write(
+            "crates/cli",
+            "fl-cli",
+            "[dependencies]\ncompose = { package = \"fl-vendor-adapters\", path = \"../compose\" }",
+        );
+        write(
+            "crates/compose",
+            "fl-vendor-adapters",
+            "[dependencies]\nnative = { package = \"ferrohost-adapter-registry\", path = \"../native\" }",
+        );
+        write("crates/native", "ferrohost-adapter-registry", "");
+        let mut model: ArchitectureModel = serde_json::from_value(serde_json::json!({
+            "system_id": "registry-fixture",
+            "title": "Native registry boundary",
+            "components": [
+                {"id": "executable", "title": "CLI", "package": "fl-cli"},
+                {"id": "composition", "title": "CLI facade", "package": "fl-vendor-adapters"},
+                {"id": "native", "title": "Registry", "package": "ferrohost-adapter-registry"},
+                {"id": "consumer", "title": "Exec", "package": "fl-exec"}
+            ],
+            "edges": [{"from": "executable", "to": "composition"}, {"from": "composition", "to": "native"}]
+        }))
+        .unwrap();
+
+        for (package, component, dir) in [
+            ("ferrohost-adapter-registry", "native", "native"),
+            ("fl-vendor-adapters", "composition", "compose"),
+            ("fl-cli", "executable", "cli"),
+        ] {
+            write("crates/a", "fl-exec", "");
+            assert!(
+                scan_cargo_architecture_conformance(tmp.path(), &model)
+                    .unwrap()
+                    .passed
+            );
+            write(
+                "crates/a",
+                "fl-exec",
+                &format!(
+                    "[target.'cfg(unix)'.dev-dependencies]\nrenamed = {{ package = {package:?}, path = \"../{dir}\" }}"
+                ),
+            );
+            let report = scan_cargo_architecture_conformance(tmp.path(), &model).unwrap();
+            assert_eq!(
+                report.violations,
+                [ArchViolation::ForbiddenDependency {
+                    evidence: format!(
+                        "package `fl-exec` must not depend on `{package}` (in `crates/a/Cargo.toml`)"
+                    ),
+                }]
+            );
+
+            write("crates/a", "fl-exec", "");
+            model.edges.push(fl_core::arch::ArchEdge {
+                from: "consumer".into(),
+                to: component.into(),
+                label: String::new(),
+            });
+            let report = scan_cargo_architecture_conformance(tmp.path(), &model).unwrap();
+            assert_eq!(
+                report.violations,
+                [ArchViolation::ForbiddenDependency {
+                    evidence: format!("component `consumer` must not depend on `{component}`"),
+                }]
+            );
+            model.edges.pop();
+        }
+
+        for (from, to) in [("executable", "native"), ("composition", "executable")] {
+            model.edges.push(fl_core::arch::ArchEdge {
+                from: from.into(),
+                to: to.into(),
+                label: String::new(),
+            });
+            let report = scan_cargo_architecture_conformance(tmp.path(), &model).unwrap();
+            assert_eq!(
+                report.violations,
+                [ArchViolation::ForbiddenDependency {
+                    evidence: format!("component `{from}` must not depend on `{to}`"),
+                }]
+            );
+            model.edges.pop();
+        }
+    }
+
     fn scanned_packages(scan: &WorkspaceArchScan) -> BTreeSet<&str> {
         scan.package_deps
             .iter()
@@ -7233,6 +6392,812 @@ mod tests {
             .map(|d| d.to_package.as_str())
             .collect();
         assert_eq!(deps, BTreeSet::from(["ferrohost-x", "fl-core"]));
+    }
+
+    #[test]
+    fn arch_scan_checks_inherited_target_dev_dependencies_from_the_nested_workspace() {
+        let tmp = arch_scan_fixture(
+            "exclude = [\"submodules/FerroHost\"]\n\
+             [workspace.metadata.ferroloop.architecture]\n\
+             include = [\"submodules/FerroHost\"]\n\
+             [workspace.dependencies]\n\
+             ferrohost-contracts = \"1\"\n\
+             serde_json = { package = \"fl-core\", path = \"crates/core\" }\n",
+        );
+        let leaf = "ferrohost-claude-settings-syntax";
+        let workspace_manifest = tmp.path().join("submodules/FerroHost/Cargo.toml");
+        let manifest_path = "submodules/FerroHost/adapters/claude/settings-syntax/Cargo.toml";
+        let manifest = tmp.path().join(manifest_path);
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(
+            &workspace_manifest,
+            "[workspace]\nmembers = [\"adapters/claude/settings-syntax\"]\n\
+             [workspace.dependencies]\n\
+             serde_json = \"1\"\n\
+             ferrohost-contracts = { package = \"ferrohost-adapter-claude\", path = \"adapters/claude\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            manifest,
+            format!(
+                "[package]\nname = {leaf:?}\nversion = \"0.1.0\"\n\
+                 [dependencies]\n\
+                 serde_json.workspace = true\n\
+                 shared = {{ package = \"ferrohost-contracts\", path = \"../../../contracts\" }}\n\
+                 [target.'cfg(windows)'.dev-dependencies]\n\
+                 ferrohost-contracts.workspace = true\n"
+            ),
+        )
+        .unwrap();
+        let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+        let deps: BTreeSet<&str> = scan
+            .package_deps
+            .iter()
+            .filter(|d| d.from_package == leaf)
+            .map(|d| d.to_package.as_str())
+            .collect();
+        assert_eq!(
+            deps,
+            BTreeSet::from([
+                "ferrohost-adapter-claude",
+                "ferrohost-contracts",
+                "serde_json"
+            ])
+        );
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
+                .unwrap();
+        let report = scan_cargo_architecture_conformance(tmp.path(), &model).unwrap();
+        let evidence = format!(
+            "package `{leaf}` must not depend on `ferrohost-adapter-claude` (in `{manifest_path}`)"
+        );
+        assert!(report.violations.iter().any(|violation| matches!(
+            violation,
+            fl_core::ArchViolation::ForbiddenDependency { evidence: actual } if actual == &evidence
+        )));
+
+        fs::write(
+            workspace_manifest,
+            "[workspace]\nmembers = [\"adapters/claude/settings-syntax\"]\n\
+             [workspace.dependencies]\nserde_json = \"1\"\n",
+        )
+        .unwrap();
+        let error = scan_workspace_for_arch(tmp.path()).unwrap_err();
+        assert!(
+            error.contains(manifest_path) && error.contains("ferrohost-contracts"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn arch_scan_resolves_inheritance_from_the_explicit_package_workspace() {
+        let tmp = arch_scan_fixture(
+            "[workspace.dependencies]\nshared = { package = \"ancestor-package\", version = \"1\" }\n",
+        );
+        let leaf = "ferrohost-codex-permission-syntax";
+        fs::create_dir(tmp.path().join("designated")).unwrap();
+        fs::write(
+            tmp.path().join("designated/Cargo.toml"),
+            "[workspace]\nmembers = [\"../crates/a\"]\n\
+             [workspace.dependencies]\nshared = { package = \"designated-package\", version = \"1\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("crates/a/Cargo.toml"),
+            format!(
+                "[package]\nname = {leaf:?}\nversion = \"0.1.0\"\nworkspace = \"unused/../../../designated\"\n\
+                 [dependencies]\nshared.workspace = true\n"
+            ),
+        )
+        .unwrap();
+        let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+        let deps: BTreeSet<&str> = scan
+            .package_deps
+            .iter()
+            .filter(|d| d.from_package == leaf)
+            .map(|d| d.to_package.as_str())
+            .collect();
+        assert_eq!(deps, BTreeSet::from(["designated-package"]));
+    }
+
+    #[test]
+    fn arch_scan_resolves_inheritance_past_a_workspace_with_an_empty_exclusion_path() {
+        let tmp = TempDir::new().unwrap();
+        let write = |path: &str, body: &str| {
+            let path = tmp.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"inner/syntax\"]\n\
+             [workspace.dependencies]\n\
+             ferrohost-contracts = { package = \"ferrohost-adapter-claude\", path = \"claude\" }\n",
+        );
+        write(
+            "inner/Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"retained\"]\nexclude = [\"\"]\n\
+             [workspace.dependencies]\nferrohost-contracts = \"1\"\n",
+        );
+        let leaf = "ferrohost-claude-settings-syntax";
+        for (path, name, extra) in [
+            (
+                "inner/syntax",
+                leaf,
+                "[target.'cfg(windows)'.dev-dependencies]\nferrohost-contracts.workspace = true\n",
+            ),
+            ("inner/retained", "retained-package", ""),
+            ("claude", "ferrohost-adapter-claude", ""),
+        ] {
+            write(
+                &format!("{path}/Cargo.toml"),
+                &format!(
+                    "[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra}"
+                ),
+            );
+            write(&format!("{path}/src/lib.rs"), "");
+        }
+        let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+        let deps: BTreeSet<&str> = scan
+            .package_deps
+            .iter()
+            .filter(|d| d.from_package == leaf)
+            .map(|d| d.to_package.as_str())
+            .collect();
+        assert_eq!(deps, BTreeSet::from(["ferrohost-adapter-claude"]));
+    }
+
+    #[test]
+    fn permission_syntax_leaves_reject_disallowed_manifest_and_model_edges() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
+                .unwrap();
+        let tmp = TempDir::new().unwrap();
+        for leaf in fl_core::install::PERMISSION_SYNTAX_PACKAGES {
+            let dir = tmp.path().join(leaf);
+            fs::create_dir(&dir).unwrap();
+            let manifest = dir.join("Cargo.toml");
+            let manifest_start = format!(
+                "[package]\nname = {leaf:?}\n\n[dependencies]\nshared = {{ package = \"ferrohost-contracts\", path = \"../contracts\" }}\n"
+            );
+            let permits_json = matches!(
+                *leaf,
+                "ferrohost-claude-settings-syntax" | "ferrohost-antigravity-permission-syntax"
+            );
+            let start = if permits_json {
+                format!("{manifest_start}serde_json = \"1\"\n")
+            } else {
+                manifest_start
+            };
+            fs::write(&manifest, &start).unwrap();
+        }
+        let forbidden = |model: &ArchitectureModel| {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        assert!(forbidden(&model).is_empty());
+
+        let mut expected = BTreeSet::new();
+        for leaf in fl_core::install::PERMISSION_SYNTAX_PACKAGES {
+            let manifest = tmp.path().join(leaf).join("Cargo.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            fs::write(
+                &manifest,
+                format!(
+                    "{text}\n[dev-dependencies]\npolicy = {{ package = \"fl-core\", path = \"../core\" }}\n\n[target.'cfg(unix)'.build-dependencies]\nwire = {{ package = \"fl-wire\", path = \"../wire\" }}\n\n[target.'cfg(windows)'.dev-dependencies]\nruntime = {{ package = \"ferrohost-adapter-claude\", path = \"../claude\" }}\n"
+                ),
+            )
+            .unwrap();
+            let from = leaf.replace('-', "_");
+            model.edges.push(fl_core::ArchEdge {
+                from: from.clone(),
+                to: "fl_core".into(),
+                label: "invalid model edge".into(),
+            });
+            expected.insert(format!("component `{from}` must not depend on `fl_core`"));
+            for dependency in ["fl-core", "fl-wire", "ferrohost-adapter-claude"] {
+                expected.insert(format!(
+                    "package `{leaf}` must not depend on `{dependency}` (in `{leaf}/Cargo.toml`)"
+                ));
+            }
+        }
+        assert_eq!(forbidden(&model), expected);
+    }
+
+    #[test]
+    fn arch_scan_keeps_codex_config_syntax_toml_only() {
+        let tmp = arch_scan_fixture(
+            "exclude = [\"submodules/FerroHost\"]\n\
+             [workspace.metadata.ferroloop.architecture]\n\
+             include = [\"submodules/FerroHost\"]\n\
+             [workspace.dependencies]\ntoml = \"1\"\n",
+        );
+        let workspace_manifest = tmp.path().join("submodules/FerroHost/Cargo.toml");
+        let manifest_path = "submodules/FerroHost/adapters/codex/config-syntax/Cargo.toml";
+        let manifest = tmp.path().join(manifest_path);
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        let workspace = "[workspace]\nmembers = [\"adapters/codex/config-syntax\"]\n\
+                         [workspace.dependencies]\n";
+        let leaf = fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE;
+        let package =
+            format!("[package]\nname = {leaf:?}\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+        let allowed = format!("{workspace}toml = \"1\"\n");
+        let disallowed = format!(
+            "{workspace}toml = {{ package = \"ferrohost-contracts\", path = \"contracts\" }}\n"
+        );
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
+                .unwrap();
+        let forbidden = |model: &ArchitectureModel| -> BTreeSet<_> {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect()
+        };
+        let package_problem = format!(
+            "package `{leaf}` must not depend on `ferrohost-contracts` (in `{manifest_path}`)"
+        );
+
+        for table in [
+            "dependencies",
+            "target.'cfg(windows)'.dev-dependencies",
+            "build_dependencies",
+            "dev_dependencies",
+            "target.'cfg(unix)'.build_dependencies",
+            "target.'cfg(windows)'.dev_dependencies",
+        ] {
+            fs::write(
+                &manifest,
+                format!("{package}[{table}]\ntoml.workspace = true\n"),
+            )
+            .unwrap();
+            fs::write(&workspace_manifest, &allowed).unwrap();
+            assert!(forbidden(&model).is_empty(), "[{table}]");
+            fs::write(&workspace_manifest, &disallowed).unwrap();
+            assert_eq!(
+                forbidden(&model),
+                BTreeSet::from([package_problem.clone()]),
+                "[{table}]"
+            );
+        }
+
+        fs::write(&workspace_manifest, &allowed).unwrap();
+        for package in [leaf, "ferrohost-claude-settings-syntax"] {
+            let component = model
+                .components
+                .iter_mut()
+                .find(|component| component.package.as_deref() == Some(package))
+                .unwrap();
+            component.package = Some(format!(" {package} "));
+            model.edges.push(fl_core::ArchEdge {
+                from: component.id.clone(),
+                to: "fl_core".into(),
+                label: "invalid model edge".into(),
+            });
+        }
+        assert_eq!(
+            forbidden(&model),
+            BTreeSet::from([
+                "component `ferrohost_codex_config_syntax` must not depend on `fl_core`".to_owned(),
+                "component `ferrohost_claude_settings_syntax` must not depend on `fl_core`"
+                    .to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn contract_leaf_isolation_resolves_inherited_aliases_and_checks_all_target_kinds() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
+                .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let leaves = [
+            fl_core::install::MCP_TARGET_PACKAGES,
+            &[fl_core::install::MCP_RENDERING_PACKAGE],
+            fl_core::install::ATTEMPT_DIALECT_PACKAGES,
+        ]
+        .concat();
+        let padded = model
+            .components
+            .iter_mut()
+            .find(|component| component.package.as_deref() == Some(leaves[0]))
+            .unwrap();
+        padded.package = Some(format!("  {}  ", leaves[0]));
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            format!(
+                "[workspace]\nmembers = {leaves:?}\n\n[workspace.dependencies]\n\
+                 contracts = {{ package = \"ferrohost-contracts\", version = \"1\" }}\n\
+                 ferrohost-contracts = {{ package = \"fl-mcp\", version = \"1\" }}\n"
+            ),
+        )
+        .unwrap();
+        for leaf in &leaves {
+            fs::create_dir(tmp.path().join(leaf)).unwrap();
+            fs::write(
+                tmp.path().join(leaf).join("Cargo.toml"),
+                format!(
+                    "[package]\nname = {leaf:?}\n\n[dependencies]\ncontracts.workspace = true\n"
+                ),
+            )
+            .unwrap();
+        }
+        let forbidden = |model: &ArchitectureModel| {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+        for &leaf in &leaves {
+            assert!(scan.package_deps.iter().any(|dep| {
+                dep.from_package == leaf && dep.to_package == fl_core::install::CONTRACTS_PACKAGE
+            }));
+        }
+        let antigravity = "ferrohost-antigravity-mcp-target";
+        for &leaf in fl_core::install::MCP_TARGET_PACKAGES
+            .iter()
+            .filter(|&&leaf| leaf != antigravity)
+        {
+            let manifest = tmp.path().join(leaf).join("Cargo.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            fs::write(
+                &manifest,
+                format!(
+                    "{text}shared = {{ package = {:?}, version = \"1\" }}\n",
+                    fl_core::install::MCP_RENDERING_PACKAGE
+                ),
+            )
+            .unwrap();
+        }
+        assert!(forbidden(&model).is_empty());
+
+        let mut expected = BTreeSet::new();
+        for leaf in &leaves {
+            let manifest = tmp.path().join(leaf).join("Cargo.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            fs::write(
+                &manifest,
+                format!(
+                    "{text}\n[dev-dependencies]\nformatter = {{ package = \"serde_json\", version = \"1\" }}\n\
+                     \n[target.'cfg(unix)'.build-dependencies]\nwire = {{ package = \"fl-wire\", version = \"1\" }}\n\
+                     \n[target.'cfg(windows)'.dev-dependencies]\nferrohost-contracts.workspace = true\n"
+                ),
+            )
+            .unwrap();
+            let from = leaf.replace('-', "_");
+            model.edges.push(fl_core::ArchEdge {
+                from: from.clone(),
+                to: "fl_mcp".into(),
+                label: "forbidden model edge".into(),
+            });
+            expected.insert(format!("component `{from}` must not depend on `fl_mcp`"));
+            for dependency in ["serde_json", "fl-wire", "fl-mcp"] {
+                expected.insert(format!(
+                    "package `{leaf}` must not depend on `{dependency}` (in `{leaf}/Cargo.toml`)"
+                ));
+            }
+        }
+        let manifest = tmp.path().join(antigravity).join("Cargo.toml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        let shared = fl_core::install::MCP_RENDERING_PACKAGE;
+        fs::write(
+            &manifest,
+            format!("{text}renderer = {{ package = {shared:?}, version = \"1\" }}\n"),
+        )
+        .unwrap();
+        let from = antigravity.replace('-', "_");
+        let to = shared.replace('-', "_");
+        model.edges.push(fl_core::ArchEdge {
+            from: from.clone(),
+            to: to.clone(),
+            label: "forbidden shared renderer dependency".into(),
+        });
+        expected.insert(format!(
+            "package `{antigravity}` must not depend on `{shared}` (in `{antigravity}/Cargo.toml`)"
+        ));
+        expected.insert(format!("component `{from}` must not depend on `{to}`"));
+        assert_eq!(forbidden(&model), expected);
+    }
+
+    #[test]
+    fn route_evidence_rejects_outbound_dependencies() {
+        for package in fl_core::install::ROUTE_EVIDENCE_PACKAGES {
+            let allowed: &[&str] = if matches!(
+                *package,
+                "ferrohost-claude-route-evidence" | "ferrohost-codex-route-evidence"
+            ) {
+                &["serde_json"]
+            } else {
+                &[]
+            };
+            assert_isolated_evidence_leaf(package, allowed);
+        }
+    }
+
+    #[test]
+    fn antigravity_connect_rpc_isolation_allows_only_serde_json() {
+        assert_isolated_evidence_leaf(
+            fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
+    fn antigravity_model_evidence_isolation_allows_only_serde_json() {
+        assert_isolated_evidence_leaf(
+            fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
+    fn codex_model_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["ferrohost-adapter-codex", "fl-hub"], "fl-wire");
+    }
+
+    #[test]
+    fn muse_model_evidence_isolation_allows_only_serde_json() {
+        assert_isolated_evidence_leaf(
+            fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
+    fn claude_model_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::CLAUDE_MODEL_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
+    fn claude_quota_evidence_is_dependency_free_and_hub_only() {
+        assert_hub_only_evidence_leaf(fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE, &[]);
+    }
+
+    #[test]
+    fn grok_model_evidence_is_hub_only_and_allows_only_serde_json_and_toml() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::GROK_MODEL_EVIDENCE_PACKAGE,
+            &["serde_json", "toml"],
+        );
+    }
+
+    #[test]
+    fn grok_quota_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::GROK_QUOTA_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
+    fn claude_transcript_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
+    fn codex_usage_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::CODEX_USAGE_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
+    fn muse_quota_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::MUSE_QUOTA_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
+    fn muse_transcript_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    fn assert_hub_only_evidence_leaf(package: &str, allowed_dependencies: &[&str]) {
+        assert_isolated_evidence_leaf(package, allowed_dependencies);
+        assert_native_leaf_ingress(package, &["fl-hub"], "fl-wire");
+    }
+
+    #[test]
+    fn codex_app_server_protocol_is_dependency_free_and_shared_only_by_its_consumers() {
+        const PROTOCOL: &str = fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE;
+        assert_isolated_evidence_leaf(PROTOCOL, &[]);
+        assert_native_leaf_ingress(
+            PROTOCOL,
+            &[
+                "ferrohost-adapter-codex",
+                fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE,
+            ],
+            "fl-wire",
+        );
+    }
+
+    #[test]
+    fn codex_app_server_client_depends_only_on_native_protocol_and_support_libraries() {
+        const CLIENT: &str = fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE;
+        assert_isolated_evidence_leaf(
+            CLIENT,
+            &[
+                "base64",
+                fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE,
+                "libc",
+                "ring",
+                "semver",
+                "serde",
+                "serde_json",
+                "socket2",
+                "tempfile",
+            ],
+        );
+        assert_native_leaf_ingress(CLIENT, &["fl-wire"], "fl-hub");
+    }
+
+    fn assert_native_leaf_ingress(package: &str, permitted: &[&str], forbidden_consumer: &str) {
+        let tmp = arch_scan_fixture(&format!(
+            "[workspace.dependencies]\nnative_leaf = {{ package = \"{package}\", version = \"0.1.0\" }}\n"
+        ));
+        let manifest = "crates/a/Cargo.toml";
+        let model_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.fl/architecture.toml");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(model_path).unwrap()).unwrap();
+        let forbidden = |model: &ArchitectureModel| {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+
+        let dependencies = permitted.iter().map(|consumer| (*consumer, "dependencies"));
+        for (consumer, table) in dependencies.chain([
+            (forbidden_consumer, "dev-dependencies"),
+            ("fl-host", "target.'cfg(unix)'.dev-dependencies"),
+        ]) {
+            fs::write(
+                tmp.path().join(manifest),
+                format!(
+                    "[package]\nname = {consumer:?}\nversion = \"0.1.0\"\n[{table}]\nnative_leaf.workspace = true\n"
+                ),
+            )
+            .unwrap();
+            let mut expected = BTreeSet::new();
+            if !permitted.contains(&consumer) {
+                expected.insert(format!(
+                    "package `{consumer}` must not depend on `{package}` (in `{manifest}`)"
+                ));
+            }
+            assert_eq!(forbidden(&model), expected);
+        }
+
+        fs::write(
+            tmp.path().join(manifest),
+            format!("[package]\nname = {forbidden_consumer:?}\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+        let from = forbidden_consumer.replace('-', "_");
+        let to = package.replace('-', "_");
+        model.edges.push(fl_core::ArchEdge {
+            from: from.clone(),
+            to: to.clone(),
+            label: "forbidden model edge".into(),
+        });
+        assert_eq!(
+            forbidden(&model),
+            BTreeSet::from([format!("component `{from}` must not depend on `{to}`")]),
+        );
+    }
+
+    fn assert_isolated_evidence_leaf(package: &str, allowed_dependencies: &[&str]) {
+        let tmp = arch_scan_fixture(
+            r#"exclude = ["submodules/FerroHost"]
+[workspace.metadata.ferroloop.architecture]
+include = ["submodules/FerroHost"]
+"#,
+        );
+        let nested = tmp.path().join("submodules/FerroHost");
+        let leaf = nested.join("route-evidence");
+        let rel_manifest = "submodules/FerroHost/route-evidence/Cargo.toml";
+        let component = package.replace('-', "_");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(
+            nested.join("Cargo.toml"),
+            r#"[workspace]
+members = ["route-evidence"]
+
+[workspace.dependencies]
+inherited = { package = "ferrohost-adapter-antigravity", version = "1" }
+"#,
+        )
+        .unwrap();
+        let manifest = leaf.join("Cargo.toml");
+        let clean = format!("[package]\nname = {package:?}\nversion = \"0.1.0\"\n");
+        fs::write(&manifest, &clean).unwrap();
+        let model_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.fl/architecture.toml");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(model_path).unwrap()).unwrap();
+        let forbidden = |model: &ArchitectureModel| {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        assert!(forbidden(&model).is_empty());
+
+        fs::write(
+            &manifest,
+            format!(
+                r#"{clean}
+[dependencies]
+json_syntax = {{ package = "serde_json", version = "1" }}
+toml_syntax = {{ package = "toml", version = "1" }}
+
+[dev-dependencies]
+{package} = {{ path = "." }}
+
+[target.'cfg(unix)'.build-dependencies]
+builder = {{ package = "fl-mcp", version = "1" }}
+
+[target.'cfg(windows)'.dev-dependencies]
+inherited.workspace = true
+"#
+            ),
+        )
+        .unwrap();
+        let expected = [
+            "serde_json",
+            "toml",
+            package,
+            "fl-mcp",
+            "ferrohost-adapter-antigravity",
+        ]
+        .into_iter()
+        .filter(|dep| !allowed_dependencies.contains(dep))
+        .map(|dep| format!("package `{package}` must not depend on `{dep}` (in `{rel_manifest}`)"))
+        .collect::<BTreeSet<_>>();
+        assert_eq!(forbidden(&model), expected);
+
+        fs::write(&manifest, &clean).unwrap();
+        model.edges.push(fl_core::ArchEdge {
+            from: component.clone(),
+            to: "fl_core".into(),
+            label: "forbidden model edge".into(),
+        });
+        assert_eq!(
+            forbidden(&model),
+            BTreeSet::from([format!(
+                "component `{component}` must not depend on `fl_core`"
+            )]),
+        );
+    }
+
+    #[test]
+    fn local_model_evidence_isolation_is_serde_json_only_in_nested_workspaces() {
+        let tmp = arch_scan_fixture(
+            "exclude = [\"submodules/FerroHost\"]\n\
+             [workspace.metadata.ferroloop.architecture]\n\
+             include = [\"submodules/FerroHost\"]\n\
+             [workspace.dependencies]\nserde_json = \"1\"\n",
+        );
+        let nested = tmp.path().join("submodules/FerroHost");
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
+                .unwrap();
+        let forbidden = |model: &ArchitectureModel| -> BTreeSet<_> {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect()
+        };
+        let workspace = "[workspace]\nmembers = [\"lemonade\", \"ollama\"]\n\
+                         [workspace.dependencies]\njson = { package = \"serde_json\", version = \"1\" }\n";
+        fs::create_dir_all(&nested).unwrap();
+        let workspace_manifest = nested.join("Cargo.toml");
+        let allowed = format!("{workspace}serde_json = \"1\"\n");
+        let disguised = format!(
+            "{workspace}serde_json = {{ package = \"ferrohost-adapter-local\", version = \"1\" }}\n"
+        );
+
+        let mut expected_packages = BTreeSet::new();
+        let mut expected_components = BTreeSet::new();
+        for (engine, package_name) in [
+            ("lemonade", "ferrohost-lemonade-model-evidence"),
+            ("ollama", "  ferrohost-ollama-model-evidence  "),
+        ] {
+            let package = package_name.trim();
+            fs::create_dir(nested.join(engine)).unwrap();
+            fs::write(
+                nested.join(engine).join("Cargo.toml"),
+                format!(
+                    "[package]\nname = {package_name:?}\nversion = \"0.1.0\"\n\
+                     [dependencies]\njson.workspace = true\n\
+                     [target.'cfg(windows)'.dev-dependencies]\nserde_json.workspace = true\n"
+                ),
+            )
+            .unwrap();
+            expected_packages.insert(format!(
+                "package `{package}` must not depend on `ferrohost-adapter-local` \
+                 (in `submodules/FerroHost/{engine}/Cargo.toml`)"
+            ));
+
+            let component = model
+                .components
+                .iter_mut()
+                .find(|component| component.package.as_deref() == Some(package))
+                .unwrap();
+            component.package = Some(format!(" {package} "));
+            expected_components.insert(format!(
+                "component `{}` must not depend on `fl_core`",
+                component.id
+            ));
+        }
+        fs::write(&workspace_manifest, &allowed).unwrap();
+        assert!(forbidden(&model).is_empty());
+        fs::write(&workspace_manifest, &disguised).unwrap();
+        assert_eq!(forbidden(&model), expected_packages);
+
+        for component in model.components.iter().filter(|component| {
+            component.package.as_deref().is_some_and(|package| {
+                fl_core::install::LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package.trim())
+            })
+        }) {
+            model.edges.push(fl_core::ArchEdge {
+                from: component.id.clone(),
+                to: "fl_core".into(),
+                label: "forbidden model edge".into(),
+            });
+        }
+        fs::write(&workspace_manifest, &allowed).unwrap();
+        assert_eq!(forbidden(&model), expected_components);
     }
 
     #[test]
@@ -8362,82 +8327,25 @@ mod tests {
     #[test]
     fn agy_thinking_suffix_splits_only_known_levels() {
         assert_eq!(
-            split_agy_thinking_suffix("gemini-4-argon-high"),
+            agy_model::split_agy_thinking_suffix("gemini-4-argon-high"),
             ("gemini-4-argon".to_string(), Some("high".to_string()))
         );
         assert_eq!(
-            split_agy_thinking_suffix("gemini-3.8-flash-medium"),
+            agy_model::split_agy_thinking_suffix("gemini-3.8-flash-medium"),
             ("gemini-3.8-flash".to_string(), Some("medium".to_string()))
         );
         assert_eq!(
-            split_agy_thinking_suffix("claude-opus-5-5-low"),
+            agy_model::split_agy_thinking_suffix("claude-opus-5-5-low"),
             ("claude-opus-5-5".to_string(), Some("low".to_string()))
         );
         assert_eq!(
-            split_agy_thinking_suffix("bare-model"),
+            agy_model::split_agy_thinking_suffix("bare-model"),
             ("bare-model".to_string(), None)
         );
         assert_eq!(
-            split_agy_thinking_suffix("-high"),
+            agy_model::split_agy_thinking_suffix("-high"),
             ("-high".to_string(), None)
         );
-    }
-
-    #[test]
-    fn agy_config_and_trajectory_fixtures_resolve_the_live_model() {
-        let config = parse_agy_model_config(AGY_CONFIG_FIXTURE).expect("config parses");
-        assert_eq!(
-            config.models.len(),
-            6,
-            "an entry with no modelId is skipped"
-        );
-        let placeholder = parse_agy_generator_model(AGY_TRAJECTORY_FIXTURE);
-        assert_eq!(placeholder.as_deref(), Some("MODEL_PLACEHOLDER_M417"));
-
-        let info = resolve_agy_model_info(&config, placeholder.as_deref());
-        assert_eq!(info.model.as_deref(), Some("gemini-4-argon"));
-        assert_eq!(info.thinking_level.as_deref(), Some("high"));
-        assert_eq!(
-            info.available_models,
-            strings(&[
-                "gemini-4-argon",
-                "gemini-3.8-flash",
-                "claude-opus-5-5",
-                "gpt-oss-120b",
-                "bare-model"
-            ]),
-            "base ids are deduplicated in config order"
-        );
-
-        // No trajectory model falls back to the default override.
-        let info = resolve_agy_model_info(&config, None);
-        assert_eq!(info.model.as_deref(), Some("gemini-3.8-flash"));
-        assert_eq!(info.thinking_level.as_deref(), Some("medium"));
-        // An unknown placeholder falls back too.
-        let info = resolve_agy_model_info(&config, Some("MODEL_PLACEHOLDER_M000"));
-        assert_eq!(info.model.as_deref(), Some("gemini-3.8-flash"));
-        // A model with no thinking suffix keeps the whole id.
-        let info = resolve_agy_model_info(&config, Some("MODEL_PLACEHOLDER_M450"));
-        assert_eq!(info.model.as_deref(), Some("bare-model"));
-        assert_eq!(info.thinking_level, None);
-    }
-
-    #[test]
-    fn agy_parsers_reject_malformed_bodies_and_read_truncated_trajectories() {
-        assert!(parse_agy_model_config("not json").is_none());
-        assert!(parse_agy_model_config(r#"{"clientModelConfigs":[]}"#).is_none());
-        assert!(parse_agy_model_config(r#"{"other":1}"#).is_none());
-        assert!(
-            parse_agy_generator_model(r#"{"trajectory":{"steps":[{"metadata":{}}]}}"#).is_none()
-        );
-        assert!(parse_agy_generator_model(r#"{"trajectory":{}}"#).is_none());
-        // A body cut off by the size cap is invalid JSON; the last generatorModel that arrived wins.
-        let truncated = r#"{"trajectory":{"steps":[{"metadata":{"generatorModel":"MODEL_PLACEHOLDER_M416"}},{"metadata":{"generatorModel": "MODEL_PLACEHOLDER_M417"}},{"metadata":{"generatorMo"#;
-        assert_eq!(
-            parse_agy_generator_model(truncated).as_deref(),
-            Some("MODEL_PLACEHOLDER_M417")
-        );
-        assert!(parse_agy_generator_model("garbage").is_none());
     }
 
     /// A model config that names the placeholders a trajectory's pending choice can carry, with
@@ -8518,484 +8426,68 @@ mod tests {
         ]
     }
 
-    /// A planner or tool step with only a `modelUsage.model`, as a `PLANNER_RESPONSE` step can
-    /// carry it when `generatorModel` is absent.
-    fn model_usage_step(model: &str) -> Value {
-        serde_json::json!({
-            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-            "metadata": { "modelUsage": { "model": model } },
-        })
-    }
+    #[test]
+    fn agy_offline_models_come_from_the_installed_catalog() {
+        use std::sync::Arc;
 
-    /// A tool step that ran under `model`: it has a `generatorModel` and no `modelUsage`.
-    fn tool_step_with_model(model: &str) -> Value {
-        serde_json::json!({
-            "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
-            "status": "CORTEX_STEP_STATUS_RUNNING",
-            "metadata": { "generatorModel": model, "toolCall": { "name": "run_command" } },
-        })
-    }
+        use fl_core::vendor_adapter::{
+            Adapter, AdapterDescriptor, Catalog, CatalogRegistry, ColourToken, VendorCatalog,
+        };
 
-    /// Assert that a step list names the model `want` through both the tail parser and
-    /// the complete-body parser, in both body shapes.
-    fn assert_agy_steps_model(steps: &[Value], want: Option<&str>) {
-        for body in agy_step_bodies(steps) {
-            assert_eq!(parse_agy_generator_model(&body).as_deref(), want, "{body}");
-            assert_eq!(
-                parse_agy_complete_generator_model(&body).as_deref(),
-                want,
-                "{body}"
-            );
+        #[derive(Debug)]
+        struct AgyCatalog;
+
+        impl Adapter for AgyCatalog {
+            fn vendor_id(&self) -> &'static str {
+                "antigravity"
+            }
         }
-    }
 
-    #[test]
-    fn agy_newer_non_interrupting_user_input_replaces_an_older_generator_step_by_recency() {
-        let steps = [
-            user_input_step(Some("MODEL_PLACEHOLDER_M417"), None),
-            planner_step("MODEL_PLACEHOLDER_M418"),
-            tool_step_with_model("MODEL_PLACEHOLDER_M418"),
-            user_input_step(Some("MODEL_PLACEHOLDER_M401"), None),
-        ];
-        assert_agy_steps_model(&steps, Some("MODEL_PLACEHOLDER_M401"));
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M418"),
-                user_input_step(None, Some("MODEL_PLACEHOLDER_M401")),
-            ],
-            Some("MODEL_PLACEHOLDER_M401"),
-        );
-        // An input sent while a tool step runs is flagged (`isInterruptingStep`), and the
-        // planner keeps its running model.
-        let mut interrupting = user_input_step(Some("MODEL_PLACEHOLDER_M401"), None);
-        interrupting["metadata"] = serde_json::json!({ "isInterruptingStep": true });
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M418"),
-                tool_step_with_model("MODEL_PLACEHOLDER_M418"),
-                interrupting,
-            ],
-            Some("MODEL_PLACEHOLDER_M418"),
-        );
-        // On a single step that carries both `generatorModel` and `userInput`, the step's
-        // own `generatorModel` takes precedence.
-        let mut same_step = user_input_step(Some("MODEL_PLACEHOLDER_M401"), None);
-        same_step["metadata"] = serde_json::json!({ "generatorModel": "MODEL_PLACEHOLDER_M418" });
-        assert_agy_steps_model(&[same_step], Some("MODEL_PLACEHOLDER_M418"));
-    }
+        impl Catalog for AgyCatalog {
+            fn descriptor(&self) -> AdapterDescriptor {
+                AdapterDescriptor {
+                    label: "Antigravity fixture".into(),
+                    colour: ColourToken::Violet,
+                }
+            }
 
-    #[test]
-    fn agy_a_planner_step_after_a_user_input_shows_the_model_that_ran() {
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M418"),
-                user_input_step(Some("MODEL_PLACEHOLDER_M401"), None),
-                planner_step("MODEL_PLACEHOLDER_M401"),
-            ],
-            Some("MODEL_PLACEHOLDER_M401"),
-        );
-        assert_agy_steps_model(
-            &[
-                user_input_step(Some("MODEL_PLACEHOLDER_M405"), None),
-                planner_step("MODEL_PLACEHOLDER_M400"),
-            ],
-            Some("MODEL_PLACEHOLDER_M400"),
-        );
-    }
-
-    #[test]
-    fn agy_the_latest_step_with_a_running_model_wins_over_newer_silent_steps() {
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M400"),
-                planner_step("MODEL_PLACEHOLDER_M319"),
-                tool_step(),
-                serde_json::json!({ "type": "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE" }),
-                tool_step(),
-            ],
-            Some("MODEL_PLACEHOLDER_M319"),
-        );
-        // A tool step with a generatorModel and no modelUsage counts.
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M400"),
-                tool_step_with_model("MODEL_PLACEHOLDER_M319"),
-                tool_step(),
-            ],
-            Some("MODEL_PLACEHOLDER_M319"),
-        );
-        // A user input with no model signal hides nothing.
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M400"),
-                tool_step(),
-                user_input_step(None, None),
-                tool_step(),
-            ],
-            Some("MODEL_PLACEHOLDER_M400"),
-        );
-    }
-
-    #[test]
-    fn agy_model_usage_names_the_running_model_when_generator_model_is_absent() {
-        assert_agy_steps_model(
-            &[model_usage_step("MODEL_PLACEHOLDER_M420")],
-            Some("MODEL_PLACEHOLDER_M420"),
-        );
-        // A newer step with only modelUsage beats an older generatorModel.
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M418"),
-                model_usage_step("MODEL_PLACEHOLDER_M420"),
-                tool_step(),
-            ],
-            Some("MODEL_PLACEHOLDER_M420"),
-        );
-        // generatorModel is preferred when both are present on one step.
-        let both = serde_json::json!({
-            "metadata": {
-                "generatorModel": "MODEL_PLACEHOLDER_M418",
-                "modelUsage": { "model": "MODEL_PLACEHOLDER_M420" },
-            },
-        });
-        assert_agy_steps_model(&[both], Some("MODEL_PLACEHOLDER_M418"));
-        // A blank generatorModel falls back to the same step's modelUsage.
-        let blank = serde_json::json!({
-            "metadata": {
-                "generatorModel": "  ",
-                "modelUsage": { "model": "MODEL_PLACEHOLDER_M420" },
-            },
-        });
-        assert_agy_steps_model(
-            &[planner_step("MODEL_PLACEHOLDER_M418"), blank],
-            Some("MODEL_PLACEHOLDER_M420"),
-        );
-    }
-
-    #[test]
-    fn agy_before_the_first_turn_the_requested_model_is_the_only_signal() {
-        assert_agy_steps_model(
-            &[user_input_step(Some("MODEL_PLACEHOLDER_M405"), None)],
-            Some("MODEL_PLACEHOLDER_M405"),
-        );
-        // lastUserConfig is used when userConfig is absent, empty or blank on the step.
-        assert_agy_steps_model(
-            &[user_input_step(None, Some("MODEL_PLACEHOLDER_M417"))],
-            Some("MODEL_PLACEHOLDER_M417"),
-        );
-        for blank in ["", "   "] {
-            assert_agy_steps_model(
-                &[user_input_step(Some(blank), Some("claude-sonnet-5-5-high"))],
-                Some("claude-sonnet-5-5-high"),
-            );
+            fn built_in(&self) -> VendorCatalog {
+                crate::effort_check::test_catalog(&[("fixture-z", &[]), ("fixture-3.8", &[])])
+            }
         }
-        // userConfig wins over lastUserConfig on one step.
-        assert_agy_steps_model(
-            &[user_input_step(
-                Some("MODEL_PLACEHOLDER_M405"),
-                Some("MODEL_PLACEHOLDER_M417"),
-            )],
-            Some("MODEL_PLACEHOLDER_M405"),
-        );
-        // The newest user-input step comes first, and steps with no model do not hide it.
-        assert_agy_steps_model(
-            &[
-                user_input_step(Some("MODEL_PLACEHOLDER_M417"), None),
-                user_input_step(Some("MODEL_PLACEHOLDER_M405"), None),
-                tool_step(),
-            ],
-            Some("MODEL_PLACEHOLDER_M405"),
-        );
-        // A newest step with only blank requests falls back to an older step's request.
-        assert_agy_steps_model(
-            &[
-                user_input_step(Some("MODEL_PLACEHOLDER_M417"), None),
-                user_input_step(Some("  "), Some("")),
-            ],
-            Some("MODEL_PLACEHOLDER_M417"),
-        );
-        // The value is trimmed.
-        assert_agy_steps_model(
-            &[user_input_step(Some(" gpt-oss-120b-medium "), None)],
-            Some("gpt-oss-120b-medium"),
-        );
-    }
 
-    #[test]
-    fn agy_shared_placeholder_across_different_thinking_suffixes_returns_unknown_thinking_level() {
-        let shared_config_json = r#"{
-            "clientModelConfigs": [
-                {"label":"Gemini 4 Argon (High)","modelId":"gemini-4-argon-high","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M417"}},
-                {"label":"Gemini 4 Argon (Medium)","modelId":"gemini-4-argon-medium","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M417"}},
-                {"label":"Gemini 4 Argon (Low)","modelId":"gemini-4-argon-low","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M417"}},
-                {"label":"Gemini 3.8 Flash (High)","modelId":"gemini-3.8-flash-high","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M318"}}
-            ],
-            "defaultOverrideModelConfig": {"modelOrAlias":{"model":"MODEL_PLACEHOLDER_M417"}}
-        }"#;
-        let config = parse_agy_model_config(shared_config_json).expect("shared config parses");
-        // Ambiguous shared placeholder must never guess effort from config order (`high`).
-        let info = resolve_agy_model_info(&config, Some("MODEL_PLACEHOLDER_M417"));
-        assert_eq!(info.model.as_deref(), Some("gemini-4-argon"));
-        assert_eq!(info.thinking_level, None);
-
-        // Default fallback through the shared placeholder also leaves `thinking_level: None`.
-        let fallback = resolve_agy_model_info(&config, None);
-        assert_eq!(fallback.model.as_deref(), Some("gemini-4-argon"));
-        assert_eq!(fallback.thinking_level, None);
-        assert!(fallback.model_is_default);
-
-        // An explicit effort-suffixed id (e.g. from `<USER_SETTINGS_CHANGE>` or `planModel`)
-        // still resolves its concrete thinking level even when the placeholder is shared.
-        let low = resolve_agy_model_info(&config, Some("gemini-4-argon-low"));
-        assert_eq!(low.model.as_deref(), Some("gemini-4-argon"));
-        assert_eq!(low.thinking_level.as_deref(), Some("low"));
-    }
-
-    #[test]
-    fn agy_user_settings_change_parses_model_selection_and_follows_step_recency() {
-        let change_to_argon_low = "<USER_REQUEST>\nContinue\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Gemini 3.8 Flash (High) to Gemini 4 Argon (Low). No need to comment on this change; just continue fulfilling the user's request.\n</USER_SETTINGS_CHANGE>";
+        let mut registry = CatalogRegistry::default();
+        registry.register(Arc::new(AgyCatalog));
+        let _registry = TestCatalogRegistry::install(registry);
         assert_eq!(
-            parse_agy_user_settings_change_model(change_to_argon_low).as_deref(),
-            Some("gemini-4-argon-low")
+            offline_agy_model_info().available_models,
+            ["fixture-z", "fixture-3.8"]
         );
-        let change_to_sonnet_high = "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Gemini 4 Argon (Low) to Claude Sonnet 5.5 (High).\n</USER_SETTINGS_CHANGE>";
+        let config =
+            agy_model::parse_model_config(r#"{"clientModelConfigs":[{"modelId":"unrelated"}]}"#)
+                .unwrap();
         assert_eq!(
-            parse_agy_user_settings_change_model(change_to_sonnet_high).as_deref(),
-            Some("claude-sonnet-5-5-high")
+            resolve_agy_model_info(&config, Some("Fixture 3 8"))
+                .model
+                .as_deref(),
+            Some("fixture-3.8")
         );
-
-        let settings_step = serde_json::json!({
-            "type": "CORTEX_STEP_TYPE_USER_INPUT",
-            "status": "CORTEX_STEP_STATUS_DONE",
-            "content": change_to_argon_low,
-        });
-        // `<USER_SETTINGS_CHANGE>` newer than the last generator step wins.
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M318"),
-                settings_step.clone(),
-            ],
-            Some("gemini-4-argon-low"),
-        );
-        // Generator step newer than `<USER_SETTINGS_CHANGE>` wins.
-        assert_agy_steps_model(
-            &[settings_step, planner_step("MODEL_PLACEHOLDER_M318")],
-            Some("MODEL_PLACEHOLDER_M318"),
-        );
-
-        // Tool-output (`GENERIC` / `MODEL` / `CORTEX_STEP_TYPE_RUN_COMMAND`) and `SYSTEM_MESSAGE`
-        // steps carrying `<USER_SETTINGS_CHANGE>` are ignored and never override `PLANNER_RESPONSE`.
-        for non_user_step in [
-            serde_json::json!({
-                "step_index": 2,
-                "type": "GENERIC",
-                "source": "MODEL",
-                "content": change_to_argon_low,
-            }),
-            serde_json::json!({
-                "step_index": 2,
-                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
-                "content": change_to_argon_low,
-            }),
-            serde_json::json!({
-                "step_index": 2,
-                "type": "SYSTEM_MESSAGE",
-                "source": "SYSTEM",
-                "content": change_to_argon_low,
-            }),
-            serde_json::json!({
-                "step_index": 2,
-                "type": "USER_INPUT",
-                "source": "SYSTEM",
-                "content": change_to_argon_low,
-            }),
-            serde_json::json!({
-                "step_index": 2,
-                "type": "USER_INPUT",
-                "source": "USER_EXPLICIT",
-                "content": format!("<SYSTEM_MESSAGE>\n{change_to_sonnet_high}\n</SYSTEM_MESSAGE>"),
-            }),
-            serde_json::json!({
-                "step_index": 2,
-                "type": "USER_INPUT",
-                "source": "USER_EXPLICIT",
-                "content": format!("<USER_REQUEST>\n{change_to_sonnet_high}\n</USER_REQUEST>"),
-            }),
-        ] {
-            assert_eq!(
-                step_user_settings_change_model(&non_user_step),
-                None,
-                "{non_user_step}"
-            );
-            assert_agy_steps_model(
-                &[
-                    planner_step("MODEL_PLACEHOLDER_M318"),
-                    non_user_step.clone(),
-                ],
-                Some("MODEL_PLACEHOLDER_M318"),
-            );
-            let tail = format!(
-                "{}\n{}\n",
-                serde_json::json!({
-                    "step_index": 1,
-                    "type": "PLANNER_RESPONSE",
-                    "source": "MODEL",
-                    "content": "ok"
-                }),
-                non_user_step
-            );
-            assert_eq!(
-                agy_transcript_tail_settings_model(&tail),
-                None,
-                "{non_user_step}"
-            );
-        }
-
-        // Truncated parentheticals (`"(Hi"`) or unclosed `<USER_SETTINGS_CHANGE>` tags return `None`.
-        for malformed in [
-            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from A to Gemini 4 Argon (Hi",
-            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from A to Gemini 4 Argon (Hi\n</USER_SETTINGS_CHANGE>",
-            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from A to (Hi.\n</USER_SETTINGS_CHANGE>",
-            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from A to Gemini 4 Argon (Unknown).\n</USER_SETTINGS_CHANGE>",
-        ] {
-            assert_eq!(
-                parse_agy_user_settings_change_model(malformed),
-                None,
-                "{malformed}"
-            );
-        }
-
-        // `resolve_agy_model_info` matches configured models by `label` (e.g. `"GPT-OSS"` -> `gpt-oss-120b`)
-        // and rejects truncated parenthetical strings.
-        let config = parse_agy_model_config(AGY_CONFIG_FIXTURE).expect("config parses");
-        let gpt_oss = resolve_agy_model_info(&config, Some("GPT-OSS"));
-        assert_eq!(gpt_oss.model.as_deref(), Some("gpt-oss-120b"));
-        assert_eq!(gpt_oss.thinking_level.as_deref(), Some("medium"));
-        let argon_label = resolve_agy_model_info(&config, Some("Gemini 4 Argon (Low)"));
-        assert_eq!(argon_label.model.as_deref(), Some("gemini-4-argon"));
-        assert_eq!(argon_label.thinking_level.as_deref(), Some("low"));
-        let truncated_info = resolve_agy_model_info(&config, Some("Gemini 4 Argon (Hi"));
-        assert!(truncated_info.model_is_default);
-        assert_eq!(truncated_info.model.as_deref(), Some("gemini-3.8-flash"));
-    }
-
-    #[test]
-    fn agy_steps_without_a_usable_model_signal_name_no_model() {
-        assert_agy_steps_model(&[], None);
-        assert_agy_steps_model(&[tool_step(), tool_step()], None);
-        // Whitespace-only and non-string values are ignored.
-        assert_agy_steps_model(&[user_input_step(Some("  "), Some(""))], None);
-        assert_agy_steps_model(
-            &[
-                serde_json::json!({ "metadata": { "generatorModel": "  " } }),
-                serde_json::json!({ "metadata": { "modelUsage": { "model": " " } } }),
-                serde_json::json!({ "metadata": { "generatorModel": 7 } }),
-                serde_json::json!({
-                    "userInput": { "userConfig": { "plannerConfig": { "planModel": 7 } } }
-                }),
-                serde_json::json!({ "userInput": { "userConfig": { "plannerConfig": {} } } }),
-            ],
-            None,
-        );
-        // A blank signal on a newer step does not hide an older one.
-        assert_agy_steps_model(
-            &[
-                planner_step("MODEL_PLACEHOLDER_M400"),
-                serde_json::json!({ "metadata": { "generatorModel": "" } }),
-                user_input_step(Some("  "), Some("")),
-            ],
-            Some("MODEL_PLACEHOLDER_M400"),
-        );
-        // No steps array at all.
-        assert_eq!(parse_agy_generator_model(r#"{"trajectory":{}}"#), None);
-        assert_eq!(parse_agy_generator_model(r#"{"status":"IDLE"}"#), None);
-        // `userInput` is read from steps only, never from the body root or the trajectory.
-        let misplaced = r#"{"userInput":{"userConfig":{"plannerConfig":{"planModel":"MODEL_PLACEHOLDER_M405"}}},"trajectory":{"userInput":{"userConfig":{"plannerConfig":{"planModel":"MODEL_PLACEHOLDER_M405"}}},"steps":[]}}"#;
-        assert_eq!(parse_agy_generator_model(misplaced), None);
-        assert_eq!(parse_agy_complete_generator_model(misplaced), None);
-    }
-
-    #[test]
-    fn agy_cut_off_bodies_ignore_the_requested_plan_model() {
-        // The string scan is for the tail-steps call; it never reads planModel.
-        let cut = r#"{"trajectory":{"steps":[{"type":"CORTEX_STEP_TYPE_USER_INPUT","userInput":{"userConfig":{"plannerConfig":{"planModel":"MODEL_PLACEHOLDER_M405"}}}},{"metadata":{"generatorMo"#;
-        assert_eq!(parse_agy_generator_model(cut), None);
-        assert_eq!(parse_agy_complete_generator_model(cut), None);
-        let cut_with_step = r#"{"trajectory":{"steps":[{"type":"CORTEX_STEP_TYPE_USER_INPUT","userInput":{"userConfig":{"plannerConfig":{"planModel":"MODEL_PLACEHOLDER_M405"}}}},{"metadata":{"generatorModel":"MODEL_PLACEHOLDER_M400"}},{"metadata":{"generatorMo"#;
-        assert_eq!(
-            parse_agy_generator_model(cut_with_step).as_deref(),
-            Some("MODEL_PLACEHOLDER_M400")
-        );
-        assert_eq!(parse_agy_complete_generator_model(cut_with_step), None);
-    }
-
-    #[test]
-    fn agy_requested_plan_model_from_a_step_resolves_as_a_placeholder_or_an_effort_suffixed_id() {
-        let config = parse_agy_model_config(AGY_PENDING_CONFIG_FIXTURE).expect("config parses");
-        for (value, model, level) in [
-            ("MODEL_PLACEHOLDER_M417", "gemini-4-argon", Some("high")),
-            ("MODEL_PLACEHOLDER_M405", "claude-sonnet-5-5", Some("high")),
-            ("claude-sonnet-5-5-high", "claude-sonnet-5-5", Some("high")),
-            ("gpt-oss-120b-medium", "gpt-oss-120b", Some("medium")),
-        ] {
-            let [body, _] = agy_step_bodies(&[user_input_step(Some(value), None)]);
-            let found = parse_agy_complete_generator_model(&body);
-            assert_eq!(found.as_deref(), Some(value));
-            let info = resolve_agy_model_info(&config, found.as_deref());
-            assert_eq!(info.model.as_deref(), Some(model), "{value}");
-            assert_eq!(info.thinking_level.as_deref(), level, "{value}");
-        }
-    }
-
-    #[test]
-    fn agy_pending_plan_model_resolves_as_a_placeholder_or_an_effort_suffixed_id() {
-        let config = parse_agy_model_config(AGY_PENDING_CONFIG_FIXTURE).expect("config parses");
-        for (value, model, level) in [
-            // Placeholders come from the model config.
-            ("MODEL_PLACEHOLDER_M417", "gemini-4-argon", Some("high")),
-            ("MODEL_PLACEHOLDER_M405", "claude-sonnet-5-5", Some("high")),
-            ("MODEL_PLACEHOLDER_M400", "claude-opus-5-5", Some("low")),
-            ("MODEL_PLACEHOLDER_M319", "gemini-3.8-flash", Some("medium")),
-            ("MODEL_PLACEHOLDER_M318", "gemini-3.8-flash", Some("high")),
-            ("MODEL_PLACEHOLDER_M320", "gemini-3.8-flash", Some("low")),
-            ("MODEL_PLACEHOLDER_M401", "claude-opus-5-5", Some("medium")),
-            ("MODEL_PLACEHOLDER_M402", "claude-opus-5-5", Some("high")),
-            ("MODEL_PLACEHOLDER_M403", "claude-sonnet-5-5", Some("low")),
-            (
-                "MODEL_PLACEHOLDER_M404",
-                "claude-sonnet-5-5",
-                Some("medium"),
-            ),
-            ("MODEL_PLACEHOLDER_M418", "gemini-4-argon", Some("medium")),
-            ("MODEL_PLACEHOLDER_M419", "gemini-4-argon", Some("low")),
-            (
-                "MODEL_OPENAI_GPT_OSS_120B_MEDIUM",
-                "gpt-oss-120b",
-                Some("medium"),
-            ),
-            // Effort-suffixed ids, in the config or not, keep their effort.
-            ("claude-sonnet-5-5-high", "claude-sonnet-5-5", Some("high")),
-            ("gemini-4-argon-medium", "gemini-4-argon", Some("medium")),
-            ("gpt-oss-120b-medium", "gpt-oss-120b", Some("medium")),
-            ("Claude-Sonnet-5-5-HIGH", "claude-sonnet-5-5", Some("high")),
-            ("claude-opus-5-5-low", "claude-opus-5-5", Some("low")),
-        ] {
-            let info = resolve_agy_model_info(&config, Some(value));
-            assert_eq!(info.model.as_deref(), Some(model), "{value}");
-            assert_eq!(info.thinking_level.as_deref(), level, "{value}");
-        }
-        // An unknown placeholder still falls back to the config default.
-        let info = resolve_agy_model_info(&config, Some("MODEL_PLACEHOLDER_M9999"));
-        assert_eq!(info.model.as_deref(), Some("gemini-3.8-flash"));
-        assert_eq!(info.thinking_level.as_deref(), Some("medium"));
     }
 
     #[test]
     fn agy_without_a_reachable_language_server_lists_the_default_models() {
+        let _catalog = TestCatalogRegistry::install_defaults();
+        let models = strings(&[
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "gpt-oss-120b",
+        ]);
         let offline = offline_agy_model_info();
         assert_eq!(offline.model, None);
         assert_eq!(offline.thinking_level, None);
-        assert_eq!(offline.available_models, strings(&AGY_DEFAULT_MODELS));
+        assert_eq!(offline.available_models, models);
         // No address, no csrf token, a dead port, and an unusable token all stay offline.
         assert_eq!(agy_live_model_info(None, None, "c1", false), offline);
         assert_eq!(
@@ -9023,7 +8515,7 @@ mod tests {
         assert_eq!(agy.adapter, "antigravity");
         assert_eq!(agy.model, None);
         assert_eq!(agy.thinking_level, None);
-        assert_eq!(agy.available_models, strings(&AGY_DEFAULT_MODELS));
+        assert_eq!(agy.available_models, models);
     }
 
     /// Serve canned Antigravity language-server replies on a loopback port. Records each
@@ -9107,20 +8599,22 @@ mod tests {
                     .nth(1)
                     .unwrap_or("")
                     .to_string();
+                assert!(request_line.starts_with("POST "), "{request_line:?}");
+                if path.ends_with("/GetCascadeTrajectory")
+                    || path.ends_with("/GetCascadeTrajectorySteps")
+                {
+                    let body: Value = serde_json::from_slice(&req_body).unwrap();
+                    assert_eq!(
+                        body.get("cascadeId").and_then(Value::as_str),
+                        Some(cascade_id)
+                    );
+                }
                 let mut status = 200u16;
                 let reply = if path.ends_with("/GetCascadeModelConfigData") {
                     config_body
                 } else if path.ends_with("/GetCascadeTrajectory") {
-                    assert!(
-                        String::from_utf8_lossy(&req_body).contains(cascade_id),
-                        "trajectory request names the cascade id"
-                    );
                     trajectory_body
                 } else if path.ends_with("/GetCascadeTrajectorySteps") {
-                    assert!(
-                        String::from_utf8_lossy(&req_body).contains(cascade_id),
-                        "steps request names the cascade id"
-                    );
                     match steps {
                         Some((code, body)) => {
                             status = code;
@@ -9217,29 +8711,6 @@ mod tests {
     }
 
     #[test]
-    fn agy_default_model_fallback_is_flagged_and_a_trajectory_model_is_not() {
-        let config = parse_agy_model_config(AGY_CONFIG_FIXTURE).expect("config parses");
-        // The trajectory's own model, by placeholder or as a plain id: not a guess.
-        for found in [Some("MODEL_PLACEHOLDER_M417"), Some("Some-Model-Low")] {
-            let info = resolve_agy_model_info(&config, found);
-            assert!(info.model.is_some(), "{found:?}");
-            assert!(!info.model_is_default, "{found:?}");
-        }
-        // No trajectory model, or one the config does not know: the default stands in.
-        for found in [None, Some("MODEL_PLACEHOLDER_M000")] {
-            let info = resolve_agy_model_info(&config, found);
-            assert_eq!(info.model.as_deref(), Some("gemini-3.8-flash"), "{found:?}");
-            assert!(info.model_is_default, "{found:?}");
-        }
-        // With no default either, there is no model and nothing to flag.
-        let mut bare = config.clone();
-        bare.default_placeholder = None;
-        let info = resolve_agy_model_info(&bare, None);
-        assert_eq!(info.model, None);
-        assert!(!info.model_is_default);
-    }
-
-    #[test]
     fn agy_discovery_flags_a_session_whose_trajectory_gave_no_model() {
         // The config call succeeds and the trajectory body is unusable.
         let stub = spawn_agy_stub(AGY_CONFIG_FIXTURE, "not json");
@@ -9301,24 +8772,6 @@ mod tests {
         {"metadata":{"generatorModel":"MODEL_PLACEHOLDER_M417"}},
         {"type":"USER_INPUT"}
     ]}"#;
-
-    #[test]
-    fn agy_steps_responses_parse_under_steps_and_trajectory_steps() {
-        assert_eq!(
-            parse_agy_generator_model(AGY_STEPS_FIXTURE).as_deref(),
-            Some("MODEL_PLACEHOLDER_M417")
-        );
-        assert_eq!(
-            parse_agy_generator_model(
-                r#"{"trajectory":{"steps":[{"metadata":{"generatorModel":"MODEL_PLACEHOLDER_M420"}}]}}"#
-            )
-            .as_deref(),
-            Some("MODEL_PLACEHOLDER_M420")
-        );
-        assert!(parse_agy_generator_model(r#"{"steps":[{"metadata":{}}]}"#).is_none());
-        assert!(parse_agy_generator_model(r#"{"steps":[]}"#).is_none());
-        assert!(parse_agy_generator_model("{}").is_none());
-    }
 
     fn write_agy_transcript(dir: &Path, body: &str) -> String {
         let path = dir.join("transcript.jsonl");
@@ -9428,6 +8881,60 @@ mod tests {
         );
         assert_eq!(again, info);
         assert_eq!(stub.seen.lock().unwrap().len(), 2);
+        stub.shutdown();
+    }
+
+    #[test]
+    fn agy_model_observation_preserves_exact_connect_rpc_requests() {
+        const CASCADE: &str = "agy-\"\\\n\u{1}雪";
+        let tmp = TempDir::new().unwrap();
+        let transcript =
+            write_agy_transcript(tmp.path(), "{\"step_index\":18446744073709551615}\n");
+        let stub = spawn_agy_stub_with_steps(
+            AGY_CONFIG_FIXTURE,
+            AGY_TRAJECTORY_FIXTURE,
+            CASCADE,
+            Some((201, AGY_STEPS_FIXTURE)),
+        );
+        let addr = format!("127.0.0.1:{}", stub.port);
+        let info = agy_live_model_info_for_transcript(
+            Some(&addr),
+            Some("stub-csrf"),
+            CASCADE,
+            Some(&transcript),
+            false,
+        );
+        assert_eq!(info.model.as_deref(), Some("gemini-4-argon"));
+        assert_eq!(info.thinking_level.as_deref(), Some("high"));
+        assert_eq!(
+            stub.bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(path, body)| (path.as_str(), body.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData",
+                    "{}"
+                ),
+                (
+                    "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps",
+                    r#"{"cascadeId":"agy-\"\\\n\u0001雪","stepOffset":18446744073709551605}"#,
+                ),
+                (
+                    "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory",
+                    r#"{"cascadeId":"agy-\"\\\n\u0001雪"}"#,
+                ),
+            ]
+        );
+        assert!(
+            stub.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, csrf)| csrf == "stub-csrf")
+        );
         stub.shutdown();
     }
 
@@ -9810,13 +9317,23 @@ mod tests {
 
         // The strict parser accepts a complete body and refuses a cut one.
         assert_eq!(
-            parse_agy_complete_generator_model(AGY_TRAJECTORY_FIXTURE).as_deref(),
+            agy_model::trajectory_model(
+                AGY_TRAJECTORY_FIXTURE,
+                0,
+                None,
+                false,
+                &agy_built_in_model_ids
+            )
+            .as_deref(),
             Some("MODEL_PLACEHOLDER_M417")
         );
         let cut = r#"{"trajectory":{"steps":[{"metadata":{"generatorModel":"MODEL_PLACEHOLDER_M416"}},{"metadata":{"generatorMo"#;
-        assert_eq!(parse_agy_complete_generator_model(cut), None);
         assert_eq!(
-            parse_agy_generator_model(cut).as_deref(),
+            agy_model::trajectory_model(cut, 0, None, false, &agy_built_in_model_ids),
+            None
+        );
+        assert_eq!(
+            agy_model::trajectory_model(cut, 10, None, true, &agy_built_in_model_ids).as_deref(),
             Some("MODEL_PLACEHOLDER_M416"),
             "the lenient parser still reads a cut body for the tail-steps call"
         );
@@ -9936,8 +9453,8 @@ mod tests {
             serde_json::json!({"type":"assistant","message":{"role":"assistant","model":model}})
                 .to_string()
         };
-        let oversized = "m".repeat(MODEL_ID_MAX_CHARS + 1);
-        let at_limit = "m".repeat(MODEL_ID_MAX_CHARS);
+        let oversized = "m".repeat(129);
+        let at_limit = "m".repeat(128);
         // The newest valid name wins; an oversized or control-character one is skipped.
         let transcript = [
             line("claude-opus-5-5"),
@@ -10165,7 +9682,7 @@ mod tests {
         // An unquoted or oversized name is not a model either.
         let bad = model_command_line(Value::String(format!(
             "<local-command-stdout>Set model to `{}`</local-command-stdout>",
-            "m".repeat(MODEL_ID_MAX_CHARS + 1)
+            "m".repeat(129)
         )));
         assert_eq!(latest_claude_transcript_signal(&bad), None);
     }
@@ -10177,10 +9694,6 @@ mod tests {
              sessions): balanced</local-command-stdout>"
                 .to_string(),
         ));
-        assert_eq!(
-            claude_effort_command(&serde_json::from_str(&effort).unwrap()),
-            Some("medium".to_string())
-        );
         let transcript = [
             model_command_line(Value::String(
                 "<local-command-stdout>Set model to `Opus 5.5` with `high` effort\
@@ -10254,11 +9767,12 @@ mod tests {
     #[test]
     fn claude_effort_command_trims_punctuation_and_rejects_bad_tokens() {
         let parse = |level: &str| {
-            claude_effort_command(&serde_json::from_str(&effort_line(level)).unwrap())
+            let transcript = [model_cmd_line("Opus 5.5", None), effort_line(level)].join("\n");
+            latest_claude_transcript_signal(&transcript).and_then(|(_, effort)| effort)
         };
         assert_eq!(parse("high, saved"), Some("high".to_string()));
         assert_eq!(parse("`high`."), Some("high".to_string()));
-        assert_eq!(parse(&"x".repeat(CODEX_EFFORT_MAX_CHARS + 1)), None);
+        assert_eq!(parse(&"x".repeat(33)), None);
         assert_eq!(parse("hi\u{1}gh"), None);
         assert_eq!(parse(","), None);
     }
@@ -10287,7 +9801,12 @@ mod tests {
             ("opus-custom", "opus-custom"),
             ("Opus banana", "Opus banana"),
         ] {
-            assert_eq!(normalize_claude_model(raw), want, "{raw}");
+            let settings = serde_json::json!({"model": raw});
+            assert_eq!(
+                ModelSettings::decode(&settings).model(),
+                Some(want),
+                "{raw}"
+            );
         }
     }
 
@@ -10503,7 +10022,7 @@ mod tests {
         );
 
         // A newer settings.json whose model is unusable never erases the transcript's.
-        let oversized = "m".repeat(MODEL_ID_MAX_CHARS + 1);
+        let oversized = "m".repeat(129);
         for bad in [oversized.as_str(), "bad\u{7}model"] {
             fs::write(&settings, serde_json::json!({ "model": bad }).to_string()).unwrap();
             set_mtime_secs(&settings, 3_000);
@@ -10909,6 +10428,15 @@ mod tests {
             model_of("  gpt-6.1-sol ", " low "),
             ("gpt-6.1-sol".to_string(), "low".to_string())
         );
+        let multibyte_model = "界".repeat(128);
+        let multibyte_effort = "界".repeat(32);
+        assert_eq!(
+            model_of(&multibyte_model, &multibyte_effort),
+            (multibyte_model, multibyte_effort)
+        );
+        let info = codex_session_info(tmp.path(), &[r#"{"payload":{"mo\u0064el":"unseen"}}"#]);
+        // The rollout prefilter checks the original line before decoding escaped keys.
+        assert_eq!((info.model.unwrap(), info.thinking_level.unwrap()), config);
     }
 
     #[test]
@@ -10969,9 +10497,13 @@ mod tests {
         fs::write(
             home.join(".grok").join("models_cache.json"),
             r#"{"models":{
-                "grok-4.7":{"info":{"hidden":false}},
+                "z-string":{"info":{"hidden":"true"}},
                 "grok-secret":{"info":{"hidden":true}},
-                "grok-4.7-build-fast":{"info":{}}
+                "grok-4.7":{"info":{"hidden":false}},
+                "m-array":[{"info":{"hidden":true}}],
+                "n-malformed-info":{"info":true},
+                "a-missing":{},
+                " raw ":null
             }}"#,
         )
         .unwrap();
@@ -10989,8 +10521,15 @@ mod tests {
         assert_eq!(grok.thinking_level.as_deref(), Some("high"));
         assert_eq!(
             grok.available_models,
-            strings(&["grok-4.7", "grok-4.7-build-fast"]),
-            "hidden models are left out"
+            strings(&[
+                " raw ",
+                "a-missing",
+                "grok-4.7",
+                "m-array",
+                "n-malformed-info",
+                "z-string",
+            ]),
+            "only boolean true hides a row, and model IDs retain the JSON map's order"
         );
 
         // Without a session summary the config default names the model.
@@ -11004,12 +10543,16 @@ mod tests {
 
     #[test]
     fn grok_model_falls_back_when_files_are_missing_or_malformed() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         let missing = grok_model_info(None, Some(home));
         assert_eq!(missing.model, None);
         assert_eq!(missing.thinking_level, None);
-        assert_eq!(missing.available_models, strings(&GROK_DEFAULT_MODELS));
+        assert_eq!(
+            missing.available_models,
+            strings(&["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"])
+        );
 
         let grok = home.join(".grok");
         let session = grok.join("sessions").join("p").join("s1");
@@ -11033,6 +10576,127 @@ mod tests {
         let info = grok_model_info(chat.to_str(), Some(home));
         assert_eq!(info.model.as_deref(), Some("grok-4.5"));
         assert_eq!(info.thinking_level.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn grok_model_uses_a_summary_beside_the_exact_transcript_name() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home %2F 雪");
+        let vendor_dir = home.join(".grok");
+        let sessions = tmp.path().join("outside-home").join("nested %2F 雪");
+        fs::create_dir_all(&vendor_dir).unwrap();
+        fs::create_dir_all(sessions.join("intermediate")).unwrap();
+        fs::write(
+            vendor_dir.join("config.toml"),
+            "default = ' fallback '\ndefault_reasoning_effort = ' high '\n",
+        )
+        .unwrap();
+        fs::write(
+            sessions.join("summary.json"),
+            r#"{"current_model_id":"  reported  "}"#,
+        )
+        .unwrap();
+        fs::write(
+            sessions.parent().unwrap().join("summary.json"),
+            r#"{"current_model_id":"wrong-sibling"}"#,
+        )
+        .unwrap();
+
+        let chat = sessions.join("intermediate/../chat_history.jsonl");
+        let info = grok_model_info(chat.to_str(), Some(&home));
+        assert_eq!(info.model.as_deref(), Some("reported"));
+        assert_eq!(info.thinking_level.as_deref(), Some("high"));
+        assert!(!info.model_is_default);
+        assert_eq!(
+            grok_live_model(chat.to_str(), Some(&home)).as_deref(),
+            Some("reported")
+        );
+
+        let other = sessions.join("intermediate/../other.jsonl");
+        let info = grok_model_info(other.to_str(), Some(&home));
+        assert_eq!(info.model.as_deref(), Some("fallback"));
+        assert!(info.model_is_default);
+        assert_eq!(grok_live_model(other.to_str(), Some(&home)), None);
+    }
+
+    #[test]
+    fn grok_model_config_prefers_valid_nested_fields_independently() {
+        let tmp = TempDir::new().unwrap();
+        let vendor_dir = tmp.path().join(".grok");
+        fs::create_dir(&vendor_dir).unwrap();
+        let config = vendor_dir.join("config.toml");
+        for (nested, model, effort) in [
+            (
+                "[models]\ndefault = ' nested '\ndefault_reasoning_effort = 1",
+                "nested",
+                "high",
+            ),
+            (
+                "[models]\ndefault = '  '\ndefault_reasoning_effort = ' low '",
+                "fallback",
+                "low",
+            ),
+            ("models = false", "fallback", "high"),
+        ] {
+            fs::write(
+                &config,
+                format!("default = ' fallback '\ndefault_reasoning_effort = ' high '\n{nested}"),
+            )
+            .unwrap();
+            let info = grok_model_info(None, Some(tmp.path()));
+            assert_eq!(info.model.as_deref(), Some(model));
+            assert_eq!(info.thinking_level.as_deref(), Some(effort));
+            assert!(info.model_is_default);
+        }
+    }
+
+    #[test]
+    fn grok_model_files_keep_the_one_mib_utf8_read_boundary() {
+        let _catalog = TestCatalogRegistry::install_defaults();
+        let tmp = TempDir::new().unwrap();
+        let vendor_dir = tmp.path().join(".grok");
+        fs::create_dir(&vendor_dir).unwrap();
+        let chat = tmp.path().join("chat_history.jsonl");
+        let files = [
+            (
+                tmp.path().join("summary.json"),
+                r#"{"current_model_id":"reported"}"#,
+            ),
+            (vendor_dir.join("config.toml"), "default = 'fallback'\n"),
+            (
+                vendor_dir.join("models_cache.json"),
+                r#"{"models":{"listed":{}}}"#,
+            ),
+        ];
+        for (path, text) in &files {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.resize(1024 * 1024, b' ');
+            fs::write(path, bytes).unwrap();
+        }
+        let observe = || grok_model_info(chat.to_str(), Some(tmp.path()));
+        let info = observe();
+        assert_eq!(info.model.as_deref(), Some("reported"));
+        assert_eq!(info.available_models, strings(&["listed"]));
+        assert!(!info.model_is_default);
+
+        let mut oversized = fs::read(&files[0].0).unwrap();
+        oversized.push(b' ');
+        fs::write(&files[0].0, oversized).unwrap();
+        let info = observe();
+        assert_eq!(info.model.as_deref(), Some("fallback"));
+        assert!(info.model_is_default);
+
+        let mut oversized = fs::read(&files[1].0).unwrap();
+        oversized.push(b' ');
+        fs::write(&files[1].0, oversized).unwrap();
+        assert_eq!(observe().model, None);
+        let mut unreadable = fs::read(&files[2].0).unwrap();
+        *unreadable.last_mut().unwrap() = 0xff;
+        fs::write(&files[2].0, unreadable).unwrap();
+        assert_eq!(
+            observe().available_models,
+            strings(&["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"])
+        );
     }
 
     #[test]
@@ -11141,6 +10805,44 @@ mod tests {
         assert_eq!(
             session.available_models,
             strings(&["muse-wonder-full-1.0", "muse-wonder-1.0", "muse-spark-1.3"])
+        );
+    }
+
+    #[test]
+    fn muse_metadata_parity_keeps_the_newest_valid_trimmed_model() {
+        let _catalog = TestCatalogRegistry::install(Default::default());
+        let invalid_id = muse_line(
+            "runtime.session.metadata",
+            serde_json::json!({"record": {"model_id": 42}}),
+        );
+        let wrong_type = muse_line(
+            "runtime.session",
+            serde_json::json!({"note": "runtime.session.metadata", "record": {"model_id": "wrong"}}),
+        );
+        let blank = muse_metadata_line("\t \u{2003}");
+        let malformed = r#"{"payload_type":"runtime.session.metadata""#.to_string();
+        let metadata = [
+            muse_metadata_line("older"),
+            muse_metadata_line("\u{2003} muse-spark-1.3\t"),
+            invalid_id.clone(),
+            wrong_type.clone(),
+            blank.clone(),
+            malformed.clone(),
+        ];
+        let defaults = [invalid_id, wrong_type, blank, malformed];
+        let observed = muse_session_with_transcript(Some(&metadata));
+        let fallback = muse_session_with_transcript(Some(&defaults));
+        assert_eq!(observed.model.as_deref(), Some("muse-spark-1.3"));
+        assert!(!observed.model_is_default);
+        assert_eq!(fallback.model.as_deref(), Some("muse-wonder-full-1.0"));
+        assert!(fallback.model_is_default);
+        println!(
+            "MUSE_DISCOVERY_PARITY {}",
+            serde_json::json!([
+                [observed.model.clone(), fallback.model.clone()],
+                [observed.model_is_default, fallback.model_is_default],
+                [observed.available_models, fallback.available_models],
+            ]),
         );
     }
 
@@ -11882,6 +11584,36 @@ mod tests {
                 .contains("Subscription quota exhausted")
         );
         assert!(!is_transcript_busy(&failed_turns));
+    }
+
+    #[test]
+    fn muse_completed_run_closes_only_a_busy_transcript() {
+        let completed = |kind, status, created_at| {
+            serde_json::json!({
+                "payload_type": "runtime.session",
+                "created_at": created_at,
+                "payload": {"kind": kind, "event": {"kind": "terminal", "terminal": status}},
+            })
+        };
+        let mut idle = completed("run", "completed", "idle");
+        idle["role"] = serde_json::json!("assistant");
+        idle["content"] = serde_json::json!("generic fallback");
+        let raw = [
+            serde_json::json!({"role": "user", "content": "check status"}),
+            completed("run", " completed ", "padded"),
+            completed("summary", "completed", "summary"),
+            completed("run", "completed", "finished"),
+            idle,
+        ]
+        .map(|row| row.to_string())
+        .join("\n");
+
+        let turns = parse_jsonl_transcript(&raw);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[1].content, "(Run completed.)");
+        assert_eq!(turns[1].created_at.as_deref(), Some("finished"));
+        assert_eq!(turns[2].content, "generic fallback");
+        assert!(!is_transcript_busy(&turns));
     }
 
     #[test]
@@ -12755,6 +12487,108 @@ mod tests {
     }
 
     #[test]
+    fn codex_rollout_quota_preserves_native_row_boundaries() {
+        use serde_json::json;
+
+        let quota_line = |timestamp: Value, limits: Value| {
+            json!({
+                "type": "event_msg",
+                "timestamp": timestamp,
+                "payload": {"type": "token_count", "rate_limits": limits},
+            })
+            .to_string()
+        };
+        let first = quota_line(
+            json!("1700000000123456"),
+            json!({
+                "plan_type": " Mixed Tier ",
+                "rate_limit_reached_type": " ",
+                "primary": {"used_percent": -2.5, "window_minutes": 5.0, "resets_at": 18446744073709551615_u64},
+                "secondary": {"used_percent": 0, "window_minutes": 17, "resets_at": 4100000000.75},
+            }),
+        );
+        let valid = quota_line(json!(1700000000), json!({"plan_type": "ignored"}));
+        let gated = [
+            "   ".to_string(),
+            r#"broken "token_count" rate_limits"#.to_string(),
+            valid.replace("token_count", r"token_\u0063ount"),
+            valid.replace("rate_limits", r"rate_\u006cimits"),
+            valid.replace("event_msg", "Event_msg"),
+            valid
+                .replace("token_count", "TOKEN_COUNT")
+                .replace("\"timestamp\"", "\"token_count\""),
+            quota_line(json!(9), json!([])),
+            quota_line(json!(9), json!({})),
+            quota_line(
+                json!(9),
+                json!({"plan_type": "", "rate_limit_reached_type": "",
+                    "primary": {"used_percent": "95"}, "secondary": [9]}),
+            ),
+        ];
+        let ignored = gated.join("\n");
+        let cases = [
+            (
+                format!(" {first} \n{ignored}"),
+                json!({
+                    "tier": " Mixed Tier ", "exhausted_reason": " ", "observed_at_ms": 1700000000123_u64,
+                    "primary_window": {"used_percent": -2.5, "window_minutes": 300},
+                    "secondary_window": {"used_percent": 0.0, "window_minutes": 17, "resets_at_ms": 4100000000000_u64},
+                }),
+            ),
+            (ignored, Value::Null),
+            (
+                quota_line(
+                    json!(120.9),
+                    json!({
+                        "plan_type": " PRO_LITE ",
+                        "primary": {"used_percent": 4.25, "window_minutes": 1440, "resets_at": 1e30},
+                        "secondary": {"used_percent": true},
+                    }),
+                ),
+                json!({
+                    "tier": "pro", "observed_at_ms": 120000,
+                    "secondary_window": {"used_percent": 4.25, "window_minutes": 1440, "resets_at_ms": u64::MAX},
+                }),
+            ),
+            (
+                format!(
+                    "{first}\n{}",
+                    quota_line(
+                        json!(["raw", 8]),
+                        json!({
+                            "plan_type": " ",
+                            "rate_limit_reached_type": 8,
+                            "primary": {"used_percent": 2, "window_minutes": -1, "resets_at": 0.9},
+                            "secondary": {"used_percent": 5, "window_minutes": "19", "resets_at": "4100000000"},
+                        }),
+                    )
+                ),
+                json!({
+                    "tier": " ",
+                    "primary_window": {"used_percent": 2.0, "window_minutes": 300},
+                    "secondary_window": {"used_percent": 5.0, "window_minutes": 10080},
+                }),
+            ),
+            (
+                valid
+                    .replace("rate_limits", r"rate_\u006cimits")
+                    .replace("token_count", r"token_\u0063ount")
+                    .replace(
+                        "\"timestamp\"",
+                        "\"token_count\":\"rate_limits\",\"timestamp\"",
+                    ),
+                json!({"tier": "ignored", "observed_at_ms": 1700000000000_u64}),
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let quota = serde_json::to_value(codex_quota_from_rollout(&raw)).unwrap();
+            assert_eq!(quota, expected, "{raw}");
+            println!("codex quota parity: {quota}");
+        }
+    }
+
+    #[test]
     fn codex_reported_window_durations_and_weekly_primary() {
         let rollout = |primary: Value, secondary: Value| {
             serde_json::json!({"type":"event_msg", "payload": {"type":"token_count", "rate_limits": {
@@ -13165,6 +12999,112 @@ mod tests {
                 .secondary_window
                 .is_none()
         );
+    }
+
+    #[test]
+    fn grok_quota_preserves_reset_and_observation_alias_precedence() {
+        use serde_json::json;
+
+        let home = TempDir::new().unwrap();
+        let path = home.path().join(".grok/logs/unified.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let preferred = "2099-11-05T01:11:25.780Z";
+        let fallback = "2099-12-01T00:00:00Z";
+        let preferred_ms = fl_core::At::parse(preferred).unwrap().unix_millis();
+        let fallback_ms = fl_core::At::parse("2099-12-01T00:00:00.000Z")
+            .unwrap()
+            .unix_millis();
+        for (time, end, expected_observed, expected_reset) in [
+            (None, Value::Null, Some(9_000), Some(fallback_ms)),
+            (Some(Value::Null), json!(false), None, Some(fallback_ms)),
+            (Some(json!("invalid")), json!("invalid"), None, None),
+            (
+                Some(json!(8)),
+                json!(preferred),
+                Some(8_000),
+                Some(preferred_ms),
+            ),
+        ] {
+            let mut entry = json!({
+                "msg": "billing: fetched credits config",
+                "timestamp": 9,
+                "ctx": {
+                    "config": {
+                        "creditUsagePercent": 12.5,
+                        "currentPeriod": {"end": end},
+                        "billingPeriodEnd": fallback
+                    }
+                }
+            });
+            if let Some(time) = time {
+                entry["time"] = time;
+            }
+            fs::write(&path, entry.to_string()).unwrap();
+            let quota = grok_quota_from_home(home.path()).unwrap();
+            assert_eq!(quota.observed_at_ms, expected_observed, "{entry}");
+            assert_eq!(
+                quota.secondary_window,
+                Some(QuotaWindowUsage {
+                    used_percent: 12.5,
+                    window_minutes: Some(10_080),
+                    resets_at_ms: expected_reset,
+                }),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn grok_quota_expired_numeric_usage_replaces_window_and_observation() {
+        use serde_json::json;
+
+        let home = TempDir::new().unwrap();
+        let path = home.path().join(".grok/logs/unified.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let billed = |fields: Value| {
+            let mut entry = fields;
+            entry["msg"] = json!("billing: fetched credits config");
+            entry
+        };
+        let first = billed(json!({
+            "ctx": {
+                "subscriptionTier": "SuperGrok",
+                "config": {"creditUsagePercent": 40, "billingPeriodEnd": "2099-12-01T00:00:00Z"}
+            }
+        }));
+        let partial = billed(json!({
+            "time": "10",
+            "ctx": {"subscriptionTier": "   ", "config": {"creditUsagePercent": "65"}}
+        }));
+        let expired = billed(json!({
+            "time": 8,
+            "ctx": {
+                "subscriptionTier": "",
+                "config": {"creditUsagePercent": 99, "billingPeriodEnd": "2000-01-01T00:00:00Z"}
+            }
+        }));
+        let unstamped = billed(json!({"ctx": {"config": {"creditUsagePercent": 0}}}));
+        let prior = format!("{first}\n{partial}\n");
+        fs::write(&path, &prior).unwrap();
+        let quota = grok_quota_from_home(home.path()).unwrap();
+        assert_eq!(quota.tier.as_deref(), Some("   "));
+        assert_eq!(quota.observed_at_ms, Some(10_000));
+        assert_eq!(quota.secondary_window.unwrap().used_percent, 40.0);
+
+        fs::write(&path, format!("{prior}{expired}\n{partial}\n")).unwrap();
+        let quota = grok_quota_from_home(home.path()).unwrap();
+        assert_eq!(quota.tier.as_deref(), Some("   "));
+        assert_eq!(quota.observed_at_ms, Some(8_000));
+        assert!(quota.secondary_window.is_none());
+
+        fs::write(&path, format!("{prior}{expired}\n{unstamped}\n")).unwrap();
+        let quota = grok_quota_from_home(home.path()).unwrap();
+        assert_eq!(quota.tier.as_deref(), Some("   "));
+        assert_eq!(quota.observed_at_ms, None);
+        assert_eq!(quota.secondary_window.unwrap().used_percent, 0.0);
+
+        fs::write(&path, expired.to_string()).unwrap();
+        assert_eq!(grok_quota_from_home(home.path()), None);
     }
 
     #[test]
@@ -14689,37 +14629,88 @@ mod tests {
 
     #[test]
     fn grok_window_from_signals_or_summary_is_reported_and_lists_the_models_sizes() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let home = TempDir::new().unwrap();
         let chat = grok_session_files(
             home.path(),
-            Some(serde_json::json!({"contextTokensUsed": 10, "contextWindowTokens": 123_456})),
-            Some(serde_json::json!({"current_model_id": "grok-x"})),
+            Some(serde_json::json!({
+                "contextTokensUsed": 10,
+                "contextWindowTokens": 123_456,
+                "primaryModelId": "grok-nowindow"
+            })),
+            Some(serde_json::json!({"current_model_id": " grok-x \t", "context_window": 500_000})),
             Some(grok_cache()),
         );
-        let usage = context_at(&chat).unwrap();
+        fs::write(
+            chat.with_file_name("usage.json"),
+            serde_json::json!({"session": {"totalTokens": u64::MAX}}).to_string(),
+        )
+        .unwrap();
+        let before = grok_catalog_reads();
         assert_eq!(
-            (usage.max_tokens, usage.source),
-            (123_456, ContextWindowSource::Reported)
+            context_at(&chat).unwrap(),
+            SessionContextUsage {
+                used_tokens: 10,
+                max_tokens: 123_456,
+                source: ContextWindowSource::Reported,
+                offered_windows: vec![256_000, 500_000],
+            }
         );
-        // The sizes come from the cache for the session's model, ascending and deduplicated.
-        assert_eq!(usage.offered_windows, vec![256_000, 500_000]);
+        assert_eq!(grok_catalog_reads(), before + 1);
 
-        // `summary.json` is the second reported source.
+        // The native fallbacks for the three values are independent.
         let chat = grok_session_files(
             home.path(),
-            Some(serde_json::json!({"contextTokensUsed": 10})),
-            Some(serde_json::json!({"current_model_id": "grok-x", "context_window": 500_000})),
+            Some(serde_json::json!({
+                "contextTokensUsed": 0,
+                "contextWindowTokens": "123456",
+                "primaryModelId": "\n grok-x \t"
+            })),
+            Some(serde_json::json!({"current_model_id": " \t", "context_window": 500_000})),
             None,
         );
-        let usage = context_at(&chat).unwrap();
+        let before = grok_catalog_reads();
         assert_eq!(
-            (usage.max_tokens, usage.source),
-            (500_000, ContextWindowSource::Reported)
+            context_at(&chat).unwrap(),
+            SessionContextUsage {
+                used_tokens: u64::MAX,
+                max_tokens: 500_000,
+                source: ContextWindowSource::Reported,
+                offered_windows: vec![256_000, 500_000],
+            }
         );
+        assert_eq!(grok_catalog_reads(), before + 1);
+    }
+
+    #[test]
+    fn grok_context_usage_reads_uncapped_lexical_siblings_of_the_exact_filename() {
+        let tmp = TempDir::new_in(".").unwrap();
+        let session = Path::new(tmp.path().file_name().unwrap()).join("session %2F 雪");
+        fs::create_dir_all(session.join("intermediate")).unwrap();
+        fs::write(session.join("signals.json"), b"\xff").unwrap();
+        fs::write(session.join("summary.json"), r#"{"context_window":250}"#).unwrap();
+        let mut usage = r#"{"session":{"totalTokens":25}}"#.to_string();
+        usage.push_str(&" ".repeat(MODEL_FILE_MAX_BYTES as usize));
+        fs::write(session.join("usage.json"), usage).unwrap();
+
+        let lexical = session.join("intermediate/..");
+        assert_eq!(
+            context_at(&lexical.join("chat_history.jsonl")),
+            Some(SessionContextUsage {
+                used_tokens: 25,
+                max_tokens: 250,
+                source: ContextWindowSource::Reported,
+                offered_windows: Vec::new(),
+            })
+        );
+        for other in ["Chat_History.jsonl", "chat_history.JSONL", "other.jsonl"] {
+            assert_eq!(context_at(&lexical.join(other)), None, "{other}");
+        }
     }
 
     #[test]
     fn grok_without_a_reported_window_takes_the_models_cache_as_catalog() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let home = TempDir::new().unwrap();
         let chat = grok_session_files(
             home.path(),
@@ -14752,6 +14743,7 @@ mod tests {
 
     #[test]
     fn grok_with_no_evidence_is_assumed_at_the_registry_default() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let home = TempDir::new().unwrap();
         let signals = || Some(serde_json::json!({"contextTokensUsed": 10}));
         let assumed = SessionContextUsage {
@@ -14847,6 +14839,46 @@ mod tests {
     }
 
     #[test]
+    fn codex_discovery_keeps_cache_order_and_uses_the_first_exact_window() {
+        let home = TempDir::new().unwrap();
+        let path = codex_rollout(
+            home.path(),
+            &[
+                serde_json::json!({"type": "unrecognized_vendor_record", "payload": {"model": " match "}}),
+                serde_json::json!({"payload": {"thread_settings": {"effort": " high "}}}),
+            ],
+        );
+        let mut cache = serde_json::json!({"models": [
+            {"slug": " match ", "visibility": "list", "context_window": 15},
+            {"slug": "match", "visibility": "hide", "context_window": 0},
+            {"slug": "match", "visibility": "list", "context_window": 25},
+            {"slug": "next", "visibility": "list", "context_window": 40},
+            {"slug": "omitted", "visibility": "List"},
+            {"slug": " ", "visibility": "list"},
+            {"slug": "unbounded\u{7}slug", "visibility": "list"},
+            42,
+        ]});
+        let cache_path = home.path().join(".codex/models_cache.json");
+        fs::write(&cache_path, cache.to_string()).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+
+        let info = codex_model_info(path.to_str(), Some(home.path()));
+        assert_eq!(info.model.as_deref(), Some("match"));
+        assert_eq!(info.thinking_level.as_deref(), Some("high"));
+        assert!(!info.model_is_default);
+        assert_eq!(
+            info.available_models,
+            strings(&["match", "match", "next", "unbounded\u{7}slug"])
+        );
+        assert_eq!(codex_catalog_window(&path, &raw), None);
+
+        // The exact hidden first row wins over the padded slug and the later duplicate.
+        cache["models"][1]["context_window"] = serde_json::json!(u64::MAX);
+        fs::write(&cache_path, cache.to_string()).unwrap();
+        assert_eq!(codex_catalog_window(&path, &raw), Some(u64::MAX));
+    }
+
+    #[test]
     fn codex_window_from_the_models_cache_is_catalog_and_lists_no_sizes() {
         let home = TempDir::new().unwrap();
         fs::create_dir_all(home.path().join(".codex")).unwrap();
@@ -14893,6 +14925,7 @@ mod tests {
 
     #[test]
     fn grok_without_token_usage_never_reads_the_models_cache() {
+        let _catalog = TestCatalogRegistry::install_defaults();
         let home = TempDir::new().unwrap();
         // A cache that is not even JSON: reading it would be visible as a count.
         let chat = grok_session_files(
@@ -14904,6 +14937,19 @@ mod tests {
         fs::write(home.path().join(".grok/models_cache.json"), "{ nope").unwrap();
         let before = grok_catalog_reads();
         assert_eq!(context_at(&chat), None);
+        for invalid in ["0", "-1", "1.0", "1.5", "\"10\"", "true", "null"] {
+            fs::write(
+                chat.with_file_name("signals.json"),
+                format!(r#"{{"contextTokensUsed":{invalid},"contextWindowTokens":500000}}"#),
+            )
+            .unwrap();
+            fs::write(
+                chat.with_file_name("usage.json"),
+                format!(r#"{{"session":{{"totalTokens":{invalid}}}}}"#),
+            )
+            .unwrap();
+            assert_eq!(context_at(&chat), None, "{invalid}");
+        }
         assert_eq!(grok_catalog_reads(), before, "no usage, no cache read");
 
         // With usage the cache is read once, and the answer is the same as before the change.
@@ -14924,6 +14970,24 @@ mod tests {
             }
         );
         assert_eq!(grok_catalog_reads(), before + 1);
+    }
+
+    #[test]
+    fn grok_context_usage_without_an_observation_falls_through_to_other_formats() {
+        let home = TempDir::new().unwrap();
+        let rollout = codex_rollout(home.path(), &[codex_token_count(serde_json::json!({}))]);
+        let chat = rollout.with_file_name("chat_history.jsonl");
+        fs::rename(&rollout, &chat).unwrap();
+        fs::write(chat.with_file_name("signals.json"), "{").unwrap();
+        fs::write(
+            chat.with_file_name("summary.json"),
+            r#"{"current_model_id":"grok-x","context_window":500000}"#,
+        )
+        .unwrap();
+        let usage = context_at(&chat).unwrap();
+        assert_eq!(usage.used_tokens, 321);
+        assert_eq!(usage.max_tokens, fallback_context_window("codex"));
+        assert_eq!(usage.source, ContextWindowSource::Assumed);
     }
 
     #[test]
@@ -15124,6 +15188,111 @@ mod tests {
         assert_eq!(
             (usage.max_tokens, usage.source),
             (1_007_997, ContextWindowSource::Catalog)
+        );
+    }
+
+    #[test]
+    fn muse_context_observation_parity_without_a_catalog_adapter() {
+        let _catalog = TestCatalogRegistry::install(Default::default());
+        let home = TempDir::new().unwrap();
+        let catalog = home.path().join(".local/share/muse/model-catalog");
+        fs::create_dir_all(&catalog).unwrap();
+        let one_limit = |value| {
+            serde_json::json!({"rows": [{"model_id": "chosen", "context_limit": value}]})
+                .to_string()
+        };
+        fs::write(catalog.join("00-ignore.JSON"), one_limit(99)).unwrap();
+        fs::write(catalog.join("01-malformed.json"), "{broken").unwrap();
+        fs::write(
+            catalog.join("02-oversized.json"),
+            one_limit(98) + &" ".repeat(MODEL_FILE_MAX_BYTES as usize),
+        )
+        .unwrap();
+        fs::write(
+            catalog.join("03-first.json"),
+            serde_json::json!({"rows": [
+                {"model_id": " chosen ", "context_limit": 97},
+                {"model_id": "chosen", "context_limit": 0},
+                {"model_id": "chosen", "visibility": "hidden", "context_limit": 321},
+                {"model_id": "chosen", "context_limit": 96},
+                {"model_id": "metadata", "context_limit": 777}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(catalog.join("04-later.json"), one_limit(95)).unwrap();
+
+        let mut observations = Vec::new();
+        for (model, usage, used, limit) in [
+            (
+                " chosen ",
+                serde_json::json!({"input_tokens": u64::MAX, "output_tokens": 20}),
+                u64::MAX,
+                321,
+            ),
+            (" ", serde_json::Value::Null, 17, 777),
+            (
+                "unlisted",
+                serde_json::json!({"input_tokens": -1, "output_tokens": 8}),
+                8,
+                1_000_000,
+            ),
+        ] {
+            let completion = serde_json::json!({
+                "payload_type": "other",
+                "payload": {"event": {
+                    "kind": "model_completed", "model": model,
+                    "usage": usage, "estimated_prompt_tokens": 17
+                }}
+            });
+            let path = muse_session(
+                home.path(),
+                &[
+                    muse_completed(Some("metadata")),
+                    completion,
+                    serde_json::json!({"payload": {"event": {
+                        "kind": "model_completed", "model": "metadata"
+                    }}}),
+                    serde_json::from_str(&muse_metadata_line("metadata")).unwrap(),
+                ],
+            );
+            use std::io::Write;
+            writeln!(
+                fs::OpenOptions::new().append(true).open(&path).unwrap(),
+                "\n{{\"kind\":\"model_completed\""
+            )
+            .unwrap();
+            let observed = read_session_context_usage_from_snapshot(
+                "muse-src-1",
+                &DiscoveryStoreSnapshot::default(),
+                Some(home.path()),
+            )
+            .unwrap();
+            let source = if limit == 1_000_000 {
+                ContextWindowSource::Assumed
+            } else {
+                ContextWindowSource::Catalog
+            };
+            assert_eq!(
+                observed,
+                SessionContextUsage::new(used, limit, source, Vec::new())
+            );
+            observations.push(observed);
+        }
+        #[cfg(unix)]
+        {
+            let external = home.path().join("linked-cache.json");
+            fs::write(&external, one_limit(82)).unwrap();
+            std::os::unix::fs::symlink(external, catalog.join("00-linked.json")).unwrap();
+            let path = muse_session(home.path(), &[muse_completed(Some("chosen"))]);
+            let observed = context_at(&path).unwrap();
+            assert_eq!(observed.max_tokens, 82);
+            assert_eq!(observed.source, ContextWindowSource::Catalog);
+            observations.push(observed);
+        }
+        println!(
+            "MUSE_CONTEXT_PARITY {}",
+            serde_json::to_string(&observations).unwrap()
         );
     }
 

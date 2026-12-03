@@ -9,6 +9,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_route_evidence::{
+    VENDOR_ID as AGY_VENDOR_ID, host_fallback_persona_hint, host_fallback_transcript_path,
+};
+use ferrohost_claude_route_evidence::{
+    self as claude_route, project_transcript_candidates, session_ids_for_reported_tmux_pane,
+};
+use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
+use ferrohost_contracts::is_horizontal_rule_line;
 use sha2::{Digest, Sha256};
 
 use fl_core::at::At;
@@ -588,24 +596,21 @@ fn read_claude_session_record(pid: u32, key_path: Option<&Path>) -> Option<serde
         .and_then(Path::parent)
         .map(Path::to_path_buf)
         .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude").join("sessions"))
+            std::env::var_os("HOME").map(|home| claude_route::sessions_root(Path::new(&home)))
         })?;
-    let raw = fs::read_to_string(dir.join(format!("{pid}.json"))).ok()?;
-    serde_json::from_str(&raw).ok()
+    claude_route::read_pid_session_record(&dir, pid)
 }
 
 fn claude_record_status(record: Option<&serde_json::Value>) -> Option<&str> {
     record
-        .and_then(|r| r.get("status"))
-        .and_then(|v| v.as_str())
+        .and_then(claude_route::session_status)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
 fn claude_record_session_id(record: Option<&serde_json::Value>) -> Option<String> {
     record
-        .and_then(|r| r.get("sessionId"))
-        .and_then(|v| v.as_str())
+        .and_then(claude_route::session_id)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -696,22 +701,11 @@ fn claude_target_proves_background_wait(target: &str, record: Option<&serde_json
     }
 }
 
-/// `true` when the footer below the bottom rule (status line and any panel lines)
-/// carries `esc to interrupt`: the main Claude turn itself is running, so the
-/// composer must not be pasted into even though it looks empty.
-fn claude_footer_contains_esc_to_interrupt(screen: &str) -> bool {
+/// Recognize native busy evidence after normalizing the caller's capture.
+fn claude_screen_is_busy_main(screen: &str) -> bool {
     let cleaned = normalize_terminal_screen(screen);
     let lines: Vec<&str> = cleaned.lines().collect();
-    let Some(bottom) = lines.iter().rposition(|line| is_horizontal_rule_line(line)) else {
-        return false;
-    };
-    lines[bottom + 1..]
-        .iter()
-        .any(|line| line.contains("esc to interrupt"))
-}
-
-fn claude_screen_is_busy_main(screen: &str) -> bool {
-    claude_footer_contains_esc_to_interrupt(screen)
+    ClaudeTerminalAdapter::is_main_turn_busy(&lines)
 }
 
 /// `true` only when `screen` proves a background wait (#545): the strict background-agent
@@ -721,25 +715,14 @@ fn claude_screen_is_busy_main(screen: &str) -> bool {
 fn screen_proves_claude_background_wait(screen: &str) -> bool {
     let cleaned = normalize_terminal_screen(screen);
     let lines: Vec<&str> = cleaned.lines().collect();
-    let Some(panel_blank) = claude_background_panel_start(&lines) else {
-        return false;
-    };
-    if composer_region_lines(&lines).is_none() {
-        return false;
-    }
-    // The status line above the panel blank still says `esc to interrupt` while the main
-    // turn itself is running (verbatim capture 17:29:33 in ferris-545-captures); only a
-    // status line without it proves the main turn is waiting on background work alone.
-    let status_line = panel_blank.checked_sub(1).map(|i| lines[i]).unwrap_or("");
-    if status_line.contains("esc to interrupt") || claude_footer_contains_esc_to_interrupt(screen) {
-        return false;
-    }
-    !screen_has_dialog_or_menu_markers_with_context(screen, None, None, &[])
+    ClaudeTerminalAdapter::has_background_wait(&lines)
+        && composer_region_lines(&lines).is_some()
+        && !screen_has_dialog_or_menu_markers_with_context(screen, None, None, &[])
         && !composer_has_unsubmitted_content_for_route(screen, None, false)
 }
 
 fn line_contains_paste_placeholder(line: &str) -> bool {
-    line.contains("[Pasted Content") || line.contains("[Pasted text")
+    line.contains("[Pasted Content") || ClaudeTerminalAdapter::contains_paste_marker(line)
 }
 
 /// Line count a Claude `[Pasted text #N +M lines]` placeholder reports for a payload:
@@ -1176,11 +1159,11 @@ pub fn steer_codex_active_turn(
     body: &str,
 ) -> Result<CodexSteerAck, CodexSteerError> {
     let VendorRoute::Codex { thread_id, .. } = route else {
-        return Err(CodexSteerError::refused(
-            CodexSteerStage::Route,
-            CodexSteerRefusalReason::Unsupported,
-            "active-turn steering requires a Codex route",
-        ));
+        return Err(CodexSteerError::Refused {
+            stage: CodexSteerStage::Route,
+            reason: CodexSteerRefusalReason::Unsupported,
+            message: "active-turn steering requires a Codex route".into(),
+        });
     };
     let sock = crate::codex_control::resolve_control_socket(
         std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
@@ -1188,19 +1171,16 @@ pub fn steer_codex_active_turn(
         std::env::var_os("CODEX_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
-    .map_err(|message| {
-        CodexSteerError::refused(
-            CodexSteerStage::Connect,
-            CodexSteerRefusalReason::Transport,
-            message,
-        )
+    .map_err(|message| CodexSteerError::Refused {
+        stage: CodexSteerStage::Connect,
+        reason: CodexSteerRefusalReason::Transport,
+        message,
     })?
-    .ok_or_else(|| {
-        CodexSteerError::refused(
-            CodexSteerStage::Connect,
-            CodexSteerRefusalReason::Unsupported,
-            "active-turn steering requires a Codex control socket; queue fallback is disabled",
-        )
+    .ok_or_else(|| CodexSteerError::Refused {
+        stage: CodexSteerStage::Connect,
+        reason: CodexSteerRefusalReason::Unsupported,
+        message: "active-turn steering requires a Codex control socket; queue fallback is disabled"
+            .into(),
     })?;
     crate::codex_control::steer_active_turn(
         &sock,
@@ -1535,14 +1515,8 @@ fn resolve_agy_host_fallback_target(
     if let Some(p) = persona {
         push_persona(&mut personas, p);
     }
-    if let Some((first, second)) = conversation_id.trim().split_once(['.', ':']) {
-        if second.eq_ignore_ascii_case("antigravity") || second.eq_ignore_ascii_case("agy") {
-            push_persona(&mut personas, first);
-        } else if first.eq_ignore_ascii_case("antigravity") || first.eq_ignore_ascii_case("agy") {
-            push_persona(&mut personas, second);
-        }
-    } else if let Some(rest) = conversation_id.trim().strip_prefix("agy-") {
-        push_persona(&mut personas, rest);
+    if let Some(hint) = host_fallback_persona_hint(conversation_id) {
+        push_persona(&mut personas, hint);
     }
     if personas.is_empty() {
         #[cfg(not(test))]
@@ -1569,16 +1543,9 @@ fn resolve_agy_host_fallback_target(
         }
     }
     if personas.is_empty()
-        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Some(home) = std::env::var_os("HOME")
     {
-        let transcript = home
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("brain")
-            .join(conversation_id)
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
+        let transcript = host_fallback_transcript_path(Path::new(&home), conversation_id);
         if transcript.is_file()
             && let Some(found) = crate::identity::scan_transcript_for_persona(&transcript, 50)
         {
@@ -1598,8 +1565,8 @@ fn resolve_agy_host_fallback_target(
         if let Some(first) = titled.get_mut(0..1) {
             first.make_ascii_uppercase();
         }
-        push_candidate(format!("{titled}.antigravity"));
-        push_candidate(format!("{lower}.antigravity"));
+        push_candidate(format!("{titled}.{AGY_VENDOR_ID}"));
+        push_candidate(format!("{lower}.{AGY_VENDOR_ID}"));
         push_candidate(titled);
         push_candidate(lower);
     }
@@ -3195,35 +3162,8 @@ enum CompactPlaceholderPrefix<'a> {
     },
 }
 
-/// Parse the compact Claude placeholder `[Pastedtext#<id>+<M>lines]` at the start of
-/// `rem`, returning `(M, rest)`. The paste id is any non-zero digit run; only `M` is
-/// checked against a target. No other `[Pasted text...]` shape qualifies.
-fn strip_claude_pasted_text_prefix(rem: &str) -> Option<(usize, &str)> {
-    let after_open = rem.strip_prefix("[Pastedtext#")?;
-    let id_bytes = after_open
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if id_bytes == 0 || after_open[..id_bytes].parse::<usize>().ok()? == 0 {
-        return None;
-    }
-    let after_id = after_open[id_bytes..].strip_prefix('+')?;
-    let line_bytes = after_id.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if line_bytes == 0 {
-        return None;
-    }
-    let lines = after_id[..line_bytes].parse::<usize>().ok()?;
-    if lines == 0 {
-        return None;
-    }
-    let rest = after_id[line_bytes..]
-        .strip_prefix("lines]")
-        .or_else(|| after_id[line_bytes..].strip_prefix("line]"))?;
-    Some((lines, rest))
-}
-
 fn strip_compact_placeholder_prefix(rem: &str) -> Option<CompactPlaceholderPrefix<'_>> {
-    if let Some((lines, rest)) = strip_claude_pasted_text_prefix(rem) {
+    if let Some((lines, rest)) = ClaudeTerminalAdapter::strip_compact_paste_marker(rem) {
         return Some(CompactPlaceholderPrefix::ClaudeLines { lines, rest });
     }
     let after_open = rem.strip_prefix("[PastedContent")?;
@@ -3531,33 +3471,13 @@ fn composer_is_rendering_target_prefix_on_lines(
     {
         return true;
     }
-    // A Claude placeholder still being drawn: a strict prefix of
-    // `[Pastedtext#<id>+<M>lines]` whose `M` (once its digits are complete) is a target
-    // line count. A complete placeholder is handled by `composer_equals_single_target`.
-    if let Some(after_open) = composer_compact.strip_prefix("[Pastedtext#") {
-        let id_bytes = after_open
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        if id_bytes > 0
-            && let Some(after_id) = after_open[id_bytes..].strip_prefix('+')
-        {
-            let line_bytes = after_id.bytes().take_while(|b| b.is_ascii_digit()).count();
-            let tail = &after_id[line_bytes..];
-            if line_bytes > 0
-                && ("lines]".starts_with(tail) || "line]".starts_with(tail))
-                && after_id[..line_bytes]
-                    .parse::<usize>()
-                    .is_ok_and(|m| d_target.full_placeholder_line_counts.contains(&m))
-            {
-                return true;
-            }
-            if line_bytes == 0 && tail.is_empty() {
-                return true;
-            }
+    match ClaudeTerminalAdapter::partial_compact_paste_marker(&composer_compact) {
+        Some(PartialPasteMarker::AwaitingLineCount) => true,
+        Some(PartialPasteMarker::LineCount(lines)) => {
+            d_target.full_placeholder_line_counts.contains(&lines)
         }
+        None => false,
     }
-    false
 }
 
 fn composer_is_rendering_target_prefix(screen: &str, d_target: &UnconfirmedWireDelivery) -> bool {
@@ -4143,15 +4063,7 @@ fn ruled_claude_prompt_suffix_starts_at(screen: &str, line: u16, col: u16) -> bo
     if usize::from(line) != top_rule + 1 {
         return false;
     }
-    let trimmed = prompt.trim_start_matches(' ');
-    let Some(suffix) = trimmed
-        .strip_prefix("❯ ")
-        .or_else(|| trimmed.strip_prefix("❯\u{a0}"))
-    else {
-        return false;
-    };
-    usize::from(col) == prompt.len() - trimmed.len() + 2
-        && suffix.starts_with(|c: char| !c.is_whitespace())
+    ClaudeTerminalAdapter::prompt_suffix_starts_at_column(prompt, col)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5521,7 +5433,7 @@ fn parse_pasted_content_lengths(line: &str) -> Vec<PastedPlaceholderKind> {
 /// horizontal rules, only the last 3 non-empty lines after any assistant output marker count.
 fn composer_shows_pasted_placeholder(screen: &str) -> bool {
     let cleaned = normalize_terminal_screen(screen);
-    if !cleaned.contains("[Pasted Content") && !cleaned.contains("[Pasted text") {
+    if !line_contains_paste_placeholder(&cleaned) {
         return false;
     }
     let lines: Vec<&str> = cleaned.lines().collect();
@@ -5551,7 +5463,9 @@ fn composer_shows_target_placeholder_with_raw(
         let cleaned = normalize_terminal_screen(screen);
         let lines: Vec<&str> = cleaned.lines().collect();
         let placeholder_lines = composer_placeholder_lines(&lines);
-        let has_claude = placeholder_lines.iter().any(|l| l.contains("[Pasted text"));
+        let has_claude = placeholder_lines
+            .iter()
+            .any(|l| ClaudeTerminalAdapter::contains_paste_marker(l));
         if has_claude {
             let d_target = build_delivery_descriptor("", trimmed, raw_text);
             let (matches_target, is_placeholder) = composer_equals_single_target(screen, &d_target);
@@ -5559,7 +5473,7 @@ fn composer_shows_target_placeholder_with_raw(
         }
         return composer_shows_pasted_placeholder(screen);
     }
-    if !screen.contains("[Pasted Content") && !screen.contains("[Pasted text") {
+    if !line_contains_paste_placeholder(screen) {
         return false;
     }
     let d_target = build_delivery_descriptor("", trimmed, raw_text);
@@ -6501,34 +6415,6 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_box_drawing_rule_char(ch: char) -> bool {
-    matches!(ch, '─' | '━' | '═')
-}
-
-fn is_horizontal_rule_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.chars().any(char::is_control) {
-        return false;
-    }
-    let total_chars = trimmed.chars().count();
-    if total_chars < 8 {
-        return false;
-    }
-    if trimmed.chars().all(is_box_drawing_rule_char) {
-        return true;
-    }
-    let leading_box = trimmed
-        .chars()
-        .take_while(|&ch| is_box_drawing_rule_char(ch))
-        .count();
-    let ends_with_box = trimmed.chars().last().is_some_and(is_box_drawing_rule_char);
-    let box_chars = trimmed
-        .chars()
-        .filter(|&ch| is_box_drawing_rule_char(ch))
-        .count();
-    leading_box >= 8 && ends_with_box && box_chars * 5 >= total_chars * 4
-}
-
 fn line_starts_with_prompt(line: &str) -> bool {
     line.trim_start().starts_with(['❯', '›', '>'])
 }
@@ -6555,34 +6441,6 @@ fn strip_composer_prompt_prefix(line: &str) -> &str {
 /// scrolled composer (`top == 0`, `between.len() >= 16`, 2-space composer continuation indent or
 /// `[fl-wire ` / `[Pasted Content`, no dialog/menu markers) with no assistant/tool output markers,
 /// followed by at most a short status bar below the bottom rule.
-/// Index of the blank line that opens the Claude background-agent panel inside `after`
-/// (the lines below a composer bottom rule), when `after` has exactly the panel shape
-/// (#545): a status line, a blank line, a line whose trimmed form is exactly `● main`,
-/// then only blank lines or `◯ ` agent rows to the end of the screen. Any other shape
-/// (another `●` row, text after the panel, no status line) is not a panel.
-fn background_panel_blank_index(after: &[&str]) -> Option<usize> {
-    if after.len() < 3 || after[0].trim().is_empty() || !after[1].trim().is_empty() {
-        return None;
-    }
-    if after[2].trim() != "● main" {
-        return None;
-    }
-    after[3..]
-        .iter()
-        .all(|l| l.trim().is_empty() || l.trim_start().starts_with("◯ "))
-        .then_some(1)
-}
-
-/// Absolute line index of the panel-opening blank line in a full screen, when the strict
-/// background-agent panel sits below the last rule. Used to prove a background wait.
-fn claude_background_panel_start(lines: &[&str]) -> Option<usize> {
-    let bottom = lines
-        .iter()
-        .rposition(|line| is_horizontal_rule_line(line))?;
-    let after = &lines[bottom + 1..];
-    background_panel_blank_index(after).map(|idx| bottom + 1 + idx)
-}
-
 fn composer_region_lines<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], usize)> {
     let rule_indices: Vec<usize> = lines
         .iter()
@@ -6595,21 +6453,7 @@ fn composer_region_lines<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], usi
     let top = rule_indices[rule_indices.len() - 2];
     let bottom = rule_indices[rule_indices.len() - 1];
     let between = &lines[top + 1..bottom];
-    let after_full = &lines[bottom + 1..];
-    // Strip a strict background-agent panel (and its preceding blank) from the footer
-    // before the marker/count checks below; the panel is footer, not output (#545).
-    let after: &[&str] = match background_panel_blank_index(after_full) {
-        Some(blank_idx) => &after_full[..blank_idx],
-        None => after_full,
-    };
-    // A `●`/`◯`-led line left in `after` was not consumed by the strict panel
-    // strip above (e.g. a lone `◯ …` row with no `● main`): fail closed.
-    if after.iter().any(|l| {
-        let t = l.trim_start();
-        t.starts_with('●') || t.starts_with('◯')
-    }) {
-        return None;
-    }
+    let after = ClaudeTerminalAdapter::composer_footer_rows(&lines[bottom + 1..])?;
     let non_empty_after = after.iter().filter(|l| !l.trim().is_empty()).count();
     let has_prompt_or_paste = between
         .iter()
@@ -6624,7 +6468,7 @@ fn composer_region_lines<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], usi
                 || l.starts_with("[fl-wire ")
                 || l.starts_with("[Operator Prompt via FerroDeck")
                 || l.starts_with("[Pasted Content")
-                || l.starts_with("[Pasted text")
+                || ClaudeTerminalAdapter::starts_with_paste_marker(l)
         })
         && !lines_have_dialog_or_menu_markers(after);
     if (!has_prompt_or_paste && !is_tall_scrolled_composer)
@@ -7052,41 +6896,13 @@ fn resolve_claude_transcript_for_target(
         }
     }
 
-    if candidate_sid.is_none()
-        && cleaned_trimmed.starts_with('%')
-        && let Ok(entries) = fs::read_dir(home.join(".claude").join("sessions"))
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                && val
-                    .get("tmux")
-                    .and_then(|v| v.as_str())
-                    .and_then(|t| t.trim().rsplit('.').next())
-                    == Some(cleaned_trimmed)
-                && let Some(sid) = val.get("sessionId").and_then(|v| v.as_str()).map(str::trim)
-                && is_valid_uuid_str(sid)
-            {
-                candidate_sid = Some(sid.to_string());
-                break;
-            }
-        }
+    if candidate_sid.is_none() && cleaned_trimmed.starts_with('%') {
+        candidate_sid = session_ids_for_reported_tmux_pane(&home, cleaned_trimmed)
+            .find(|sid| is_valid_uuid_str(sid));
     }
 
     let sid = candidate_sid?;
-    let target_fname = format!("{sid}.jsonl");
-    let projects_dir = home.join(".claude").join("projects");
-    for pentry in fs::read_dir(&projects_dir).ok()?.flatten() {
-        let candidate = pentry.path().join(&target_fname);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    project_transcript_candidates(&home, &sid).find(|candidate| candidate.is_file())
 }
 
 fn resolve_muse_transcript_for_target(
@@ -7256,14 +7072,13 @@ pub fn is_owner_sender(sender_name: &str) -> bool {
     sender_name.eq_ignore_ascii_case("owner") || sender_name.eq_ignore_ascii_case("lmcfarlin")
 }
 
-/// The tmux pane id (`%<n>`) of a Claude session, read from the `tmux` field of its session key
-/// file (for example `"Felicia:@12.%12"`), when that pane is alive.
+/// The tmux pane id (`%<n>`) of a Claude session, reported by a session key or record
+/// (for example `"Felicia:@12.%12"`), when that pane is alive.
 ///
 /// Only a pane id is accepted. A session or window name is not: `tmux -t <name>` resolves to
 /// whichever pane is active there, which need not be the pane Claude runs in.
-fn claude_live_tmux_pane(key_json: &serde_json::Value) -> Option<String> {
-    let raw = key_json.get("tmux")?.as_str()?.trim();
-    let pane = raw.rsplit('.').next()?;
+fn claude_live_tmux_pane(evidence: &serde_json::Value) -> Option<String> {
+    let pane = claude_route::reported_tmux_pane(evidence)?;
     let digits = pane.strip_prefix('%')?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -7294,7 +7109,7 @@ fn read_claude_key(
         .map(Path::to_path_buf)
         .or_else(|| {
             std::env::var_os("HOME").map(PathBuf::from).and_then(|h| {
-                resolve_claude_key_path(&h.join(".claude").join("sessions"), pid, socket_path)
+                resolve_claude_key_path(&claude_route::sessions_root(&h), pid, socket_path)
             })
         });
     let Some(kpath) = resolved_key else {
@@ -7703,7 +7518,7 @@ fn classify_normalized_screen_blocker(
     if ((include_ambiguous_markers
         || (vendor == "claude" && claude_screen_is_workspace_trust_dialog(cleaned)))
         && normalized_screen_has_dialog_or_menu_markers(cleaned, None, None, &[]))
-        || (vendor == "muse" && muse_screen_is_hook_trust_dialog(cleaned))
+        || (vendor == "muse" && ferrohost_muse_terminal::screen_is_hook_trust_dialog(cleaned))
     {
         return Some(HostedScreenBlocker::BlockingDialog);
     }
@@ -7734,9 +7549,7 @@ fn retained_fence_screen_gate(
     let busy = match vendor {
         "claude" => claude_screen_is_busy_main(contents),
         "codex" => return retained_fence_codex_gate(&cleaned),
-        "grok" => cleaned
-            .lines()
-            .any(|line| matches!(line.trim(), "Thinking..." | "Thinking…")),
+        "grok" => ferrohost_grok_terminal::screen_is_busy(&cleaned),
         _ => false,
     };
     if busy {
@@ -7805,27 +7618,6 @@ fn claude_screen_is_workspace_trust_dialog(cleaned: &str) -> bool {
             .map(|line| line.trim_start_matches('❯').trim_start())
             .eq(["Yes, I trust this folder", "No, exit"])
         && lines.any(|line| line.starts_with("Quick safety check:"))
-}
-
-fn muse_screen_is_hook_trust_dialog(cleaned: &str) -> bool {
-    // Muse places its hook-trust choices at the bottom, separated from the title by blank rows.
-    let mut lines = cleaned
-        .lines()
-        .rev()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .take(12);
-    lines.next() == Some("Up/Down to choose, Enter to confirm. Esc continues without trusting.")
-        && lines
-            .by_ref()
-            .take(3)
-            .map(|line| line.strip_prefix("⟩ ").unwrap_or(line))
-            .eq([
-                "3. Continue without trusting",
-                "2. Trust all and continue",
-                "1. Review hooks",
-            ])
-        && lines.any(|line| line == "Review plugin hooks")
 }
 
 fn retained_fence_submit_proven(
@@ -11406,14 +11198,27 @@ mod tests {
         let (tmux_bin, _, _) = write_fake_tmux(tmp.path(), true);
         let _env = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
         let pane = |v: serde_json::Value| claude_live_tmux_pane(&serde_json::json!({ "tmux": v }));
-        assert_eq!(pane("Felicity:@12.%12".into()).as_deref(), Some("%12"));
+        assert_eq!(pane("  Felicity:@12.%12  ".into()).as_deref(), Some("%12"));
         assert_eq!(pane("%7".into()).as_deref(), Some("%7"));
         assert_eq!(pane("Felicity".into()), None);
         assert_eq!(pane("Felicity:@12".into()), None);
         assert_eq!(pane("Felicity:@12.%".into()), None);
+        assert_eq!(pane("Felicity:@12.%١".into()), None);
         assert_eq!(pane("Felicity:@12.%1;x".into()), None);
         assert_eq!(pane(serde_json::json!(12)), None);
         assert_eq!(claude_live_tmux_pane(&serde_json::json!({})), None);
+
+        let record = serde_json::json!({"tmux": "%1"});
+        assert_eq!(
+            claude_live_pane(0, Some(&record), || Some(serde_json::json!({"tmux": "%2"}))),
+            Some("%2".into())
+        );
+        assert_eq!(
+            claude_live_pane(0, Some(&record), || Some(
+                serde_json::json!({"tmux": "invalid"})
+            )),
+            Some("%1".into())
+        );
     }
 
     #[test]
@@ -12503,6 +12308,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::mpsc;
 
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let _agy_lock = AGY_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let _ls_env = EnvGuard::remove("ANTIGRAVITY_LS_ADDRESS");
         let _csrf_env = EnvGuard::remove("ANTIGRAVITY_CSRF_TOKEN");
@@ -14723,28 +14529,31 @@ exit 1"#,
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let sock_path = tmp.path().join("fl-host.sock");
         let endpoint = HostEndpoint::unix(&sock_path).unwrap();
-        let sid = SessionId::new("Feira.antigravity").unwrap();
-        let summary = SessionSummary {
-            stream: StreamId {
-                host: HostInstance::new([2u8; 16]),
-                session: sid.clone(),
-                epoch: SessionEpoch(1),
-            },
-            mode: SessionMode::ReliablePipe,
-            state: ChildState::Running(ChildRecord {
-                pid: std::process::id(),
-                session: sid,
-                session_epoch: SessionEpoch(1),
-                kind: SpawnKind::Pipe,
+        let summary = |persona| {
+            let sid = SessionId::new(persona).unwrap();
+            SessionSummary {
+                stream: StreamId {
+                    host: HostInstance::new([2u8; 16]),
+                    session: sid.clone(),
+                    epoch: SessionEpoch(1),
+                },
+                mode: SessionMode::ReliablePipe,
+                state: ChildState::Running(ChildRecord {
+                    pid: std::process::id(),
+                    session: sid,
+                    session_epoch: SessionEpoch(1),
+                    kind: SpawnKind::Pipe,
+                    input: InputState::Writable,
+                    started_at_ms: 1000,
+                    exit: None,
+                    consumer_stalled: false,
+                }),
+                acked: 0,
+                latest: 0,
                 input: InputState::Writable,
-                started_at_ms: 1000,
-                exit: None,
-                consumer_stalled: false,
-            }),
-            acked: 0,
-            latest: 0,
-            input: InputState::Writable,
+            }
         };
+        let summaries = [summary("Feira.antigravity"), summary("Other.antigravity")];
         let writes = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
         let writes_srv = Arc::clone(&writes);
         let ep_srv = endpoint.clone();
@@ -14763,7 +14572,7 @@ exit 1"#,
                         .unwrap();
                 let _ = ready_tx.send(());
                 while let Ok(mut conn) = listener.accept().await {
-                    let summary = summary.clone();
+                    let summaries = summaries.clone();
                     let writes = Arc::clone(&writes_srv);
                     tokio::spawn(async move {
                         while let Ok(req) = conn.recv().await {
@@ -14772,7 +14581,7 @@ exit 1"#,
                             };
                             let resp = match request {
                                 ExtensionRequest::ListSessions => ExtensionResponse::Sessions {
-                                    records: vec![summary.clone()],
+                                    records: summaries.to_vec(),
                                 },
                                 ExtensionRequest::ClaimController { .. } => {
                                     ExtensionResponse::Controller {
@@ -14831,6 +14640,7 @@ exit 1"#,
         let _no_disable = EnvGuard::remove("FL_WIRE_DISABLE_HOST_DISCOVERY");
         let _sock = EnvGuard::set("FL_HOST_SOCK", &sock_path);
         let _routes = EnvGuard::set("FL_WIRE_ROUTES", &routes_path);
+        let _home = EnvGuard::set("HOME", &home);
 
         // 1. Direct deliver_to_agy_route with persona and UUID conversation_id falls back to Feira.antigravity.
         deliver_to_agy_route(
@@ -14872,6 +14682,39 @@ exit 1"#,
             ("Feira.antigravity".to_string(), b"\r".to_vec())
         );
 
+        for (persona, conversation_id, expected) in [
+            (Some("feira"), "other.AgY", Some("Feira.antigravity")),
+            (None, "other.AgY", Some("Other.antigravity")),
+            (None, "AgY:Feira", Some("Feira.antigravity")),
+            (None, "Feira.ANTIGRAVITY", Some("Feira.antigravity")),
+            (None, "agy-Feira", Some("Feira.antigravity")),
+            (None, "AGY-Feira", None),
+            (None, "agy-Feira:other", None),
+            (None, conv_uuid, Some("Feira.antigravity")),
+            (Some("other"), conv_uuid, Some("Other.antigravity")),
+            (Some("absent"), conv_uuid, None),
+        ] {
+            assert_eq!(
+                resolve_agy_host_fallback_target(persona, conversation_id).as_deref(),
+                expected,
+                "{persona:?} {conversation_id:?}",
+            );
+        }
+
+        let transcript = home.join(
+            ".gemini/antigravity-cli/brain/ trace-identity /.system_generated/logs/transcript.jsonl",
+        );
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let identity = r#"{"type":"PLANNER_RESPONSE","content":"You are Feira. Continue."}"#;
+        fs::write(&transcript, format!("{}{identity}\n", "\n".repeat(50))).unwrap();
+        assert!(resolve_agy_host_fallback_target(None, " trace-identity ").is_none());
+        fs::write(&transcript, format!("{}{identity}\n", "\n".repeat(49))).unwrap();
+        assert!(resolve_agy_host_fallback_target(None, "trace-identity").is_none());
+        assert_eq!(
+            resolve_agy_host_fallback_target(None, " trace-identity ").as_deref(),
+            Some("Feira.antigravity")
+        );
+
         drop(server_thread);
     }
 
@@ -14894,6 +14737,49 @@ exit 1"#,
             read_claude_key(7777, &sock_path, Some(&stale_key)).expect("fallback key resolved");
         assert_eq!(resolved_path, fallback_key);
         assert_eq!(json["peerToken"], "fallback-secret");
+    }
+
+    #[test]
+    fn claude_session_record_uses_key_parent_even_when_key_is_missing() {
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let sessions = home.join(".claude/sessions");
+        let sibling = home.join("other");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let _home_env = EnvGuard::set("HOME", home);
+        let pid = u32::MAX;
+        let file_name = format!("{pid}.json");
+        let home_record = sessions.join(&file_name);
+        let home_data = serde_json::json!({"sessionId": "home"});
+        fs::write(&home_record, home_data.to_string()).unwrap();
+        assert_eq!(
+            read_claude_session_record(pid, None),
+            Some(home_data.clone())
+        );
+        assert_eq!(
+            read_claude_session_record(pid, Some(Path::new(""))),
+            Some(home_data)
+        );
+
+        let key = sibling.join("missing.key");
+        assert_eq!(read_claude_session_record(pid, Some(&key)), None);
+        let sibling_record = sibling.join(&file_name);
+        fs::write(&sibling_record, "malformed").unwrap();
+        assert_eq!(read_claude_session_record(pid, Some(&key)), None);
+        let sibling_data = serde_json::json!({"sessionId": "sibling"});
+        fs::write(&sibling_record, sibling_data.to_string()).unwrap();
+        assert_eq!(
+            read_claude_session_record(pid, Some(&key)),
+            Some(sibling_data)
+        );
+
+        assert!(!Path::new(&file_name).exists());
+        assert_eq!(
+            read_claude_session_record(pid, Some(Path::new("missing.key"))),
+            None
+        );
     }
 
     #[test]
@@ -18870,6 +18756,156 @@ exit 1"#,
         .expect_err("dialog appearing during confirmation must abort without retry Enter");
         assert_eq!(dialog_retries, 0);
         assert!(err.contains("unconfirmed"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_route_transcript_preserves_precedence_and_lexical_candidates() {
+        use std::os::unix::fs::symlink;
+
+        const FIRST: &str = "550E8400-E29B-41D4-A716-446655440044";
+        const SECOND: &str = "550e8400-e29b-41d4-a716-446655440055";
+        const PANE: &str = "%legacy-pane";
+
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let _home = EnvGuard::set("HOME", tmp.path());
+        let _no_disable = EnvGuard::remove("FL_WIRE_DISABLE_HOST_DISCOVERY");
+        let routes_path = tmp.path().join("routes.json");
+        let _routes = EnvGuard::set("FL_WIRE_ROUTES", &routes_path);
+        let mut table = RouteTable::default();
+        table.upsert_explicit(
+            "riley",
+            VendorRoute::Claude {
+                pid: 42,
+                session_id: SECOND.into(),
+                socket_path: tmp.path().join("unused.sock"),
+                key_path: None,
+            },
+            At::from_unix_millis(100),
+        );
+        table.upsert_explicit(
+            "other",
+            VendorRoute::Codex {
+                thread_id: FIRST.into(),
+                cwd: None,
+            },
+            At::from_unix_millis(100),
+        );
+        table.save(Some(&routes_path)).unwrap();
+
+        let sessions = tmp.path().join(".claude/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        for index in 0..7 {
+            fs::write(sessions.join(format!("session-{index}.json")), "").unwrap();
+        }
+        fs::write(
+            sessions.join("ignored.JSON"),
+            serde_json::json!({"tmux": PANE, "sessionId": SECOND}).to_string(),
+        )
+        .unwrap();
+        fs::create_dir(sessions.join("directory.json")).unwrap();
+        let sidecars: Vec<_> = fs::read_dir(&sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("session-")
+            })
+            .collect();
+        fs::write(&sidecars[0], [0xff]).unwrap();
+        fs::write(&sidecars[1], "malformed JSON").unwrap();
+        for (path, sidecar) in sidecars[2..].iter().zip([
+            serde_json::json!({"tmux": PANE, "sessionId": 42}),
+            serde_json::json!({"tmux": PANE, "sessionId": " invalid UUID "}),
+            serde_json::json!({"tmux": format!("{PANE}.%unmatched"), "sessionId": SECOND}),
+            serde_json::json!({
+                "tmux": format!(" main:@0.{PANE}  "),
+                "sessionId": format!("  {FIRST} "),
+                "pid": {"unrelated": "field"},
+            }),
+            serde_json::json!({"tmux": PANE, "sessionId": SECOND}),
+        ]) {
+            fs::write(path, sidecar.to_string()).unwrap();
+        }
+
+        let projects = tmp.path().join(".claude/projects");
+        for name in ["one", "two", "three", "four"] {
+            fs::create_dir_all(projects.join(name)).unwrap();
+        }
+        let candidates: Vec<_> = fs::read_dir(&projects)
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join(format!("{FIRST}.jsonl")))
+            .collect();
+        fs::create_dir(&candidates[0]).unwrap();
+        symlink(tmp.path().join("absent"), &candidates[1]).unwrap();
+        let transcript = tmp.path().join("transcript.jsonl");
+        fs::write(&transcript, "{}\n").unwrap();
+        symlink(&transcript, &candidates[2]).unwrap();
+        fs::write(&candidates[3], "{}\n").unwrap();
+        let second = candidates[0].with_file_name(format!("{SECOND}.jsonl"));
+        fs::write(&second, "{}\n").unwrap();
+
+        for target in [PANE, &format!("  ={FIRST}=  ")] {
+            assert_eq!(
+                resolve_claude_transcript_for_target(target, Some("invalid-id")).as_ref(),
+                Some(&candidates[2])
+            );
+            assert_eq!(
+                resolve_claude_transcript_for_target(target, Some(&format!("  {SECOND}  ")))
+                    .as_ref(),
+                Some(&second)
+            );
+        }
+        for target in ["Claude:RiLey", "riley.Claude"] {
+            assert_eq!(
+                resolve_claude_transcript_for_target(target, None).as_ref(),
+                Some(&second)
+            );
+            assert_eq!(
+                resolve_claude_transcript_for_target(target, Some(FIRST)).as_ref(),
+                Some(&candidates[2])
+            );
+        }
+        assert_eq!(
+            resolve_claude_transcript_for_target("claude:other", None),
+            None
+        );
+        {
+            let _disabled = EnvGuard::set("FL_WIRE_DISABLE_HOST_DISCOVERY", Path::new("1"));
+            assert_eq!(
+                resolve_claude_transcript_for_target(PANE, Some(SECOND)),
+                None
+            );
+        }
+        {
+            let _no_home = EnvGuard::remove("HOME");
+            assert_eq!(
+                resolve_claude_transcript_for_target(PANE, Some(SECOND)),
+                None
+            );
+        }
+
+        for path in &candidates[2..] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::create_dir_all(candidates[0].parent().unwrap().join("nested")).unwrap();
+        fs::write(
+            candidates[0]
+                .parent()
+                .unwrap()
+                .join("nested")
+                .join(format!("{FIRST}.jsonl")),
+            "{}\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_claude_transcript_for_target(PANE, None), None);
+        assert_eq!(
+            resolve_claude_transcript_for_target(PANE, Some(SECOND)),
+            Some(second)
+        );
     }
 
     #[test]
@@ -23864,6 +23900,177 @@ exit 1"#,
             "◆ Ready.\n\n{rule}\n❯ [fl-wire reply/normal] from ferris (id: urn:uuid:01a1ebc5-4e2b-7764-b6ff-6873d9c91948, thread: urn:uuid:01a1ebc5-4e2b-7764-b6ff-6873d9c91948): Re\n  [Pasted Content {len} chars]{tail}\n\n{rule}\n  muse-wonder-full-1.0"
         );
         assert_eq!(composer_equals_single_target(&screen, &d), (false, false));
+    }
+
+    #[test]
+    fn claude_native_screen_parity_for_footer_and_history() {
+        let rule = "──────── Claude ──────────────────────────────────";
+        let panel = "agent status\n\n  ● main\n  ◯ background";
+        for (footer, located, busy, background_wait) in [
+            (panel, true, false, true),
+            ("agent status\n\n  ● main", true, false, true),
+            ("agent status\n\n  ◯ background", false, false, false),
+            (
+                "agent status\n\n  ● main\n  ◯\tbackground",
+                false,
+                false,
+                false,
+            ),
+            (
+                "agent status\n\n  ● main\n  ◯ background\n  ● other",
+                false,
+                false,
+                false,
+            ),
+            (
+                "agent status · esc to interrupt\n\n  ● main\n  ◯ background",
+                true,
+                true,
+                false,
+            ),
+            (
+                "agent status\n\n  ● main\n  ◯ background · esc to interrupt",
+                true,
+                true,
+                false,
+            ),
+            ("agent \x1b[31mesc to interrupt\x1b[0m", true, true, false),
+            ("agent status · ESC to interrupt", true, false, false),
+            ("", true, false, false),
+        ] {
+            let screen = format!("scrollback · esc to interrupt\n{rule}\n❯ \n{rule}\n{footer}");
+            let cleaned = normalize_terminal_screen(&screen);
+            let lines: Vec<_> = cleaned.lines().collect();
+            assert_eq!(
+                composer_region_lines(&lines).is_some(),
+                located,
+                "{footer:?}"
+            );
+            assert_eq!(claude_screen_is_busy_main(&screen), busy, "{footer:?}");
+            assert_eq!(
+                screen_proves_claude_background_wait(&screen),
+                background_wait,
+                "{footer:?}"
+            );
+        }
+        let unframed = format!("esc to interrupt\n{panel}");
+        assert!(!claude_screen_is_busy_main(&unframed));
+        assert!(!screen_proves_claude_background_wait(&unframed));
+    }
+
+    #[test]
+    fn claude_native_screen_parity_for_exact_framed_prompt_cell() {
+        let rule = "────────────────────";
+        for (prompt, row, col, expected) in [
+            ("❯ 界", 2, 2, true),
+            ("  ❯\u{a0}🧪", 2, 4, true),
+            ("❯ \u{301}", 2, 2, true),
+            ("❯ 界", 2, 4, false),
+            ("❯ 界", 1, 2, false),
+            ("› 界", 2, 2, false),
+            ("> 界", 2, 2, false),
+            ("\t❯ 界", 2, 3, false),
+            ("\u{a0}❯ 界", 2, 3, false),
+            ("❯\u{2002}界", 2, 2, false),
+            ("❯ \u{a0}界", 2, 2, false),
+            ("❯ ", 2, 2, false),
+            ("❯ 界\ncontinued", 2, 2, false),
+        ] {
+            let screen = format!("history\n{rule}\n{prompt}\n{rule}\nstatus");
+            assert_eq!(
+                ruled_claude_prompt_suffix_starts_at(&screen, row, col),
+                expected,
+                "{prompt:?} at ({row}, {col})"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_native_screen_parity_for_complete_and_partial_grammar() {
+        let overflow = format!("{}0", usize::MAX);
+        let cases = [
+            ("1+3lines]".to_owned(), Some((3, "")), true),
+            ("001+03line]".to_owned(), Some((3, "")), true),
+            (
+                "1+3line]  🧪 tail\t".to_owned(),
+                Some((3, "  🧪 tail\t")),
+                false,
+            ),
+            ("1+3".to_owned(), None, true),
+            ("1+3lin".to_owned(), None, true),
+            ("1+3LINE]".to_owned(), None, false),
+            ("1+".to_owned(), None, true),
+            ("0+".to_owned(), None, true),
+            ("1+lines]".to_owned(), None, false),
+            ("1".to_owned(), None, false),
+            ("+3lines]".to_owned(), None, false),
+            ("0+3lines]".to_owned(), None, true),
+            ("1+0lines]".to_owned(), None, false),
+            ("1+4lines]".to_owned(), Some((4, "")), false),
+            ("١+3lines]".to_owned(), None, false),
+            ("1+٣lines]".to_owned(), None, false),
+            (format!("{overflow}+3lines]"), None, true),
+            (format!("1+{overflow}lines]"), None, false),
+        ];
+        let rule = "────────────────────";
+        let target = build_delivery_descriptor("", "first\nsecond\nthird", None);
+        for (input, complete, partial) in cases {
+            let marker = format!("[Pastedtext#{input}");
+            assert_eq!(
+                strip_compact_placeholder_prefix(&marker),
+                complete.map(|(lines, rest)| CompactPlaceholderPrefix::ClaudeLines { lines, rest }),
+                "{marker:?}"
+            );
+            let screen = format!("{rule}\n❯ {marker}\n{rule}\nstatus");
+            assert_eq!(
+                composer_is_rendering_target_prefix(&screen, &target),
+                partial,
+                "{marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_native_screen_parity_for_raw_rendered_and_legacy_detection() {
+        let rule = "────────────────────";
+        let target = "first\nsecond\nthird";
+        for (marker, visible, raw, rendered) in [
+            ("[Pasted text #1 +3 lines]", true, true, true),
+            ("[Pasted te\x1b[0mxt #1 +3 lines]", true, true, false),
+            ("[Pastedtext#1+3lines]", false, false, false),
+            ("[Pasted text #1 +4 lines]", true, false, false),
+            ("[Pasted Content 999 chars]", true, true, false),
+            (
+                "[Pasted Content 999 chars] [Pasted text",
+                true,
+                false,
+                false,
+            ),
+            (
+                "[Pasted Content 999 chars] [Pasted te\x1b[0mxt",
+                true,
+                false,
+                false,
+            ),
+            ("[Pasted Content 999 chars] [Pasted Text", true, true, false),
+        ] {
+            let screen = format!("{rule}\n> {marker}\n{rule}\nstatus");
+            assert_eq!(
+                composer_shows_pasted_placeholder(&screen),
+                visible,
+                "{marker:?}"
+            );
+            assert_eq!(
+                composer_shows_target_placeholder(&screen, target, true),
+                raw,
+                "{marker:?}"
+            );
+            assert_eq!(
+                composer_shows_target_placeholder(&screen, target, false),
+                rendered,
+                "{marker:?}"
+            );
+        }
     }
 
     #[test]

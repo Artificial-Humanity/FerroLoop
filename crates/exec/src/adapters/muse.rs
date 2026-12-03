@@ -1,84 +1,11 @@
-//! The Meta Muse CLI adapter.
+//! Compatibility runner and dialect for standalone Muse CLI attempts.
 
-use crate::adapters::harness::{
-    CliDialect, LivenessSink, ParsedOutput, ProcessHarness, parse_json_or_jsonl_envelope,
-};
-use crate::runner::{AttemptError, AttemptOutcome, AttemptSpec, Runner};
-use fl_core::ids::ProjectId;
-use fl_core::iri::Iri;
-use fl_core::telemetry::{AdapterKind, RateCard};
-use tokio::time::Duration;
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct MuseDialect;
-
-impl CliDialect for MuseDialect {
-    fn kind(&self) -> AdapterKind {
-        AdapterKind::Muse
-    }
-
-    fn default_binary(&self) -> &'static str {
-        "muse"
-    }
-
-    fn argv(&self, spec: &AttemptSpec) -> Vec<String> {
-        vec!["exec".into(), "--json".into(), spec.instruction.clone()]
-    }
-
-    fn parse_output(&self, stdout: &[u8], stderr: &[u8]) -> ParsedOutput {
-        parse_json_or_jsonl_envelope(stdout, stderr, true)
-    }
-}
-
-/// Drives the `muse` CLI as a [`Runner`].
-pub struct MuseAdapter {
-    harness: ProcessHarness<MuseDialect>,
-}
-
-impl MuseAdapter {
-    pub fn new(binary: String) -> Self {
-        Self {
-            harness: ProcessHarness::new(binary, MuseDialect),
-        }
-    }
-
-    pub fn with_rate_card(mut self, rate_card: Option<RateCard>) -> Self {
-        self.harness = self.harness.with_rate_card(rate_card);
-        self
-    }
-
-    /// Names parent variables to copy to the child (see [`crate::child_env`]).
-    pub fn with_env_pass(mut self, names: Vec<String>) -> Self {
-        self.harness = self.harness.with_env_pass(names);
-        self
-    }
-
-    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
-        self.harness = self.harness.with_heartbeat_interval(interval);
-        self
-    }
-
-    pub fn with_liveness(
-        mut self,
-        attempt_id: Iri,
-        project: ProjectId,
-        agent: Option<String>,
-        sink: LivenessSink,
-    ) -> Self {
-        self.harness = self.harness.with_liveness(attempt_id, project, agent, sink);
-        self
-    }
-}
-
-impl Runner for MuseAdapter {
-    fn id(&self) -> &str {
-        "muse"
-    }
-
-    async fn attempt(&self, spec: AttemptSpec) -> Result<AttemptOutcome, AttemptError> {
-        Ok(self.harness.run(spec).await)
-    }
-}
+super::built_in::builtin_runner!(
+    MuseAdapter,
+    MuseDialect,
+    Muse,
+    ferrohost_muse_attempt::MuseAttemptDialect
+);
 
 #[cfg(test)]
 mod tests {
@@ -97,12 +24,9 @@ mod tests {
     }
 
     #[test]
-    fn dialect_metadata_and_argv() {
-        let d = tempfile::tempdir().unwrap();
-        let s = spec(d.path(), 5);
+    fn public_dialect_keeps_its_runner_identity() {
         assert_eq!(MuseDialect.kind(), AdapterKind::Muse);
         assert_eq!(MuseDialect.default_binary(), "muse");
-        assert_eq!(MuseDialect.argv(&s), vec!["exec", "--json", "say hello"]);
         assert_eq!(MuseAdapter::new("muse".into()).id(), "muse");
     }
 

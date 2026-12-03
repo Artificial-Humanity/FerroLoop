@@ -391,12 +391,459 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "ferrohost-adapter-antigravity"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-antigravity-mcp-target",
+ "ferrohost-antigravity-model-evidence",
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-adapter-claude"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-support",
+ "ferrohost-claude-mcp-target",
+ "ferrohost-claude-session-maintenance",
+ "ferrohost-claude-terminal",
+ "ferrohost-contracts",
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-adapter-codex"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "ferrohost-adapter-support",
+ "ferrohost-codex-app-server-protocol",
+ "ferrohost-codex-mcp-target",
+ "ferrohost-codex-model-evidence",
+ "ferrohost-codex-terminal",
+ "ferrohost-contracts",
+ "libc",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "socket2",
+ "toml",
+]
+
+[[package]]
+name = "ferrohost-adapter-grok"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-support",
+ "ferrohost-contracts",
+ "ferrohost-grok-mcp-target",
+ "ferrohost-grok-terminal",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "ferrohost-adapter-lemonade"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-support",
+ "ferrohost-contracts",
+ "ferrohost-lemonade-model-evidence",
+ "ferrohost-lemonade-terminal",
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-adapter-local"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-lemonade",
+ "ferrohost-adapter-ollama",
+ "ferrohost-adapter-support",
+ "ferrohost-contracts",
+ "ureq",
+]
+
+[[package]]
+name = "ferrohost-adapter-muse"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-support",
+ "ferrohost-contracts",
+ "ferrohost-muse-mcp-target",
+ "ferrohost-muse-model-evidence",
+ "ferrohost-muse-terminal",
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-adapter-ollama"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-support",
+ "ferrohost-contracts",
+ "ferrohost-ollama-model-evidence",
+ "ferrohost-ollama-terminal",
+]
+
+[[package]]
+name = "ferrohost-adapter-registry"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-antigravity",
+ "ferrohost-adapter-claude",
+ "ferrohost-adapter-codex",
+ "ferrohost-adapter-grok",
+ "ferrohost-adapter-lemonade",
+ "ferrohost-adapter-muse",
+ "ferrohost-adapter-ollama",
+ "ferrohost-antigravity-attempt",
+ "ferrohost-claude-attempt",
+ "ferrohost-codex-attempt",
+ "ferrohost-codex-terminal",
+ "ferrohost-contracts",
+ "ferrohost-grok-attempt",
+ "ferrohost-muse-attempt",
+]
+
+[[package]]
+name = "ferrohost-adapter-support"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "ferrohost-mcp-rendering",
+ "libc",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "ferrohost-antigravity-attempt"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-antigravity-connect-rpc"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-antigravity-mcp-target"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-antigravity-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-antigravity-permission-syntax"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-antigravity-route-evidence"
+version = "0.1.0"
+
+[[package]]
+name = "ferrohost-claude-attempt"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-claude-mcp-target"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "ferrohost-mcp-rendering",
+]
+
+[[package]]
+name = "ferrohost-claude-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-claude-quota-evidence"
+version = "0.1.0"
+
+[[package]]
+name = "ferrohost-claude-route-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-claude-session-maintenance"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-claude-terminal",
+ "ferrohost-contracts",
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-claude-settings-syntax"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-claude-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-claude-transcript-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-codex-app-server-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ferrohost-codex-app-server-protocol",
+ "libc",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "socket2",
+]
+
+[[package]]
+name = "ferrohost-codex-app-server-protocol"
+version = "0.1.0"
+
+[[package]]
+name = "ferrohost-codex-attempt"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-codex-config-syntax"
+version = "0.1.0"
+dependencies = [
+ "toml",
+]
+
+[[package]]
+name = "ferrohost-codex-mcp-target"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "ferrohost-mcp-rendering",
+]
+
+[[package]]
+name = "ferrohost-codex-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-codex-permission-syntax"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-codex-route-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-codex-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-codex-usage-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ferrohost-contracts"
 version = "0.1.0"
 dependencies = [
  "semver",
  "serde",
+ "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "ferrohost-grok-attempt"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-grok-mcp-target"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "ferrohost-mcp-rendering",
+]
+
+[[package]]
+name = "ferrohost-grok-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "ferrohost-grok-permission-syntax"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-grok-quota-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-grok-route-evidence"
+version = "0.1.0"
+
+[[package]]
+name = "ferrohost-grok-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-lemonade-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-lemonade-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-mcp-rendering"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-muse-attempt"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-muse-mcp-target"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "ferrohost-mcp-rendering",
+]
+
+[[package]]
+name = "ferrohost-muse-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-muse-permission-syntax"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-muse-quota-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-muse-route-evidence"
+version = "0.1.0"
+
+[[package]]
+name = "ferrohost-muse-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-muse-transcript-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-ollama-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-ollama-terminal"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
 ]
 
 [[package]]
@@ -426,6 +873,9 @@ dependencies = [
  "assert_cmd",
  "base64 0.22.1",
  "clap",
+ "ferrohost-antigravity-route-evidence",
+ "ferrohost-claude-route-evidence",
+ "ferrohost-codex-route-evidence",
  "fl-browse",
  "fl-core",
  "fl-exec",
@@ -461,12 +911,26 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "ferrohost-antigravity-mcp-target",
+ "ferrohost-antigravity-permission-syntax",
+ "ferrohost-claude-mcp-target",
+ "ferrohost-claude-session-maintenance",
+ "ferrohost-claude-settings-syntax",
+ "ferrohost-claude-terminal",
+ "ferrohost-codex-mcp-target",
+ "ferrohost-codex-permission-syntax",
  "ferrohost-contracts",
+ "ferrohost-grok-mcp-target",
+ "ferrohost-grok-permission-syntax",
+ "ferrohost-muse-mcp-target",
+ "ferrohost-muse-permission-syntax",
  "globset",
+ "proc-macro2",
  "semver",
  "serde",
  "serde_json",
  "sha2",
+ "syn",
  "tempfile",
  "thiserror",
  "tiktoken-rs",
@@ -477,6 +941,12 @@ dependencies = [
 name = "fl-exec"
 version = "0.1.0"
 dependencies = [
+ "ferrohost-antigravity-attempt",
+ "ferrohost-claude-attempt",
+ "ferrohost-codex-attempt",
+ "ferrohost-contracts",
+ "ferrohost-grok-attempt",
+ "ferrohost-muse-attempt",
  "fl-core",
  "globset",
  "libc",
@@ -564,6 +1034,28 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ferrohost-antigravity-connect-rpc",
+ "ferrohost-antigravity-model-evidence",
+ "ferrohost-antigravity-route-evidence",
+ "ferrohost-claude-model-evidence",
+ "ferrohost-claude-quota-evidence",
+ "ferrohost-claude-route-evidence",
+ "ferrohost-claude-settings-syntax",
+ "ferrohost-claude-terminal",
+ "ferrohost-claude-transcript-evidence",
+ "ferrohost-codex-config-syntax",
+ "ferrohost-codex-model-evidence",
+ "ferrohost-codex-route-evidence",
+ "ferrohost-codex-usage-evidence",
+ "ferrohost-grok-model-evidence",
+ "ferrohost-grok-quota-evidence",
+ "ferrohost-grok-route-evidence",
+ "ferrohost-lemonade-model-evidence",
+ "ferrohost-muse-model-evidence",
+ "ferrohost-muse-quota-evidence",
+ "ferrohost-muse-route-evidence",
+ "ferrohost-muse-transcript-evidence",
+ "ferrohost-ollama-model-evidence",
  "fl-core",
  "fl-exec",
  "fl-gate",
@@ -572,7 +1064,7 @@ dependencies = [
  "fl-install",
  "fl-mcp",
  "fl-store",
- "fl-vendor-adapters",
+ "fl-vendor-adapter-compat",
  "fl-watch",
  "fl-wire",
  "flate2",
@@ -610,6 +1102,13 @@ dependencies = [
 name = "fl-mcp"
 version = "0.1.0"
 dependencies = [
+ "ferrohost-antigravity-mcp-target",
+ "ferrohost-claude-mcp-target",
+ "ferrohost-codex-config-syntax",
+ "ferrohost-codex-mcp-target",
+ "ferrohost-contracts",
+ "ferrohost-grok-mcp-target",
+ "ferrohost-muse-mcp-target",
  "flate2",
  "indexmap",
  "serde",
@@ -644,23 +1143,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "fl-vendor-adapter-compat"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-antigravity",
+ "ferrohost-adapter-claude",
+ "ferrohost-adapter-codex",
+ "ferrohost-adapter-grok",
+ "ferrohost-adapter-local",
+ "ferrohost-adapter-muse",
+ "ferrohost-adapter-support",
+ "fl-core",
+ "libc",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "fl-vendor-adapters"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
- "chrono",
- "fl-core",
- "flate2",
- "libc",
- "ring",
- "semver",
- "serde",
- "serde_json",
- "socket2",
- "tempfile",
- "thiserror",
- "toml",
- "ureq",
+ "ferrohost-adapter-registry",
+ "fl-vendor-adapter-compat",
 ]
 
 [[package]]
@@ -681,7 +1185,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ferrohost-antigravity-model-evidence",
+ "ferrohost-antigravity-route-evidence",
+ "ferrohost-claude-route-evidence",
+ "ferrohost-claude-terminal",
+ "ferrohost-codex-app-server-client",
+ "ferrohost-codex-route-evidence",
+ "ferrohost-codex-terminal",
  "ferrohost-contracts",
+ "ferrohost-grok-route-evidence",
+ "ferrohost-grok-terminal",
+ "ferrohost-lemonade-terminal",
+ "ferrohost-muse-route-evidence",
+ "ferrohost-muse-terminal",
+ "ferrohost-ollama-terminal",
  "fl-core",
  "fl-host-proto",
  "fl-store",
@@ -690,7 +1207,6 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-pki-types",
- "semver",
  "serde",
  "serde_json",
  "sha2",

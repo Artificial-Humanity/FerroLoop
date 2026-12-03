@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+use ferrohost_claude_route_evidence::sessions_root;
 use fl_core::agent::AgentStatus;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
 use fl_core::store::{AgentRegistry, StateStore};
@@ -125,7 +127,7 @@ impl HostedClaudeHook {
                     || !socket_listens_in_process(socket_path, vendor_pid, vendor_start)
                     || *key_path
                         != identity::resolve_claude_key_path(
-                            &home.join(".claude/sessions"),
+                            &sessions_root(home),
                             vendor_pid,
                             socket_path,
                         )

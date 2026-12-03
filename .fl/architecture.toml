@@ -116,35 +116,467 @@ paths = [
 
 [[components]]
 id = "fl_vendor_adapters"
-title = "Vendor Host Adapters"
+title = "CLI Adapter Composition"
 kind = "crate"
-description = "Concrete VendorHostAdapter implementations composed at fl-cli"
+description = "Stock adapter facade composed by fl-cli"
 package = "fl-vendor-adapters"
 paths = ["crates/vendor-adapters/**"]
+
+[[components]]
+id = "fl_vendor_adapter_compat"
+title = "FerroLoop Adapter Compatibility"
+kind = "crate"
+description = "Hosted launch, catalogs and Doctor composed with FerroLoop policy"
+package = "fl-vendor-adapter-compat"
+paths = ["crates/vendor-adapter-compat/**"]
+
+[[components]]
+id = "ferrohost_adapter_registry"
+title = "FerroHost Adapter Registry"
+kind = "crate"
+description = "Stock native terminal, MCP renderer and attempt dialect factories"
+package = "ferrohost-adapter-registry"
+paths = ["submodules/FerroHost/registry/**"]
 
 [[components]]
 id = "ferrohost_adapter_antigravity"
 title = "FerroHost Antigravity Adapter"
 kind = "crate"
-description = "Antigravity native model and effort catalog and Doctor evidence"
+description = "Antigravity native model and effort catalog, terminal launch, and Doctor evidence"
 package = "ferrohost-adapter-antigravity"
-paths = ["submodules/FerroHost/adapters/antigravity/**"]
+paths = [
+    "submodules/FerroHost/adapters/antigravity/Cargo.toml",
+    "submodules/FerroHost/adapters/antigravity/src/**",
+]
+
+[[components]]
+id = "ferrohost_antigravity_attempt"
+title = "FerroHost Antigravity CLI Attempt"
+kind = "crate"
+description = "Native arguments and output decoding for standalone Antigravity CLI attempts"
+package = "ferrohost-antigravity-attempt"
+paths = ["submodules/FerroHost/adapters/antigravity/attempt/**"]
+
+[[components]]
+id = "ferrohost_antigravity_connect_rpc"
+title = "Antigravity ConnectRPC Request Syntax"
+kind = "crate"
+description = "Renders native language-server requests for model discovery"
+package = "ferrohost-antigravity-connect-rpc"
+paths = ["submodules/FerroHost/adapters/antigravity/connect-rpc/**"]
+
+[[components]]
+id = "ferrohost_antigravity_mcp_target"
+title = "FerroHost Antigravity MCP Target"
+kind = "crate"
+description = "Native project MCP destination, layout, and server-field rendering"
+package = "ferrohost-antigravity-mcp-target"
+paths = ["submodules/FerroHost/adapters/antigravity/mcp-target/**"]
+
+[[components]]
+id = "ferrohost_antigravity_model_evidence"
+title = "Antigravity Model Evidence"
+kind = "crate"
+description = "Native model IDs and language-server and transcript evidence decoding"
+package = "ferrohost-antigravity-model-evidence"
+paths = ["submodules/FerroHost/adapters/antigravity/model-evidence/**"]
+
+[[components]]
+id = "ferrohost_antigravity_permission_syntax"
+title = "Antigravity Permission Syntax"
+kind = "crate"
+description = "Renders exact command settings and declares native permission support"
+package = "ferrohost-antigravity-permission-syntax"
+paths = ["submodules/FerroHost/adapters/antigravity/permission-syntax/**"]
+
+[[components]]
+id = "ferrohost_antigravity_route_evidence"
+title = "Antigravity Hosted Route Evidence"
+kind = "crate"
+description = "Lexical persona hints and transcript paths for hosted fallback and Usage discovery"
+package = "ferrohost-antigravity-route-evidence"
+paths = ["submodules/FerroHost/adapters/antigravity/route-evidence/**"]
+
+[[components]]
+id = "ferrohost_adapter_claude"
+title = "FerroHost Claude Adapter"
+kind = "crate"
+description = "Claude native catalog, hosted launch, transcript operations, and Doctor evidence"
+package = "ferrohost-adapter-claude"
+paths = [
+    "submodules/FerroHost/adapters/claude/Cargo.toml",
+    "submodules/FerroHost/adapters/claude/src/**",
+]
+
+[[components]]
+id = "ferrohost_claude_attempt"
+title = "FerroHost Claude CLI Attempt"
+kind = "crate"
+description = "Native arguments and output decoding for standalone Claude CLI attempts"
+package = "ferrohost-claude-attempt"
+paths = ["submodules/FerroHost/adapters/claude/attempt/**"]
+
+[[components]]
+id = "ferrohost_claude_mcp_target"
+title = "FerroHost Claude MCP Target"
+kind = "crate"
+description = "Native project MCP destination, layout, and server-field rendering"
+package = "ferrohost-claude-mcp-target"
+paths = ["submodules/FerroHost/adapters/claude/mcp-target/**"]
+
+[[components]]
+id = "ferrohost_claude_model_evidence"
+title = "Claude Model Evidence"
+kind = "crate"
+description = "Decodes native Claude model and effort evidence from transcripts and settings"
+package = "ferrohost-claude-model-evidence"
+paths = ["submodules/FerroHost/adapters/claude/model-evidence/**"]
+
+[[components]]
+id = "ferrohost_claude_quota_evidence"
+title = "Claude Quota Evidence"
+kind = "crate"
+description = "Account quota request metadata"
+package = "ferrohost-claude-quota-evidence"
+paths = ["submodules/FerroHost/adapters/claude/quota-evidence/**"]
+
+[[components]]
+id = "ferrohost_claude_route_evidence"
+title = "Claude Route Evidence"
+kind = "crate"
+description = "Lexical transcript paths and recorded pane syntax"
+package = "ferrohost-claude-route-evidence"
+paths = ["submodules/FerroHost/adapters/claude/route-evidence/**"]
+
+[[components]]
+id = "ferrohost_claude_session_maintenance"
+title = "FerroHost Claude Session Maintenance"
+kind = "crate"
+description = "Exact Claude transcript lookup, bounded tail repair, and post-compaction context"
+package = "ferrohost-claude-session-maintenance"
+paths = ["submodules/FerroHost/adapters/claude/session-maintenance/**"]
+
+[[components]]
+id = "ferrohost_claude_settings_syntax"
+title = "Claude Settings Syntax"
+kind = "crate"
+description = "Reads and renders Claude permission settings and declares native permission support"
+package = "ferrohost-claude-settings-syntax"
+paths = ["submodules/FerroHost/adapters/claude/settings-syntax/**"]
+
+[[components]]
+id = "ferrohost_claude_terminal"
+title = "FerroHost Claude Terminal"
+kind = "crate"
+description = "Native Claude terminal launch, startup rules, and model context evidence"
+package = "ferrohost-claude-terminal"
+paths = ["submodules/FerroHost/adapters/claude/terminal/**"]
+
+[[components]]
+id = "ferrohost_claude_transcript_evidence"
+title = "Claude Transcript Evidence"
+kind = "crate"
+description = "Decodes usage, rate-limit, and permission mode evidence from Claude transcripts"
+package = "ferrohost-claude-transcript-evidence"
+paths = ["submodules/FerroHost/adapters/claude/transcript-evidence/**"]
+
+[[components]]
+id = "ferrohost_adapter_codex"
+title = "FerroHost Codex Adapter"
+kind = "crate"
+description = "Codex native catalog, app-server control, Doctor evidence, and project MCP fields"
+package = "ferrohost-adapter-codex"
+paths = [
+    "submodules/FerroHost/adapters/codex/Cargo.toml",
+    "submodules/FerroHost/adapters/codex/src/**",
+    "submodules/FerroHost/adapters/codex/tests/**",
+]
+
+[[components]]
+id = "ferrohost_codex_app_server_client"
+title = "FerroHost Codex App-Server Client"
+kind = "crate"
+description = "Native local Codex control RPC for compaction, queue inspection, and steering"
+package = "ferrohost-codex-app-server-client"
+paths = ["submodules/FerroHost/adapters/codex/app-server-client/**"]
+
+[[components]]
+id = "ferrohost_codex_app_server_protocol"
+title = "FerroHost Codex App-Server Protocol"
+kind = "crate"
+description = "WebSocket framing for the native Codex app-server control protocol"
+package = "ferrohost-codex-app-server-protocol"
+paths = ["submodules/FerroHost/adapters/codex/app-server-protocol/**"]
+
+[[components]]
+id = "ferrohost_codex_config_syntax"
+title = "Codex Config Syntax"
+kind = "crate"
+description = "Codex configuration paths, project trust, and approval policy syntax"
+package = "ferrohost-codex-config-syntax"
+paths = ["submodules/FerroHost/adapters/codex/config-syntax/**"]
+
+[[components]]
+id = "ferrohost_codex_attempt"
+title = "FerroHost Codex CLI Attempt"
+kind = "crate"
+description = "Native arguments and output decoding for standalone Codex CLI attempts"
+package = "ferrohost-codex-attempt"
+paths = ["submodules/FerroHost/adapters/codex/attempt/**"]
+
+[[components]]
+id = "ferrohost_codex_mcp_target"
+title = "FerroHost Codex MCP Target"
+kind = "crate"
+description = "Native project MCP destination, layout, and server-field rendering"
+package = "ferrohost-codex-mcp-target"
+paths = ["submodules/FerroHost/adapters/codex/mcp-target/**"]
+
+[[components]]
+id = "ferrohost_codex_model_evidence"
+title = "Codex Model Evidence"
+kind = "crate"
+description = "Decodes Codex rollout settings and model-cache evidence"
+package = "ferrohost-codex-model-evidence"
+paths = ["submodules/FerroHost/adapters/codex/model-evidence/**"]
+
+[[components]]
+id = "ferrohost_codex_permission_syntax"
+title = "Codex Permission Syntax"
+kind = "crate"
+description = "Renders Codex permission arguments and artifacts and declares native permission support"
+package = "ferrohost-codex-permission-syntax"
+paths = ["submodules/FerroHost/adapters/codex/permission-syntax/**"]
+
+[[components]]
+id = "ferrohost_codex_route_evidence"
+title = "Codex Route Evidence"
+kind = "crate"
+description = "Lexical transcript paths and native rollout and session index route metadata"
+package = "ferrohost-codex-route-evidence"
+paths = ["submodules/FerroHost/adapters/codex/route-evidence/**"]
+
+[[components]]
+id = "ferrohost_codex_terminal"
+title = "FerroHost Codex Terminal"
+kind = "crate"
+description = "Native interactive Codex terminal launch arguments"
+package = "ferrohost-codex-terminal"
+paths = ["submodules/FerroHost/adapters/codex/terminal/**"]
+
+[[components]]
+id = "ferrohost_codex_usage_evidence"
+title = "Codex Usage Evidence"
+kind = "crate"
+description = "Decodes Codex session metadata, turn context, and token counter rows"
+package = "ferrohost-codex-usage-evidence"
+paths = ["submodules/FerroHost/adapters/codex/usage-evidence/**"]
 
 [[components]]
 id = "ferrohost_adapter_grok"
 title = "FerroHost Grok Adapter"
 kind = "crate"
-description = "Grok native model catalog, model context lookup, and Doctor evidence"
+description = "Grok native model catalog, model context lookup, terminal adapter, Doctor evidence, and project MCP fields"
 package = "ferrohost-adapter-grok"
-paths = ["submodules/FerroHost/adapters/grok/**"]
+paths = [
+    "submodules/FerroHost/adapters/grok/Cargo.toml",
+    "submodules/FerroHost/adapters/grok/src/**",
+    "submodules/FerroHost/adapters/grok/tests/**",
+]
+
+[[components]]
+id = "ferrohost_grok_attempt"
+title = "FerroHost Grok CLI Attempt"
+kind = "crate"
+description = "Native arguments and output decoding for standalone Grok CLI attempts"
+package = "ferrohost-grok-attempt"
+paths = ["submodules/FerroHost/adapters/grok/attempt/**"]
+
+[[components]]
+id = "ferrohost_grok_mcp_target"
+title = "FerroHost Grok MCP Target"
+kind = "crate"
+description = "Native project MCP destination, layout, and server-field rendering"
+package = "ferrohost-grok-mcp-target"
+paths = ["submodules/FerroHost/adapters/grok/mcp-target/**"]
+
+[[components]]
+id = "ferrohost_grok_model_evidence"
+title = "Grok Model Evidence"
+kind = "crate"
+description = "Native paths and fields for Grok session model, configuration and cache evidence"
+package = "ferrohost-grok-model-evidence"
+paths = ["submodules/FerroHost/adapters/grok/model-evidence/**"]
+
+[[components]]
+id = "ferrohost_grok_permission_syntax"
+title = "Grok Permission Syntax"
+kind = "crate"
+description = "Renders Grok permission arguments and declares native permission support"
+package = "ferrohost-grok-permission-syntax"
+paths = ["submodules/FerroHost/adapters/grok/permission-syntax/**"]
+
+[[components]]
+id = "ferrohost_grok_quota_evidence"
+title = "Grok Quota Evidence"
+kind = "crate"
+description = "Billing log paths and native account quota record fields"
+package = "ferrohost-grok-quota-evidence"
+paths = ["submodules/FerroHost/adapters/grok/quota-evidence/**"]
+
+[[components]]
+id = "ferrohost_grok_route_evidence"
+title = "Grok Route Evidence"
+kind = "crate"
+description = "Lexical transcript paths and candidate identity"
+package = "ferrohost-grok-route-evidence"
+paths = ["submodules/FerroHost/adapters/grok/route-evidence/**"]
+
+[[components]]
+id = "ferrohost_grok_terminal"
+title = "FerroHost Grok Terminal"
+kind = "crate"
+description = "Native interactive Grok launch arguments, startup prompts, and busy-screen rules"
+package = "ferrohost-grok-terminal"
+paths = ["submodules/FerroHost/adapters/grok/terminal/**"]
+
+[[components]]
+id = "ferrohost_adapter_lemonade"
+title = "FerroHost Lemonade Catalog Adapter"
+kind = "crate"
+description = "Lemonade endpoint settings, model-list parsing, and supported model IDs"
+package = "ferrohost-adapter-lemonade"
+paths = [
+    "submodules/FerroHost/adapters/lemonade/Cargo.toml",
+    "submodules/FerroHost/adapters/lemonade/src/**",
+]
+
+[[components]]
+id = "ferrohost_lemonade_model_evidence"
+title = "FerroHost Lemonade Model Evidence"
+kind = "crate"
+description = "Native model-list field selection and loopback probe defaults"
+package = "ferrohost-lemonade-model-evidence"
+paths = ["submodules/FerroHost/adapters/lemonade/model-evidence/**"]
+
+[[components]]
+id = "ferrohost_lemonade_terminal"
+title = "FerroHost Lemonade Terminal"
+kind = "crate"
+description = "Native Lemonade launch arguments, endpoint setting selection, and model validation"
+package = "ferrohost-lemonade-terminal"
+paths = ["submodules/FerroHost/adapters/lemonade/terminal/**"]
+
+[[components]]
+id = "ferrohost_adapter_local"
+title = "FerroHost Local Adapter"
+kind = "crate"
+description = "Live model catalog and bounded HTTP discovery for Ollama and Lemonade"
+package = "ferrohost-adapter-local"
+paths = ["submodules/FerroHost/adapters/local/**"]
 
 [[components]]
 id = "ferrohost_adapter_muse"
 title = "FerroHost Muse Adapter"
 kind = "crate"
-description = "Muse native version and update evidence"
+description = "Muse native version and update evidence and terminal adapter"
 package = "ferrohost-adapter-muse"
-paths = ["submodules/FerroHost/adapters/muse/**"]
+paths = [
+    "submodules/FerroHost/adapters/muse/Cargo.toml",
+    "submodules/FerroHost/adapters/muse/src/**",
+    "submodules/FerroHost/adapters/muse/tests/**",
+]
+
+[[components]]
+id = "ferrohost_muse_attempt"
+title = "FerroHost Muse CLI Attempt"
+kind = "crate"
+description = "Native arguments and output decoding for standalone Muse CLI attempts"
+package = "ferrohost-muse-attempt"
+paths = ["submodules/FerroHost/adapters/muse/attempt/**"]
+
+[[components]]
+id = "ferrohost_muse_mcp_target"
+title = "FerroHost Muse MCP Target"
+kind = "crate"
+description = "Native project MCP destination, layout, and server-field rendering"
+package = "ferrohost-muse-mcp-target"
+paths = ["submodules/FerroHost/adapters/muse/mcp-target/**"]
+
+[[components]]
+id = "ferrohost_muse_model_evidence"
+title = "Muse Model Evidence"
+kind = "crate"
+description = "Decodes model catalog rows written by Muse"
+package = "ferrohost-muse-model-evidence"
+paths = ["submodules/FerroHost/adapters/muse/model-evidence/**"]
+
+[[components]]
+id = "ferrohost_muse_permission_syntax"
+title = "Muse Permission Syntax"
+kind = "crate"
+description = "Selects native approval, sandbox and profile forms and renders Muse permission arguments"
+package = "ferrohost-muse-permission-syntax"
+paths = ["submodules/FerroHost/adapters/muse/permission-syntax/**"]
+
+[[components]]
+id = "ferrohost_muse_quota_evidence"
+title = "Muse Quota Evidence"
+kind = "crate"
+description = "Declares the native account usage command and decodes allowance fields"
+package = "ferrohost-muse-quota-evidence"
+paths = ["submodules/FerroHost/adapters/muse/quota-evidence/**"]
+
+[[components]]
+id = "ferrohost_muse_route_evidence"
+title = "Muse Route Evidence"
+kind = "crate"
+description = "Lexical transcript paths and candidate identity"
+package = "ferrohost-muse-route-evidence"
+paths = ["submodules/FerroHost/adapters/muse/route-evidence/**"]
+
+[[components]]
+id = "ferrohost_muse_terminal"
+title = "FerroHost Muse Terminal"
+kind = "crate"
+description = "Native Muse launch, model and effort selection, and hook-trust screen rule"
+package = "ferrohost-muse-terminal"
+paths = ["submodules/FerroHost/adapters/muse/terminal/**"]
+
+[[components]]
+id = "ferrohost_muse_transcript_evidence"
+title = "Muse Transcript Evidence"
+kind = "crate"
+description = "Decodes Muse session metadata and completed model usage rows"
+package = "ferrohost-muse-transcript-evidence"
+paths = ["submodules/FerroHost/adapters/muse/transcript-evidence/**"]
+
+[[components]]
+id = "ferrohost_adapter_ollama"
+title = "FerroHost Ollama Catalog Adapter"
+kind = "crate"
+description = "Ollama endpoint settings, model-list parsing, and supported model IDs"
+package = "ferrohost-adapter-ollama"
+paths = [
+    "submodules/FerroHost/adapters/ollama/Cargo.toml",
+    "submodules/FerroHost/adapters/ollama/src/**",
+]
+
+[[components]]
+id = "ferrohost_ollama_model_evidence"
+title = "FerroHost Ollama Model Evidence"
+kind = "crate"
+description = "Native model-list field selection and loopback probe defaults"
+package = "ferrohost-ollama-model-evidence"
+paths = ["submodules/FerroHost/adapters/ollama/model-evidence/**"]
+
+[[components]]
+id = "ferrohost_ollama_terminal"
+title = "FerroHost Ollama Terminal"
+kind = "crate"
+description = "Native Ollama launch arguments and model validation"
+package = "ferrohost-ollama-terminal"
+paths = ["submodules/FerroHost/adapters/ollama/terminal/**"]
 
 [[components]]
 id = "ferrohost_adapter_support"
@@ -153,6 +585,14 @@ kind = "crate"
 description = "Shared bounded settings and cache readers, catalog inputs, and parse diagnostics"
 package = "ferrohost-adapter-support"
 paths = ["submodules/FerroHost/adapters/support/**"]
+
+[[components]]
+id = "ferrohost_mcp_rendering"
+title = "FerroHost MCP Rendering"
+kind = "crate"
+description = "Shared MCP field formatting for native adapters with matching server schemas"
+package = "ferrohost-mcp-rendering"
+paths = ["submodules/FerroHost/adapters/mcp-rendering/**"]
 
 [[components]]
 id = "ferrohost_contracts"
@@ -191,6 +631,91 @@ label = "implements tracker, ledger, and PR policy traits"
 from = "fl_exec"
 to = "fl_core"
 label = "executes gates, adapters, state sync, and workflow graphs"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_contracts"
+label = "executes standalone CLI attempts through a composed dialect"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_antigravity_attempt"
+label = "preserves standalone Antigravity runners for embedded callers"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_contracts"
+label = "composes the native standalone CLI attempt dialects"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_antigravity_attempt"
+label = "composes the native Antigravity attempt dialect"
+
+[[edges]]
+from = "ferrohost_antigravity_attempt"
+to = "ferrohost_contracts"
+label = "implements the AttemptDialect contract"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_claude_attempt"
+label = "preserves standalone Claude runners for embedded callers"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_claude_attempt"
+label = "composes the native Claude attempt dialect"
+
+[[edges]]
+from = "ferrohost_claude_attempt"
+to = "ferrohost_contracts"
+label = "implements the AttemptDialect contract"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_codex_attempt"
+label = "preserves standalone Codex runners for embedded callers"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_codex_attempt"
+label = "composes the native Codex attempt dialect"
+
+[[edges]]
+from = "ferrohost_codex_attempt"
+to = "ferrohost_contracts"
+label = "implements the AttemptDialect contract"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_grok_attempt"
+label = "preserves standalone Grok runners for embedded callers"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_grok_attempt"
+label = "composes the native Grok attempt dialect"
+
+[[edges]]
+from = "ferrohost_grok_attempt"
+to = "ferrohost_contracts"
+label = "implements the AttemptDialect contract"
+
+[[edges]]
+from = "fl_exec"
+to = "ferrohost_muse_attempt"
+label = "preserves standalone Muse runners for embedded callers"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_muse_attempt"
+label = "composes the native Muse attempt dialect"
+
+[[edges]]
+from = "ferrohost_muse_attempt"
+to = "ferrohost_contracts"
+label = "implements the AttemptDialect contract"
 
 [[edges]]
 from = "fl_wire"
@@ -241,6 +766,16 @@ label = "inspects and reviews GitHub pull requests"
 from = "fl_hub"
 to = "fl_wire"
 label = "discovers agent routes and dispatches FerroWire messages"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_lemonade_model_evidence"
+label = "uses native model-list evidence for the loopback runtime matrix"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_ollama_model_evidence"
+label = "uses native model-list evidence for the loopback runtime matrix"
 
 [[edges]]
 from = "fl_cli"
@@ -355,42 +890,482 @@ label = "connects to fl-host for status, list, capture, send, and kill CLI subco
 [[edges]]
 from = "fl_core"
 to = "ferrohost_contracts"
-label = "re-exports the Doctor contract and the launch, session and permission data types under their old names"
+label = "re-exports Doctor, TerminalLaunch, and vendor launch, session and permission types"
 
 [[edges]]
 from = "fl_wire"
 to = "ferrohost_contracts"
-label = "re-exports the CLI launch spec, launch options and startup prompt rule under the old vendor_adapter names"
+label = "adapts the native terminal capability to Wire launch and admission"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "fl_hub"
+to = "ferrohost_antigravity_connect_rpc"
+label = "uses native Antigravity model observation requests"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_antigravity_model_evidence"
+label = "decodes native Antigravity model observations"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_antigravity_route_evidence"
+label = "uses native Antigravity transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_claude_model_evidence"
+label = "uses native Claude transcript and settings model and effort evidence"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_claude_quota_evidence"
+label = "uses native Claude account quota request metadata"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_claude_route_evidence"
+label = "uses native Claude transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_claude_settings_syntax"
+label = "reads the native default permission mode from Claude settings"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_claude_transcript_evidence"
+label = "uses native Claude transcript usage, rate-limit, and permission evidence"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_codex_model_evidence"
+label = "uses native Codex session model, context, and permission observations"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_codex_route_evidence"
+label = "uses native Codex transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_codex_usage_evidence"
+label = "uses native Codex transcript usage evidence"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_grok_model_evidence"
+label = "uses native Grok session model, configuration and cache evidence"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_grok_quota_evidence"
+label = "uses native Grok account quota evidence"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_grok_route_evidence"
+label = "uses native Grok transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_muse_model_evidence"
+label = "uses native Muse session context limits"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_muse_quota_evidence"
+label = "uses native Muse account quota command and allowance evidence"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_muse_route_evidence"
+label = "uses native Muse transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_muse_transcript_evidence"
+label = "uses native Muse model and usage evidence"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_antigravity_model_evidence"
+label = "uses native Antigravity model ID normalization"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_antigravity_route_evidence"
+label = "reads native Antigravity hosted fallback route evidence"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_claude_route_evidence"
+label = "reads native Claude transcript and recorded pane evidence"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_codex_route_evidence"
+label = "reads native Codex session environment names"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_grok_route_evidence"
+label = "reads native Grok session environment names"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_muse_route_evidence"
+label = "reads native Muse session environment names"
+
+[[edges]]
+from = "fl_cli"
+to = "ferrohost_antigravity_route_evidence"
+label = "reads the native Antigravity harness marker for Auth"
+
+[[edges]]
+from = "fl_cli"
+to = "ferrohost_claude_route_evidence"
+label = "reads the native Claude harness marker for Auth"
+
+[[edges]]
+from = "fl_cli"
+to = "ferrohost_codex_route_evidence"
+label = "reads the native Codex harness marker for Auth"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_claude_terminal"
+label = "delegates Claude terminal launch and resume"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_codex_app_server_client"
+label = "delegates local Codex control operations using the selected socket and budget"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_codex_terminal"
+label = "delegates embedded Codex terminal launch"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_grok_terminal"
+label = "delegates Grok launch and screen rules"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_lemonade_terminal"
+label = "delegates Lemonade launch"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_muse_terminal"
+label = "delegates Muse launch, model validation, and hook-trust screen rules"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_ollama_terminal"
+label = "delegates Ollama launch"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
 to = "fl_core"
-label = "implements VendorHostAdapter and RuntimePort domain contracts"
+label = "composes hosted launch and catalogs with FerroLoop policy"
 
 [[edges]]
-from = "ferrohost_adapter_antigravity"
-to = "ferrohost_contracts"
-label = "implements the Catalog and Doctor contracts"
+from = "fl_vendor_adapter_compat"
+to = "ferrohost_adapter_antigravity"
+label = "composes the native catalog and Doctor"
 
 [[edges]]
-from = "ferrohost_adapter_grok"
-to = "ferrohost_contracts"
-label = "implements the Catalog and Doctor contracts"
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_antigravity"
+label = "constructs the native terminal adapter and MCP renderer"
 
 [[edges]]
-from = "ferrohost_adapter_grok"
+from = "fl_vendor_adapter_compat"
+to = "ferrohost_adapter_claude"
+label = "composes the native Claude catalog and Doctor with compiled permission choices"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_claude"
+label = "constructs the native MCP renderer"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
+to = "ferrohost_adapter_codex"
+label = "composes the native Codex catalog, app-server control, and Doctor evidence"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_codex"
+label = "constructs the native MCP renderer"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_codex_terminal"
+label = "composes native Codex terminal launch"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
+to = "ferrohost_adapter_grok"
+label = "composes the native catalog, model context lookup, and Doctor evidence"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_grok"
+label = "constructs the native terminal adapter and MCP renderer"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_lemonade"
+label = "composes native Lemonade terminal launch"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
+to = "ferrohost_adapter_local"
+label = "composes the native local model catalog"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
+to = "ferrohost_adapter_muse"
+label = "decorates the native catalog with permission choices and composes Doctor evidence"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_muse"
+label = "constructs the native terminal adapter and MCP renderer"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_ollama"
+label = "composes native Ollama terminal launch"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
 to = "ferrohost_adapter_support"
 label = "reuses bounded readers and catalog parse primitives"
 
 [[edges]]
+from = "ferrohost_adapter_antigravity"
+to = "ferrohost_contracts"
+label = "implements the Catalog, TerminalLaunch, Doctor, and MCP render contracts"
+
+[[edges]]
+from = "ferrohost_adapter_antigravity"
+to = "ferrohost_antigravity_model_evidence"
+label = "uses native Antigravity model and effort syntax"
+
+[[edges]]
+from = "ferrohost_adapter_antigravity"
+to = "ferrohost_antigravity_mcp_target"
+label = "uses the native Antigravity project MCP destination"
+
+[[edges]]
+from = "ferrohost_adapter_claude"
+to = "ferrohost_contracts"
+label = "implements the Catalog, Doctor, and MCP render contracts"
+
+[[edges]]
+from = "ferrohost_adapter_claude"
+to = "ferrohost_claude_mcp_target"
+label = "uses the native Claude project MCP destination"
+
+[[edges]]
+from = "ferrohost_adapter_claude"
+to = "ferrohost_adapter_support"
+label = "uses shared effort labels, settings readers, and ordered MCP fields"
+
+[[edges]]
+from = "ferrohost_adapter_claude"
+to = "ferrohost_claude_session_maintenance"
+label = "implements native Claude Session transcript operations"
+
+[[edges]]
+from = "ferrohost_adapter_claude"
+to = "ferrohost_claude_terminal"
+label = "shares native Claude launch argument rendering"
+
+[[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_contracts"
+label = "implements the Catalog, launch evidence, Doctor, and Mcp contracts"
+
+[[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_adapter_support"
+label = "reuses bounded readers, catalog parse primitives, and ordered MCP fields"
+
+[[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_codex_mcp_target"
+label = "reports the renderer's native vendor id and project destination"
+
+[[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_codex_model_evidence"
+label = "shares interpretation of native Codex model cache fields"
+
+[[edges]]
+from = "ferrohost_codex_app_server_client"
+to = "ferrohost_codex_app_server_protocol"
+label = "uses native Codex app-server WebSocket framing"
+
+[[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_codex_app_server_protocol"
+label = "uses native Codex app-server WebSocket framing"
+
+[[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_codex_terminal"
+label = "shares native Codex launch argument rendering"
+
+[[edges]]
+from = "ferrohost_adapter_grok"
+to = "ferrohost_contracts"
+label = "implements the Catalog, Doctor, and Mcp contracts"
+
+[[edges]]
+from = "ferrohost_adapter_grok"
+to = "ferrohost_adapter_support"
+label = "reuses bounded readers, catalog parse primitives, and ordered MCP fields"
+
+[[edges]]
+from = "ferrohost_adapter_grok"
+to = "ferrohost_grok_terminal"
+label = "re-exports the native Grok terminal adapter"
+
+[[edges]]
+from = "ferrohost_adapter_grok"
+to = "ferrohost_grok_mcp_target"
+label = "reports the renderer's native vendor id and project destination"
+
+[[edges]]
+from = "ferrohost_grok_terminal"
+to = "ferrohost_contracts"
+label = "implements the TerminalLaunch and Screen contracts"
+
+[[edges]]
+from = "ferrohost_adapter_local"
+to = "ferrohost_contracts"
+label = "implements the Catalog contract"
+
+[[edges]]
+from = "ferrohost_adapter_local"
+to = "ferrohost_adapter_support"
+label = "reuses catalog parse primitives"
+
+[[edges]]
+from = "ferrohost_adapter_local"
+to = "ferrohost_adapter_lemonade"
+label = "reads Lemonade endpoint settings and parses model lists"
+
+[[edges]]
+from = "ferrohost_adapter_lemonade"
+to = "ferrohost_lemonade_model_evidence"
+label = "selects native model-list rows and IDs for the installed catalog"
+
+[[edges]]
+from = "ferrohost_adapter_lemonade"
+to = "ferrohost_lemonade_terminal"
+label = "shares model validation and re-exports native Lemonade launch"
+
+[[edges]]
+from = "ferrohost_lemonade_terminal"
+to = "ferrohost_contracts"
+label = "implements the TerminalLaunch contract"
+
+[[edges]]
+from = "ferrohost_adapter_lemonade"
+to = "ferrohost_contracts"
+label = "reads catalog context settings"
+
+[[edges]]
+from = "ferrohost_adapter_lemonade"
+to = "ferrohost_adapter_support"
+label = "reuses endpoint and model-list parsing primitives"
+
+[[edges]]
+from = "ferrohost_adapter_local"
+to = "ferrohost_adapter_ollama"
+label = "reads Ollama endpoint settings and parses model lists"
+
+[[edges]]
+from = "ferrohost_adapter_ollama"
+to = "ferrohost_ollama_model_evidence"
+label = "selects native model-list rows and IDs for the installed catalog"
+
+[[edges]]
+from = "ferrohost_adapter_ollama"
+to = "ferrohost_ollama_terminal"
+label = "shares model validation and re-exports native Ollama launch"
+
+[[edges]]
+from = "ferrohost_ollama_terminal"
+to = "ferrohost_contracts"
+label = "implements the TerminalLaunch contract"
+
+[[edges]]
+from = "ferrohost_adapter_ollama"
+to = "ferrohost_contracts"
+label = "reads catalog context settings"
+
+[[edges]]
+from = "ferrohost_adapter_ollama"
+to = "ferrohost_adapter_support"
+label = "reuses endpoint and model-list parsing primitives"
+
+[[edges]]
+from = "ferrohost_claude_session_maintenance"
+to = "ferrohost_claude_terminal"
+label = "validates Claude session IDs and project transcript paths"
+
+[[edges]]
+from = "ferrohost_claude_session_maintenance"
+to = "ferrohost_contracts"
+label = "uses shared transcript context and typed errors"
+
+[[edges]]
+from = "ferrohost_claude_terminal"
+to = "ferrohost_contracts"
+label = "implements the TerminalLaunch contract"
+
+[[edges]]
+from = "ferrohost_codex_terminal"
+to = "ferrohost_contracts"
+label = "implements the TerminalLaunch contract"
+
+[[edges]]
 from = "ferrohost_adapter_muse"
 to = "ferrohost_contracts"
-label = "implements the Doctor contract"
+label = "implements the Catalog, Doctor, and MCP render contracts"
+
+[[edges]]
+from = "ferrohost_adapter_muse"
+to = "ferrohost_muse_mcp_target"
+label = "uses the native Muse project MCP destination"
+
+[[edges]]
+from = "ferrohost_adapter_muse"
+to = "ferrohost_muse_model_evidence"
+label = "decodes model catalog rows written by Muse"
 
 [[edges]]
 from = "ferrohost_adapter_muse"
 to = "ferrohost_adapter_support"
-label = "reuses bounded readers for native version evidence"
+label = "reuses bounded readers for catalog and native version evidence"
+
+[[edges]]
+from = "ferrohost_adapter_muse"
+to = "ferrohost_muse_terminal"
+label = "re-exports the native terminal adapter, model IDs, and effort choices"
+
+[[edges]]
+from = "ferrohost_muse_terminal"
+to = "ferrohost_contracts"
+label = "implements the TerminalLaunch and Screen contracts"
 
 [[edges]]
 from = "ferrohost_adapter_support"
@@ -398,8 +1373,203 @@ to = "ferrohost_contracts"
 label = "uses neutral catalog and Doctor types"
 
 [[edges]]
+from = "ferrohost_adapter_support"
+to = "ferrohost_mcp_rendering"
+label = "re-exports the shared MCP field formatters"
+
+[[edges]]
+from = "ferrohost_mcp_rendering"
+to = "ferrohost_contracts"
+label = "renders the neutral MCP contract inputs and ordered fields"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "fl_vendor_adapter_compat"
+label = "exposes FerroLoop catalog, Doctor, and hosted launch defaults"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_adapter_registry"
+label = "exposes native terminal, MCP, and attempt defaults"
+
+[[edges]]
 from = "fl_cli"
 to = "fl_vendor_adapters"
-label = "composes concrete vendor host adapters into the runtime registry"
+label = "composes concrete vendor adapters into the runtime registries"
 
 
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_antigravity_permission_syntax"
+label = "delegates Antigravity native permission syntax and transport and reviewer declarations"
+
+[[edges]]
+from = "ferrohost_antigravity_permission_syntax"
+to = "ferrohost_contracts"
+label = "declares native permission support using shared contract types"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_claude_session_maintenance"
+label = "keeps public Claude transcript helpers backed by native mechanics"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_claude_terminal"
+label = "shares native Claude session identity and transcript validation"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_claude_settings_syntax"
+label = "delegates Claude native permission syntax and transport and reviewer declarations"
+
+[[edges]]
+from = "ferrohost_claude_settings_syntax"
+to = "ferrohost_contracts"
+label = "declares native permission support using shared contract types"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_codex_permission_syntax"
+label = "delegates Codex native permission syntax and transport and reviewer declarations"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_claude_terminal"
+label = "interprets Claude model context evidence for resume policy"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_codex_config_syntax"
+label = "uses native Codex configuration paths and observed approval behavior"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_codex_config_syntax"
+label = "interprets and formats native Codex project trust"
+
+[[edges]]
+from = "ferrohost_codex_permission_syntax"
+to = "ferrohost_contracts"
+label = "declares native permission support using shared contract types"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_grok_permission_syntax"
+label = "delegates Grok native permission syntax and transport and reviewer declarations"
+
+[[edges]]
+from = "ferrohost_grok_permission_syntax"
+to = "ferrohost_contracts"
+label = "declares native permission support using shared contract types"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_muse_permission_syntax"
+label = "delegates Muse native permission syntax and transport and reviewer declarations"
+
+[[edges]]
+from = "ferrohost_muse_permission_syntax"
+to = "ferrohost_contracts"
+label = "declares native permission support using shared contract types"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_antigravity_mcp_target"
+label = "describes the Antigravity project MCP target"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_antigravity_mcp_target"
+label = "uses the Antigravity MCP path, file layout, and default renderer"
+
+[[edges]]
+from = "ferrohost_antigravity_mcp_target"
+to = "ferrohost_contracts"
+label = "uses neutral types for the project target and rendered fields"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_claude_mcp_target"
+label = "describes the Claude project MCP target"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_claude_mcp_target"
+label = "uses the Claude MCP path, file layout, and default renderer"
+
+[[edges]]
+from = "ferrohost_claude_mcp_target"
+to = "ferrohost_contracts"
+label = "uses neutral types for the project target and rendered fields"
+
+[[edges]]
+from = "ferrohost_claude_mcp_target"
+to = "ferrohost_mcp_rendering"
+label = "uses the common JSON field formatter"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_codex_mcp_target"
+label = "describes the Codex project MCP target"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_codex_mcp_target"
+label = "uses the Codex MCP path, file layout, and default renderer"
+
+[[edges]]
+from = "ferrohost_codex_mcp_target"
+to = "ferrohost_contracts"
+label = "uses neutral types for the project target and rendered fields"
+
+[[edges]]
+from = "ferrohost_codex_mcp_target"
+to = "ferrohost_mcp_rendering"
+label = "uses the common TOML field formatter"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_grok_mcp_target"
+label = "describes the Grok project MCP target"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_grok_mcp_target"
+label = "uses the Grok MCP path, file layout, and default renderer"
+
+[[edges]]
+from = "ferrohost_grok_mcp_target"
+to = "ferrohost_contracts"
+label = "uses neutral types for the project target and rendered fields"
+
+[[edges]]
+from = "ferrohost_grok_mcp_target"
+to = "ferrohost_mcp_rendering"
+label = "uses the common TOML field formatter"
+
+[[edges]]
+from = "fl_core"
+to = "ferrohost_muse_mcp_target"
+label = "describes the Muse project MCP target"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_muse_mcp_target"
+label = "uses the Muse MCP path, file layout, and default renderer"
+
+[[edges]]
+from = "ferrohost_muse_mcp_target"
+to = "ferrohost_contracts"
+label = "uses neutral types for the project target and rendered fields"
+
+[[edges]]
+from = "ferrohost_muse_mcp_target"
+to = "ferrohost_mcp_rendering"
+label = "uses the common JSON field formatter"
+
+[[edges]]
+from = "fl_mcp"
+to = "ferrohost_contracts"
+label = "reads neutral project MCP target and layout types"

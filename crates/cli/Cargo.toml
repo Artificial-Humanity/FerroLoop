@@ -10,6 +10,9 @@ name = "fl"
 path = "src/main.rs"
 
 [dependencies]
+ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/route-evidence" }
+ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
+ferrohost-codex-route-evidence = { path = "../../submodules/FerroHost/adapters/codex/route-evidence" }
 fl-core = { path = "../core", features = ["counted-tokens"] }
 fl-store = { path = "../store", features = ["cli"] }
 fl-exec = { path = "../exec" }

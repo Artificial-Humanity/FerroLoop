@@ -473,6 +473,24 @@ fn a_sync_writes_the_vendor_files_then_a_second_sync_changes_nothing() {
     for rel in VENDOR_FILES {
         assert!(f.repo.join(rel).is_file(), "{rel}");
     }
+    let muse: Value =
+        serde_json::from_slice(&fs::read(f.repo.join(".muse/settings.json")).unwrap()).unwrap();
+    assert_eq!(
+        muse,
+        json!({
+            "schema_version": 1,
+            "mcp_servers": {
+                "alpha": {
+                    "command": CANARY_COMMAND,
+                    "args": [CANARY_ARG],
+                    "env": {
+                        "ALPHA_MODE": CANARY_ENV,
+                        "ALPHA_TOKEN": "${ALPHA_TOKEN}"
+                    }
+                }
+            }
+        })
+    );
     assert_eq!(only_row(&get(&f.state))["status"], "synced");
 
     let after_first = snapshot(f.tmp.path());

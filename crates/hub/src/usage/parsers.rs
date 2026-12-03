@@ -1,4 +1,7 @@
-use fl_watch::usage::{ParserState, UsageBucket, UsageVendor};
+use ferrohost_claude_transcript_evidence::{AssistantUsage, decode_assistant_usage};
+use ferrohost_codex_usage_evidence::{UsageCounters, UsageEvidence, decode_usage};
+use ferrohost_muse_transcript_evidence::{CompletedUsage, decode_completed_usage};
+use fl_watch::usage::{ParserState, TokenCounts, UsageBucket, UsageVendor};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseOutcome {
@@ -11,7 +14,10 @@ pub enum ParseOutcome {
 }
 
 fn identifier(v: Option<&serde_json::Value>) -> Option<String> {
-    let s = v?.as_str()?;
+    identifier_text(v?.as_str()?)
+}
+
+fn identifier_text(s: &str) -> Option<String> {
     (s.len() <= 256
         && !s.is_empty()
         && s.bytes()
@@ -36,6 +42,16 @@ fn counts(
         cache_write: token(v, write),
     }
 }
+
+fn codex_counts(counters: UsageCounters) -> TokenCounts {
+    TokenCounts {
+        input: counters.input,
+        output: counters.output,
+        cache_read: counters.cache_read,
+        cache_write: counters.cache_write,
+    }
+}
+
 fn difference(
     now: &fl_watch::usage::TokenCounts,
     prev: &fl_watch::usage::TokenCounts,
@@ -276,63 +292,41 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
             ParseOutcome::Observation(bucket(identifier(v.get("model")), hour, c, 0))
         }
         UsageVendor::Codex => {
-            if kind == Some("session_meta") {
-                if let Some(parent) = v
-                    .pointer("/payload/parent_thread_id")
-                    .and_then(Value::as_str)
-                {
-                    state.codex_parent_id =
-                        uuid::Uuid::parse_str(parent).ok().map(|id| id.to_string());
-                    state.codex_launch_time_ms = v
-                        .pointer("/payload/timestamp")
-                        .and_then(crate::discovery::parse_timestamp_value_ms);
-                    state.codex_fork_start_ordinal = v
-                        .pointer("/payload/subagent_history_start_ordinal")
-                        .and_then(Value::as_u64);
-                    state.codex_fork_unbounded = state.codex_fork_start_ordinal.is_none();
+            let (c, last, ordinal) = match decode_usage(&v) {
+                UsageEvidence::SessionMeta {
+                    parent_thread_id,
+                    timestamp,
+                    history_start_ordinal,
+                } => {
+                    if let Some(parent) = parent_thread_id {
+                        state.codex_parent_id =
+                            uuid::Uuid::parse_str(parent).ok().map(|id| id.to_string());
+                        state.codex_launch_time_ms =
+                            timestamp.and_then(crate::discovery::parse_timestamp_value_ms);
+                        state.codex_fork_start_ordinal = history_start_ordinal;
+                        state.codex_fork_unbounded = state.codex_fork_start_ordinal.is_none();
+                    }
+                    return ParseOutcome::Ignore;
                 }
-                return ParseOutcome::Ignore;
-            }
-            if kind == Some("turn_context") {
-                let model = identifier(v.pointer("/payload/model"));
-                if state.codex_totals.is_some() && state.model != model {
-                    state.codex_model_changed = true;
+                UsageEvidence::TurnContext { model } => {
+                    let model = model.and_then(identifier_text);
+                    if state.codex_totals.is_some() && state.model != model {
+                        state.codex_model_changed = true;
+                    }
+                    state.model = model;
+                    return ParseOutcome::Ignore;
                 }
-                state.model = model;
-                return ParseOutcome::Ignore;
-            }
-            if kind != Some("event_msg")
-                || v.pointer("/payload/type").and_then(Value::as_str) != Some("token_count")
-            {
-                return ParseOutcome::Ignore;
-            }
-            let Some(total) = v
-                .pointer("/payload/info/total_token_usage")
-                .filter(|x| x.is_object())
-            else {
-                return ParseOutcome::Ignore;
+                UsageEvidence::TokenCount {
+                    ordinal,
+                    total: Some(total),
+                    last,
+                } => (codex_counts(total), last.map(codex_counts), ordinal),
+                UsageEvidence::Other | UsageEvidence::TokenCount { total: None, .. } => {
+                    return ParseOutcome::Ignore;
+                }
             };
-            let c = counts(
-                total,
-                "input_tokens",
-                "output_tokens",
-                "cached_input_tokens",
-                "cache_write_input_tokens",
-            );
             if state.codex_fork_unbounded {
                 state.codex_fork_unbounded = false;
-                let last = v
-                    .pointer("/payload/info/last_token_usage")
-                    .filter(|value| value.is_object())
-                    .map(|value| {
-                        counts(
-                            value,
-                            "input_tokens",
-                            "output_tokens",
-                            "cached_input_tokens",
-                            "cache_write_input_tokens",
-                        )
-                    });
                 if last.as_ref() != Some(&c)
                     || [c.input, c.output, c.cache_read, c.cache_write]
                         .iter()
@@ -343,7 +337,7 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
                 }
             }
             if let Some(start) = state.codex_fork_start_ordinal {
-                match v.get("ordinal").and_then(Value::as_u64) {
+                match ordinal {
                     Some(ordinal) if ordinal < start => {
                         state.codex_totals = Some(c);
                         state.codex_fork_baseline_seen = true;
@@ -392,18 +386,6 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
                 state.codex_model_changed = false;
                 // The last-response counters prove the entire delta belongs to
                 // the new model. Otherwise a late snapshot may straddle models.
-                let last = v
-                    .pointer("/payload/info/last_token_usage")
-                    .filter(|value| value.is_object())
-                    .map(|value| {
-                        counts(
-                            value,
-                            "input_tokens",
-                            "output_tokens",
-                            "cached_input_tokens",
-                            "cache_write_input_tokens",
-                        )
-                    });
                 if last.as_ref() != Some(&delta) {
                     return ParseOutcome::IncompleteObservation(bucket(None, hour, delta, 0));
                 }
@@ -411,23 +393,19 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
             ParseOutcome::Observation(bucket(state.model.clone(), hour, delta, 0))
         }
         UsageVendor::Claude => {
-            if kind != Some("assistant") {
-                return ParseOutcome::Ignore;
-            }
-            let Some(usage) = v.pointer("/message/usage").filter(|x| x.is_object()) else {
+            let AssistantUsage::Observed(observation) = decode_assistant_usage(&v) else {
                 return ParseOutcome::Ignore;
             };
-            let Some(id) = identifier(v.pointer("/message/id")) else {
+            let Some(id) = observation.message_id.and_then(identifier_text) else {
                 return ParseOutcome::Incomplete;
             };
-            let c = counts(
-                usage,
-                "input_tokens",
-                "output_tokens",
-                "cache_read_input_tokens",
-                "cache_creation_input_tokens",
-            );
-            let model = identifier(v.pointer("/message/model"));
+            let c = TokenCounts {
+                input: observation.input,
+                output: observation.output,
+                cache_read: observation.cache_read,
+                cache_write: observation.cache_write,
+            };
+            let model = observation.model.and_then(identifier_text);
             let new = bucket(model.clone(), hour, c.clone(), 0);
             if let Some(old) = state.claude_recent.iter_mut().find(|e| e.message_id == id) {
                 let previous = bucket(old.model.clone(), old.hour_ms, old.counts.clone(), 0);
@@ -453,26 +431,21 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
             });
             ParseOutcome::Observation(new)
         }
-        UsageVendor::Muse => {
-            if v.pointer("/payload/event/kind").and_then(Value::as_str) != Some("model_completed") {
-                return ParseOutcome::Ignore;
-            }
-            let Some(usage) = v.pointer("/payload/event/usage").filter(|x| x.is_object()) else {
-                return ParseOutcome::Incomplete;
-            };
-            ParseOutcome::Observation(bucket(
-                identifier(v.pointer("/payload/event/model")),
+        UsageVendor::Muse => match decode_completed_usage(&v) {
+            CompletedUsage::OtherRow => ParseOutcome::Ignore,
+            CompletedUsage::MissingUsage => ParseOutcome::Incomplete,
+            CompletedUsage::Observed(observation) => ParseOutcome::Observation(bucket(
+                observation.model.and_then(identifier_text),
                 hour,
-                counts(
-                    usage,
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_read_tokens",
-                    "cache_write_tokens",
-                ),
+                TokenCounts {
+                    input: observation.input,
+                    output: observation.output,
+                    cache_read: observation.cache_read,
+                    cache_write: observation.cache_write,
+                },
                 0,
-            ))
-        }
+            )),
+        },
         UsageVendor::Grok => unreachable!(),
     }
 }
@@ -729,6 +702,99 @@ mod tests {
         );
     }
     #[test]
+    fn claude_usage_parity_preserves_outcomes_and_serialized_state() {
+        use serde_json::json;
+
+        let mut state = ParserState {
+            parser_revision: Some(3),
+            observed_len: Some(83),
+            claude_seen: vec![0; 16],
+            ..ParserState::default()
+        };
+        let first = br#"{"type":"assistant","timestamp":"2026-11-10T12:30:00Z","created_at":"2026-11-10T13:30:00Z","message":{"id":"msg:one/v1","model":"claude:v1","usage":{"input_tokens":0,"output_tokens":18446744073709551615,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}}"#;
+        let revision = br#"{"type":"assistant","timestamp":null,"created_at":"2026-11-10T13:30:00Z","recorded_at":"2026-11-10T12:30:00Z","message":{"id":"msg:one/v1","model":" claude:v2 ","usage":{"input_tokens":-1,"output_tokens":9,"cache_read_input_tokens":1.25,"cache_creation_input_tokens":"3","cache_write_tokens":8}}}"#;
+        let long_id =
+            json!({"type":"assistant","message":{"id":"x".repeat(257),"usage":{}}}).to_string();
+        let old = bucket(
+            Some("claude:v1".into()),
+            Some(1794312000000),
+            counts(Some(0), Some(u64::MAX), Some(2), Some(3)),
+            0,
+        );
+        let new = bucket(
+            None,
+            Some(1794315600000),
+            counts(None, Some(9), None, None),
+            0,
+        );
+        let cases: &[(&[u8], ParseOutcome)] = &[
+            (b"{", ParseOutcome::Malformed),
+            (
+                br#"{"type":"Assistant","message":{"id":"msg:one/v1","usage":{}}}"#,
+                ParseOutcome::Ignore,
+            ),
+            (br#"{"type":"assistant"}"#, ParseOutcome::Ignore),
+            (
+                br#"{"type":"assistant","message":{"usage":null}}"#,
+                ParseOutcome::Ignore,
+            ),
+            (
+                br#"{"type":"assistant","message":{"usage":[]}}"#,
+                ParseOutcome::Ignore,
+            ),
+            (
+                br#"{"type":"assistant","message":{"usage":{}}}"#,
+                ParseOutcome::Incomplete,
+            ),
+            (
+                br#"{"type":"assistant","message":{"id":1,"usage":{}}}"#,
+                ParseOutcome::Incomplete,
+            ),
+            (
+                br#"{"type":"assistant","message":{"id":" msg:one/v1 ","usage":{}}}"#,
+                ParseOutcome::Incomplete,
+            ),
+            (long_id.as_bytes(), ParseOutcome::Incomplete),
+            (first, ParseOutcome::Observation(old.clone())),
+            (
+                revision,
+                ParseOutcome::Correction {
+                    old,
+                    new: new.clone(),
+                },
+            ),
+            (revision, ParseOutcome::Ignore),
+            (
+                br#"{"type":"assistant","message":{"id":"msg:two","model":42,"usage":{}}}"#,
+                ParseOutcome::Observation(bucket(None, None, TokenCounts::default(), 0)),
+            ),
+        ];
+        let mut trace = Vec::new();
+        for (line, expected) in cases {
+            let previous = serde_json::to_string(&state).unwrap();
+            state = serde_json::from_str(&previous).unwrap();
+            let outcome = parse_line(UsageVendor::Claude, line, &mut state);
+            assert_eq!(&outcome, expected);
+            let serialized = serde_json::to_string(&state).unwrap();
+            let outcome = match outcome {
+                ParseOutcome::Malformed | ParseOutcome::Ignore | ParseOutcome::Incomplete => {
+                    assert_eq!(serialized, previous);
+                    json!(format!("{outcome:?}"))
+                }
+                ParseOutcome::Observation(bucket) => json!({"observation": bucket}),
+                ParseOutcome::Correction { old, new } => json!({"correction": [old, new]}),
+                unexpected => panic!("unexpected Claude outcome: {unexpected:?}"),
+            };
+            trace.push(json!([outcome, serialized]));
+        }
+        assert_eq!(state.claude_recent.len(), 2);
+        assert_eq!(state.claude_recent[0].message_id, "msg:one/v1");
+        assert_eq!(state.claude_recent[0].counts, new.counts);
+        assert_eq!(state.claude_recent[1].message_id, "msg:two");
+        println!("CLAUDE_USAGE_PARITY {}", json!(trace));
+    }
+
+    #[test]
     fn muse_model_completed_uses_its_own_usage_shape() {
         let mut s = ParserState::default();
         let a=br#"{"timestamp":"2026-11-10T12:30:00Z","payload":{"event":{"kind":"model_completed","model":"muse-model","usage":{"input_tokens":11,"output_tokens":4}}}}"#;
@@ -736,6 +802,71 @@ mod tests {
         assert_eq!(b.counts, counts(Some(11), Some(4), None, None));
         assert_eq!(b.model.as_deref(), Some("muse-model"));
     }
+    #[test]
+    fn muse_usage_parity_preserves_order_and_serialized_state() {
+        use serde_json::json;
+
+        let mut state = ParserState {
+            parser_revision: Some(3),
+            observed_len: Some(83),
+            model: Some("saved-state".into()),
+            ..ParserState::default()
+        };
+        let persisted = serde_json::to_string(&state).unwrap();
+        let valid = br#"{"timestamp":null,"recorded_at":1794313800000000,"payload":{"event":{"kind":"model_completed","model":"model:v1","usage":{"input_tokens":0,"output_tokens":18446744073709551615,"cache_read_tokens":5,"cache_write_tokens":8}}}}"#;
+        let invalid_values = br#"{"payload":{"event":{"kind":"model_completed","model":" padded ","usage":{"input_tokens":-1,"output_tokens":1.25,"cache_read_tokens":"5","cache_write_tokens":null}}}}"#;
+        let long_model = json!({"payload":{"event":{"kind":"model_completed","model":"x".repeat(257),"usage":{}}}}).to_string();
+        let cases: &[(&[u8], ParseOutcome)] = &[
+            (b"{", ParseOutcome::Malformed),
+            (
+                br#"{"payload":{"event":{"kind":"MODEL_COMPLETED","usage":{}}}}"#,
+                ParseOutcome::Ignore,
+            ),
+            (
+                br#"{"payload":{"event":{"kind":"model_completed"}}}"#,
+                ParseOutcome::Incomplete,
+            ),
+            (
+                br#"{"payload":{"event":{"kind":"model_completed","usage":[]}}}"#,
+                ParseOutcome::Incomplete,
+            ),
+            (
+                valid,
+                ParseOutcome::Observation(bucket(
+                    Some("model:v1".into()),
+                    Some(1794312000000),
+                    counts(Some(0), Some(u64::MAX), Some(5), Some(8)),
+                    0,
+                )),
+            ),
+            (
+                invalid_values,
+                ParseOutcome::Observation(bucket(None, None, TokenCounts::default(), 0)),
+            ),
+            (
+                long_model.as_bytes(),
+                ParseOutcome::Observation(bucket(None, None, TokenCounts::default(), 0)),
+            ),
+        ];
+        let mut outputs = Vec::new();
+        for (index, (line, expected)) in cases.iter().enumerate() {
+            if index == 4 {
+                state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+            }
+            let outcome = parse_line(UsageVendor::Muse, line, &mut state);
+            assert_eq!(&outcome, expected);
+            outputs.push(match outcome {
+                ParseOutcome::Malformed => json!("malformed"),
+                ParseOutcome::Ignore => json!("ignore"),
+                ParseOutcome::Incomplete => json!("incomplete"),
+                ParseOutcome::Observation(bucket) => json!(bucket),
+                unexpected => panic!("unexpected Muse outcome: {unexpected:?}"),
+            });
+        }
+        assert_eq!(serde_json::to_string(&state).unwrap(), persisted);
+        println!("MUSE_USAGE_PARITY {}", json!([outputs, state]));
+    }
+
     #[test]
     fn grok_does_not_invent_counts() {
         assert_eq!(

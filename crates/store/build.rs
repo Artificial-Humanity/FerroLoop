@@ -9,5 +9,22 @@ fn main() {
     // flag and are what cargo reruns the script for (with `HEAD`). Cargo rebuilds the package
     // and its dependants whenever the script reruns, so the list is exactly the closure, no
     // wider; `crates/core/tests/build_stamp.rs` checks it against the `Cargo.toml` files.
-    stamp::emit(&[".", "../../submodules/FerroHost/contracts", "../core"]);
+    stamp::emit(&[
+        ".",
+        "../../submodules/FerroHost/adapters/antigravity/permission-syntax",
+        "../../submodules/FerroHost/adapters/claude/settings-syntax",
+        "../../submodules/FerroHost/adapters/claude/terminal",
+        "../../submodules/FerroHost/adapters/claude/session-maintenance",
+        "../../submodules/FerroHost/adapters/codex/permission-syntax",
+        "../../submodules/FerroHost/adapters/grok/permission-syntax",
+        "../../submodules/FerroHost/adapters/muse/permission-syntax",
+        "../../submodules/FerroHost/adapters/antigravity/mcp-target",
+        "../../submodules/FerroHost/adapters/claude/mcp-target",
+        "../../submodules/FerroHost/adapters/codex/mcp-target",
+        "../../submodules/FerroHost/adapters/grok/mcp-target",
+        "../../submodules/FerroHost/adapters/muse/mcp-target",
+        "../../submodules/FerroHost/adapters/mcp-rendering",
+        "../../submodules/FerroHost/contracts",
+        "../core",
+    ]);
 }

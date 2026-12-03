@@ -1,19 +1,24 @@
-//! Grok Build (spec §1 and §2, "Grok"): Claude-shaped `--permission-mode`, `--allow` and
-//! `--deny` rules (the Claude rule compiler is reused), `--disable-web-search`,
-//! `--sandbox <PROFILE>` and `--add-dir`.
+//! Compile the policy choices for Grok Build. The native renderer supplies the launch syntax.
 
-use super::claude::{compile_rules, mode};
+use super::claude::compile_rules;
 use super::{Cx, Entries, exact_root};
 use crate::permissions::facts::Surface;
 use crate::permissions::plan::{CompileRefusal, Origin, ReceiptClass, ReceiptSubject};
 use crate::permissions::policy::{Capability, Effect, Pattern, Posture, SandboxChoice};
+use ferrohost_grok_permission_syntax::{
+    DISABLE_WEB_SEARCH, PermissionMode, add_dir_args, rule_args, sandbox_args,
+};
 
 pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     let posture = cx.policy.posture;
-    let args = vec![
-        "--permission-mode".to_owned(),
-        mode(posture, "default").to_owned(),
-    ];
+    let mode = match posture {
+        Posture::Ask => PermissionMode::Default,
+        Posture::AcceptEdits => PermissionMode::AcceptEdits,
+        Posture::Auto => PermissionMode::Auto,
+        Posture::Plan => PermissionMode::Plan,
+        Posture::Bypass => PermissionMode::BypassPermissions,
+    };
+    let args = Vec::from(mode.args());
     cx.args.extend(args.iter().cloned());
     let posture_requested = if posture == Posture::Auto {
         format!("posture Auto (auto_approval={})", cx.auto_approval.as_str())
@@ -32,7 +37,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     );
     match (cx.policy.sandbox, cx.facts.sandbox_profile.clone()) {
         (SandboxChoice::VendorDefault, Some(p)) => {
-            let a = vec!["--sandbox".to_owned(), p];
+            let a = Vec::from(sandbox_args(p));
             cx.args.extend(a.iter().cloned());
             cx.push(
                 ReceiptSubject::Sandbox,
@@ -72,33 +77,27 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     let mut e = Entries::default();
     compile_rules(cx, &mut e, true)?;
     e.sort_dedup();
-    for d in &e.deny {
-        cx.args.extend(["--deny".to_owned(), d.clone()]);
-    }
-    for a in &e.allow {
-        cx.args.extend(["--allow".to_owned(), a.clone()]);
-    }
+    cx.args.extend(rule_args(e.deny, e.allow));
     // Pattern-less network deny: the hard switch, besides the WebFetch/WebSearch rules.
     let net_off = cx
         .rules(Capability::NetworkWeb)
         .iter()
         .any(|r| r.effect == Effect::Deny && r.pattern.is_none());
     if net_off && posture != Posture::Bypass {
-        cx.args.push("--disable-web-search".to_owned());
+        cx.args.push(DISABLE_WEB_SEARCH.to_owned());
         cx.push(
             ReceiptSubject::Capability(Capability::NetworkWeb),
             Origin::Rule,
             Some(Effect::Deny),
             "deny network_web (web search hard off)".to_owned(),
-            vec!["--disable-web-search".to_owned()],
+            vec![DISABLE_WEB_SEARCH.to_owned()],
             ReceiptClass::Exact,
             Surface::NetworkRule,
             "hard off for the search tool; fetches are denied by the rules above",
         );
     }
-    // --add-dir grants read and write, so it is emitted only for a root both allowed and
-    // nothing restricts external access.
-    // A launch root grants read and write, so it also yields to any withdrawn ask group.
+    // A launch root grants read and write. Both must be allowed, with no external
+    // restrictions or withdrawn ask group.
     let ext_free = [Capability::FsReadExternal, Capability::FsWriteExternal]
         .iter()
         .all(|c| {
@@ -123,13 +122,15 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
         both.sort();
         both.dedup();
         for r in both {
-            cx.args.extend(["--add-dir".to_owned(), r.clone()]);
+            let requested = format!("allow fs_read_external+fs_write_external root {r}");
+            let args = Vec::from(add_dir_args(r));
+            cx.args.extend(args.iter().cloned());
             cx.push(
                 ReceiptSubject::Capability(Capability::FsWriteExternal),
                 Origin::Rule,
                 Some(Effect::Allow),
-                format!("allow fs_read_external+fs_write_external root {r}"),
-                vec!["--add-dir".to_owned(), r],
+                requested,
+                args,
                 ReceiptClass::Exact,
                 Surface::FsRule,
                 "a launch root grants read and write together; emitted only where both are allowed",

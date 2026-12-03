@@ -6,6 +6,13 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+ferrohost-codex-config-syntax = { path = "../../submodules/FerroHost/adapters/codex/config-syntax" }
+ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
+ferrohost-antigravity-mcp-target = { path = "../../submodules/FerroHost/adapters/antigravity/mcp-target" }
+ferrohost-claude-mcp-target = { path = "../../submodules/FerroHost/adapters/claude/mcp-target" }
+ferrohost-codex-mcp-target = { path = "../../submodules/FerroHost/adapters/codex/mcp-target" }
+ferrohost-grok-mcp-target = { path = "../../submodules/FerroHost/adapters/grok/mcp-target" }
+ferrohost-muse-mcp-target = { path = "../../submodules/FerroHost/adapters/muse/mcp-target" }
 thiserror.workspace = true
 serde.workspace = true
 # `raw_value` keeps a foreign entry in a vendor's JSON file byte for byte.

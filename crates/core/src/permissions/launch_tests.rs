@@ -7,6 +7,7 @@ use crate::permissions::{
     NativeFile, NativeFormat, Pattern, PermissionPolicy, Posture, Preset, PresetPolicy, ProvenFact,
     SandboxChoice, Transport, UnenforcedDefaults, Vendor, VendorFacts, compile, compile_posture,
 };
+use serde_json::Value;
 
 const POSTURES: [Posture; 5] = [
     Posture::Ask,
@@ -396,12 +397,47 @@ fn merge_claude_settings_keeps_one_argument_and_refuses_a_conflict() {
     assert_eq!(bare, ["--permission-mode", "auto", "--settings", hosted]);
 
     let mut conflict = args.clone();
-    assert!(matches!(
-        merge_claude_settings(&mut conflict, r#"{"env":{"DISABLE_AUTOUPDATER":"0"}}"#),
-        Err(CompileRefusal::InternalInvariant(m)) if m.contains("`env.DISABLE_AUTOUPDATER`")
-    ));
+    let error =
+        merge_claude_settings(&mut conflict, r#"{"env":{"DISABLE_AUTOUPDATER":"0"}}"#).unwrap_err();
+    assert_eq!(
+        error,
+        CompileRefusal::InternalInvariant(
+            "two settings disagree on `env.DISABLE_AUTOUPDATER`".into()
+        )
+    );
     let mut path = vec!["--settings".to_owned(), "/team/settings.json".to_owned()];
     assert!(merge_claude_settings(&mut path, hosted).is_err());
+}
+
+#[test]
+fn merge_claude_settings_retains_progressive_argument_removal_on_refusal() {
+    let mut args = [
+        "--before",
+        "--settings={}",
+        "--middle",
+        "--settings",
+        "[]",
+        "--after",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let error = merge_claude_settings(&mut args, "{}").unwrap_err();
+    assert_eq!(
+        error,
+        CompileRefusal::InternalInvariant(
+            "an existing `--settings` argument is not inline JSON settings: not a JSON object"
+                .into()
+        )
+    );
+    assert_eq!(args, ["--before", "--middle", "--after"]);
+
+    args.extend(["--settings={}".into(), "--settings".into()]);
+    let error = merge_claude_settings(&mut args, "{}").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "internal safety audit failed: `--settings` without a value"
+    );
+    assert_eq!(args, ["--before", "--middle", "--after", "--settings"]);
 }
 
 /// A Claude policy launch carries its rules as a launch argument, so a rule edit needs a new

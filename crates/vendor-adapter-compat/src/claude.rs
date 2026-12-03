@@ -11,29 +11,25 @@
 //! - Exact-session `.jsonl` transcript lookup and tail repair, and session-scoped `archive`
 //!   teardown strictly by `vendor_session_id`.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use fl_core::vendor_adapter::{
-    Adapter, AdapterDescriptor, AttachOrResumeRequest, Catalog, ColourToken, ConfigEffectiveScope,
-    Launch, ModelOption, Provenance, Session, TeardownOutcome, TeardownTarget, VendorAdapterError,
-    VendorCatalog, VendorConfigSpec, VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
-    estimate_claude_post_compaction_context, find_claude_active_session_transcript_path,
-    find_claude_session_transcript_path, repair_claude_session_transcript_tail,
-    validate_claude_session_id,
+use ferrohost_adapter_claude::{
+    CLAUDE_BINARY, CLAUDE_BINARY_ENV_VAR, ClaudeCatalogAdapter, ClaudeSessionAdapter,
+    ClaudeVersionAdapter, prepare_hosted_launch, prepare_hosted_resume,
+    resolve_hosted_binary_from_env, validate_hosted_config,
 };
-use serde_json::Value;
-
+pub use ferrohost_adapter_claude::{
+    CLAUDE_SUPPORTED_EFFORTS, display_name_for_persona, is_plain_model_id, normalize_plain_model,
+    plain_thinking_level, safe_positional_prompt, split_window_tag,
+};
+use fl_core::vendor_adapter::{
+    Adapter, AdapterDescriptor, AttachOrResumeRequest, Catalog, ConfigEffectiveScope, Launch,
+    Provenance, Session, TeardownOutcome, TeardownTarget, VendorAdapterError, VendorCatalog,
+    VendorConfigSpec, VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
+};
 use fl_core::{VendorDoctorContext, VendorUpdateStatus};
 
-use crate::doctor::{
-    FinalLink, MANAGED_SETTINGS_D, MANAGED_SETTINGS_JSON, SETTINGS_JSON, read_settings,
-};
-
 pub use fl_core::PostCompactionContext as ClaudePostCompactionContext;
-
-/// Supported effort levels accepted by `claude --effort <level>`.
-pub const CLAUDE_SUPPORTED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Concrete [`VendorHostAdapter`] for Anthropic Claude Code (`claude`).
 #[derive(Debug, Clone, Default)]
@@ -47,26 +43,7 @@ impl ClaudeHostAdapter {
     /// Resolve the `claude` binary path using `FL_WIRE_CLAUDE_BIN`, `<home>/.local/bin/claude`,
     /// or `"claude"`.
     pub fn resolve_binary(&self, home_dir: Option<&Path>) -> String {
-        if let Some(var) = self.binary_env_var()
-            && let Ok(val) = std::env::var(var)
-        {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-        let default_bin = self.default_binary();
-        let resolved_home = home_dir
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-        if let Some(h) = resolved_home {
-            let candidate = h.join(".local").join("bin").join(default_bin);
-            if candidate.is_file() {
-                return candidate.to_string_lossy().into_owned();
-            }
-        }
-        default_bin.to_string()
+        resolve_hosted_binary_from_env(home_dir)
     }
 
     /// Locate the exact `<session-uuid>.jsonl` transcript file under `<home_dir>/.claude/projects/`
@@ -78,7 +55,7 @@ impl ClaudeHostAdapter {
         home_dir: &Path,
         vendor_session_id: &str,
     ) -> Result<Option<PathBuf>, VendorAdapterError> {
-        find_claude_session_transcript_path(home_dir, vendor_session_id, true)
+        ClaudeSessionAdapter.find_session_transcript_path(home_dir, vendor_session_id)
     }
 
     /// Locate the active `<session-uuid>.jsonl` transcript file strictly under
@@ -89,7 +66,7 @@ impl ClaudeHostAdapter {
         home_dir: &Path,
         vendor_session_id: &str,
     ) -> Result<Option<PathBuf>, VendorAdapterError> {
-        find_claude_active_session_transcript_path(home_dir, vendor_session_id)
+        ClaudeSessionAdapter.find_active_session_transcript_path(home_dir, vendor_session_id)
     }
 
     /// Inspect only the final non-empty line of `<session-uuid>.jsonl` and truncate any torn
@@ -101,7 +78,7 @@ impl ClaudeHostAdapter {
         &self,
         transcript_path: &Path,
     ) -> Result<usize, VendorAdapterError> {
-        repair_claude_session_transcript_tail(transcript_path)
+        ClaudeSessionAdapter.repair_session_transcript_tail(transcript_path)
     }
 
     /// Estimate post-compaction active context tokens, conversational byte volume, latest real
@@ -110,253 +87,49 @@ impl ClaudeHostAdapter {
         &self,
         transcript_path: &Path,
     ) -> Result<ClaudePostCompactionContext, VendorAdapterError> {
-        estimate_claude_post_compaction_context(transcript_path)
+        ClaudeSessionAdapter.estimate_post_compaction_context(transcript_path)
     }
 }
 
-/// Split a trailing context-window tag (`[1m]`, `[200k]`: one to four ASCII digits followed by
-/// lowercase `k` or `m`) off a model ID.
-pub fn split_window_tag(id: &str) -> Option<(&str, &str)> {
-    let open = id.rfind('[')?;
-    let (base, tag) = id.split_at(open);
-    let inner = tag.strip_prefix('[')?.strip_suffix(']')?;
-    let bytes = inner.as_bytes();
-    let (&unit, digits) = bytes.split_last()?;
-    let valid = matches!(unit, b'k' | b'm')
-        && (1..=4).contains(&digits.len())
-        && digits.iter().all(u8::is_ascii_digit);
-    valid.then_some((base, tag))
-}
-
-/// `true` for `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
-pub fn is_plain_model_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// Normalize a requested Claude model ID, allowing plain model IDs with an optional trailing
-/// `[1m]` or `[200k]` context-window tag (for example `opus[1m]`, `claude-sonnet-4-5[200k]`).
-pub fn normalize_plain_model(requested: Option<&str>) -> Option<String> {
-    let id = requested?.trim();
-    if id.is_empty() {
-        return None;
-    }
-    let base = split_window_tag(id).map_or(id, |(base, _)| base);
-    is_plain_model_id(base).then(|| id.to_string())
-}
-
-/// Normalize a requested thinking-effort token when it is a safe plain token (`<= 32` chars).
-pub fn plain_thinking_level(level: Option<&str>) -> Option<String> {
-    let trimmed = level?.trim();
-    if trimmed.is_empty() || trimmed.len() > 32 || !is_plain_model_id(trimmed) {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if CLAUDE_SUPPORTED_EFFORTS.contains(&lower.as_str()) {
-        Some(lower)
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// Format a positional prompt argument so leading-dash prompts cannot be parsed as CLI flags.
-pub fn safe_positional_prompt(prompt: &str) -> String {
-    if prompt.starts_with('-') {
-        format!("Prompt: {prompt}")
-    } else {
-        prompt.to_string()
-    }
-}
-
-fn validate_required_session_id<'a>(
-    raw: &'a str,
-    operation: &str,
-) -> Result<&'a str, VendorAdapterError> {
-    validate_claude_session_id(raw, operation)
-}
-
-/// Convert a persona identifier (`"ferris"`, `"kayla"`) into a capitalized display name
-/// (`"Ferris"`, `"Kayla"`) for `claude --name <DisplayName>`.
-pub fn display_name_for_persona(persona: &str) -> Option<String> {
-    let trimmed = persona.trim();
-    if trimmed.is_empty() || !is_plain_model_id(trimmed) {
-        return None;
-    }
-    let mut chars = trimmed.chars();
-    let first = chars.next()?;
-    let mut out = String::with_capacity(trimmed.len());
-    out.push(first.to_ascii_uppercase());
-    out.push_str(chars.as_str());
-    Some(out)
-}
-
-fn build_claude_launch_env(persona: &str, home_dir: Option<&Path>) -> Vec<(String, String)> {
-    let mut env = Vec::new();
-    let trimmed_persona = persona.trim();
-    if !trimmed_persona.is_empty() {
-        env.push(("AGENT_PERSONA".to_string(), trimmed_persona.to_string()));
-    }
-    let resolved_home = home_dir
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-    if let Some(h) = resolved_home {
-        let local_bin = h.join(".local").join("bin");
-        let current = std::env::var("PATH").unwrap_or_default();
-        let path_val = if std::env::split_paths(&current).any(|entry| entry == local_bin) {
-            current
-        } else if current.is_empty() {
-            format!("{}:/usr/local/bin:/usr/bin:/bin", local_bin.display())
-        } else {
-            format!("{}:{current}", local_bin.display())
-        };
-        env.push(("PATH".to_string(), path_val));
-    }
-    env
+pub(crate) fn version_adapter() -> ClaudeVersionAdapter {
+    ClaudeVersionAdapter::new(|args, payload| {
+        fl_core::permissions::merge_claude_settings(args, payload).map_err(|err| err.to_string())
+    })
 }
 
 impl fl_core::VendorVersionAdapter for ClaudeHostAdapter {
     fn vendor_id(&self) -> &'static str {
-        "claude"
+        fl_core::VendorVersionAdapter::vendor_id(&version_adapter())
     }
 
     fn auto_update_disable_env(&self) -> Option<(&'static str, &'static str)> {
-        Some(CLAUDE_AUTO_UPDATE_DISABLED)
+        fl_core::VendorVersionAdapter::auto_update_disable_env(&version_adapter())
     }
 
-    /// Keeps the environment switch and also passes it with `--settings`, which outranks the
-    /// project, local and user settings files. A settings file `env` value replaces the same
-    /// variable from the launching environment, so the switch alone can be undone by any of
-    /// those files. Only managed settings outrank `--settings`.
-    ///
-    /// When argv already has an inline JSON `--settings` before any `--` (a launch permission's
-    /// rules), the hosted settings are merged into it ([`merge_hosted_settings`]), so the argv
-    /// still holds exactly one. A `--settings` that names a file is left alone and no second
-    /// one is added, because Claude does not document how two such flags combine; that launch
-    /// relies on the environment switch only, as does one whose settings disagree with the
-    /// hosted ones (a launch the Hub refuses before it is built). The policy is idempotent.
     fn apply_cli_update_policy(&self, argv: &mut Vec<String>, env: &mut Vec<(String, String)>) {
-        let (name, value) = CLAUDE_AUTO_UPDATE_DISABLED;
-        env.retain(|(key, _)| key != name);
-        env.push((name.into(), value.into()));
-        if argv.is_empty() {
-            return;
-        }
-        let end = argv
-            .iter()
-            .skip(1)
-            .position(|arg| arg == "--")
-            .map_or(argv.len(), |at| at + 1);
-        let has_settings = argv[1..end]
-            .iter()
-            .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
-        if !has_settings {
-            argv.splice(1..1, ["--settings".into(), CLAUDE_HOSTED_SETTINGS.into()]);
-            return;
-        }
-        let mut options = argv[1..end].to_vec();
-        if let Ok(true) = merge_hosted_settings(&mut options) {
-            argv.splice(1..end, options);
-        }
+        fl_core::VendorVersionAdapter::apply_cli_update_policy(&version_adapter(), argv, env);
     }
 
-    /// Refuses a command whose inline `--settings` disagrees with the hosted settings
-    /// ([`merge_hosted_settings`]): the update policy would otherwise leave it without them.
     fn check_cli_update_policy(&self, argv: &[String]) -> Result<(), String> {
-        let Some(options) = argv.get(1..) else {
-            return Ok(());
-        };
-        let end = options
-            .iter()
-            .position(|arg| arg == "--")
-            .unwrap_or(options.len());
-        merge_hosted_settings(&mut options[..end].to_vec()).map(|_| ())
+        fl_core::VendorVersionAdapter::check_cli_update_policy(&version_adapter(), argv)
     }
 
-    /// Each control follows Claude's documented settings precedence, highest first: the
-    /// file-based managed settings (`managed-settings.json`, then the `managed-settings.d`
-    /// drop-ins in name order), the `env` block of the user `settings.json` (in
-    /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`), then the process environment. The first
-    /// source that sets a control decides it. A source above that cannot be read or fails
-    /// validation leaves the control unknown. Either control disabling updates disables them.
-    ///
-    /// Project and local settings files are not read, because they depend on the working
-    /// directory. Remote server-managed settings from claude.ai cannot be observed passively,
-    /// and the MDM or OS policy (macOS configuration profile, Windows registry) is not read.
     fn configured_cli_updates(&self, context: &VendorDoctorContext<'_>) -> VendorUpdateStatus {
-        let managed = managed_settings_env(&context.system_dir(CLAUDE_MANAGED_DIR));
-        let user = match context.config_home("CLAUDE_CONFIG_DIR", ".claude") {
-            Some(dir) => read_settings(
-                &dir.join("settings.json"),
-                &SETTINGS_JSON,
-                FinalLink::Refuse,
-                ClaudeSettingsEnv::parse,
-            ),
-            None => Err("config directory unavailable"),
-        };
-        claude_update_status(
-            CLAUDE_UPDATE_CONTROLS
-                .into_iter()
-                .enumerate()
-                .map(|(index, key)| {
-                    [&managed, &user]
-                        .into_iter()
-                        .find_map(|source| match source {
-                            Err(reason) => Some(Err(*reason)),
-                            Ok(env) => env.0[index]
-                                .as_deref()
-                                .map(|value| claude_update_switch(Some(value))),
-                        })
-                        .unwrap_or_else(|| {
-                            context
-                                .var(key)
-                                .map_or(Ok(None), |value| claude_update_switch(value.to_str()))
-                        })
-                }),
-        )
+        fl_core::VendorVersionAdapter::configured_cli_updates(&version_adapter(), context)
     }
 
-    /// Hosted launches carry [`CLAUDE_HOSTED_SETTINGS`] with `--settings`, so only the
-    /// file-based managed settings can override it. Updates stay disabled unless a managed
-    /// file sets `DISABLE_AUTOUPDATER` to a value that keeps them. A managed file that cannot
-    /// be read or fails validation is unknown. Remote server-managed settings from claude.ai
-    /// and the MDM or OS policy (macOS configuration profile, Windows registry) also outrank
-    /// `--settings`, but Doctor does not read them.
     fn hosted_cli_updates(&self, context: &VendorDoctorContext<'_>) -> VendorUpdateStatus {
-        let managed = managed_settings_env(&context.system_dir(CLAUDE_MANAGED_DIR));
-        let hosted = ClaudeSettingsEnv::parse(CLAUDE_HOSTED_SETTINGS).unwrap_or_default();
-        claude_update_status((0..CLAUDE_UPDATE_CONTROLS.len()).map(|index| {
-            let managed = managed.as_ref().map_err(|reason| *reason)?;
-            managed.0[index]
-                .as_deref()
-                .or(hosted.0[index].as_deref())
-                .map_or(Ok(None), |value| claude_update_switch(Some(value)))
-        }))
+        fl_core::VendorVersionAdapter::hosted_cli_updates(&version_adapter(), context)
     }
 
     fn version_from_executable(&self, executable: &Path) -> Option<String> {
-        if !executable.is_absolute()
-            || !executable
-                .parent()?
-                .ends_with(".local/share/claude/versions")
-        {
-            return None;
-        }
-        let version = executable.file_name()?.to_str()?;
-        let version = version.strip_suffix(".exe").unwrap_or(version);
-        crate::valid_release_version(version).map(str::to_owned)
+        fl_core::VendorVersionAdapter::version_from_executable(&version_adapter(), executable)
     }
 }
 
-const CLAUDE_AUTO_UPDATE_DISABLED: (&str, &str) = ("DISABLE_AUTOUPDATER", "1");
-
-/// The inline `--settings` document for hosted commands: [`CLAUDE_AUTO_UPDATE_DISABLED`] in
-/// an `env` block.
-pub const CLAUDE_HOSTED_SETTINGS: &str = r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#;
+pub use ferrohost_adapter_claude::CLAUDE_HOSTED_SETTINGS;
+#[cfg(test)]
+pub(crate) use ferrohost_adapter_claude::CLAUDE_MANAGED_DIR;
 
 /// Merges [`CLAUDE_HOSTED_SETTINGS`] into the inline JSON `--settings` of `options` (Claude
 /// arguments without the executable and without anything after `--`), with the launch
@@ -365,239 +138,40 @@ pub const CLAUDE_HOSTED_SETTINGS: &str = r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"
 /// that is not an inline JSON object (a settings file). `Err`: a value of the existing settings
 /// disagrees with the hosted ones; it is refused, never overwritten.
 pub fn merge_hosted_settings(options: &mut Vec<String>) -> Result<bool, String> {
-    let mut values = Vec::new();
-    let mut i = 0;
-    while i < options.len() {
-        if options[i] == "--settings" {
-            values.push(options.get(i + 1).map(String::as_str));
-            i += 2;
-        } else {
-            if let Some(value) = options[i].strip_prefix("--settings=") {
-                values.push(Some(value));
-            }
-            i += 1;
-        }
-    }
-    let inline = |value: &Option<&str>| {
-        value.is_some_and(|v| serde_json::from_str::<serde_json::Map<_, _>>(v).is_ok())
-    };
-    if values.is_empty() || !values.iter().all(inline) {
-        return Ok(false);
-    }
-    fl_core::permissions::merge_claude_settings(options, CLAUDE_HOSTED_SETTINGS)
-        .map(|()| true)
-        .map_err(|e| format!("the launch settings disagree with the hosted settings: {e}"))
-}
-
-/// Claude's documented system directory for file-based managed settings on this platform.
-#[cfg(target_os = "macos")]
-pub(crate) const CLAUDE_MANAGED_DIR: &str = "/Library/Application Support/ClaudeCode";
-#[cfg(windows)]
-pub(crate) const CLAUDE_MANAGED_DIR: &str = r"C:\Program Files\ClaudeCode";
-#[cfg(not(any(target_os = "macos", windows)))]
-pub(crate) const CLAUDE_MANAGED_DIR: &str = "/etc/claude-code";
-
-/// More `managed-settings.d` drop-ins than this leave the managed settings unknown.
-const MAX_MANAGED_DROP_INS: usize = 64;
-
-/// More `managed-settings.d` entries of any kind than this leave the managed settings
-/// unknown, so a directory full of other files is not walked without limit.
-const MAX_MANAGED_DIR_ENTRIES: usize = 256;
-
-/// Either control disabling updates disables them. Otherwise an unknown control, in
-/// control order, gives its reason.
-fn claude_update_status(
-    controls: impl IntoIterator<Item = Result<Option<bool>, &'static str>>,
-) -> VendorUpdateStatus {
-    let mut unknown = None;
-    for control in controls {
-        match control {
-            Ok(Some(true)) => return VendorUpdateStatus::Disabled,
-            Ok(_) => {}
-            Err(reason) => unknown = unknown.or(Some(reason)),
-        }
-    }
-    unknown.map_or(VendorUpdateStatus::Enabled, VendorUpdateStatus::Unknown)
-}
-
-/// The update controls set by the file-based managed settings in `dir`: `managed-settings.json`
-/// first, then each `*.json` drop-in in `managed-settings.d` (hidden files skipped) in name
-/// order, a later file replacing an earlier value. A missing file or directory sets nothing.
-/// Like Claude, a symlinked managed file is followed, and a link whose target is missing is a
-/// missing file. The target must still be a regular file.
-fn managed_settings_env(dir: &Path) -> Result<ClaudeSettingsEnv, &'static str> {
-    let mut merged = read_settings(
-        &dir.join("managed-settings.json"),
-        &MANAGED_SETTINGS_JSON,
-        FinalLink::Follow,
-        parse_managed_settings,
-    )?;
-    let drop_ins = dir.join("managed-settings.d");
-    let entries = match fs::read_dir(&drop_ins) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(merged),
-        Err(_) => return Err(MANAGED_SETTINGS_D.unreadable),
-    };
-    let mut names = Vec::new();
-    for (visited, entry) in entries.enumerate() {
-        if visited == MAX_MANAGED_DIR_ENTRIES {
-            return Err("managed-settings.d has too many entries");
-        }
-        let name = entry
-            .map_err(|_| MANAGED_SETTINGS_D.unreadable)?
-            .file_name();
-        let bytes = name.as_encoded_bytes();
-        if bytes.starts_with(b".") || !bytes.ends_with(b".json") {
-            continue;
-        }
-        if names.len() == MAX_MANAGED_DROP_INS {
-            return Err("managed-settings.d has too many files");
-        }
-        names.push(name);
-    }
-    names.sort();
-    for name in names {
-        let env = read_settings(
-            &drop_ins.join(name),
-            &MANAGED_SETTINGS_D,
-            FinalLink::Follow,
-            parse_managed_settings,
-        )?;
-        for (slot, value) in merged.0.iter_mut().zip(env.0) {
-            if value.is_some() {
-                *slot = value;
-            }
-        }
-    }
-    Ok(merged)
-}
-
-/// Claude reads an empty managed settings file as `{}`.
-fn parse_managed_settings(source: &str) -> Option<ClaudeSettingsEnv> {
-    if source.trim().is_empty() {
-        Some(ClaudeSettingsEnv::default())
-    } else {
-        ClaudeSettingsEnv::parse(source)
-    }
-}
-
-/// Update controls Claude Code honours in its environment, in [`ClaudeSettingsEnv`] order.
-const CLAUDE_UPDATE_CONTROLS: [&str; 2] = [CLAUDE_AUTO_UPDATE_DISABLED.0, "DISABLE_UPDATES"];
-
-/// `Ok(Some(true))` disables updates, `Ok(Some(false))` explicitly keeps them, and
-/// `Ok(None)` is unset. Other values are unknown rather than guessed.
-fn claude_update_switch(value: Option<&str>) -> Result<Option<bool>, &'static str> {
-    let Some(value) = value else {
-        return Err("unrecognised value");
-    };
-    if value.is_empty() {
-        Ok(None)
-    } else if value == "1" || value.eq_ignore_ascii_case("true") {
-        Ok(Some(true))
-    } else if value == "0" || value.eq_ignore_ascii_case("false") {
-        Ok(Some(false))
-    } else {
-        Err("unrecognised value")
-    }
-}
-
-/// The [`CLAUDE_UPDATE_CONTROLS`] values in the `env` block of a Claude settings document.
-#[derive(Default)]
-struct ClaudeSettingsEnv([Option<String>; 2]);
-
-impl ClaudeSettingsEnv {
-    /// Claude requires an object whose `env` maps names to strings. Anything else is
-    /// invalid, because Claude may then ignore the file or the block.
-    fn parse(source: &str) -> Option<Self> {
-        let Value::Object(mut settings) = serde_json::from_str::<Value>(source).ok()? else {
-            return None;
-        };
-        let env = match settings.remove("env") {
-            None => return Some(Self::default()),
-            Some(Value::Object(env)) => env,
-            Some(_) => return None,
-        };
-        if !env.values().all(Value::is_string) {
-            return None;
-        }
-        Some(Self(CLAUDE_UPDATE_CONTROLS.map(|key| {
-            env.get(key).and_then(Value::as_str).map(str::to_owned)
-        })))
-    }
+    version_adapter().merge_hosted_settings(options)
 }
 
 impl Adapter for ClaudeHostAdapter {
     fn vendor_id(&self) -> &'static str {
-        "claude"
+        ClaudeCatalogAdapter.vendor_id()
     }
 }
 
-/// Efforts of `claude-haiku-4-5`. There is no per-model evidence that it accepts `xhigh` or
-/// `max`, so it offers only the three levels every Claude model takes.
-const CLAUDE_HAIKU_EFFORTS: &[&str] = &["low", "medium", "high"];
-
-/// Claude models FerroDeck and the Hub offer today, with their context windows (1M tokens for
-/// Claude 5.x and 200k for earlier majors, as the Hub's Claude window rule assumes) and efforts.
-const CLAUDE_BUILT_IN_MODELS: [(&str, u64, &[&str]); 3] = [
-    ("claude-opus-5-5", 1_000_000, CLAUDE_SUPPORTED_EFFORTS),
-    ("claude-sonnet-5-5", 1_000_000, CLAUDE_SUPPORTED_EFFORTS),
-    ("claude-haiku-4-5", 200_000, CLAUDE_HAIKU_EFFORTS),
-];
-
-/// Built in only (phase 2): Claude Code writes no model list that FerroLoop can read, so
-/// [`Catalog::catalog`] keeps its default and returns [`Catalog::built_in`]. No model is the
-/// default, because Claude Code chooses it from the account.
-///
-/// `default_effort` is `None` on purpose: a launch sends no effort unless one is chosen, so the
-/// CLI's own default applies. FerroDeck's old "High — Default" label is not carried over,
-/// because FerroLoop does not know which level the CLI picks.
+/// Compose the native built-in Claude catalog with FerroLoop's compiled permission choices.
 impl Catalog for ClaudeHostAdapter {
     fn descriptor(&self) -> AdapterDescriptor {
-        AdapterDescriptor {
-            label: "Claude Code CLI".to_owned(),
-            colour: ColourToken::Orange,
-        }
+        ClaudeCatalogAdapter.descriptor()
     }
 
     fn built_in(&self) -> VendorCatalog {
-        VendorCatalog {
-            models: CLAUDE_BUILT_IN_MODELS
-                .into_iter()
-                .map(|(id, window, levels)| ModelOption {
-                    id: id.to_owned(),
-                    label: None,
-                    is_default: false,
-                    efforts: crate::catalog_common::efforts(levels),
-                    default_effort: None,
-                    effort_required: false,
-                    context_window: Some(window),
-                    selectable_windows: Vec::new(),
-                })
-                .collect(),
-            models_source: Provenance::built_in(),
-            permission_modes: crate::catalog_common::permission_modes_for(
-                fl_core::permissions::Vendor::Claude,
-            ),
-            permission_presets: crate::catalog_common::default_presets(
-                fl_core::permissions::Vendor::Claude,
-            ),
-            permission_source: Provenance::built_in(),
-        }
+        let mut catalog = ClaudeCatalogAdapter.built_in();
+        let vendor = fl_core::permissions::Vendor::Claude;
+        catalog.permission_modes = crate::catalog_common::permission_modes_for(vendor);
+        catalog.permission_presets = crate::catalog_common::default_presets(vendor);
+        catalog.permission_source = Provenance::built_in();
+        catalog
     }
 }
 
 impl Launch for ClaudeHostAdapter {
     fn default_binary(&self) -> &str {
-        "claude"
+        CLAUDE_BINARY
     }
 
     fn prepare_launch(
         &self,
         request: &VendorLaunchRequest,
     ) -> Result<VendorLaunchPlan, VendorAdapterError> {
-        // Place `--remote-control` before `--permission-mode <mode>` so `--remote-control [name]`
-        // in Commander.js is always followed by a `--` flag and never consumes a trailing
-        // positional `<prompt>` when `model` and `thinking_effort` are both `None`.
         let permission_args = crate::host_permission_args(
             fl_core::permissions::Vendor::Claude,
             self.vendor_id(),
@@ -605,48 +179,7 @@ impl Launch for ClaudeHostAdapter {
             request.posture,
             request.auto_approval,
         )?;
-        let cfg =
-            self.validate_config(request.model.as_deref(), request.thinking_effort.as_deref())?;
-        let binary = self.resolve_binary(request.home_dir.as_deref());
-        let mut argv = vec![binary.clone()];
-        if request.remote_control {
-            argv.push("--remote-control".to_string());
-        }
-        argv.extend(permission_args.iter().cloned());
-
-        if let Some(raw_sid) = request
-            .binding
-            .vendor_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let sid = validate_required_session_id(raw_sid, "prepare_launch")?;
-            argv.extend(["--session-id".to_string(), sid.to_string()]);
-            if let Some(display_name) = display_name_for_persona(&request.persona) {
-                argv.extend(["--name".to_string(), display_name]);
-            }
-        }
-
-        if let Some(model) = cfg.normalized_model {
-            argv.extend(["--model".to_string(), model]);
-        }
-        if let Some(effort) = cfg.normalized_thinking_effort {
-            argv.extend(["--effort".to_string(), effort]);
-        }
-        if !request.initial_prompt.trim().is_empty() {
-            argv.push(safe_positional_prompt(&request.initial_prompt));
-        }
-
-        Ok(VendorLaunchPlan {
-            vendor_id: self.vendor_id().to_string(),
-            binary,
-            argv,
-            env: build_claude_launch_env(&request.persona, request.home_dir.as_deref()),
-            cwd: request.cwd.clone(),
-            remote_control: request.remote_control,
-            permission_args,
-        })
+        prepare_hosted_launch(request, permission_args)
     }
 
     fn prepare_resume(
@@ -660,46 +193,13 @@ impl Launch for ClaudeHostAdapter {
             request.posture,
             request.auto_approval,
         )?;
-        let session_id =
-            validate_required_session_id(&request.vendor_session_id, "prepare_resume")?;
-        let cfg =
-            self.validate_config(request.model.as_deref(), request.thinking_effort.as_deref())?;
-        let binary = self.resolve_binary(request.home_dir.as_deref());
-        let mut argv = vec![binary.clone()];
-        if request.remote_control {
-            argv.push("--remote-control".to_string());
-        }
-        argv.extend(permission_args.iter().cloned());
-        argv.extend(["--resume".to_string(), session_id.to_string()]);
-
-        if let Some(persona) = request.persona.as_deref()
-            && let Some(display_name) = display_name_for_persona(persona)
-        {
-            argv.extend(["--name".to_string(), display_name]);
-        }
-        if let Some(model) = cfg.normalized_model {
-            argv.extend(["--model".to_string(), model]);
-        }
-        if let Some(effort) = cfg.normalized_thinking_effort {
-            argv.extend(["--effort".to_string(), effort]);
-        }
-
-        let persona = request.persona.as_deref().unwrap_or("");
-        Ok(VendorLaunchPlan {
-            vendor_id: self.vendor_id().to_string(),
-            binary,
-            argv,
-            env: build_claude_launch_env(persona, request.home_dir.as_deref()),
-            cwd: request.cwd.clone(),
-            remote_control: request.remote_control,
-            permission_args,
-        })
+        prepare_hosted_resume(request, permission_args)
     }
 }
 
 impl VendorHostAdapter for ClaudeHostAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_CLAUDE_BIN")
+        Some(CLAUDE_BINARY_ENV_VAR)
     }
 
     fn validate_config(
@@ -707,30 +207,8 @@ impl VendorHostAdapter for ClaudeHostAdapter {
         model: Option<&str>,
         thinking_effort: Option<&str>,
     ) -> Result<VendorConfigSpec, VendorAdapterError> {
-        let normalized_model = match model.map(str::trim).filter(|s| !s.is_empty()) {
-            None => None,
-            Some(raw) => Some(normalize_plain_model(Some(raw)).ok_or_else(|| {
-                VendorAdapterError::InvalidConfig {
-                    vendor: "claude".into(),
-                    reason: format!(
-                        "model `{raw}` is not a valid plain Claude model ID \
-                         (expected plain model ID with optional [1m] or [200k] window tag)"
-                    ),
-                }
-            })?),
-        };
-
-        let normalized_thinking_effort =
-            match thinking_effort.map(str::trim).filter(|s| !s.is_empty()) {
-                None => None,
-                Some(raw) => Some(plain_thinking_level(Some(raw)).ok_or_else(|| {
-                    VendorAdapterError::InvalidConfig {
-                        vendor: "claude".into(),
-                        reason: format!("thinking_effort `{raw}` is not a valid plain token"),
-                    }
-                })?),
-            };
-
+        let (normalized_model, normalized_thinking_effort) =
+            validate_hosted_config(model, thinking_effort)?;
         Ok(VendorConfigSpec {
             normalized_model,
             normalized_thinking_effort,
@@ -764,64 +242,13 @@ impl Session for ClaudeHostAdapter {
     }
 
     fn archive(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-        let raw_sid = target.vendor_session_id.as_deref().unwrap_or("");
-        let session_id = validate_required_session_id(raw_sid, "archive")?;
-
-        let Some(home) = target
-            .home_dir
-            .as_deref()
-            .filter(|p| !p.as_os_str().is_empty())
-        else {
-            return Ok(TeardownOutcome::AlreadyAbsent);
-        };
-
-        let projects_dir = home.join(".claude").join("projects");
-        let archived_root = home.join(".claude").join("archived");
-        let target_file = format!("{session_id}.jsonl");
-        let mut archived_any = false;
-
-        if let Ok(entries) = fs::read_dir(&projects_dir) {
-            for entry in entries.flatten() {
-                let proj_path = entry.path();
-                if !proj_path.is_dir() {
-                    continue;
-                }
-                let src = proj_path.join(&target_file);
-                if !src.is_file() {
-                    continue;
-                }
-                let slug = entry.file_name();
-                let dst_dir = archived_root.join(slug);
-                fs::create_dir_all(&dst_dir).map_err(|e| VendorAdapterError::Transport {
-                    vendor: "claude".into(),
-                    reason: format!(
-                        "failed to create archive directory {}: {e}",
-                        dst_dir.display()
-                    ),
-                })?;
-                let dst = dst_dir.join(&target_file);
-                fs::rename(&src, &dst).map_err(|e| VendorAdapterError::Transport {
-                    vendor: "claude".into(),
-                    reason: format!(
-                        "failed to archive Claude transcript {} to {}: {e}",
-                        src.display(),
-                        dst.display()
-                    ),
-                })?;
-                archived_any = true;
-            }
-        }
-
-        if archived_any {
-            Ok(TeardownOutcome::Completed)
-        } else {
-            Ok(TeardownOutcome::AlreadyAbsent)
-        }
+        ClaudeSessionAdapter.archive(target)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Arc;
 
     use fl_core::vendor_adapter::{
@@ -829,38 +256,11 @@ mod tests {
     };
 
     use super::*;
+    use serde_json::Value;
     use tempfile::TempDir;
 
     fn sample_binding() -> AdapterIdentityBinding {
         AdapterIdentityBinding::new("claude:ferris", 7, "Ferris.claude", Some((5150, 12345)))
-    }
-
-    #[test]
-    fn update_status_reports_the_first_unknown_reason() {
-        assert_eq!(
-            claude_update_status([
-                Err("managed-settings.json failed validation"),
-                Ok(None),
-                Err("settings.json unreadable"),
-            ]),
-            VendorUpdateStatus::Unknown("managed-settings.json failed validation")
-        );
-        assert_eq!(
-            claude_update_status([Ok(Some(false)), Err("unrecognised value")]),
-            VendorUpdateStatus::Unknown("unrecognised value")
-        );
-    }
-
-    #[test]
-    fn update_status_disabling_control_outranks_an_earlier_unknown() {
-        assert_eq!(
-            claude_update_status([Err("unrecognised value"), Ok(Some(true))]),
-            VendorUpdateStatus::Disabled
-        );
-        assert_eq!(
-            claude_update_status([Ok(Some(false)), Ok(None)]),
-            VendorUpdateStatus::Enabled
-        );
     }
 
     #[test]
@@ -937,6 +337,17 @@ mod tests {
             ]
         );
         assert_eq!(plan_bound.cwd.as_deref(), Some(tmp.path()));
+
+        let invalid = VendorLaunchRequest {
+            binding: sample_binding().with_vendor_session_id("--invalid-id"),
+            model: Some("--invalid-model".into()),
+            ..req_bound
+        };
+        assert!(matches!(
+            adapter.prepare_launch(&invalid),
+            Err(VendorAdapterError::InvalidConfig { reason, .. })
+                if reason.starts_with("model `--invalid-model`")
+        ));
     }
 
     /// The caller's precompiled permission arguments take the place of the posture flags, once,
@@ -974,6 +385,15 @@ mod tests {
         assert_eq!(&plan.argv[1..], expected.as_slice());
         assert_eq!(plan.permission_args, args);
 
+        let empty = VendorLaunchRequest {
+            permission_args: Some(Vec::new()),
+            remote_control: false,
+            ..req.clone()
+        };
+        let plan = adapter.prepare_launch(&empty).unwrap();
+        assert_eq!(&plan.argv[1..], ["Hydrate"]);
+        assert!(plan.permission_args.is_empty());
+
         let mut resume =
             AttachOrResumeRequest::new(sample_binding(), "550e8400-e29b-41d4-a716-446655440000");
         resume.posture = fl_core::permissions::Posture::Bypass;
@@ -997,7 +417,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let adapter = ClaudeHostAdapter::new();
 
-        let empty_req = AttachOrResumeRequest::new(sample_binding(), "   ");
+        let mut empty_req = AttachOrResumeRequest::new(sample_binding(), "   ");
+        empty_req.model = Some("--invalid-model".into());
         let err = adapter.prepare_resume(&empty_req).unwrap_err();
         assert!(
             matches!(err, VendorAdapterError::MissingSessionIdentity { .. }),

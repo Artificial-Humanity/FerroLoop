@@ -6,8 +6,30 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ferrohost-antigravity-model-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/model-evidence" }
+ferrohost-antigravity-connect-rpc = { path = "../../submodules/FerroHost/adapters/antigravity/connect-rpc" }
+ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/route-evidence" }
+ferrohost-claude-model-evidence = { path = "../../submodules/FerroHost/adapters/claude/model-evidence" }
+ferrohost-claude-quota-evidence = { path = "../../submodules/FerroHost/adapters/claude/quota-evidence" }
+ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
+ferrohost-claude-settings-syntax = { path = "../../submodules/FerroHost/adapters/claude/settings-syntax" }
+ferrohost-claude-transcript-evidence = { path = "../../submodules/FerroHost/adapters/claude/transcript-evidence" }
+ferrohost-codex-model-evidence = { path = "../../submodules/FerroHost/adapters/codex/model-evidence" }
+ferrohost-codex-route-evidence = { path = "../../submodules/FerroHost/adapters/codex/route-evidence" }
+ferrohost-codex-usage-evidence = { path = "../../submodules/FerroHost/adapters/codex/usage-evidence" }
+ferrohost-grok-model-evidence = { path = "../../submodules/FerroHost/adapters/grok/model-evidence" }
+ferrohost-grok-quota-evidence = { path = "../../submodules/FerroHost/adapters/grok/quota-evidence" }
+ferrohost-grok-route-evidence = { path = "../../submodules/FerroHost/adapters/grok/route-evidence" }
+ferrohost-muse-route-evidence = { path = "../../submodules/FerroHost/adapters/muse/route-evidence" }
+ferrohost-muse-model-evidence = { path = "../../submodules/FerroHost/adapters/muse/model-evidence" }
+ferrohost-muse-quota-evidence = { path = "../../submodules/FerroHost/adapters/muse/quota-evidence" }
+ferrohost-muse-transcript-evidence = { path = "../../submodules/FerroHost/adapters/muse/transcript-evidence" }
+ferrohost-claude-terminal = { path = "../../submodules/FerroHost/adapters/claude/terminal" }
+ferrohost-codex-config-syntax = { path = "../../submodules/FerroHost/adapters/codex/config-syntax" }
 anyhow.workspace = true
 base64.workspace = true
+ferrohost-lemonade-model-evidence = { path = "../../submodules/FerroHost/adapters/lemonade/model-evidence" }
+ferrohost-ollama-model-evidence = { path = "../../submodules/FerroHost/adapters/ollama/model-evidence" }
 fl-core = { path = "../core", features = ["counted-tokens"] }
 fl-exec = { path = "../exec" }
 fl-gate = { path = "../gate" }
@@ -37,9 +59,7 @@ walkdir.workspace = true
 
 [dev-dependencies]
 fl-host-proto = { path = "../../submodules/FerroHost/proto", features = ["hub-test-isolation"] }
-# Tests only: the real vendor catalogs and host adapters, so a test can check that a spin-up
-# spawns what each catalog preset compiles to (#667). The architecture check reads no
-# dev-dependencies; the Hub itself still never depends on this crate.
-fl-vendor-adapters = { path = "../vendor-adapters" }
+# Real catalogs and host adapters for verifying the compiled launch plans in tests (#667).
+fl-vendor-adapter-compat = { path = "../vendor-adapter-compat" }
 fl-github = { path = "../github", features = ["fake"] }
 tempfile.workspace = true

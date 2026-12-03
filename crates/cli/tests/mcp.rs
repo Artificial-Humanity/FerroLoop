@@ -304,6 +304,348 @@ fn registry_and_add_from_it_then_sync_write_every_vendor_file() {
 }
 
 #[test]
+fn claude_and_antigravity_sync_preserve_native_json_and_foreign_entries() {
+    let w = World::new();
+    let root = w.app();
+    fs::create_dir_all(root.join(".fl")).unwrap();
+    fs::write(
+        root.join(CATALOG),
+        r#"[server.stdio]
+transport = "stdio"
+command = 'C:\tools\server'
+args = ['a"b', "line\nbreak"]
+vendors = ["claude", "antigravity"]
+env.TOKEN = { secret = true }
+env.LOG_LEVEL = "debug"
+
+[server.remote]
+transport = "http"
+url = "https://mcp.example.com"
+vendors = ["claude", "antigravity"]
+headers.X-Client = "fl"
+
+[server.secret]
+transport = "http"
+url = "https://mcp.example.com/secret"
+vendors = ["claude", "antigravity"]
+headers.Authorization = { secret = true, env = "AUTH_TOKEN", scheme = "bEaReR" }
+
+[server.events]
+transport = "sse"
+url = "https://mcp.example.com/events"
+vendors = ["claude", "antigravity"]
+"#,
+    )
+    .unwrap();
+    let foreign = r#"{
+  "theme": [  1, "unchanged"  ],
+  "mcpServers": {
+    "their.tool": {"command" : "foreign", "args": [ "leave alone" ]}
+  }
+}
+"#;
+    fs::create_dir_all(root.join(".agents")).unwrap();
+    for target in [CLAUDE, AGY] {
+        fs::write(root.join(target), foreign).unwrap();
+    }
+
+    let output = w
+        .fl_in(&root)
+        .args(["mcp", "sync"])
+        .env("TOKEN", "test-only-stdio-value")
+        .env("AUTH_TOKEN", "test-only-auth-value")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let output = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.contains("Antigravity cannot run server `events`"),
+        "{output}"
+    );
+    assert!(
+        output.contains("Antigravity cannot run server `secret`"),
+        "{output}"
+    );
+    assert!(!output.contains("test-only-"), "{output}");
+
+    let claude = r#"{
+  "theme": [  1, "unchanged"  ],
+  "mcpServers": {
+    "their.tool": {"command" : "foreign", "args": [ "leave alone" ]},
+    "events": {
+      "type": "sse",
+      "url": "https://mcp.example.com/events"
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://mcp.example.com",
+      "headers": {
+        "X-Client": "fl"
+      }
+    },
+    "secret": {
+      "type": "http",
+      "url": "https://mcp.example.com/secret",
+      "headers": {
+        "Authorization": "bEaReR ${AUTH_TOKEN}"
+      }
+    },
+    "stdio": {
+      "command": "C:\\tools\\server",
+      "args": [
+        "a\"b",
+        "line\nbreak"
+      ],
+      "env": {
+        "LOG_LEVEL": "debug",
+        "TOKEN": "${TOKEN}"
+      }
+    }
+  }
+}
+"#;
+    let antigravity = r#"{
+  "theme": [  1, "unchanged"  ],
+  "mcpServers": {
+    "their.tool": {"command" : "foreign", "args": [ "leave alone" ]},
+    "remote": {
+      "serverUrl": "https://mcp.example.com",
+      "headers": {
+        "X-Client": "fl"
+      }
+    },
+    "stdio": {
+      "command": "C:\\tools\\server",
+      "args": [
+        "a\"b",
+        "line\nbreak"
+      ],
+      "env": {
+        "LOG_LEVEL": "debug"
+      }
+    }
+  }
+}
+"#;
+    assert_eq!(w.read(CLAUDE), claude);
+    assert_eq!(w.read(AGY), antigravity);
+    w.ok(&["sync"]);
+    assert_eq!(w.read(CLAUDE), claude);
+    assert_eq!(w.read(AGY), antigravity);
+}
+
+#[test]
+fn codex_and_grok_sync_preserve_order_escaping_and_foreign_toml() {
+    let w = World::new();
+    fs::create_dir_all(w.app().join(".fl")).unwrap();
+    fs::write(
+        w.app().join(CATALOG),
+        r#"[server."remote"]
+transport = "http"
+url = "https://mcp.example.com"
+vendors = ["codex", "grok"]
+headers.X-Z = "tabs\there"
+headers.X-A = 'a"b'
+headers.X-Z-Secret = { secret = true, env = "Z_TOKEN" }
+headers.X-A-Secret = { secret = true, env = "A_TOKEN" }
+headers.authorization = { secret = true, env = "BEARER_TOKEN", scheme = "bEaReR" }
+
+[server.stdio]
+transport = "stdio"
+command = 'C:\path\tool'
+args = ['a"b', "line\nbreak"]
+vendors = ["codex", "grok"]
+env.Z_MODE = "last"
+env.A_MODE = "first"
+env.Z_TOKEN = { secret = true }
+env.A_TOKEN = { secret = true, env = "A_TOKEN" }
+
+[server.disabled]
+enabled = false
+transport = "stdio"
+command = "disabled"
+vendors = ["codex", "grok"]
+
+[server.excluded]
+transport = "stdio"
+command = "excluded"
+vendors = ["claude"]
+
+[server.events]
+transport = "sse"
+url = "https://mcp.example.com/sse"
+vendors = ["codex", "grok"]
+"#,
+    )
+    .unwrap();
+    const FOREIGN: &str = "# user config\nmodel  = \"grok\" # chosen\n\n[mcp_servers.\"foreign.tool\"]\ncommand = 'foreign'\n";
+    for target in [CODEX, GROK] {
+        let file = w.app().join(target);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, FOREIGN).unwrap();
+    }
+
+    const FIXTURE_SECRET: &str = "fixture-bearer-value";
+    let result = w
+        .fl_in(&w.app())
+        .args(["mcp", "sync"])
+        .env("BEARER_TOKEN", FIXTURE_SECRET)
+        .assert()
+        .success();
+    let out = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    let err = std::str::from_utf8(&result.get_output().stderr).unwrap();
+    assert!(!out.contains(FIXTURE_SECRET));
+    assert!(!err.contains(FIXTURE_SECRET));
+    let expected = format!(
+        "{FOREIGN}{}",
+        r#"
+[mcp_servers.remote]
+url = "https://mcp.example.com"
+bearer_token_env_var = "BEARER_TOKEN"
+http_headers = { X-A = 'a"b', X-Z = "tabs\there" }
+env_http_headers = { X-A-Secret = "A_TOKEN", X-Z-Secret = "Z_TOKEN" }
+
+[mcp_servers.stdio]
+command = 'C:\path\tool'
+args = ['a"b', """
+line
+break"""]
+env = { A_MODE = "first", Z_MODE = "last" }
+env_vars = ["A_TOKEN", "Z_TOKEN"]
+"#
+    );
+    for (vendor, id, target) in [("Codex", "codex", CODEX), ("Grok", "grok", GROK)] {
+        assert!(out.contains(&format!(
+            "{vendor} cannot run server `events`: {vendor} connects to streamable HTTP servers only, \
+             not SSE. It is left out of {target}; the other vendors still get it. To say so in the \
+             catalog, give the server a `vendors` list without `{id}`"
+        )));
+        assert_eq!(w.read(target), expected);
+    }
+    w.ok(&["check"]);
+    w.ok(&["sync"]);
+    for target in [CODEX, GROK] {
+        assert_eq!(w.read(target), expected);
+    }
+}
+
+#[test]
+fn muse_sync_creates_exact_native_json_defaults() {
+    let w = World::new();
+    let root = w.app();
+    fs::create_dir_all(root.join(".fl")).unwrap();
+    fs::write(
+        root.join(CATALOG),
+        "[server.tool]\ntransport = \"stdio\"\ncommand = \"tool\"\nvendors = [\"muse\"]\n",
+    )
+    .unwrap();
+
+    w.ok(&["sync"]);
+    assert_eq!(
+        w.read(MUSE),
+        r#"{
+  "schema_version": 1,
+  "mcp_servers": {
+    "tool": {
+      "command": "tool"
+    }
+  }
+}
+"#
+    );
+}
+
+#[test]
+fn muse_sync_preserves_native_fields_escaping_and_foreign_json() {
+    let w = World::new();
+    let root = w.app();
+    fs::create_dir_all(root.join(".fl")).unwrap();
+    fs::write(
+        root.join(CATALOG),
+        r#"[server.stdio]
+transport = "stdio"
+command = 'C:\path\tool'
+args = ['a"b', "line\nbreak"]
+vendors = ["muse"]
+env.Z_LITERAL = 'slash\'
+env.TOKEN = { secret = true }
+env.A_TOKEN = { secret = true, env = "RENAMED_TOKEN" }
+
+[server.remote]
+transport = "http"
+url = "https://mcp.example.com"
+vendors = ["muse"]
+headers.X-Z = "a\tb"
+headers.X-Token = { secret = true, env = "HTTP_TOKEN" }
+headers.Authorization = { secret = true, env = "AUTH_TOKEN", scheme = "bEaReR" }
+
+[server.events]
+transport = "sse"
+url = "https://mcp.example.com/sse"
+vendors = ["muse"]
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".muse")).unwrap();
+    fs::write(
+        root.join(MUSE),
+        r#"{
+  "schema_version": 7,
+  "other": [  1, "unchanged"  ],
+  "mcp_servers": {
+    "their.tool": {"command" : "foreign", "args": [ "leave alone" ]}
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    w.fl_in(&root)
+        .args(["mcp", "sync"])
+        .env("RENAMED_TOKEN", "test-only-env-value")
+        .env("AUTH_TOKEN", "test-only-auth-value")
+        .assert()
+        .success();
+    let expected = r#"{
+  "schema_version": 7,
+  "other": [  1, "unchanged"  ],
+  "mcp_servers": {
+    "their.tool": {"command" : "foreign", "args": [ "leave alone" ]},
+    "events": {
+      "type": "sse",
+      "url": "https://mcp.example.com/sse"
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://mcp.example.com",
+      "headers": {
+        "Authorization": "bEaReR ${AUTH_TOKEN}",
+        "X-Token": "${HTTP_TOKEN}",
+        "X-Z": "a\tb"
+      }
+    },
+    "stdio": {
+      "command": "C:\\path\\tool",
+      "args": [
+        "a\"b",
+        "line\nbreak"
+      ],
+      "env": {
+        "A_TOKEN": "${RENAMED_TOKEN}",
+        "TOKEN": "${TOKEN}",
+        "Z_LITERAL": "slash\\"
+      }
+    }
+  }
+}
+"#;
+    assert_eq!(w.read(MUSE), expected);
+    w.ok(&["check"]);
+    w.ok(&["sync"]);
+    assert_eq!(w.read(MUSE), expected);
+}
+
+#[test]
 fn check_exits_0_when_synced_1_after_a_catalog_change_and_2_on_a_refusal() {
     let w = World::new();
     w.with_registry();
@@ -1018,6 +1360,57 @@ fn codex_trust_is_warned_unless_the_project_root_itself_is_trusted() {
     w.write_codex("");
     let (_, err) = w.ok(&["sync"]);
     assert!(!err.contains("Codex"), "{err}");
+}
+
+#[test]
+fn codex_trust_reads_relative_home_paths_from_the_invocation_directory() {
+    let w = World::new();
+    w.ok(&["add", "local", "--", "node"]);
+    let app = w.app();
+    let child = app.join("subdir");
+    let home_config = child.join(".codex/config.toml");
+    let override_config = child.join("codex-home/config.toml");
+    let trusted_app = trusted(&app);
+    fs::create_dir_all(child.join("prefs")).unwrap();
+    fs::create_dir_all(home_config.parent().unwrap()).unwrap();
+    fs::create_dir_all(override_config.parent().unwrap()).unwrap();
+    fs::write(&home_config, &trusted_app).unwrap();
+    // A tempting base at the catalog root would trust the project.
+    fs::create_dir_all(app.join("codex-home")).unwrap();
+    fs::write(app.join("codex-home/config.toml"), &trusted_app).unwrap();
+    w.write_codex(&trusted_app);
+    let untrusted = "model = \"o3\"\n";
+    fs::write(&override_config, untrusted).unwrap();
+
+    let check = |codex_home: &str| {
+        let result = w
+            .fl_in(&child)
+            .env("HOME", "")
+            .env("CODEX_HOME", codex_home)
+            .args(["mcp", "check"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{err}");
+        err
+    };
+    let explicit = Path::new("./prefs/../codex-home").join("config.toml");
+    let err = check("./prefs/../codex-home");
+    assert!(
+        err.contains(&format!(
+            "Codex loads {} only in a project its user trusts",
+            app.join(".codex/config.toml").display()
+        )),
+        "{err}"
+    );
+    assert!(err.contains("does not trust this project"), "{err}");
+    assert!(err.contains(&format!("({})", explicit.display())), "{err}");
+
+    let err = check("");
+    assert!(!err.contains("Codex"), "{err}");
+    assert!(!app.join(".codex/config.toml").exists());
+    assert_eq!(fs::read_to_string(home_config).unwrap(), trusted_app);
+    assert_eq!(fs::read_to_string(override_config).unwrap(), untrusted);
 }
 
 #[test]

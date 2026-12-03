@@ -2094,13 +2094,10 @@ mod tests {
         }
     }
 
-    /// `fl-vendor-adapters` keeps its own copies of the local engine launch rules (it does not
-    /// depend on `fl-wire`). The `local` catalog offers a model id only when a launch passes it
-    /// on unchanged, so `launchable` must hold exactly when the launch adapter's
-    /// `normalize_model` keeps the id; and the catalog must read the Lemonade address from the
-    /// settings and defaults the launch uses.
+    /// The local catalog offers model IDs that a launch passes through unchanged.
+    /// The Lemonade catalog reads the same address settings and defaults as the launch adapter.
     #[test]
-    fn composed_vendor_local_catalog_copies_match_the_wire_launch_rules() {
+    fn composed_vendor_local_catalog_matches_the_wire_launch_rules() {
         use fl_vendor_adapters::local_wire_copies::{lemonade, ollama};
         use fl_wire::vendor_adapter::{
             LEMONADE_DEFAULT_CLI_MODEL, LEMONADE_DEFAULT_HOST, LEMONADE_DEFAULT_PORT,

@@ -15,6 +15,11 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_model_evidence::quota as agy_quota;
+use ferrohost_antigravity_route_evidence::QuotaRpc;
+use ferrohost_claude_quota_evidence::{self as claude_quota, OAuthEndpoint};
+use ferrohost_claude_transcript_evidence::{RateLimitObservation, decode_rate_limit};
+use ferrohost_muse_quota_evidence as muse_quota;
 use fl_core::telemetry::AdapterKind;
 use fl_exec::child_env::{child_env, helper_env};
 use serde_json::Value;
@@ -162,12 +167,14 @@ pub(crate) fn muse_account_quota(home_override: Option<&Path>) -> Option<Session
     cached(ProbeKind::Muse, &key, || {
         let raw = command_stdout(
             &bin,
-            &["usage", "--json"],
+            muse_quota::USAGE_ARGS,
             Some(AdapterKind::Muse),
             PROBE_TIMEOUT,
         )?;
         let value = parse_json_document(&raw)?;
-        let mut quota = muse_allowance(&value)?;
+        let allowance = muse_quota::allowance(&value)?;
+        let mut quota =
+            quota_from_allowance(allowance.tier, allowance.primary, allowance.weekly, None)?;
         if quota.observed_at_ms.is_none() {
             quota.observed_at_ms = Some(now_ms());
         }
@@ -208,7 +215,7 @@ fn claude_quota_uncached(
     let auth = bin.and_then(|path| {
         let raw = command_stdout(
             path,
-            &["auth", "status", "--json"],
+            claude_quota::AUTH_STATUS_ARGS,
             Some(AdapterKind::Claude),
             PROBE_TIMEOUT,
         )?;
@@ -400,7 +407,13 @@ pub(crate) fn agy_account_quota(
             let raw = raw.to_string();
             return cached(ProbeKind::Agy, &key, move || {
                 let (value, observed_at_ms) = load_json_override(&raw)?;
-                let mut quota = agy_allowance(&value)?;
+                let allowance = agy_quota::override_allowance(&value);
+                let mut quota = quota_from_allowance(
+                    allowance.tier,
+                    allowance.primary,
+                    allowance.weekly,
+                    allowance.primary_default_minutes,
+                )?;
                 quota.observed_at_ms = observed_at_ms;
                 Some(quota)
             });
@@ -477,6 +490,46 @@ struct AgyLive {
     observed_at_ms: Option<u64>,
 }
 
+impl AgyLive {
+    fn from_responses(summary: Option<&str>, status: Option<&str>) -> Self {
+        let buckets = summary
+            .and_then(agy_quota::parse_summary)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|bucket| AgyBucket {
+                id: bucket.id,
+                window: bucket.window,
+                used_percent: bucket.used_percent,
+                resets_at_ms: bucket
+                    .reset_time
+                    .as_deref()
+                    .and_then(parse_iso8601_unix_millis),
+            })
+            .collect();
+        let status = status
+            .and_then(agy_quota::parse_user_status)
+            .unwrap_or_default();
+        let models = status
+            .models
+            .into_iter()
+            .map(|model| AgyModelQuota {
+                model_id: model.model_id,
+                used_percent: model.used_percent,
+                resets_at_ms: model
+                    .reset_time
+                    .as_deref()
+                    .and_then(parse_iso8601_unix_millis),
+            })
+            .collect();
+        Self {
+            buckets,
+            models,
+            tier: status.tier,
+            observed_at_ms: None,
+        }
+    }
+}
+
 const AGY_LIVE_NEGATIVE_TTL: Duration = Duration::from_secs(10);
 const AGY_LIVE_MAX_BYTES: usize = 1024 * 1024;
 
@@ -521,117 +574,20 @@ fn agy_live_snapshot(port: u16, csrf: &str) -> Option<AgyLive> {
 }
 
 fn fetch_agy_live(port: u16, csrf: &str) -> Option<AgyLive> {
-    let summary = crate::discovery::agy_rpc(
-        port,
-        csrf,
-        "RetrieveUserQuotaSummary",
-        "{}",
-        AGY_LIVE_MAX_BYTES,
-    );
+    let request = |rpc: QuotaRpc| {
+        let (method, body) = rpc.request();
+        crate::discovery::agy_rpc(port, csrf, method, body, AGY_LIVE_MAX_BYTES)
+    };
+    let summary = request(QuotaRpc::Summary);
     // A dead server costs one timeout, not two.
-    let status = summary.as_ref().and_then(|_| {
-        crate::discovery::agy_rpc(port, csrf, "GetUserStatus", "{}", AGY_LIVE_MAX_BYTES)
-    });
-    let mut live = AgyLive::default();
-    if let Some(doc) = summary.and_then(|body| serde_json::from_str::<Value>(&body).ok()) {
-        live.buckets = parse_agy_buckets(&doc);
-    }
-    if let Some(doc) = status.and_then(|body| serde_json::from_str::<Value>(&body).ok()) {
-        live.tier = parse_agy_tier(&doc);
-        live.models = parse_agy_model_quotas(&doc);
-    }
+    let status = summary.as_ref().and_then(|_| request(QuotaRpc::UserStatus));
+    let mut live = AgyLive::from_responses(summary.as_deref(), status.as_deref());
     if live.tier.is_some() || !live.buckets.is_empty() || !live.models.is_empty() {
         live.observed_at_ms = Some(now_ms());
         Some(live)
     } else {
         None
     }
-}
-
-/// `used_percent` for a protobuf-JSON `remainingFraction`. The wire format omits a zero,
-/// so a missing fraction beside a reset time means nothing is left.
-fn used_percent_of(entry: &Value) -> Option<f64> {
-    let remaining = match json_f64(entry.get("remainingFraction")) {
-        Some(fraction) => fraction,
-        None if entry.get("resetTime").is_some() => 0.0,
-        None => return None,
-    };
-    Some((1.0 - remaining).clamp(0.0, 1.0) * 100.0)
-}
-
-fn reset_ms(entry: &Value) -> Option<u64> {
-    entry
-        .get("resetTime")
-        .and_then(Value::as_str)
-        .and_then(parse_iso8601_unix_millis)
-}
-
-fn parse_agy_buckets(doc: &Value) -> Vec<AgyBucket> {
-    let root = doc.get("response").unwrap_or(doc);
-    let Some(groups) = root.get("groups").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    groups
-        .iter()
-        .filter_map(|group| group.get("buckets").and_then(Value::as_array))
-        .flatten()
-        .filter_map(|bucket| {
-            let id = bucket.get("bucketId").and_then(Value::as_str)?.to_string();
-            let window = bucket
-                .get("window")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| id.rsplit_once('-').map(|(_, tail)| tail.to_string()))?;
-            Some(AgyBucket {
-                used_percent: used_percent_of(bucket)?,
-                resets_at_ms: reset_ms(bucket),
-                id,
-                window,
-            })
-        })
-        .collect()
-}
-
-fn agy_user_status(doc: &Value) -> &Value {
-    let root = doc.get("response").unwrap_or(doc);
-    root.get("userStatus").unwrap_or(root)
-}
-
-fn parse_agy_tier(doc: &Value) -> Option<String> {
-    let info = agy_user_status(doc).pointer("/planStatus/planInfo")?;
-    let text = |key: &str| {
-        info.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    };
-    text("planName").map(str::to_ascii_lowercase).or_else(|| {
-        text("teamsTier").map(|tier| {
-            tier.strip_prefix("TEAMS_TIER_")
-                .unwrap_or(tier)
-                .to_ascii_lowercase()
-        })
-    })
-}
-
-fn parse_agy_model_quotas(doc: &Value) -> Vec<AgyModelQuota> {
-    let Some(configs) = agy_user_status(doc)
-        .pointer("/cascadeModelConfigData/clientModelConfigs")
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    configs
-        .iter()
-        .filter_map(|entry| {
-            let info = entry.get("quotaInfo")?;
-            Some(AgyModelQuota {
-                model_id: entry.get("modelId").and_then(Value::as_str)?.to_string(),
-                used_percent: used_percent_of(info)?,
-                resets_at_ms: reset_ms(info),
-            })
-        })
-        .collect()
 }
 
 /// `claude-*` and `gpt-*` models draw on the shared third-party buckets (`3p-*`); every
@@ -708,29 +664,15 @@ pub(crate) fn claude_rate_limit_entry(raw: &str) -> Option<(String, Option<u64>)
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-        match kind {
-            // A later assistant turn with no error is a completed turn. It clears
-            // an earlier rate-limit reason, the same way Muse clears on model_completed.
-            "assistant" => match value.get("error") {
-                None | Some(Value::Null) => latest = None,
-                Some(Value::String(text)) if is_rate_text(text) => {
-                    latest = Some((
-                        text.clone(),
-                        value.get("timestamp").and_then(parse_timestamp_value_ms),
-                    ));
-                }
-                Some(_) => {}
-            },
-            "system" | "api-request" => {
-                if let Some(found) = first_rate_string(&value, 0) {
-                    latest = Some((
-                        found,
-                        value.get("timestamp").and_then(parse_timestamp_value_ms),
-                    ));
-                }
+        match decode_rate_limit(&value, is_rate_text) {
+            RateLimitObservation::Unchanged => {}
+            RateLimitObservation::Cleared => latest = None,
+            RateLimitObservation::Reported { reason, timestamp } => {
+                latest = Some((
+                    reason.to_owned(),
+                    timestamp.and_then(parse_timestamp_value_ms),
+                ));
             }
-            _ => {}
         }
     }
     latest
@@ -955,58 +897,20 @@ fn parse_json_document(raw: &str) -> Option<Value> {
     serde_json::from_str(&trimmed[start..]).ok()
 }
 
-fn muse_allowance(value: &Value) -> Option<SessionQuotaUsage> {
-    let allowance = value.get("allowance")?;
-    if allowance.is_null() {
-        return None;
-    }
-    let tier = allowance
-        .get("tier")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
-    let primary_window = allowance
-        .get("window")
-        .and_then(|window| window_from_usage(window, None));
-    let secondary_window = allowance
-        .get("weekly")
-        .and_then(|window| window_from_usage(window, Some(10_080)));
+fn quota_from_allowance(
+    tier: Option<&str>,
+    primary: Option<&Value>,
+    weekly: Option<&Value>,
+    primary_default_minutes: Option<u64>,
+) -> Option<SessionQuotaUsage> {
+    let primary_window =
+        primary.and_then(|window| window_from_usage(window, primary_default_minutes));
+    let secondary_window = weekly.and_then(|window| window_from_usage(window, Some(10_080)));
     if tier.is_none() && primary_window.is_none() && secondary_window.is_none() {
         return None;
     }
     Some(SessionQuotaUsage {
-        tier,
-        primary_window,
-        secondary_window,
-        exhausted_reason: None,
-        observed_at_ms: None,
-    })
-}
-
-fn agy_allowance(value: &Value) -> Option<SessionQuotaUsage> {
-    if value.get("allowance").is_some() {
-        return muse_allowance(value);
-    }
-    if value.get("window").is_some() || value.get("weekly").is_some() {
-        let wrapped = serde_json::json!({ "allowance": value });
-        return muse_allowance(&wrapped);
-    }
-    let tier = value
-        .get("tier")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
-    let primary_window = value
-        .get("primary_window")
-        .and_then(|window| window_from_usage(window, Some(300)));
-    let secondary_window = value
-        .get("secondary_window")
-        .and_then(|window| window_from_usage(window, Some(10_080)));
-    if tier.is_none() && primary_window.is_none() && secondary_window.is_none() {
-        return None;
-    }
-    Some(SessionQuotaUsage {
-        tier,
+        tier: tier.map(ToOwned::to_owned),
         primary_window,
         secondary_window,
         exhausted_reason: None,
@@ -1134,7 +1038,7 @@ fn claude_json_plan(home_override: Option<&Path>) -> Option<String> {
     let home = home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
-    let raw = fs::read_to_string(home.join(".claude.json")).ok()?;
+    let raw = fs::read_to_string(claude_quota::local_account_path(&home)).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
     let account = value.get("oauthAccount")?;
     string_field(account, "organizationType")
@@ -1186,7 +1090,7 @@ fn credentials_path(home_override: Option<&Path>) -> Option<PathBuf> {
     let home = home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
-    Some(home.join(".claude").join(".credentials.json"))
+    Some(claude_quota::credentials_path(&home))
 }
 
 fn read_claude_credentials(path: &Path) -> Option<ClaudeCredentials> {
@@ -1214,14 +1118,14 @@ fn read_claude_credentials(path: &Path) -> Option<ClaudeCredentials> {
 }
 
 fn fetch_claude_oauth_usage(token: &str) -> Option<Value> {
-    fetch_claude_oauth_json(token, "usage")
+    fetch_claude_oauth_json(token, OAuthEndpoint::Usage)
 }
 
 fn fetch_claude_oauth_profile(token: &str) -> Option<Value> {
-    fetch_claude_oauth_json(token, "profile")
+    fetch_claude_oauth_json(token, OAuthEndpoint::Profile)
 }
 
-fn fetch_claude_oauth_json(token: &str, endpoint: &str) -> Option<Value> {
+fn fetch_claude_oauth_json(token: &str, endpoint: OAuthEndpoint) -> Option<Value> {
     if token.is_empty()
         || token
             .chars()
@@ -1241,7 +1145,7 @@ fn fetch_claude_oauth_json(token: &str, endpoint: &str) -> Option<Value> {
 }
 
 #[cfg(unix)]
-fn fetch_claude_oauth_unix(token: &str, endpoint: &str) -> Option<Value> {
+fn fetch_claude_oauth_unix(token: &str, endpoint: OAuthEndpoint) -> Option<Value> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1253,8 +1157,10 @@ fn fetch_claude_oauth_unix(token: &str, endpoint: &str) -> Option<Value> {
     );
     let path = std::env::temp_dir().join(name);
     let _cleanup = TempSecret(&path);
+    let curl_timeout = PROBE_TIMEOUT.as_secs().to_string();
     let body = format!(
-        "silent\nmax-time = 3\nurl = \"https://api.anthropic.com/api/oauth/{endpoint}\"\nheader = \"Accept: application/json\"\nheader = \"anthropic-beta: oauth-2025-04-20\"\nheader = \"User-Agent: claude-code/2.1.312\"\nheader = \"Authorization: Bearer {token}\"\n"
+        "silent\nmax-time = {curl_timeout}\n{}",
+        endpoint.curl_config_request(token)
     );
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -1270,7 +1176,7 @@ fn fetch_claude_oauth_unix(token: &str, endpoint: &str) -> Option<Value> {
             "--fail",
             "--silent",
             "--max-time",
-            "3",
+            &curl_timeout,
             "--config",
             &path.to_string_lossy(),
         ],
@@ -1314,45 +1220,6 @@ fn is_rate_text(text: &str) -> bool {
             || lower.contains("limit");
     }
     false
-}
-
-fn first_rate_string(value: &Value, depth: usize) -> Option<String> {
-    if depth > 4 {
-        return None;
-    }
-    match value {
-        Value::String(text) if text.len() <= 500 && is_rate_text(text) => Some(text.clone()),
-        Value::Object(map) => {
-            for (key, child) in map {
-                if matches!(
-                    key.as_str(),
-                    "uuid"
-                        | "sessionId"
-                        | "parentUuid"
-                        | "cwd"
-                        | "timestamp"
-                        | "requestDigest"
-                        | "shapeHash"
-                        | "id"
-                ) {
-                    continue;
-                }
-                if let Some(found) = first_rate_string(child, depth + 1) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(items) => {
-            for item in items.iter().take(8) {
-                if let Some(found) = first_rate_string(item, depth + 1) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -1411,6 +1278,109 @@ mod tests {
         fs::set_permissions(path, perms).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claude_oauth_requests_use_a_private_config_and_scrubbed_curl() {
+        const CHILD: &str = "FL_TEST_CLAUDE_OAUTH_CURL_CHILD";
+        const CANARIES: &[&str] = &[
+            "ANTHROPIC_API_KEY",
+            "FL_HUB_CLAUDE_BIN",
+            "FL_VAULT_MASTER_KEY",
+            "GITHUB_TOKEN",
+            "HTTPS_PROXY",
+            "OPENAI_API_KEY",
+        ];
+        if let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let secrets = home.join("secrets");
+            let token = "mock-token+/=";
+            let argv = home.join("argv");
+            for (endpoint, fetch, expected) in [
+                (
+                    "usage",
+                    fetch_claude_oauth_usage as fn(&str) -> Option<Value>,
+                    Some(serde_json::json!({"ok": true})),
+                ),
+                (
+                    "profile",
+                    fetch_claude_oauth_profile,
+                    Some(serde_json::json!({"ok": true})),
+                ),
+                ("usage", fetch_claude_oauth_usage, None),
+            ] {
+                if expected.is_none() {
+                    fs::write(home.join("fail"), "").unwrap();
+                }
+                assert_eq!(fetch(token), expected);
+                let args = fs::read_to_string(&argv).unwrap();
+                let args: Vec<_> = args.lines().collect();
+                let [flags @ .., config_path] = args.as_slice() else {
+                    panic!("missing curl arguments");
+                };
+                assert_eq!(flags, ["--fail", "--silent", "--max-time", "3", "--config"]);
+                assert_eq!(Path::new(config_path).parent(), Some(secrets.as_path()));
+                assert!(!Path::new(config_path).exists());
+                assert_eq!(fs::read_to_string(home.join("mode")).unwrap(), "600\n");
+                assert_eq!(
+                    fs::read_to_string(home.join("config")).unwrap(),
+                    format!(
+                        "silent\nmax-time = 3\nurl = \"https://api.anthropic.com/api/oauth/{endpoint}\"\nheader = \"Accept: application/json\"\nheader = \"anthropic-beta: oauth-2025-04-20\"\nheader = \"User-Agent: claude-code/2.1.312\"\nheader = \"Authorization: Bearer mock-token+/=\"\n"
+                    )
+                );
+                fs::remove_file(&argv).unwrap();
+            }
+            for token in ["", "bad\"token", "bad\ntoken", "bad\rtoken", "bad\\token"] {
+                assert_eq!(fetch_claude_oauth_usage(token), None);
+                assert_eq!(fetch_claude_oauth_profile(token), None);
+            }
+            assert!(!argv.exists());
+            assert_eq!(fs::read_dir(&secrets).unwrap().count(), 0);
+            let auth = claude_quota_uncached(Some(&home), Some(&home.join("claude")), None);
+            assert_eq!(auth.and_then(|quota| quota.tier).as_deref(), Some("pro"));
+            return;
+        }
+
+        // A separate test process keeps PATH, TMPDIR and the canaries local to this fixture.
+        let home = tempfile::tempdir().unwrap();
+        let secrets = home.path().join("secrets");
+        fs::create_dir(&secrets).unwrap();
+        write_script(
+            &home.path().join("claude"),
+            "#!/bin/sh\nset -eu\ntest \"$#\" -eq 3\ntest \"$1\" = auth\ntest \"$2\" = status\ntest \"$3\" = --json\nprintf '%s\\n' '{\"subscriptionType\":\"pro\"}'\n",
+        );
+        write_script(
+            &home.path().join("curl"),
+            r#"#!/bin/sh
+set -eu
+test -z "${ANTHROPIC_API_KEY+x}${FL_HUB_CLAUDE_BIN+x}${FL_VAULT_MASTER_KEY+x}${GITHUB_TOKEN+x}${HTTPS_PROXY+x}${OPENAI_API_KEY+x}"
+printf '%s\n' "$@" > "$HOME/argv"
+/usr/bin/stat -c %a "$6" > "$HOME/mode"
+/usr/bin/cat "$6" > "$HOME/config"
+test ! -e "$HOME/fail"
+printf 'mock probe\n{"ok":true}\n'
+"#,
+        );
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "direct_quota::tests::claude_oauth_requests_use_a_private_config_and_scrubbed_curl",
+            ])
+            .env_clear()
+            .env(CHILD, home.path())
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .env("TMPDIR", secrets)
+            .envs(CANARIES.iter().map(|name| (name, "mock-canary")))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "child test failed: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+        assert!(home.path().join("config").is_file());
+    }
+
     fn counter(path: &Path) -> u64 {
         fs::read_to_string(path)
             .ok()
@@ -1433,6 +1403,77 @@ mod tests {
                 std::env::remove_var("FL_WIRE_DISABLE_HOST_DISCOVERY");
             }
         }
+    }
+
+    #[test]
+    fn muse_account_quota_preserves_native_allowance_precedence() {
+        with_probe_lock(|| {
+            let _clear = ClearProbeEnv;
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path();
+            let output = home.join("output");
+            let script = home.join("muse");
+            write_script(
+                &script,
+                &format!(
+                    "#!/bin/sh\n[ \"$#\" = 2 ] && [ \"$1\" = usage ] && [ \"$2\" = --json ] || exit 42\nprintf 'startup message\\n'\ncat '{}'\n",
+                    output.display()
+                ),
+            );
+            // SAFETY: this test holds PROBE_LOCK until `_clear` drops.
+            unsafe { std::env::set_var("FL_HUB_MUSE_BIN", &script) };
+
+            let read = |value: Value| {
+                fs::write(&output, value.to_string()).unwrap();
+                expire_direct_quota_cache();
+                let before = now_ms();
+                let quota = muse_account_quota(Some(home));
+                quota.map(|mut quota| {
+                    let observed = quota.observed_at_ms.take().unwrap();
+                    assert!((before..=now_ms()).contains(&observed));
+                    serde_json::to_value(quota).unwrap()
+                })
+            };
+            assert_eq!(
+                read(serde_json::json!({"allowance": {
+                    "tier": "  Pro  ",
+                    "window": {
+                        "usedPercent": 0, "used_percent": 85,
+                        "windowDurationMins": 0, "window_minutes": 300,
+                        "resetsAtMs": 4100000000000.75, "resets_at_ms": 0
+                    },
+                    "weekly": {
+                        "usedPercent": "bad", "used_percent": 11.25,
+                        "resets_at": "2100-01-01T00:00:00Z."
+                    }
+                }})),
+                Some(serde_json::json!({
+                    "tier": "  Pro  ",
+                    "primary_window": {"used_percent": 0.0, "window_minutes": 0, "resets_at_ms": 4100000000000u64},
+                    "secondary_window": {"used_percent": 11.25, "window_minutes": 10080, "resets_at_ms": 4102444800000u64}
+                }))
+            );
+            assert_eq!(
+                read(serde_json::json!({"allowance": {
+                    "tier": "",
+                    "window": {"utilization": 0.125, "resets_at": null, "resetsAt": 1},
+                    "weekly": {"used_percentage": 89, "resetsAtMs": 0, "resets_at": 4100000000u64}
+                }})),
+                Some(serde_json::json!({"primary_window": {"used_percent": 0.125}}))
+            );
+            for allowance in [
+                Value::Null,
+                serde_json::json!([]),
+                serde_json::json!({"tier": "", "window": {"usedPercent": ""}}),
+            ] {
+                assert_eq!(
+                    read(
+                        serde_json::json!({"allowance": allowance, "tier": "outside", "window": {"usedPercent": 12}})
+                    ),
+                    None
+                );
+            }
+        });
     }
 
     #[test]
@@ -1978,12 +2019,7 @@ mod tests {
     }
 
     fn agy_fixture_live() -> AgyLive {
-        AgyLive {
-            buckets: parse_agy_buckets(&serde_json::from_str(AGY_SUMMARY).unwrap()),
-            models: parse_agy_model_quotas(&serde_json::from_str(AGY_STATUS).unwrap()),
-            tier: parse_agy_tier(&serde_json::from_str(AGY_STATUS).unwrap()),
-            observed_at_ms: None,
-        }
+        AgyLive::from_responses(Some(AGY_SUMMARY), Some(AGY_STATUS))
     }
 
     fn near(a: f64, b: f64) -> bool {
@@ -2053,12 +2089,9 @@ mod tests {
     #[test]
     fn agy_live_parsers_handle_odd_shapes() {
         // protobuf JSON omits a zero fraction: a bucket with a reset time and none is empty.
-        let doc: Value = serde_json::from_str(
-            r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","resetTime":"2026-11-01T06:46:15Z"},
-                {"bucketId":"gemini-weekly"}, {"window":"5h","remainingFraction":0.5}]}]}"#,
-        )
-        .unwrap();
-        let buckets = parse_agy_buckets(&doc);
+        let doc = r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","resetTime":"2026-11-01T06:46:15Z"},
+                {"bucketId":"gemini-weekly"}, {"window":"5h","remainingFraction":0.5}]}]}"#;
+        let buckets = AgyLive::from_responses(Some(doc), None).buckets;
         assert_eq!(
             buckets.len(),
             1,
@@ -2070,18 +2103,16 @@ mod tests {
         );
         assert!(near(buckets[0].used_percent, 100.0));
         // The fraction is clamped.
-        let over: Value = serde_json::from_str(
-            r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":1.5},
-                {"bucketId":"gemini-weekly","remainingFraction":-1}]}]}"#,
-        )
-        .unwrap();
-        let used: Vec<f64> = parse_agy_buckets(&over)
+        let over = r#"{"groups":[{"buckets":[{"bucketId":"gemini-5h","remainingFraction":1.5},
+                {"bucketId":"gemini-weekly","remainingFraction":-1}]}]}"#;
+        let used: Vec<f64> = AgyLive::from_responses(Some(over), None)
+            .buckets
             .iter()
             .map(|b| b.used_percent)
             .collect();
         assert_eq!(used, vec![0.0, 100.0]);
         // Tier: the plan name wins, the tier enum is the fallback, and neither is an error.
-        let tier = |s: &str| parse_agy_tier(&serde_json::from_str(s).unwrap());
+        let tier = |s: &str| AgyLive::from_responses(None, Some(s)).tier;
         assert_eq!(
             tier(r#"{"userStatus":{"planStatus":{"planInfo":{"planName":" Ultra "}}}}"#).as_deref(),
             Some("ultra")
@@ -2097,15 +2128,42 @@ mod tests {
         assert_eq!(agy_live_usage(&AgyLive::default(), None), None);
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct QuotaRequest {
+        request_line: String,
+        csrf: String,
+        content_type: String,
+        body: Vec<u8>,
+    }
+
     struct QuotaStub {
         port: u16,
-        seen: std::sync::Arc<Mutex<Vec<(String, String)>>>,
+        seen: std::sync::Arc<Mutex<Vec<QuotaRequest>>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         handle: thread::JoinHandle<()>,
     }
 
     impl QuotaStub {
         fn calls(&self) -> Vec<(String, String)> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| {
+                    (
+                        request
+                            .request_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_string(),
+                        request.csrf.clone(),
+                    )
+                })
+                .collect()
+        }
+
+        fn requests(&self) -> Vec<QuotaRequest> {
             self.seen.lock().unwrap().clone()
         }
         fn shutdown(self) {
@@ -2117,6 +2175,13 @@ mod tests {
     /// A loopback language server answering the quota calls (and the model config call that
     /// discovery makes) with the fixtures above.
     fn spawn_quota_stub(summary: &'static str, status: &'static str) -> QuotaStub {
+        spawn_quota_stub_with_status((200, summary), (200, status))
+    }
+
+    fn spawn_quota_stub_with_status(
+        summary: (u16, &'static str),
+        status: (u16, &'static str),
+    ) -> QuotaStub {
         use std::io::{BufRead, BufReader};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -2143,7 +2208,9 @@ mod tests {
                 if request_line.is_empty() {
                     continue; // the listening probe connects and hangs up
                 }
-                let (mut csrf, mut len) = (String::new(), 0usize);
+                let mut csrf = String::new();
+                let mut content_type = String::new();
+                let mut len = 0usize;
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
@@ -2153,6 +2220,8 @@ mod tests {
                     if let Some((name, value)) = line.split_once(':') {
                         if name.eq_ignore_ascii_case("x-codeium-csrf-token") {
                             csrf = value.trim().to_string();
+                        } else if name.eq_ignore_ascii_case("content-type") {
+                            content_type = value.trim().to_string();
                         } else if name.eq_ignore_ascii_case("content-length") {
                             len = value.trim().parse().unwrap();
                         }
@@ -2165,23 +2234,31 @@ mod tests {
                     .nth(1)
                     .unwrap_or("")
                     .to_string();
-                let reply = if path.ends_with("/RetrieveUserQuotaSummary") {
+                let (code, reply) = if path.ends_with("/RetrieveUserQuotaSummary") {
                     summary
                 } else if path.ends_with("/GetUserStatus") {
                     status
                 } else if path.ends_with("/GetCascadeModelConfigData") {
                     // The status document's model block, without the `userStatus` wrapper.
-                    r#"{"defaultOverrideModelConfig":{"modelOrAlias":{"model":"MODEL_PLACEHOLDER_M12"}},
-                        "clientModelConfigs":[{"modelId":"claude-opus-5-5","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M12"}}]}"#
+                    (
+                        200,
+                        r#"{"defaultOverrideModelConfig":{"modelOrAlias":{"model":"MODEL_PLACEHOLDER_M12"}},
+                        "clientModelConfigs":[{"modelId":"claude-opus-5-5","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M12"}}]}"#,
+                    )
                 } else {
-                    "{}"
+                    (200, "{}")
                 };
-                seen_t.lock().unwrap().push((path, csrf));
+                seen_t.lock().unwrap().push(QuotaRequest {
+                    request_line: request_line.trim_end().to_string(),
+                    csrf,
+                    content_type,
+                    body,
+                });
                 let mut out = stream;
                 let _ = std::io::Write::write_all(
                     &mut out,
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        "HTTP/1.1 {code} fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                         reply.len()
                     )
                     .as_bytes(),
@@ -2193,6 +2270,45 @@ mod tests {
             seen,
             stop,
             handle,
+        }
+    }
+
+    #[test]
+    fn agy_quota_request_parity_preserves_wire_shape_and_summary_gate() {
+        let request = |method| QuotaRequest {
+            request_line: format!(
+                "POST /exa.language_server_pb.LanguageServerService/{method} HTTP/1.1"
+            ),
+            csrf: "fixture-csrf".to_string(),
+            content_type: "application/json".to_string(),
+            body: b"{}".to_vec(),
+        };
+
+        for (summary, status, expected_buckets, expected_tier) in [
+            ((503, AGY_SUMMARY), (200, AGY_STATUS), false, None),
+            ((200, ""), (200, AGY_STATUS), false, Some("pro")),
+            ((200, "malformed"), (200, AGY_STATUS), false, Some("pro")),
+            ((200, AGY_SUMMARY), (503, AGY_STATUS), true, None),
+            ((200, "{}"), (200, "{}"), false, None),
+        ] {
+            let stub = spawn_quota_stub_with_status(summary, status);
+            let result = fetch_agy_live(stub.port, "fixture-csrf");
+            let requests = stub.requests();
+            stub.shutdown();
+
+            let mut expected = vec![request("RetrieveUserQuotaSummary")];
+            if summary.0 == 200 {
+                expected.push(request("GetUserStatus"));
+            }
+            assert_eq!(requests, expected);
+            if expected_buckets || expected_tier.is_some() {
+                let live = result.expect("usable quota evidence");
+                assert_eq!(!live.buckets.is_empty(), expected_buckets);
+                assert_eq!(live.tier.as_deref(), expected_tier);
+                assert!(live.observed_at_ms.is_some());
+            } else {
+                assert_eq!(result, None);
+            }
         }
     }
 
@@ -2304,6 +2420,61 @@ mod tests {
             assert_eq!(live.tier.as_deref(), Some("pro"));
             assert!(stub.calls().iter().all(|(_, csrf)| csrf == "env-csrf"));
             stub.shutdown();
+        });
+    }
+
+    #[test]
+    fn agy_account_quota_preserves_override_shape_precedence() {
+        with_probe_lock(|| {
+            let _clear = ClearProbeEnv;
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path();
+            let output = home.join("quota.json");
+            let mtime_ms = 1_700_000_000_000u64;
+            // SAFETY: this test holds PROBE_LOCK until `_clear` drops.
+            unsafe { std::env::set_var("FL_AGY_QUOTA_JSON", &output) };
+            let read = |value: Value| {
+                fs::write(&output, value.to_string()).unwrap();
+                fs::File::open(&output)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(mtime_ms))
+                    .unwrap();
+                expire_direct_quota_cache();
+                agy_account_quota(Some(home), &AgyQuotaTarget::default())
+                    .map(|quota| serde_json::to_value(quota).unwrap())
+            };
+            for value in [
+                serde_json::json!({"allowance": {"tier": "", "window": {"usedPercent": 0}}, "tier": "outside", "window": {"usedPercent": 5}}),
+                serde_json::json!({"tier": "", "window": {"usedPercent": 0}, "primary_window": {"usedPercent": 5}}),
+            ] {
+                assert_eq!(
+                    read(value),
+                    Some(
+                        serde_json::json!({"primary_window": {"used_percent": 0.0}, "observed_at_ms": mtime_ms})
+                    )
+                );
+            }
+            assert_eq!(
+                read(serde_json::json!({
+                    "tier": "Pro",
+                    "primary_window": {"usedPercent": "bad", "used_percent": 1.25, "resets_at": 4100000000u64},
+                    "secondary_window": {"usedPercentage": 99, "used_percentage": 2, "window_minutes": 0}
+                })),
+                Some(serde_json::json!({
+                    "tier": "Pro",
+                    "primary_window": {"used_percent": 1.25, "window_minutes": 300, "resets_at_ms": 4100000000000u64},
+                    "secondary_window": {"used_percent": 2.0, "window_minutes": 0},
+                    "observed_at_ms": mtime_ms
+                }))
+            );
+            for value in [
+                serde_json::json!({"allowance": null, "tier": "outside", "window": {"usedPercent": 5}}),
+                serde_json::json!({"allowance": "bad", "window": {"usedPercent": 5}}),
+                serde_json::json!({"window": null, "primary_window": {"usedPercent": 5}}),
+                serde_json::json!({"weekly": [], "secondary_window": {"usedPercent": 5}}),
+            ] {
+                assert_eq!(read(value), None);
+            }
         });
     }
 

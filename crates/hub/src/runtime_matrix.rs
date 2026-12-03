@@ -29,6 +29,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use ferrohost_lemonade_model_evidence as lemonade_models;
+use ferrohost_ollama_model_evidence as ollama_models;
 use fl_core::telemetry::AdapterKind;
 use fl_core::{
     AcpOperation, ConformanceState, OperationEvidence, SessionProtocolKind, VendorDescriptor,
@@ -106,32 +108,28 @@ pub enum LocalEngineKind {
 }
 
 pub fn default_local_engines() -> Vec<LocalEngineSpec> {
-    vec![
-        LocalEngineSpec {
-            name: "ollama".into(),
-            port: 11434,
-            path: "/api/tags".into(),
-            kind: LocalEngineKind::Ollama,
-        },
-        LocalEngineSpec {
-            name: "lemonade-8000".into(),
-            port: 8000,
-            path: "/v1/models".into(),
-            kind: LocalEngineKind::OpenAiModels,
-        },
-        LocalEngineSpec {
-            name: "lemonade-8097".into(),
-            port: 8097,
-            path: "/v1/models".into(),
-            kind: LocalEngineKind::OpenAiModels,
-        },
-        LocalEngineSpec {
-            name: "lemonade-13305".into(),
-            port: 13305,
-            path: "/v1/models".into(),
-            kind: LocalEngineKind::OpenAiModels,
-        },
+    [
+        (
+            LocalEngineKind::Ollama,
+            ollama_models::MODELS_PATH,
+            ollama_models::DEFAULT_PROBES.as_slice(),
+        ),
+        (
+            LocalEngineKind::OpenAiModels,
+            lemonade_models::MODELS_PATH,
+            lemonade_models::DEFAULT_PROBES.as_slice(),
+        ),
     ]
+    .into_iter()
+    .flat_map(|(kind, path, defaults)| {
+        defaults.iter().map(move |&(name, port)| LocalEngineSpec {
+            name: name.into(),
+            port,
+            path: path.into(),
+            kind,
+        })
+    })
+    .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -766,7 +764,7 @@ pub fn find_binary(name: &str, path_env: &str, home: Option<&Path>) -> Option<Pa
         .find(|p| p.is_absolute() && is_executable_file(p))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -1107,25 +1105,16 @@ fn parse_model_ids(kind: LocalEngineKind, body: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return Vec::new();
     };
-    let (list, keys): (&str, &[&str]) = match kind {
-        LocalEngineKind::Ollama => ("models", &["name", "model"]),
-        LocalEngineKind::OpenAiModels => ("data", &["id"]),
+    let (rows, model_id): (_, fn(&Value) -> Option<&str>) = match kind {
+        LocalEngineKind::Ollama => (ollama_models::rows(&value), ollama_models::probe_id),
+        LocalEngineKind::OpenAiModels => (lemonade_models::rows(&value), lemonade_models::probe_id),
     };
-    value
-        .get(list)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    keys.iter()
-                        .find_map(|k| item.get(*k).and_then(Value::as_str))
-                })
-                .take(MAX_LOCAL_MODELS)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    rows.into_iter()
+        .flatten()
+        .filter_map(model_id)
+        .take(MAX_LOCAL_MODELS)
+        .map(str::to_string)
+        .collect()
 }
 
 pub(crate) fn elapsed_ms(since: Instant) -> u64 {
@@ -1714,6 +1703,69 @@ mod tests {
             LOCAL_TIMEOUT,
         );
         assert_eq!(st.models, ["Qwen3-8B"]);
+    }
+
+    #[test]
+    fn local_probe_defaults_keep_order_and_endpoints() {
+        let defaults = default_local_engines();
+        let observed: Vec<_> = defaults
+            .iter()
+            .map(|spec| (spec.name.as_str(), spec.port, spec.path.as_str(), spec.kind))
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                ("ollama", 11434, "/api/tags", LocalEngineKind::Ollama),
+                (
+                    "lemonade-8000",
+                    8000,
+                    "/v1/models",
+                    LocalEngineKind::OpenAiModels
+                ),
+                (
+                    "lemonade-8097",
+                    8097,
+                    "/v1/models",
+                    LocalEngineKind::OpenAiModels
+                ),
+                (
+                    "lemonade-13305",
+                    13305,
+                    "/v1/models",
+                    LocalEngineKind::OpenAiModels
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn local_model_ids_keep_native_order_and_raw_values() {
+        let ollama = r#"{"models":[
+            {"name":" z ","model":"alternate"},
+            {"name":"","model":"ignored"},
+            {"name":false,"model":"fallback"},
+            {"name":null,"model":" z "},
+            {"model":"only"},
+            {"model":1},
+            "ignored",
+            {}
+        ]}"#;
+        assert_eq!(
+            parse_model_ids(LocalEngineKind::Ollama, ollama),
+            [" z ", "", "fallback", " z ", "only"]
+        );
+
+        let openai = r#"{"data":[
+            {"id":" z ","downloaded":false},
+            {"name":"ignored"},
+            {"id":""},
+            {"id":" z ","labels":["image"]},
+            {"id":1}
+        ]}"#;
+        assert_eq!(
+            parse_model_ids(LocalEngineKind::OpenAiModels, openai),
+            [" z ", "", " z "]
+        );
     }
 
     #[test]

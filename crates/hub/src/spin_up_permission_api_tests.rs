@@ -38,8 +38,9 @@ struct Catalogs;
 
 impl Catalogs {
     fn install() -> Self {
-        crate::vendors_api::TEST_CATALOG_REGISTRY
-            .with(|slot| *slot.borrow_mut() = Some(fl_vendor_adapters::default_catalog_registry()));
+        crate::vendors_api::TEST_CATALOG_REGISTRY.with(|slot| {
+            *slot.borrow_mut() = Some(fl_vendor_adapter_compat::default_catalog_registry())
+        });
         Self
     }
 }
@@ -167,6 +168,15 @@ fn a_peer_needs_the_owner_for_a_permission_past_the_unconfirmed_presets() {
                 body("ada", "codex"),
                 "permission_policy",
                 policy("accept-edits", "off", "acknowledge"),
+            ),
+            200,
+        ),
+        (
+            "muse policy sandbox off",
+            with(
+                body("ada", "muse"),
+                "permission_policy",
+                policy("auto", "off", "acknowledge"),
             ),
             200,
         ),

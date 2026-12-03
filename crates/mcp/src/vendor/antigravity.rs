@@ -4,9 +4,11 @@
 //! with a secret header is refused for Antigravity alone (MCP spec §4.2).
 //! Antigravity has no SSE; its remote key is `serverUrl`.
 
+use super::native::ANTIGRAVITY;
 use super::{Fields, FileRefusal, Rendered, Vendor, VendorFile, VendorRefusal};
-use super::{Kind, args, command, env, headers, json, refuse, url};
-use crate::catalog::{EnvValue, HeaderValue, Server, Transport, VendorName};
+use super::{json, open_project};
+use crate::catalog::{Server, VendorName};
+use ferrohost_antigravity_mcp_target::PROJECT_MCP_TARGET;
 use std::path::Path;
 
 pub struct Antigravity;
@@ -17,68 +19,20 @@ impl Vendor for Antigravity {
     }
 
     fn title(&self) -> &'static str {
-        "Antigravity"
+        PROJECT_MCP_TARGET.title
     }
 
     fn target(&self) -> &'static str {
-        ".agents/mcp_config.json"
+        PROJECT_MCP_TARGET.path
     }
 
     fn render(&self, name: &str, server: &Server) -> Result<Rendered, VendorRefusal> {
-        let refuse = |reason: String| refuse(VendorName::Antigravity, name, reason);
-        let mut fields = Fields::default();
-        match server.transport {
-            Transport::Stdio => {
-                fields.text("command", command(server));
-                fields.list("args", args(server));
-                let mut literals = Vec::new();
-                for (key, value) in env(server) {
-                    match value {
-                        EnvValue::Literal(v) => literals.push((key.clone(), v.clone())),
-                        EnvValue::Secret { .. } => {
-                            let var = value.secret_var(key).expect("a secret names a variable");
-                            if var != key {
-                                return Err(refuse(format!(
-                                    "`env.{key}` reads the variable `{var}`, but a stdio server \
-                                     inherits Antigravity's environment, so a secret cannot be \
-                                     read under another name"
-                                )));
-                            }
-                        }
-                    }
-                }
-                fields.map("env", literals);
-            }
-            Transport::Sse => {
-                return Err(refuse(
-                    "Antigravity does not support the legacy SSE transport; only a streamable \
-                     HTTP endpoint or a stdio server"
-                        .into(),
-                ));
-            }
-            Transport::Http => {
-                fields.text("serverUrl", url(server));
-                let mut literals = Vec::new();
-                for (header, value) in headers(server) {
-                    match value {
-                        HeaderValue::Literal(v) => literals.push((header.clone(), v.clone())),
-                        HeaderValue::Secret { .. } => {
-                            return Err(refuse(format!(
-                                "the header `{header}` is a secret, and Antigravity expands no \
-                                 `${{…}}` in a header, so a secret header cannot reach the server"
-                            )));
-                        }
-                    }
-                }
-                fields.map("headers", literals);
-            }
-        }
+        let fields = Fields::from(ANTIGRAVITY.render(name, server)?);
         Ok(json::render(&fields.0))
     }
 
     fn open(&self, path: &Path, bytes: Option<&[u8]>) -> Result<VendorFile, FileRefusal> {
-        let kind = Kind::Json(json::open(path, bytes)?);
-        Ok(VendorFile { kind })
+        open_project(PROJECT_MCP_TARGET, path, bytes)
     }
 }
 

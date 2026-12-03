@@ -6,6 +6,18 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+ferrohost-claude-session-maintenance = { path = "../../submodules/FerroHost/adapters/claude/session-maintenance" }
+ferrohost-antigravity-mcp-target = { path = "../../submodules/FerroHost/adapters/antigravity/mcp-target" }
+ferrohost-claude-mcp-target = { path = "../../submodules/FerroHost/adapters/claude/mcp-target" }
+ferrohost-codex-mcp-target = { path = "../../submodules/FerroHost/adapters/codex/mcp-target" }
+ferrohost-grok-mcp-target = { path = "../../submodules/FerroHost/adapters/grok/mcp-target" }
+ferrohost-muse-mcp-target = { path = "../../submodules/FerroHost/adapters/muse/mcp-target" }
+ferrohost-antigravity-permission-syntax = { path = "../../submodules/FerroHost/adapters/antigravity/permission-syntax" }
+ferrohost-claude-settings-syntax = { path = "../../submodules/FerroHost/adapters/claude/settings-syntax" }
+ferrohost-claude-terminal = { path = "../../submodules/FerroHost/adapters/claude/terminal" }
+ferrohost-codex-permission-syntax = { path = "../../submodules/FerroHost/adapters/codex/permission-syntax" }
+ferrohost-grok-permission-syntax = { path = "../../submodules/FerroHost/adapters/grok/permission-syntax" }
+ferrohost-muse-permission-syntax = { path = "../../submodules/FerroHost/adapters/muse/permission-syntax" }
 ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
 thiserror.workspace = true
 serde.workspace = true
@@ -19,6 +31,8 @@ globset.workspace = true
 tiktoken-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "3", features = ["full", "visit"] }
 tempfile.workspace = true
 
 [features]

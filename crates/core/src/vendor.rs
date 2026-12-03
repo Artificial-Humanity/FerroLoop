@@ -18,6 +18,7 @@
 //! [`AdapterKind`]: crate::telemetry::AdapterKind
 
 use crate::telemetry::{AdapterKind, RateCard};
+use ferrohost_contracts::McpProjectTarget;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
@@ -325,17 +326,17 @@ fn validate(d: &VendorDescriptor) -> Result<(), VendorError> {
     Ok(())
 }
 
-fn cli(id: &str, display: &str, binary: &str, mcp: Option<&str>) -> VendorDescriptor {
+fn cli(target: McpProjectTarget, binary: &str) -> VendorDescriptor {
     VendorDescriptor {
-        id: id.to_string(),
-        display_name: display.to_string(),
+        id: target.vendor_id.to_string(),
+        display_name: target.title.to_string(),
         transport: VendorTransport::SubscriptionCli {
             default_binary: binary.to_string(),
         },
         default_model: String::new(),
         default_context_window: 0,
         default_rate_card: RateCard::default(),
-        mcp_config_rel_path: mcp.map(str::to_string),
+        mcp_config_rel_path: Some(target.path.to_string()),
         slice_bounds: Vec::new(),
     }
 }
@@ -371,16 +372,11 @@ fn api(
 fn builtin_vendors() -> Vec<VendorDescriptor> {
     use ApiDialect::{AnthropicMessages, GeminiGenerateContent, OpenAiChatCompletions};
     vec![
-        cli("claude", "Claude Code", "claude", Some(".mcp.json")),
-        cli("codex", "Codex", "codex", Some(".codex/config.toml")),
-        cli(
-            "antigravity",
-            "Antigravity",
-            "agy",
-            Some(".agents/mcp_config.json"),
-        ),
-        cli("muse", "Muse", "muse", Some(".muse/settings.json")),
-        cli("grok", "Grok", "grok", Some(".grok/config.toml")),
+        cli(ferrohost_claude_mcp_target::PROJECT_MCP_TARGET, "claude"),
+        cli(ferrohost_codex_mcp_target::PROJECT_MCP_TARGET, "codex"),
+        cli(ferrohost_antigravity_mcp_target::PROJECT_MCP_TARGET, "agy"),
+        cli(ferrohost_muse_mcp_target::PROJECT_MCP_TARGET, "muse"),
+        cli(ferrohost_grok_mcp_target::PROJECT_MCP_TARGET, "grok"),
         api(
             "anthropic-api",
             "Anthropic API",

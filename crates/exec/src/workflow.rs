@@ -1086,6 +1086,14 @@ pub fn execute_workflow_step_with(
         .ok_or_else(|| ExecError::BadSelector(format!("project {} does not exist", run.project)))?;
     let project_root = PathBuf::from(&project.root);
 
+    let built_in_adapter = match &target {
+        StepTarget::Kind(kind) => Some(
+            AnyAdapter::new(*kind, options.binary_override.clone(), options.rate_card)
+                .with_env_pass(options.env_pass.clone()),
+        ),
+        StepTarget::Vendor(_) => None,
+    };
+
     let record_id = match run.steps.get(&step_id).and_then(|s| s.record_id.clone()) {
         Some(id) => id,
         None => {
@@ -1130,33 +1138,27 @@ pub fn execute_workflow_step_with(
         budget_usd_micros,
     };
 
-    let binary_override = options.binary_override.clone();
-    let env_pass = options.env_pass.clone();
-    let rate_card = options.rate_card;
     let outcome = std::thread::scope(|s| {
         s.spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("tokio current_thread runtime builds");
-            let adapter = match &target {
-                StepTarget::Kind(kind) => {
-                    AnyAdapter::new(*kind, binary_override, rate_card).with_env_pass(env_pass)
-                }
-                StepTarget::Vendor(id) => {
-                    // ⚠ With a hook, the hook is the whole build: `options.binary_override` and
-                    // `options.rate_card` are the five CLIs' settings and are not lent to a vendor.
-                    let build = match build_hook {
-                        Some(hook) => hook(id),
-                        None => AdapterBuild {
-                            binary_override,
-                            env_pass,
-                            rate_card,
-                            ..AdapterBuild::default()
-                        },
-                    };
-                    AnyAdapter::from_vendor_id(id, build)?
-                }
+            let adapter = if let Some(adapter) = built_in_adapter {
+                adapter
+            } else {
+                let id = target.wire();
+                // A hook supplies the whole vendor build, including its own binary and rate card.
+                let build = build_hook.map_or_else(
+                    || AdapterBuild {
+                        binary_override: options.binary_override.clone(),
+                        env_pass: options.env_pass.clone(),
+                        rate_card: options.rate_card,
+                        ..AdapterBuild::default()
+                    },
+                    |hook| hook(id),
+                );
+                AnyAdapter::from_vendor_id(id, build)?
             };
             rt.block_on(adapter.attempt(spec))
         })

@@ -10,7 +10,9 @@ use super::{Cx, safe_token, surface_of};
 use crate::permissions::facts::{ProvenFact, Surface};
 use crate::permissions::plan::{CompileRefusal, Origin, ReceiptClass, ReceiptSubject};
 use crate::permissions::policy::{Capability, Effect, Pattern, Posture, Rule};
-use serde_json::{Map, Value, json};
+use ferrohost_antigravity_permission_syntax::{
+    ACCEPT_EDITS_ARGS, AUTO_ARGS, BYPASS_ARGS, PLAN_ARGS, command_entry, settings_args,
+};
 
 /// `*` is the only wildcard. Iterative two-pointer matching: at most `pattern.len() *
 /// s.len()` steps, with no backtracking blow-up.
@@ -88,7 +90,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     let posture = cx.policy.posture;
     let bypass = posture == Posture::Bypass;
 
-    let (args, note, posture_class): (Vec<String>, &str, ReceiptClass) = match posture {
+    let (args, note, posture_class): (&[&str], &str, ReceiptClass) = match posture {
         Posture::Ask if cx.axes_only => {
             return Err(CompileRefusal::PostureNotEnforceable {
                 vendor,
@@ -97,31 +99,16 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
             });
         }
         Posture::Ask => (
-            vec![],
+            &[],
             "no flag: no explicit ask mode exists, so the vendor's default mode governs and is not pinned by this plan",
             ReceiptClass::Unsupported,
         ),
-        Posture::AcceptEdits => (
-            vec!["--mode".into(), "accept-edits".into()],
-            "launch flag",
-            ReceiptClass::Exact,
-        ),
-        Posture::Auto => (
-            vec!["--mode".into(), "auto".into()],
-            "launch flag",
-            ReceiptClass::Exact,
-        ),
-        Posture::Plan => (
-            vec!["--mode".into(), "plan".into()],
-            "launch flag",
-            ReceiptClass::Exact,
-        ),
-        Posture::Bypass => (
-            vec!["--dangerously-skip-permissions".into()],
-            "bypass; restart required",
-            ReceiptClass::Exact,
-        ),
+        Posture::AcceptEdits => (ACCEPT_EDITS_ARGS, "launch flag", ReceiptClass::Exact),
+        Posture::Auto => (AUTO_ARGS, "launch flag", ReceiptClass::Exact),
+        Posture::Plan => (PLAN_ARGS, "launch flag", ReceiptClass::Exact),
+        Posture::Bypass => (BYPASS_ARGS, "bypass; restart required", ReceiptClass::Exact),
     };
+    let args: Vec<_> = args.iter().copied().map(str::to_owned).collect();
     cx.args.extend(args.iter().cloned());
     let posture_requested = if posture == Posture::Auto {
         format!("posture Auto (auto_approval={})", cx.auto_approval.as_str())
@@ -308,7 +295,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                     commands.extend(mine.iter().cloned());
                     let n = mine.len();
                     cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(),
-                        mine.iter().map(|c| format!("command({c})")).collect(), ReceiptClass::StricterDowngrade, surface,
+                        mine.iter().map(|command| command_entry(command)).collect(), ReceiptClass::StricterDowngrade, surface,
                         format!("enumeration: {n} supplied exact command(s) pre-seeded ({skipped} of {total} matching skipped as not plain); everything else stays ask"));
                 }
                 (Capability::NetworkWeb | Capability::McpToolCall, Effect::Ask) => {
@@ -330,20 +317,12 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
         }
     }
 
-    let mut settings = Map::new();
     commands.sort();
     commands.dedup();
-    if !commands.is_empty() {
-        let allow: Vec<String> = commands.iter().map(|c| format!("command({c})")).collect();
-        settings.insert("permissions".to_owned(), json!({ "allow": allow }));
-    }
-    if let Some(b) = non_ws {
-        settings.insert("allowNonWorkspaceAccess".to_owned(), Value::Bool(b));
-    }
-    if !settings.is_empty() {
-        let s = serde_json::to_string(&Value::Object(settings))
-            .map_err(|e| CompileRefusal::InternalInvariant(e.to_string()))?;
-        cx.args.extend(["--settings".to_owned(), s]);
+    if let Some(args) = settings_args(&commands, non_ws)
+        .map_err(|e| CompileRefusal::InternalInvariant(e.to_string()))?
+    {
+        cx.args.extend(args);
     }
     Ok(())
 }

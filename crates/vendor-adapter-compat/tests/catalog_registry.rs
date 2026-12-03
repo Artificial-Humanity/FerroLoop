@@ -16,15 +16,11 @@ use fl_core::vendor_adapter::{
     Catalog, CatalogContext, CatalogSource, ColourToken, ModelOption, Provenance,
     VendorAdapterError, VendorCatalog,
 };
-use fl_vendor_adapters::default_catalog_registry;
+use fl_vendor_adapter_compat::default_catalog_registry;
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/grok/models_cache.json"
-);
-const CODEX_FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/codex/models_cache.json"
 );
 const MUSE_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/muse");
 
@@ -949,16 +945,25 @@ fn local_with_no_engine_running_is_an_empty_live_list() {
     assert_eq!(catalog.models_source.source, CatalogSource::Live);
     assert_eq!(catalog.models_source.max_age, Some(Duration::from_secs(60)));
     assert_eq!(postures(&catalog), [("auto", true)]);
-    assert_eq!(catalog.permission_modes, local.built_in().permission_modes);
+    assert!(catalog.permission_presets.is_empty());
+    assert_eq!(catalog.permission_source, Provenance::built_in());
+
+    let built_in = local.built_in();
+    assert_eq!(built_in.permission_modes, catalog.permission_modes);
+    assert_eq!(built_in.permission_presets, catalog.permission_presets);
+    assert_eq!(built_in.permission_source, catalog.permission_source);
 }
 
 // --- Codex ------------------------------------------------------------------
 
-fn write_codex_cache(home: &Path, contents: &[u8]) -> std::path::PathBuf {
+fn write_codex_cache(home: &Path) {
     let path = home.join(".codex/models_cache.json");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, contents).unwrap();
-    path
+    fs::write(
+        path,
+        br#"{"models": [{"slug": "fixture-model", "visibility": "list"}]}"#,
+    )
+    .unwrap();
 }
 
 fn set_mtime(path: &Path, at: std::time::SystemTime) {
@@ -971,185 +976,27 @@ fn set_mtime(path: &Path, at: std::time::SystemTime) {
 }
 
 #[test]
-fn codex_built_in_matches_todays_lists() {
-    let catalog = adapter("codex").built_in();
-    // `CODEX_DEFAULT_MODELS` in `discovery.rs` and `CODEX_MODEL_OPTIONS` in `ChatPane.tsx`.
-    assert_eq!(
-        ids(&catalog),
-        [
-            "gpt-6.1-terra",
-            "gpt-6.1-sol",
-            "gpt-6-astra",
-            "gpt-6-sol",
-            "gpt-6-luna"
-        ]
-    );
-    for model in &catalog.models {
-        // `THINKING_LEVEL_OPTIONS` in `AgentSettingsModal.tsx`.
-        assert_eq!(effort_ids(model), ["low", "medium", "high", "xhigh"]);
-        assert_eq!(model.default_effort, None);
-        assert!(!model.effort_required);
-        assert_eq!(model.context_window, None);
-        assert!(model.selectable_windows.is_empty());
-    }
-    // Codex has no `ask` posture.
-    assert_eq!(
-        postures(&catalog),
-        [
-            ("accept-edits", false),
-            ("auto", true),
-            ("plan", false),
-            ("bypass", false)
-        ]
-    );
-}
+fn codex_cache_keeps_ferroloop_permission_modes_and_presets() {
+    let codex = adapter("codex");
+    let built_in = codex.built_in();
+    let expected_postures = [
+        ("accept-edits", false),
+        ("auto", true),
+        ("plan", false),
+        ("bypass", false),
+    ];
+    assert_eq!(postures(&built_in), expected_postures);
+    assert_eq!(built_in.permission_source, Provenance::built_in());
 
-#[test]
-fn codex_cache_gives_listed_models_in_cache_order_observed_at_fetch_time() {
     let home = tempfile::tempdir().unwrap();
-    let path = write_codex_cache(home.path(), &fs::read(CODEX_FIXTURE).unwrap());
-    set_mtime(&path, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    write_codex_cache(home.path());
     let catalog = catalog_in("codex", home.path()).unwrap();
     catalog.validate().unwrap();
-    // The fixture's `fetched_at` is 2026-11-28T12:00:00.123456789Z; provenance keeps it to
-    // the nanosecond within the millisecond limit.
-    let fetched = UNIX_EPOCH + Duration::new(1_795_867_200, 123_456_789);
-    assert_eq!(
-        catalog.models_source,
-        Provenance {
-            source: CatalogSource::Cache,
-            observed_at: Some(fetched),
-            max_age: None,
-        }
-    );
-    assert_eq!(catalog.permission_source, Provenance::built_in());
-    assert_eq!(
-        ids(&catalog),
-        ["gpt-9-sol", "gpt-9-astra", "gpt-8-luna", "gpt-8-terra"]
-    );
-    assert!(catalog.models.iter().all(|m| !m.is_default));
-    assert_eq!(
-        catalog.permission_modes,
-        adapter("codex").built_in().permission_modes
-    );
-}
-
-/// Without a `fetched_at` (or with one that is not a time), the file modification time is used.
-#[test]
-fn codex_cache_without_a_fetch_time_is_observed_at_the_file_time() {
-    let home = tempfile::tempdir().unwrap();
-    let mtime = UNIX_EPOCH + Duration::from_millis(1_795_000_000_123);
-    for contents in [
-        &br#"{"models": [{"slug": "gpt-x", "visibility": "list"}]}"#[..],
-        br#"{"fetched_at": "yesterday", "models": [{"slug": "gpt-x", "visibility": "list"}]}"#,
-    ] {
-        let path = write_codex_cache(home.path(), contents);
-        set_mtime(&path, mtime);
-        let catalog = catalog_in("codex", home.path()).unwrap();
-        catalog.validate().unwrap();
-        assert_eq!(ids(&catalog), ["gpt-x"]);
-        assert_eq!(catalog.models_source.observed_at, Some(mtime));
-        assert_eq!(catalog.models_source.max_age, None);
-    }
-}
-
-#[test]
-fn codex_without_a_cache_or_listed_models_is_built_in() {
-    let codex = adapter("codex");
-    let home = tempfile::tempdir().unwrap();
-    assert_eq!(catalog_in("codex", home.path()).unwrap(), codex.built_in());
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let no_home = CatalogContext::new(None, &no_env, deadline);
-    assert_eq!(codex.catalog(&no_home).unwrap(), codex.built_in());
-
-    write_codex_cache(
-        home.path(),
-        br#"{"models": [{"slug": "gpt-x", "visibility": "hide"}, {"slug": "gpt-y"}]}"#,
-    );
-    assert_eq!(catalog_in("codex", home.path()).unwrap(), codex.built_in());
-    write_codex_cache(home.path(), br#"{"models": []}"#);
-    assert_eq!(catalog_in("codex", home.path()).unwrap(), codex.built_in());
-}
-
-#[test]
-fn codex_cache_that_is_not_a_model_list_is_an_error_without_its_content() {
-    let home = tempfile::tempdir().unwrap();
-    let path = "codex model cache `~/.codex/models_cache.json`";
-    for (contents, problem) in [
-        (
-            &br#"{"models": [{"slug": "TOPSECRET-token-abc"#[..],
-            "is not valid JSON",
-        ),
-        (b"TOPSECRET-token-abc", "is not valid JSON"),
-        (
-            br#"{"version": "TOPSECRET-token-abc"}"#,
-            "has the wrong shape",
-        ),
-        (
-            br#"{"models": {"TOPSECRET-token-abc": 1}}"#,
-            "has the wrong shape",
-        ),
-        (br#"["TOPSECRET-token-abc"]"#, "has the wrong shape"),
-    ] {
-        write_codex_cache(home.path(), contents);
-        let error = catalog_in("codex", home.path()).unwrap_err();
-        let VendorAdapterError::Protocol { reason, .. } = &error else {
-            panic!("{error:?}");
-        };
-        assert_eq!(reason, &format!("{path} {problem}"));
-        assert!(!error.to_string().contains("TOPSECRET"), "{error}");
-    }
-}
-
-#[test]
-fn codex_cache_larger_than_the_limit_is_an_error() {
-    let home = tempfile::tempdir().unwrap();
-    let mut contents = br#"{"models": [{"slug": "gpt-x", "visibility": "list"}]}"#.to_vec();
-    contents.resize(1024 * 1024 + 1, b' ');
-    write_codex_cache(home.path(), &contents);
-    let error = catalog_in("codex", home.path()).unwrap_err();
-    assert!(
-        matches!(error, VendorAdapterError::InvalidConfig { .. }),
-        "{error:?}"
-    );
-    contents.truncate(1024 * 1024);
-    write_codex_cache(home.path(), &contents);
-    assert_eq!(ids(&catalog_in("codex", home.path()).unwrap()), ["gpt-x"]);
-}
-
-#[cfg(unix)]
-#[test]
-fn codex_cache_that_is_a_symbolic_link_is_refused() {
-    let home = tempfile::tempdir().unwrap();
-    let real = home.path().join("real.json");
-    fs::write(&real, fs::read(CODEX_FIXTURE).unwrap()).unwrap();
-    fs::create_dir(home.path().join(".codex")).unwrap();
-    std::os::unix::fs::symlink(&real, home.path().join(".codex/models_cache.json")).unwrap();
-    let error = catalog_in("codex", home.path()).unwrap_err();
-    let VendorAdapterError::InvalidConfig { reason, .. } = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(
-        reason,
-        "`~/.codex/models_cache.json` is a symbolic link; vendor cache links are not followed"
-    );
-}
-
-/// `CODEX_HOME` is not read: the Hub's discovery reads `~/.codex` for the model list.
-#[test]
-fn codex_catalog_ignores_codex_home() {
-    let elsewhere = tempfile::tempdir().unwrap();
-    write_codex_cache(elsewhere.path(), &fs::read(CODEX_FIXTURE).unwrap());
-    let home = tempfile::tempdir().unwrap();
-    let codex_home = elsewhere.path().join(".codex");
-    let env = move |key: &str| (key == "CODEX_HOME").then(|| codex_home.as_os_str().to_owned());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let codex = adapter("codex");
-    let catalog = codex
-        .catalog(&CatalogContext::new(Some(home.path()), &env, deadline))
-        .unwrap();
-    assert_eq!(catalog, codex.built_in());
+    assert_eq!(ids(&catalog), ["fixture-model"]);
+    assert_eq!(catalog.models_source.source, CatalogSource::Cache);
+    assert_eq!(catalog.permission_modes, built_in.permission_modes);
+    assert_eq!(catalog.permission_presets, built_in.permission_presets);
+    assert_eq!(catalog.permission_source, built_in.permission_source);
 }
 
 // --- Muse -------------------------------------------------------------------
@@ -1500,7 +1347,7 @@ fn muse_catalog_with_no_usable_file_is_an_error_without_its_content() {
 fn every_cache_answer_validates() {
     let home = tempfile::tempdir().unwrap();
     write_grok_cache(home.path(), &fs::read(FIXTURE).unwrap());
-    write_codex_cache(home.path(), &fs::read(CODEX_FIXTURE).unwrap());
+    write_codex_cache(home.path());
     copy_muse_fixtures(&muse_dir(home.path()));
     for vendor in ["codex", "grok", "muse"] {
         let catalog = catalog_in(vendor, home.path()).unwrap();
@@ -1518,7 +1365,7 @@ fn every_cache_answer_validates() {
 #[test]
 fn codex_and_muse_past_their_deadline_are_transport_errors() {
     let home = tempfile::tempdir().unwrap();
-    write_codex_cache(home.path(), &fs::read(CODEX_FIXTURE).unwrap());
+    write_codex_cache(home.path());
     copy_muse_fixtures(&muse_dir(home.path()));
     for vendor in ["codex", "muse"] {
         let error = adapter(vendor)
