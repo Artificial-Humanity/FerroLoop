@@ -9,10 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use ferrohost_antigravity_connect_rpc::{
-    CascadeControlRequest, ModelObservationRequest, REVERT_FALLBACK_MODEL,
-    language_server_procedure, transport as agy_connect,
-};
+use ferrohost_antigravity_connect_rpc::{control as agy_control, transport as agy_connect};
 use ferrohost_antigravity_model_evidence::parse_default_plan_model;
 use ferrohost_antigravity_route_evidence::agentapi::{
     AgentApiEndpoint, AgentApiSendPlan, SEND_MESSAGE_ENV_REMOVALS, SEND_MESSAGE_LABEL,
@@ -1668,7 +1665,13 @@ fn reset_agy_cascade_in_place(
         let port = crate::identity::agy_ls_port(addr)
             .ok_or_else(|| format!("antigravity reset could not parse a port from {addr}"))?;
         validate_agy_conversation_id(conversation_id)?;
-        post_revert_to_cascade_step(port, csrf, conversation_id)?;
+        agy_control::revert_to_start(
+            port,
+            csrf,
+            conversation_id,
+            parse_default_plan_model,
+            check_agy_rpc_target,
+        )?;
         truncate_agy_transcripts(conversation_id)?;
         return Ok(true);
     }
@@ -1748,18 +1751,6 @@ fn validate_agy_conversation_id(conversation_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-const MAX_AGY_RPC_BODY_BYTES: usize = 256 * 1024;
-
-fn post_agy_connect_rpc(
-    port: u16,
-    csrf: &str,
-    procedure: &str,
-    body: &str,
-    timeout: Duration,
-) -> Result<(u16, String, String), String> {
-    post_agy_connect_rpc_limited(port, csrf, procedure, body, timeout, MAX_AGY_RPC_BODY_BYTES)
-}
-
 /// POST a JSON body to the Antigravity language server on `127.0.0.1:port` and return
 /// `(status code, status line, body)`. `timeout` bounds the connect and each read or write.
 /// Response reads use an overall deadline four times `timeout`. A status or header line over
@@ -1815,58 +1806,6 @@ fn post_agy_connect_rpc_with_deadline(
         },
         check_agy_rpc_target,
     )
-}
-
-fn fetch_agy_default_plan_model(port: u16, csrf: &str) -> Option<String> {
-    let (method, request_body) = ModelObservationRequest::Config.request();
-    let (code, _, body) = post_agy_connect_rpc(
-        port,
-        csrf,
-        &language_server_procedure(method),
-        &request_body,
-        Duration::from_secs(2),
-    )
-    .ok()?;
-    if code != 200 {
-        return None;
-    }
-    parse_default_plan_model(&body)
-}
-
-fn post_revert_to_cascade_step(port: u16, csrf: &str, conversation_id: &str) -> Result<(), String> {
-    let (procedure, body) = CascadeControlRequest::RevertToStart {
-        conversation_id,
-        plan_model: REVERT_FALLBACK_MODEL,
-    }
-    .request();
-    let (mut code, mut status_line, mut resp_body) =
-        post_agy_connect_rpc(port, csrf, &procedure, &body, Duration::from_secs(5))?;
-    if code == 200 {
-        return Ok(());
-    }
-    if resp_body.to_ascii_lowercase().contains("model")
-        && let Some(model) =
-            fetch_agy_default_plan_model(port, csrf).filter(|m| m != REVERT_FALLBACK_MODEL)
-    {
-        let (procedure, body) = CascadeControlRequest::RevertToStart {
-            conversation_id,
-            plan_model: &model,
-        }
-        .request();
-        (code, status_line, resp_body) =
-            post_agy_connect_rpc(port, csrf, &procedure, &body, Duration::from_secs(5))?;
-        if code == 200 {
-            return Ok(());
-        }
-    }
-    let detail: String = resp_body.trim().chars().take(512).collect();
-    if detail.is_empty() {
-        Err(format!("antigravity revert returned {status_line}"))
-    } else {
-        Err(format!(
-            "antigravity revert returned {status_line}: {detail}"
-        ))
-    }
 }
 
 fn truncate_agy_transcripts(conversation_id: &str) -> Result<(), String> {
@@ -2230,20 +2169,7 @@ pub fn run_interrupt(plan: &InterruptPlan) -> Result<(), String> {
             let port = crate::identity::agy_ls_port(&addr).ok_or_else(|| {
                 format!("antigravity interrupt could not parse a port from {addr}")
             })?;
-            let (procedure, body) = CascadeControlRequest::Cancel { conversation_id }.request();
-            let (code, status_line, resp_body) =
-                post_agy_connect_rpc(port, &csrf, &procedure, &body, Duration::from_secs(5))?;
-            if code == 200 {
-                return Ok(());
-            }
-            let detail: String = resp_body.trim().chars().take(512).collect();
-            if detail.is_empty() {
-                Err(format!("antigravity interrupt returned {status_line}"))
-            } else {
-                Err(format!(
-                    "antigravity interrupt returned {status_line}: {detail}"
-                ))
-            }
+            agy_control::cancel_invocation(port, &csrf, conversation_id, check_agy_rpc_target)
         }
     }
 }
@@ -12334,6 +12260,48 @@ mod tests {
         assert!(failed.contains("500"), "{failed}");
         assert!(failed.contains("database locked"), "{failed}");
         assert_eq!(fs::read_to_string(&transcript).unwrap(), before);
+        let failed_request = req_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(failed_request.contains("RevertToCascadeStep"));
+
+        let full_before = fs::read(&full).unwrap();
+        let prompt_log_before = fs::read(&out).unwrap();
+        status_tx
+            .send((500, "unexpected PLAN MODEL".into()))
+            .unwrap();
+        status_tx
+            .send((
+                200,
+                r#"{"defaultOverrideModelConfig":{"modelOrAlias":{"model":"MODEL_PLACEHOLDER_M417"}}}"#
+                    .into(),
+            ))
+            .unwrap();
+        let detail = "é".repeat(512);
+        status_tx.send((409, format!("  {detail}END  "))).unwrap();
+        let retry_error = clear_or_reforge_session(
+            &route,
+            SessionResetMode::Reforge,
+            "owner",
+            Some("must not send this"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            retry_error,
+            format!("antigravity revert returned HTTP/1.1 409 ERR: {detail}")
+        );
+        let methods = [
+            "RevertToCascadeStep",
+            "GetCascadeModelConfigData",
+            "RevertToCascadeStep",
+        ];
+        for method in methods {
+            let request = req_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(request.starts_with(&format!(
+                "POST /exa.language_server_pb.LanguageServerService/{method} HTTP/1.1\r\n"
+            )));
+        }
+        assert_eq!(fs::read_to_string(&transcript).unwrap(), before);
+        assert_eq!(fs::read(&full).unwrap(), full_before);
+        assert_eq!(fs::read(&out).unwrap(), prompt_log_before);
         drop(_home_env);
         drop(_bin_env);
         drop(_csrf_env);
