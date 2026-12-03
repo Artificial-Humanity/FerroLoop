@@ -813,8 +813,7 @@ impl VendorCliAdapter for AntigravityCliAdapter {
     fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
         requested
             .map(|m| agy_cli_model_id(m, None))
-            .and_then(|m| normalize_plain_model(Some(&m)))
-            .filter(|m| split_window_tag(m).is_none())
+            .filter(|id| is_plain_model_id(id))
     }
 
     fn supports_remote_control(&self) -> bool {
@@ -842,8 +841,7 @@ impl VendorCliAdapter for AntigravityCliAdapter {
         }
         let cli_model = model
             .map(|m| agy_cli_model_id(m, thinking_level))
-            .and_then(|m| normalize_plain_model(Some(&m)))
-            .filter(|m| split_window_tag(m).is_none());
+            .filter(|id| is_plain_model_id(id));
         if let Some(m) = cli_model {
             argv.extend(["--model".to_string(), m]);
         }
