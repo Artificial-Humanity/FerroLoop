@@ -261,10 +261,7 @@ pub fn collect_once(
 /// Enumerate only canonical files; the full Antigravity sibling overlaps the compact log.
 fn discover_usage_sources(home: &std::path::Path) -> (Vec<UsageSource>, bool) {
     let roots = [
-        (
-            antigravity::usage_transcript_root(home),
-            UsageVendor::Antigravity,
-        ),
+        (antigravity::brain_root(home), UsageVendor::Antigravity),
         (codex::usage_transcript_root(home), UsageVendor::Codex),
         (claude::usage_transcript_root(home), UsageVendor::Claude),
         (muse::default_sessions_root(home), UsageVendor::Muse),

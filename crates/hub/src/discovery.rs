@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
 use ferrohost_antigravity_model_evidence as agy_model;
+use ferrohost_antigravity_route_evidence::compact_transcript_path as agy_compact_transcript_path;
 use ferrohost_claude_model_evidence::{
     ModelSettings, latest_transcript_signal as latest_claude_transcript_signal,
     settings_path as claude_settings_path,
@@ -1056,14 +1057,7 @@ fn discover_sessions_from_routes(
                     .as_deref()
                     .filter(|_| is_safe_path_component(conversation_id))
                     .and_then(|h| {
-                        let p = h
-                            .join(".gemini")
-                            .join("antigravity-cli")
-                            .join("brain")
-                            .join(conversation_id)
-                            .join(".system_generated")
-                            .join("logs")
-                            .join("transcript.jsonl");
+                        let p = agy_compact_transcript_path(h, conversation_id);
                         p.is_file().then(|| p.display().to_string())
                     });
                 ("antigravity", None, tpath)
@@ -1862,14 +1856,7 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
     if !is_safe_path_component(session_id) {
         return None;
     }
-    let agy = home
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("brain")
-        .join(session_id)
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
+    let agy = agy_compact_transcript_path(home, session_id);
     if agy.is_file() {
         return Some(agy.display().to_string());
     }
