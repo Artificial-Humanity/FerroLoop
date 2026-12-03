@@ -407,6 +407,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-adapter-codex"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ferrohost-adapter-support",
+ "ferrohost-contracts",
+ "serde_json",
+]
+
+[[package]]
 name = "ferrohost-adapter-grok"
 version = "0.1.0"
 dependencies = [
@@ -768,9 +778,9 @@ name = "fl-vendor-adapters"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "chrono",
  "ferrohost-adapter-antigravity",
  "ferrohost-adapter-claude",
+ "ferrohost-adapter-codex",
  "ferrohost-adapter-grok",
  "ferrohost-adapter-lemonade",
  "ferrohost-adapter-local",

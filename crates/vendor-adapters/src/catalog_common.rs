@@ -1,7 +1,6 @@
 //! Helpers that the vendor `Catalog` implementations share (#635, FerroHost phase 2): the
 //! permission postures and permission presets a vendor's compiler accepts, effort labels, reading
-//! vendor cache files under
-//! [`CatalogContext::home`] (one file, or the JSON files of one directory), and logging what a
+//! vendor cache directories under [`CatalogContext::home`], and logging what a
 //! cache parser or the local live probe left out.
 
 use std::collections::{BTreeMap, BinaryHeap};
@@ -11,9 +10,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use ferrohost_adapter_support::cache::{CacheFileProblem, is_missing, read_regular_within};
-pub(crate) use ferrohost_adapter_support::cache::{
-    MAX_CACHE_FILE_BYTES, cache_provenance, read_cache_file,
-};
+pub(crate) use ferrohost_adapter_support::cache::{MAX_CACHE_FILE_BYTES, cache_provenance};
 pub(crate) use ferrohost_adapter_support::catalog::effort;
 use fl_core::permissions::{
     AutoApproval, CODEX_HOSTED_WRITABLE_ROOTS_NOTE, Capability, CompileRefusal, CompiledPlan,
@@ -1084,10 +1081,10 @@ pub(crate) struct CacheDir {
 ///   (a later, smaller file can still fit), and every JSON entry after the first `max_files`
 ///   names in byte order. Such files are not read.
 ///
-/// **Link policy**: the same as [`read_cache_file`] for each file, except that a refused entry
-/// is skipped instead of failing the read. Directories on the path may be links, but the
-/// directory must resolve (canonically) under the canonical root. The same check-then-open
-/// window as [`read_cache_file`] is accepted.
+/// **Link policy**: each file follows the policy of
+/// [`read_cache_file`](ferrohost_adapter_support::cache::read_cache_file), except that a refused
+/// entry is skipped. Directories on the path may be links, but the directory must resolve
+/// (canonically) under the canonical root. The same check-then-open window is accepted.
 ///
 /// **Bounds.** At most `max_files` names (the smallest by byte order) are held while listing,
 /// and at most `max_total_bytes` bytes plus one are read: each file is read with a limit of the
@@ -1261,7 +1258,7 @@ mod tests {
     use std::fs::OpenOptions;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use ferrohost_adapter_support::cache::file_provenance;
+    use ferrohost_adapter_support::cache::{file_provenance, read_cache_file};
     use fl_core::vendor_adapter::{CatalogSource, Provenance};
 
     use super::*;

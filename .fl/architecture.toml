@@ -150,6 +150,18 @@ package = "ferrohost-claude-terminal"
 paths = ["submodules/FerroHost/adapters/claude/terminal/**"]
 
 [[components]]
+id = "ferrohost_adapter_codex"
+title = "FerroHost Codex Adapter"
+kind = "crate"
+description = "Codex native model and effort catalog"
+package = "ferrohost-adapter-codex"
+paths = [
+    "submodules/FerroHost/adapters/codex/Cargo.toml",
+    "submodules/FerroHost/adapters/codex/src/**",
+    "submodules/FerroHost/adapters/codex/tests/**",
+]
+
+[[components]]
 id = "ferrohost_codex_terminal"
 title = "FerroHost Codex Terminal"
 kind = "crate"
@@ -506,6 +518,11 @@ label = "composes the native Claude catalog and Doctor with compiled permission 
 
 [[edges]]
 from = "fl_vendor_adapters"
+to = "ferrohost_adapter_codex"
+label = "composes the native Codex catalog with compiled permission choices"
+
+[[edges]]
+from = "fl_vendor_adapters"
 to = "ferrohost_codex_terminal"
 label = "composes native Codex terminal launch"
 
@@ -553,6 +570,16 @@ label = "implements the Catalog and Doctor contracts"
 from = "ferrohost_adapter_claude"
 to = "ferrohost_adapter_support"
 label = "uses shared effort labels and bounded settings readers"
+
+[[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_contracts"
+label = "implements the Catalog contract"
+
+[[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_adapter_support"
+label = "reuses bounded readers and catalog parse primitives"
 
 [[edges]]
 from = "ferrohost_adapter_grok"

@@ -1,5 +1,4 @@
-//! Shared pieces of the vendor cache-file parsers ([`crate::codex_catalog`] and
-//! [`crate::muse_catalog`]).
+//! Helpers for the Muse cache and local model discovery parsers.
 //!
 //! The parsers take bytes and return values: they read no files and no clock. They never fail on
 //! a bad row. A row that cannot become a valid [`fl_core::vendor_adapter::ModelOption`] is left out and counted in
@@ -15,8 +14,8 @@
 //! **Ids.** [`row_id`] trims ids, and [`ModelList`] compares the trimmed ids case-sensitively.
 //!
 //! Every list a parser returns passes [`fl_core::vendor_adapter::VendorCatalog::validate`]:
-//! ids are trimmed, nonempty, unique and at most [`MAX_ID_BYTES`] long, labels are cut to
-//! [`MAX_LABEL_BYTES`], efforts are capped at [`MAX_EFFORTS_PER_MODEL`] and models at
+//! ids are trimmed, nonempty, unique and at most [`fl_core::vendor_adapter::MAX_ID_BYTES`] long, labels are cut to
+//! [`fl_core::vendor_adapter::MAX_LABEL_BYTES`], efforts are capped at [`fl_core::vendor_adapter::MAX_EFFORTS_PER_MODEL`] and models at
 //! [`fl_core::vendor_adapter::MAX_MODELS`] (the first ones in display order are kept), context windows are positive and at
 //! most [`fl_core::vendor_adapter::MAX_JSON_SAFE_INTEGER`], selectable windows are capped at [`fl_core::vendor_adapter::MAX_SELECTABLE_WINDOWS`], at
 //! most one model is the default, and a default effort is one of the listed efforts.
@@ -26,13 +25,10 @@
 //! one is skipped like any unusable effort, and a label with one is dropped (the model stays and
 //! FerroDeck shows its id), counted in [`ParseReport::control_character_labels`].
 
-use std::collections::BTreeSet;
-
 pub(crate) use ferrohost_adapter_support::catalog::{
     ModelList, ParseError, ParseReport, ParsedCatalog, SkipReason, SkippedFile, SkippedRow,
-    context_window, trimmed_id,
+    context_window, label, parse_efforts as efforts, trimmed_id,
 };
-use fl_core::vendor_adapter::{EffortOption, MAX_EFFORTS_PER_MODEL, MAX_ID_BYTES, MAX_LABEL_BYTES};
 use serde_json::Value;
 
 /// Parse `bytes` as JSON.
@@ -40,82 +36,10 @@ pub(crate) fn parse_json(bytes: &[u8]) -> Result<Value, ParseError> {
     serde_json::from_slice(bytes).map_err(|e| ParseError::InvalidJson(e.classify()))
 }
 
-/// A row's model id: the trimmed string, if nonempty, at most [`MAX_ID_BYTES`] long and free of
+/// A row's model id: the trimmed string, if nonempty, at most [`fl_core::vendor_adapter::MAX_ID_BYTES`] long and free of
 /// control characters.
 pub(crate) fn row_id(value: Option<&Value>) -> Result<String, SkipReason> {
     trimmed_id(value.and_then(Value::as_str))
-}
-
-/// Whether `text` contains a control character, which `validate()` refuses in ids and labels.
-fn has_control(text: &str) -> bool {
-    text.chars().any(char::is_control)
-}
-
-/// A trimmed, nonempty string label, cut to [`MAX_LABEL_BYTES`] on a character boundary. A
-/// label with a control character is dropped and counted.
-pub(crate) fn label(value: Option<&Value>, report: &mut ParseReport) -> Option<String> {
-    let text = value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    if has_control(text) {
-        report.control_character_labels += 1;
-        return None;
-    }
-    if text.len() <= MAX_LABEL_BYTES {
-        return Some(text.to_owned());
-    }
-    report.truncated_labels += 1;
-    let mut end = MAX_LABEL_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(text[..end].trim_end().to_owned())
-}
-
-/// Build an effort list from candidate ids in display order. Each id is trimmed; blank ids, ids
-/// longer than [`MAX_ID_BYTES`] or with a control character, repeats and entries past
-/// [`MAX_EFFORTS_PER_MODEL`] are left out and counted. A `None` candidate is an entry with no
-/// usable id. [`crate::catalog_common::effort`] supplies the shared labels. For an unknown id,
-/// FerroDeck shows the id itself.
-pub(crate) fn efforts(
-    candidates: impl IntoIterator<Item = Option<String>>,
-    report: &mut ParseReport,
-) -> Vec<EffortOption> {
-    let mut seen = BTreeSet::new();
-    let mut efforts = Vec::new();
-    for candidate in candidates {
-        let id = candidate
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES && !has_control(id));
-        match id {
-            Some(id) if efforts.len() < MAX_EFFORTS_PER_MODEL && seen.insert(id.to_owned()) => {
-                efforts.push(crate::catalog_common::effort(id));
-            }
-            _ => report.skipped_efforts += 1,
-        }
-    }
-    efforts
-}
-
-/// `default` (trimmed) if `efforts` lists it; otherwise `None`, counted in
-/// [`ParseReport::unlisted_default_efforts`] when a nonblank default was given.
-pub(crate) fn default_effort(
-    default: Option<&Value>,
-    efforts: &[EffortOption],
-    report: &mut ParseReport,
-) -> Option<String> {
-    let default = default
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    if efforts.iter().any(|e| e.id == default) {
-        Some(default.to_owned())
-    } else {
-        report.unlisted_default_efforts += 1;
-        None
-    }
 }
 
 #[cfg(test)]
