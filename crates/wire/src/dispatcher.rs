@@ -22,6 +22,7 @@ use ferrohost_claude_route_evidence::{
 };
 use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
 use ferrohost_codex_route_evidence::DirectRouteBinding;
+use ferrohost_codex_terminal::screen as codex_screen;
 use ferrohost_contracts::{
     HeadlessWireDialect, RouteEnvelope, TerminalPromptFallback, TerminalPromptHeadlessOutput,
     TerminalPromptMode, TerminalPromptSubmission, is_horizontal_rule_line,
@@ -5537,10 +5538,9 @@ fn composer_proven_earlier_wire_delivery(screen: &str, route_keys: &[String]) ->
 }
 
 fn is_known_static_ghost_placeholder(ghost_text: &str) -> bool {
-    matches!(
-        ghost_text,
-        "Ask Codex to do anything" | "Type a message..." | "Type your message"
-    ) || ghost_text.starts_with("Try \"")
+    codex_screen::is_ghost_placeholder(ghost_text)
+        || matches!(ghost_text, "Type a message..." | "Type your message")
+        || ghost_text.starts_with("Try \"")
         || ghost_text.starts_with("Press ")
         || ghost_text.starts_with("? for shortcuts")
 }
@@ -5671,10 +5671,11 @@ fn codex_unlocatable_log_line(screen: &str) -> Option<String> {
     }
     let cleaned = normalize_terminal_screen(screen);
     let lines: Vec<&str> = cleaned.lines().collect();
-    let footer_lines_seen = lines.iter().filter(|l| is_codex_footer_line(l)).count();
-    let has_prompt = lines
+    let footer_lines_seen = lines
         .iter()
-        .any(|l| l.trim_start().starts_with("› ") || l.trim_start() == "›");
+        .filter(|line| codex_screen::is_footer_row(line))
+        .count();
+    let has_prompt = lines.iter().any(|line| codex_screen::is_prompt_row(line));
     let part = if has_prompt {
         "footer not recognised"
     } else {
@@ -5854,9 +5855,6 @@ fn composer_region_located(screen: &str) -> bool {
     composer_region_lines(&lines).is_some()
 }
 
-/// Ghost placeholder Codex prints in an empty composer (capture, 2026-11-13).
-const CODEX_GHOST_PLACEHOLDER: &str = "Ask Codex to do anything";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodexComposerState {
     Empty,
@@ -5864,56 +5862,17 @@ enum CodexComposerState {
     Unlocatable,
 }
 
-/// Footer lines in real Codex captures are two-space indented and carry a ` · `
-/// separator (model line and shortcuts line).
-fn is_codex_footer_line(line: &str) -> bool {
-    line.starts_with("  ") && line.contains('·')
-}
-
-/// Locate a ruleless Codex composer (#520): the last `› ` prompt line above the
-/// footer. Everything between the prompt line and the footer (continuation lines,
-/// slash-menu lines) is composer content; only the ghost placeholder is empty.
-/// No prompt line, or an unrecognisable footer, is `Unlocatable` (fail closed).
 fn codex_composer_state(screen: &str) -> CodexComposerState {
     let cleaned = normalize_terminal_screen(screen);
     let lines: Vec<&str> = cleaned.lines().collect();
-    let Some(composer) = codex_composer_lines(&lines) else {
+    let Some(composer) = codex_screen::composer_range(&lines) else {
         return CodexComposerState::Unlocatable;
     };
-    let first = strip_composer_prompt_prefix(composer[0]).trim();
-    if (first.is_empty() || first == CODEX_GHOST_PLACEHOLDER)
-        && composer[1..].iter().all(|line| line.trim().is_empty())
-    {
+    if codex_screen::composer_is_empty(&lines[composer]) {
         CodexComposerState::Empty
     } else {
         CodexComposerState::Occupied
     }
-}
-
-fn codex_composer_lines<'a>(lines: &'a [&'a str]) -> Option<&'a [&'a str]> {
-    Some(&lines[codex_composer_range(lines)?])
-}
-
-fn codex_composer_range(lines: &[&str]) -> Option<std::ops::Range<usize>> {
-    let prompt = lines
-        .iter()
-        .rposition(|line| line.trim_start().starts_with("› ") || line.trim_start() == "›")?;
-    let last = lines.iter().rposition(|line| !line.trim().is_empty())?;
-    if last <= prompt {
-        return None;
-    }
-    let mut footer_start = last;
-    while footer_start > 0 && !lines[footer_start - 1].trim().is_empty() {
-        footer_start -= 1;
-    }
-    if footer_start <= prompt
-        || !lines[footer_start..=last]
-            .iter()
-            .all(|line| is_codex_footer_line(line))
-    {
-        return None;
-    }
-    Some(prompt..footer_start)
 }
 
 fn composer_located_for_style(screen: &str, style: ComposerStyle) -> bool {
@@ -7210,17 +7169,11 @@ fn retained_fence_codex_gate(cleaned: &str) -> Result<(), FenceRecoveryOutcome> 
     use FenceRecoveryOutcome::{Inconclusive, SeatBusy};
 
     let lines: Vec<_> = cleaned.lines().collect();
-    let composer = codex_composer_range(&lines);
+    let composer = codex_screen::composer_range(&lines);
     // Scan the whole screen when the composer cannot be located. A located
     // composer bounds the scan so text in an owner's draft is excluded.
     let status_rows = &lines[..composer.as_ref().map_or(lines.len(), |range| range.start)];
-    if status_rows.iter().any(|row| {
-        let status = row.trim();
-        status.starts_with("• Working (")
-            || status.starts_with("• Working...")
-            || status.starts_with("• Working…")
-            || (row.starts_with("• ") && row.trim_end().ends_with("esc to interrupt)"))
-    }) {
+    if codex_screen::has_busy_status(status_rows) {
         return Err(SeatBusy);
     }
     composer.map(|_| ()).ok_or(Inconclusive)
@@ -7228,23 +7181,8 @@ fn retained_fence_codex_gate(cleaned: &str) -> Result<(), FenceRecoveryOutcome> 
 
 fn codex_screen_is_onboarding(cleaned: &str) -> bool {
     let lines: Vec<_> = cleaned.lines().collect();
-    // Onboarding replaces the composer. Match the heading and choice as
-    // standalone UI rows, so references in an ordinary reply are not a login screen.
-    codex_composer_range(&lines).is_none()
-        && lines
-            .iter()
-            .rposition(|line| {
-                matches!(
-                    line.trim(),
-                    "Welcome to Codex" | "Welcome to Codex, OpenAI's command-line coding agent"
-                )
-            })
-            .is_some_and(|heading| {
-                lines[heading + 1..].iter().take(12).any(|line| {
-                    line.trim_start().trim_start_matches(['>', '›']).trim()
-                        == "1. Sign in with ChatGPT"
-                })
-            })
+    // A visible composer rules out onboarding, even with sign-in rows in scrollback.
+    codex_screen::composer_range(&lines).is_none() && codex_screen::has_sign_in_rows(&lines)
 }
 
 fn claude_screen_is_workspace_trust_dialog(cleaned: &str) -> bool {
@@ -7282,7 +7220,7 @@ fn retained_fence_submit_proven(
         Some(top + 1..top + 1 + composer.len())
     };
     let composer = match vendor {
-        "codex" => codex_composer_range(&lines),
+        "codex" => codex_screen::composer_range(&lines),
         "grok" => ruled_range().or_else(|| {
             // A wrapped Wire header can extend beyond the generic ruleless tail.
             lines
@@ -7303,7 +7241,7 @@ fn retained_fence_submit_proven(
         // The visible composer exactly matches this Wire paste. Inspect the
         // surrounding UI with an empty prompt so mail text cannot mimic it.
         let empty_composer: &[&str] = match vendor {
-            "codex" => &["› ", ""], // Keep the blank separator above the footer.
+            "codex" => &[codex_screen::EMPTY_COMPOSER_PROMPT_ROW, ""], // Keep the footer separator.
             "grok" => &["> "],
             _ => &["❯ "],
         };
@@ -22524,6 +22462,53 @@ exit 1"#,
     }
 
     #[test]
+    fn codex_terminal_grammar_keeps_busy_and_sign_in_matching_exact() {
+        let codex = VendorRoute::Codex {
+            thread_id: "thread".into(),
+            cwd: None,
+        };
+        let idle = "›\n\n  gpt-test·~/example";
+        for (row, expected) in [
+            ("  • Working…", Err(FenceRecoveryOutcome::SeatBusy)),
+            ("• working…", Ok(())),
+            (
+                "• Compacting (4s · esc to interrupt) ",
+                Err(FenceRecoveryOutcome::SeatBusy),
+            ),
+            ("  • Compacting (4s · esc to interrupt)", Ok(())),
+        ] {
+            assert_eq!(
+                retained_fence_screen_gate(&codex, &format!("{row}\n\n{idle}")),
+                expected,
+                "{row:?}"
+            );
+        }
+
+        let choice = "  › 1. Sign in with ChatGPT";
+        for (screen, expected) in [
+            (
+                format!("Welcome to Codex\n{}{choice}", "\n".repeat(11)),
+                Some(HostedScreenBlocker::VendorSignIn),
+            ),
+            (
+                format!("Welcome to Codex\n{}{choice}", "\n".repeat(12)),
+                None,
+            ),
+            (format!("Welcome to codex\n{choice}"), None),
+            (
+                format!("Welcome to Codex\n{choice}\nWelcome to Codex"),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                classify_hosted_screen_blocker("codex", &screen),
+                expected,
+                "{screen:?}"
+            );
+        }
+    }
+
+    #[test]
     fn retained_fence_recovery_classifies_captured_trust_dialogs() {
         let claude = VendorRoute::Claude {
             pid: 0,
@@ -22705,6 +22690,8 @@ exit 1"#,
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
+        const CAPTURED_GHOST_PLACEHOLDER: &str = "Ask Codex to do anything";
+
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Scenario {
             SignIn,
@@ -22832,17 +22819,17 @@ exit 1"#,
                                                 format!("{busy_preview}\n\n› {composer}\n\n{footer}")
                                             }
                                             CapturedBusyBeforeEnter => CODEX_BUSY_WARNING_CAPTURE
-                                                .replacen(CODEX_GHOST_PLACEHOLDER, &composer, 1),
+                                                .replacen(CAPTURED_GHOST_PLACEHOLDER, &composer, 1),
                                             RejectedSteerBeforeEnter => {
                                                 let pasted = idle_capture.replacen(
-                                                    CODEX_GHOST_PLACEHOLDER,
+                                                    CAPTURED_GHOST_PLACEHOLDER,
                                                     &composer,
                                                     1,
                                                 );
                                                 format!("{rejected_steer_preview}\n\n{pasted}")
                                             }
                                             CodexIncidentMail => idle_capture
-                                                .replacen(CODEX_GHOST_PLACEHOLDER, &composer, 1),
+                                                .replacen(CAPTURED_GHOST_PLACEHOLDER, &composer, 1),
                                             _ => format!("› {composer}\n\n{footer}"),
                                         }
                                     }
@@ -23164,6 +23151,50 @@ exit 1"#,
             assert!(is_composer_occupied_zero_keys_error(&err), "got: {err}");
             assert_eq!(e, 0);
         }
+    }
+
+    #[test]
+    fn codex_terminal_grammar_preserves_prompt_footer_and_ghost_geometry() {
+        let footer = "  gpt-test·~/example";
+        for (screen, expected) in [
+            (format!("\x1b[90m  ›\x1b[0m\r\r{footer}\r\r"), Some(true)),
+            (
+                format!("› \tAsk Codex to do anything \n\n{footer}"),
+                Some(true),
+            ),
+            (
+                format!("› Ask codex to do anything\n\n{footer}"),
+                Some(false),
+            ),
+            (format!("›\tAsk Codex to do anything\n\n{footer}"), None),
+            (format!("❯ Ask Codex to do anything\n\n{footer}"), None),
+            (format!("›\n{footer}"), None),
+            (
+                format!("›\n\n{footer}\n private footer without separator"),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                probe_composer_ready_from_screen(
+                    &screen,
+                    None,
+                    &[],
+                    ComposerStyle::CodexPrompt,
+                    false
+                ),
+                expected,
+                "{screen:?}"
+            );
+        }
+        assert_eq!(
+            codex_unlocatable_log_line(&format!(
+                "› owner draft\n\n{footer}\n private footer without separator"
+            ))
+            .as_deref(),
+            Some(
+                "codex composer could not be located: footer not recognised (footer_lines_seen=1)"
+            )
+        );
     }
 
     #[test]
