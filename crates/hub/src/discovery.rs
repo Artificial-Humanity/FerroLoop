@@ -6605,7 +6605,10 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
         workspace_packages.insert(ident, pkg_name.to_string());
 
         let mut recorded_any = false;
-        let strict_leaf = fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
+        let dependency_free_leaf =
+            pkg_name.trim() == fl_core::install::ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE;
+        let strict_leaf = dependency_free_leaf
+            || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
             || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE
             || fl_core::install::MCP_TARGET_PACKAGES.contains(&pkg_name)
             || fl_core::install::LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&pkg_name.trim());
@@ -6644,7 +6647,12 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
         if !recorded_any {
             package_deps.push(PackageDep {
                 from_package: pkg_name.to_string(),
-                to_package: pkg_name.to_string(),
+                // Distinguish manifest presence from a real self dev-dependency.
+                to_package: if dependency_free_leaf {
+                    String::new()
+                } else {
+                    pkg_name.to_string()
+                },
                 manifest_path: rel_manifest,
             });
         }
@@ -7658,6 +7666,91 @@ mod tests {
             }
         }
         assert_eq!(forbidden(&model), expected);
+    }
+
+    #[test]
+    fn antigravity_route_evidence_rejects_outbound_dependencies() {
+        let tmp = arch_scan_fixture(
+            r#"exclude = ["submodules/FerroHost"]
+[workspace.metadata.ferroloop.architecture]
+include = ["submodules/FerroHost"]
+"#,
+        );
+        let nested = tmp.path().join("submodules/FerroHost");
+        let leaf = nested.join("route-evidence");
+        let rel_manifest = "submodules/FerroHost/route-evidence/Cargo.toml";
+        let package = "ferrohost-antigravity-route-evidence";
+        let component = "ferrohost_antigravity_route_evidence";
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(
+            nested.join("Cargo.toml"),
+            r#"[workspace]
+members = ["route-evidence"]
+
+[workspace.dependencies]
+inherited = { package = "ferrohost-adapter-antigravity", version = "1" }
+"#,
+        )
+        .unwrap();
+        let manifest = leaf.join("Cargo.toml");
+        let clean = format!("[package]\nname = {package:?}\nversion = \"0.1.0\"\n");
+        fs::write(&manifest, &clean).unwrap();
+        let model_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.fl/architecture.toml");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(model_path).unwrap()).unwrap();
+        let forbidden = |model: &ArchitectureModel| {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        assert!(forbidden(&model).is_empty());
+
+        fs::write(
+            &manifest,
+            format!(
+                r#"{clean}
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+{package} = {{ path = "." }}
+
+[target.'cfg(unix)'.build-dependencies]
+builder = {{ package = "fl-mcp", version = "1" }}
+
+[target.'cfg(windows)'.dev-dependencies]
+inherited.workspace = true
+"#
+            ),
+        )
+        .unwrap();
+        let expected = [
+            "serde_json",
+            package,
+            "fl-mcp",
+            "ferrohost-adapter-antigravity",
+        ]
+        .map(|dep| format!("package `{package}` must not depend on `{dep}` (in `{rel_manifest}`)"));
+        assert_eq!(forbidden(&model), BTreeSet::from(expected));
+
+        fs::write(&manifest, &clean).unwrap();
+        model.edges.push(fl_core::ArchEdge {
+            from: component.into(),
+            to: "fl_core".into(),
+            label: "forbidden model edge".into(),
+        });
+        assert_eq!(
+            forbidden(&model),
+            BTreeSet::from([format!(
+                "component `{component}` must not depend on `fl_core`"
+            )]),
+        );
     }
 
     #[test]

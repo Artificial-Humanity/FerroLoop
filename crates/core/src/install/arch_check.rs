@@ -26,6 +26,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_adapter_claude",
     CLAUDE_TERMINAL_COMPONENT,
     "ferrohost_antigravity_permission_syntax",
+    ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT,
     "ferrohost_claude_settings_syntax",
     "ferrohost_codex_permission_syntax",
     "ferrohost_grok_permission_syntax",
@@ -64,6 +65,11 @@ pub const CONTRACTS_COMPONENT: &str = "ferrohost_contracts";
 
 /// Workspace Cargo package name of the FerroHost vendor adapter contracts crate.
 pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
+
+const ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_route_evidence";
+
+/// Workspace Cargo package name of the dependency-free Antigravity hosted route evidence leaf.
+pub const ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-antigravity-route-evidence";
 
 const CLAUDE_TERMINAL_COMPONENT: &str = "ferrohost_claude_terminal";
 
@@ -164,8 +170,8 @@ pub const LOCAL_MODEL_EVIDENCE_PACKAGES: &[&str] = &[
     "ferrohost-ollama-model-evidence",
 ];
 
-/// Keep Codex configuration syntax and local model-list evidence independent of workspace crates.
-pub(crate) fn check_config_and_model_evidence_isolation(
+/// Keep native configuration syntax and route and model evidence independent of workspace crates.
+pub(crate) fn check_config_and_evidence_isolation(
     package_deps: &[PackageDep],
     model: &ArchitectureModel,
 ) -> Vec<String> {
@@ -173,14 +179,13 @@ pub(crate) fn check_config_and_model_evidence_isolation(
     for dep in package_deps {
         let from = dep.from_package.trim();
         let to = dep.to_package.trim();
-        let allowed = if from == CODEX_CONFIG_SYNTAX_PACKAGE {
-            "toml"
-        } else if LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&from) {
-            "serde_json"
-        } else {
-            continue;
+        let allowed = match from {
+            CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
+            ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE => to.is_empty(),
+            _ if LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&from) => to == from || to == "serde_json",
+            _ => continue,
         };
-        if to != from && to != allowed {
+        if !allowed {
             problems.insert(format!(
                 "package `{from}` must not depend on `{to}` (in `{}`)",
                 dep.manifest_path
@@ -191,6 +196,7 @@ pub(crate) fn check_config_and_model_evidence_isolation(
         if matches!(
             component.id.as_str(),
             CODEX_CONFIG_SYNTAX_COMPONENT
+                | ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT
                 | LEMONADE_MODEL_EVIDENCE_COMPONENT
                 | OLLAMA_MODEL_EVIDENCE_COMPONENT
         ) || component
@@ -199,6 +205,7 @@ pub(crate) fn check_config_and_model_evidence_isolation(
             .map(str::trim)
             .is_some_and(|package| {
                 package == CODEX_CONFIG_SYNTAX_PACKAGE
+                    || package == ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE
                     || LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package)
             })
         {

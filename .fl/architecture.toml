@@ -150,6 +150,14 @@ package = "ferrohost-antigravity-permission-syntax"
 paths = ["submodules/FerroHost/adapters/antigravity/permission-syntax/**"]
 
 [[components]]
+id = "ferrohost_antigravity_route_evidence"
+title = "Antigravity Hosted Route Evidence"
+kind = "crate"
+description = "Lexical persona hints and transcript paths for hosted fallback"
+package = "ferrohost-antigravity-route-evidence"
+paths = ["submodules/FerroHost/adapters/antigravity/route-evidence/**"]
+
+[[components]]
 id = "ferrohost_adapter_claude"
 title = "FerroHost Claude Adapter"
 kind = "crate"
@@ -587,6 +595,11 @@ label = "re-exports Doctor, TerminalLaunch, and vendor launch, session and permi
 from = "fl_wire"
 to = "ferrohost_contracts"
 label = "adapts the native terminal capability to Wire launch and admission"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_antigravity_route_evidence"
+label = "reads native Antigravity hosted fallback route evidence"
 
 [[edges]]
 from = "fl_wire"
