@@ -514,6 +514,7 @@ name = "ferrohost-adapter-support"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
+ "ferrohost-mcp-rendering",
  "libc",
  "serde_json",
  "thiserror",
@@ -571,6 +572,7 @@ name = "ferrohost-claude-mcp-target"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
+ "ferrohost-mcp-rendering",
 ]
 
 [[package]]
@@ -645,6 +647,7 @@ name = "ferrohost-codex-mcp-target"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
+ "ferrohost-mcp-rendering",
 ]
 
 [[package]]
@@ -704,6 +707,7 @@ name = "ferrohost-grok-mcp-target"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
+ "ferrohost-mcp-rendering",
 ]
 
 [[package]]
@@ -754,6 +758,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-mcp-rendering"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+]
+
+[[package]]
 name = "ferrohost-muse-attempt"
 version = "0.1.0"
 dependencies = [
@@ -765,6 +776,7 @@ name = "ferrohost-muse-mcp-target"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
+ "ferrohost-mcp-rendering",
 ]
 
 [[package]]
@@ -1001,11 +1013,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "ferrohost-adapter-antigravity",
- "ferrohost-adapter-claude",
- "ferrohost-adapter-codex",
- "ferrohost-adapter-grok",
- "ferrohost-adapter-muse",
  "ferrohost-antigravity-connect-rpc",
  "ferrohost-antigravity-model-evidence",
  "ferrohost-antigravity-route-evidence",
@@ -1073,8 +1080,6 @@ dependencies = [
 name = "fl-mcp"
 version = "0.1.0"
 dependencies = [
- "ferrohost-adapter-antigravity",
- "ferrohost-adapter-claude",
  "ferrohost-antigravity-mcp-target",
  "ferrohost-claude-mcp-target",
  "ferrohost-codex-config-syntax",

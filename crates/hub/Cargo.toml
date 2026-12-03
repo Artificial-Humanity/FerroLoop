@@ -60,11 +60,5 @@ walkdir.workspace = true
 fl-host-proto = { path = "../../submodules/FerroHost/proto", features = ["hub-test-isolation"] }
 # Real catalogs and host adapters for verifying the compiled launch plans in tests (#667).
 fl-vendor-adapter-compat = { path = "../vendor-adapter-compat" }
-# Native renderers for exercising the Hub's MCP API without the CLI registry.
-ferrohost-adapter-antigravity = { path = "../../submodules/FerroHost/adapters/antigravity" }
-ferrohost-adapter-claude = { path = "../../submodules/FerroHost/adapters/claude" }
-ferrohost-adapter-codex = { path = "../../submodules/FerroHost/adapters/codex" }
-ferrohost-adapter-grok = { path = "../../submodules/FerroHost/adapters/grok" }
-ferrohost-adapter-muse = { path = "../../submodules/FerroHost/adapters/muse" }
 fl-github = { path = "../github", features = ["fake"] }
 tempfile.workspace = true

@@ -1,7 +1,6 @@
 //! Composition and normalized catalog input for FerroHost project MCP renderers.
 
 use super::{VendorRefusal, command, env, headers, refuse, url};
-use crate::McpError;
 use crate::catalog::{EnvValue, HeaderValue, Server, Transport, VendorName};
 use ferrohost_contracts::{
     Mcp, McpConfig, McpEnvValue, McpHeaderValue, McpProjectTarget, McpServer,
@@ -11,27 +10,35 @@ use std::sync::OnceLock;
 pub(super) static CLAUDE: Renderer = Renderer::new(
     VendorName::Claude,
     ferrohost_claude_mcp_target::PROJECT_MCP_TARGET,
+    ferrohost_claude_mcp_target::render_project_server,
 );
 pub(super) static ANTIGRAVITY: Renderer = Renderer::new(
     VendorName::Antigravity,
     ferrohost_antigravity_mcp_target::PROJECT_MCP_TARGET,
+    ferrohost_antigravity_mcp_target::render_project_server,
 );
 pub(super) static CODEX: Renderer = Renderer::new(
     VendorName::Codex,
     ferrohost_codex_mcp_target::PROJECT_MCP_TARGET,
+    ferrohost_codex_mcp_target::render_project_server,
 );
 pub(super) static GROK: Renderer = Renderer::new(
     VendorName::Grok,
     ferrohost_grok_mcp_target::PROJECT_MCP_TARGET,
+    ferrohost_grok_mcp_target::render_project_server,
 );
 pub(super) static MUSE: Renderer = Renderer::new(
     VendorName::Muse,
     ferrohost_muse_mcp_target::PROJECT_MCP_TARGET,
+    ferrohost_muse_mcp_target::render_project_server,
 );
+
+type Render = for<'a> fn(McpServer<'a>) -> Result<McpConfig<'a>, String>;
 
 pub(super) struct Renderer {
     vendor: VendorName,
     target: McpProjectTarget,
+    built_in: Render,
     adapter: OnceLock<&'static dyn Mcp>,
 }
 
@@ -41,10 +48,11 @@ enum InstallError {
 }
 
 impl Renderer {
-    const fn new(vendor: VendorName, target: McpProjectTarget) -> Self {
+    const fn new(vendor: VendorName, target: McpProjectTarget, built_in: Render) -> Self {
         Self {
             vendor,
             target,
+            built_in,
             adapter: OnceLock::new(),
         }
     }
@@ -60,30 +68,21 @@ impl Renderer {
             .map_err(|_| InstallError::AlreadyInstalled)
     }
 
-    fn get(&self) -> Result<&'static dyn Mcp, McpError> {
-        self.adapter
-            .get()
-            .copied()
-            .ok_or(McpError::MissingRenderer {
-                vendor: self.target.title,
-            })
-    }
-
     pub(super) fn render<'a>(
         &self,
         name: &str,
         server: &'a Server,
     ) -> Result<McpConfig<'a>, VendorRefusal> {
-        let adapter = self
-            .get()
-            .map_err(|error| refuse(self.vendor, name, error.to_string()))?;
-        adapter
-            .write_config(mcp_server(server))
-            .map_err(|reason| refuse(self.vendor, name, reason))
+        let server = mcp_server(server);
+        match self.adapter.get() {
+            Some(adapter) => adapter.write_config(server),
+            None => (self.built_in)(server),
+        }
+        .map_err(|reason| refuse(self.vendor, name, reason))
     }
 }
 
-/// Installs the project MCP renderer once, before the application plans enabled Claude servers.
+/// Overrides the built-in project MCP renderer for subsequent renders of Claude servers.
 pub fn install_claude_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'static str> {
     CLAUDE.install(adapter).map_err(|error| match error {
         InstallError::ConflictingTarget => {
@@ -93,7 +92,7 @@ pub fn install_claude_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'sta
     })
 }
 
-/// Installs the project MCP renderer once, before the application plans enabled Antigravity servers.
+/// Overrides the built-in project MCP renderer for subsequent renders of Antigravity servers.
 pub fn install_antigravity_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'static str> {
     ANTIGRAVITY.install(adapter).map_err(|error| match error {
         InstallError::ConflictingTarget => {
@@ -103,7 +102,7 @@ pub fn install_antigravity_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), 
     })
 }
 
-/// Installs the project MCP renderer once, before the application plans enabled Codex servers.
+/// Overrides the built-in project MCP renderer for subsequent renders of Codex servers.
 pub fn install_codex_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'static str> {
     CODEX.install(adapter).map_err(|error| match error {
         InstallError::ConflictingTarget => {
@@ -113,7 +112,7 @@ pub fn install_codex_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'stat
     })
 }
 
-/// Installs the project MCP renderer once, before the application plans enabled Grok servers.
+/// Overrides the built-in project MCP renderer for subsequent renders of Grok servers.
 pub fn install_grok_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'static str> {
     GROK.install(adapter).map_err(|error| match error {
         InstallError::ConflictingTarget => {
@@ -123,7 +122,7 @@ pub fn install_grok_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'stati
     })
 }
 
-/// Installs the project MCP renderer once, before the application plans enabled Muse servers.
+/// Overrides the built-in project MCP renderer for subsequent renders of Muse servers.
 pub fn install_muse_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'static str> {
     MUSE.install(adapter).map_err(|error| match error {
         InstallError::ConflictingTarget => {
@@ -131,18 +130,6 @@ pub fn install_muse_mcp_adapter(adapter: &'static dyn Mcp) -> Result<(), &'stati
         }
         InstallError::AlreadyInstalled => "the Muse MCP renderer is already installed",
     })
-}
-
-/// A missing native renderer must stop planning before a refusal can be treated as a deletion.
-pub(crate) fn require_renderer(vendor: VendorName) -> Result<(), McpError> {
-    match vendor {
-        VendorName::Claude => CLAUDE.get().map(|_| ()),
-        VendorName::Antigravity => ANTIGRAVITY.get().map(|_| ()),
-        VendorName::Codex => CODEX.get().map(|_| ()),
-        VendorName::Grok => GROK.get().map(|_| ()),
-        VendorName::Muse => MUSE.get().map(|_| ()),
-        VendorName::Custom(_) => Ok(()),
-    }
 }
 
 fn mcp_server(server: &Server) -> McpServer<'_> {

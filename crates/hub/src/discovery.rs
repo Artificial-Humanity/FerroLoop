@@ -5533,6 +5533,7 @@ fn scan_workspace_for_arch_inner(
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
             || pkg_name == fl_core::install::CLAUDE_SESSION_MAINTENANCE_PACKAGE
             || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE
+            || pkg_name == fl_core::install::MCP_RENDERING_PACKAGE
             || fl_core::install::MCP_TARGET_PACKAGES.contains(&pkg_name)
             || fl_core::install::ATTEMPT_DIALECT_PACKAGES.contains(&pkg_name)
             || fl_core::install::LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&pkg_name.trim());
@@ -6706,6 +6707,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let leaves = [
             fl_core::install::MCP_TARGET_PACKAGES,
+            &[fl_core::install::MCP_RENDERING_PACKAGE],
             fl_core::install::ATTEMPT_DIALECT_PACKAGES,
         ]
         .concat();
@@ -6751,6 +6753,22 @@ mod tests {
                 dep.from_package == leaf && dep.to_package == fl_core::install::CONTRACTS_PACKAGE
             }));
         }
+        let antigravity = "ferrohost-antigravity-mcp-target";
+        for &leaf in fl_core::install::MCP_TARGET_PACKAGES
+            .iter()
+            .filter(|&&leaf| leaf != antigravity)
+        {
+            let manifest = tmp.path().join(leaf).join("Cargo.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            fs::write(
+                &manifest,
+                format!(
+                    "{text}shared = {{ package = {:?}, version = \"1\" }}\n",
+                    fl_core::install::MCP_RENDERING_PACKAGE
+                ),
+            )
+            .unwrap();
+        }
         assert!(forbidden(&model).is_empty());
 
         let mut expected = BTreeSet::new();
@@ -6779,6 +6797,25 @@ mod tests {
                 ));
             }
         }
+        let manifest = tmp.path().join(antigravity).join("Cargo.toml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        let shared = fl_core::install::MCP_RENDERING_PACKAGE;
+        fs::write(
+            &manifest,
+            format!("{text}renderer = {{ package = {shared:?}, version = \"1\" }}\n"),
+        )
+        .unwrap();
+        let from = antigravity.replace('-', "_");
+        let to = shared.replace('-', "_");
+        model.edges.push(fl_core::ArchEdge {
+            from: from.clone(),
+            to: to.clone(),
+            label: "forbidden shared renderer dependency".into(),
+        });
+        expected.insert(format!(
+            "package `{antigravity}` must not depend on `{shared}` (in `{antigravity}/Cargo.toml`)"
+        ));
+        expected.insert(format!("component `{from}` must not depend on `{to}`"));
         assert_eq!(forbidden(&model), expected);
     }
 
