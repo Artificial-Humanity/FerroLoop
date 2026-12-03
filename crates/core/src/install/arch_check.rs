@@ -38,6 +38,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT,
     CODEX_MODEL_EVIDENCE_COMPONENT,
     CODEX_ROUTE_EVIDENCE_COMPONENT,
+    CODEX_TRANSCRIPT_EVIDENCE_COMPONENT,
     CODEX_USAGE_EVIDENCE_COMPONENT,
     GROK_MODEL_EVIDENCE_COMPONENT,
     GROK_QUOTA_EVIDENCE_COMPONENT,
@@ -167,6 +168,11 @@ const CODEX_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_codex_model_evidence";
 /// Workspace Cargo package name of the Codex rollout and model-cache evidence leaf.
 pub const CODEX_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-codex-model-evidence";
 
+const CODEX_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_codex_transcript_evidence";
+
+/// Workspace Cargo package name of the Codex rollout transcript evidence leaf.
+pub const CODEX_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-codex-transcript-evidence";
+
 const CODEX_USAGE_EVIDENCE_COMPONENT: &str = "ferrohost_codex_usage_evidence";
 
 /// Workspace Cargo package name of the Codex transcript usage observation leaf.
@@ -206,6 +212,7 @@ pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
     CLAUDE_MODEL_EVIDENCE_PACKAGE,
     CLAUDE_QUOTA_EVIDENCE_PACKAGE,
     CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
+    CODEX_TRANSCRIPT_EVIDENCE_PACKAGE,
     CODEX_USAGE_EVIDENCE_PACKAGE,
     GROK_MODEL_EVIDENCE_PACKAGE,
     GROK_QUOTA_EVIDENCE_PACKAGE,
@@ -345,6 +352,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             | CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
             | CODEX_MODEL_EVIDENCE_PACKAGE
             | CODEX_ROUTE_EVIDENCE_PACKAGE
+            | CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
             | CODEX_USAGE_EVIDENCE_PACKAGE
             | GROK_QUOTA_EVIDENCE_PACKAGE
             | MUSE_MODEL_EVIDENCE_PACKAGE
@@ -400,6 +408,7 @@ pub(crate) fn check_config_and_evidence_isolation(
                 | CLAUDE_MODEL_EVIDENCE_COMPONENT
                 | CLAUDE_QUOTA_EVIDENCE_COMPONENT
                 | CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT
+                | CODEX_TRANSCRIPT_EVIDENCE_COMPONENT
                 | CODEX_USAGE_EVIDENCE_COMPONENT
                 | GROK_MODEL_EVIDENCE_COMPONENT
                 | GROK_QUOTA_EVIDENCE_COMPONENT

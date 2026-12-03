@@ -373,6 +373,14 @@ package = "ferrohost-codex-terminal"
 paths = ["submodules/FerroHost/adapters/codex/terminal/**"]
 
 [[components]]
+id = "ferrohost_codex_transcript_evidence"
+title = "Codex Transcript Evidence"
+kind = "crate"
+description = "Decodes native Codex rollout envelopes and response item fields"
+package = "ferrohost-codex-transcript-evidence"
+paths = ["submodules/FerroHost/adapters/codex/transcript-evidence/**"]
+
+[[components]]
 id = "ferrohost_codex_usage_evidence"
 title = "Codex Usage Evidence"
 kind = "crate"
@@ -967,6 +975,11 @@ label = "uses native Codex session model, context, and permission observations"
 from = "fl_hub"
 to = "ferrohost_codex_route_evidence"
 label = "uses native Codex transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_codex_transcript_evidence"
+label = "interprets native Codex rollout transcript records"
 
 [[edges]]
 from = "fl_hub"
