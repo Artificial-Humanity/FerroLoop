@@ -805,6 +805,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ferrohost-claude-terminal",
  "ferrohost-codex-config-syntax",
  "ferrohost-lemonade-model-evidence",
  "ferrohost-ollama-model-evidence",

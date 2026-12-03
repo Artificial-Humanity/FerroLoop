@@ -194,6 +194,11 @@ policy. FerroLoop supplies the merger for that policy and any compiled launch se
 The hosted Claude adapter delegates exact-session transcript archival to FerroHost. The Hub
 keeps teardown authorization and tombstone handling.
 
+The native terminal crate interprets context-window tags and versioned Claude model IDs from the
+hosted record and transcript. The Hub applies a positive stored window first, then uses the model
+evidence to select its catalog default or fallback. Resume eligibility and token ceilings remain
+Hub policy.
+
 ### Native Codex catalog and passive Doctor
 
 FerroHost's Codex adapter supplies the built-in model catalog and reads the bounded CLI model
