@@ -3712,56 +3712,26 @@ fn context_usage_for_transcript(
     files: &mut TranscriptReads,
 ) -> Option<SessionContextUsage> {
     let tpath = PathBuf::from(tpath_str);
-    if tpath.file_name().and_then(|s| s.to_str()) == Some("chat_history.jsonl")
-        && let Some(dir) = tpath.parent()
-    {
-        let signals_val = fs::read_to_string(dir.join("signals.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let summary_val = fs::read_to_string(dir.join("summary.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let usage_val = fs::read_to_string(dir.join("usage.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-
-        let used_tokens = signals_val
-            .as_ref()
-            .and_then(|v| v.get("contextTokensUsed").and_then(Value::as_u64))
-            .filter(|&n| n > 0)
-            .or_else(|| {
-                usage_val.as_ref().and_then(|v| {
-                    v.pointer("/session/totalTokens")
-                        .and_then(Value::as_u64)
-                        .filter(|&n| n > 0)
-                })
-            });
-        // The model the session ran: `summary.json`, else the one `signals.json` counts most.
-        let model_id = summary_val
-            .as_ref()
-            .and_then(grok_model_evidence::reported_model)
-            .or_else(|| {
-                signals_val
-                    .as_ref()
-                    .and_then(|v| non_empty_str(v.get("primaryModelId")))
-            });
-        // Without token usage this branch answers nothing, so the catalog is not read for it.
-        if let Some(used_tokens) = used_tokens {
-            let (catalog_window, offered_windows) = model_id
+    if let Some(paths) = grok_model_evidence::context_sidecar_paths(&tpath) {
+        let read_sidecar = |path: PathBuf| {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        };
+        let signals = read_sidecar(paths.signals);
+        let summary = read_sidecar(paths.summary);
+        let usage = read_sidecar(paths.usage);
+        if let Some(observation) = grok_model_evidence::context_observation(
+            signals.as_ref(),
+            summary.as_ref(),
+            usage.as_ref(),
+        ) {
+            let (catalog_window, offered_windows) = observation
+                .model_id
                 .as_deref()
                 .and_then(|id| grok_catalog_windows(&tpath, id))
                 .unwrap_or_default();
-            let reported_max = signals_val
-                .as_ref()
-                .and_then(|v| v.get("contextWindowTokens").and_then(Value::as_u64))
-                .filter(|&n| n > 0)
-                .or_else(|| {
-                    summary_val
-                        .as_ref()
-                        .and_then(|v| v.get("context_window").and_then(Value::as_u64))
-                        .filter(|&n| n > 0)
-                });
-            let (max_tokens, source) = match (reported_max, catalog_window) {
+            let (max_tokens, source) = match (observation.reported_max, catalog_window) {
                 (Some(n), _) => (n, ContextWindowSource::Reported),
                 (None, Some(n)) => (n, ContextWindowSource::Catalog),
                 (None, None) => (
@@ -3771,7 +3741,7 @@ fn context_usage_for_transcript(
             };
 
             return Some(SessionContextUsage::new(
-                used_tokens,
+                observation.used_tokens,
                 max_tokens,
                 source,
                 offered_windows,
@@ -14900,30 +14870,79 @@ inherited.workspace = true
         let home = TempDir::new().unwrap();
         let chat = grok_session_files(
             home.path(),
-            Some(serde_json::json!({"contextTokensUsed": 10, "contextWindowTokens": 123_456})),
-            Some(serde_json::json!({"current_model_id": "grok-x"})),
+            Some(serde_json::json!({
+                "contextTokensUsed": 10,
+                "contextWindowTokens": 123_456,
+                "primaryModelId": "grok-nowindow"
+            })),
+            Some(serde_json::json!({"current_model_id": " grok-x \t", "context_window": 500_000})),
             Some(grok_cache()),
         );
-        let usage = context_at(&chat).unwrap();
+        fs::write(
+            chat.with_file_name("usage.json"),
+            serde_json::json!({"session": {"totalTokens": u64::MAX}}).to_string(),
+        )
+        .unwrap();
+        let before = grok_catalog_reads();
         assert_eq!(
-            (usage.max_tokens, usage.source),
-            (123_456, ContextWindowSource::Reported)
+            context_at(&chat).unwrap(),
+            SessionContextUsage {
+                used_tokens: 10,
+                max_tokens: 123_456,
+                source: ContextWindowSource::Reported,
+                offered_windows: vec![256_000, 500_000],
+            }
         );
-        // The sizes come from the cache for the session's model, ascending and deduplicated.
-        assert_eq!(usage.offered_windows, vec![256_000, 500_000]);
+        assert_eq!(grok_catalog_reads(), before + 1);
 
-        // `summary.json` is the second reported source.
+        // The native fallbacks for the three values are independent.
         let chat = grok_session_files(
             home.path(),
-            Some(serde_json::json!({"contextTokensUsed": 10})),
-            Some(serde_json::json!({"current_model_id": "grok-x", "context_window": 500_000})),
+            Some(serde_json::json!({
+                "contextTokensUsed": 0,
+                "contextWindowTokens": "123456",
+                "primaryModelId": "\n grok-x \t"
+            })),
+            Some(serde_json::json!({"current_model_id": " \t", "context_window": 500_000})),
             None,
         );
-        let usage = context_at(&chat).unwrap();
+        let before = grok_catalog_reads();
         assert_eq!(
-            (usage.max_tokens, usage.source),
-            (500_000, ContextWindowSource::Reported)
+            context_at(&chat).unwrap(),
+            SessionContextUsage {
+                used_tokens: u64::MAX,
+                max_tokens: 500_000,
+                source: ContextWindowSource::Reported,
+                offered_windows: vec![256_000, 500_000],
+            }
         );
+        assert_eq!(grok_catalog_reads(), before + 1);
+    }
+
+    #[test]
+    fn grok_context_usage_reads_uncapped_lexical_siblings_of_the_exact_filename() {
+        let tmp = TempDir::new_in(".").unwrap();
+        let session = Path::new(tmp.path().file_name().unwrap()).join("session %2F 雪");
+        fs::create_dir_all(session.join("intermediate")).unwrap();
+        fs::write(session.join("signals.json"), b"\xff").unwrap();
+        fs::write(session.join("summary.json"), r#"{"context_window":250}"#).unwrap();
+        let mut usage = r#"{"session":{"totalTokens":25}}"#.to_string();
+        usage.push_str(&" ".repeat(MODEL_FILE_MAX_BYTES as usize));
+        fs::write(session.join("usage.json"), usage).unwrap();
+
+        let lexical = session.join("intermediate/..");
+        assert_eq!(
+            context_at(&lexical.join("chat_history.jsonl")),
+            Some(SessionContextUsage {
+                used_tokens: 25,
+                max_tokens: 250,
+                source: ContextWindowSource::Reported,
+                offered_windows: Vec::new(),
+            })
+        );
+        for other in ["Chat_History.jsonl", "chat_history.JSONL", "other.jsonl"] {
+            assert_eq!(context_at(&lexical.join(other)), None, "{other}");
+        }
     }
 
     #[test]
@@ -15155,6 +15174,19 @@ inherited.workspace = true
         fs::write(home.path().join(".grok/models_cache.json"), "{ nope").unwrap();
         let before = grok_catalog_reads();
         assert_eq!(context_at(&chat), None);
+        for invalid in ["0", "-1", "1.0", "1.5", "\"10\"", "true", "null"] {
+            fs::write(
+                chat.with_file_name("signals.json"),
+                format!(r#"{{"contextTokensUsed":{invalid},"contextWindowTokens":500000}}"#),
+            )
+            .unwrap();
+            fs::write(
+                chat.with_file_name("usage.json"),
+                format!(r#"{{"session":{{"totalTokens":{invalid}}}}}"#),
+            )
+            .unwrap();
+            assert_eq!(context_at(&chat), None, "{invalid}");
+        }
         assert_eq!(grok_catalog_reads(), before, "no usage, no cache read");
 
         // With usage the cache is read once, and the answer is the same as before the change.
@@ -15175,6 +15207,24 @@ inherited.workspace = true
             }
         );
         assert_eq!(grok_catalog_reads(), before + 1);
+    }
+
+    #[test]
+    fn grok_context_usage_without_an_observation_falls_through_to_other_formats() {
+        let home = TempDir::new().unwrap();
+        let rollout = codex_rollout(home.path(), &[codex_token_count(serde_json::json!({}))]);
+        let chat = rollout.with_file_name("chat_history.jsonl");
+        fs::rename(&rollout, &chat).unwrap();
+        fs::write(chat.with_file_name("signals.json"), "{").unwrap();
+        fs::write(
+            chat.with_file_name("summary.json"),
+            r#"{"current_model_id":"grok-x","context_window":500000}"#,
+        )
+        .unwrap();
+        let usage = context_at(&chat).unwrap();
+        assert_eq!(usage.used_tokens, 321);
+        assert_eq!(usage.max_tokens, fallback_context_window("codex"));
+        assert_eq!(usage.source, ContextWindowSource::Assumed);
     }
 
     #[test]
