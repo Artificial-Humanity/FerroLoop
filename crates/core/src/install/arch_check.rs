@@ -125,7 +125,7 @@ const ROUTE_EVIDENCE_COMPONENTS: &[&str] = &[
     MUSE_ROUTE_EVIDENCE_COMPONENT,
 ];
 
-/// Workspace Cargo package name of the dependency-free Antigravity hosted route evidence leaf.
+/// Workspace Cargo package name of the Antigravity hosted route evidence leaf.
 pub const ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-antigravity-route-evidence";
 
 const ANTIGRAVITY_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_transcript_evidence";
@@ -359,8 +359,9 @@ pub(crate) fn check_config_and_evidence_isolation(
             | MUSE_MODEL_EVIDENCE_PACKAGE
             | MUSE_QUOTA_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
-            ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE => matches!(to, "" | "serde"),
-            CLAUDE_ROUTE_EVIDENCE_PACKAGE | CODEX_ROUTE_EVIDENCE_PACKAGE => {
+            ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE
+            | CLAUDE_ROUTE_EVIDENCE_PACKAGE
+            | CODEX_ROUTE_EVIDENCE_PACKAGE => {
                 matches!(to, "" | "serde" | "serde_json")
             }
             CODEX_USAGE_EVIDENCE_PACKAGE => matches!(to, "" | "base64" | "serde_json"),

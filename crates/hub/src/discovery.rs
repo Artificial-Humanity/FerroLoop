@@ -6408,10 +6408,9 @@ mod tests {
     fn route_evidence_rejects_outbound_dependencies() {
         for package in fl_core::install::ROUTE_EVIDENCE_PACKAGES {
             let allowed: &[&str] = match *package {
-                "ferrohost-antigravity-route-evidence" => &["serde"],
-                "ferrohost-claude-route-evidence" | "ferrohost-codex-route-evidence" => {
-                    &["serde", "serde_json"]
-                }
+                "ferrohost-antigravity-route-evidence"
+                | "ferrohost-claude-route-evidence"
+                | "ferrohost-codex-route-evidence" => &["serde", "serde_json"],
                 "ferrohost-grok-route-evidence" | "ferrohost-muse-route-evidence" => {
                     &["ferrohost-contracts", "serde", "serde_json"]
                 }

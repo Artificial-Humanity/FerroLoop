@@ -5195,25 +5195,6 @@ fn first_system_message_is_grok_subagent(text: &str) -> bool {
     grok_route::first_system_message_is_subagent(text.lines().take(200), row_text)
 }
 
-/// The first row of an Antigravity subagent transcript (`invoke_subagent`).
-fn first_message_is_agy_subagent(text: &str) -> bool {
-    for line in text.lines().take(50) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            return false;
-        };
-        if val.get("type").and_then(|v| v.as_str()) == Some("SYSTEM_MESSAGE") {
-            let content = row_text(&val).unwrap_or_default();
-            return content.contains("<SYSTEM_MESSAGE>");
-        }
-        return false;
-    }
-    false
-}
-
 fn row_text(val: &serde_json::Value) -> Option<String> {
     val.get("content")
         .and_then(extract_text_from_json_content)
@@ -5436,7 +5417,9 @@ fn scan_muse_transcript_for_persona(path: &Path, max_lines: usize) -> Option<Str
 }
 
 fn scan_text_for_persona(text: &str, max_lines: usize) -> Option<String> {
-    if first_system_message_is_grok_subagent(text) || first_message_is_agy_subagent(text) {
+    if first_system_message_is_grok_subagent(text)
+        || antigravity_route::first_message_is_subagent(text.lines().take(50), row_text)
+    {
         return None;
     }
     let mut latest_field: Option<String> = None;
@@ -11376,6 +11359,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scan_transcript_for_persona(&transcript, 50), None);
+    }
+
+    #[test]
+    fn agy_subagent_marker_scan_uses_fifty_physical_lines() {
+        let marker = r#"{"type":"SYSTEM_MESSAGE","payload":{"body":[{"text":"before <SYSTEM_MESSAGE> after"}]}}"#;
+        let identity = r#"{"type":"USER_INPUT","content":"fl wire register Kayla"}"#;
+        let transcript =
+            |blank_lines: usize| format!("{}{marker}\n{identity}", " \n".repeat(blank_lines));
+        assert_eq!(scan_text_for_persona(&transcript(49), 52), None);
+        assert_eq!(
+            scan_text_for_persona(&transcript(50), 52).as_deref(),
+            Some("kayla"),
+        );
     }
 
     fn agy_registration_fixture(
