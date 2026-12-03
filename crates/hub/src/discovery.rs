@@ -5089,6 +5089,7 @@ fn scan_workspace_for_arch_inner(
                 pkg_name,
                 fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
                     | fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
                     | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
                     | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                     | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
@@ -5141,6 +5142,7 @@ fn scan_workspace_for_arch_inner(
                     || matches!(
                         target_pkg,
                         fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                            | fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
                             | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
                             | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                             | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
@@ -6469,11 +6471,10 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_transcript_evidence_is_serde_json_only_and_hub_only() {
-        assert_hub_only_evidence_leaf(
-            fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE,
-            &["serde_json"],
-        );
+    fn antigravity_transcript_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
     }
 
     #[test]
