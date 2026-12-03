@@ -7,7 +7,12 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_route_evidence as antigravity_route;
+use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_claude_route_evidence::project_transcript_candidates;
+use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_grok_route_evidence as grok_route;
+use ferrohost_muse_route_evidence as muse_route;
 use fl_core::agent::{AgentRole, AgentStatus};
 use fl_core::at::At;
 use fl_core::state::validate_slug;
@@ -5738,7 +5743,7 @@ fn capture_env_route_from(
     let get_str = |k: &str| get_env(k).and_then(|v| v.into_string().ok());
     let set = |k: &str| get_str(k).filter(|v| !v.trim().is_empty());
     let tmux_pane = || get_str("TMUX_PANE").filter(|s| !s.trim().is_empty());
-    if let Some(sock) = get_env("CLAUDE_CODE_MESSAGING_SOCKET") {
+    if let Some(sock) = get_env(claude_route::MESSAGING_SOCKET_ENV) {
         let socket_path = PathBuf::from(sock);
         let pid = socket_path
             .file_stem()
@@ -5746,7 +5751,7 @@ fn capture_env_route_from(
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or_else(std::process::id);
         let home = get_env("HOME").map(PathBuf::from);
-        let session_id = set("CLAUDE_SESSION_ID")
+        let session_id = set(claude_route::SESSION_ID_ENV)
             .or_else(|| {
                 let sessions_dir = home.as_ref()?.join(".claude").join("sessions");
                 let raw = fs::read_to_string(sessions_dir.join(format!("{pid}.json"))).ok()?;
@@ -5776,13 +5781,13 @@ fn capture_env_route_from(
             key_path,
         });
     }
-    if let Some(thread_id) = set("CODEX_THREAD_ID") {
+    if let Some(thread_id) = set(codex_route::THREAD_ID_ENV) {
         return Some(VendorRoute::Codex {
             thread_id,
             cwd: std::env::current_dir().ok(),
         });
     }
-    if let Some(session_id) = set("MUSE_SESSION_ID") {
+    if let Some(session_id) = set(muse_route::SESSION_ID_ENV) {
         return Some(VendorRoute::Muse {
             session_id,
             cwd: std::env::current_dir().ok(),
@@ -5790,22 +5795,22 @@ fn capture_env_route_from(
             tmux_pane: tmux_pane(),
         });
     }
-    if let Some(session_id) = set("GROK_SESSION_ID") {
+    if let Some(session_id) = set(grok_route::SESSION_ID_ENV) {
         let home = get_env("HOME").map(PathBuf::from);
         // A headless `grok -p` session is not a route: fall through to the other probes.
         if let Some(route) = grok_env_route(home.as_deref(), session_id) {
             return Some(route);
         }
     }
-    if set("CLAUDE_SESSION_ID").is_none()
-        && let Some(conv_id) = set("ANTIGRAVITY_CONVERSATION_ID")
+    if set(claude_route::SESSION_ID_ENV).is_none()
+        && let Some(conv_id) = set(antigravity_route::CONVERSATION_ID_ENV)
     {
         return Some(VendorRoute::Agy {
             conversation_id: conv_id,
             ls_pid: None,
-            ls_address: get_str("ANTIGRAVITY_LS_ADDRESS"),
-            csrf_token: get_str("ANTIGRAVITY_CSRF_TOKEN"),
-            agentapi_exe: get_env("ANTIGRAVITY_AGENTAPI_EXE").map(PathBuf::from),
+            ls_address: get_str(antigravity_route::LS_ADDRESS_ENV),
+            csrf_token: get_str(antigravity_route::CSRF_TOKEN_ENV),
+            agentapi_exe: get_env(antigravity_route::AGENTAPI_EXE_ENV).map(PathBuf::from),
         });
     }
     if get_str("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() != Some("1")
@@ -5978,7 +5983,7 @@ fn resolve_persona_traced(
     let inferred = |persona: String| (persona, PersonaSource::Inferred);
 
     if let Some(home) = get_env("HOME").map(PathBuf::from) {
-        if let Some(sock) = get_env("CLAUDE_CODE_MESSAGING_SOCKET") {
+        if let Some(sock) = get_env(claude_route::MESSAGING_SOCKET_ENV) {
             let sock_path = PathBuf::from(sock);
             if let Some(pid) = sock_path
                 .file_stem()
@@ -6005,14 +6010,14 @@ fn resolve_persona_traced(
 
     let routes = load_routes();
     for (env_var, kind) in [
-        ("CLAUDE_SESSION_ID", "claude"),
-        ("CODEX_THREAD_ID", "codex"),
-        ("MUSE_SESSION_ID", "muse"),
-        ("GROK_SESSION_ID", "grok"),
+        (claude_route::SESSION_ID_ENV, "claude"),
+        (codex_route::THREAD_ID_ENV, "codex"),
+        (muse_route::SESSION_ID_ENV, "muse"),
+        (grok_route::SESSION_ID_ENV, "grok"),
         // Last: every subshell of an Antigravity session inherits this id, so an explicit
         // CLAUDE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID or GROK_SESSION_ID takes
         // precedence over it (same rule as `capture_env_route_from`).
-        ("ANTIGRAVITY_CONVERSATION_ID", "agy"),
+        (antigravity_route::CONVERSATION_ID_ENV, "agy"),
     ] {
         if let Some(sid) = get_str(env_var)
             && !sid.trim().is_empty()
@@ -9125,6 +9130,75 @@ mod tests {
     }
 
     #[test]
+    fn capture_env_route_keeps_native_field_values_and_order() {
+        let env = [
+            ("FL_WIRE_DISABLE_HOST_DISCOVERY", "1"),
+            ("ANTIGRAVITY_CONVERSATION_ID", " conversation "),
+            ("ANTIGRAVITY_LS_ADDRESS", " localhost:1824 "),
+            ("ANTIGRAVITY_CSRF_TOKEN", ""),
+            ("ANTIGRAVITY_AGENTAPI_EXE", " native executable "),
+            ("GROK_SESSION_ID", " gr "),
+            ("MUSE_SESSION_ID", " mu "),
+            ("CODEX_THREAD_ID", " cd "),
+            ("CLAUDE_SESSION_ID", " cl "),
+            ("CLAUDE_CODE_MESSAGING_SOCKET", "9876.sock"),
+        ];
+        assert_eq!(
+            capture_env_route_from(&env_of(&env[..5])),
+            Some(VendorRoute::Agy {
+                conversation_id: " conversation ".into(),
+                ls_pid: None,
+                ls_address: Some(" localhost:1824 ".into()),
+                csrf_token: Some(String::new()),
+                agentapi_exe: Some(PathBuf::from(" native executable ")),
+            }),
+        );
+        assert!(matches!(
+            capture_env_route_from(&env_of(&env[..6])),
+            Some(VendorRoute::Grok { session_id, .. }) if session_id == " gr "
+        ));
+        assert!(matches!(
+            capture_env_route_from(&env_of(&env[..7])),
+            Some(VendorRoute::Muse { session_id, .. }) if session_id == " mu "
+        ));
+        assert!(matches!(
+            capture_env_route_from(&env_of(&env[..8])),
+            Some(VendorRoute::Codex { thread_id, .. }) if thread_id == " cd "
+        ));
+        assert!(matches!(
+            capture_env_route_from(&env_of(&env)),
+            Some(VendorRoute::Claude { pid: 9876, session_id, socket_path, key_path: None })
+                if session_id == " cl " && socket_path == Path::new("9876.sock")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_env_route_skips_non_utf8_ids_but_keeps_native_path_bytes() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = OsString::from_vec(b"agentapi-\xff".to_vec());
+        let get = |key: &str| match key {
+            "CODEX_THREAD_ID" => Some(OsString::from_vec(vec![0xff])),
+            "ANTIGRAVITY_CONVERSATION_ID" => Some("conversation".into()),
+            "ANTIGRAVITY_AGENTAPI_EXE" => Some(path.clone()),
+            "ANTIGRAVITY_LS_ADDRESS" => Some(OsString::from_vec(vec![0xff])),
+            _ => None,
+        };
+        assert_eq!(
+            capture_env_route_from(&get),
+            Some(VendorRoute::Agy {
+                conversation_id: "conversation".into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: Some(PathBuf::from(path)),
+            }),
+        );
+    }
+
+    #[test]
     fn an_inherited_antigravity_id_does_not_preempt_an_explicit_session_id_for_the_persona() {
         let route = |route: VendorRoute| {
             let mut routes = RouteTable::default();
@@ -9142,7 +9216,7 @@ mod tests {
         });
         let env = env_of(&[
             ("ANTIGRAVITY_CONVERSATION_ID", "conv-1"),
-            ("CODEX_THREAD_ID", "thread-7"),
+            ("CODEX_THREAD_ID", " thread-7 "),
         ]);
         let cwd = TempDir::new().unwrap();
         let r = resolve_persona_traced(None, None, cwd.path(), None, || routes, &env);
