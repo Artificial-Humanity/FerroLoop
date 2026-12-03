@@ -18,6 +18,7 @@ COPY submodules/FerroHost/build ./submodules/FerroHost/build
 COPY submodules/FerroHost/contracts ./submodules/FerroHost/contracts
 COPY submodules/FerroHost/host ./submodules/FerroHost/host
 COPY submodules/FerroHost/proto ./submodules/FerroHost/proto
+COPY submodules/FerroHost/registry ./submodules/FerroHost/registry
 
 RUN cargo build --locked --release --package fl-cli --bin fl
 

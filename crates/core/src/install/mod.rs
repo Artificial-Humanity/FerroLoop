@@ -34,7 +34,8 @@ pub use arch_check::{
     VENDOR_ADAPTER_PACKAGE, check_claude_terminal_isolation, check_codex_terminal_isolation,
     check_contracts_isolation, check_grok_terminal_isolation, check_legacy_vendor_module_allowlist,
     check_local_terminal_isolation, check_mcp_target_isolation, check_muse_terminal_isolation,
-    check_package_dependency_isolation, check_permission_syntax_isolation,
+    check_native_registry_isolation, check_package_dependency_isolation,
+    check_permission_syntax_isolation,
 };
 pub(crate) use arch_check::{
     check_attempt_dialect_isolation, check_claude_session_maintenance_isolation,

@@ -6557,6 +6557,14 @@ pub fn arch_scan_walk(repo_root: &Path) -> impl Iterator<Item = walkdir::DirEntr
 /// Scan `repo_root` for Cargo package dependencies, Rust source crate references, and
 /// repository files for architecture conformance checking (spec §1.3).
 pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, String> {
+    scan_workspace_for_arch_inner(repo_root, None)
+}
+
+fn scan_workspace_for_arch_inner(
+    repo_root: &Path,
+    mut registry_only_deps: Option<&mut Vec<PackageDep>>,
+) -> Result<WorkspaceArchScan, String> {
+    let check_registry = registry_only_deps.is_some();
     let (_, included) = workspace_arch_paths(repo_root);
     for dir in &included {
         if !dir.join("Cargo.toml").is_file() {
@@ -6615,10 +6623,17 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
             || fl_core::install::ATTEMPT_DIALECT_PACKAGES.contains(&pkg_name)
             || fl_core::install::LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&pkg_name.trim());
         let inherited_deps = std::cell::OnceCell::new();
-        for deps_table in manifest_dependency_tables(&parsed, strict_leaf) {
+        for (in_model, deps_table) in manifest_dependency_tables(&parsed, strict_leaf) {
+            let deps = if in_model {
+                &mut package_deps
+            } else if let Some(deps) = registry_only_deps.as_deref_mut() {
+                deps
+            } else {
+                continue;
+            };
             for (dep_key, dep_val) in deps_table {
                 // Cargo inherits the workspace package name as well as the dependency source.
-                let dep_val = if strict_leaf
+                let dep_val = if (strict_leaf || check_registry)
                     && dep_val.get("workspace").and_then(toml::Value::as_bool) == Some(true)
                 {
                     inherited_deps
@@ -6638,12 +6653,12 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
                     .and_then(|t| t.get("package"))
                     .and_then(toml::Value::as_str)
                     .unwrap_or(dep_key.as_str());
-                package_deps.push(PackageDep {
+                deps.push(PackageDep {
                     from_package: pkg_name.to_string(),
                     to_package: target_pkg.to_string(),
                     manifest_path: rel_manifest.clone(),
                 });
-                recorded_any = true;
+                recorded_any |= in_model;
             }
         }
         if !recorded_any {
@@ -6766,27 +6781,33 @@ fn cargo_workspace_pointer(directory: &Path, manifest: &toml::Value) -> Option<P
     Some(normalized.join("Cargo.toml"))
 }
 
-/// Normal and build dependency tables, including target-specific forms. Strict native leaves
-/// also scan development dependencies and the underscore spellings Cargo accepts before edition 2024.
-fn manifest_dependency_tables(parsed: &toml::Value, strict_leaf: bool) -> Vec<&toml::value::Table> {
-    let mut sections = vec!["dependencies", "build-dependencies"];
-    if strict_leaf {
-        sections.extend(["dev-dependencies", "build_dependencies", "dev_dependencies"]);
-    }
-    let mut tables: Vec<&toml::value::Table> = sections
-        .iter()
-        .filter_map(|section| parsed.get(section).and_then(toml::Value::as_table))
-        .collect();
-    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
-        for target in targets.values() {
-            tables.extend(
-                sections
-                    .iter()
-                    .filter_map(|section| target.get(section).and_then(toml::Value::as_table)),
-            );
-        }
-    }
-    tables
+/// Dependency tables at the package level and for each target. Strict native leaves
+/// include every table in the model. Other packages use the extra tables only for registry ingress.
+fn manifest_dependency_tables(
+    parsed: &toml::Value,
+    strict_leaf: bool,
+) -> impl Iterator<Item = (bool, &toml::value::Table)> {
+    let targets = parsed
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values());
+    std::iter::once(parsed)
+        .chain(targets)
+        .flat_map(move |scope| {
+            [
+                ("dependencies", true),
+                ("build-dependencies", true),
+                ("dev-dependencies", strict_leaf),
+                // Cargo accepts underscore spellings before edition 2024.
+                ("build_dependencies", strict_leaf),
+                ("dev_dependencies", strict_leaf),
+            ]
+            .into_iter()
+            .filter_map(move |(section, in_model)| {
+                Some((in_model, scope.get(section)?.as_table()?))
+            })
+        })
 }
 
 fn extract_rust_crate_imports(
@@ -6827,20 +6848,32 @@ pub fn scan_cargo_architecture_conformance(
     repo_root: &Path,
     model: &ArchitectureModel,
 ) -> Result<ArchConformanceReport, String> {
-    let scan = scan_workspace_for_arch(repo_root)?;
-    check_architecture_conformance(
+    let mut registry_only_deps = Vec::new();
+    let scan = scan_workspace_for_arch_inner(repo_root, Some(&mut registry_only_deps))?;
+    let mut report = check_architecture_conformance(
         model,
         &scan.package_deps,
         &scan.source_refs,
         &scan.repo_files,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    report.violations.extend(
+        fl_core::install::check_native_registry_isolation(
+            scan.package_deps.iter().chain(&registry_only_deps),
+            model,
+        )
+        .into_iter()
+        .map(|evidence| fl_core::arch::ArchViolation::ForbiddenDependency { evidence }),
+    );
+    report.passed = report.violations.is_empty();
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vendors_api::TestCatalogRegistry;
+    use fl_core::arch::ArchViolation;
     use tempfile::TempDir;
 
     #[test]
@@ -7161,6 +7194,158 @@ mod tests {
             "[package]\nname = \"pkg-vendor\"\nversion = \"0.1.0\"\n",
         );
         tmp
+    }
+
+    #[test]
+    fn native_registry_ingress_checks_cargo_aliases_in_every_dependency_kind() {
+        let tmp = arch_scan_fixture(
+            "[workspace.dependencies]\nregistry_alias = { package = \"ferrohost-adapter-registry\", path = \"registry\" }\n",
+        );
+        let consumer = "fl-exec";
+        let file = "crates/a/Cargo.toml";
+        let model: ArchitectureModel = serde_json::from_value(serde_json::json!({
+            "system_id": "registry-fixture",
+            "title": "Native registry boundary",
+            "components": [{"id": "exec", "title": "Exec", "package": "fl-exec"}]
+        }))
+        .unwrap();
+        let manifest = tmp.path().join(file);
+        for table in [
+            "dependencies",
+            "build-dependencies",
+            "dev-dependencies",
+            "dev_dependencies",
+            "target.'cfg(unix)'.dependencies",
+            "target.'cfg(unix)'.build-dependencies",
+            "target.'cfg(unix)'.dev-dependencies",
+            "target.'cfg(unix)'.build_dependencies",
+        ] {
+            fs::write(
+                &manifest,
+                format!(
+                    "[package]\nname = {consumer:?}\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                     [{table}]\nregistry_alias.workspace = true\n"
+                ),
+            )
+            .unwrap();
+            let report = scan_cargo_architecture_conformance(tmp.path(), &model).unwrap();
+            assert_eq!(
+                report.violations,
+                [ArchViolation::ForbiddenDependency {
+                    evidence: format!(
+                        "package `{consumer}` must not depend on `ferrohost-adapter-registry` (in `{file}`)"
+                    ),
+                }],
+                "[{table}]"
+            );
+            if table.contains("dev") || table.ends_with("build_dependencies") {
+                let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+                assert!(
+                    scan.package_deps.iter().all(|dep| {
+                        dep.from_package != consumer
+                            || dep.to_package != "ferrohost-adapter-registry"
+                    }),
+                    "[{table}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_registry_ingress_checks_paths_through_facade_and_cli_in_cargo_and_model() {
+        let tmp = arch_scan_fixture("");
+        let write = |dir: &str, package: &str, dependencies: &str| {
+            let dir = tmp.path().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = {package:?}\nversion = \"0.1.0\"\n{dependencies}"),
+            )
+            .unwrap();
+        };
+        write(
+            "crates/cli",
+            "fl-cli",
+            "[dependencies]\ncompose = { package = \"fl-vendor-adapters\", path = \"../compose\" }",
+        );
+        write(
+            "crates/compose",
+            "fl-vendor-adapters",
+            "[dependencies]\nnative = { package = \"ferrohost-adapter-registry\", path = \"../native\" }",
+        );
+        write("crates/native", "ferrohost-adapter-registry", "");
+        let mut model: ArchitectureModel = serde_json::from_value(serde_json::json!({
+            "system_id": "registry-fixture",
+            "title": "Native registry boundary",
+            "components": [
+                {"id": "executable", "title": "CLI", "package": "fl-cli"},
+                {"id": "composition", "title": "CLI facade", "package": "fl-vendor-adapters"},
+                {"id": "native", "title": "Registry", "package": "ferrohost-adapter-registry"},
+                {"id": "consumer", "title": "Exec", "package": "fl-exec"}
+            ],
+            "edges": [{"from": "executable", "to": "composition"}, {"from": "composition", "to": "native"}]
+        }))
+        .unwrap();
+
+        for (package, component, dir) in [
+            ("ferrohost-adapter-registry", "native", "native"),
+            ("fl-vendor-adapters", "composition", "compose"),
+            ("fl-cli", "executable", "cli"),
+        ] {
+            write("crates/a", "fl-exec", "");
+            assert!(
+                scan_cargo_architecture_conformance(tmp.path(), &model)
+                    .unwrap()
+                    .passed
+            );
+            write(
+                "crates/a",
+                "fl-exec",
+                &format!(
+                    "[target.'cfg(unix)'.dev-dependencies]\nrenamed = {{ package = {package:?}, path = \"../{dir}\" }}"
+                ),
+            );
+            let report = scan_cargo_architecture_conformance(tmp.path(), &model).unwrap();
+            assert_eq!(
+                report.violations,
+                [ArchViolation::ForbiddenDependency {
+                    evidence: format!(
+                        "package `fl-exec` must not depend on `{package}` (in `crates/a/Cargo.toml`)"
+                    ),
+                }]
+            );
+
+            write("crates/a", "fl-exec", "");
+            model.edges.push(fl_core::arch::ArchEdge {
+                from: "consumer".into(),
+                to: component.into(),
+                label: String::new(),
+            });
+            let report = scan_cargo_architecture_conformance(tmp.path(), &model).unwrap();
+            assert_eq!(
+                report.violations,
+                [ArchViolation::ForbiddenDependency {
+                    evidence: format!("component `consumer` must not depend on `{component}`"),
+                }]
+            );
+            model.edges.pop();
+        }
+
+        for (from, to) in [("executable", "native"), ("composition", "executable")] {
+            model.edges.push(fl_core::arch::ArchEdge {
+                from: from.into(),
+                to: to.into(),
+                label: String::new(),
+            });
+            let report = scan_cargo_architecture_conformance(tmp.path(), &model).unwrap();
+            assert_eq!(
+                report.violations,
+                [ArchViolation::ForbiddenDependency {
+                    evidence: format!("component `{from}` must not depend on `{to}`"),
+                }]
+            );
+            model.edges.pop();
+        }
     }
 
     fn scanned_packages(scan: &WorkspaceArchScan) -> BTreeSet<&str> {

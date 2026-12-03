@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/store", "crates/exec", "crates/cli", "crates/github", "crates/mcp", "crates/wire", "crates/hub", "crates/gate", "crates/watch", "crates/install", "crates/browse", "crates/vendor-adapters"]
+members = ["crates/core", "crates/store", "crates/exec", "crates/cli", "crates/github", "crates/mcp", "crates/wire", "crates/hub", "crates/gate", "crates/watch", "crates/install", "crates/browse", "crates/vendor-adapters", "crates/vendor-adapter-compat"]
 # Optional submodules are excluded from the workspace and architecture scan.
 # FerroHost has its own workspace and supplies the required path dependencies.
 exclude = ["submodules/FerroDeck", "submodules/FerroGate", "submodules/FerroHost", "submodules/FerroState", "submodules/FerroStore", "submodules/FerroTrack", "submodules/FerroWire"]

@@ -116,11 +116,27 @@ paths = [
 
 [[components]]
 id = "fl_vendor_adapters"
-title = "Vendor Host Adapters"
+title = "CLI Adapter Composition"
 kind = "crate"
-description = "Concrete VendorHostAdapter implementations composed at fl-cli"
+description = "Stock adapter facade composed by fl-cli"
 package = "fl-vendor-adapters"
 paths = ["crates/vendor-adapters/**"]
+
+[[components]]
+id = "fl_vendor_adapter_compat"
+title = "FerroLoop Adapter Compatibility"
+kind = "crate"
+description = "Hosted launch, catalogs and Doctor composed with FerroLoop policy"
+package = "fl-vendor-adapter-compat"
+paths = ["crates/vendor-adapter-compat/**"]
+
+[[components]]
+id = "ferrohost_adapter_registry"
+title = "FerroHost Adapter Registry"
+kind = "crate"
+description = "Stock native terminal, MCP renderer and attempt dialect factories"
+package = "ferrohost-adapter-registry"
+paths = ["submodules/FerroHost/registry/**"]
 
 [[components]]
 id = "ferrohost_adapter_antigravity"
@@ -507,12 +523,12 @@ to = "ferrohost_antigravity_attempt"
 label = "preserves standalone Antigravity runners for embedded callers"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "ferrohost_adapter_registry"
 to = "ferrohost_contracts"
 label = "composes the native standalone CLI attempt dialects"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "ferrohost_adapter_registry"
 to = "ferrohost_antigravity_attempt"
 label = "composes the native Antigravity attempt dialect"
 
@@ -527,7 +543,7 @@ to = "ferrohost_claude_attempt"
 label = "preserves standalone Claude runners for embedded callers"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "ferrohost_adapter_registry"
 to = "ferrohost_claude_attempt"
 label = "composes the native Claude attempt dialect"
 
@@ -542,7 +558,7 @@ to = "ferrohost_codex_attempt"
 label = "preserves standalone Codex runners for embedded callers"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "ferrohost_adapter_registry"
 to = "ferrohost_codex_attempt"
 label = "composes the native Codex attempt dialect"
 
@@ -557,7 +573,7 @@ to = "ferrohost_grok_attempt"
 label = "preserves standalone Grok runners for embedded callers"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "ferrohost_adapter_registry"
 to = "ferrohost_grok_attempt"
 label = "composes the native Grok attempt dialect"
 
@@ -572,7 +588,7 @@ to = "ferrohost_muse_attempt"
 label = "preserves standalone Muse runners for embedded callers"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "ferrohost_adapter_registry"
 to = "ferrohost_muse_attempt"
 label = "composes the native Muse attempt dialect"
 
@@ -822,57 +838,82 @@ to = "ferrohost_ollama_terminal"
 label = "delegates Ollama launch"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "fl_vendor_adapter_compat"
 to = "fl_core"
-label = "implements VendorHostAdapter and RuntimePort domain contracts"
+label = "composes hosted launch and catalogs with FerroLoop policy"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "fl_vendor_adapter_compat"
 to = "ferrohost_adapter_antigravity"
-label = "provides the native catalog, terminal launch, and Doctor evidence"
+label = "composes the native catalog and Doctor"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_antigravity"
+label = "constructs the native terminal adapter and MCP renderer"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
 to = "ferrohost_adapter_claude"
 label = "composes the native Claude catalog and Doctor with compiled permission choices"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_claude"
+label = "constructs the native MCP renderer"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
 to = "ferrohost_adapter_codex"
 label = "composes the native Codex catalog, app-server control, and Doctor evidence"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_codex"
+label = "constructs the native MCP renderer"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
 to = "ferrohost_codex_terminal"
 label = "composes native Codex terminal launch"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "fl_vendor_adapter_compat"
 to = "ferrohost_adapter_grok"
-label = "composes the native catalog, model context lookup, terminal adapter, and Doctor evidence"
+label = "composes the native catalog, model context lookup, and Doctor evidence"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_grok"
+label = "constructs the native terminal adapter and MCP renderer"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
 to = "ferrohost_adapter_lemonade"
 label = "composes native Lemonade terminal launch"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "fl_vendor_adapter_compat"
 to = "ferrohost_adapter_local"
 label = "composes the native local model catalog"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "fl_vendor_adapter_compat"
 to = "ferrohost_adapter_muse"
-label = "composes native Doctor evidence and terminal launch and shares the model and effort choices"
+label = "composes native Doctor evidence and shares the model and effort choices"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "ferrohost_adapter_registry"
+to = "ferrohost_adapter_muse"
+label = "constructs the native terminal adapter and MCP renderer"
+
+[[edges]]
+from = "ferrohost_adapter_registry"
 to = "ferrohost_adapter_ollama"
 label = "composes native Ollama terminal launch"
 
 [[edges]]
-from = "fl_vendor_adapters"
+from = "fl_vendor_adapter_compat"
 to = "ferrohost_adapter_support"
 label = "reuses bounded readers and catalog parse primitives"
 
@@ -1075,6 +1116,16 @@ label = "implements the TerminalLaunch and Screen contracts"
 from = "ferrohost_adapter_support"
 to = "ferrohost_contracts"
 label = "uses neutral catalog, Doctor, and MCP types"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "fl_vendor_adapter_compat"
+label = "exposes FerroLoop catalog, Doctor, and hosted launch defaults"
+
+[[edges]]
+from = "fl_vendor_adapters"
+to = "ferrohost_adapter_registry"
+label = "exposes native terminal, MCP, and attempt defaults"
 
 [[edges]]
 from = "fl_cli"

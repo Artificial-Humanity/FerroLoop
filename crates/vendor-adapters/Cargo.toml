@@ -6,25 +6,5 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-ferrohost-antigravity-attempt = { path = "../../submodules/FerroHost/adapters/antigravity/attempt" }
-ferrohost-claude-attempt = { path = "../../submodules/FerroHost/adapters/claude/attempt" }
-ferrohost-codex-attempt = { path = "../../submodules/FerroHost/adapters/codex/attempt" }
-ferrohost-grok-attempt = { path = "../../submodules/FerroHost/adapters/grok/attempt" }
-ferrohost-muse-attempt = { path = "../../submodules/FerroHost/adapters/muse/attempt" }
-ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
-ferrohost-adapter-antigravity = { path = "../../submodules/FerroHost/adapters/antigravity" }
-ferrohost-adapter-claude = { path = "../../submodules/FerroHost/adapters/claude" }
-ferrohost-adapter-codex = { path = "../../submodules/FerroHost/adapters/codex" }
-ferrohost-adapter-grok = { path = "../../submodules/FerroHost/adapters/grok" }
-ferrohost-adapter-lemonade = { path = "../../submodules/FerroHost/adapters/lemonade" }
-ferrohost-adapter-local = { path = "../../submodules/FerroHost/adapters/local" }
-ferrohost-adapter-muse = { path = "../../submodules/FerroHost/adapters/muse" }
-ferrohost-adapter-ollama = { path = "../../submodules/FerroHost/adapters/ollama" }
-ferrohost-adapter-support = { path = "../../submodules/FerroHost/adapters/support" }
-ferrohost-codex-terminal = { path = "../../submodules/FerroHost/adapters/codex/terminal" }
-fl-core = { path = "../core" }
-serde_json.workspace = true
-
-[dev-dependencies]
-libc.workspace = true
-tempfile.workspace = true
+ferrohost-adapter-registry = { path = "../../submodules/FerroHost/registry" }
+fl-vendor-adapter-compat = { path = "../vendor-adapter-compat" }

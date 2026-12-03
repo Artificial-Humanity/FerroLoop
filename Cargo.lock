@@ -485,6 +485,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-adapter-registry"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-antigravity",
+ "ferrohost-adapter-claude",
+ "ferrohost-adapter-codex",
+ "ferrohost-adapter-grok",
+ "ferrohost-adapter-lemonade",
+ "ferrohost-adapter-muse",
+ "ferrohost-adapter-ollama",
+ "ferrohost-antigravity-attempt",
+ "ferrohost-claude-attempt",
+ "ferrohost-codex-attempt",
+ "ferrohost-codex-terminal",
+ "ferrohost-contracts",
+ "ferrohost-grok-attempt",
+ "ferrohost-muse-attempt",
+]
+
+[[package]]
 name = "ferrohost-adapter-support"
 version = "0.1.0"
 dependencies = [
@@ -886,6 +906,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ferrohost-adapter-antigravity",
+ "ferrohost-adapter-claude",
+ "ferrohost-adapter-codex",
+ "ferrohost-adapter-grok",
+ "ferrohost-adapter-muse",
  "ferrohost-antigravity-route-evidence",
  "ferrohost-claude-route-evidence",
  "ferrohost-claude-terminal",
@@ -903,7 +928,7 @@ dependencies = [
  "fl-install",
  "fl-mcp",
  "fl-store",
- "fl-vendor-adapters",
+ "fl-vendor-adapter-compat",
  "fl-watch",
  "fl-wire",
  "flate2",
@@ -984,29 +1009,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "fl-vendor-adapters"
+name = "fl-vendor-adapter-compat"
 version = "0.1.0"
 dependencies = [
  "ferrohost-adapter-antigravity",
  "ferrohost-adapter-claude",
  "ferrohost-adapter-codex",
  "ferrohost-adapter-grok",
- "ferrohost-adapter-lemonade",
  "ferrohost-adapter-local",
  "ferrohost-adapter-muse",
- "ferrohost-adapter-ollama",
  "ferrohost-adapter-support",
- "ferrohost-antigravity-attempt",
- "ferrohost-claude-attempt",
- "ferrohost-codex-attempt",
- "ferrohost-codex-terminal",
- "ferrohost-contracts",
- "ferrohost-grok-attempt",
- "ferrohost-muse-attempt",
  "fl-core",
  "libc",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "fl-vendor-adapters"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-registry",
+ "fl-vendor-adapter-compat",
 ]
 
 [[package]]

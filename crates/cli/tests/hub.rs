@@ -266,6 +266,99 @@ fn fl_arch_init_show_check_and_likec4_export_end_to_end() {
 }
 
 #[test]
+fn fl_arch_check_rejects_a_target_dev_alias_to_the_native_registry_facade() {
+    let env = TestEnv::new();
+    fs::write(
+        env.work_dir.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.dependencies]
+registry_facade = { package = "fl-vendor-adapters", path = "crates/facade" }
+"#,
+    )
+    .unwrap();
+    for (dir, package, dependencies) in [
+        (
+            "cli",
+            "fl-cli",
+            "[dependencies]\nregistry_facade = { package = \"fl-vendor-adapters\", path = \"../facade\" }\n",
+        ),
+        (
+            "facade",
+            "fl-vendor-adapters",
+            "[dependencies]\nferrohost-adapter-registry = { path = \"../native\" }\n",
+        ),
+        ("native", "ferrohost-adapter-registry", ""),
+        ("exec", "fl-exec", ""),
+    ] {
+        let package_dir = env.work_dir.join("crates").join(dir);
+        fs::create_dir_all(package_dir.join("src")).unwrap();
+        fs::write(
+            package_dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = {package:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n\n{dependencies}"
+            ),
+        )
+        .unwrap();
+        fs::write(package_dir.join("src/lib.rs"), "").unwrap();
+    }
+
+    let green_init = run_json({
+        let mut cmd = env.fl();
+        cmd.args(["arch", "init", "--json"]);
+        cmd
+    });
+    assert_eq!(green_init["model"]["edges"].as_array().unwrap().len(), 2);
+    let green = run_json({
+        let mut cmd = env.fl();
+        cmd.args(["arch", "check", "--json"]);
+        cmd
+    });
+    assert_eq!(green["passed"], true);
+    assert_eq!(green["violations"], json!([]));
+
+    let exec_manifest = env.work_dir.join("crates/exec/Cargo.toml");
+    let original = fs::read_to_string(&exec_manifest).unwrap();
+    fs::write(
+        exec_manifest,
+        format!(
+            "{original}[target.'cfg(unix)'.dev-dependencies]\nregistry_facade.workspace = true\n"
+        ),
+    )
+    .unwrap();
+    let init_with_alias = run_json({
+        let mut cmd = env.fl();
+        cmd.args(["arch", "init", "--force", "--json"]);
+        cmd
+    });
+    assert_eq!(init_with_alias["model"], green_init["model"]);
+
+    let red = env.fl().args(["arch", "check", "--json"]).output().unwrap();
+    assert_eq!(
+        red.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&red.stdout),
+        String::from_utf8_lossy(&red.stderr),
+    );
+    assert!(red.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&red.stdout).unwrap();
+    assert_eq!(report["passed"], false);
+    assert_eq!(report["system_id"], green["system_id"]);
+    assert_eq!(report["checked_packages"], green["checked_packages"]);
+    assert_eq!(report["checked_files"], green["checked_files"]);
+    assert_eq!(
+        report["violations"],
+        json!([{
+            "kind": "forbidden_dependency",
+            "evidence": "package `fl-exec` must not depend on `fl-vendor-adapters` (in `crates/exec/Cargo.toml`)"
+        }])
+    );
+}
+
+#[test]
 fn fl_hub_token_pair_serve_status_and_rest_api_end_to_end() {
     let env = TestEnv::new();
 
