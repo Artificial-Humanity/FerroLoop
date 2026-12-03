@@ -65,7 +65,7 @@ FerroHost/
   contracts/            ferrohost-contracts: the contracts and their data types
   host/                 fl-host daemon                      (from crates/host)
   proto/                host protocol and client            (from crates/host-proto)
-  registry/             ferrohost-adapters: builds the list of all adapters
+  registry/             ferrohost-adapter-registry: native default factories
   testkit/              fake host, PTY harness, capture replay, contract conformance suite
   adapters/
     claude/
@@ -182,6 +182,12 @@ or Hub can select the native adapter from
 `HostVendorAdapterRegistry::install_global` before any global lookup or binary probe. Once either
 a caller installs the registry or a lookup initializes the default, that registry is fixed for
 the process.
+
+The CLI facade, `fl-vendor-adapters`, re-exports the native terminal defaults, project MCP
+renderers and standalone attempt dialects from FerroHost's `ferrohost-adapter-registry`.
+The facade also exports catalog, hosted launch and Doctor defaults from FerroLoop's
+`fl-vendor-adapter-compat`, which supplies Core policy. Only the CLI depends on the facade.
+Hub tests exercise compatibility adapters and native MCP renderers directly.
 
 Hub discovery continues to use Wire's model-format helpers.
 

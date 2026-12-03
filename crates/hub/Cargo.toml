@@ -41,9 +41,13 @@ walkdir.workspace = true
 
 [dev-dependencies]
 fl-host-proto = { path = "../../submodules/FerroHost/proto", features = ["hub-test-isolation"] }
-# Tests only: the real vendor catalogs and host adapters, so a test can check that a spin-up
-# spawns what each catalog preset compiles to (#667). The architecture check reads no
-# dev-dependencies; the Hub itself still never depends on this crate.
-fl-vendor-adapters = { path = "../vendor-adapters" }
+# Real catalogs and host adapters for verifying the compiled launch plans in tests (#667).
+fl-vendor-adapter-compat = { path = "../vendor-adapter-compat" }
+# Native renderers for exercising the Hub's MCP API without the CLI registry.
+ferrohost-adapter-antigravity = { path = "../../submodules/FerroHost/adapters/antigravity" }
+ferrohost-adapter-claude = { path = "../../submodules/FerroHost/adapters/claude" }
+ferrohost-adapter-codex = { path = "../../submodules/FerroHost/adapters/codex" }
+ferrohost-adapter-grok = { path = "../../submodules/FerroHost/adapters/grok" }
+ferrohost-adapter-muse = { path = "../../submodules/FerroHost/adapters/muse" }
 fl-github = { path = "../github", features = ["fake"] }
 tempfile.workspace = true

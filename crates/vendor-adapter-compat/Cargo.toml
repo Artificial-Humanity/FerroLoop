@@ -1,0 +1,21 @@
+[package]
+name = "fl-vendor-adapter-compat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ferrohost-adapter-antigravity = { path = "../../submodules/FerroHost/adapters/antigravity" }
+ferrohost-adapter-claude = { path = "../../submodules/FerroHost/adapters/claude" }
+ferrohost-adapter-codex = { path = "../../submodules/FerroHost/adapters/codex" }
+ferrohost-adapter-grok = { path = "../../submodules/FerroHost/adapters/grok" }
+ferrohost-adapter-local = { path = "../../submodules/FerroHost/adapters/local" }
+ferrohost-adapter-muse = { path = "../../submodules/FerroHost/adapters/muse" }
+ferrohost-adapter-support = { path = "../../submodules/FerroHost/adapters/support" }
+fl-core = { path = "../core" }
+serde_json.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+tempfile.workspace = true

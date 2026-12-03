@@ -12,8 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Components that belong to no product: the ones that serve every product (the binary's entry
 /// point, the MCP catalog writer and the installer's I/O), FerroBrowse, which ships inside
 /// the `fl` binary and has no product of its own, the standalone host crates, the concrete
-/// vendor host adapters (`fl_vendor_adapters`) composed at `fl_cli`, and the adapter
-/// contracts and libraries from FerroHost.
+/// adapter composition at `fl_cli`, and the adapter contracts and libraries from FerroHost.
 pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_cli",
     "fl_mcp",
@@ -21,7 +20,9 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "fl_browse",
     "fl_host",
     "fl_host_proto",
-    "fl_vendor_adapters",
+    VENDOR_ADAPTER_COMPONENT,
+    VENDOR_ADAPTER_COMPAT_COMPONENT,
+    NATIVE_ADAPTER_REGISTRY_COMPONENT,
     "ferrohost_adapter_antigravity",
     "ferrohost_adapter_claude",
     CLAUDE_SESSION_MAINTENANCE_COMPONENT,
@@ -60,11 +61,18 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_contracts",
 ];
 
-/// Architecture component id of the concrete vendor host adapters crate.
+/// Architecture component id of the CLI adapter composition facade.
 pub const VENDOR_ADAPTER_COMPONENT: &str = "fl_vendor_adapters";
 
-/// Workspace Cargo package name of the concrete vendor host adapters crate.
+/// Workspace Cargo package name of the CLI adapter composition facade.
 pub const VENDOR_ADAPTER_PACKAGE: &str = "fl-vendor-adapters";
+
+const VENDOR_ADAPTER_COMPAT_COMPONENT: &str = "fl_vendor_adapter_compat";
+const VENDOR_ADAPTER_COMPAT_PACKAGE: &str = "fl-vendor-adapter-compat";
+const NATIVE_ADAPTER_REGISTRY_COMPONENT: &str = "ferrohost_adapter_registry";
+const NATIVE_ADAPTER_REGISTRY_PACKAGE: &str = "ferrohost-adapter-registry";
+const CLI_COMPONENT: &str = "fl_cli";
+const CLI_PACKAGE: &str = "fl-cli";
 
 /// Architecture component id of the FerroHost vendor adapter contracts crate.
 pub const CONTRACTS_COMPONENT: &str = "ferrohost_contracts";
@@ -344,8 +352,16 @@ fn check_contract_leaf_isolation(
 }
 
 const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[
-    ("fl_cli", "fl-cli"),
+    (CLI_COMPONENT, CLI_PACKAGE),
     (VENDOR_ADAPTER_COMPONENT, VENDOR_ADAPTER_PACKAGE),
+    (
+        VENDOR_ADAPTER_COMPAT_COMPONENT,
+        VENDOR_ADAPTER_COMPAT_PACKAGE,
+    ),
+    (
+        NATIVE_ADAPTER_REGISTRY_COMPONENT,
+        NATIVE_ADAPTER_REGISTRY_PACKAGE,
+    ),
     (
         "ferrohost_adapter_antigravity",
         "ferrohost-adapter-antigravity",
@@ -373,7 +389,7 @@ pub const FORBIDDEN_VENDOR_ADAPTER_CONSUMERS: &[(&str, &str)] = &[
 
 /// Non-growing allowlist of pre-existing legacy vendor module paths in `crates/hub`,
 /// `crates/wire`, and the FerroHost daemon. No new vendor-specific module files may be added to
-/// those crates; all new vendor host adapters belong in `crates/vendor-adapters`.
+/// those crates; new native vendor adapters belong in FerroHost.
 pub const LEGACY_VENDOR_MODULE_ALLOWLIST: &[&str] = &[
     "crates/hub/src/cloud_adapters.rs",
     "crates/hub/src/lifecycle/muse_launch_tests.rs",
@@ -452,6 +468,90 @@ pub fn check_package_dependency_isolation(package_deps: &[PackageDep]) -> Vec<St
     }
     problems.sort();
     problems.dedup();
+    problems
+}
+
+/// Keep the native registry on the CLI -> facade -> registry composition path.
+pub fn check_native_registry_isolation<'a>(
+    package_deps: impl IntoIterator<Item = &'a PackageDep>,
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    let mut problems = native_registry_ingress_problems(
+        package_deps
+            .into_iter()
+            .map(|dep| (dep.from_package.trim(), dep.to_package.trim(), dep)),
+        |dep| {
+            format!(
+                "package `{}` must not depend on `{}` (in `{}`)",
+                dep.from_package, dep.to_package, dep.manifest_path
+            )
+        },
+    );
+    let packages: BTreeMap<_, _> = model
+        .components
+        .iter()
+        .map(|component| {
+            let id = component.id.as_str();
+            let package = component
+                .package
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or(match id {
+                    CLI_COMPONENT => CLI_PACKAGE,
+                    VENDOR_ADAPTER_COMPONENT => VENDOR_ADAPTER_PACKAGE,
+                    NATIVE_ADAPTER_REGISTRY_COMPONENT => NATIVE_ADAPTER_REGISTRY_PACKAGE,
+                    _ => id,
+                });
+            (id, package)
+        })
+        .collect();
+    problems.extend(native_registry_ingress_problems(
+        model.edges.iter().filter_map(|edge| {
+            Some((
+                *packages.get(edge.from.as_str())?,
+                *packages.get(edge.to.as_str())?,
+                edge,
+            ))
+        }),
+        |edge| format!("component `{}` must not depend on `{}`", edge.from, edge.to),
+    ));
+    problems.sort();
+    problems.dedup();
+    problems
+}
+
+fn native_registry_ingress_problems<'a, T>(
+    edges: impl IntoIterator<Item = (&'a str, &'a str, T)>,
+    evidence: impl Fn(T) -> String,
+) -> Vec<String> {
+    let mut incoming = BTreeMap::<_, Vec<_>>::new();
+    for (from, to, edge) in edges {
+        if from != to
+            && matches!(
+                to,
+                NATIVE_ADAPTER_REGISTRY_PACKAGE | VENDOR_ADAPTER_PACKAGE | CLI_PACKAGE
+            )
+        {
+            incoming.entry(to).or_default().push((from, edge));
+        }
+    }
+
+    // Report the first edge that crosses the boundary on each path into the registry.
+    let mut problems = Vec::new();
+    let mut targets = vec![NATIVE_ADAPTER_REGISTRY_PACKAGE];
+    while let Some(target) = targets.pop() {
+        for (from, edge) in incoming.remove(target).into_iter().flatten() {
+            if matches!(
+                (from, target),
+                (VENDOR_ADAPTER_PACKAGE, NATIVE_ADAPTER_REGISTRY_PACKAGE)
+                    | (CLI_PACKAGE, VENDOR_ADAPTER_PACKAGE)
+            ) {
+                targets.push(from);
+            } else {
+                problems.push(evidence(edge));
+            }
+        }
+    }
     problems
 }
 
@@ -573,7 +673,7 @@ pub fn check_legacy_vendor_module_allowlist(repo_files: &[String]) -> Vec<String
         });
         if is_vendor_named && !allowed.contains(norm) {
             problems.push(format!(
-                "unallowed vendor module `{norm}` in hub/wire/host; add concrete vendor adapters to `crates/vendor-adapters` instead"
+                "unallowed vendor module `{norm}` in hub/wire/host; add native vendor adapters to FerroHost or FerroLoop wrappers to `crates/vendor-adapter-compat`"
             ));
         }
     }
@@ -669,6 +769,11 @@ impl<'a> ArchitectureCheck<'a> {
                 }
             }
         }
+
+        out.extend(check_native_registry_isolation(
+            std::iter::empty(),
+            self.model,
+        ));
 
         // The contracts depend on nothing else in the model.
         for edge in self
@@ -1218,7 +1323,7 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        allowed_files.push("crates/vendor-adapters/src/codex.rs".into());
+        allowed_files.push("crates/vendor-adapter-compat/src/codex.rs".into());
         assert!(check_legacy_vendor_module_allowlist(&allowed_files).is_empty());
 
         allowed_files.push("crates/wire/src/agy_adapter.rs".into());

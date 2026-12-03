@@ -840,7 +840,7 @@ fn install_manifest_matches_the_code() {
     let codex_terminal = fl_core::install::CODEX_TERMINAL_PACKAGE;
     for (from, to) in [
         (codex_terminal, fl_core::install::CONTRACTS_PACKAGE),
-        ("fl-vendor-adapters", codex_terminal),
+        ("ferrohost-adapter-registry", codex_terminal),
         ("fl-wire", codex_terminal),
     ] {
         assert!(
@@ -896,7 +896,7 @@ fn install_manifest_matches_the_code() {
         ),
     ] {
         for (from, to) in [
-            ("fl-vendor-adapters", catalog),
+            ("ferrohost-adapter-registry", catalog),
             (catalog, terminal),
             ("fl-wire", terminal),
             (terminal, fl_core::install::CONTRACTS_PACKAGE),

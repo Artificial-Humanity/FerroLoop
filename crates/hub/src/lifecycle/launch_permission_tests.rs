@@ -19,11 +19,12 @@ struct Registries;
 
 impl Registries {
     fn install(host_tier: bool) -> Self {
-        crate::vendors_api::TEST_CATALOG_REGISTRY
-            .with(|slot| *slot.borrow_mut() = Some(fl_vendor_adapters::default_catalog_registry()));
+        crate::vendors_api::TEST_CATALOG_REGISTRY.with(|slot| {
+            *slot.borrow_mut() = Some(fl_vendor_adapter_compat::default_catalog_registry())
+        });
         TEST_HOST_ADAPTER_REGISTRY.with(|slot| {
             *slot.borrow_mut() =
-                host_tier.then(fl_vendor_adapters::default_vendor_host_adapter_registry)
+                host_tier.then(fl_vendor_adapter_compat::default_vendor_host_adapter_registry)
         });
         Self
     }
@@ -376,7 +377,7 @@ fn catalog_presets(vendor: &str) -> Vec<PermissionPreset> {
 
 /// The ids of the catalog vendors that can launch (a host or CLI adapter is registered).
 fn launchable_catalog_vendors(env: &LifecycleEnv<'_>) -> Vec<String> {
-    fl_vendor_adapters::default_catalog_registry()
+    fl_vendor_adapter_compat::default_catalog_registry()
         .iter()
         .map(|adapter| adapter.vendor_id().to_string())
         .filter(|id| env.vendor_adapter(id).is_some() || env.host_vendor_adapter(id).is_some())

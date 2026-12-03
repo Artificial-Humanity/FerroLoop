@@ -16,7 +16,7 @@ use fl_core::vendor_adapter::{
     Catalog, CatalogContext, CatalogSource, ColourToken, ModelOption, Provenance,
     VendorAdapterError, VendorCatalog,
 };
-use fl_vendor_adapters::default_catalog_registry;
+use fl_vendor_adapter_compat::default_catalog_registry;
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),

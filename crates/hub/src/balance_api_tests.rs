@@ -603,8 +603,9 @@ struct Catalogs;
 
 impl Catalogs {
     fn install() -> Self {
-        crate::vendors_api::TEST_CATALOG_REGISTRY
-            .with(|slot| *slot.borrow_mut() = Some(fl_vendor_adapters::default_catalog_registry()));
+        crate::vendors_api::TEST_CATALOG_REGISTRY.with(|slot| {
+            *slot.borrow_mut() = Some(fl_vendor_adapter_compat::default_catalog_registry())
+        });
         Self
     }
 }

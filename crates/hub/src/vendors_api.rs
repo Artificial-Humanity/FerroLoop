@@ -170,7 +170,7 @@ impl TestCatalogRegistry {
     }
 
     pub(crate) fn install_defaults() -> Self {
-        Self::install(fl_vendor_adapters::default_catalog_registry())
+        Self::install(fl_vendor_adapter_compat::default_catalog_registry())
     }
 }
 
