@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use ferrohost_claude_route_evidence::{
     MESSAGING_SOCKET_ENV,
     hook::{self as claude_hook, HookEvent},
-    sessions_root,
+    messaging_socket_pid, sessions_root,
 };
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs, reports_to,
@@ -2336,12 +2336,8 @@ fn vendor_hook_response(
     let has_foreign_agy_env = persona_source == PersonaSource::Env
         && (std::env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some_and(|v| !v.is_empty())
             || std::env::var_os("ANTIGRAVITY_AGENT").is_some_and(|v| !v.is_empty()));
-    let claude_sock_pid = std::env::var_os(MESSAGING_SOCKET_ENV).and_then(|sock| {
-        Path::new(&sock)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<u32>().ok())
-    });
+    let claude_sock_pid = std::env::var_os(MESSAGING_SOCKET_ENV)
+        .and_then(|sock| messaging_socket_pid(Path::new(&sock)));
     let hook_caller_pid = if canonical_hook_vendor == "claude" {
         claude_sock_pid.unwrap_or_else(std::process::id)
     } else {
@@ -2385,11 +2381,7 @@ fn vendor_hook_response(
         && let Some(sock) = std::env::var_os(MESSAGING_SOCKET_ENV)
     {
         let socket_path = PathBuf::from(sock);
-        let pid = socket_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or_else(std::process::id);
+        let pid = messaging_socket_pid(&socket_path).unwrap_or_else(std::process::id);
         let key_path = std::env::var_os("HOME")
             .map(PathBuf::from)
             .and_then(|h| resolve_claude_key_path(&sessions_root(&h), pid, &socket_path));

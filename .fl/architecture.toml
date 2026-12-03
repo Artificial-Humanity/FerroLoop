@@ -252,7 +252,7 @@ paths = ["submodules/FerroHost/adapters/claude/quota-evidence/**"]
 id = "ferrohost_claude_route_evidence"
 title = "Claude Route Evidence"
 kind = "crate"
-description = "Lexical transcript paths and recorded pane syntax"
+description = "Lexical transcript paths, recorded pane syntax and native direct route evidence"
 package = "ferrohost-claude-route-evidence"
 paths = ["submodules/FerroHost/adapters/claude/route-evidence/**"]
 
@@ -1026,7 +1026,7 @@ label = "parses native Antigravity process environments and reads hosted fallbac
 [[edges]]
 from = "fl_wire"
 to = "ferrohost_claude_route_evidence"
-label = "reads native Claude transcript and recorded pane evidence"
+label = "reads native Claude transcript, pane and direct route evidence"
 
 [[edges]]
 from = "fl_wire"
@@ -1051,7 +1051,7 @@ label = "reads the native Antigravity harness marker for Auth"
 [[edges]]
 from = "fl_cli"
 to = "ferrohost_claude_route_evidence"
-label = "reads the native Claude harness marker for Auth"
+label = "reads Claude hook payloads, harness markers and messaging socket PID evidence"
 
 [[edges]]
 from = "fl_cli"

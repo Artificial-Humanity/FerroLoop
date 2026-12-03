@@ -162,6 +162,24 @@ pub fn parse_hosted_identity(raw: &str) -> Result<(String, String), &'static str
 }
 
 impl VendorRoute {
+    pub(crate) fn claude_binding(&self) -> Option<claude_route::DirectRouteBinding<'_>> {
+        let Self::Claude {
+            pid,
+            session_id,
+            socket_path,
+            key_path,
+        } = self
+        else {
+            return None;
+        };
+        Some(claude_route::DirectRouteBinding::new(
+            *pid,
+            session_id,
+            socket_path,
+            key_path.as_deref(),
+        ))
+    }
+
     pub(crate) fn codex_binding(&self) -> Option<DirectRouteBinding<'_>> {
         let Self::Codex { thread_id, cwd } = self else {
             return None;
@@ -217,7 +235,7 @@ impl VendorRoute {
 
     pub fn session_identity(&self) -> Option<(&'static str, &str)> {
         let (kind, raw_id) = match self {
-            Self::Claude { session_id, .. } => ("claude", session_id.as_str()),
+            Self::Claude { .. } => return self.claude_binding()?.session_identity(),
             Self::Agy {
                 conversation_id, ..
             } => ("agy", conversation_id.as_str()),
@@ -235,7 +253,7 @@ impl VendorRoute {
 
     pub fn route_pid(&self) -> Option<u32> {
         match self {
-            Self::Claude { pid, .. } if *pid > 0 => Some(*pid),
+            Self::Claude { .. } => self.claude_binding()?.route_pid(),
             Self::Agy {
                 ls_pid: Some(pid), ..
             } if *pid > 0 => Some(*pid),
@@ -4779,10 +4797,7 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
     // The old inline Claude credential is also accepted for migration only.
     // Wire reads that credential from its separate native key source.
     let (text, pid): (&[&str], bool) = match &route {
-        VendorRoute::Claude { .. } => (
-            &["session_id", "socket_path", "key_path", "cwd", "peer_token"],
-            true,
-        ),
+        VendorRoute::Claude { .. } => (claude_route::LEGACY_TEXT_FIELDS, true),
         VendorRoute::Agy { .. } => (
             &[
                 "conversation_id",
@@ -4884,22 +4899,12 @@ fn parse_legacy_route_item(item: &serde_json::Value) -> Option<VendorRoute> {
         .and_then(|v| v.as_str())?;
     match vendor {
         "claude" => {
-            let pid = item.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let session_id = item
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let socket_path = PathBuf::from(item.get("socket_path")?.as_str()?);
-            let key_path = item
-                .get("key_path")
-                .and_then(|v| v.as_str())
-                .map(PathBuf::from);
+            let binding = claude_route::DirectRouteBinding::from_legacy(item)?;
             Some(VendorRoute::Claude {
-                pid,
-                session_id,
-                socket_path,
-                key_path,
+                pid: binding.raw_pid(),
+                session_id: binding.raw_session_id().to_owned(),
+                socket_path: binding.socket_path().to_path_buf(),
+                key_path: binding.key_path().map(Path::to_path_buf),
             })
         }
         "agy" | "antigravity" => {
@@ -5605,11 +5610,7 @@ fn capture_env_route_from(
     let tmux_pane = || get_str("TMUX_PANE").filter(|s| !s.trim().is_empty());
     if let Some(sock) = get_env(claude_route::MESSAGING_SOCKET_ENV) {
         let socket_path = PathBuf::from(sock);
-        let pid = socket_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or_else(std::process::id);
+        let pid = claude_route::messaging_socket_pid(&socket_path).unwrap_or_else(std::process::id);
         let home = get_env("HOME").map(PathBuf::from);
         let session_id = set(claude_route::SESSION_ID_ENV)
             .or_else(|| {
@@ -5838,25 +5839,20 @@ fn resolve_persona_traced(
     let inferred = |persona: String| (persona, PersonaSource::Inferred);
 
     if let Some(home) = get_env("HOME").map(PathBuf::from) {
-        if let Some(sock) = get_env(claude_route::MESSAGING_SOCKET_ENV) {
-            let sock_path = PathBuf::from(sock);
-            if let Some(pid) = sock_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.parse::<u32>().ok())
-                && let Some(norm) = resolve_claude_pid_persona(&home, pid, &|persona| {
-                    registry.is_some_and(|reg| {
-                        reg.list_agents(None, false).ok().is_some_and(|agents| {
-                            agents.iter().any(|a| {
-                                a.status == AgentStatus::Active
-                                    && a.name_key.eq_ignore_ascii_case(persona)
-                            })
+        if let Some(sock) = get_env(claude_route::MESSAGING_SOCKET_ENV)
+            && let Some(pid) = claude_route::messaging_socket_pid(Path::new(&sock))
+            && let Some(norm) = resolve_claude_pid_persona(&home, pid, &|persona| {
+                registry.is_some_and(|reg| {
+                    reg.list_agents(None, false).ok().is_some_and(|agents| {
+                        agents.iter().any(|a| {
+                            a.status == AgentStatus::Active
+                                && a.name_key.eq_ignore_ascii_case(persona)
                         })
                     })
                 })
-            {
-                return inferred(norm);
-            }
+            })
+        {
+            return inferred(norm);
         }
         if let Some(norm) = resolve_grok_pid_persona(&home, std::process::id()) {
             return inferred(norm);
@@ -6514,6 +6510,101 @@ mod tests {
             table.get("gideon").map(|e| &e.route),
             Some(VendorRoute::Grok { session_id, .. }) if session_id == "grok-sess-1"
         ));
+    }
+
+    #[test]
+    fn claude_binding_uses_the_nominal_route_and_preserves_raw_fields() {
+        let socket = Path::new("../run/./42.sock");
+        let key = Path::new("../keys/./42.key");
+        let route = VendorRoute::Claude {
+            pid: 42,
+            session_id: " session-42 ".into(),
+            socket_path: socket.into(),
+            key_path: Some(key.into()),
+        };
+        let binding = route.claude_binding().unwrap();
+        assert_eq!(binding.raw_session_id(), " session-42 ");
+        assert_eq!(binding.socket_path().as_os_str(), socket.as_os_str());
+        assert_eq!(binding.key_path().unwrap().as_os_str(), key.as_os_str());
+        assert_eq!(route.session_identity(), Some(("claude", "session-42")));
+        assert_eq!(route.route_pid(), Some(42));
+
+        let lookalike = VendorRoute::HostCli {
+            vendor: "claude".into(),
+            session_id: " session-42 ".into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        assert_eq!(lookalike.canonical_vendor(), route.canonical_vendor());
+        assert_eq!(
+            lookalike.session_identity(),
+            Some(("host_cli", "session-42"))
+        );
+        assert_eq!(lookalike.route_pid(), None);
+        assert!(lookalike.claude_binding().is_none());
+    }
+
+    #[test]
+    fn claude_flat_recovery_and_checked_writer_keep_legacy_and_tagged_shapes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let at = "2026-12-03T12:00:00.000Z";
+        let mut flat = serde_json::json!({
+            "ada": {
+                "vendor":"claude", "pid":42, "session_id":" session-42 ",
+                "socket_path":"../run/./42.sock", "key_path":null, "cwd":null,
+                "peer_token":"discard this legacy credential", "updated_at":at,
+            },
+            "bea": {
+                "kind":"claude", "pid":null, "session_id":null,
+                "socket_path":"", "key_path":"../keys/./bea.key", "updated_at":at,
+            },
+        });
+        let expected = serde_json::json!({
+            "entries": {
+                "ada": {
+                    "persona":"ada", "updated_at":at,
+                    "route": {
+                        "kind":"claude", "pid":42, "session_id":" session-42 ",
+                        "socket_path":"../run/./42.sock",
+                    },
+                },
+                "bea": {
+                    "persona":"bea", "updated_at":at,
+                    "route": {
+                        "kind":"claude", "pid":0, "session_id":"",
+                        "socket_path":"", "key_path":"../keys/./bea.key",
+                    },
+                },
+            },
+        });
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        let checked = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert_eq!(serde_json::to_value(recovery).unwrap(), expected);
+        assert_eq!(checked.get("bea").unwrap().route.route_pid(), None);
+        assert_eq!(checked.get("bea").unwrap().route.session_identity(), None);
+        checked.save(Some(&path)).unwrap();
+        let persisted = serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted, expected);
+        assert_eq!(
+            RouteTable::load_for_write(Some(&path)).unwrap().entries,
+            checked.entries,
+        );
+
+        flat["ada"]["pid"] = serde_json::json!(4294967338_u64);
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        assert_eq!(serde_json::to_value(recovery).unwrap(), expected);
+        assert!(RouteTable::load_for_write(Some(&path)).is_err());
+
+        flat["ada"]["socket_path"] = Value::Null;
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        assert!(recovery.get("ada").is_none());
+        assert!(recovery.get("bea").is_some());
+        assert!(RouteTable::load_for_write(Some(&path)).is_err());
     }
 
     #[test]

@@ -154,8 +154,16 @@ pub fn dispatch_to_route_for_recipient_with_status(
             session_id,
             socket_path,
             key_path,
-        } => dispatch_to_claude(*pid, session_id, socket_path, key_path.as_deref(), msg)
-            .map(|()| DeliveryStatus::Acked),
+        } => dispatch_to_claude(
+            claude_route::DirectRouteBinding::new(
+                *pid,
+                session_id,
+                socket_path,
+                key_path.as_deref(),
+            ),
+            msg,
+        )
+        .map(|()| DeliveryStatus::Acked),
         VendorRoute::Agy {
             conversation_id,
             ls_address,
@@ -479,12 +487,13 @@ fn push_webhook_line(socket_path: &Path, mut line: String) -> Result<(), PushErr
 /// session, and a tmux paste into an idle prompt may merge with a half-typed draft the operator
 /// left there.
 fn dispatch_to_claude(
-    pid: u32,
-    session_id: &str,
-    socket_path: &Path,
-    key_path: Option<&Path>,
+    binding: claude_route::DirectRouteBinding<'_>,
     msg: &WireMessage,
 ) -> Result<(), String> {
+    let pid = binding.raw_pid();
+    let session_id = binding.raw_session_id();
+    let socket_path = binding.socket_path();
+    let key_path = binding.key_path();
     if pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
         return Err(format!("claude pid {pid} is no longer running"));
     }
@@ -7068,21 +7077,14 @@ fn read_claude_key(
 /// pane that is not alive/found. The interrupt of a session the hub does not host uses it as the
 /// pane to send `Escape` to.
 pub fn claude_route_live_pane(route: &VendorRoute) -> Option<String> {
-    let VendorRoute::Claude {
-        pid,
-        socket_path,
-        key_path,
-        ..
-    } = route
-    else {
-        return None;
-    };
-    if *pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
+    let binding = route.claude_binding()?;
+    let pid = binding.raw_pid();
+    if pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
         return None;
     }
-    let record = read_claude_session_record(*pid, key_path.as_deref());
-    claude_live_pane(*pid, record.as_ref(), || {
-        read_claude_key(*pid, socket_path, key_path.as_deref())
+    let record = read_claude_session_record(pid, binding.key_path());
+    claude_live_pane(pid, record.as_ref(), || {
+        read_claude_key(pid, binding.socket_path(), binding.key_path())
             .ok()
             .map(|(_, v)| v)
     })
@@ -7758,27 +7760,24 @@ pub(crate) fn claude_host_target(raw: &str) -> Option<String> {
 
 /// Deliver a Claude slash command to its terminal only. Never fall back to the peer socket.
 pub fn deliver_to_live_claude_pane(route: &VendorRoute, text: &str) -> Result<(), String> {
-    let VendorRoute::Claude {
-        pid,
-        session_id,
-        socket_path,
-        key_path,
-    } = route
-    else {
+    let Some(binding) = route.claude_binding() else {
         return Err("not a claude route".into());
     };
-    if !claude_pid_may_be_alive(*pid) {
+    let pid = binding.raw_pid();
+    let session_id = binding.raw_session_id();
+    let key_path = binding.key_path();
+    if !claude_pid_may_be_alive(pid) {
         return Err(format!("claude pid {pid} is no longer running"));
     }
-    let key = read_claude_key(*pid, socket_path, key_path.as_deref())
+    let key = read_claude_key(pid, binding.socket_path(), key_path)
         .ok()
         .map(|(_, key)| key);
-    let record = read_claude_session_record(*pid, key_path.as_deref());
-    let discovered = claude_live_pane(*pid, record.as_ref(), || key.clone());
+    let record = read_claude_session_record(pid, key_path);
+    let discovered = claude_live_pane(pid, record.as_ref(), || key.clone());
     let opts = TmuxPasteOptions {
         bracketed: true,
         verify_submission: true,
-        session_id: Some(session_id.as_str()).filter(|s| !s.trim().is_empty()),
+        session_id: Some(session_id).filter(|s| !s.trim().is_empty()),
         is_muse_route: false,
         is_claude_route: true,
         composer_style: ComposerStyle::Ruled,
@@ -7798,7 +7797,7 @@ pub fn deliver_to_live_claude_pane(route: &VendorRoute, text: &str) -> Result<()
         None if claude_session_busy(record.as_ref()) => return Err(composer_session_busy_error()),
         None => return Err("the claude route has no live terminal".to_string()),
     };
-    let mut host = match resolve_claude_host(&target, *pid) {
+    let mut host = match resolve_claude_host(&target, pid) {
         Ok(host) => host,
         Err(_) if claude_session_busy(record.as_ref()) => return Err(composer_session_busy_error()),
         Err(error) => return Err(error),
@@ -7822,16 +7821,11 @@ pub fn dispatch_claude_peer_prompt(
     sender_name: &str,
     body: &str,
 ) -> Result<(), String> {
-    let VendorRoute::Claude {
-        pid,
-        socket_path,
-        key_path,
-        ..
-    } = route
-    else {
+    let Some(binding) = route.claude_binding() else {
         return Err("not a Claude peer route".into());
     };
-    let (_, key) = read_claude_key(*pid, socket_path, key_path.as_deref())?;
+    let socket_path = binding.socket_path();
+    let (_, key) = read_claude_key(binding.raw_pid(), socket_path, binding.key_path())?;
     let token = key
         .get("peerToken")
         .and_then(|v| v.as_str())
