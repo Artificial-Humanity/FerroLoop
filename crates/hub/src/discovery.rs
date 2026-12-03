@@ -13134,7 +13134,9 @@ inherited.workspace = true
         let preferred = "2099-11-05T01:11:25.780Z";
         let fallback = "2099-12-01T00:00:00Z";
         let preferred_ms = fl_core::At::parse(preferred).unwrap().unix_millis();
-        let fallback_ms = fl_core::At::parse(fallback).unwrap().unix_millis();
+        let fallback_ms = fl_core::At::parse("2099-12-01T00:00:00.000Z")
+            .unwrap()
+            .unix_millis();
         for (time, end, expected_observed, expected_reset) in [
             (None, Value::Null, Some(9_000), Some(fallback_ms)),
             (Some(Value::Null), json!(false), None, Some(fallback_ms)),
