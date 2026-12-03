@@ -774,11 +774,16 @@ pub struct WorkspaceArchScan {
 }
 
 /// Discover active sessions from `RouteTable` and recorded `Attempt` runs in `store` (spec §3.2).
+///
+/// Direct `fl-hub` embedders can include the Antigravity and Grok fallback model lists by
+/// installing a registry with their catalog adapters once via [`crate::set_global_catalog_adapters`].
+/// The `fl` CLI installs the registry at Hub startup.
 pub fn discover_sessions(store: &AnyStore) -> Vec<DiscoveredSessionSummary> {
     discover_sessions_with_home(store, None)
 }
 
 /// Discover active sessions with an optional `HOME` directory override for hermetic tests.
+/// See [`discover_sessions`] for catalog adapter setup.
 pub fn discover_sessions_with_home(
     store: &AnyStore,
     home_override: Option<&Path>,
@@ -789,6 +794,7 @@ pub fn discover_sessions_with_home(
 
 /// Discover sessions from a store snapshot. Filesystem route discovery runs here, with no
 /// live [`AnyStore`] borrow.
+/// See [`discover_sessions`] for catalog adapter setup.
 pub fn discover_sessions_from_snapshot(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
@@ -4245,6 +4251,10 @@ fn muse_catalog_context_limit(tpath: &Path, model_id: &str) -> Option<u64> {
 /// Read server-measured context window token usage for `session_id` when vendor session
 /// metadata (such as Grok `signals.json`/`summary.json`, Claude `message.usage`, Codex `token_count`,
 /// Antigravity `PLANNER_RESPONSE`, or Muse `model_completed`) is available.
+///
+/// Direct `fl-hub` embedders can include Grok context window evidence from `models_cache.json`
+/// by installing a registry with the Grok catalog adapter once via
+/// [`crate::set_global_catalog_adapters`]. The `fl` CLI installs the registry at Hub startup.
 pub fn read_session_context_usage_with_home(
     session_id: &str,
     store: &AnyStore,
