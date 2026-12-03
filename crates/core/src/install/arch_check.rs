@@ -352,11 +352,11 @@ pub(crate) fn check_config_and_evidence_isolation(
             | CODEX_MODEL_EVIDENCE_PACKAGE
             | CODEX_ROUTE_EVIDENCE_PACKAGE
             | CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
-            | CODEX_USAGE_EVIDENCE_PACKAGE
             | GROK_QUOTA_EVIDENCE_PACKAGE
             | MUSE_MODEL_EVIDENCE_PACKAGE
             | MUSE_QUOTA_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
+            CODEX_USAGE_EVIDENCE_PACKAGE => matches!(to, "" | "base64" | "serde_json"),
             GROK_ROUTE_EVIDENCE_PACKAGE | MUSE_ROUTE_EVIDENCE_PACKAGE => {
                 matches!(to, "" | CONTRACTS_PACKAGE | "serde" | "serde_json")
             }

@@ -384,7 +384,7 @@ paths = ["submodules/FerroHost/adapters/codex/transcript-evidence/**"]
 id = "ferrohost_codex_usage_evidence"
 title = "Codex Usage Evidence"
 kind = "crate"
-description = "Decodes Codex session metadata, turn context, and token counter rows"
+description = "Decodes Codex session metadata, turn context, token counters, quota rows, and account plan claims"
 package = "ferrohost-codex-usage-evidence"
 paths = ["submodules/FerroHost/adapters/codex/usage-evidence/**"]
 
@@ -984,7 +984,7 @@ label = "interprets native Codex rollout transcript records"
 [[edges]]
 from = "fl_hub"
 to = "ferrohost_codex_usage_evidence"
-label = "uses native Codex transcript usage evidence"
+label = "uses native Codex usage and account plan evidence"
 
 [[edges]]
 from = "fl_hub"

@@ -710,6 +710,7 @@ dependencies = [
 name = "ferrohost-codex-usage-evidence"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "serde_json",
 ]
 
