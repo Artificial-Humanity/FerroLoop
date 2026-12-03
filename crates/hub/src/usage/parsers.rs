@@ -1,3 +1,4 @@
+use ferrohost_claude_transcript_evidence::{AssistantUsage, decode_assistant_usage};
 use ferrohost_muse_transcript_evidence::{CompletedUsage, decode_completed_usage};
 use fl_watch::usage::{ParserState, TokenCounts, UsageBucket, UsageVendor};
 
@@ -415,23 +416,19 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
             ParseOutcome::Observation(bucket(state.model.clone(), hour, delta, 0))
         }
         UsageVendor::Claude => {
-            if kind != Some("assistant") {
-                return ParseOutcome::Ignore;
-            }
-            let Some(usage) = v.pointer("/message/usage").filter(|x| x.is_object()) else {
+            let AssistantUsage::Observed(observation) = decode_assistant_usage(&v) else {
                 return ParseOutcome::Ignore;
             };
-            let Some(id) = identifier(v.pointer("/message/id")) else {
+            let Some(id) = observation.message_id.and_then(identifier_text) else {
                 return ParseOutcome::Incomplete;
             };
-            let c = counts(
-                usage,
-                "input_tokens",
-                "output_tokens",
-                "cache_read_input_tokens",
-                "cache_creation_input_tokens",
-            );
-            let model = identifier(v.pointer("/message/model"));
+            let c = TokenCounts {
+                input: observation.input,
+                output: observation.output,
+                cache_read: observation.cache_read,
+                cache_write: observation.cache_write,
+            };
+            let model = observation.model.and_then(identifier_text);
             let new = bucket(model.clone(), hour, c.clone(), 0);
             if let Some(old) = state.claude_recent.iter_mut().find(|e| e.message_id == id) {
                 let previous = bucket(old.model.clone(), old.hour_ms, old.counts.clone(), 0);
@@ -727,6 +724,99 @@ mod tests {
             ParseOutcome::Ignore
         );
     }
+    #[test]
+    fn claude_usage_parity_preserves_outcomes_and_serialized_state() {
+        use serde_json::json;
+
+        let mut state = ParserState {
+            parser_revision: Some(3),
+            observed_len: Some(83),
+            claude_seen: vec![0; 16],
+            ..ParserState::default()
+        };
+        let first = br#"{"type":"assistant","timestamp":"2026-11-10T12:30:00Z","created_at":"2026-11-10T13:30:00Z","message":{"id":"msg:one/v1","model":"claude:v1","usage":{"input_tokens":0,"output_tokens":18446744073709551615,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}}"#;
+        let revision = br#"{"type":"assistant","timestamp":null,"created_at":"2026-11-10T13:30:00Z","recorded_at":"2026-11-10T12:30:00Z","message":{"id":"msg:one/v1","model":" claude:v2 ","usage":{"input_tokens":-1,"output_tokens":9,"cache_read_input_tokens":1.25,"cache_creation_input_tokens":"3","cache_write_tokens":8}}}"#;
+        let long_id =
+            json!({"type":"assistant","message":{"id":"x".repeat(257),"usage":{}}}).to_string();
+        let old = bucket(
+            Some("claude:v1".into()),
+            Some(1794312000000),
+            counts(Some(0), Some(u64::MAX), Some(2), Some(3)),
+            0,
+        );
+        let new = bucket(
+            None,
+            Some(1794315600000),
+            counts(None, Some(9), None, None),
+            0,
+        );
+        let cases: &[(&[u8], ParseOutcome)] = &[
+            (b"{", ParseOutcome::Malformed),
+            (
+                br#"{"type":"Assistant","message":{"id":"msg:one/v1","usage":{}}}"#,
+                ParseOutcome::Ignore,
+            ),
+            (br#"{"type":"assistant"}"#, ParseOutcome::Ignore),
+            (
+                br#"{"type":"assistant","message":{"usage":null}}"#,
+                ParseOutcome::Ignore,
+            ),
+            (
+                br#"{"type":"assistant","message":{"usage":[]}}"#,
+                ParseOutcome::Ignore,
+            ),
+            (
+                br#"{"type":"assistant","message":{"usage":{}}}"#,
+                ParseOutcome::Incomplete,
+            ),
+            (
+                br#"{"type":"assistant","message":{"id":1,"usage":{}}}"#,
+                ParseOutcome::Incomplete,
+            ),
+            (
+                br#"{"type":"assistant","message":{"id":" msg:one/v1 ","usage":{}}}"#,
+                ParseOutcome::Incomplete,
+            ),
+            (long_id.as_bytes(), ParseOutcome::Incomplete),
+            (first, ParseOutcome::Observation(old.clone())),
+            (
+                revision,
+                ParseOutcome::Correction {
+                    old,
+                    new: new.clone(),
+                },
+            ),
+            (revision, ParseOutcome::Ignore),
+            (
+                br#"{"type":"assistant","message":{"id":"msg:two","model":42,"usage":{}}}"#,
+                ParseOutcome::Observation(bucket(None, None, TokenCounts::default(), 0)),
+            ),
+        ];
+        let mut trace = Vec::new();
+        for (line, expected) in cases {
+            let previous = serde_json::to_string(&state).unwrap();
+            state = serde_json::from_str(&previous).unwrap();
+            let outcome = parse_line(UsageVendor::Claude, line, &mut state);
+            assert_eq!(&outcome, expected);
+            let serialized = serde_json::to_string(&state).unwrap();
+            let outcome = match outcome {
+                ParseOutcome::Malformed | ParseOutcome::Ignore | ParseOutcome::Incomplete => {
+                    assert_eq!(serialized, previous);
+                    json!(format!("{outcome:?}"))
+                }
+                ParseOutcome::Observation(bucket) => json!({"observation": bucket}),
+                ParseOutcome::Correction { old, new } => json!({"correction": [old, new]}),
+                unexpected => panic!("unexpected Claude outcome: {unexpected:?}"),
+            };
+            trace.push(json!([outcome, serialized]));
+        }
+        assert_eq!(state.claude_recent.len(), 2);
+        assert_eq!(state.claude_recent[0].message_id, "msg:one/v1");
+        assert_eq!(state.claude_recent[0].counts, new.counts);
+        assert_eq!(state.claude_recent[1].message_id, "msg:two");
+        println!("CLAUDE_USAGE_PARITY {}", json!(trace));
+    }
+
     #[test]
     fn muse_model_completed_uses_its_own_usage_shape() {
         let mut s = ParserState::default();

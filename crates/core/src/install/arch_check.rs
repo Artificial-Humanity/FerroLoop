@@ -33,6 +33,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT,
     CLAUDE_QUOTA_EVIDENCE_COMPONENT,
     CLAUDE_ROUTE_EVIDENCE_COMPONENT,
+    CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT,
     CODEX_ROUTE_EVIDENCE_COMPONENT,
     GROK_ROUTE_EVIDENCE_COMPONENT,
     MUSE_ROUTE_EVIDENCE_COMPONENT,
@@ -131,6 +132,11 @@ const CLAUDE_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_claude_quota_evidence";
 /// Workspace Cargo package name of the Claude account quota request leaf.
 pub const CLAUDE_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-claude-quota-evidence";
 
+const CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_claude_transcript_evidence";
+
+/// Workspace Cargo package name of the Claude assistant usage evidence leaf.
+pub const CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-claude-transcript-evidence";
+
 const MUSE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_muse_transcript_evidence";
 
 /// Workspace Cargo package name of the Muse transcript observation leaf.
@@ -139,6 +145,7 @@ pub const MUSE_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-muse-transcript-ev
 /// Native evidence leaves with Hub as their only permitted consumer.
 pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
     CLAUDE_QUOTA_EVIDENCE_PACKAGE,
+    CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
     MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
 ];
 
@@ -265,6 +272,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             ANTIGRAVITY_CONNECT_RPC_PACKAGE
             | ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
             | CLAUDE_ROUTE_EVIDENCE_PACKAGE
+            | CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
             CLAUDE_QUOTA_EVIDENCE_PACKAGE | CODEX_APP_SERVER_PROTOCOL_PACKAGE => to.is_empty(),
             _ if HUB_ONLY_EVIDENCE_PACKAGES.contains(&to) => from == "fl-hub",
@@ -286,7 +294,9 @@ pub(crate) fn check_config_and_evidence_isolation(
         let package = component.package.as_deref().map(str::trim);
         let permitted_incoming: Option<&[&str]> = if matches!(
             component.id.as_str(),
-            CLAUDE_QUOTA_EVIDENCE_COMPONENT | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
+            CLAUDE_QUOTA_EVIDENCE_COMPONENT
+                | CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT
+                | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
         ) || package
             .is_some_and(|p| HUB_ONLY_EVIDENCE_PACKAGES.contains(&p))
         {

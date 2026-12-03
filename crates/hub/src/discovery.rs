@@ -7411,6 +7411,11 @@ mod tests {
     }
 
     #[test]
+    fn claude_transcript_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(fl_core::install::CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE, true);
+    }
+
+    #[test]
     fn muse_transcript_evidence_is_serde_json_only_and_hub_only() {
         assert_hub_only_evidence_leaf(fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE, true);
     }
