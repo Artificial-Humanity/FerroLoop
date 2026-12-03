@@ -436,7 +436,7 @@ paths = ["submodules/FerroHost/adapters/grok/quota-evidence/**"]
 id = "ferrohost_grok_route_evidence"
 title = "Grok Route Evidence"
 kind = "crate"
-description = "Native transcript paths, summary fields and route marker grammar"
+description = "Native transcript paths, stored route and terminal prompt evidence"
 package = "ferrohost-grok-route-evidence"
 paths = ["submodules/FerroHost/adapters/grok/route-evidence/**"]
 
@@ -1272,6 +1272,11 @@ label = "reports the renderer's native vendor id and project destination"
 from = "ferrohost_grok_terminal"
 to = "ferrohost_contracts"
 label = "implements the TerminalLaunch and Screen contracts"
+
+[[edges]]
+from = "ferrohost_grok_route_evidence"
+to = "ferrohost_contracts"
+label = "implements native Wire terminal planning for adapter-owned route payloads"
 
 [[edges]]
 from = "ferrohost_adapter_local"

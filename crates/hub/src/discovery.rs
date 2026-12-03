@@ -6636,15 +6636,12 @@ mod tests {
     #[test]
     fn route_evidence_rejects_outbound_dependencies() {
         for package in fl_core::install::ROUTE_EVIDENCE_PACKAGES {
-            let allowed: &[&str] = if matches!(
-                *package,
-                "ferrohost-claude-route-evidence"
-                    | "ferrohost-codex-route-evidence"
-                    | "ferrohost-grok-route-evidence"
-            ) {
-                &["serde_json"]
-            } else {
-                &[]
+            let allowed: &[&str] = match *package {
+                "ferrohost-claude-route-evidence" | "ferrohost-codex-route-evidence" => {
+                    &["serde_json"]
+                }
+                "ferrohost-grok-route-evidence" => &["ferrohost-contracts", "serde", "serde_json"],
+                _ => &[],
             };
             assert_isolated_evidence_leaf(package, allowed);
         }
@@ -6900,6 +6897,8 @@ inherited = { package = "ferrohost-adapter-antigravity", version = "1" }
                 r#"{clean}
 [dependencies]
 json_syntax = {{ package = "serde_json", version = "1" }}
+serde_syntax = {{ package = "serde", version = "1" }}
+contracts = {{ package = "ferrohost-contracts", version = "1" }}
 toml_syntax = {{ package = "toml", version = "1" }}
 
 [dev-dependencies]
@@ -6916,6 +6915,8 @@ inherited.workspace = true
         .unwrap();
         let expected = [
             "serde_json",
+            "serde",
+            "ferrohost-contracts",
             "toml",
             package,
             "fl-mcp",

@@ -757,6 +757,8 @@ dependencies = [
 name = "ferrohost-grok-route-evidence"
 version = "0.1.0"
 dependencies = [
+ "ferrohost-contracts",
+ "serde",
  "serde_json",
 ]
 

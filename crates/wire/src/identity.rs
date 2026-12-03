@@ -11,6 +11,7 @@ use ferrohost_antigravity_route_evidence as antigravity_route;
 use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_claude_route_evidence::project_transcript_candidates;
 use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_contracts::RouteEnvelope;
 use ferrohost_grok_route_evidence as grok_route;
 use ferrohost_muse_route_evidence as muse_route;
 use fl_core::agent::{AgentRole, AgentStatus};
@@ -161,6 +162,27 @@ pub fn parse_hosted_identity(raw: &str) -> Result<(String, String), &'static str
 }
 
 impl VendorRoute {
+    /// Adapt the old typed route without changing the route API or its persisted representation.
+    pub(crate) fn terminal_prompt_binding(&self) -> Option<(RouteEnvelope<Value>, Option<&Path>)> {
+        let Self::Grok {
+            session_id,
+            cwd,
+            tmux_target,
+            tmux_pane,
+        } = self
+        else {
+            return None;
+        };
+        Some((
+            grok_route::terminal_prompt_envelope(
+                session_id,
+                tmux_target.as_deref(),
+                tmux_pane.as_deref(),
+            ),
+            cwd.as_deref(),
+        ))
+    }
+
     pub fn canonical_vendor(&self) -> &str {
         match self {
             Self::Claude { .. } => "claude",

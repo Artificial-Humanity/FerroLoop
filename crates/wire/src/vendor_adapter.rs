@@ -41,6 +41,8 @@ use std::sync::{Arc, OnceLock};
 
 use ferrohost_claude_terminal::{ClaudeTerminalAdapter, ClaudeTerminalLaunch, build_terminal_args};
 use ferrohost_codex_terminal::CodexTerminalAdapter;
+use ferrohost_contracts::TerminalPromptRoute;
+use ferrohost_grok_route_evidence::GrokTerminalPromptRoute;
 use ferrohost_grok_terminal::GrokTerminalAdapter;
 use ferrohost_lemonade_terminal::LemonadeTerminalAdapter;
 use ferrohost_muse_terminal::MuseTerminalAdapter;
@@ -1221,6 +1223,7 @@ impl VendorCliAdapter for TerminalCliAdapter {
 #[derive(Debug)]
 pub struct HostVendorAdapterRegistry {
     adapters: BTreeMap<String, Arc<dyn VendorCliAdapter>>,
+    terminal_prompt_routes: BTreeMap<String, Arc<dyn TerminalPromptRoute>>,
 }
 
 static VENDOR_CLI_ADAPTERS: OnceLock<HostVendorAdapterRegistry> = OnceLock::new();
@@ -1240,7 +1243,14 @@ impl Default for HostVendorAdapterRegistry {
         for adapter in builtins {
             map.insert(adapter.vendor_id().to_string(), adapter);
         }
-        Self { adapters: map }
+        let prompt_route: Arc<dyn TerminalPromptRoute> = Arc::new(GrokTerminalPromptRoute);
+        Self {
+            adapters: map,
+            terminal_prompt_routes: BTreeMap::from([(
+                prompt_route.vendor_id().into(),
+                prompt_route,
+            )]),
+        }
     }
 }
 
@@ -1275,6 +1285,23 @@ impl HostVendorAdapterRegistry {
             registry.adapters.insert(key, Arc::new(adapter));
         }
         registry
+    }
+
+    /// Add adapter-owned prompt plans alongside the existing CLI terminal composition.
+    pub fn with_terminal_prompt_routes(
+        mut self,
+        adapters: impl IntoIterator<Item = Arc<dyn TerminalPromptRoute>>,
+    ) -> Self {
+        for adapter in adapters {
+            let key = adapter.vendor_id().trim().to_ascii_lowercase();
+            self.terminal_prompt_routes.insert(key, adapter);
+        }
+        self
+    }
+
+    pub(crate) fn terminal_prompt_route(&self, vendor: &str) -> Option<&dyn TerminalPromptRoute> {
+        let key = vendor.trim().to_ascii_lowercase();
+        self.terminal_prompt_routes.get(&key).map(Arc::as_ref)
     }
 
     /// Use `registry` for global Wire and Hub CLI operations. Call before the first global
