@@ -158,6 +158,14 @@ package = "ferrohost-antigravity-attempt"
 paths = ["submodules/FerroHost/adapters/antigravity/attempt/**"]
 
 [[components]]
+id = "ferrohost_antigravity_connect_rpc"
+title = "Antigravity ConnectRPC Request Syntax"
+kind = "crate"
+description = "Renders native language-server requests for model discovery"
+package = "ferrohost-antigravity-connect-rpc"
+paths = ["submodules/FerroHost/adapters/antigravity/connect-rpc/**"]
+
+[[components]]
 id = "ferrohost_antigravity_mcp_target"
 title = "FerroHost Antigravity MCP Target"
 kind = "crate"
@@ -784,6 +792,11 @@ label = "re-exports Doctor, TerminalLaunch, and vendor launch, session and permi
 from = "fl_wire"
 to = "ferrohost_contracts"
 label = "adapts the native terminal capability to Wire launch and admission"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_antigravity_connect_rpc"
+label = "uses native Antigravity model observation requests"
 
 [[edges]]
 from = "fl_hub"

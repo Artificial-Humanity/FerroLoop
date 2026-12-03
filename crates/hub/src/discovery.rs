@@ -39,6 +39,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
 use fl_core::arch::{
     ArchConformanceReport, ArchitectureModel, PackageDep, SourceReference,
     check_architecture_conformance,
@@ -1226,7 +1227,6 @@ const CODEX_DEFAULT_MODELS: [&str; 5] = [
     "gpt-6-luna",
 ];
 
-const AGY_LS_SERVICE: &str = "/exa.language_server_pb.LanguageServerService";
 /// Connect and per-read timeout for each language-server call.
 const AGY_RPC_TIMEOUT: Duration = Duration::from_secs(1);
 /// A trajectory grows with the conversation, so it gets a larger body cap than a reset call.
@@ -1875,7 +1875,7 @@ pub(crate) fn agy_rpc(
     body: &str,
     max_bytes: usize,
 ) -> Option<String> {
-    let procedure = format!("{AGY_LS_SERVICE}/{method}");
+    let procedure = format!("{LANGUAGE_SERVER_SERVICE}/{method}");
     let (code, _, resp) = fl_wire::dispatcher::post_agy_connect_rpc_limited(
         port,
         csrf,
@@ -1888,11 +1888,21 @@ pub(crate) fn agy_rpc(
     (code == 200).then_some(resp)
 }
 
+fn agy_model_rpc(
+    port: u16,
+    csrf: &str,
+    request: ModelObservationRequest<'_>,
+    max_bytes: usize,
+) -> Option<String> {
+    let (method, body) = request.request();
+    agy_rpc(port, csrf, method, &body, max_bytes)
+}
+
 fn agy_cached_model_config(port: u16, csrf: &str) -> Option<AgyModelConfig> {
     if let Some(hit) = agy_cache_get(&AGY_CONFIG_CACHE, &port) {
         return hit;
     }
-    let config = agy_rpc(port, csrf, "GetCascadeModelConfigData", "{}", 1024 * 1024)
+    let config = agy_model_rpc(port, csrf, ModelObservationRequest::Config, 1024 * 1024)
         .and_then(|body| parse_agy_model_config(&body));
     agy_cache_put(&AGY_CONFIG_CACHE, port, config.clone());
     config
@@ -1983,13 +1993,13 @@ fn agy_tail_generator_model(
     if step_offset == 0 {
         return None;
     }
-    let body =
-        serde_json::json!({ "cascadeId": session_id, "stepOffset": step_offset }).to_string();
-    agy_rpc(
+    agy_model_rpc(
         port,
         csrf,
-        "GetCascadeTrajectorySteps",
-        &body,
+        ModelObservationRequest::TrajectorySteps {
+            conversation_id: session_id,
+            step_offset,
+        },
         AGY_TRAJECTORY_MAX_BYTES,
     )
     .and_then(|resp| {
@@ -2020,12 +2030,12 @@ fn agy_cached_generator_model(
         tx_settings.as_ref(),
     )
     .or_else(|| {
-        let body = serde_json::json!({ "cascadeId": session_id }).to_string();
-        agy_rpc(
+        agy_model_rpc(
             port,
             csrf,
-            "GetCascadeTrajectory",
-            &body,
+            ModelObservationRequest::Trajectory {
+                conversation_id: session_id,
+            },
             AGY_TRAJECTORY_MAX_BYTES,
         )
         .and_then(|resp| {
@@ -6614,7 +6624,8 @@ fn scan_workspace_for_arch_inner(
 
         let mut recorded_any = false;
         let evidence_leaf = fl_core::install::ROUTE_EVIDENCE_PACKAGES.contains(&pkg_name.trim())
-            || pkg_name == fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE;
+            || pkg_name == fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE
+            || pkg_name == fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE;
         let strict_leaf = evidence_leaf
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
             || pkg_name == fl_core::install::CLAUDE_SESSION_MAINTENANCE_PACKAGE
@@ -7864,14 +7875,19 @@ mod tests {
     #[test]
     fn route_evidence_rejects_outbound_dependencies() {
         for package in fl_core::install::ROUTE_EVIDENCE_PACKAGES {
-            assert_dependency_free_evidence_leaf(package);
+            assert_isolated_evidence_leaf(package, *package == "ferrohost-claude-route-evidence");
         }
+    }
+
+    #[test]
+    fn antigravity_connect_rpc_isolation_allows_only_serde_json() {
+        assert_isolated_evidence_leaf(fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE, true);
     }
 
     #[test]
     fn claude_quota_evidence_is_dependency_free_and_hub_only() {
         const QUOTA: &str = fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE;
-        assert_dependency_free_evidence_leaf(QUOTA);
+        assert_isolated_evidence_leaf(QUOTA, false);
 
         let tmp = arch_scan_fixture(&format!(
             "[workspace.dependencies]\nquota = {{ package = \"{QUOTA}\", version = \"0.1.0\" }}\n"
@@ -7930,7 +7946,7 @@ mod tests {
         );
     }
 
-    fn assert_dependency_free_evidence_leaf(package: &str) {
+    fn assert_isolated_evidence_leaf(package: &str, allows_serde_json: bool) {
         let tmp = arch_scan_fixture(
             r#"exclude = ["submodules/FerroHost"]
 [workspace.metadata.ferroloop.architecture]
@@ -7997,7 +8013,7 @@ inherited.workspace = true
             "ferrohost-adapter-antigravity",
         ]
         .into_iter()
-        .filter(|dep| package != "ferrohost-claude-route-evidence" || *dep != "serde_json")
+        .filter(|dep| !allows_serde_json || *dep != "serde_json")
         .map(|dep| format!("package `{package}` must not depend on `{dep}` (in `{rel_manifest}`)"))
         .collect::<BTreeSet<_>>();
         assert_eq!(forbidden(&model), expected);
@@ -10023,20 +10039,22 @@ inherited.workspace = true
                     .nth(1)
                     .unwrap_or("")
                     .to_string();
+                assert!(request_line.starts_with("POST "), "{request_line:?}");
+                if path.ends_with("/GetCascadeTrajectory")
+                    || path.ends_with("/GetCascadeTrajectorySteps")
+                {
+                    let body: Value = serde_json::from_slice(&req_body).unwrap();
+                    assert_eq!(
+                        body.get("cascadeId").and_then(Value::as_str),
+                        Some(cascade_id)
+                    );
+                }
                 let mut status = 200u16;
                 let reply = if path.ends_with("/GetCascadeModelConfigData") {
                     config_body
                 } else if path.ends_with("/GetCascadeTrajectory") {
-                    assert!(
-                        String::from_utf8_lossy(&req_body).contains(cascade_id),
-                        "trajectory request names the cascade id"
-                    );
                     trajectory_body
                 } else if path.ends_with("/GetCascadeTrajectorySteps") {
-                    assert!(
-                        String::from_utf8_lossy(&req_body).contains(cascade_id),
-                        "steps request names the cascade id"
-                    );
                     match steps {
                         Some((code, body)) => {
                             status = code;
@@ -10344,6 +10362,60 @@ inherited.workspace = true
         );
         assert_eq!(again, info);
         assert_eq!(stub.seen.lock().unwrap().len(), 2);
+        stub.shutdown();
+    }
+
+    #[test]
+    fn agy_model_observation_preserves_exact_connect_rpc_requests() {
+        const CASCADE: &str = "agy-\"\\\n\u{1}雪";
+        let tmp = TempDir::new().unwrap();
+        let transcript =
+            write_agy_transcript(tmp.path(), "{\"step_index\":18446744073709551615}\n");
+        let stub = spawn_agy_stub_with_steps(
+            AGY_CONFIG_FIXTURE,
+            AGY_TRAJECTORY_FIXTURE,
+            CASCADE,
+            Some((201, AGY_STEPS_FIXTURE)),
+        );
+        let addr = format!("127.0.0.1:{}", stub.port);
+        let info = agy_live_model_info_for_transcript(
+            Some(&addr),
+            Some("stub-csrf"),
+            CASCADE,
+            Some(&transcript),
+            false,
+        );
+        assert_eq!(info.model.as_deref(), Some("gemini-4-argon"));
+        assert_eq!(info.thinking_level.as_deref(), Some("high"));
+        assert_eq!(
+            stub.bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(path, body)| (path.as_str(), body.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData",
+                    "{}"
+                ),
+                (
+                    "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps",
+                    r#"{"cascadeId":"agy-\"\\\n\u0001雪","stepOffset":18446744073709551605}"#,
+                ),
+                (
+                    "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory",
+                    r#"{"cascadeId":"agy-\"\\\n\u0001雪"}"#,
+                ),
+            ]
+        );
+        assert!(
+            stub.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, csrf)| csrf == "stub-csrf")
+        );
         stub.shutdown();
     }
 
