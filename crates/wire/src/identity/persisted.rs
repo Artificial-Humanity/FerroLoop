@@ -8,30 +8,50 @@ use ferrohost_contracts::RouteEnvelope;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::{
-    RouteTable, VendorRoute, antigravity_route, claude_route, codex_route, grok_route, muse_route,
+    RouteEntry, RouteTable, VendorRoute, antigravity_route, claude_route, codex_route, grok_route,
+    muse_route, parse_legacy_route_item,
 };
 const FORMAT_KEY: &str = "route_format";
 const FORMAT_V1: &str = "ferrowire-route-envelope-v1";
 
-fn is_format_marker(value: &Value) -> bool {
-    // A flat legacy snapshot can contain a persona named route_format. That
-    // row is an object. Strings select versions and other non-objects are bad markers.
-    !value.is_object()
+fn is_wrapped_entries(entries: &Value) -> bool {
+    // A flat legacy table can have a persona named entries. Use the existing
+    // typed and legacy row readers to avoid reserving that person's sibling alias.
+    entries.is_object()
+        && RouteEntry::deserialize(entries).is_err()
+        && parse_legacy_route_item(entries).is_none()
 }
 
 pub(crate) fn is_versioned_route_snapshot(value: &Value) -> bool {
-    value.get(FORMAT_KEY).is_some_and(is_format_marker)
+    value.get(FORMAT_KEY).is_some_and(|marker| {
+        !marker.is_object() || value.get("entries").is_some_and(is_wrapped_entries)
+    })
 }
 
-/// Probe just the top-level keys before the legacy recovery parser. Remember an
-/// observed marker even if the rest of the document fails to parse. This also
-/// prevents a second, object-valued key from shadowing the version marker.
-pub(super) fn has_format_marker(raw: &[u8]) -> bool {
-    struct Probe<'a>(&'a mut bool);
+fn raw_wrapped_entries(entries: &RawValue) -> bool {
+    let raw = entries.get();
+    raw.starts_with('{')
+        && serde_json::from_str::<RouteEntry>(raw).is_err()
+        && serde_json::from_str::<Value>(raw)
+            .ok()
+            .is_none_or(|entries| is_wrapped_entries(&entries))
+}
 
-    impl<'de> Visitor<'de> for Probe<'_> {
+/// Probe only the top-level discriminator and entries shape. Borrow their raw
+/// JSON so a malformed version such as an out-of-range number is still reserved.
+/// The duplicate-checked reader remains responsible for validating the file.
+pub(super) fn has_format_marker(raw: &[u8]) -> bool {
+    #[derive(Default)]
+    struct Probe<'de> {
+        saw_marker: bool,
+        non_object_marker: bool,
+        entries: Option<&'de RawValue>,
+    }
+
+    impl<'de> Visitor<'de> for &mut Probe<'de> {
         type Value = ();
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -40,20 +60,35 @@ pub(super) fn has_format_marker(raw: &[u8]) -> bool {
 
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
             while let Some(key) = map.next_key::<String>()? {
-                if key == FORMAT_KEY {
-                    *self.0 |= is_format_marker(&map.next_value()?);
-                } else {
-                    map.next_value::<IgnoredAny>()?;
+                match key.as_str() {
+                    FORMAT_KEY => {
+                        self.saw_marker = true;
+                        let marker: &RawValue = map.next_value()?;
+                        if !marker.get().starts_with('{') {
+                            self.non_object_marker = true;
+                            break;
+                        }
+                    }
+                    "entries" => {
+                        let entries = map.next_value()?;
+                        // A later duplicate must not hide the earlier wrapper.
+                        if !self.entries.is_some_and(raw_wrapped_entries) {
+                            self.entries = Some(entries);
+                        }
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
                 }
             }
             Ok(())
         }
     }
 
-    let mut marked = false;
+    let mut probe = Probe::default();
     let mut de = serde_json::Deserializer::from_slice(raw);
-    let _ = de.deserialize_map(Probe(&mut marked));
-    marked
+    let _ = de.deserialize_map(&mut probe);
+    probe.non_object_marker || (probe.saw_marker && probe.entries.is_some_and(raw_wrapped_entries))
 }
 
 /// Convert a duplicate-checked envelope snapshot to the existing typed route
@@ -414,6 +449,83 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_route_format_rejects_malformed_markers_for_recovery_and_writes() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("routes.json");
+        let fallback = tmp.path().join("legacy.json");
+        let (_, typed) = envelope_disk_fixture();
+        fs::write(&fallback, typed.to_string()).unwrap();
+
+        // Unreserved extension data remains ignorable by the legacy recovery reader.
+        let mut unmarked = typed.clone();
+        unmarked["extension"] = serde_json::json!({"future": true});
+        fs::write(&primary, unmarked.to_string()).unwrap();
+        assert_eq!(RouteTable::load(Some(&primary)).entries.len(), 7);
+
+        let entries = &typed["entries"];
+        for marker in ["{}", r#"{"looks":"like an extension"}"#, "1e10000"] {
+            for raw in [
+                format!(r#"{{"route_format":{marker},"entries":{entries}}}"#),
+                format!(r#"{{"entries":{entries},"route_format":{marker}}}"#),
+            ] {
+                fs::write(&primary, &raw).unwrap();
+                assert!(
+                    RouteTable::load(Some(&primary)).entries.is_empty(),
+                    "{marker}"
+                );
+                assert!(
+                    RouteTable::load_with_legacy(&primary, Some(&fallback))
+                        .entries
+                        .is_empty(),
+                    "{marker}"
+                );
+                assert_eq!(
+                    RouteTable::load_for_write(Some(&primary))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData,
+                    "{marker}"
+                );
+                assert_eq!(fs::read_to_string(&primary).unwrap(), raw);
+            }
+        }
+    }
+
+    #[test]
+    fn flat_route_format_and_entries_persona_rows_remain_readable() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let first = serde_json::json!({"kind":"codex", "thread_id":"First-Thread"});
+        let second = serde_json::json!({"kind":"codex", "thread_id":"Second-Thread"});
+        for (format_row, entries_row) in [
+            (
+                disk_snapshot_entry("route_format", first.clone()),
+                disk_snapshot_entry("entries", second.clone()),
+            ),
+            (first, second),
+        ] {
+            for raw in [
+                format!(r#"{{"route_format":{format_row},"entries":{entries_row}}}"#),
+                format!(r#"{{"entries":{entries_row},"route_format":{format_row}}}"#),
+            ] {
+                fs::write(&path, raw).unwrap();
+                let recovered = RouteTable::load(Some(&path));
+                let checked = RouteTable::load_for_write(Some(&path)).unwrap();
+                assert_eq!(recovered.entries, checked.entries);
+                for (alias, id) in [
+                    ("route_format", "First-Thread"),
+                    ("entries", "Second-Thread"),
+                ] {
+                    assert_eq!(
+                        recovered.entries[alias].route.session_identity(),
+                        Some(("codex", id))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn versioned_route_snapshot_refuses_partial_recovery_and_checked_replacement() {
         let tmp = TempDir::new().unwrap();
         let primary = tmp.path().join("routes.json");
@@ -500,6 +612,11 @@ mod tests {
         invalid.push((
             "shadowed marker",
             format!(r#"{{"route_format":"ferrowire-route-envelope-v1","route_format":{{}},"entries":{}}}"#,
+                typed["entries"]),
+        ));
+        invalid.push((
+            "reverse shadowed marker",
+            format!(r#"{{"route_format":{{}},"route_format":"ferrowire-route-envelope-v1","entries":{}}}"#,
                 typed["entries"]),
         ));
         invalid.push((

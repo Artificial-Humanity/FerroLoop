@@ -322,6 +322,36 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn wrapped_route_format_rejects_malformed_markers_for_registration() {
+        let (_dir, source, entry) = fixture();
+        write_entry(&source, &entry);
+        let binding = ClaudeRegistrationBinding::from_intent(source.clone(), "ada")
+            .unwrap()
+            .unwrap();
+        let entries = serde_json::json!({"ada": entry});
+        for marker in ["{}", "1e10000"] {
+            for raw in [
+                format!(r#"{{"route_format":{marker},"entries":{entries}}}"#),
+                format!(r#"{{"entries":{entries},"route_format":{marker}}}"#),
+            ] {
+                std::fs::write(&source, raw).unwrap();
+                assert!(
+                    matches!(
+                        ClaudeRegistrationBinding::validate_source(&source),
+                        Err(RegistrationError::Source(_))
+                    ),
+                    "{marker}"
+                );
+                assert!(
+                    matches!(binding.revalidate(), Err(RegistrationError::Source(_))),
+                    "{marker}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn strict_primary_pins_identity_ignores_legacy_and_allows_restamps() {
         let (dir, source, mut entry) = fixture();
         let legacy = dir.path().join("legacy.json");
