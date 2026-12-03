@@ -25,6 +25,11 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_adapter_antigravity",
     "ferrohost_adapter_claude",
     CLAUDE_TERMINAL_COMPONENT,
+    "ferrohost_antigravity_permission_syntax",
+    "ferrohost_claude_settings_syntax",
+    "ferrohost_codex_permission_syntax",
+    "ferrohost_grok_permission_syntax",
+    "ferrohost_muse_permission_syntax",
     "ferrohost_adapter_codex",
     CODEX_TERMINAL_COMPONENT,
     "ferrohost_adapter_grok",
@@ -81,6 +86,61 @@ const OLLAMA_TERMINAL_COMPONENT: &str = "ferrohost_ollama_terminal";
 
 /// Workspace Cargo package name of the shared Ollama terminal leaf.
 pub const OLLAMA_TERMINAL_PACKAGE: &str = "ferrohost-ollama-terminal";
+
+/// Cargo packages whose dependency boundary includes development and target manifests.
+pub const PERMISSION_SYNTAX_PACKAGES: &[&str] = &[
+    "ferrohost-antigravity-permission-syntax",
+    "ferrohost-claude-settings-syntax",
+    "ferrohost-codex-permission-syntax",
+    "ferrohost-grok-permission-syntax",
+    "ferrohost-muse-permission-syntax",
+];
+
+/// Keep permission syntax declarations independent of policy, launch, and executable adapters.
+pub fn check_permission_syntax_isolation(
+    package_deps: &[PackageDep],
+    model: &ArchitectureModel,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for dep in package_deps {
+        let from = dep.from_package.trim();
+        let to = dep.to_package.trim();
+        if !PERMISSION_SYNTAX_PACKAGES.contains(&from) || to == from || to == CONTRACTS_PACKAGE {
+            continue;
+        }
+        let renders_json_settings = matches!(
+            from,
+            "ferrohost-claude-settings-syntax" | "ferrohost-antigravity-permission-syntax"
+        );
+        if !(renders_json_settings && to == "serde_json") {
+            problems.push(format!(
+                "package `{from}` must not depend on `{to}` (in `{}`)",
+                dep.manifest_path
+            ));
+        }
+    }
+    for component in &model.components {
+        if component
+            .package
+            .as_deref()
+            .is_some_and(|package| PERMISSION_SYNTAX_PACKAGES.contains(&package))
+        {
+            for edge in model
+                .edges
+                .iter()
+                .filter(|edge| edge.from == component.id && edge.to != CONTRACTS_COMPONENT)
+            {
+                problems.push(format!(
+                    "component `{}` must not depend on `{}`",
+                    edge.from, edge.to
+                ));
+            }
+        }
+    }
+    problems.sort();
+    problems.dedup();
+    problems
+}
 
 const VENDOR_COMPOSITION_TARGETS: &[(&str, &str)] = &[
     ("fl_cli", "fl-cli"),

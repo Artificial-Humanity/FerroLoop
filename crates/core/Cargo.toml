@@ -6,6 +6,11 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+ferrohost-antigravity-permission-syntax = { path = "../../submodules/FerroHost/adapters/antigravity/permission-syntax" }
+ferrohost-claude-settings-syntax = { path = "../../submodules/FerroHost/adapters/claude/settings-syntax" }
+ferrohost-codex-permission-syntax = { path = "../../submodules/FerroHost/adapters/codex/permission-syntax" }
+ferrohost-grok-permission-syntax = { path = "../../submodules/FerroHost/adapters/grok/permission-syntax" }
+ferrohost-muse-permission-syntax = { path = "../../submodules/FerroHost/adapters/muse/permission-syntax" }
 ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
 thiserror.workspace = true
 serde.workspace = true

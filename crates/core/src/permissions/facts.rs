@@ -2,6 +2,8 @@
 //! filesystem or a version: everything it may rely on beyond the policy is in [`VendorFacts`].
 
 use super::policy::{AutoApproval, Capability};
+use ferrohost_contracts::NativePermissionSupport;
+pub use ferrohost_contracts::Transport;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -36,35 +38,31 @@ impl Vendor {
         }
     }
 
+    const fn permission_support(self) -> NativePermissionSupport {
+        match self {
+            Vendor::Claude => ferrohost_claude_settings_syntax::PERMISSION_SUPPORT,
+            Vendor::Codex => ferrohost_codex_permission_syntax::PERMISSION_SUPPORT,
+            Vendor::Muse => ferrohost_muse_permission_syntax::PERMISSION_SUPPORT,
+            Vendor::Grok => ferrohost_grok_permission_syntax::PERMISSION_SUPPORT,
+            Vendor::Antigravity => ferrohost_antigravity_permission_syntax::PERMISSION_SUPPORT,
+        }
+    }
+
     /// The transports the compiler knows how to compile for.
     pub fn supports(self, transport: Transport) -> bool {
-        match self {
-            Vendor::Claude => matches!(transport, Transport::Pty | Transport::Print),
-            Vendor::Codex => matches!(
-                transport,
-                Transport::Pty | Transport::Print | Transport::AppServer
-            ),
-            Vendor::Muse => matches!(transport, Transport::Pty | Transport::Msp),
-            Vendor::Grok | Vendor::Antigravity => matches!(transport, Transport::Pty),
-        }
+        self.permission_support().transports().contains(&transport)
     }
 
     /// The [`AutoApproval`] choices this vendor's compiler supports when `posture == Posture::Auto`.
     /// The first entry is the vendor's default choice ([`Self::default_auto_approval`]).
     pub const fn supported_auto_approvals(self) -> &'static [AutoApproval] {
-        match self {
-            Vendor::Codex | Vendor::Muse => &[AutoApproval::VendorReviewer, AutoApproval::AskHuman],
-            Vendor::Claude | Vendor::Grok | Vendor::Antigravity => &[AutoApproval::Native],
-        }
+        self.permission_support().auto_approvals()
     }
 
     /// The default [`AutoApproval`] choice for this vendor (`VendorReviewer` for vendors that
     /// support it, `Native` for vendors whose `auto` posture is natively unattended).
     pub const fn default_auto_approval(self) -> AutoApproval {
-        match self {
-            Vendor::Codex | Vendor::Muse => AutoApproval::VendorReviewer,
-            Vendor::Claude | Vendor::Grok | Vendor::Antigravity => AutoApproval::Native,
-        }
+        self.supported_auto_approvals()[0]
     }
 
     /// `true` when `choice` is in [`Self::supported_auto_approvals`].
@@ -97,16 +95,6 @@ impl std::str::FromStr for Vendor {
             _ => Err("vendor must be claude, codex, muse, grok or antigravity".to_string()),
         }
     }
-}
-
-/// How fl reaches the vendor process. Part of the change-class key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Transport {
-    Pty,
-    Print,
-    AppServer,
-    Msp,
 }
 
 /// A class of native surface; the unit evidence is recorded against.

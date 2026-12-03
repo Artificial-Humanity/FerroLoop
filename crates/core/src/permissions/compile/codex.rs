@@ -12,47 +12,11 @@ use crate::permissions::plan::{
 use crate::permissions::policy::{
     AutoApproval, Capability, Effect, Pattern, Posture, Rule, SandboxChoice,
 };
+use ferrohost_codex_permission_syntax::{
+    ApprovalPolicy, ApprovalReviewer, LaunchAxes, SandboxMode, WorkspaceWrite,
+    render_execpolicy_prefix_rule, render_execpolicy_rules, render_project_config,
+};
 use std::collections::BTreeSet;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mode {
-    ReadOnly,
-    WorkspaceWrite,
-    DangerFullAccess,
-}
-
-impl Mode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Mode::ReadOnly => "read-only",
-            Mode::WorkspaceWrite => "workspace-write",
-            Mode::DangerFullAccess => "danger-full-access",
-        }
-    }
-}
-
-fn q(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => o.push_str("\\\\"),
-            '"' => o.push_str("\\\""),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
-
-fn rule_line(tokens: &[String], decision: &str) -> String {
-    let t: Vec<String> = tokens.iter().map(|t| q(t)).collect();
-    format!(
-        "prefix_rule(pattern=[{}], decision={})",
-        t.join(", "),
-        q(decision)
-    )
-}
 
 /// The receipt note of the canonical external-write default on a hosted Codex launch
 /// ([`crate::permissions::VendorFacts::remote_app_server`]) in the workspace-write sandbox. The
@@ -75,40 +39,41 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
             reason: "the interactive CLI no longer accepts approval untrusted; choose accept-edits, auto or plan".into(),
         });
     }
-    let (mut approval, approval_class, approval_note) = match posture {
+    let (requested_approval, approval_class, approval_note) = match posture {
         Posture::Ask => (
-            "untrusted",
+            ApprovalPolicy::Untrusted,
             ReceiptClass::Exact,
             "ask for everything not known safe",
         ),
         Posture::AcceptEdits => (
-            "on-request",
+            ApprovalPolicy::OnRequest,
             ReceiptClass::Exact,
             "edits run in the workspace sandbox; the model asks to escalate",
         ),
         Posture::Auto => match cx.auto_approval {
             AutoApproval::VendorReviewer => (
-                "on-request",
+                ApprovalPolicy::OnRequest,
                 ReceiptClass::Exact,
                 "automatic approval review in the workspace-write sandbox (auto_approval=vendor-reviewer)",
             ),
             AutoApproval::AskHuman | AutoApproval::Native => (
-                "on-request",
+                ApprovalPolicy::OnRequest,
                 ReceiptClass::StricterDowngrade,
                 "automatic review is off (auto_approval=ask-human): approval requests ask a human",
             ),
         },
         Posture::Plan => (
-            "on-request",
+            ApprovalPolicy::OnRequest,
             ReceiptClass::Exact,
             "read-only sandbox; escalation asks",
         ),
         Posture::Bypass => (
-            "never",
+            ApprovalPolicy::Never,
             ReceiptClass::Exact,
             "never is no-prompt, not a sandbox bypass",
         ),
     };
+    let mut approval = requested_approval;
     if posture == Posture::Plan && off {
         return Err(CompileRefusal::SandboxConflict {
             vendor,
@@ -126,14 +91,16 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
             .iter()
             .any(|r| r.pattern.is_none());
     let mut mode = match (off, posture) {
-        (true, _) => Mode::DangerFullAccess,
-        (false, Posture::Plan) => Mode::ReadOnly,
-        (false, Posture::AcceptEdits | Posture::Auto | Posture::Bypass) => Mode::WorkspaceWrite,
+        (true, _) => SandboxMode::DangerFullAccess,
+        (false, Posture::Plan) => SandboxMode::ReadOnly,
+        (false, Posture::AcceptEdits | Posture::Auto | Posture::Bypass) => {
+            SandboxMode::WorkspaceWrite
+        }
         (false, Posture::Ask) => {
             if all_ws_write {
-                Mode::WorkspaceWrite
+                SandboxMode::WorkspaceWrite
             } else {
-                Mode::ReadOnly
+                SandboxMode::ReadOnly
             }
         }
     };
@@ -145,7 +112,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
             .filter(|r| r.effect != Effect::Allow)
             .collect();
     if let Some(r) = write_restrictions.first() {
-        if mode == Mode::DangerFullAccess {
+        if mode == SandboxMode::DangerFullAccess {
             return Err(if r.effect == Effect::Deny {
                 cx.refuse_deny(
                     r,
@@ -160,8 +127,8 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                 }
             });
         }
-        if mode != Mode::ReadOnly {
-            mode = Mode::ReadOnly;
+        if mode != SandboxMode::ReadOnly {
+            mode = SandboxMode::ReadOnly;
             mode_notes.push(
                 "a write restriction the workspace-write sandbox cannot scope: the read-only sandbox (stricter) is used".into(),
             );
@@ -171,10 +138,10 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     // Hosted Codex (#697): a `--remote` client of the shared app-server sends no workspace roots;
     // the server sets the extra writable roots of a workspace-write thread, and FerroLoop does
     // not know them. The read-only sandbox writes nowhere, so only workspace-write is affected.
-    let hosted_roots = cx.facts.remote_app_server && mode == Mode::WorkspaceWrite;
+    let hosted_roots = cx.facts.remote_app_server && mode == SandboxMode::WorkspaceWrite;
     // `workspace-write` keeps `/tmp` and `$TMPDIR` writable by default; an external write
     // restriction (deny or ask) would be silently open there unless both are excluded.
-    let exclude_tmp = mode == Mode::WorkspaceWrite
+    let exclude_tmp = mode == SandboxMode::WorkspaceWrite
         && cx
             .rules(Capability::FsWriteExternal)
             .iter()
@@ -209,14 +176,14 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                 match cap {
                 Capability::FsReadWorkspace => cx.default_line(cap, surface, vec![], ReceiptClass::Unsupported,
                     "workspace reads are not gated by the sandbox; the ask default is not enforced"),
-                Capability::FsWriteProtected if mode == Mode::ReadOnly => cx.default_line(cap, surface,
+                Capability::FsWriteProtected if mode == SandboxMode::ReadOnly => cx.default_line(cap, surface,
                     vec!["sandbox_mode=read-only".to_owned()], ReceiptClass::StricterDowngrade,
                     "no protected-path concept: the read-only sandbox denies every write (stricter)"),
                 Capability::FsWriteProtected => cx.default_line(cap, surface, vec![], ReceiptClass::Unsupported,
                     "the vendor has no protected-path concept; the deny default is not enforced"),
                 Capability::McpToolCall => cx.default_line(cap, surface, vec![], ReceiptClass::Unsupported,
                     "MCP calls are not gated by compiled rules"),
-                Capability::NetworkWeb if mode == Mode::DangerFullAccess => cx.default_line(cap, surface,
+                Capability::NetworkWeb if mode == SandboxMode::DangerFullAccess => cx.default_line(cap, surface,
                     vec![], ReceiptClass::Unsupported,
                     "sandbox off (danger-full-access) leaves the network open; the default is not enforced"),
                 Capability::NetworkWeb => cx.default_line(cap, surface,
@@ -225,7 +192,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                 Capability::FsWriteExternal if hosted_roots => cx.default_line(cap, surface, vec![],
                     ReceiptClass::Unsupported, CODEX_HOSTED_WRITABLE_ROOTS_NOTE),
                 Capability::FsReadExternal | Capability::FsWriteExternal | Capability::FsWriteWorkspace => {
-                    let c = if mode == Mode::DangerFullAccess { ReceiptClass::Unsupported } else { ReceiptClass::Exact };
+                    let c = if mode == SandboxMode::DangerFullAccess { ReceiptClass::Unsupported } else { ReceiptClass::Exact };
                     cx.default_line(cap, surface, vec![], c,
                         "the sandbox scope applies; leaving it needs an escalation prompt");
                 }
@@ -253,7 +220,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                 Capability::FsReadExternal => {
                     for r in &rules {
                         match r.effect {
-                        Effect::Deny | Effect::Ask if mode == Mode::DangerFullAccess => {
+                        Effect::Deny | Effect::Ask if mode == SandboxMode::DangerFullAccess => {
                             return Err(if r.effect == Effect::Deny {
                                 cx.refuse_deny(r, "sandbox off reads the whole disk")
                             } else {
@@ -268,7 +235,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                             "external reads are blocked and escalate to a prompt"),
                         Effect::Allow if restricted => cx.withdrawn_allow(r, surface),
                         Effect::Allow if r.pattern.is_none() => {
-                            if mode == Mode::DangerFullAccess {
+                            if mode == SandboxMode::DangerFullAccess {
                                 cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(), vec![], ReceiptClass::Exact, surface,
                                     "sandbox off already reads the whole disk");
                             } else {
@@ -287,18 +254,20 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                         match r.effect {
                             Effect::Deny | Effect::Ask => {
                                 let exact = r.effect == Effect::Deny && r.pattern.is_none();
-                                cx.push(sub, Origin::Rule, Some(r.effect), r.describe(), vec![format!("sandbox_mode={}", mode.as_str())],
+                                cx.push(sub, Origin::Rule, Some(r.effect), r.describe(), vec![mode.receipt()],
                                 if exact { ReceiptClass::Exact } else { ReceiptClass::StricterDowngrade }, surface,
                                 if exact { "read-only sandbox" } else { "the workspace-write sandbox cannot scope a path or prompt; read-only sandbox used (stricter)" });
                             }
                             Effect::Allow if restricted => cx.withdrawn_allow(r, surface),
-                            Effect::Allow if r.pattern.is_none() && mode != Mode::ReadOnly => {
+                            Effect::Allow
+                                if r.pattern.is_none() && mode != SandboxMode::ReadOnly =>
+                            {
                                 cx.push(
                                     sub,
                                     Origin::Rule,
                                     Some(Effect::Allow),
                                     r.describe(),
-                                    vec![format!("sandbox_mode={}", mode.as_str())],
+                                    vec![mode.receipt()],
                                     ReceiptClass::Exact,
                                     surface,
                                     "workspace-write sandbox",
@@ -326,12 +295,12 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                                 "the vendor has no protected-path concept",
                             );
                         } else {
-                            cx.push(sub, Origin::Rule, Some(r.effect), r.describe(), vec![format!("sandbox_mode={}", mode.as_str())],
+                            cx.push(sub, Origin::Rule, Some(r.effect), r.describe(), vec![mode.receipt()],
                             ReceiptClass::StricterDowngrade, surface,
                             "no protected-path concept: the read-only sandbox denies every write (stricter)");
                         }
                     }
-                    if mode == Mode::ReadOnly {
+                    if mode == SandboxMode::ReadOnly {
                         cx.protected_class_defaults(ReceiptClass::StricterDowngrade, vec!["sandbox_mode=read-only".to_owned()],
                         "no protected-path concept: the read-only sandbox denies every write (stricter)");
                     } else {
@@ -355,7 +324,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                         .collect();
                     for r in &rules {
                         match r.effect {
-                        Effect::Deny | Effect::Ask if mode == Mode::DangerFullAccess => {
+                        Effect::Deny | Effect::Ask if mode == SandboxMode::DangerFullAccess => {
                             return Err(if r.effect == Effect::Deny {
                                 cx.refuse_deny(r, "sandbox off writes anywhere")
                             } else {
@@ -377,7 +346,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                         Effect::Ask => cx.push(sub, Origin::Rule, Some(Effect::Ask), r.describe(), tmp_native(exclude_tmp), ReceiptClass::StricterDowngrade, surface,
                             "writes outside the writable roots are blocked and escalate to a prompt; /tmp and $TMPDIR are excluded from the default writable set"),
                         Effect::Allow => {
-                            if mode == Mode::DangerFullAccess {
+                            if mode == SandboxMode::DangerFullAccess {
                                 cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(), vec![], ReceiptClass::Exact, surface,
                                     "sandbox off writes anywhere (wider than the request; chosen by the sandbox axis)");
                                 continue;
@@ -390,7 +359,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                                 cx.dropped_allow(r, surface, "writable roots are directory subtrees; this glob is not one");
                                 continue;
                             };
-                            if mode != Mode::WorkspaceWrite {
+                            if mode != SandboxMode::WorkspaceWrite {
                                 cx.dropped_allow(r, surface, "writable roots need the workspace-write sandbox, which this policy does not select");
                                 continue;
                             }
@@ -447,26 +416,26 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                         let keeps_sandbox = cx.proves(&ProvenFact::ExecpolicyAllowKeepsSandbox);
                         match (r.effect, tokens) {
                         (Effect::Allow, _) if ask_unsupported => cx.withdrawn_allow(r, surface),
-                        (Effect::Allow, Some(_)) if mode == Mode::ReadOnly => cx.dropped_allow(
+                        (Effect::Allow, Some(_)) if mode == SandboxMode::ReadOnly => cx.dropped_allow(
                             r,
                             surface,
                             "under the read-only sandbox a shell allow is never emitted",
                         ),
                         (Effect::Allow, Some((t, _))) if keeps_sandbox => {
-                            let l = rule_line(&t, "allow");
+                            let l = render_execpolicy_prefix_rule(&t, "allow");
                             prefix_lines.push(l.clone());
                             cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(), vec![l], ReceiptClass::Exact, surface,
                                 "execpolicy prefix_rule over argv, compared token by token; the facts prove an allow keeps the sandbox");
                         }
                         (Effect::Allow, Some((t, _))) => {
-                            let l = rule_line(&t, "prompt");
+                            let l = render_execpolicy_prefix_rule(&t, "prompt");
                             prefix_lines.push(l.clone());
                             cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(), vec![l], ReceiptClass::StricterDowngrade, surface,
                                 "execpolicy allow may bypass the sandbox; unverified, so the command prompts instead");
                         }
                         (Effect::Allow, None) => cx.dropped_allow(r, surface, "a string glob or an all-commands allow has no execpolicy form"),
                         (e, Some((t, truncated))) => {
-                            let l = rule_line(&t, dec);
+                            let l = render_execpolicy_prefix_rule(&t, dec);
                             prefix_lines.push(l.clone());
                             cx.push(sub, Origin::Rule, Some(e), r.describe(), vec![l],
                                 if truncated { ReceiptClass::StricterDowngrade } else { ReceiptClass::Exact }, surface,
@@ -475,15 +444,15 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                         (Effect::Deny, None) => return Err(cx.refuse_deny(r, "execpolicy has no form for a command that is a pure glob or for all commands")),
                         (Effect::Ask, None) => {
                             ask_unsupported = true;
-                            if approval != "never" { approval = "untrusted"; }
-                            cx.push(sub, Origin::Rule, Some(Effect::Ask), r.describe(), vec!["-a untrusted".to_owned()], ReceiptClass::StricterDowngrade, surface,
+                            if approval != ApprovalPolicy::Never { approval = ApprovalPolicy::Untrusted; }
+                            cx.push(sub, Origin::Rule, Some(Effect::Ask), r.describe(), vec![ApprovalPolicy::Untrusted.receipt()], ReceiptClass::StricterDowngrade, surface,
                                 "no prompt rule form: the approval policy is tightened to untrusted and allows of shell are withdrawn");
                         }
                     }
                     }
                 }
                 Capability::NetworkWeb => {
-                    if restricted && mode == Mode::DangerFullAccess {
+                    if restricted && mode == SandboxMode::DangerFullAccess {
                         let r = rules
                             .iter()
                             .find(|r| r.effect != Effect::Allow)
@@ -535,7 +504,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                                 (vec!["web_search=\"disabled\"".to_owned()], c, "search tool disabled (key unverified until runtime-proven)"));
                         }
                         Effect::Allow if restricted => cx.withdrawn_allow(r, surface),
-                        Effect::Allow if r.pattern.is_none() && mode == Mode::WorkspaceWrite => {
+                        Effect::Allow if r.pattern.is_none() && mode == SandboxMode::WorkspaceWrite => {
                             net_access = true;
                             search = Some("live");
                             // Hosted Codex (#697): the shared app-server runs the sandbox. The key
@@ -551,14 +520,14 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                                 (vec![], ReceiptClass::Exact, "all hosts allowed; no host rules"),
                                 (vec!["--search".to_owned()], ReceiptClass::Exact, "search tool enabled"));
                         }
-                        Effect::Allow if r.pattern.is_none() && mode == Mode::DangerFullAccess => {
+                        Effect::Allow if r.pattern.is_none() && mode == SandboxMode::DangerFullAccess => {
                             lines(cx, Effect::Allow,
                                 (vec![], ReceiptClass::Exact, "sandbox off: network already open"),
                                 (vec![], ReceiptClass::Exact, "no host rules"),
                                 (vec![], ReceiptClass::Unsupported, "search tool not managed under sandbox off"));
                         }
                         Effect::Allow if r.pattern.is_none() => cx.dropped_allow(r, surface, "network needs the workspace-write sandbox, which this policy does not select"),
-                        Effect::Allow if mode == Mode::DangerFullAccess => {
+                        Effect::Allow if mode == SandboxMode::DangerFullAccess => {
                             // Sandbox off leaves every host open: the domain scope is not enforced.
                             lines(cx, Effect::Allow,
                                 (vec![], ReceiptClass::Unsupported, "sandbox off: the network is open to every host, so the domain scope is not enforced"),
@@ -612,106 +581,104 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     } else {
         format!("posture {posture:?}")
     };
-    let use_approve_for_me = posture == Posture::Auto
-        && cx.auto_approval == AutoApproval::VendorReviewer
-        && approval == "on-request"
-        && mode == Mode::WorkspaceWrite;
-    if use_approve_for_me {
-        let combined = vec!["--approve-for-me".to_owned()];
-        cx.args.extend(combined.iter().cloned());
-        cx.push(
-            ReceiptSubject::Posture,
-            Origin::Axis,
-            None,
-            posture_requested,
-            combined.clone(),
-            ReceiptClass::Exact,
-            Surface::Posture,
-            approval_note,
-        );
-        cx.push(
-            ReceiptSubject::Sandbox,
-            Origin::Axis,
-            None,
-            format!("sandbox {}", if off { "off" } else { "vendor-default" }),
-            combined,
-            ReceiptClass::Exact,
-            Surface::Sandbox,
-            if mode_notes.is_empty() {
-                "workspace-write sandbox implied by --approve-for-me".to_owned()
-            } else {
-                mode_notes.join("; ")
-            },
-        );
-    } else {
-        let approval_args = vec!["-a".to_owned(), approval.to_owned()];
-        cx.args.extend(approval_args.iter().cloned());
-        let mut note = approval_note.to_owned();
-        let mut aclass = approval_class;
-        if posture == Posture::Auto
-            && cx.auto_approval == AutoApproval::VendorReviewer
-            && mode != Mode::WorkspaceWrite
-        {
-            aclass = ReceiptClass::StricterDowngrade;
-            note = format!(
-                "--approve-for-me requires the workspace-write sandbox; downgraded to -a {approval} to preserve -s {} (auto_approval=vendor-reviewer)",
-                mode.as_str()
+    let reviewer = match (posture, cx.auto_approval) {
+        (Posture::Auto, AutoApproval::VendorReviewer) => ApprovalReviewer::Vendor,
+        (Posture::Auto, AutoApproval::AskHuman) => ApprovalReviewer::Human,
+        _ => ApprovalReviewer::Inherit,
+    };
+    let sandbox_requested = format!("sandbox {}", if off { "off" } else { "vendor-default" });
+    match LaunchAxes::render(approval, mode, reviewer) {
+        LaunchAxes::ApproveForMe(combined) => {
+            let combined = Vec::from(combined.map(str::to_owned));
+            cx.args.extend(combined.iter().cloned());
+            cx.push(
+                ReceiptSubject::Posture,
+                Origin::Axis,
+                None,
+                posture_requested,
+                combined.clone(),
+                ReceiptClass::Exact,
+                Surface::Posture,
+                approval_note,
+            );
+            cx.push(
+                ReceiptSubject::Sandbox,
+                Origin::Axis,
+                None,
+                sandbox_requested,
+                combined,
+                ReceiptClass::Exact,
+                Surface::Sandbox,
+                if mode_notes.is_empty() {
+                    "workspace-write sandbox implied by --approve-for-me".to_owned()
+                } else {
+                    mode_notes.join("; ")
+                },
             );
         }
-        if approval
-            != match posture {
-                Posture::Ask => "untrusted",
-                Posture::Bypass => "never",
-                _ => "on-request",
+        LaunchAxes::Explicit {
+            approval: approval_args,
+            sandbox: sandbox_args,
+            reviewer: reviewer_args,
+        } => {
+            let approval_args = Vec::from(approval_args.map(str::to_owned));
+            cx.args.extend(approval_args.iter().cloned());
+            let mut note = approval_note.to_owned();
+            let mut aclass = approval_class;
+            if reviewer == ApprovalReviewer::Vendor && mode != SandboxMode::WorkspaceWrite {
+                aclass = ReceiptClass::StricterDowngrade;
+                note = format!(
+                    "--approve-for-me requires the workspace-write sandbox; downgraded to -a {} to preserve -s {} (auto_approval=vendor-reviewer)",
+                    approval.as_str(),
+                    mode.as_str()
+                );
             }
-        {
-            aclass = ReceiptClass::StricterDowngrade;
-            note = format!("{note}; tightened by a shell ask");
-        }
-        cx.push(
-            ReceiptSubject::Posture,
-            Origin::Axis,
-            None,
-            posture_requested,
-            approval_args,
-            aclass,
-            Surface::Posture,
-            note,
-        );
+            if approval != requested_approval {
+                aclass = ReceiptClass::StricterDowngrade;
+                note = format!("{note}; tightened by a shell ask");
+            }
+            cx.push(
+                ReceiptSubject::Posture,
+                Origin::Axis,
+                None,
+                posture_requested,
+                approval_args,
+                aclass,
+                Surface::Posture,
+                note,
+            );
 
-        let sandbox_args = vec!["-s".to_owned(), mode.as_str().to_owned()];
-        cx.args.extend(sandbox_args.iter().cloned());
-        cx.push(
-            ReceiptSubject::Sandbox,
-            Origin::Axis,
-            None,
-            format!("sandbox {}", if off { "off" } else { "vendor-default" }),
-            sandbox_args,
-            ReceiptClass::Exact,
-            Surface::Sandbox,
-            if mode_notes.is_empty() {
-                "explicit sandbox_mode; no vendor default is relied on".to_owned()
-            } else {
-                mode_notes.join("; ")
-            },
-        );
-    }
-    if posture == Posture::Auto
-        && cx.auto_approval == AutoApproval::AskHuman
-        && approval == "on-request"
-    {
-        let reviewer_args = vec!["-c".to_owned(), r#"approvals_reviewer="user""#.to_owned()];
-        cx.args.extend(reviewer_args.iter().cloned());
-        cx.push(
-            ReceiptSubject::ApprovalReviewer,
-            Origin::Axis,
-            None,
-            "approval reviewer: human".to_owned(),
-            reviewer_args,
-            ReceiptClass::Exact,
-            Surface::Posture,
-            "explicit Codex reviewer for eligible approval requests",
-        );
+            let sandbox_args = Vec::from(sandbox_args.map(str::to_owned));
+            cx.args.extend(sandbox_args.iter().cloned());
+            cx.push(
+                ReceiptSubject::Sandbox,
+                Origin::Axis,
+                None,
+                sandbox_requested,
+                sandbox_args,
+                ReceiptClass::Exact,
+                Surface::Sandbox,
+                if mode_notes.is_empty() {
+                    "explicit sandbox_mode; no vendor default is relied on".to_owned()
+                } else {
+                    mode_notes.join("; ")
+                },
+            );
+            if let Some(reviewer_args) = reviewer_args {
+                let reviewer_args = Vec::from(reviewer_args.map(str::to_owned));
+                cx.args.extend(reviewer_args.iter().cloned());
+                cx.push(
+                    ReceiptSubject::ApprovalReviewer,
+                    Origin::Axis,
+                    None,
+                    "approval reviewer: human".to_owned(),
+                    reviewer_args,
+                    ReceiptClass::Exact,
+                    Surface::Posture,
+                    "explicit Codex reviewer for eligible approval requests",
+                );
+            }
+        }
     }
     if read_all {
         cx.args.extend([
@@ -728,56 +695,40 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
 
     prefix_lines.sort();
     prefix_lines.dedup();
-    if !prefix_lines.is_empty() {
-        let mut c = String::from(
-            "# Generated by FerroLoop (permission compiler, schema_version 1). Do not edit.\n",
-        );
-        for l in &prefix_lines {
-            c.push_str(l);
-            c.push('\n');
-        }
+    if let Some(content) = render_execpolicy_rules(&prefix_lines) {
         cx.files.push(NativeFile {
             target: ConfigTarget::CodexRules,
             format: NativeFormat::Starlark,
-            content: c,
+            content,
         });
     }
-    let mut toml = String::from(
-        "# Generated by FerroLoop (permission compiler, schema_version 1). Do not edit.\n",
-    );
-    let mut any = false;
-    if let Some(s) = search.filter(|s| *s == "disabled") {
-        toml.push_str(&format!("web_search = {}\n", q(s)));
-        any = true;
-    }
-    if mode == Mode::WorkspaceWrite {
+    let workspace_write = if mode == SandboxMode::WorkspaceWrite {
         roots.sort();
         roots.dedup();
-        toml.push_str("\n[sandbox_workspace_write]\n");
-        toml.push_str(&format!("network_access = {net_access}\n"));
         // A local launch always writes the list: an explicit empty list clears roots from the
         // user's config file, while an omitted key keeps them. A hosted (`--remote`) launch omits
         // an empty list: Codex refuses any `writable_roots` override there, and the server sets
         // the roots (#697). A nonempty list on a hosted launch is still written, so
         // `compile_launch` refuses it before spawn.
-        if !roots.is_empty() || !cx.facts.remote_app_server {
-            let r: Vec<String> = roots.iter().map(|r| q(r)).collect();
-            toml.push_str(&format!("writable_roots = [{}]\n", r.join(", ")));
-        }
-        if exclude_tmp {
-            toml.push_str("exclude_slash_tmp = true\nexclude_tmpdir_env_var = true\n");
-        }
-        any = true;
-    }
-    for s in &disabled_mcp {
-        toml.push_str(&format!("\n[mcp_servers.{s}]\nenabled = false\n"));
-        any = true;
-    }
-    if any {
+        let writable_roots =
+            (!roots.is_empty() || !cx.facts.remote_app_server).then_some(roots.as_slice());
+        Some(WorkspaceWrite {
+            network_access: net_access,
+            writable_roots,
+            exclude_tmp,
+        })
+    } else {
+        None
+    };
+    if let Some(content) = render_project_config(
+        search.filter(|s| *s == "disabled"),
+        workspace_write,
+        disabled_mcp.iter().map(String::as_str),
+    ) {
         cx.files.push(NativeFile {
             target: ConfigTarget::CodexConfig,
             format: NativeFormat::Toml,
-            content: toml,
+            content,
         });
     }
     Ok(())

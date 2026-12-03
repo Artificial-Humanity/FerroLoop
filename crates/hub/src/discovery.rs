@@ -6607,7 +6607,8 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
         workspace_packages.insert(ident, pkg_name.to_string());
 
         let mut recorded_any = false;
-        for deps_table in manifest_dependency_tables(&parsed) {
+        let include_dev = fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name);
+        for deps_table in manifest_dependency_tables(&parsed, include_dev) {
             for (dep_key, dep_val) in deps_table {
                 let target_pkg = dep_val
                     .as_table()
@@ -6678,18 +6679,21 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
     })
 }
 
-/// The `[dependencies]` and `[build-dependencies]` tables of a parsed manifest, then the same
-/// two tables under every `[target.<cfg>]` table. Dev-dependencies are not read.
-fn manifest_dependency_tables(parsed: &toml::Value) -> Vec<&toml::value::Table> {
-    const SECTIONS: [&str; 2] = ["dependencies", "build-dependencies"];
-    let mut tables: Vec<&toml::value::Table> = SECTIONS
+/// Normal and build dependency tables, including target-specific forms. Also reads
+/// development dependencies for syntax leaves that must stay isolated across all targets.
+fn manifest_dependency_tables(parsed: &toml::Value, include_dev: bool) -> Vec<&toml::value::Table> {
+    let mut sections = vec!["dependencies", "build-dependencies"];
+    if include_dev {
+        sections.push("dev-dependencies");
+    }
+    let mut tables: Vec<&toml::value::Table> = sections
         .iter()
         .filter_map(|section| parsed.get(section).and_then(toml::Value::as_table))
         .collect();
     if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
         for target in targets.values() {
             tables.extend(
-                SECTIONS
+                sections
                     .iter()
                     .filter_map(|section| target.get(section).and_then(toml::Value::as_table)),
             );
@@ -7190,6 +7194,71 @@ mod tests {
             .map(|d| d.to_package.as_str())
             .collect();
         assert_eq!(deps, BTreeSet::from(["ferrohost-x", "fl-core"]));
+    }
+
+    #[test]
+    fn permission_syntax_leaves_reject_disallowed_manifest_and_model_edges() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
+                .unwrap();
+        let tmp = TempDir::new().unwrap();
+        for leaf in fl_core::install::PERMISSION_SYNTAX_PACKAGES {
+            let dir = tmp.path().join(leaf);
+            fs::create_dir(&dir).unwrap();
+            let manifest = dir.join("Cargo.toml");
+            let manifest_start = format!(
+                "[package]\nname = {leaf:?}\n\n[dependencies]\nshared = {{ package = \"ferrohost-contracts\", path = \"../contracts\" }}\n"
+            );
+            let permits_json = matches!(
+                *leaf,
+                "ferrohost-claude-settings-syntax" | "ferrohost-antigravity-permission-syntax"
+            );
+            let start = if permits_json {
+                format!("{manifest_start}serde_json = \"1\"\n")
+            } else {
+                manifest_start
+            };
+            fs::write(&manifest, &start).unwrap();
+        }
+        let forbidden = |model: &ArchitectureModel| {
+            scan_cargo_architecture_conformance(tmp.path(), model)
+                .unwrap()
+                .violations
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        assert!(forbidden(&model).is_empty());
+
+        let mut expected = BTreeSet::new();
+        for leaf in fl_core::install::PERMISSION_SYNTAX_PACKAGES {
+            let manifest = tmp.path().join(leaf).join("Cargo.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            fs::write(
+                &manifest,
+                format!(
+                    "{text}\n[dev-dependencies]\npolicy = {{ package = \"fl-core\", path = \"../core\" }}\n\n[target.'cfg(unix)'.build-dependencies]\nwire = {{ package = \"fl-wire\", path = \"../wire\" }}\n\n[target.'cfg(windows)'.dev-dependencies]\nruntime = {{ package = \"ferrohost-adapter-claude\", path = \"../claude\" }}\n"
+                ),
+            )
+            .unwrap();
+            let from = leaf.replace('-', "_");
+            model.edges.push(fl_core::ArchEdge {
+                from: from.clone(),
+                to: "fl_core".into(),
+                label: "invalid model edge".into(),
+            });
+            expected.insert(format!("component `{from}` must not depend on `fl_core`"));
+            for dependency in ["fl-core", "fl-wire", "ferrohost-adapter-claude"] {
+                expected.insert(format!(
+                    "package `{leaf}` must not depend on `{dependency}` (in `{leaf}/Cargo.toml`)"
+                ));
+            }
+        }
+        assert_eq!(forbidden(&model), expected);
     }
 
     #[test]

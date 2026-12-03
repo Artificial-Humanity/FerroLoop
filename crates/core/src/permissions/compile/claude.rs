@@ -9,7 +9,7 @@ use crate::permissions::plan::{
 use crate::permissions::policy::{
     Capability, Effect, PathClass, Pattern, Posture, Rule, SandboxChoice,
 };
-use serde_json::{Map, Value, json};
+use ferrohost_claude_settings_syntax::render_permissions_settings;
 
 /// The protected globs of a class, by vendor.
 fn protected_globs(vendor: Vendor, class: PathClass) -> &'static [&'static str] {
@@ -286,9 +286,9 @@ pub(super) fn compile_rules(
 }
 
 /// The `--permission-mode` value for a posture.
-pub(super) fn mode(posture: Posture, ask_value: &'static str) -> &'static str {
+fn mode(posture: Posture) -> &'static str {
     match posture {
-        Posture::Ask => ask_value,
+        Posture::Ask => "manual",
         Posture::AcceptEdits => "acceptEdits",
         Posture::Auto => "auto",
         Posture::Plan => "plan",
@@ -298,10 +298,7 @@ pub(super) fn mode(posture: Posture, ask_value: &'static str) -> &'static str {
 
 pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     let posture = cx.policy.posture;
-    let mut args = vec![
-        "--permission-mode".to_owned(),
-        mode(posture, "manual").to_owned(),
-    ];
+    let mut args = vec!["--permission-mode".to_owned(), mode(posture).to_owned()];
     let mut note = "launch-fixed here; switchable in the TUI only inside the launch-offered set";
     if posture == Posture::Bypass {
         // The offer cannot be granted mid-session; bypass itself is the permission mode.
@@ -352,16 +349,9 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     let mut e = Entries::default();
     compile_rules(cx, &mut e, false)?;
     e.sort_dedup();
-    let mut perms = Map::new();
-    for (k, v) in [("allow", &e.allow), ("ask", &e.ask), ("deny", &e.deny)] {
-        if !v.is_empty() {
-            perms.insert(k.to_owned(), Value::from(v.clone()));
-        }
-    }
-    if !perms.is_empty() {
-        let mut content = serde_json::to_string_pretty(&json!({ "permissions": perms }))
-            .map_err(|e| CompileRefusal::InternalInvariant(e.to_string()))?;
-        content.push('\n');
+    if let Some(content) = render_permissions_settings(&e.allow, &e.ask, &e.deny)
+        .map_err(CompileRefusal::InternalInvariant)?
+    {
         cx.files.push(NativeFile {
             target: ConfigTarget::ClaudeSettings,
             format: NativeFormat::Json,

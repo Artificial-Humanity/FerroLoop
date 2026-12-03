@@ -361,7 +361,12 @@ mod closure {
             BTreeSet::from([
                 crates.join("store"),
                 crates.join("core"),
-                ferrohost.join("contracts")
+                ferrohost.join("contracts"),
+                ferrohost.join("adapters/antigravity/permission-syntax"),
+                ferrohost.join("adapters/claude/settings-syntax"),
+                ferrohost.join("adapters/codex/permission-syntax"),
+                ferrohost.join("adapters/grok/permission-syntax"),
+                ferrohost.join("adapters/muse/permission-syntax"),
             ])
         );
         assert_eq!(

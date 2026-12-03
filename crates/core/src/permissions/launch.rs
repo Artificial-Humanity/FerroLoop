@@ -27,9 +27,9 @@ use super::plan::{
     ChangeClass, CompileRefusal, CompiledPlan, ConfigTarget, NativeFile, ReceiptSubject,
 };
 use super::policy::{AutoApproval, Capability, Effect, PermissionPolicy, Posture, SandboxChoice};
+use ferrohost_claude_settings_syntax::merge_inline_settings;
 use ferrohost_contracts::PermissionPreset;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
 /// What a launch asks the permission compiler for.
 ///
@@ -313,7 +313,8 @@ fn per_session(
     }
     if !settings.is_empty() {
         let contents: Vec<&str> = settings.iter().map(|f| f.content.as_str()).collect();
-        claude_settings(&mut plan.launch_args, &contents)?;
+        merge_inline_settings(&mut plan.launch_args, &contents)
+            .map_err(CompileRefusal::InternalInvariant)?;
     }
     Ok(plan)
 }
@@ -323,96 +324,9 @@ fn per_session(
 /// `args` has none: the merge a launch's compiled settings get. Objects merge by key, arrays
 /// gain the items they lack, and two different scalars under one key are refused (neither is
 /// dropped or overwritten). Every `--settings` already in `args` must be inline JSON; any other
-/// value is refused.
+/// value is refused. Flags already removed while processing `args` stay removed on refusal.
 pub fn merge_claude_settings(args: &mut Vec<String>, settings: &str) -> Result<(), CompileRefusal> {
-    claude_settings(args, &[settings])
-}
-
-/// Merges every Claude settings document (`contents`) and any `--settings` argument already in
-/// `args` into one `--settings <json>` argument, at the place of the existing one or at the end.
-fn claude_settings(args: &mut Vec<String>, contents: &[&str]) -> Result<(), CompileRefusal> {
-    let bad = |what: String| CompileRefusal::InternalInvariant(what);
-    let mut merged = Map::new();
-    let mut at: Option<usize> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let inline = if args[i] == "--settings" {
-            let Some(value) = args.get(i + 1).cloned() else {
-                return Err(bad("`--settings` without a value".to_owned()));
-            };
-            args.drain(i..i + 2);
-            Some(value)
-        } else if let Some(value) = args[i].strip_prefix("--settings=") {
-            let value = value.to_owned();
-            args.remove(i);
-            Some(value)
-        } else {
-            None
-        };
-        match inline {
-            Some(value) => {
-                let object = settings_object(&value).map_err(|e| {
-                    bad(format!(
-                        "an existing `--settings` argument is not inline JSON settings: {e}"
-                    ))
-                })?;
-                merge_object(&mut merged, object, "").map_err(bad)?;
-                at.get_or_insert(i);
-            }
-            None => i += 1,
-        }
-    }
-    for content in contents {
-        let object = settings_object(content).map_err(|e| {
-            bad(format!(
-                "the compiled Claude settings are not a JSON object: {e}"
-            ))
-        })?;
-        merge_object(&mut merged, object, "").map_err(bad)?;
-    }
-    let json = serde_json::to_string(&Value::Object(merged)).map_err(|e| bad(e.to_string()))?;
-    let at = at.unwrap_or(args.len());
-    args.splice(at..at, ["--settings".to_owned(), json]);
-    Ok(())
-}
-
-fn settings_object(text: &str) -> Result<Map<String, Value>, String> {
-    match serde_json::from_str::<Value>(text).map_err(|e| e.to_string())? {
-        Value::Object(object) => Ok(object),
-        _ => Err("not a JSON object".to_owned()),
-    }
-}
-
-/// Deep-merges `from` into `into`: objects merge by key, arrays gain the items they lack, and
-/// two different scalars under one key are an error (neither may be dropped).
-fn merge_object(
-    into: &mut Map<String, Value>,
-    from: Map<String, Value>,
-    path: &str,
-) -> Result<(), String> {
-    for (key, value) in from {
-        let here = if path.is_empty() {
-            key.clone()
-        } else {
-            format!("{path}.{key}")
-        };
-        match (into.get_mut(&key), value) {
-            (None, value) => {
-                into.insert(key, value);
-            }
-            (Some(Value::Object(a)), Value::Object(b)) => merge_object(a, b, &here)?,
-            (Some(Value::Array(a)), Value::Array(b)) => {
-                for item in b {
-                    if !a.contains(&item) {
-                        a.push(item);
-                    }
-                }
-            }
-            (Some(existing), value) if *existing == value => {}
-            (Some(_), _) => return Err(format!("two settings disagree on `{here}`")),
-        }
-    }
-    Ok(())
+    merge_inline_settings(args, &[settings]).map_err(CompileRefusal::InternalInvariant)
 }
 
 /// Refuses a `-c mcp_servers.<server>.…` override. Codex aborts at startup when such an

@@ -635,6 +635,26 @@ fn install_manifest_matches_the_code() {
         "the workspace scan did not find {}",
         fl_core::install::CONTRACTS_PACKAGE
     );
+    let syntax_problems =
+        fl_core::install::check_permission_syntax_isolation(&scan.package_deps, &model);
+    assert!(
+        syntax_problems.is_empty(),
+        "permission syntax leaves have forbidden dependencies:\n{}",
+        syntax_problems.join("\n")
+    );
+    for leaf in fl_core::install::PERMISSION_SYNTAX_PACKAGES {
+        for (from, to) in [
+            ("fl-core", *leaf),
+            (*leaf, fl_core::install::CONTRACTS_PACKAGE),
+        ] {
+            assert!(
+                scan.package_deps
+                    .iter()
+                    .any(|dep| dep.from_package == from && dep.to_package == to),
+                "missing package edge {from} -> {to}"
+            );
+        }
+    }
     let claude_terminal = fl_core::install::CLAUDE_TERMINAL_PACKAGE;
     for (from, to) in [
         ("fl-wire", claude_terminal),

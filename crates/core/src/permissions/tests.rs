@@ -2207,6 +2207,105 @@ fn fixture_grok_reuses_the_claude_rules() {
     assert!(pair(&g, "--sandbox", "strict"));
 }
 
+#[test]
+fn grok_native_arguments_and_receipts_keep_their_order_and_boundaries() {
+    let mut f = facts(Vendor::Grok);
+    f.sandbox_profile = Some("strict".into());
+    let p = pol(
+        Posture::Ask,
+        &[
+            r(Capability::NetworkWeb, Effect::Deny, None),
+            r(
+                Capability::FsReadExternal,
+                Effect::Allow,
+                ag("/opt/data/**"),
+            ),
+            r(
+                Capability::FsWriteExternal,
+                Effect::Allow,
+                ag("/opt/data/**"),
+            ),
+        ],
+    );
+    let g = compile(Vendor::Grok, &f, &p).unwrap();
+    assert_eq!(
+        g.launch_args,
+        [
+            "--permission-mode",
+            "default",
+            "--sandbox",
+            "strict",
+            "--deny",
+            "Edit(.git/**)",
+            "--deny",
+            "Edit(.grok/**)",
+            "--deny",
+            "Edit(.grok/config.toml)",
+            "--deny",
+            "Edit(.mcp.json)",
+            "--deny",
+            "WebFetch",
+            "--deny",
+            "WebSearch",
+            "--deny",
+            "Write(.git/**)",
+            "--deny",
+            "Write(.grok/**)",
+            "--deny",
+            "Write(.grok/config.toml)",
+            "--deny",
+            "Write(.mcp.json)",
+            "--allow",
+            "Edit(//opt/data/**)",
+            "--allow",
+            "Read(//opt/data/**)",
+            "--allow",
+            "Write(//opt/data/**)",
+            "--disable-web-search",
+            "--add-dir",
+            "/opt/data",
+        ],
+    );
+    let sandbox = line_for(&g, "sandbox vendor-default");
+    assert_eq!(sandbox.native, ["--sandbox", "strict"]);
+    assert_eq!(sandbox.class, ReceiptClass::Exact);
+    assert_eq!(sandbox.origin, Origin::Axis);
+    assert_eq!(
+        sandbox.note,
+        "the caller-verified profile; the sandbox is a separate axis from the rules",
+    );
+    let web = line_for(&g, "deny network_web (web search hard off)");
+    assert_eq!(web.native, ["--disable-web-search"]);
+    assert_eq!(web.class, ReceiptClass::Exact);
+    assert_eq!(web.effect, Some(Effect::Deny));
+    let root = g.receipts.last().unwrap();
+    assert_eq!(
+        root.requested,
+        "allow fs_read_external+fs_write_external root /opt/data"
+    );
+    assert_eq!(root.native, ["--add-dir", "/opt/data"]);
+    assert_eq!(root.class, ReceiptClass::Exact);
+    assert_eq!(root.effect, Some(Effect::Allow));
+    assert_eq!(
+        root.note,
+        "a launch root grants read and write together; emitted only where both are allowed",
+    );
+
+    let axes = compile_axes(
+        Vendor::Grok,
+        &f,
+        Posture::Bypass,
+        SandboxChoice::Off,
+        Vendor::Grok.default_auto_approval(),
+    )
+    .unwrap();
+    assert_eq!(axes.launch_args, ["--permission-mode", "bypassPermissions"]);
+    assert_eq!(axes.receipts.len(), 2);
+    let sandbox = line_for(&axes, "sandbox off");
+    assert!(sandbox.native.is_empty());
+    assert_eq!(sandbox.class, ReceiptClass::Unsupported);
+}
+
 trait TapSorted {
     fn tap_sorted(self) -> Self;
 }
@@ -4177,4 +4276,20 @@ fn compile_posture_compiles_axes_only_and_refuses_unenforceable_launch_postures(
             .requested
             .contains("ask-human")
     );
+}
+
+#[test]
+fn codex_vendor_review_cannot_reopen_a_sandbox_tightened_by_rules() {
+    let mut policy = pol(
+        Posture::Auto,
+        &[r(Capability::FsWriteWorkspace, Effect::Deny, None)],
+    );
+    policy.auto_approval = Some(AutoApproval::VendorReviewer);
+    let plan = ok(Vendor::Codex, &policy);
+
+    assert_eq!(plan.launch_args, ["-a", "on-request", "-s", "read-only"]);
+    let posture = line_for(&plan, "posture");
+    assert_eq!(posture.class, ReceiptClass::StricterDowngrade);
+    assert_eq!(posture.native, ["-a", "on-request"]);
+    assert!(posture.note.contains("to preserve -s read-only"));
 }

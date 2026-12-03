@@ -109,6 +109,9 @@ pub enum ArchViolation {
         to_component: String,
         evidence: String,
     },
+    ForbiddenDependency {
+        evidence: String,
+    },
     UnmappedPackage {
         package: String,
         manifest_path: String,
@@ -129,6 +132,7 @@ impl fmt::Display for ArchViolation {
                 f,
                 "undeclared dependency `{from_component} -> {to_component}` ({evidence})"
             ),
+            Self::ForbiddenDependency { evidence } => write!(f, "forbidden dependency: {evidence}"),
             Self::UnmappedPackage {
                 package,
                 manifest_path,
@@ -350,6 +354,11 @@ pub fn check_architecture_conformance(
     let matchers = compile_component_matchers(model)?;
 
     let mut violations = Vec::new();
+    violations.extend(
+        crate::install::check_permission_syntax_isolation(package_deps, model)
+            .into_iter()
+            .map(|evidence| ArchViolation::ForbiddenDependency { evidence }),
+    );
     let mut unmapped_packages_seen = BTreeSet::new();
     let mut distinct_packages = BTreeSet::new();
 
