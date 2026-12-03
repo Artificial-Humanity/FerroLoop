@@ -9,6 +9,7 @@ license.workspace = true
 ferrohost-antigravity-model-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/model-evidence" }
 ferrohost-antigravity-connect-rpc = { path = "../../submodules/FerroHost/adapters/antigravity/connect-rpc" }
 ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/route-evidence" }
+ferrohost-claude-model-evidence = { path = "../../submodules/FerroHost/adapters/claude/model-evidence" }
 ferrohost-claude-quota-evidence = { path = "../../submodules/FerroHost/adapters/claude/quota-evidence" }
 ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
 ferrohost-claude-transcript-evidence = { path = "../../submodules/FerroHost/adapters/claude/transcript-evidence" }

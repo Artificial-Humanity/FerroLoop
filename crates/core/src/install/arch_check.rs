@@ -31,6 +31,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT,
     "ferrohost_antigravity_permission_syntax",
     ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT,
+    CLAUDE_MODEL_EVIDENCE_COMPONENT,
     CLAUDE_QUOTA_EVIDENCE_COMPONENT,
     CLAUDE_ROUTE_EVIDENCE_COMPONENT,
     CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT,
@@ -132,6 +133,11 @@ pub const ROUTE_EVIDENCE_PACKAGES: &[&str] = &[
     "ferrohost-muse-route-evidence",
 ];
 
+const CLAUDE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_claude_model_evidence";
+
+/// Workspace Cargo package name of the Claude model and effort evidence leaf.
+pub const CLAUDE_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-claude-model-evidence";
+
 const CLAUDE_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_claude_quota_evidence";
 
 /// Workspace Cargo package name of the Claude account quota request leaf.
@@ -173,6 +179,7 @@ pub const MUSE_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-muse-transcript-ev
 
 /// Native evidence leaves with Hub as their only permitted consumer.
 pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
+    CLAUDE_MODEL_EVIDENCE_PACKAGE,
     CLAUDE_QUOTA_EVIDENCE_PACKAGE,
     CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
     CODEX_USAGE_EVIDENCE_PACKAGE,
@@ -303,6 +310,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
             ANTIGRAVITY_CONNECT_RPC_PACKAGE
             | ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+            | CLAUDE_MODEL_EVIDENCE_PACKAGE
             | CLAUDE_ROUTE_EVIDENCE_PACKAGE
             | CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
             | CODEX_MODEL_EVIDENCE_PACKAGE
@@ -334,7 +342,8 @@ pub(crate) fn check_config_and_evidence_isolation(
         let package = component.package.as_deref().map(str::trim);
         let permitted_incoming: Option<&[&str]> = if matches!(
             component.id.as_str(),
-            CLAUDE_QUOTA_EVIDENCE_COMPONENT
+            CLAUDE_MODEL_EVIDENCE_COMPONENT
+                | CLAUDE_QUOTA_EVIDENCE_COMPONENT
                 | CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT
                 | CODEX_USAGE_EVIDENCE_COMPONENT
                 | GROK_MODEL_EVIDENCE_COMPONENT

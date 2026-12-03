@@ -225,6 +225,14 @@ package = "ferrohost-claude-mcp-target"
 paths = ["submodules/FerroHost/adapters/claude/mcp-target/**"]
 
 [[components]]
+id = "ferrohost_claude_model_evidence"
+title = "Claude Model Evidence"
+kind = "crate"
+description = "Decodes native Claude model and effort evidence from transcripts and settings"
+package = "ferrohost-claude-model-evidence"
+paths = ["submodules/FerroHost/adapters/claude/model-evidence/**"]
+
+[[components]]
 id = "ferrohost_claude_quota_evidence"
 title = "Claude Quota Evidence"
 kind = "crate"
@@ -879,6 +887,11 @@ label = "decodes native Antigravity model observations"
 from = "fl_hub"
 to = "ferrohost_antigravity_route_evidence"
 label = "uses native Antigravity transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_claude_model_evidence"
+label = "uses native Claude transcript and settings model and effort evidence"
 
 [[edges]]
 from = "fl_hub"

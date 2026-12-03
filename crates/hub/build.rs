@@ -32,6 +32,7 @@ fn main() {
         "../../submodules/FerroHost/adapters/antigravity/connect-rpc",
         "../../submodules/FerroHost/adapters/antigravity/model-evidence",
         "../../submodules/FerroHost/adapters/antigravity/route-evidence",
+        "../../submodules/FerroHost/adapters/claude/model-evidence",
         "../../submodules/FerroHost/adapters/claude/quota-evidence",
         "../../submodules/FerroHost/adapters/claude/route-evidence",
         "../../submodules/FerroHost/adapters/claude/transcript-evidence",

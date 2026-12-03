@@ -41,6 +41,10 @@ use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
 use ferrohost_antigravity_model_evidence as agy_model;
+use ferrohost_claude_model_evidence::{
+    ModelSettings, latest_transcript_signal as latest_claude_transcript_signal,
+    settings_path as claude_settings_path,
+};
 use ferrohost_codex_model_evidence::{
     context_window_for_model as codex_context_window_for_model,
     listed_model_slugs as codex_listed_models, rollout_settings as codex_rollout_settings,
@@ -1695,205 +1699,10 @@ fn str_tail(text: &str, max_bytes: u64) -> &str {
     &text[start..]
 }
 
-/// Canonical Claude model id for a `/model` display name (`Opus 5.5`), a `settings.json`
-/// shorthand (`opus`) or a dated id (`claude-sonnet-5-5-20261001`), compared case-insensitively.
-/// A bare family name means that family's current model. Any other id passes through unchanged.
-fn normalize_claude_model(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    for id in [
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-haiku-5-5",
-        "claude-haiku-4-5",
-    ] {
-        if lower == id
-            || lower
-                .strip_prefix(id)
-                .is_some_and(|rest| rest.starts_with('-'))
-        {
-            return id.to_string();
-        }
-    }
-    let mut words = lower.split_whitespace();
-    let (Some(family), version) = (words.next(), words.next()) else {
-        return trimmed.to_string();
-    };
-    let current = match family {
-        "opus" | "sonnet" => "5-5",
-        "haiku" => "4-5",
-        _ => return trimmed.to_string(),
-    };
-    let version = match version {
-        None => current.to_string(),
-        Some(v) => match v.split_once('.') {
-            Some((major, minor))
-                if !major.is_empty()
-                    && !minor.is_empty()
-                    && major
-                        .bytes()
-                        .chain(minor.bytes())
-                        .all(|b| b.is_ascii_digit()) =>
-            {
-                format!("{major}-{minor}")
-            }
-            _ => return trimmed.to_string(),
-        },
-    };
-    format!("claude-{family}-{version}")
-}
-
-/// Longest accepted per-session Claude model id.
-const MODEL_ID_MAX_CHARS: usize = 128;
-/// Longest accepted per-session Claude reasoning effort.
-const CLAUDE_EFFORT_MAX_CHARS: usize = 32;
-
-/// A trimmed, non-empty, single-line string of at most `max_chars` characters with no
-/// control characters. Anything else is `None`.
-fn plain_bounded_str(value: Option<&Value>, max_chars: usize) -> Option<String> {
-    non_empty_str(value)
-        .filter(|s| s.chars().count() <= max_chars && !s.chars().any(char::is_control))
-}
-
-/// The model and effort a `/model` command left in a transcript line:
-/// ``<local-command-stdout>Set model to `Opus 5.5` ... with `high` effort</local-command-stdout>``.
-/// Only a genuine user turn whose whole text is that local-command output counts, so a prompt
-/// that merely quotes the sentence, or an API-request blob that embeds one, is not a model change.
-fn claude_local_command_stdout(val: &Value) -> Option<String> {
-    if val.get("type").and_then(Value::as_str) != Some("user") {
-        return None;
-    }
-    let content = val.pointer("/message/content")?;
-    let text = match content {
-        Value::String(s) => s.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|b| {
-                (b.get("type").and_then(Value::as_str) == Some("text"))
-                    .then(|| b.get("text").and_then(Value::as_str))
-                    .flatten()
-            })
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => return None,
-    };
-    text.trim()
-        .strip_prefix("<local-command-stdout>")?
-        .strip_suffix("</local-command-stdout>")
-        .map(str::to_string)
-}
-
-/// The level an `/effort` command left in a transcript line:
-/// `<local-command-stdout>Set effort level to medium (saved ...): ...</local-command-stdout>`.
-fn claude_effort_command(val: &Value) -> Option<String> {
-    let inner = claude_local_command_stdout(val)?;
-    let rest = inner.trim().strip_prefix("Set effort level to ")?;
-    let token = rest
-        .split_whitespace()
-        .next()?
-        .trim_matches(|c: char| c == '`' || c.is_ascii_punctuation());
-    plain_bounded_str(
-        Some(&Value::String(token.to_string())),
-        CLAUDE_EFFORT_MAX_CHARS,
-    )
-}
-
-fn claude_model_command(val: &Value) -> Option<(String, Option<String>)> {
-    let inner = claude_local_command_stdout(val)?;
-    let rest = inner.trim().strip_prefix("Set model to `")?;
-    let (name, after) = rest.split_once('`')?;
-    let name = plain_bounded_str(Some(&Value::String(name.to_string())), MODEL_ID_MAX_CHARS)?;
-    let effort = after
-        .split_once("with `")
-        .and_then(|(_, tail)| tail.split_once("` effort"))
-        .and_then(|(level, _)| {
-            plain_bounded_str(
-                Some(&Value::String(level.to_string())),
-                CLAUDE_EFFORT_MAX_CHARS,
-            )
-        });
-    Some((normalize_claude_model(&name), effort))
-}
-
-/// The newest model signal in Claude transcript JSONL: a `/model` command's `Set model to`
-/// output or an assistant turn's `message.model` (or top-level `model`), whichever is last in the
-/// file. The effort is the newest `/model` command's, when that command names the same model.
-/// Claude Code's `<synthetic>` placeholder is not a model name and is skipped.
-fn latest_claude_transcript_signal(jsonl: &str) -> Option<(String, Option<String>)> {
-    let mut winner: Option<String> = None;
-    // The newest `/effort` command seen so far (the scan runs newest to oldest).
-    let mut effort_cmd: Option<String> = None;
-    // The winning assistant turn's own `effort` / `perTurnEffort` (a session launched with
-    // `--effort` writes no `/effort` command), and the `/effort` command newer than that turn.
-    let mut turn_effort: Option<String> = None;
-    let mut newer_cmd: Option<String> = None;
-    for line in jsonl.lines().rev() {
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if effort_cmd.is_none() {
-            effort_cmd = claude_effort_command(&val);
-        }
-        if let Some((model, effort)) = claude_model_command(&val) {
-            // The turn's effort beats any command older than the turn; a newer command beats it.
-            let in_use = newer_cmd.clone().or(turn_effort.clone());
-            return match &winner {
-                // An assistant turn after the command names the model in use now.
-                Some(w) if *w != model => Some((w.clone(), in_use.or(effort_cmd))),
-                Some(_) => Some((model, in_use.or(effort_cmd).or(effort))),
-                None => Some((model, effort_cmd.or(effort))),
-            };
-        }
-        if winner.is_none()
-            && let Some(model) =
-                plain_bounded_str(val.pointer("/message/model"), MODEL_ID_MAX_CHARS)
-                    .or_else(|| plain_bounded_str(val.get("model"), MODEL_ID_MAX_CHARS))
-                    .filter(|model| !model.starts_with('<'))
-        {
-            winner = Some(normalize_claude_model(&model));
-            turn_effort = plain_bounded_str(val.get("effort"), CLAUDE_EFFORT_MAX_CHARS)
-                .or_else(|| plain_bounded_str(val.get("perTurnEffort"), CLAUDE_EFFORT_MAX_CHARS));
-            newer_cmd = effort_cmd.clone();
-        }
-    }
-    winner.map(|model| (model, newer_cmd.or(turn_effort).or(effort_cmd)))
-}
-
 /// Latest model named in Claude transcript JSONL (see [`latest_claude_transcript_signal`]).
 #[cfg(test)]
 fn latest_claude_transcript_model(jsonl: &str) -> Option<String> {
     latest_claude_transcript_signal(jsonl).map(|(model, _)| model)
-}
-
-/// `~/.claude/settings.json` `model`: `(normalized, as written)`.
-fn claude_settings_model(settings: &Value) -> (Option<String>, Option<String>) {
-    let raw = plain_bounded_str(settings.get("model"), MODEL_ID_MAX_CHARS);
-    let model = raw.as_deref().map(normalize_claude_model);
-    (model, raw)
-}
-
-/// The `settings.json` effort for `model`: the global `effortLevel`, else
-/// `modelSettings.<model>.effortLevel`. The per-model entry is looked up by the canonical id,
-/// and by `settings_raw` (the spelling `settings.json` uses for its own model) only when
-/// `model` is that settings model.
-fn claude_settings_effort(
-    settings: &Value,
-    model: &str,
-    settings_model: Option<&str>,
-    settings_raw: Option<&str>,
-) -> Option<String> {
-    let raw = settings_raw.filter(|_| settings_model == Some(model));
-    plain_bounded_str(settings.get("effortLevel"), CLAUDE_EFFORT_MAX_CHARS).or_else(|| {
-        [Some(model), raw].into_iter().flatten().find_map(|key| {
-            plain_bounded_str(
-                settings
-                    .get("modelSettings")
-                    .and_then(|m| m.get(key))
-                    .and_then(|m| m.get("effortLevel")),
-                CLAUDE_EFFORT_MAX_CHARS,
-            )
-        })
-    })
 }
 
 fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
@@ -1914,16 +1723,11 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
     let from_transcript = transcript
         .and_then(|p| read_file_tail(p, CLAUDE_TRANSCRIPT_TAIL_BYTES))
         .and_then(|tail| latest_claude_transcript_signal(&tail));
-    let settings_path = home.map(|h| h.join(".claude").join("settings.json"));
+    let settings_path = home.map(claude_settings_path);
     let settings = settings_path.as_deref().and_then(read_json_file);
-    let (settings_model, settings_raw) = settings
-        .as_ref()
-        .map_or((None, None), claude_settings_model);
-    let settings_effort = |model: &str| {
-        settings.as_ref().and_then(|v| {
-            claude_settings_effort(v, model, settings_model.as_deref(), settings_raw.as_deref())
-        })
-    };
+    let settings = settings.as_ref().map(ModelSettings::decode);
+    let settings_model = settings.as_ref().and_then(ModelSettings::model);
+    let settings_effort = |model: &str| settings.as_ref().and_then(|v| v.effort_for(model));
     let settings_newer = match (
         settings_path.as_deref().and_then(file_mtime),
         transcript.and_then(file_mtime),
@@ -1933,7 +1737,7 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
     };
     let (model, thinking_level, model_is_default) = match from_transcript {
         Some((signal, effort)) if settings_newer && settings_model.is_some() => {
-            let model = settings_model.clone().unwrap_or_default();
+            let model = settings_model.unwrap_or_default().to_owned();
             // The transcript's command effort still holds when settings.json names that model.
             let effort = settings_effort(&model).or(effort.filter(|_| signal == model));
             // It shows, but it is the global default and says nothing about this session
@@ -1945,11 +1749,11 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
             (Some(model), effort, false)
         }
         None => {
-            let effort = settings_model.as_deref().and_then(settings_effort);
+            let effort = settings_model.and_then(settings_effort);
             // No transcript signal: settings.json is the global default, not what this
             // session runs, whether or not it is newer than the transcript.
             let is_default = settings_model.is_some();
-            (settings_model, effort, is_default)
+            (settings_model.map(str::to_owned), effort, is_default)
         }
     };
     SessionModelInfo {
@@ -7283,6 +7087,14 @@ mod tests {
     }
 
     #[test]
+    fn claude_model_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::CLAUDE_MODEL_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
     fn claude_quota_evidence_is_dependency_free_and_hub_only() {
         assert_hub_only_evidence_leaf(fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE, &[]);
     }
@@ -9825,8 +9637,8 @@ inherited.workspace = true
             serde_json::json!({"type":"assistant","message":{"role":"assistant","model":model}})
                 .to_string()
         };
-        let oversized = "m".repeat(MODEL_ID_MAX_CHARS + 1);
-        let at_limit = "m".repeat(MODEL_ID_MAX_CHARS);
+        let oversized = "m".repeat(129);
+        let at_limit = "m".repeat(128);
         // The newest valid name wins; an oversized or control-character one is skipped.
         let transcript = [
             line("claude-opus-5-5"),
@@ -10054,7 +9866,7 @@ inherited.workspace = true
         // An unquoted or oversized name is not a model either.
         let bad = model_command_line(Value::String(format!(
             "<local-command-stdout>Set model to `{}`</local-command-stdout>",
-            "m".repeat(MODEL_ID_MAX_CHARS + 1)
+            "m".repeat(129)
         )));
         assert_eq!(latest_claude_transcript_signal(&bad), None);
     }
@@ -10066,10 +9878,6 @@ inherited.workspace = true
              sessions): balanced</local-command-stdout>"
                 .to_string(),
         ));
-        assert_eq!(
-            claude_effort_command(&serde_json::from_str(&effort).unwrap()),
-            Some("medium".to_string())
-        );
         let transcript = [
             model_command_line(Value::String(
                 "<local-command-stdout>Set model to `Opus 5.5` with `high` effort\
@@ -10143,11 +9951,12 @@ inherited.workspace = true
     #[test]
     fn claude_effort_command_trims_punctuation_and_rejects_bad_tokens() {
         let parse = |level: &str| {
-            claude_effort_command(&serde_json::from_str(&effort_line(level)).unwrap())
+            let transcript = [model_cmd_line("Opus 5.5", None), effort_line(level)].join("\n");
+            latest_claude_transcript_signal(&transcript).and_then(|(_, effort)| effort)
         };
         assert_eq!(parse("high, saved"), Some("high".to_string()));
         assert_eq!(parse("`high`."), Some("high".to_string()));
-        assert_eq!(parse(&"x".repeat(CLAUDE_EFFORT_MAX_CHARS + 1)), None);
+        assert_eq!(parse(&"x".repeat(33)), None);
         assert_eq!(parse("hi\u{1}gh"), None);
         assert_eq!(parse(","), None);
     }
@@ -10176,7 +9985,12 @@ inherited.workspace = true
             ("opus-custom", "opus-custom"),
             ("Opus banana", "Opus banana"),
         ] {
-            assert_eq!(normalize_claude_model(raw), want, "{raw}");
+            let settings = serde_json::json!({"model": raw});
+            assert_eq!(
+                ModelSettings::decode(&settings).model(),
+                Some(want),
+                "{raw}"
+            );
         }
     }
 
@@ -10392,7 +10206,7 @@ inherited.workspace = true
         );
 
         // A newer settings.json whose model is unusable never erases the transcript's.
-        let oversized = "m".repeat(MODEL_ID_MAX_CHARS + 1);
+        let oversized = "m".repeat(129);
         for bad in [oversized.as_str(), "bad\u{7}model"] {
             fs::write(&settings, serde_json::json!({ "model": bad }).to_string()).unwrap();
             set_mtime_secs(&settings, 3_000);
