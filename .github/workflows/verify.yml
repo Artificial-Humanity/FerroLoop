@@ -80,6 +80,21 @@ jobs:
           cargo --version
           git --version
 
+      - name: Check resolved native adapter registry dependents
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          expected=$(printf '%s\n' ferrohost-adapter-registry fl-cli fl-vendor-adapters)
+          actual=$(cargo tree --locked --workspace --all-features --target all \
+            --edges normal,build,dev --invert ferrohost-adapter-registry --prefix none --format '{p}' \
+            | awk 'NF { print $1 }' | LC_ALL=C sort -u)
+          if [[ "$actual" != "$expected" ]]; then
+            echo '::error::Unexpected native adapter registry dependents. Keep registry composition in fl-cli and fl-vendor-adapters.'
+            printf 'Expected packages:\n%s\nResolved packages:\n%s\n' "$expected" "$actual"
+            exit 1
+          fi
+
       # Formatting first: it is the cheapest to fail and the least ambiguous.
       # `cargo fmt` is deliberately not in AGENTS.md's trio, but the tree is
       # kept rustfmt-clean, so a drift here is worth seeing before a 2-minute
