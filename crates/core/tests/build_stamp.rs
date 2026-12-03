@@ -367,6 +367,7 @@ mod closure {
                 ferrohost.join("adapters/codex/mcp-target"),
                 ferrohost.join("adapters/grok/mcp-target"),
                 ferrohost.join("adapters/muse/mcp-target"),
+                ferrohost.join("adapters/mcp-rendering"),
                 ferrohost.join("adapters/antigravity/permission-syntax"),
                 ferrohost.join("adapters/claude/settings-syntax"),
                 ferrohost.join("adapters/claude/terminal"),

@@ -23,6 +23,7 @@ fn main() {
         "../../submodules/FerroHost/adapters/codex/mcp-target",
         "../../submodules/FerroHost/adapters/grok/mcp-target",
         "../../submodules/FerroHost/adapters/muse/mcp-target",
+        "../../submodules/FerroHost/adapters/mcp-rendering",
         "../../submodules/FerroHost/contracts",
         "../core",
     ]);
