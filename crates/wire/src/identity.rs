@@ -6601,6 +6601,7 @@ mod tests {
         assert_eq!(serde_json::to_value(recovery).unwrap(), expected);
         assert!(RouteTable::load_for_write(Some(&path)).is_err());
 
+        flat["ada"]["pid"] = serde_json::json!(pid);
         flat["ada"]["socket_path"] = Value::Null;
         fs::write(&path, flat.to_string()).unwrap();
         let recovery = RouteTable::load(Some(&path));
