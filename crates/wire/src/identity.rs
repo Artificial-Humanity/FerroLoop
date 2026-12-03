@@ -1855,37 +1855,17 @@ fn note_agy_proc_env_with_pid(
     shared_ls_addr: &mut Option<String>,
     shared_exe: &mut Option<PathBuf>,
 ) {
-    let mut proc_csrf: Option<&str> = None;
-    let mut proc_ls_addr: Option<&str> = None;
-    let mut proc_exe: Option<&str> = None;
-    for kv in env_bytes.split(|&b| b == 0) {
-        let Ok(kv_str) = std::str::from_utf8(kv) else {
-            continue;
-        };
-        if proc_csrf.is_none()
-            && let Some(val) = kv_str.strip_prefix("ANTIGRAVITY_CSRF_TOKEN=")
-            && !val.trim().is_empty()
-        {
-            proc_csrf = Some(val);
-        } else if proc_ls_addr.is_none()
-            && let Some(val) = kv_str.strip_prefix("ANTIGRAVITY_LS_ADDRESS=")
-            && !val.trim().is_empty()
-            && agy_ls_address_listening(val)
-        {
-            proc_ls_addr = Some(val);
-        } else if proc_exe.is_none()
-            && let Some(val) = kv_str.strip_prefix("ANTIGRAVITY_AGENTAPI_EXE=")
-            && agy_exe_is_usable(Path::new(val))
-        {
-            proc_exe = Some(val);
-        }
-    }
+    let evidence = antigravity_route::process_route_evidence(
+        env_bytes,
+        agy_ls_address_listening,
+        agy_exe_is_usable,
+    );
     if shared_exe.is_none()
-        && let Some(exe) = proc_exe
+        && let Some(exe) = evidence.agentapi_exe
     {
-        *shared_exe = Some(PathBuf::from(exe));
+        *shared_exe = Some(exe.to_owned());
     }
-    if let Some(addr) = proc_ls_addr {
+    if let Some(addr) = evidence.ls_address {
         if let Some(existing_addr) = shared_ls_addr.as_deref() {
             if agy_ls_port(existing_addr).is_some()
                 && agy_ls_port(existing_addr) == agy_ls_port(addr)
@@ -1894,7 +1874,7 @@ fn note_agy_proc_env_with_pid(
                     *shared_ls_pid = proc_pid;
                 }
                 if shared_csrf.is_none()
-                    && let Some(csrf) = proc_csrf
+                    && let Some(csrf) = evidence.csrf_token
                 {
                     *shared_csrf = Some(csrf.to_string());
                 }
@@ -1903,7 +1883,7 @@ fn note_agy_proc_env_with_pid(
             *shared_ls_addr = Some(addr.to_string());
             *shared_ls_pid = proc_pid;
             if shared_csrf.is_none()
-                && let Some(csrf) = proc_csrf
+                && let Some(csrf) = evidence.csrf_token
             {
                 *shared_csrf = Some(csrf.to_string());
             }
@@ -3432,7 +3412,7 @@ impl RouteTable {
         // Host `ANTIGRAVITY_AGENTAPI_EXE` is consulted only for live `/proc` discovery so a
         // temp-home unit test does not pick up the machine's binary.
         let env_exe = if check_proc {
-            std::env::var_os("ANTIGRAVITY_AGENTAPI_EXE").map(PathBuf::from)
+            std::env::var_os(antigravity_route::AGENTAPI_EXE_ENV).map(PathBuf::from)
         } else {
             None
         };

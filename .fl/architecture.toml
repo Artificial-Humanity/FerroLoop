@@ -191,9 +191,9 @@ paths = ["submodules/FerroHost/adapters/antigravity/permission-syntax/**"]
 
 [[components]]
 id = "ferrohost_antigravity_route_evidence"
-title = "Antigravity Hosted Route Evidence"
+title = "Antigravity Route Evidence"
 kind = "crate"
-description = "Lexical persona hints and transcript paths for hosted fallback and Usage discovery"
+description = "Native process route evidence, transcript paths, and hosted persona hints"
 package = "ferrohost-antigravity-route-evidence"
 paths = ["submodules/FerroHost/adapters/antigravity/route-evidence/**"]
 
@@ -1021,7 +1021,7 @@ label = "uses native Antigravity model ID normalization"
 [[edges]]
 from = "fl_wire"
 to = "ferrohost_antigravity_route_evidence"
-label = "reads native Antigravity hosted fallback route evidence"
+label = "parses native Antigravity process environments and reads hosted fallback route evidence"
 
 [[edges]]
 from = "fl_wire"
