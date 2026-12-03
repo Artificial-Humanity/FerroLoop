@@ -9,15 +9,16 @@ use crate::permissions::plan::{
 use crate::permissions::policy::{
     Capability, Effect, PathClass, Pattern, Posture, Rule, SandboxChoice,
 };
-use ferrohost_claude_settings_syntax::render_permissions_settings;
+use ferrohost_claude_settings_syntax::{self as claude_syntax, PermissionMode};
+use ferrohost_grok_permission_syntax as grok_syntax;
 
 /// The protected globs of a class, by vendor.
 fn protected_globs(vendor: Vendor, class: PathClass) -> &'static [&'static str] {
     match (vendor, class) {
-        (Vendor::Grok, PathClass::Settings) => &[".grok/config.toml"],
-        (Vendor::Grok, PathClass::ToolConfig) => &[".grok/**", ".mcp.json"],
-        (_, PathClass::Settings) => &[".claude/settings.json", ".claude/settings.local.json"],
-        (_, PathClass::ToolConfig) => &[".claude/**", ".mcp.json"],
+        (Vendor::Grok, PathClass::Settings) => grok_syntax::PROTECTED_SETTINGS_GLOBS,
+        (Vendor::Grok, PathClass::ToolConfig) => grok_syntax::PROTECTED_TOOL_CONFIG_GLOBS,
+        (_, PathClass::Settings) => claude_syntax::PROTECTED_SETTINGS_GLOBS,
+        (_, PathClass::ToolConfig) => claude_syntax::PROTECTED_TOOL_CONFIG_GLOBS,
         (_, PathClass::Git) => &[".git/**"],
     }
 }
@@ -31,15 +32,12 @@ fn anchored(p: &Option<Pattern>) -> String {
     }
 }
 
-/// The file-write tool rules for one path. Claude matches only `Edit(path)` in its file
-/// permission checks, and an `Edit` rule covers every file-editing tool; it ignores a
-/// `Write(path)` rule and warns at launch (#691). Grok keeps both forms: no evidence shows
-/// that it folds `Write` into `Edit`.
+/// Choose the native file-write syntax after the compiler has selected a path.
 fn write_rules(vendor: Vendor, path: &str) -> Vec<String> {
     if vendor == Vendor::Claude {
-        vec![format!("Edit({path})")]
+        Vec::from(claude_syntax::write_rules(path))
     } else {
-        vec![format!("Edit({path})"), format!("Write({path})")]
+        Vec::from(grok_syntax::write_rules(path))
     }
 }
 
@@ -285,26 +283,21 @@ pub(super) fn compile_rules(
     Ok(())
 }
 
-/// The `--permission-mode` value for a posture.
-fn mode(posture: Posture) -> &'static str {
-    match posture {
-        Posture::Ask => "manual",
-        Posture::AcceptEdits => "acceptEdits",
-        Posture::Auto => "auto",
-        Posture::Plan => "plan",
-        Posture::Bypass => "bypassPermissions",
-    }
-}
-
 pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     let posture = cx.policy.posture;
-    let mut args = vec!["--permission-mode".to_owned(), mode(posture).to_owned()];
-    let mut note = "launch-fixed here; switchable in the TUI only inside the launch-offered set";
-    if posture == Posture::Bypass {
-        // The offer cannot be granted mid-session; bypass itself is the permission mode.
-        args.push("--allow-dangerously-skip-permissions".to_owned());
-        note = "bypass maps to bypassPermissions and needs the launch offer";
-    }
+    let mode = match posture {
+        Posture::Ask => PermissionMode::Manual,
+        Posture::AcceptEdits => PermissionMode::AcceptEdits,
+        Posture::Auto => PermissionMode::Auto,
+        Posture::Plan => PermissionMode::Plan,
+        Posture::Bypass => PermissionMode::BypassPermissions,
+    };
+    let args = mode.args();
+    let note = if posture == Posture::Bypass {
+        "bypass maps to bypassPermissions and needs the launch offer"
+    } else {
+        "launch-fixed here; switchable in the TUI only inside the launch-offered set"
+    };
     cx.args.extend(args.iter().cloned());
     let posture_requested = if posture == Posture::Auto {
         format!("posture Auto (auto_approval={})", cx.auto_approval.as_str())
@@ -349,7 +342,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     let mut e = Entries::default();
     compile_rules(cx, &mut e, false)?;
     e.sort_dedup();
-    if let Some(content) = render_permissions_settings(&e.allow, &e.ask, &e.deny)
+    if let Some(content) = claude_syntax::render_permissions_settings(&e.allow, &e.ask, &e.deny)
         .map_err(CompileRefusal::InternalInvariant)?
     {
         cx.files.push(NativeFile {

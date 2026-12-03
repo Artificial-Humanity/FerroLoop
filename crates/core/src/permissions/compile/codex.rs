@@ -13,7 +13,7 @@ use crate::permissions::policy::{
     AutoApproval, Capability, Effect, Pattern, Posture, Rule, SandboxChoice,
 };
 use ferrohost_codex_permission_syntax::{
-    ApprovalPolicy, ApprovalReviewer, LaunchAxes, SandboxMode, WorkspaceWrite,
+    ApprovalPolicy, ApprovalReviewer, ENABLE_SEARCH_ARG, LaunchAxes, SandboxMode, WorkspaceWrite,
     render_execpolicy_prefix_rule, render_execpolicy_rules, render_project_config,
 };
 use std::collections::BTreeSet;
@@ -518,7 +518,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                             lines(cx, Effect::Allow,
                                 (vec!["network_access=true".to_owned()], ReceiptClass::Exact, net_note),
                                 (vec![], ReceiptClass::Exact, "all hosts allowed; no host rules"),
-                                (vec!["--search".to_owned()], ReceiptClass::Exact, "search tool enabled"));
+                                (vec![ENABLE_SEARCH_ARG.to_owned()], ReceiptClass::Exact, "search tool enabled"));
                         }
                         Effect::Allow if r.pattern.is_none() && mode == SandboxMode::DangerFullAccess => {
                             lines(cx, Effect::Allow,
@@ -687,7 +687,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
         ]);
     }
     if search == Some("live") {
-        cx.args.push("--search".to_owned());
+        cx.args.push(ENABLE_SEARCH_ARG.to_owned());
     }
     if cx.axes_only {
         return Ok(());

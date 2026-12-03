@@ -10,7 +10,9 @@ use super::{Cx, safe_token, surface_of};
 use crate::permissions::facts::{ProvenFact, Surface};
 use crate::permissions::plan::{CompileRefusal, Origin, ReceiptClass, ReceiptSubject};
 use crate::permissions::policy::{Capability, Effect, Pattern, Posture, Rule};
-use ferrohost_antigravity_permission_syntax::{command_entry, settings_args};
+use ferrohost_antigravity_permission_syntax::{
+    ACCEPT_EDITS_ARGS, AUTO_ARGS, BYPASS_ARGS, PLAN_ARGS, command_entry, settings_args,
+};
 
 /// `*` is the only wildcard. Iterative two-pointer matching: at most `pattern.len() *
 /// s.len()` steps, with no backtracking blow-up.
@@ -88,7 +90,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     let posture = cx.policy.posture;
     let bypass = posture == Posture::Bypass;
 
-    let (args, note, posture_class): (Vec<String>, &str, ReceiptClass) = match posture {
+    let (args, note, posture_class): (&[&str], &str, ReceiptClass) = match posture {
         Posture::Ask if cx.axes_only => {
             return Err(CompileRefusal::PostureNotEnforceable {
                 vendor,
@@ -97,31 +99,16 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
             });
         }
         Posture::Ask => (
-            vec![],
+            &[],
             "no flag: no explicit ask mode exists, so the vendor's default mode governs and is not pinned by this plan",
             ReceiptClass::Unsupported,
         ),
-        Posture::AcceptEdits => (
-            vec!["--mode".into(), "accept-edits".into()],
-            "launch flag",
-            ReceiptClass::Exact,
-        ),
-        Posture::Auto => (
-            vec!["--mode".into(), "auto".into()],
-            "launch flag",
-            ReceiptClass::Exact,
-        ),
-        Posture::Plan => (
-            vec!["--mode".into(), "plan".into()],
-            "launch flag",
-            ReceiptClass::Exact,
-        ),
-        Posture::Bypass => (
-            vec!["--dangerously-skip-permissions".into()],
-            "bypass; restart required",
-            ReceiptClass::Exact,
-        ),
+        Posture::AcceptEdits => (ACCEPT_EDITS_ARGS, "launch flag", ReceiptClass::Exact),
+        Posture::Auto => (AUTO_ARGS, "launch flag", ReceiptClass::Exact),
+        Posture::Plan => (PLAN_ARGS, "launch flag", ReceiptClass::Exact),
+        Posture::Bypass => (BYPASS_ARGS, "bypass; restart required", ReceiptClass::Exact),
     };
+    let args: Vec<_> = args.iter().copied().map(str::to_owned).collect();
     cx.args.extend(args.iter().cloned());
     let posture_requested = if posture == Posture::Auto {
         format!("posture Auto (auto_approval={})", cx.auto_approval.as_str())
