@@ -733,6 +733,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-muse-model-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ferrohost-muse-permission-syntax"
 version = "0.1.0"
 dependencies = [
@@ -974,6 +981,7 @@ dependencies = [
  "ferrohost-codex-usage-evidence",
  "ferrohost-grok-route-evidence",
  "ferrohost-lemonade-model-evidence",
+ "ferrohost-muse-model-evidence",
  "ferrohost-muse-route-evidence",
  "ferrohost-muse-transcript-evidence",
  "ferrohost-ollama-model-evidence",
@@ -1076,6 +1084,7 @@ dependencies = [
  "ferrohost-adapter-local",
  "ferrohost-adapter-muse",
  "ferrohost-adapter-support",
+ "ferrohost-muse-model-evidence",
  "fl-core",
  "libc",
  "serde_json",

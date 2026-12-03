@@ -37,6 +37,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     CODEX_ROUTE_EVIDENCE_COMPONENT,
     CODEX_USAGE_EVIDENCE_COMPONENT,
     GROK_ROUTE_EVIDENCE_COMPONENT,
+    MUSE_MODEL_EVIDENCE_COMPONENT,
     MUSE_ROUTE_EVIDENCE_COMPONENT,
     MUSE_TRANSCRIPT_EVIDENCE_COMPONENT,
     "ferrohost_claude_settings_syntax",
@@ -143,7 +144,11 @@ const CODEX_USAGE_EVIDENCE_COMPONENT: &str = "ferrohost_codex_usage_evidence";
 /// Workspace Cargo package name of the Codex transcript usage observation leaf.
 pub const CODEX_USAGE_EVIDENCE_PACKAGE: &str = "ferrohost-codex-usage-evidence";
 
+const MUSE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_muse_model_evidence";
 const MUSE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_muse_transcript_evidence";
+
+/// Workspace Cargo package name of the Muse model catalog evidence leaf.
+pub const MUSE_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-muse-model-evidence";
 
 /// Workspace Cargo package name of the Muse transcript observation leaf.
 pub const MUSE_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-muse-transcript-evidence";
@@ -281,6 +286,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             | CLAUDE_ROUTE_EVIDENCE_PACKAGE
             | CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
             | CODEX_USAGE_EVIDENCE_PACKAGE
+            | MUSE_MODEL_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
             CLAUDE_QUOTA_EVIDENCE_PACKAGE | CODEX_APP_SERVER_PROTOCOL_PACKAGE => to.is_empty(),
             _ if HUB_ONLY_EVIDENCE_PACKAGES.contains(&to) => from == "fl-hub",
@@ -336,6 +342,7 @@ pub(crate) fn check_config_and_evidence_isolation(
                     | ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT
                     | CODEX_CONFIG_SYNTAX_COMPONENT
                     | LEMONADE_MODEL_EVIDENCE_COMPONENT
+                    | MUSE_MODEL_EVIDENCE_COMPONENT
                     | OLLAMA_MODEL_EVIDENCE_COMPONENT
             )
             || ROUTE_EVIDENCE_COMPONENTS.contains(&component.id.as_str())
@@ -343,6 +350,7 @@ pub(crate) fn check_config_and_evidence_isolation(
                 package == ANTIGRAVITY_CONNECT_RPC_PACKAGE
                     || package == ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
                     || package == CODEX_CONFIG_SYNTAX_PACKAGE
+                    || package == MUSE_MODEL_EVIDENCE_PACKAGE
                     || ROUTE_EVIDENCE_PACKAGES.contains(&package)
                     || LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package)
             })

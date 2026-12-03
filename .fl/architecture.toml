@@ -464,6 +464,14 @@ package = "ferrohost-muse-mcp-target"
 paths = ["submodules/FerroHost/adapters/muse/mcp-target/**"]
 
 [[components]]
+id = "ferrohost_muse_model_evidence"
+title = "Muse Model Evidence"
+kind = "crate"
+description = "Decodes model catalog rows written by Muse"
+package = "ferrohost-muse-model-evidence"
+paths = ["submodules/FerroHost/adapters/muse/model-evidence/**"]
+
+[[components]]
 id = "ferrohost_muse_permission_syntax"
 title = "Muse Permission Syntax"
 kind = "crate"
@@ -880,6 +888,11 @@ label = "uses native Grok transcript discovery facts for Usage"
 
 [[edges]]
 from = "fl_hub"
+to = "ferrohost_muse_model_evidence"
+label = "uses native Muse session context limits"
+
+[[edges]]
+from = "fl_hub"
 to = "ferrohost_muse_route_evidence"
 label = "uses native Muse transcript discovery facts for Usage"
 
@@ -1032,6 +1045,11 @@ label = "composes the native local model catalog"
 from = "fl_vendor_adapter_compat"
 to = "ferrohost_adapter_muse"
 label = "composes native Doctor evidence and shares the model and effort choices"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
+to = "ferrohost_muse_model_evidence"
+label = "reads native Muse catalog rows"
 
 [[edges]]
 from = "ferrohost_adapter_registry"

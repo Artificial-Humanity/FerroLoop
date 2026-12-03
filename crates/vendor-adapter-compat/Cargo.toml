@@ -13,6 +13,7 @@ ferrohost-adapter-grok = { path = "../../submodules/FerroHost/adapters/grok" }
 ferrohost-adapter-local = { path = "../../submodules/FerroHost/adapters/local" }
 ferrohost-adapter-muse = { path = "../../submodules/FerroHost/adapters/muse" }
 ferrohost-adapter-support = { path = "../../submodules/FerroHost/adapters/support" }
+ferrohost-muse-model-evidence = { path = "../../submodules/FerroHost/adapters/muse/model-evidence" }
 fl-core = { path = "../core" }
 serde_json.workspace = true
 

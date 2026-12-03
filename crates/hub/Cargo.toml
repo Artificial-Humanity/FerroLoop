@@ -16,6 +16,7 @@ ferrohost-codex-route-evidence = { path = "../../submodules/FerroHost/adapters/c
 ferrohost-codex-usage-evidence = { path = "../../submodules/FerroHost/adapters/codex/usage-evidence" }
 ferrohost-grok-route-evidence = { path = "../../submodules/FerroHost/adapters/grok/route-evidence" }
 ferrohost-muse-route-evidence = { path = "../../submodules/FerroHost/adapters/muse/route-evidence" }
+ferrohost-muse-model-evidence = { path = "../../submodules/FerroHost/adapters/muse/model-evidence" }
 ferrohost-muse-transcript-evidence = { path = "../../submodules/FerroHost/adapters/muse/transcript-evidence" }
 ferrohost-claude-terminal = { path = "../../submodules/FerroHost/adapters/claude/terminal" }
 ferrohost-codex-config-syntax = { path = "../../submodules/FerroHost/adapters/codex/config-syntax" }

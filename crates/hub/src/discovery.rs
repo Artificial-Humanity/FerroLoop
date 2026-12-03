@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
 use ferrohost_antigravity_model_evidence as agy_model;
+use ferrohost_muse_model_evidence::context_limit_for_model as muse_context_limit_for_model;
 use ferrohost_muse_transcript_evidence::latest_model_id as muse_transcript_model_id;
 use fl_core::arch::{
     ArchConformanceReport, ArchitectureModel, PackageDep, SourceReference,
@@ -3751,18 +3752,9 @@ fn muse_catalog_context_limit(tpath: &Path, model_id: &str) -> Option<u64> {
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
         .collect();
     files.sort();
-    files.iter().find_map(|file| {
-        read_json_file(file)?
-            .get("rows")?
-            .as_array()?
-            .iter()
-            .filter(|row| row.get("model_id").and_then(Value::as_str) == Some(model_id))
-            .find_map(|row| {
-                row.get("context_limit")
-                    .and_then(Value::as_u64)
-                    .filter(|&n| n > 0)
-            })
-    })
+    files
+        .iter()
+        .find_map(|file| muse_context_limit_for_model(read_json_file(file)?, model_id))
 }
 
 /// Read server-measured context window token usage for `session_id` when vendor session
@@ -6138,6 +6130,7 @@ fn scan_workspace_for_arch_inner(
                 fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
                     | fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
                     | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
+                    | fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE
             );
         let strict_leaf = uses_empty_dependency_marker
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
@@ -7403,6 +7396,11 @@ mod tests {
     #[test]
     fn antigravity_model_evidence_isolation_allows_only_serde_json() {
         assert_isolated_evidence_leaf(fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE, true);
+    }
+
+    #[test]
+    fn muse_model_evidence_isolation_allows_only_serde_json() {
+        assert_isolated_evidence_leaf(fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE, true);
     }
 
     #[test]

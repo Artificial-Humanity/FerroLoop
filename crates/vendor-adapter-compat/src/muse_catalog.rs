@@ -74,12 +74,12 @@ use std::time::SystemTime;
 
 pub use ferrohost_adapter_muse::TIER_ORDER;
 use ferrohost_adapter_muse::{MUSE_CATALOG_MODELS as MUSE_BUILT_IN_MODELS, MUSE_DEFAULT_MODEL};
+use ferrohost_muse_model_evidence::{CatalogRow, catalog_rows};
 use fl_core::permissions::Vendor;
 use fl_core::vendor_adapter::{
     Adapter, AdapterDescriptor, Catalog, CatalogContext, ColourToken, ModelOption, Provenance,
     VendorAdapterError, VendorCatalog,
 };
-use serde_json::Value;
 
 use crate::catalog_common::{
     CacheRoot, ReportSource, cache_provenance, log_parse_report, permission_modes_for,
@@ -293,7 +293,9 @@ pub(crate) fn parse_muse_catalog_files(
     let mut first_error = None;
     let mut any_usable = false;
     for &&(name, bytes) in &files {
-        let rows = match file_rows(bytes) {
+        let rows = match parse_json(bytes).and_then(|root| {
+            catalog_rows(root).map_err(|error| ParseError::WrongShape(error.description()))
+        }) {
             Ok(rows) => rows,
             Err(error) => {
                 first_error.get_or_insert_with(|| error.clone());
@@ -311,15 +313,15 @@ pub(crate) fn parse_muse_catalog_files(
                 index,
                 reason,
             };
-            let Some(row) = row.as_object() else {
+            let Some(row) = CatalogRow::from_value(row) else {
                 report.skipped_rows.push(skip(SkipReason::NotAnObject));
                 continue;
             };
-            if row.get("visibility").and_then(Value::as_str) != Some("visible") {
+            if !row.is_visible {
                 report.hidden_rows += 1;
                 continue;
             }
-            let id = match row_id(row.get("model_id")) {
+            let id = match row_id(row.model_id) {
                 Ok(id) => id,
                 Err(reason) => {
                     report.skipped_rows.push(skip(reason));
@@ -333,22 +335,19 @@ pub(crate) fn parse_muse_catalog_files(
             if let Some(first) = list.get_mut(&id) {
                 // The Hub takes the first positive limit for an id, not the winning row's.
                 if first.context_window.is_none() {
-                    first.context_window = context_window(row.get("context_limit"), &mut report);
+                    first.context_window = context_window(row.context_limit, &mut report);
                 }
                 report.skipped_rows.push(skip(SkipReason::DuplicateId(id)));
                 continue;
             }
             let model = ModelOption {
                 id,
-                label: label(row.get("display_label"), &mut report),
-                is_default: row.get("is_default").and_then(Value::as_bool) == Some(true),
-                efforts: efforts(
-                    offered_tiers(row.get("reasoning_effort_variants")),
-                    &mut report,
-                ),
+                label: label(row.display_label, &mut report),
+                is_default: row.is_default,
+                efforts: efforts(offered_tiers(&row), &mut report),
                 default_effort: None,
                 effort_required: false,
-                context_window: context_window(row.get("context_limit"), &mut report),
+                context_window: context_window(row.context_limit, &mut report),
                 selectable_windows: Vec::new(),
             };
             list.push(model, &mut report);
@@ -362,17 +361,6 @@ pub(crate) fn parse_muse_catalog_files(
         fetched_at: None,
         report,
     })
-}
-
-/// The `rows` array of one catalog file.
-fn file_rows(bytes: &[u8]) -> Result<Vec<Value>, ParseError> {
-    match parse_json(bytes)? {
-        Value::Object(mut root) => match root.remove("rows") {
-            Some(Value::Array(rows)) => Ok(rows),
-            _ => Err(ParseError::WrongShape("`rows` is missing or not an array")),
-        },
-        _ => Err(ParseError::WrongShape("the top level is not a JSON object")),
-    }
 }
 
 /// Ids the owner hides: image and asset generators (`assetgen-` prefix) and contributor variants
@@ -395,17 +383,10 @@ fn is_hidden_id(id: &str) -> bool {
 /// display order, without the withheld tiers. Tiers are lowercased (ASCII), as a launch
 /// lowercases them (`normalize_muse_reasoning_effort` in `crates/wire/src/vendor_adapter.rs`).
 /// A `null` or missing list is no efforts.
-fn offered_tiers(variants: Option<&Value>) -> Vec<Option<String>> {
-    let mut tiers: Vec<Option<String>> = variants
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .or_else(|| v.get("tier").and_then(Value::as_str))
-                .map(|t| t.trim().to_ascii_lowercase())
-        })
+fn offered_tiers(row: &CatalogRow<'_>) -> Vec<Option<String>> {
+    let mut tiers: Vec<Option<String>> = row
+        .effort_tiers()
+        .map(|tier| tier.map(|t| t.trim().to_ascii_lowercase()))
         .filter(|t| !t.as_deref().is_some_and(|t| WITHHELD_TIERS.contains(&t)))
         .collect();
     // Stable: unknown tiers (and unusable entries) keep their file order after the known ones.
@@ -423,7 +404,7 @@ mod tests {
     use crate::catalog_parse::test_support::{assert_valid, efforts};
     use fl_core::vendor_adapter::MAX_MODELS;
     use serde_json::error::Category;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     const META: &[u8] = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),

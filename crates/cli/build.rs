@@ -31,6 +31,7 @@ fn main() {
         "../../submodules/FerroHost/adapters/lemonade/terminal",
         "../../submodules/FerroHost/adapters/local",
         "../../submodules/FerroHost/adapters/muse",
+        "../../submodules/FerroHost/adapters/muse/model-evidence",
         "../../submodules/FerroHost/adapters/muse/terminal",
         "../../submodules/FerroHost/adapters/ollama",
         "../../submodules/FerroHost/adapters/ollama/model-evidence",
