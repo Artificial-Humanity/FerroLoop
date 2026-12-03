@@ -290,11 +290,16 @@ pub fn check_permission_syntax_isolation(
         if !PERMISSION_SYNTAX_PACKAGES.contains(&from) || to == from || to == CONTRACTS_PACKAGE {
             continue;
         }
-        let renders_json_settings = matches!(
-            from,
-            "ferrohost-claude-settings-syntax" | "ferrohost-antigravity-permission-syntax"
+        let native_config_format = matches!(
+            (from, to),
+            (
+                "ferrohost-claude-settings-syntax"
+                    | "ferrohost-antigravity-permission-syntax"
+                    | "ferrohost-muse-permission-syntax",
+                "serde_json"
+            ) | ("ferrohost-grok-permission-syntax", "toml")
         );
-        if !(renders_json_settings && to == "serde_json") {
+        if !native_config_format {
             problems.push(format!(
                 "package `{from}` must not depend on `{to}` (in `{}`)",
                 dep.manifest_path
@@ -1290,6 +1295,41 @@ mod tests {
                 "package `ferrohost-contracts` must not depend on `fl-core` (in `ferrohost/contracts/Cargo.toml`)".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn permission_syntax_only_allows_each_native_config_format() {
+        for (vendor, allowed, disallowed) in [
+            ("grok", "toml", "serde_json"),
+            ("muse", "serde_json", "toml"),
+        ] {
+            let package = format!("ferrohost-{vendor}-permission-syntax");
+            let id = format!("ferrohost_{vendor}_permission_syntax");
+            let dep = |to: &str| PackageDep {
+                from_package: package.clone(),
+                to_package: to.into(),
+                manifest_path: "Cargo.toml".into(),
+            };
+            let mut model = good_model();
+            let mut leaf = component(&id);
+            leaf.package = Some(package.clone());
+            model.components.push(leaf);
+            model.edges.push(edge(&id, CONTRACTS_COMPONENT));
+            let mut deps = vec![dep(CONTRACTS_PACKAGE), dep(allowed)];
+            assert!(check_permission_syntax_isolation(&deps, &model).is_empty());
+
+            deps.push(dep(disallowed));
+            model.edges.push(edge(&id, "fl_core"));
+            assert_eq!(
+                check_permission_syntax_isolation(&deps, &model),
+                [
+                    format!("component `{id}` must not depend on `fl_core`"),
+                    format!(
+                        "package `{package}` must not depend on `{disallowed}` (in `Cargo.toml`)"
+                    ),
+                ]
+            );
+        }
     }
 
     #[test]

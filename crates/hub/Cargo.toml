@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 ferrohost-antigravity-model-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/model-evidence" }
 ferrohost-antigravity-connect-rpc = { path = "../../submodules/FerroHost/adapters/antigravity/connect-rpc", features = ["trajectory-delete"] }
+ferrohost-antigravity-permission-syntax = { path = "../../submodules/FerroHost/adapters/antigravity/permission-syntax" }
 ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/route-evidence" }
 ferrohost-antigravity-transcript-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/transcript-evidence" }
 ferrohost-claude-model-evidence = { path = "../../submodules/FerroHost/adapters/claude/model-evidence" }
@@ -20,11 +21,13 @@ ferrohost-codex-route-evidence = { path = "../../submodules/FerroHost/adapters/c
 ferrohost-codex-transcript-evidence = { path = "../../submodules/FerroHost/adapters/codex/transcript-evidence" }
 ferrohost-codex-usage-evidence = { path = "../../submodules/FerroHost/adapters/codex/usage-evidence" }
 ferrohost-grok-model-evidence = { path = "../../submodules/FerroHost/adapters/grok/model-evidence" }
+ferrohost-grok-permission-syntax = { path = "../../submodules/FerroHost/adapters/grok/permission-syntax" }
 ferrohost-grok-quota-evidence = { path = "../../submodules/FerroHost/adapters/grok/quota-evidence" }
 ferrohost-grok-route-evidence = { path = "../../submodules/FerroHost/adapters/grok/route-evidence" }
 ferrohost-grok-transcript-evidence = { path = "../../submodules/FerroHost/adapters/grok/transcript-evidence" }
 ferrohost-muse-route-evidence = { path = "../../submodules/FerroHost/adapters/muse/route-evidence" }
 ferrohost-muse-model-evidence = { path = "../../submodules/FerroHost/adapters/muse/model-evidence" }
+ferrohost-muse-permission-syntax = { path = "../../submodules/FerroHost/adapters/muse/permission-syntax" }
 ferrohost-muse-quota-evidence = { path = "../../submodules/FerroHost/adapters/muse/quota-evidence" }
 ferrohost-muse-transcript-evidence = { path = "../../submodules/FerroHost/adapters/muse/transcript-evidence" }
 ferrohost-claude-terminal = { path = "../../submodules/FerroHost/adapters/claude/terminal" }

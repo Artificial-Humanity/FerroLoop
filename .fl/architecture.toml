@@ -185,7 +185,7 @@ paths = ["submodules/FerroHost/adapters/antigravity/model-evidence/**"]
 id = "ferrohost_antigravity_permission_syntax"
 title = "Antigravity Permission Syntax"
 kind = "crate"
-description = "Renders exact command settings and declares native permission support"
+description = "Reads native permission settings, renders exact command settings and declares permission support"
 package = "ferrohost-antigravity-permission-syntax"
 paths = ["submodules/FerroHost/adapters/antigravity/permission-syntax/**"]
 
@@ -428,7 +428,7 @@ paths = ["submodules/FerroHost/adapters/grok/model-evidence/**"]
 id = "ferrohost_grok_permission_syntax"
 title = "Grok Permission Syntax"
 kind = "crate"
-description = "Renders Grok permission arguments and declares native permission support"
+description = "Reads the configured permission mode, renders Grok permission arguments and declares permission support"
 package = "ferrohost-grok-permission-syntax"
 paths = ["submodules/FerroHost/adapters/grok/permission-syntax/**"]
 
@@ -539,7 +539,7 @@ paths = ["submodules/FerroHost/adapters/muse/model-evidence/**"]
 id = "ferrohost_muse_permission_syntax"
 title = "Muse Permission Syntax"
 kind = "crate"
-description = "Selects native approval, sandbox and profile forms and renders Muse permission arguments"
+description = "Reads the configured permission profile, selects native approval and sandbox forms, and renders Muse permission arguments"
 package = "ferrohost-muse-permission-syntax"
 paths = ["submodules/FerroHost/adapters/muse/permission-syntax/**"]
 
@@ -933,6 +933,11 @@ label = "decodes native Antigravity model observations"
 
 [[edges]]
 from = "fl_hub"
+to = "ferrohost_antigravity_permission_syntax"
+label = "reads the native tool permission from Antigravity settings"
+
+[[edges]]
+from = "fl_hub"
 to = "ferrohost_antigravity_route_evidence"
 label = "uses native Antigravity transcript discovery facts for Usage"
 
@@ -993,6 +998,11 @@ label = "uses native Grok session model, configuration and cache evidence"
 
 [[edges]]
 from = "fl_hub"
+to = "ferrohost_grok_permission_syntax"
+label = "reads the native permission mode from Grok configuration"
+
+[[edges]]
+from = "fl_hub"
 to = "ferrohost_grok_quota_evidence"
 label = "uses native Grok account quota evidence"
 
@@ -1010,6 +1020,11 @@ label = "interprets native Grok prompt envelopes and scaffolding"
 from = "fl_hub"
 to = "ferrohost_muse_model_evidence"
 label = "uses native Muse session context limits"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_muse_permission_syntax"
+label = "reads the native default permission profile from Muse settings"
 
 [[edges]]
 from = "fl_hub"

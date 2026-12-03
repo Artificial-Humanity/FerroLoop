@@ -761,6 +761,7 @@ name = "ferrohost-grok-permission-syntax"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
+ "toml",
 ]
 
 [[package]]
@@ -838,6 +839,7 @@ name = "ferrohost-muse-permission-syntax"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
+ "serde_json",
 ]
 
 [[package]]
@@ -1075,6 +1077,7 @@ dependencies = [
  "base64 0.22.1",
  "ferrohost-antigravity-connect-rpc",
  "ferrohost-antigravity-model-evidence",
+ "ferrohost-antigravity-permission-syntax",
  "ferrohost-antigravity-route-evidence",
  "ferrohost-antigravity-transcript-evidence",
  "ferrohost-claude-model-evidence",
@@ -1089,11 +1092,13 @@ dependencies = [
  "ferrohost-codex-transcript-evidence",
  "ferrohost-codex-usage-evidence",
  "ferrohost-grok-model-evidence",
+ "ferrohost-grok-permission-syntax",
  "ferrohost-grok-quota-evidence",
  "ferrohost-grok-route-evidence",
  "ferrohost-grok-transcript-evidence",
  "ferrohost-lemonade-model-evidence",
  "ferrohost-muse-model-evidence",
+ "ferrohost-muse-permission-syntax",
  "ferrohost-muse-quota-evidence",
  "ferrohost-muse-route-evidence",
  "ferrohost-muse-transcript-evidence",
