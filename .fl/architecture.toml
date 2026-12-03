@@ -107,6 +107,7 @@ package = "fl-host"
 paths = [
     "submodules/FerroHost/host/**",
     "submodules/FerroHost/build/stamp.rs",
+    "submodules/FerroHost/.github/workflows/verify.yml",
     "submodules/FerroHost/.gitignore",
     "submodules/FerroHost/Cargo.lock",
     "submodules/FerroHost/Cargo.toml",
