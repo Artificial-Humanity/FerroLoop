@@ -4309,8 +4309,35 @@ pub(crate) mod tests {
         unsafe {
             std::env::set_var("GROK_HOOK_EVENT", std::ffi::OsString::from_vec(vec![0xff]));
         }
+        let env = StateEnv {
+            explicit_db: Some(&rig.db),
+            default_store: &rig.db,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        env.open_for_scope(Some(&StateScope::Workspace))
+            .unwrap()
+            .send_wire(SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "ferris".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("jarvis".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: true,
+                subject: "Hook fallback".into(),
+                body: "Check the default reply.".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: now_at(),
+            })
+            .unwrap();
+
         let out = rig.run("claude", json!({"session_id": "grok-from-env"}));
-        assert_eq!(out, json!({}));
+        assert_eq!(out["decision"], "block");
+        assert!(out["reason"].as_str().unwrap().contains("Hook fallback"));
         assert!(matches!(
             rig.route_of("jarvis"),
             Some(VendorRoute::Grok { session_id, .. }) if session_id == "grok-from-env"
