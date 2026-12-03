@@ -16,16 +16,16 @@ use std::path::{Path, PathBuf};
 use ferrohost_adapter_claude::{
     CLAUDE_BINARY, CLAUDE_BINARY_ENV_VAR, ClaudeCatalogAdapter, ClaudeSessionAdapter,
     ClaudeVersionAdapter, prepare_hosted_launch, prepare_hosted_resume,
-    resolve_hosted_binary_from_env, validate_hosted_config,
+    resolve_hosted_binary_from_env, validate_hosted_config_spec,
 };
 pub use ferrohost_adapter_claude::{
     CLAUDE_SUPPORTED_EFFORTS, display_name_for_persona, is_plain_model_id, normalize_plain_model,
     plain_thinking_level, safe_positional_prompt, split_window_tag,
 };
 use fl_core::vendor_adapter::{
-    Adapter, AdapterDescriptor, AttachOrResumeRequest, Catalog, ConfigEffectiveScope, Launch,
-    Provenance, Session, TeardownOutcome, TeardownTarget, VendorAdapterError, VendorCatalog,
-    VendorConfigSpec, VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
+    Adapter, AdapterDescriptor, AttachOrResumeRequest, Catalog, Launch, Provenance, Session,
+    TeardownOutcome, TeardownTarget, VendorAdapterError, VendorCatalog, VendorConfigSpec,
+    VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
 };
 use fl_core::{VendorDoctorContext, VendorUpdateStatus};
 
@@ -207,14 +207,7 @@ impl VendorHostAdapter for ClaudeHostAdapter {
         model: Option<&str>,
         thinking_effort: Option<&str>,
     ) -> Result<VendorConfigSpec, VendorAdapterError> {
-        let (normalized_model, normalized_thinking_effort) =
-            validate_hosted_config(model, thinking_effort)?;
-        Ok(VendorConfigSpec {
-            normalized_model,
-            normalized_thinking_effort,
-            model_scope: ConfigEffectiveScope::NextLaunch,
-            thinking_effort_scope: ConfigEffectiveScope::NextLaunch,
-        })
+        validate_hosted_config_spec(model, thinking_effort)
     }
 }
 
