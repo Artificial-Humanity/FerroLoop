@@ -580,28 +580,50 @@ fn a_receipt_makes_the_install_managed_and_a_bad_one_is_refused() {
 }
 
 #[test]
-fn vault_install_uses_the_selected_codex_scope_even_with_a_home_override() {
+fn vault_install_preserves_project_and_user_mcp_targets() {
     let w = World::new();
     let project = w.cwd.path();
-    let home = w.home.path();
+    let home = w.home.path().join(".");
+    let project_json = [
+        ".mcp.json",
+        ".agents/mcp_config.json",
+        ".muse/settings.json",
+    ];
+    let user_json = [
+        ".claude.json",
+        ".gemini/antigravity-cli/mcp_config.json",
+        ".config/muse/settings.json",
+    ];
     let override_home = w.root.path().join("codex-override");
     let project_config = project.join(".codex/config.toml");
     let home_config = home.join(".codex/config.toml");
     let override_config = override_home.join("config.toml");
     let original = "model = \"o3\"\n[mcp_servers.keep]\ncommand = \"keep-me\"\n";
-    for path in [&project_config, &home_config, &override_config] {
+    let seed = |path: &Path, contents: &str| {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, original).unwrap();
+        std::fs::write(path, contents).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).unwrap();
         }
+    };
+    for path in [&project_config, &home_config, &override_config] {
+        seed(path, original);
+    }
+    let existing_json = r#"{"keep":true,"mcpServers":{"other":{"command":"keep-me"}}}"#;
+    for path in project_json
+        .iter()
+        .map(|rel| project.join(rel))
+        .chain(user_json.iter().map(|rel| home.join(rel)))
+    {
+        seed(&path, existing_json);
     }
 
     let run = |user: bool| {
         let mut command = w.bare();
         command
+            .env("HOME", &home)
             .env("CODEX_HOME", &override_home)
             .args(["vault", "install", "--json"]);
         if user {
@@ -630,8 +652,22 @@ fn vault_install_uses_the_selected_codex_scope_even_with_a_home_override() {
             config["mcp_servers"]["ferrogate"]["args"],
             toml::Value::try_from(["vault", "mcp"]).unwrap()
         );
+        let json_files = || files.iter().filter(|rel| rel.ends_with(".json"));
+        for rel in json_files() {
+            let path = base.join(rel);
+            let config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(config["keep"], true, "{rel}");
+            let servers = &config["mcpServers"];
+            assert_eq!(servers["other"]["command"], "keep-me", "{rel}");
+            assert_eq!(
+                servers["ferrogate"]["args"],
+                serde_json::json!(["vault", "mcp"]),
+                "{rel}"
+            );
+        }
         #[cfg(unix)]
-        {
+        for path in std::iter::once(path).chain(json_files().map(|rel| base.join(rel))) {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
                 std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
@@ -664,11 +700,17 @@ fn vault_install_uses_the_selected_codex_scope_even_with_a_home_override() {
         ],
     );
     assert_eq!(std::fs::read_to_string(&home_config).unwrap(), original);
+    for rel in user_json {
+        assert_eq!(
+            std::fs::read_to_string(home.join(rel)).unwrap(),
+            existing_json
+        );
+    }
     let project_contents = std::fs::read(&project_config).unwrap();
     assert_installed(
         &run(true),
         "user",
-        home,
+        &home,
         &[
             ".claude.json",
             ".gemini/antigravity-cli/mcp_config.json",

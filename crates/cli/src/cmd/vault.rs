@@ -704,9 +704,9 @@ pub(crate) fn run_mcp_install(
             .ok_or_else(|| (1, "$HOME is not set".to_string()))?;
 
         for rel in [
-            ".claude.json",
-            ".gemini/antigravity-cli/mcp_config.json",
-            ".config/muse/settings.json",
+            vendor::CLAUDE_DEFAULT_HOME_MCP_PATH,
+            vendor::ANTIGRAVITY_DEFAULT_HOME_MCP_PATH,
+            vendor::MUSE_DEFAULT_HOME_MCP_PATH,
         ] {
             let path = home.join(rel);
             upsert_json_mcp_server(&path, &fl_bin, server_name, args)?;
@@ -727,12 +727,12 @@ pub(crate) fn run_mcp_install(
         upsert_toml_mcp_server(&fl_mcp_path, "server", &fl_bin, true, server_name, args)?;
         updated_files.push(fl_mcp_path.display().to_string());
 
-        for rel in [
-            ".mcp.json",
-            ".agents/mcp_config.json",
-            ".muse/settings.json",
+        for target in [
+            VendorName::Claude,
+            VendorName::Antigravity,
+            VendorName::Muse,
         ] {
-            let path = cwd.join(rel);
+            let path = cwd.join(vendor::vendor(target).target());
             upsert_json_mcp_server(&path, &fl_bin, server_name, args)?;
             updated_files.push(path.display().to_string());
         }
