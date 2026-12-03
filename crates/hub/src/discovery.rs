@@ -6873,6 +6873,7 @@ pub fn scan_cargo_architecture_conformance(
 mod tests {
     use super::*;
     use crate::vendors_api::TestCatalogRegistry;
+    use fl_core::arch::ArchViolation;
     use tempfile::TempDir;
 
     #[test]
