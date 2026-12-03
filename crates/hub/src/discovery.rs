@@ -6612,10 +6612,15 @@ fn scan_workspace_for_arch_inner(
         workspace_packages.insert(ident, pkg_name.to_string());
 
         let mut recorded_any = false;
-        let evidence_leaf = fl_core::install::ROUTE_EVIDENCE_PACKAGES.contains(&pkg_name.trim())
+        let uses_empty_dependency_marker = fl_core::install::ROUTE_EVIDENCE_PACKAGES
+            .contains(&pkg_name.trim())
             || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&pkg_name.trim())
-            || pkg_name == fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE;
-        let strict_leaf = evidence_leaf
+            || matches!(
+                pkg_name,
+                fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                    | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
+            );
+        let strict_leaf = uses_empty_dependency_marker
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
             || pkg_name == fl_core::install::CLAUDE_SESSION_MAINTENANCE_PACKAGE
             || pkg_name == fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE
@@ -6654,7 +6659,10 @@ fn scan_workspace_for_arch_inner(
                     to_package: target_pkg.to_string(),
                     manifest_path: rel_manifest.clone(),
                 };
-                if in_model || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&target_pkg) {
+                if in_model
+                    || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&target_pkg)
+                    || target_pkg == fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
+                {
                     package_deps.push(dep);
                     recorded_any = true;
                 } else if let Some(deps) = registry_only_deps.as_deref_mut() {
@@ -6666,7 +6674,7 @@ fn scan_workspace_for_arch_inner(
             package_deps.push(PackageDep {
                 from_package: pkg_name.to_string(),
                 // Distinguish manifest presence from a real self dev-dependency.
-                to_package: if evidence_leaf {
+                to_package: if uses_empty_dependency_marker {
                     String::new()
                 } else {
                     pkg_name.to_string()
@@ -6784,7 +6792,7 @@ fn cargo_workspace_pointer(directory: &Path, manifest: &toml::Value) -> Option<P
 
 /// Dependency tables at the package level and for each target. Strict native leaves
 /// include every table in the model. Other packages use extra tables for registry
-/// and evidence ingress checks.
+/// and native leaf ingress checks.
 fn manifest_dependency_tables(
     parsed: &toml::Value,
     strict_leaf: bool,
@@ -7885,9 +7893,19 @@ mod tests {
 
     fn assert_hub_only_evidence_leaf(package: &str, allows_serde_json: bool) {
         assert_isolated_evidence_leaf(package, allows_serde_json);
+        assert_native_leaf_ingress(package, &["fl-hub"], "fl-wire");
+    }
 
+    #[test]
+    fn codex_app_server_protocol_is_dependency_free_and_shared_only_by_its_consumers() {
+        const PROTOCOL: &str = fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE;
+        assert_isolated_evidence_leaf(PROTOCOL, false);
+        assert_native_leaf_ingress(PROTOCOL, &["ferrohost-adapter-codex", "fl-wire"], "fl-hub");
+    }
+
+    fn assert_native_leaf_ingress(package: &str, permitted: &[&str], forbidden_consumer: &str) {
         let tmp = arch_scan_fixture(&format!(
-            "[workspace.dependencies]\nevidence = {{ package = \"{package}\", version = \"0.1.0\" }}\n"
+            "[workspace.dependencies]\nnative_leaf = {{ package = \"{package}\", version = \"0.1.0\" }}\n"
         ));
         let manifest = "crates/a/Cargo.toml";
         let model_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.fl/architecture.toml");
@@ -7905,20 +7923,20 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         };
 
-        for (consumer, table) in [
-            ("fl-hub", "dependencies"),
-            ("fl-wire", "dev-dependencies"),
+        let dependencies = permitted.iter().map(|consumer| (*consumer, "dependencies"));
+        for (consumer, table) in dependencies.chain([
+            (forbidden_consumer, "dev-dependencies"),
             ("fl-host", "target.'cfg(unix)'.dev-dependencies"),
-        ] {
+        ]) {
             fs::write(
                 tmp.path().join(manifest),
                 format!(
-                    "[package]\nname = {consumer:?}\nversion = \"0.1.0\"\n[{table}]\nevidence.workspace = true\n"
+                    "[package]\nname = {consumer:?}\nversion = \"0.1.0\"\n[{table}]\nnative_leaf.workspace = true\n"
                 ),
             )
             .unwrap();
             let mut expected = BTreeSet::new();
-            if consumer != "fl-hub" {
+            if !permitted.contains(&consumer) {
                 expected.insert(format!(
                     "package `{consumer}` must not depend on `{package}` (in `{manifest}`)"
                 ));
@@ -7928,18 +7946,19 @@ mod tests {
 
         fs::write(
             tmp.path().join(manifest),
-            "[package]\nname = \"fl-wire\"\nversion = \"0.1.0\"\n",
+            format!("[package]\nname = {forbidden_consumer:?}\nversion = \"0.1.0\"\n"),
         )
         .unwrap();
+        let from = forbidden_consumer.replace('-', "_");
         let to = package.replace('-', "_");
         model.edges.push(fl_core::ArchEdge {
-            from: "fl_wire".into(),
+            from: from.clone(),
             to: to.clone(),
             label: "forbidden model edge".into(),
         });
         assert_eq!(
             forbidden(&model),
-            BTreeSet::from([format!("component `fl_wire` must not depend on `{to}`")]),
+            BTreeSet::from([format!("component `{from}` must not depend on `{to}`")]),
         );
     }
 
