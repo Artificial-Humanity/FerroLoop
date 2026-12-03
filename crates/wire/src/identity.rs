@@ -4249,24 +4249,11 @@ fn read_grok_proc_env(pid: u32) -> (Option<String>, Option<String>) {
     (env_persona, tmux_pane)
 }
 
-/// True when a parsed Grok summary (or session metadata object) marks a headless `grok -p`
-/// one-shot. Grok writes `session_kind` at the top level of `summary.json` (interactive
-/// sessions omit it; sub-agents carry `"subagent"`); `/info/session_kind` is read as well.
-fn grok_value_is_headless(val: &serde_json::Value) -> bool {
-    ["/session_kind", "/info/session_kind", "/sessionKind"]
-        .iter()
-        .filter_map(|ptr| val.pointer(ptr).and_then(|v| v.as_str()))
-        .any(|kind| kind.trim().eq_ignore_ascii_case("headless"))
-}
-
 /// True when the Grok `summary.json` at `summary_path` says the session is headless
 /// (`grok -p`). A missing or unreadable file is not headless: the summary may not exist yet at
 /// `session_start`.
 pub fn grok_summary_is_headless(summary_path: &Path) -> bool {
-    fs::read_to_string(summary_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .is_some_and(|val| grok_value_is_headless(&val))
+    fs::read_to_string(summary_path).is_ok_and(|raw| grok_route::is_headless_record(&raw))
 }
 
 /// Most bytes read from a flat-layout Grok session file per discovery pass.
@@ -4286,9 +4273,7 @@ fn grok_flat_file_is_headless(path: &Path) -> bool {
     {
         return false;
     }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(head.trim())
-        && grok_value_is_headless(&val)
-    {
+    if grok_route::is_headless_record(head.trim()) {
         return true;
     }
     // A pretty-printed `.json` object spans many lines. The read is capped like the first line:
@@ -4298,9 +4283,7 @@ fn grok_flat_file_is_headless(path: &Path) -> bool {
             let mut raw = String::new();
             file.take(GROK_FLAT_FILE_READ_CAP)
                 .read_to_string(&mut raw)
-                .ok()
-                .and_then(|_| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                .is_some_and(|val| grok_value_is_headless(&val))
+                .is_ok_and(|_| grok_route::is_headless_record(&raw))
         })
 }
 
@@ -4344,52 +4327,19 @@ fn read_grok_summary_metadata(
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return (None, None, None, None);
     };
-    let sid = val
-        .pointer("/info/id")
-        .or_else(|| val.get("id"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let cwd = val
-        .pointer("/info/cwd")
-        .or_else(|| val.get("cwd"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let updated_ms = val
-        .get("updated_at")
-        .or_else(|| val.get("last_active_at"))
-        .or_else(|| val.get("created_at"))
-        .and_then(|v| v.as_str())
+    let metadata = grok_route::summary_metadata(&val);
+    let updated_ms = metadata
+        .updated_at
         .and_then(parse_flexible_at)
         .map(|a| a.unix_millis());
-
-    let mut persona = None;
-    for field in ["session_summary", "generated_title", "last_turn_summary"] {
-        if let Some(text) = val.get(field).and_then(|v| v.as_str()) {
-            let trimmed = text.trim();
-            let first_word: String = trimmed
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
-            let rest = trimmed[first_word.len()..].to_ascii_lowercase();
-            if first_word
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_uppercase())
-                && (rest.starts_with(" registers ")
-                    || rest.starts_with(" registered")
-                    || rest.starts_with(" online"))
-                && let Some(norm) = normalize_claude_session_name(&first_word)
-            {
-                persona = Some(norm);
-                break;
-            }
-        }
-    }
-    (sid, cwd, updated_ms, persona)
+    let persona =
+        grok_route::summary_persona_candidates(&val).find_map(normalize_claude_session_name);
+    (
+        metadata.session_id.map(ToOwned::to_owned),
+        metadata.cwd.map(PathBuf::from),
+        updated_ms,
+        persona,
+    )
 }
 
 fn collect_codex_rollout_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -5168,25 +5118,7 @@ fn transcript_is_grok_build_subagent(path: &Path) -> bool {
 
 /// The first `system` row of a Grok Build subagent session.
 fn first_system_message_is_grok_subagent(text: &str) -> bool {
-    for line in text.lines().take(200) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        let kind = val
-            .get("type")
-            .and_then(|v| v.as_str())
-            .or_else(|| val.get("role").and_then(|v| v.as_str()));
-        if !matches!(kind, Some("system" | "SYSTEM")) {
-            continue;
-        }
-        let content = row_text(&val).unwrap_or_default();
-        return content.contains("You are a Grok Build subagent");
-    }
-    false
+    grok_route::first_system_message_is_subagent(text.lines().take(200), row_text)
 }
 
 /// The first row of an Antigravity subagent transcript (`invoke_subagent`).
