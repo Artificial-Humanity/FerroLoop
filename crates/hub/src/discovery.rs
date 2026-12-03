@@ -10939,8 +10939,8 @@ not json
             tmux_target: Some("Ada:grok".into()),
             tmux_pane: None,
         };
-        assert!(!crate::api::route_matches_session_id(&route, "grok-ada"));
-        assert!(!crate::api::route_matches_session_id(&route, ""));
+        assert!(!route.matches_session_id("grok-ada"));
+        assert!(!route.matches_session_id(""));
     }
 
     #[test]

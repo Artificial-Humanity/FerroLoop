@@ -259,6 +259,42 @@ impl VendorRoute {
         }
     }
 
+    /// Match a requested session ID or its legacy prefixed form. Only the request is trimmed.
+    pub fn matches_session_id(&self, raw_id: &str) -> bool {
+        let requested = raw_id.trim();
+        let matches = |session_id: &str, legacy_prefix: &str| {
+            requested == session_id || requested.strip_prefix(legacy_prefix) == Some(session_id)
+        };
+        match self {
+            Self::Claude { session_id, .. } => {
+                matches(session_id, claude_route::LEGACY_SESSION_ID_PREFIX)
+            }
+            Self::Agy {
+                conversation_id, ..
+            } => matches(conversation_id, antigravity_route::LEGACY_SESSION_ID_PREFIX),
+            Self::Codex { thread_id, .. } => {
+                matches(thread_id, codex_route::LEGACY_SESSION_ID_PREFIX)
+            }
+            // Terminal discovery can find these routes before there is a transcript ID.
+            Self::Muse { session_id, .. } => {
+                !session_id.is_empty() && matches(session_id, muse_route::LEGACY_SESSION_ID_PREFIX)
+            }
+            Self::Grok { session_id, .. } => {
+                !session_id.is_empty() && matches(session_id, grok_route::LEGACY_SESSION_ID_PREFIX)
+            }
+            Self::HostCli {
+                vendor, session_id, ..
+            } => {
+                !session_id.is_empty()
+                    && (requested == session_id
+                        || requested.strip_prefix(&format!("{vendor}-"))
+                            == Some(session_id.as_str())
+                        || requested.strip_prefix("host_cli-") == Some(session_id.as_str()))
+            }
+            Self::Webhook { .. } => false,
+        }
+    }
+
     pub fn session_identity(&self) -> Option<(&'static str, &str)> {
         let (kind, raw_id) = match self {
             Self::Claude { .. } => return self.claude_binding()?.session_identity(),
@@ -6200,6 +6236,25 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[test]
+    fn hosted_session_id_match_keeps_the_stored_id_verbatim() {
+        let route = VendorRoute::Codex {
+            thread_id: " Thread".into(),
+            cwd: None,
+        };
+        assert_eq!(route.session_identity(), Some(("codex", "Thread")));
+        assert!(!route.matches_session_id("Thread"));
+        assert!(!route.matches_session_id("codex-Thread"));
+        assert!(route.matches_session_id("  codex- Thread  "));
+
+        let empty = VendorRoute::Codex {
+            thread_id: String::new(),
+            cwd: None,
+        };
+        assert_eq!(empty.session_identity(), None);
+        assert!(empty.matches_session_id(" codex- "));
+    }
 
     #[test]
     #[should_panic(expected = "never the machine's real route table")]
