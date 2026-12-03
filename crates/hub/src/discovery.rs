@@ -6606,7 +6606,7 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
 
         let mut recorded_any = false;
         let dependency_free_leaf =
-            pkg_name.trim() == fl_core::install::ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE;
+            fl_core::install::ROUTE_EVIDENCE_PACKAGES.contains(&pkg_name.trim());
         let strict_leaf = dependency_free_leaf
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
             || pkg_name == fl_core::install::CLAUDE_SESSION_MAINTENANCE_PACKAGE
@@ -7675,7 +7675,13 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_route_evidence_rejects_outbound_dependencies() {
+    fn route_evidence_rejects_outbound_dependencies() {
+        for package in fl_core::install::ROUTE_EVIDENCE_PACKAGES {
+            assert_route_evidence_isolation(package);
+        }
+    }
+
+    fn assert_route_evidence_isolation(package: &str) {
         let tmp = arch_scan_fixture(
             r#"exclude = ["submodules/FerroHost"]
 [workspace.metadata.ferroloop.architecture]
@@ -7685,8 +7691,7 @@ include = ["submodules/FerroHost"]
         let nested = tmp.path().join("submodules/FerroHost");
         let leaf = nested.join("route-evidence");
         let rel_manifest = "submodules/FerroHost/route-evidence/Cargo.toml";
-        let package = "ferrohost-antigravity-route-evidence";
-        let component = "ferrohost_antigravity_route_evidence";
+        let component = package.replace('-', "_");
         fs::create_dir_all(&leaf).unwrap();
         fs::write(
             nested.join("Cargo.toml"),
@@ -7747,7 +7752,7 @@ inherited.workspace = true
 
         fs::write(&manifest, &clean).unwrap();
         model.edges.push(fl_core::ArchEdge {
-            from: component.into(),
+            from: component.clone(),
             to: "fl_core".into(),
             label: "forbidden model edge".into(),
         });
