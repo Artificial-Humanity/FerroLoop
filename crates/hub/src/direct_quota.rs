@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use ferrohost_antigravity_model_evidence::quota as agy_quota;
 use ferrohost_antigravity_route_evidence::QuotaRpc;
 use ferrohost_claude_quota_evidence::{self as claude_quota, OAuthEndpoint};
+use ferrohost_claude_transcript_evidence::{RateLimitObservation, decode_rate_limit};
 use fl_core::telemetry::AdapterKind;
 use fl_exec::child_env::{child_env, helper_env};
 use serde_json::Value;
@@ -654,29 +655,15 @@ pub(crate) fn claude_rate_limit_entry(raw: &str) -> Option<(String, Option<u64>)
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-        match kind {
-            // A later assistant turn with no error is a completed turn. It clears
-            // an earlier rate-limit reason, the same way Muse clears on model_completed.
-            "assistant" => match value.get("error") {
-                None | Some(Value::Null) => latest = None,
-                Some(Value::String(text)) if is_rate_text(text) => {
-                    latest = Some((
-                        text.clone(),
-                        value.get("timestamp").and_then(parse_timestamp_value_ms),
-                    ));
-                }
-                Some(_) => {}
-            },
-            "system" | "api-request" => {
-                if let Some(found) = first_rate_string(&value, 0) {
-                    latest = Some((
-                        found,
-                        value.get("timestamp").and_then(parse_timestamp_value_ms),
-                    ));
-                }
+        match decode_rate_limit(&value, is_rate_text) {
+            RateLimitObservation::Unchanged => {}
+            RateLimitObservation::Cleared => latest = None,
+            RateLimitObservation::Reported { reason, timestamp } => {
+                latest = Some((
+                    reason.to_owned(),
+                    timestamp.and_then(parse_timestamp_value_ms),
+                ));
             }
-            _ => {}
         }
     }
     latest
@@ -1262,45 +1249,6 @@ fn is_rate_text(text: &str) -> bool {
             || lower.contains("limit");
     }
     false
-}
-
-fn first_rate_string(value: &Value, depth: usize) -> Option<String> {
-    if depth > 4 {
-        return None;
-    }
-    match value {
-        Value::String(text) if text.len() <= 500 && is_rate_text(text) => Some(text.clone()),
-        Value::Object(map) => {
-            for (key, child) in map {
-                if matches!(
-                    key.as_str(),
-                    "uuid"
-                        | "sessionId"
-                        | "parentUuid"
-                        | "cwd"
-                        | "timestamp"
-                        | "requestDigest"
-                        | "shapeHash"
-                        | "id"
-                ) {
-                    continue;
-                }
-                if let Some(found) = first_rate_string(child, depth + 1) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(items) => {
-            for item in items.iter().take(8) {
-                if let Some(found) = first_rate_string(item, depth + 1) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]
