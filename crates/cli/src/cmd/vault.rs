@@ -18,6 +18,7 @@ use fl_gate::{
     handle_mcp_jsonrpc_request_with_governor_and_secret_provider, import_openapi_to_connector,
     load_or_init_master_key, resolve_master_key_path, resolve_vault_path,
 };
+use fl_mcp::{catalog::VendorName, vendor};
 use serde_json::{Value, json};
 
 #[derive(Subcommand)]
@@ -711,7 +712,7 @@ pub(crate) fn run_mcp_install(
             upsert_json_mcp_server(&path, &fl_bin, server_name, args)?;
             updated_files.push(path.display().to_string());
         }
-        let codex_path = home.join(".codex/config.toml");
+        let codex_path = vendor::codex_default_home_config_path(&home);
         upsert_toml_mcp_server(
             &codex_path,
             "mcp_servers",
@@ -735,7 +736,7 @@ pub(crate) fn run_mcp_install(
             upsert_json_mcp_server(&path, &fl_bin, server_name, args)?;
             updated_files.push(path.display().to_string());
         }
-        let codex_path = cwd.join(".codex/config.toml");
+        let codex_path = cwd.join(vendor::vendor(VendorName::Codex).target());
         upsert_toml_mcp_server(
             &codex_path,
             "mcp_servers",

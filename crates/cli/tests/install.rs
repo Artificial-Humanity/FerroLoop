@@ -580,6 +580,107 @@ fn a_receipt_makes_the_install_managed_and_a_bad_one_is_refused() {
 }
 
 #[test]
+fn vault_install_uses_the_selected_codex_scope_even_with_a_home_override() {
+    let w = World::new();
+    let project = w.cwd.path();
+    let home = w.home.path();
+    let override_home = w.root.path().join("codex-override");
+    let project_config = project.join(".codex/config.toml");
+    let home_config = home.join(".codex/config.toml");
+    let override_config = override_home.join("config.toml");
+    let original = "model = \"o3\"\n[mcp_servers.keep]\ncommand = \"keep-me\"\n";
+    for path in [&project_config, &home_config, &override_config] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, original).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+    }
+
+    let run = |user: bool| {
+        let mut command = w.bare();
+        command
+            .env("CODEX_HOME", &override_home)
+            .args(["vault", "install", "--json"]);
+        if user {
+            command.arg("--user");
+        }
+        serde_json::from_str::<serde_json::Value>(&stdout(&mut command)).unwrap()
+    };
+    let assert_installed = |result: &serde_json::Value, scope, base: &Path, files: &[&str]| {
+        let expected: Vec<_> = files
+            .iter()
+            .map(|name| base.join(name).display().to_string())
+            .collect();
+        assert_eq!(
+            *result,
+            serde_json::json!({ "installed": true, "scope": scope, "updated_files": expected })
+        );
+        let path = base.join(".codex/config.toml");
+        let written = std::fs::read_to_string(&path).unwrap();
+        let config: toml::Value = toml::from_str(&written).unwrap();
+        assert_eq!(config["model"].as_str(), Some("o3"));
+        assert_eq!(
+            config["mcp_servers"]["keep"]["command"].as_str(),
+            Some("keep-me")
+        );
+        assert_eq!(
+            config["mcp_servers"]["ferrogate"]["args"],
+            toml::Value::try_from(["vault", "mcp"]).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+    };
+
+    let before = w.trees();
+    w.bare()
+        .env_remove("HOME")
+        .env("XDG_DATA_HOME", w.root.path())
+        .env("CODEX_HOME", &override_home)
+        .args(["vault", "install", "--user", "--json"])
+        .assert()
+        .code(1)
+        .stderr(contains("error: $HOME is not set"));
+    assert_eq!(w.trees(), before);
+
+    assert_installed(
+        &run(false),
+        "project",
+        project,
+        &[
+            ".fl/mcp.toml",
+            ".mcp.json",
+            ".agents/mcp_config.json",
+            ".muse/settings.json",
+            ".codex/config.toml",
+        ],
+    );
+    assert_eq!(std::fs::read_to_string(&home_config).unwrap(), original);
+    let project_contents = std::fs::read(&project_config).unwrap();
+    assert_installed(
+        &run(true),
+        "user",
+        home,
+        &[
+            ".claude.json",
+            ".gemini/antigravity-cli/mcp_config.json",
+            ".config/muse/settings.json",
+            ".codex/config.toml",
+        ],
+    );
+    assert_eq!(std::fs::read(&project_config).unwrap(), project_contents);
+    assert_eq!(std::fs::read_to_string(override_config).unwrap(), original);
+}
+
+#[test]
 fn other_install_commands_are_unaffected() {
     let w = World::new();
     w.bare()

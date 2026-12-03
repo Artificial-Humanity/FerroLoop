@@ -24,6 +24,10 @@ pub use custom::{
     register_target, target_file_key,
 };
 pub(crate) use custom::{custom_name, custom_names, custom_vendor};
+pub use ferrohost_codex_config_syntax::{
+    HOME_ENV as CODEX_HOME_ENV, config_path as codex_config_path,
+    default_home_config_path as codex_default_home_config_path,
+};
 pub use grok::Grok;
 pub use muse::Muse;
 pub(crate) use native::require_renderer;

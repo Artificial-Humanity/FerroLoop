@@ -1232,6 +1232,57 @@ fn codex_trust_is_warned_unless_the_project_root_itself_is_trusted() {
 }
 
 #[test]
+fn codex_trust_reads_relative_home_paths_from_the_invocation_directory() {
+    let w = World::new();
+    w.ok(&["add", "local", "--", "node"]);
+    let app = w.app();
+    let child = app.join("subdir");
+    let home_config = child.join(".codex/config.toml");
+    let override_config = child.join("codex-home/config.toml");
+    let trusted_app = trusted(&app);
+    fs::create_dir_all(child.join("prefs")).unwrap();
+    fs::create_dir_all(home_config.parent().unwrap()).unwrap();
+    fs::create_dir_all(override_config.parent().unwrap()).unwrap();
+    fs::write(&home_config, &trusted_app).unwrap();
+    // A tempting base at the catalog root would trust the project.
+    fs::create_dir_all(app.join("codex-home")).unwrap();
+    fs::write(app.join("codex-home/config.toml"), &trusted_app).unwrap();
+    w.write_codex(&trusted_app);
+    let untrusted = "model = \"o3\"\n";
+    fs::write(&override_config, untrusted).unwrap();
+
+    let check = |codex_home: &str| {
+        let result = w
+            .fl_in(&child)
+            .env("HOME", "")
+            .env("CODEX_HOME", codex_home)
+            .args(["mcp", "check"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{err}");
+        err
+    };
+    let explicit = Path::new("./prefs/../codex-home").join("config.toml");
+    let err = check("./prefs/../codex-home");
+    assert!(
+        err.contains(&format!(
+            "Codex loads {} only in a project its user trusts",
+            app.join(".codex/config.toml").display()
+        )),
+        "{err}"
+    );
+    assert!(err.contains("does not trust this project"), "{err}");
+    assert!(err.contains(&format!("({})", explicit.display())), "{err}");
+
+    let err = check("");
+    assert!(!err.contains("Codex"), "{err}");
+    assert!(!app.join(".codex/config.toml").exists());
+    assert_eq!(fs::read_to_string(home_config).unwrap(), trusted_app);
+    assert_eq!(fs::read_to_string(override_config).unwrap(), untrusted);
+}
+
+#[test]
 fn a_worktree_is_trusted_through_its_main_checkout() {
     let w = World::new();
     fs::create_dir_all(w.app().join(".fl")).unwrap();
