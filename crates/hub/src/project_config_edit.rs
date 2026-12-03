@@ -20,8 +20,8 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
 use crate::project_config_lock::{self, target_path};
 use crate::project_init::{
-    InitError, config_project_tables, config_slug, conflict, failed, parse_config, remove_blocks,
-    same_root, write_atomic,
+    InitError, check_project_tracker, config_project_tables, config_slug, conflict, failed,
+    parse_config, remove_blocks, same_root, write_atomic,
 };
 
 fn journal_path(store: &Path) -> PathBuf {
@@ -279,9 +279,23 @@ impl ConfigChange {
         check(&doc)?;
         if blocks == self.after {
             // Also accepts an equivalent block applied manually.
+            self.check_tracker(path, &doc)?;
             return Ok(None);
         }
-        self.mutation.render(&self.slug, text, doc).map(Some)
+        let rendered = self.mutation.render(&self.slug, text, doc)?;
+        if !matches!(self.mutation, ConfigMutation::Remove) {
+            self.check_tracker(path, &parse_config(path, &rendered)?)?;
+        }
+        Ok(Some(rendered))
+    }
+
+    fn check_tracker(&self, path: &Path, doc: &DocumentMut) -> Result<(), InitError> {
+        match self.mutation {
+            ConfigMutation::Append(_) | ConfigMutation::AddTracker { .. } => {
+                check_project_tracker(doc, path, &self.slug)
+            }
+            ConfigMutation::Remove => Ok(()),
+        }
     }
 }
 

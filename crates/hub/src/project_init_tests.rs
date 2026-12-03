@@ -520,6 +520,37 @@ fn a_tracker_is_added_to_a_project_that_has_none_and_never_rebound() {
 }
 
 #[test]
+fn project_create_refuses_to_add_another_projects_tracker() {
+    let sb = Sandbox::new();
+    let mut parent = sb.request(&sb.dir("parent"));
+    parent.github = Some("Org/Team".into());
+    sb.init(&parent).unwrap();
+    let mut child = sb.request(&parent.path.join("child"));
+    child.git_init = false;
+    sb.init(&child).unwrap();
+
+    let config = sb.config();
+    let events = sb.workspace().registry_events_after(0).unwrap();
+    child.github = Some("org/team".into());
+    child.purpose = Some("Would update the child".into());
+    let message = conflict(sb.init(&child));
+    assert!(
+        message.contains("org/team") && message.contains("`parent`"),
+        "{message}"
+    );
+    assert_eq!(sb.config(), config);
+    assert_eq!(sb.workspace().registry_events_after(0).unwrap(), events);
+
+    child.github = Some("Org/Child".into());
+    let added = sb.init(&child).unwrap();
+    assert_eq!(added.tracker.unwrap().github, "Org/Child");
+    child.github = Some("org/child".into());
+    let config = sb.config();
+    sb.init(&child).unwrap();
+    assert_eq!(sb.config(), config);
+}
+
+#[test]
 fn adding_a_tracker_keeps_the_blocks_own_comments() {
     let sb = Sandbox::new();
     let root = sb.dir("annotated");
@@ -2562,6 +2593,88 @@ fn the_owner_creates_a_project_and_gets_its_summary() {
 }
 
 #[test]
+fn the_hub_refuses_a_shared_tracker_and_registers_the_nested_checkout_with_local_routing() {
+    let hub = Hub::new();
+    let parent = hub.work("Kaggle-Competitions");
+    let child = parent.join("Gaming-Agent");
+    assert_eq!(
+        hub.post(
+            OWNER,
+            &json!({ "kind": "virtual", "name": "Artificial-Humanity" })
+        )
+        .status,
+        201,
+    );
+    assert_eq!(
+        hub.post(
+            OWNER,
+            &json!({
+                "slug": "kaggle", "name": "Artificial-Humanity/Kaggle", "path": parent,
+                "github": "Artificial-Humanity/Kaggle-Competitions",
+                "git_init": true, "raise_format": true,
+            })
+        )
+        .status,
+        201,
+    );
+    fs::create_dir(&child).unwrap();
+    assert_eq!(
+        git(&child, &["rev-parse", "--show-toplevel"]),
+        parent.to_str().unwrap()
+    );
+
+    let config = fs::read_to_string(hub.config()).unwrap();
+    let events = hub.workspace().registry_events_after(0).unwrap();
+    let mut request = json!({
+        "slug": "gaming-agent", "name": "Artificial-Humanity/Kaggle/Gaming-Agent",
+        "path": child, "create_only": true, "github": "artificial-humanity/kaggle-competitions",
+    });
+    let rejected = hub.post(OWNER, &request);
+    assert_eq!(rejected.status, 409, "{}", text_of(&rejected));
+    assert!(error_of(&rejected).contains("`kaggle`"));
+    assert_eq!(fs::read_to_string(hub.config()).unwrap(), config);
+    assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
+    assert!(!hub.data_file("gaming-agent.fls").exists());
+    assert!(!child.join(".fl").exists());
+    assert!(!crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+
+    request.as_object_mut().unwrap().remove("github");
+    let local = hub.post(OWNER, &request);
+    assert_eq!(local.status, 201, "{}", text_of(&local));
+    let local = body_of(&local);
+    assert_eq!(local["ancestors"], json!(["artificial-humanity", "kaggle"]));
+    assert_eq!(local["tracker"], Value::Null);
+    assert_ne!(local["store_path"], hub.entry("kaggle")["store_path"]);
+    let child_store = hub.data_file("gaming-agent.fls");
+    let check_local_store = || {
+        let store = fl_store::open_store(&child_store).unwrap();
+        let projects = store.list_projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].root, child.to_str().unwrap());
+        assert_eq!(
+            store.routes(&projects[0].id).unwrap().unwrap(),
+            crate::project_init::default_routing_map(),
+        );
+    };
+    check_local_store();
+
+    let config = fs::read_to_string(hub.config()).unwrap();
+    let events = hub.workspace().registry_events_after(0).unwrap();
+    let another = parent.join("Another");
+    fs::create_dir(&another).unwrap();
+    let request = json!({
+        "github": "ARTIFICIAL-HUMANITY/Kaggle-Competitions",
+        "path": another, "purpose": "Would update the child",
+    });
+    let rejected = hub.patch(OWNER, "gaming-agent", &request);
+    assert_eq!(rejected.status, 409, "{}", text_of(&rejected));
+    assert!(error_of(&rejected).contains("`kaggle`"));
+    assert_eq!(fs::read_to_string(hub.config()).unwrap(), config);
+    assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
+    check_local_store();
+}
+
+#[test]
 fn a_project_is_made_without_git_unless_git_init_is_true() {
     let hub = Hub::new();
     let root = hub.work("plain");
@@ -4520,6 +4633,61 @@ fn linked_project_create_recovers_the_config_after_a_lost_ferrostore_reply() {
     assert!(config.starts_with(&changed));
     assert_eq!(config.matches("name = \"lab-child\"").count(), 1);
     assert_eq!(hub.workspace().registry_events_after(0).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn tracked_project_recovery_rechecks_the_repository_binding_before_publishing() {
+    use crate::project_delete::hooks::{self, Fault};
+
+    let hub = Hub::new();
+    let _server = serve_project_fixture(&hub);
+    let request = json!({
+        "name": "Lab/Child", "path": hub.work("child"), "github": "Org/Team",
+        "create_parent": true, "raise_format": true, "create_only": true,
+    });
+    hooks::inject(Fault::LoseCommitReplyAndDisconnect);
+    let uncertain = hub.post(OWNER, &request);
+    hooks::reset();
+    assert_eq!(uncertain.status, 500, "{}", text_of(&uncertain));
+    assert!(error_of(&uncertain).contains("outcome unconfirmed"));
+    assert!(!hub.config().exists());
+    let events = hub.workspace().registry_events_after(0).unwrap();
+
+    // Another workspace can update the same config while the first has an unresolved receipt.
+    let mut other = HubState::new(HubServerConfig {
+        store_path: hub.base.join("data/other.fls"),
+        ..hub.state.config.clone()
+    });
+    other.store_backend = Some(fl_store::BackendKind::Ferro);
+    let response = handle_http_request(
+        &other,
+        &HttpRequest::new("POST", "/api/v1/projects")
+            .with_header("Authorization", format!("Bearer {OWNER}"))
+            .with_json_body(&json!({ "path": hub.work("other"), "github": "org/team" })),
+    );
+    assert_eq!(response.status, 201, "{}", text_of(&response));
+    let config = fs::read_to_string(hub.config()).unwrap();
+
+    let retry = hub.post(OWNER, &request);
+    assert_eq!(retry.status, 409, "{}", text_of(&retry));
+    assert!(error_of(&retry).contains("`other`"));
+    assert_eq!(fs::read_to_string(hub.config()).unwrap(), config);
+    assert!(crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+    assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
+
+    let repaired = config.replace("org/team", "org/other");
+    fs::write(hub.config(), &repaired).unwrap();
+    let retry = hub.post(OWNER, &request);
+    assert_eq!(retry.status, 200, "{}", text_of(&retry));
+    assert!(!crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+    assert!(
+        fs::read_to_string(hub.config())
+            .unwrap()
+            .starts_with(&repaired)
+    );
+    assert_eq!(hub.entry("lab-child")["tracker"]["repo"], "Org/Team");
+    assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
 }
 
 #[cfg(unix)]

@@ -452,6 +452,52 @@ pub(crate) fn config_entries(
         .collect())
 }
 
+// The Hub's PR authority maps each repository to one slug and each slug to one repository.
+fn check_tracker_binding(
+    entries: &[ConfigEntry],
+    slug: &str,
+    github: &str,
+) -> Result<(), InitError> {
+    for entry in entries {
+        let (Some(other), Some((repo, _))) = (entry.slug(), &entry.tracker) else {
+            continue;
+        };
+        if validate_slug(&other).is_err() {
+            continue;
+        }
+        match (other == slug, repo.eq_ignore_ascii_case(github)) {
+            (false, true) => {
+                return Err(conflict(format!(
+                    "GitHub repository `{github}` is already bound to project `{other}`; project `{slug}` cannot also use it"
+                )));
+            }
+            (true, false) => {
+                return Err(conflict(format!(
+                    "project slug `{slug}` is bound to two GitHub repositories (`{repo}` and `{github}`)"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Check the edited project's bindings in the proposed config, including any other blocks
+/// that claim its slug or repository.
+pub(crate) fn check_project_tracker(
+    doc: &DocumentMut,
+    path: &Path,
+    slug: &str,
+) -> Result<(), InitError> {
+    let entries = config_entries(doc, path)?;
+    for entry in entries.iter().filter(|e| e.slug().as_deref() == Some(slug)) {
+        if let Some((repo, _)) = &entry.tracker {
+            check_tracker_binding(&entries, slug, repo)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn config_project_tables<'a>(
     doc: &'a DocumentMut,
     path: &Path,
@@ -937,6 +983,11 @@ fn resolve_project(
         ),
         (None, None) => (None, false),
     };
+    if (here.is_none() || adds_tracker)
+        && let Some(tracker) = &tracker
+    {
+        check_tracker_binding(entries, &slug, &tracker.github)?;
+    }
 
     Ok(Resolved {
         slug,
