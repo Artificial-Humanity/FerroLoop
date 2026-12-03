@@ -7052,15 +7052,16 @@ fn remove_routes_locked(
 ///
 /// Directory a spin-up should start in when the request names none.
 ///
-/// Named config and its explicit cwd policy take precedence. A linked physical project uses
-/// its exact registered root by default. Flat bindings keep the workspace umbrella, and
-/// unbound projects keep the legacy catalog and directory fallbacks.
+/// A local named config binding takes precedence. A binding matching a linked physical
+/// project's registered root defaults to that exact directory. Flat and pathless projects
+/// keep the workspace umbrella and legacy fallbacks.
 fn resolve_project_cwd<S: AgentRegistry + Catalog>(
     store: &S,
     project: &str,
     workspace_root: Option<&Path>,
     home_override: Option<&Path>,
 ) -> Result<Option<String>, LifecycleError> {
+    use crate::hydration::{anchored_registered_dir, same_registered_path};
     use crate::project_init::{
         binding_config_entries, read_config, resolve_bound_project, user_config_path,
     };
@@ -7071,11 +7072,8 @@ fn resolve_project_cwd<S: AgentRegistry + Catalog>(
         .filter(|area| area.parent.is_some())
         .and_then(|area| area.path.as_deref())
         .map(Path::new);
-    let linked_root = |path: &Path| {
-        crate::hydration::anchored_registered_dir(path).ok_or_else(|| {
-            LifecycleError::Invalid(format!("registered project root unavailable for {project}"))
-        })
-    };
+    let unavailable =
+        || LifecycleError::Invalid(format!("registered project root unavailable for {project}"));
     if let Some(config) = user_config_path(home_override) {
         let entries = read_config(&config)
             .and_then(|doc| binding_config_entries(&doc, &config))
@@ -7088,14 +7086,25 @@ fn resolve_project_cwd<S: AgentRegistry + Catalog>(
         if let Some((root, exact)) =
             resolve_bound_project(&entries, project).map_err(LifecycleError::Invalid)?
         {
-            let explicit_policy = entries.iter().any(|entry| {
-                entry.cwd.is_some()
-                    && entry
-                        .slug()
-                        .is_some_and(|slug| slug.eq_ignore_ascii_case(project))
+            let mut bindings = entries.iter().filter(|entry| {
+                entry
+                    .slug()
+                    .is_some_and(|slug| slug.eq_ignore_ascii_case(project))
             });
-            let linked_exact = if !explicit_policy && let Some(path) = linked_path {
-                linked_root(path)? == root
+            let linked_exact = if let Some(path) = linked_path
+                && bindings.clone().all(|entry| entry.cwd.is_none())
+            {
+                match anchored_registered_dir(path) {
+                    Some(registered) => registered == root,
+                    // A config entry with the same path cannot make a redirected root
+                    // valid. A distinct local binding can provide a replica-local root.
+                    None if bindings
+                        .any(|entry| same_registered_path(Path::new(&entry.root), path)) =>
+                    {
+                        return Err(unavailable());
+                    }
+                    None => false,
+                }
             } else {
                 false
             };
@@ -7113,10 +7122,12 @@ fn resolve_project_cwd<S: AgentRegistry + Catalog>(
             return Ok(Some(cwd.display().to_string()));
         }
     }
-    // Ordinary registry sync cannot replace a linked physical root. A bare flat area,
-    // however, can have a path from another replica; leave its legacy fallbacks intact.
-    if let Some(path) = linked_path {
-        return Ok(Some(linked_root(path)?.display().to_string()));
+    // Linked roots can be imported from another replica. Require a local binding so both
+    // launch and hydration use the project it names, even if a decoy shares the slug.
+    if linked_path.is_some() {
+        return Err(LifecycleError::Invalid(format!(
+            "linked project `{project}` has no local project binding"
+        )));
     }
     if let Ok(projects) = store.list_projects() {
         for item in projects {
@@ -15182,7 +15193,7 @@ mod tests {
 
     #[test]
     fn spin_up_uses_the_linked_root_unless_the_cwd_policy_is_explicit() {
-        for policy in [None, Some(""), Some("cwd='exact'"), Some("cwd='workspace'")] {
+        for policy in ["", "cwd='exact'", "cwd='workspace'"] {
             let home = TempDir::new().unwrap();
             let workspace = home.path().join("workspace");
             let umbrella = workspace.join("Kaggle");
@@ -15194,12 +15205,10 @@ mod tests {
             let store = MemStore::default();
             store.add_project(decoy.to_str().unwrap()).unwrap();
             register_linked_project(&store, &root);
-            if let Some(policy) = policy {
-                write_project_bindings(home.path(), std::slice::from_ref(&root));
-                let config = home.path().join(".config/fl/config.toml");
-                let text = std::fs::read_to_string(&config).unwrap();
-                std::fs::write(config, format!("{text}{policy}\n")).unwrap();
-            }
+            write_project_bindings(home.path(), std::slice::from_ref(&root));
+            let config = home.path().join(".config/fl/config.toml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(config, format!("{text}{policy}\n")).unwrap();
             let mut e = env(&home);
             e.workspace_root = Some(&workspace);
             let mut request = req("ada", "assistant", "claude");
@@ -15208,7 +15217,7 @@ mod tests {
             let record = find_hosted_session(&store, &[&spun.session_id])
                 .unwrap()
                 .unwrap();
-            let expected = if policy == Some("cwd='workspace'") {
+            let expected = if policy == "cwd='workspace'" {
                 umbrella.canonicalize().unwrap()
             } else {
                 root
@@ -15218,38 +15227,76 @@ mod tests {
     }
 
     #[test]
-    fn linked_project_with_an_unavailable_root_refuses_before_registration() {
+    fn linked_project_without_a_local_binding_refuses_before_registration() {
         let home = TempDir::new().unwrap();
         let decoy = home.path().join("audio-suite");
+        let root = home.path().join("Kaggle/Competition");
         std::fs::create_dir(&decoy).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
         let mut e = env(&home);
         e.workspace_root = Some(home.path());
-        for unavailable in [
-            home.path().join("missing/nested"),
-            PathBuf::from("audio-suite"),
-        ] {
-            let store = MemStore::default();
-            store.add_project(decoy.to_str().unwrap()).unwrap();
-            register_linked_project(&store, &unavailable);
-            let mut request = req("ada", "assistant", "claude");
-            request.project = "audio-suite".into();
-            let error = spin_up(&store, &e, &request, "owner", Caller::Owner).unwrap_err();
-            assert_eq!(
-                error,
-                LifecycleError::Invalid(
-                    "registered project root unavailable for audio-suite".into()
-                )
-            );
-            assert!(store.agent_by_name("ada").unwrap().is_none());
-            assert!(
-                find_hosted_session(&store, &["claude:ada"])
-                    .unwrap()
-                    .is_none()
-            );
+        let store = MemStore::default();
+        store.add_project(decoy.to_str().unwrap()).unwrap();
+        register_linked_project(&store, &root.canonicalize().unwrap());
+        let mut request = req("ada", "assistant", "claude");
+        request.project = "audio-suite".into();
+        let error = spin_up(&store, &e, &request, "owner", Caller::Owner).unwrap_err();
+        assert_eq!(
+            error,
+            LifecycleError::Invalid(
+                "linked project `audio-suite` has no local project binding".into()
+            )
+        );
+        assert!(store.agent_by_name("ada").unwrap().is_none());
+        assert!(
+            find_hosted_session(&store, &["claude:ada"])
+                .unwrap()
+                .is_none()
+        );
 
-            request.cwd = Some(decoy.display().to_string());
-            spin_up(&store, &e, &request, "owner", Caller::Owner).unwrap();
-        }
+        request.cwd = Some(root.display().to_string());
+        spin_up(&store, &e, &request, "owner", Caller::Owner).unwrap();
+    }
+
+    #[test]
+    fn linked_project_retains_a_distinct_named_binding_on_this_replica() {
+        let home = TempDir::new().unwrap();
+        let workspace = home.path().join("workspace");
+        let local = workspace.join("Kaggle/Competition");
+        std::fs::create_dir_all(&local).unwrap();
+        write_project_bindings(home.path(), &[local]);
+        let store = MemStore::default();
+        register_linked_project(&store, &home.path().join("unavailable/elsewhere"));
+        let actual =
+            resolve_project_cwd(&store, "audio-suite", Some(&workspace), Some(home.path()))
+                .unwrap();
+        assert_eq!(
+            actual.as_deref(),
+            workspace.join("Kaggle").canonicalize().unwrap().to_str()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_project_refuses_a_matching_binding_redirected_after_registration() {
+        let home = TempDir::new().unwrap();
+        let original = home.path().join("original");
+        let decoy = home.path().join("decoy");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&decoy).unwrap();
+        let original = original.canonicalize().unwrap();
+        write_project_bindings(home.path(), std::slice::from_ref(&original));
+        let store = MemStore::default();
+        register_linked_project(&store, &original);
+        std::fs::remove_dir(&original).unwrap();
+        std::os::unix::fs::symlink(decoy, &original).unwrap();
+        let error =
+            resolve_project_cwd(&store, "audio-suite", Some(home.path()), Some(home.path()))
+                .unwrap_err();
+        assert_eq!(
+            error,
+            LifecycleError::Invalid("registered project root unavailable for audio-suite".into())
+        );
     }
 
     #[test]
@@ -15404,6 +15451,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let workspace = workspace.canonicalize().unwrap();
         let root = root.canonicalize().unwrap();
+        write_project_bindings(home.path(), std::slice::from_ref(&root));
         let store = MemStore::default();
         register_linked_project(&store, &root);
         let fake = FakeRuntime::default();

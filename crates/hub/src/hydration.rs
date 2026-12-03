@@ -82,12 +82,12 @@ pub(crate) fn anchored_registered_dir(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn same_registered_path(path: &Path, canonical: &Path) -> bool {
+pub(crate) fn same_registered_path(path: &Path, canonical: &Path) -> bool {
     path == canonical
 }
 
 #[cfg(windows)]
-fn same_registered_path(path: &Path, canonical: &Path) -> bool {
+pub(crate) fn same_registered_path(path: &Path, canonical: &Path) -> bool {
     path == canonical || same_windows_path_spelling(path, canonical)
 }
 
