@@ -129,6 +129,7 @@ pub fn check_permission_syntax_isolation(
         if component
             .package
             .as_deref()
+            .map(str::trim)
             .is_some_and(|package| PERMISSION_SYNTAX_PACKAGES.contains(&package))
         {
             for edge in model
@@ -165,7 +166,7 @@ pub(crate) fn check_codex_config_syntax_isolation(
         }
     }
     for component in &model.components {
-        if component.package.as_deref() == Some(CODEX_CONFIG_SYNTAX_PACKAGE) {
+        if component.package.as_deref().map(str::trim) == Some(CODEX_CONFIG_SYNTAX_PACKAGE) {
             for edge in model.edges.iter().filter(|edge| edge.from == component.id) {
                 problems.insert(format!(
                     "component `{}` must not depend on `{}`",

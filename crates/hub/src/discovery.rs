@@ -6754,12 +6754,12 @@ fn cargo_workspace_pointer(directory: &Path, manifest: &toml::Value) -> Option<P
     Some(normalized.join("Cargo.toml"))
 }
 
-/// Normal and build dependency tables, including target-specific forms. Also reads
-/// development dependencies for syntax leaves that must stay isolated across all targets.
-fn manifest_dependency_tables(parsed: &toml::Value, include_dev: bool) -> Vec<&toml::value::Table> {
+/// Normal and build dependency tables, including target-specific forms. Syntax leaves also
+/// scan development dependencies and the underscore spellings Cargo accepts before edition 2024.
+fn manifest_dependency_tables(parsed: &toml::Value, syntax_leaf: bool) -> Vec<&toml::value::Table> {
     let mut sections = vec!["dependencies", "build-dependencies"];
-    if include_dev {
-        sections.push("dev-dependencies");
+    if syntax_leaf {
+        sections.extend(["dev-dependencies", "build_dependencies", "dev_dependencies"]);
     }
     let mut tables: Vec<&toml::value::Table> = sections
         .iter()
@@ -7505,63 +7505,74 @@ mod tests {
         let workspace = "[workspace]\nmembers = [\"adapters/codex/config-syntax\"]\n\
                          [workspace.dependencies]\n";
         let leaf = fl_core::install::CODEX_CONFIG_SYNTAX_PACKAGE;
-        let package = format!("[package]\nname = {leaf:?}\nversion = \"0.1.0\"\n");
-        fs::write(&workspace_manifest, format!("{workspace}toml = \"1\"\n")).unwrap();
-        fs::write(
-            &manifest,
-            format!("{package}[dependencies]\ntoml.workspace = true\n"),
-        )
-        .unwrap();
+        let package =
+            format!("[package]\nname = {leaf:?}\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+        let allowed = format!("{workspace}toml = \"1\"\n");
+        let disallowed = format!(
+            "{workspace}toml = {{ package = \"ferrohost-contracts\", path = \"contracts\" }}\n"
+        );
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut model: ArchitectureModel =
             toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
                 .unwrap();
-        assert!(
-            scan_cargo_architecture_conformance(tmp.path(), &model)
+        let forbidden = |model: &ArchitectureModel| -> BTreeSet<_> {
+            scan_cargo_architecture_conformance(tmp.path(), model)
                 .unwrap()
                 .violations
-                .iter()
-                .all(|violation| !matches!(
-                    violation,
-                    fl_core::ArchViolation::ForbiddenDependency { .. }
-                ))
+                .into_iter()
+                .filter_map(|violation| match violation {
+                    fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
+                    _ => None,
+                })
+                .collect()
+        };
+        let package_problem = format!(
+            "package `{leaf}` must not depend on `ferrohost-contracts` (in `{manifest_path}`)"
         );
 
-        fs::write(
-            &workspace_manifest,
-            format!(
-                "{workspace}toml = {{ package = \"ferrohost-contracts\", path = \"contracts\" }}\n"
-            ),
-        )
-        .unwrap();
-        fs::write(
-            &manifest,
-            format!("{package}[target.'cfg(windows)'.dev-dependencies]\ntoml.workspace = true\n"),
-        )
-        .unwrap();
-        model.edges.push(fl_core::ArchEdge {
-            from: "ferrohost_codex_config_syntax".into(),
-            to: "ferrohost_contracts".into(),
-            label: "invalid model edge".into(),
-        });
-        let violations = scan_cargo_architecture_conformance(tmp.path(), &model)
-            .unwrap()
-            .violations;
-        let forbidden: BTreeSet<_> = violations
-            .into_iter()
-            .filter_map(|violation| match violation {
-                fl_core::ArchViolation::ForbiddenDependency { evidence } => Some(evidence),
-                _ => None,
-            })
-            .collect();
+        for table in [
+            "dependencies",
+            "target.'cfg(windows)'.dev-dependencies",
+            "build_dependencies",
+            "dev_dependencies",
+            "target.'cfg(unix)'.build_dependencies",
+            "target.'cfg(windows)'.dev_dependencies",
+        ] {
+            fs::write(
+                &manifest,
+                format!("{package}[{table}]\ntoml.workspace = true\n"),
+            )
+            .unwrap();
+            fs::write(&workspace_manifest, &allowed).unwrap();
+            assert!(forbidden(&model).is_empty(), "[{table}]");
+            fs::write(&workspace_manifest, &disallowed).unwrap();
+            assert_eq!(
+                forbidden(&model),
+                BTreeSet::from([package_problem.clone()]),
+                "[{table}]"
+            );
+        }
+
+        fs::write(&workspace_manifest, &allowed).unwrap();
+        for package in [leaf, "ferrohost-claude-settings-syntax"] {
+            let component = model
+                .components
+                .iter_mut()
+                .find(|component| component.package.as_deref() == Some(package))
+                .unwrap();
+            component.package = Some(format!(" {package} "));
+            model.edges.push(fl_core::ArchEdge {
+                from: component.id.clone(),
+                to: "fl_core".into(),
+                label: "invalid model edge".into(),
+            });
+        }
         assert_eq!(
-            forbidden,
+            forbidden(&model),
             BTreeSet::from([
-                "component `ferrohost_codex_config_syntax` must not depend on `ferrohost_contracts`"
+                "component `ferrohost_codex_config_syntax` must not depend on `fl_core`".to_owned(),
+                "component `ferrohost_claude_settings_syntax` must not depend on `fl_core`"
                     .to_owned(),
-                format!(
-                    "package `{leaf}` must not depend on `ferrohost-contracts` (in `{manifest_path}`)"
-                ),
             ])
         );
     }
