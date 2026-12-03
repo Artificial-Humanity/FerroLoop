@@ -269,6 +269,105 @@ fn owner_hub_fixture_times_out_when_child_stays_silent() {
 }
 
 #[test]
+fn antigravity_terminal_launch_uses_native_flags_and_wire_environment() {
+    let f = Fixture::new();
+    let root = f.root.path();
+    let binary = root.join("custom agy");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+printf '%s\000' "$@" > agy.argv
+printf '%s\n' "$AGENT_PERSONA" "$FL_HOSTED_ID" "$AGENT_HYDRATION_GENERATION" > agy.env
+printf '%s\n' 'Do you trust the contents of this project?'
+IFS= read -r answer
+printf '%s\n' "$answer" > agy.trust
+exec /bin/cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let spawn = |posture: &str| {
+        f.command()
+            .env("FL_WIRE_AGY_BIN", &binary)
+            .args([
+                "agent",
+                "spin-up",
+                "ada",
+                "--project",
+                "FerroLoop",
+                "--role",
+                "assistant",
+                "--vendor",
+                "antigravity",
+                "--model",
+                "Argon",
+                "--thinking-level",
+                "high",
+                "--posture",
+                posture,
+                "--by",
+                "owner",
+                "--json",
+                "--cwd",
+            ])
+            .arg(root)
+            .output()
+            .unwrap()
+    };
+    let refused = spawn("ask");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(stderr.contains("no explicit ask mode"), "{stderr}");
+    assert!(!root.join("agy.argv").exists());
+
+    let started = spawn("plan");
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let response: Value = serde_json::from_slice(&started.stdout).unwrap();
+    assert_eq!(response["runtime_spawned"], true, "{response}");
+    let argv = std::fs::read_to_string(root.join("agy.argv")).unwrap();
+    let argv: Vec<_> = argv.split_terminator('\0').collect();
+    assert_eq!(
+        &argv[..6],
+        [
+            "--mode",
+            "plan",
+            "--remote-control",
+            "--model",
+            "gemini-4-argon-high",
+            "--prompt-interactive"
+        ],
+    );
+    assert_eq!(argv[6..], [response["prompt"].as_str().unwrap()]);
+    let env = std::fs::read_to_string(root.join("agy.env")).unwrap();
+    assert_eq!(
+        env.lines().collect::<Vec<_>>(),
+        [
+            "ada",
+            "antigravity:ada",
+            response["hydration_generation"].as_str().unwrap()
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let trust = loop {
+        if let Ok(trust) = std::fs::read_to_string(root.join("agy.trust"))
+            && !trust.is_empty()
+        {
+            break trust;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "trust prompt did not receive Enter"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(trust, "\n");
+}
+
+#[test]
 fn host_list_preserves_live_rows_without_migrating_a_store() {
     let f = Fixture::new();
     f.raw_spawn("Ada.claude", Some("claude:ada"));

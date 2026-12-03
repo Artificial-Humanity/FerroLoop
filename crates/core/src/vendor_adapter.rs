@@ -42,7 +42,8 @@ pub use ferrohost_contracts::{
 pub use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AttachOrResumeRequest, Launch, LaunchPrerequisiteRefusal,
     LaunchSignInIssue, PostCompactionContext, Session, TeardownOutcome, TeardownTarget,
-    VendorAdapterError, VendorDaemonLaunchEvidence, VendorLaunchPlan, VendorLaunchRequest,
+    TerminalLaunch, VendorAdapterError, VendorDaemonLaunchEvidence, VendorLaunchPlan,
+    VendorLaunchRequest,
 };
 
 // The Catalog contract is new in phase 2 and keeps its `ferrohost-contracts` names. They are

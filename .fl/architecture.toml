@@ -126,7 +126,7 @@ paths = ["crates/vendor-adapters/**"]
 id = "ferrohost_adapter_antigravity"
 title = "FerroHost Antigravity Adapter"
 kind = "crate"
-description = "Antigravity native model and effort catalog and Doctor evidence"
+description = "Antigravity native model and effort catalog, terminal launch, and Doctor evidence"
 package = "ferrohost-adapter-antigravity"
 paths = ["submodules/FerroHost/adapters/antigravity/**"]
 
@@ -379,12 +379,12 @@ label = "connects to fl-host for status, list, capture, send, and kill CLI subco
 [[edges]]
 from = "fl_core"
 to = "ferrohost_contracts"
-label = "re-exports the Doctor contract and the launch, session and permission data types under their old names"
+label = "re-exports Doctor, TerminalLaunch, and vendor launch, session and permission types"
 
 [[edges]]
 from = "fl_wire"
 to = "ferrohost_contracts"
-label = "re-exports the CLI launch spec, launch options and startup prompt rule under the old vendor_adapter names"
+label = "adapts the native terminal capability to Wire launch and admission"
 
 [[edges]]
 from = "fl_vendor_adapters"
@@ -394,7 +394,7 @@ label = "implements VendorHostAdapter and RuntimePort domain contracts"
 [[edges]]
 from = "fl_vendor_adapters"
 to = "ferrohost_adapter_antigravity"
-label = "composes the native catalog and Doctor evidence"
+label = "provides the native catalog, terminal launch, and Doctor evidence"
 
 [[edges]]
 from = "fl_vendor_adapters"
@@ -419,7 +419,7 @@ label = "reuses bounded readers and catalog parse primitives"
 [[edges]]
 from = "ferrohost_adapter_antigravity"
 to = "ferrohost_contracts"
-label = "implements the Catalog and Doctor contracts"
+label = "implements the Catalog, TerminalLaunch, and Doctor contracts"
 
 [[edges]]
 from = "ferrohost_adapter_grok"
@@ -489,6 +489,6 @@ label = "uses neutral catalog and Doctor types"
 [[edges]]
 from = "fl_cli"
 to = "fl_vendor_adapters"
-label = "composes concrete vendor host adapters into the runtime registry"
+label = "composes concrete vendor adapters into the runtime registries"
 
 

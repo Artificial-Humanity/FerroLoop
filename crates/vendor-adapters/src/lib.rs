@@ -46,7 +46,7 @@ pub mod local_wire_copies {
 
 use std::sync::Arc;
 
-use fl_core::vendor_adapter::{CatalogRegistry, valid_release_version};
+use fl_core::vendor_adapter::{CatalogRegistry, TerminalLaunch, valid_release_version};
 use fl_core::{VendorHostAdapterRegistry, VendorVersionRegistry};
 
 /// The permission arguments of a host launch or resume plan. The caller's precompiled
@@ -85,6 +85,14 @@ pub fn default_vendor_host_adapter_registry() -> VendorHostAdapterRegistry {
     registry.register(Arc::new(ClaudeHostAdapter::new()));
     registry.register(Arc::new(CodexHostAdapter::new()));
     registry
+}
+
+/// Native terminal implementations for the executable's Wire CLI registry.
+pub fn default_terminal_adapters() -> impl IntoIterator<Item = Arc<dyn TerminalLaunch>> {
+    [
+        Arc::new(ferrohost_adapter_antigravity::AntigravityTerminalAdapter)
+            as Arc<dyn TerminalLaunch>,
+    ]
 }
 
 /// Compose the version adapters separately from the hosted session operation adapters.

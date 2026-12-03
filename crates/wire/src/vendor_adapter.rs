@@ -12,14 +12,17 @@ pub use fl_core::vendor_adapter::{
 
 // The launch and screen data types live in `ferrohost-contracts`. These re-exports keep the old
 // paths.
+pub use ferrohost_contracts::argv::{
+    is_plain_model_id, positional_prompt_argument as muse_prompt_argument,
+};
 pub use ferrohost_contracts::{LaunchSpec, StartupPromptRule, VendorLaunchOptions};
 // The contracts the CLI tier implements. Re-exported so FerroLoop callers can name them here.
-pub use ferrohost_contracts::{Adapter, Launch, Screen, Session};
+pub use ferrohost_contracts::{Adapter, Launch, Screen, Session, TerminalLaunch};
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use fl_core::VendorAdapterError;
 use fl_core::permissions::{
@@ -432,15 +435,6 @@ pub fn split_window_tag(id: &str) -> Option<(&str, &str)> {
     valid.then_some((base, tag))
 }
 
-/// `true` for `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
-pub fn is_plain_model_id(id: &str) -> bool {
-    id.len() <= 64
-        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 /// A plain model id cannot be interpreted as a command-line option. It may end in ONE
 /// context-window tag (`opus[1m]`, `sonnet[1m]`: [`split_window_tag`]); no other bracket is
 /// accepted.
@@ -491,16 +485,6 @@ pub fn agy_cli_model_id(model: &str, thinking_level: Option<&str>) -> String {
 /// dropped, never escaped.
 pub fn plain_thinking_level(level: Option<&str>) -> Option<&str> {
     level.map(str::trim).filter(|l| is_plain_model_id(l))
-}
-
-/// The prompt as a positional CLI argument. A prompt starting with `-` is given a neutral
-/// leading word so it cannot be read as a flag.
-pub fn muse_prompt_argument(prompt: &str) -> String {
-    if prompt.starts_with('-') {
-        format!("Prompt: {prompt}")
-    } else {
-        prompt.to_string()
-    }
 }
 
 /// `AGENT_PERSONA` (omitted for `codex`, which shares one `codex app-server` daemon across
@@ -953,6 +937,8 @@ impl Session for CodexCliAdapter {}
 
 impl Screen for CodexCliAdapter {}
 
+/// Compatibility adapter for library callers using Wire without executable composition.
+/// The shipped executable supplies the native FerroHost terminal adapter at startup.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AntigravityCliAdapter;
 
@@ -1323,10 +1309,83 @@ impl Screen for OllamaCliAdapter {}
 // HostVendorAdapterRegistry
 // ---------------------------------------------------------------------------
 
+/// Adapt a native terminal capability to Wire's launch/admission boundary. Route registration,
+/// hosted session operations and resume keep their Wire defaults.
+#[derive(Debug)]
+struct TerminalCliAdapter {
+    terminal: Arc<dyn TerminalLaunch>,
+}
+
+impl Adapter for TerminalCliAdapter {
+    fn vendor_id(&self) -> &'static str {
+        self.terminal.vendor_id()
+    }
+}
+
+impl Launch for TerminalCliAdapter {
+    fn default_binary(&self) -> &str {
+        self.terminal.default_binary()
+    }
+
+    fn check_thinking_level(&self, model: Option<&str>, level: &str) -> Result<(), String> {
+        self.terminal.check_thinking_level(model, level)
+    }
+}
+
+impl Session for TerminalCliAdapter {}
+
+impl Screen for TerminalCliAdapter {
+    fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
+        self.terminal.startup_prompt_rules()
+    }
+}
+
+impl VendorCliAdapter for TerminalCliAdapter {
+    fn binary_env_var(&self) -> Option<&str> {
+        self.terminal.binary_env_var()
+    }
+
+    fn normalize_model(&self, requested: Option<&str>) -> Option<String> {
+        self.terminal.normalize_model(requested)
+    }
+
+    fn supports_remote_control(&self) -> bool {
+        self.terminal.supports_remote_control()
+    }
+
+    fn remote_control_args(&self, _persona: &str) -> Vec<String> {
+        self.terminal.remote_control_args()
+    }
+
+    fn build_launch_spec_with_options(
+        &self,
+        persona: &str,
+        model: Option<&str>,
+        thinking_level: Option<&str>,
+        prompt: &str,
+        home: Option<&Path>,
+        options: VendorLaunchOptions,
+    ) -> Result<LaunchSpec, String> {
+        let permission_args = self.launch_permission_args(&options)?;
+        let mut spec = self.terminal.build_launch_spec(
+            self.resolve_binary(home),
+            model,
+            thinking_level,
+            prompt,
+            permission_args,
+            options.remote_control,
+        );
+        spec.env = launch_env_for_vendor(self.vendor_id(), persona, home);
+        Ok(spec)
+    }
+}
+
 #[derive(Debug)]
 pub struct HostVendorAdapterRegistry {
-    adapters: RwLock<BTreeMap<String, Arc<dyn VendorCliAdapter>>>,
+    adapters: BTreeMap<String, Arc<dyn VendorCliAdapter>>,
 }
+
+static VENDOR_CLI_ADAPTERS: OnceLock<HostVendorAdapterRegistry> = OnceLock::new();
 
 impl Default for HostVendorAdapterRegistry {
     fn default() -> Self {
@@ -1343,34 +1402,45 @@ impl Default for HostVendorAdapterRegistry {
         for adapter in builtins {
             map.insert(adapter.vendor_id().to_string(), adapter);
         }
-        Self {
-            adapters: RwLock::new(map),
-        }
+        Self { adapters: map }
     }
 }
 
 impl HostVendorAdapterRegistry {
+    /// Compose terminal capabilities into a registry before publishing it. An adapter for an
+    /// existing vendor replaces the whole Wire CLI entry, so use this for vendors whose route
+    /// admission and hosted session operations use the Wire defaults.
+    pub fn with_terminal_adapters(
+        adapters: impl IntoIterator<Item = Arc<dyn TerminalLaunch>>,
+    ) -> Self {
+        let mut registry = Self::default();
+        for terminal in adapters {
+            let key = terminal.vendor_id().trim().to_ascii_lowercase();
+            registry
+                .adapters
+                .insert(key, Arc::new(TerminalCliAdapter { terminal }));
+        }
+        registry
+    }
+
+    /// Use `registry` for global Wire and Hub CLI operations. Call before the first global
+    /// lookup, list or binary probe. If there is already a global registry, return the proposed
+    /// registry and keep using the original.
+    pub fn install_global(registry: Self) -> Result<(), Self> {
+        VENDOR_CLI_ADAPTERS.set(registry)
+    }
+
     pub fn global() -> &'static Self {
-        static REGISTRY: OnceLock<HostVendorAdapterRegistry> = OnceLock::new();
-        REGISTRY.get_or_init(Self::default)
+        VENDOR_CLI_ADAPTERS.get_or_init(Self::default)
     }
 
     pub fn lookup(&self, vendor: &str) -> Option<Arc<dyn VendorCliAdapter>> {
         let key = vendor.trim().to_ascii_lowercase();
-        self.adapters
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
+        self.adapters.get(&key).cloned()
     }
 
     pub fn list(&self) -> Vec<Arc<dyn VendorCliAdapter>> {
-        self.adapters
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect()
+        self.adapters.values().cloned().collect()
     }
 }
 
@@ -1589,6 +1659,21 @@ mod tests {
     use fl_host_proto::{
         ChildRecord, HostInstance, InputState, SessionEpoch, SessionMode, SpawnKind, StreamId,
     };
+
+    #[test]
+    fn global_terminal_install_after_first_use_keeps_the_embedded_default() {
+        let before = lookup_vendor_cli_adapter("antigravity").unwrap();
+        assert!(
+            HostVendorAdapterRegistry::install_global(HostVendorAdapterRegistry::default())
+                .is_err()
+        );
+        let after = lookup_vendor_cli_adapter("antigravity").unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
+        assert_eq!(
+            after.normalize_model(Some("argon")),
+            Some("gemini-4-argon-medium".into())
+        );
+    }
 
     /// Every CLI launch spec builder puts the caller's precompiled permission arguments where
     /// its permission flags go, and compiles or adds none of its own: neither a `bypass` posture

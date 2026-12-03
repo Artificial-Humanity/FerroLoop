@@ -781,6 +781,12 @@ fn tracker_for(
     Ok(store_side)
 }
 
+fn composed_terminal_adapters() -> fl_wire::vendor_adapter::HostVendorAdapterRegistry {
+    fl_wire::vendor_adapter::HostVendorAdapterRegistry::with_terminal_adapters(
+        fl_vendor_adapters::default_terminal_adapters(),
+    )
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("--session-supervisor") => {
@@ -799,6 +805,11 @@ fn main() {
         }
         _ => {}
     }
+
+    // Wire and Hub look up CLI adapters through the same registry. Compose it before
+    // parsing either the normal command line or an alternate executable name.
+    fl_wire::vendor_adapter::HostVendorAdapterRegistry::install_global(composed_terminal_adapters())
+        .expect("CLI adapters already initialized before command dispatch");
 
     let argv0_stem = std::env::args_os()
         .next()
@@ -1704,6 +1715,147 @@ fn run(cli: Cli) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn composed_antigravity_terminal_keeps_wire_launch_and_admission_behavior() {
+        use fl_core::At;
+        use fl_core::permissions::Posture;
+        use fl_wire::identity::{RouteEntry, VendorRoute};
+        use fl_wire::vendor_adapter::{HostVendorAdapterRegistry, VendorLaunchOptions};
+
+        let registry = composed_terminal_adapters();
+        let native = registry.lookup(" ANTIGRAVITY ").unwrap();
+        let embedded = HostVendorAdapterRegistry::default()
+            .lookup("antigravity")
+            .unwrap();
+        // Launch output is intentionally equal, so also check which implementation was selected.
+        assert!(format!("{native:?}").contains("AntigravityTerminalAdapter"));
+        assert_eq!(native.binary_env_var(), Some("FL_WIRE_AGY_BIN"));
+        assert_eq!(
+            native.normalize_model(Some("Argon-4.0")),
+            embedded.normalize_model(Some("Argon-4.0"))
+        );
+        assert!(native.supports_remote_control());
+        assert_eq!(
+            native.remote_control_args("ada"),
+            embedded.remote_control_args("ada")
+        );
+        assert_eq!(
+            native.startup_prompt_rules(),
+            embedded.startup_prompt_rules()
+        );
+        assert_eq!(
+            native.check_thinking_level(Some("gpt-oss-120b"), "high"),
+            embedded.check_thinking_level(Some("gpt-oss-120b"), "high"),
+        );
+        assert!(native.tool_processes_descend_from_cli());
+        let route = VendorRoute::Agy {
+            conversation_id: "native-id".into(),
+            ls_pid: None,
+            ls_address: None,
+            csrf_token: None,
+            agentapi_exe: None,
+        };
+        for adapter in [&native, &embedded] {
+            assert_eq!(adapter.registration_native_id(&route), None);
+        }
+        let entry = RouteEntry {
+            persona: "ada".into(),
+            route,
+            updated_at: At::from_unix_millis(1),
+            identity_at: Some(At::from_unix_millis(1)),
+            explicit: true,
+            hosted_id: Some("antigravity:ada".into()),
+            hydration_generation: Some("fixture-generation".into()),
+            registered_hosted_native_id: Some("native-id".into()),
+            pid_start_time: Some(1),
+        };
+        for adapter in [&native, &embedded] {
+            assert!(!adapter.validate_registration(&entry, "ada", "native-id"));
+            assert_eq!(
+                adapter
+                    .build_resume_spec_with_options(
+                        "ada",
+                        "native-id",
+                        None,
+                        None,
+                        None,
+                        VendorLaunchOptions::default(),
+                    )
+                    .unwrap_err(),
+                "vendor `antigravity` does not support CLI resume launch specs",
+            );
+        }
+
+        let launch = |options: VendorLaunchOptions| {
+            let model = Some("Argon-4.0-low");
+            let level = Some(" HIGH ");
+            let prompt = "--a prompt";
+            let actual = native.build_launch_spec_with_options(
+                "ada",
+                model,
+                level,
+                prompt,
+                None,
+                options.clone(),
+            );
+            let expected =
+                embedded.build_launch_spec_with_options("ada", model, level, prompt, None, options);
+            assert_eq!(actual, expected);
+            actual
+        };
+        let options = VendorLaunchOptions {
+            remote_control: true,
+            posture: Posture::Plan,
+            ..VendorLaunchOptions::default()
+        };
+        let compiled = launch(options.clone()).unwrap();
+        assert_eq!(
+            &compiled.argv[1..],
+            [
+                "--mode",
+                "plan",
+                "--remote-control",
+                "--model",
+                "gemini-4-argon-high",
+                "--prompt-interactive",
+                "Prompt: --a prompt"
+            ],
+        );
+        assert_eq!(compiled.env, [("AGENT_PERSONA".into(), "ada".into())]);
+        let ask = VendorLaunchOptions {
+            posture: Posture::Ask,
+            ..options
+        };
+        assert!(
+            launch(ask.clone())
+                .unwrap_err()
+                .contains("no explicit ask mode")
+        );
+        let empty = launch(VendorLaunchOptions {
+            permission_args: Some(vec![]),
+            ..ask.clone()
+        })
+        .unwrap();
+        assert_eq!(&empty.argv[1..], &compiled.argv[3..]);
+        let explicit = launch(VendorLaunchOptions {
+            permission_args: Some(vec!["--fixture-flag".into(), "fixture value".into()]),
+            ..ask
+        })
+        .unwrap();
+        assert_eq!(&explicit.argv[1..3], ["--fixture-flag", "fixture value"]);
+        assert_eq!(&explicit.argv[3..], &empty.argv[1..]);
+        let default = launch(VendorLaunchOptions::default()).unwrap();
+        assert!(default.argv.iter().any(|arg| arg == "--remote-control"));
+        let no_remote = launch(VendorLaunchOptions {
+            remote_control: false,
+            ..VendorLaunchOptions::default()
+        })
+        .unwrap();
+        let mut expected = default.argv;
+        expected.retain(|arg| arg != "--remote-control");
+        assert_eq!(no_remote.argv, expected);
+    }
+
     #[test]
     fn a_hook_that_cannot_start_does_not_block_the_agent() {
         assert_eq!(hook_exit_code(Err(anyhow::anyhow!("bad config"))), 1);
