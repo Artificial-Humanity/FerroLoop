@@ -41,6 +41,10 @@ use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
 use ferrohost_antigravity_model_evidence as agy_model;
+use ferrohost_codex_model_evidence::{
+    context_window_for_model as codex_context_window_for_model,
+    listed_model_slugs as codex_listed_models, rollout_settings as codex_rollout_settings,
+};
 use ferrohost_muse_model_evidence::context_limit_for_model as muse_context_limit_for_model;
 use ferrohost_muse_transcript_evidence::latest_model_id as muse_transcript_model_id;
 use fl_core::arch::{
@@ -1737,6 +1741,18 @@ fn normalize_claude_model(raw: &str) -> String {
     format!("claude-{family}-{version}")
 }
 
+/// Longest accepted per-session Claude model id.
+const MODEL_ID_MAX_CHARS: usize = 128;
+/// Longest accepted per-session Claude reasoning effort.
+const CLAUDE_EFFORT_MAX_CHARS: usize = 32;
+
+/// A trimmed, non-empty, single-line string of at most `max_chars` characters with no
+/// control characters. Anything else is `None`.
+fn plain_bounded_str(value: Option<&Value>, max_chars: usize) -> Option<String> {
+    non_empty_str(value)
+        .filter(|s| s.chars().count() <= max_chars && !s.chars().any(char::is_control))
+}
+
 /// The model and effort a `/model` command left in a transcript line:
 /// ``<local-command-stdout>Set model to `Opus 5.5` ... with `high` effort</local-command-stdout>``.
 /// Only a genuine user turn whose whole text is that local-command output counts, so a prompt
@@ -1776,7 +1792,7 @@ fn claude_effort_command(val: &Value) -> Option<String> {
         .trim_matches(|c: char| c == '`' || c.is_ascii_punctuation());
     plain_bounded_str(
         Some(&Value::String(token.to_string())),
-        CODEX_EFFORT_MAX_CHARS,
+        CLAUDE_EFFORT_MAX_CHARS,
     )
 }
 
@@ -1791,7 +1807,7 @@ fn claude_model_command(val: &Value) -> Option<(String, Option<String>)> {
         .and_then(|(level, _)| {
             plain_bounded_str(
                 Some(&Value::String(level.to_string())),
-                CODEX_EFFORT_MAX_CHARS,
+                CLAUDE_EFFORT_MAX_CHARS,
             )
         });
     Some((normalize_claude_model(&name), effort))
@@ -1833,8 +1849,8 @@ fn latest_claude_transcript_signal(jsonl: &str) -> Option<(String, Option<String
                     .filter(|model| !model.starts_with('<'))
         {
             winner = Some(normalize_claude_model(&model));
-            turn_effort = plain_bounded_str(val.get("effort"), CODEX_EFFORT_MAX_CHARS)
-                .or_else(|| plain_bounded_str(val.get("perTurnEffort"), CODEX_EFFORT_MAX_CHARS));
+            turn_effort = plain_bounded_str(val.get("effort"), CLAUDE_EFFORT_MAX_CHARS)
+                .or_else(|| plain_bounded_str(val.get("perTurnEffort"), CLAUDE_EFFORT_MAX_CHARS));
             newer_cmd = effort_cmd.clone();
         }
     }
@@ -1865,14 +1881,14 @@ fn claude_settings_effort(
     settings_raw: Option<&str>,
 ) -> Option<String> {
     let raw = settings_raw.filter(|_| settings_model == Some(model));
-    plain_bounded_str(settings.get("effortLevel"), CODEX_EFFORT_MAX_CHARS).or_else(|| {
+    plain_bounded_str(settings.get("effortLevel"), CLAUDE_EFFORT_MAX_CHARS).or_else(|| {
         [Some(model), raw].into_iter().flatten().find_map(|key| {
             plain_bounded_str(
                 settings
                     .get("modelSettings")
                     .and_then(|m| m.get(key))
                     .and_then(|m| m.get("effortLevel")),
-                CODEX_EFFORT_MAX_CHARS,
+                CLAUDE_EFFORT_MAX_CHARS,
             )
         })
     })
@@ -1943,78 +1959,6 @@ fn claude_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sess
 }
 
 // --- Codex ------------------------------------------------------------------
-
-/// `models[].slug` entries whose `visibility` is `list`.
-fn codex_listed_models(cache: &Value) -> Vec<String> {
-    cache
-        .get("models")
-        .and_then(Value::as_array)
-        .map(|models| {
-            models
-                .iter()
-                .filter(|m| m.get("visibility").and_then(Value::as_str) == Some("list"))
-                .filter_map(|m| non_empty_str(m.get("slug")))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Longest accepted per-session model id (Claude and Codex).
-const MODEL_ID_MAX_CHARS: usize = 128;
-/// Longest accepted per-session Codex reasoning effort.
-const CODEX_EFFORT_MAX_CHARS: usize = 32;
-
-/// A trimmed, non-empty, single-line string of at most `max_chars` characters with no
-/// control characters. Anything else is `None`.
-fn plain_bounded_str(value: Option<&Value>, max_chars: usize) -> Option<String> {
-    non_empty_str(value)
-        .filter(|s| s.chars().count() <= max_chars && !s.chars().any(char::is_control))
-}
-
-/// Per-session `(model, thinking_level)` from the newest Codex rollout lines. Each field is
-/// the most recent valid value, found independently across `turn_context` and
-/// `thread_settings_applied` lines: a later line may carry only one of them. A cut-off first
-/// line of a tail is not valid JSON and is skipped like any other malformed line.
-fn codex_rollout_settings(jsonl: &str) -> (Option<String>, Option<String>) {
-    const MODEL_POINTERS: [&str; 4] = [
-        "/payload/model",
-        "/payload/thread_settings/model",
-        "/payload/collaboration_mode/settings/model",
-        "/payload/thread_settings/collaboration_mode/settings/model",
-    ];
-    const EFFORT_POINTERS: [&str; 6] = [
-        "/payload/effort",
-        "/payload/reasoning_effort",
-        "/payload/collaboration_mode/settings/reasoning_effort",
-        "/payload/thread_settings/effort",
-        "/payload/thread_settings/reasoning_effort",
-        "/payload/thread_settings/collaboration_mode/settings/reasoning_effort",
-    ];
-    let (mut model, mut effort) = (None, None);
-    for line in jsonl.lines().rev() {
-        if model.is_some() && effort.is_some() {
-            break;
-        }
-        // Cheap prefilter: a line that names neither key cannot carry a value.
-        if !line.contains("\"model\"") && !line.contains("effort") {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if model.is_none() {
-            model = MODEL_POINTERS
-                .iter()
-                .find_map(|pointer| plain_bounded_str(val.pointer(pointer), MODEL_ID_MAX_CHARS));
-        }
-        if effort.is_none() {
-            effort = EFFORT_POINTERS.iter().find_map(|pointer| {
-                plain_bounded_str(val.pointer(pointer), CODEX_EFFORT_MAX_CHARS)
-            });
-        }
-    }
-    (model, effort)
-}
 
 /// Model and thinking level of a Codex session. The session's rollout transcript names what
 /// the session runs; `~/.codex/config.toml` is only the default when the rollout does not
@@ -3715,14 +3659,7 @@ fn codex_catalog_window(tpath: &Path, raw: &str) -> Option<u64> {
                 .and_then(|c| toml_non_empty_str(&c, "model"))
         })?;
     let cache = read_json_file(&codex_dir.join("models_cache.json"))?;
-    cache
-        .get("models")?
-        .as_array()?
-        .iter()
-        .find(|m| m.get("slug").and_then(Value::as_str) == Some(model.as_str()))?
-        .get("context_window")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
+    codex_context_window_for_model(&cache, &model)
 }
 
 /// A Muse model's `context_limit` from the `model-catalog/*.json` rows (`rows[].model_id`) in
@@ -6130,6 +6067,7 @@ fn scan_workspace_for_arch_inner(
                 fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
                     | fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
                     | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
+                    | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
                     | fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE
             );
         let strict_leaf = uses_empty_dependency_marker
@@ -6173,7 +6111,11 @@ fn scan_workspace_for_arch_inner(
                 };
                 if in_model
                     || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&target_pkg)
-                    || target_pkg == fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
+                    || matches!(
+                        target_pkg,
+                        fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
+                            | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
+                    )
                 {
                     package_deps.push(dep);
                     recorded_any = true;
@@ -7396,6 +7338,13 @@ mod tests {
     #[test]
     fn antigravity_model_evidence_isolation_allows_only_serde_json() {
         assert_isolated_evidence_leaf(fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE, true);
+    }
+
+    #[test]
+    fn codex_model_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, true);
+        assert_native_leaf_ingress(PACKAGE, &["ferrohost-adapter-codex", "fl-hub"], "fl-wire");
     }
 
     #[test]
@@ -10241,7 +10190,7 @@ inherited.workspace = true
         };
         assert_eq!(parse("high, saved"), Some("high".to_string()));
         assert_eq!(parse("`high`."), Some("high".to_string()));
-        assert_eq!(parse(&"x".repeat(CODEX_EFFORT_MAX_CHARS + 1)), None);
+        assert_eq!(parse(&"x".repeat(CLAUDE_EFFORT_MAX_CHARS + 1)), None);
         assert_eq!(parse("hi\u{1}gh"), None);
         assert_eq!(parse(","), None);
     }
@@ -10892,6 +10841,15 @@ inherited.workspace = true
             model_of("  gpt-6.1-sol ", " low "),
             ("gpt-6.1-sol".to_string(), "low".to_string())
         );
+        let multibyte_model = "界".repeat(128);
+        let multibyte_effort = "界".repeat(32);
+        assert_eq!(
+            model_of(&multibyte_model, &multibyte_effort),
+            (multibyte_model, multibyte_effort)
+        );
+        let info = codex_session_info(tmp.path(), &[r#"{"payload":{"mo\u0064el":"unseen"}}"#]);
+        // The rollout prefilter checks the original line before decoding escaped keys.
+        assert_eq!((info.model.unwrap(), info.thinking_level.unwrap()), config);
     }
 
     #[test]
@@ -14871,6 +14829,46 @@ inherited.workspace = true
             (usage.used_tokens, usage.max_tokens, usage.source),
             (0, 400_000, ContextWindowSource::Reported)
         );
+    }
+
+    #[test]
+    fn codex_discovery_keeps_cache_order_and_uses_the_first_exact_window() {
+        let home = TempDir::new().unwrap();
+        let path = codex_rollout(
+            home.path(),
+            &[
+                serde_json::json!({"type": "unrecognized_vendor_record", "payload": {"model": " match "}}),
+                serde_json::json!({"payload": {"thread_settings": {"effort": " high "}}}),
+            ],
+        );
+        let mut cache = serde_json::json!({"models": [
+            {"slug": " match ", "visibility": "list", "context_window": 15},
+            {"slug": "match", "visibility": "hide", "context_window": 0},
+            {"slug": "match", "visibility": "list", "context_window": 25},
+            {"slug": "next", "visibility": "list", "context_window": 40},
+            {"slug": "omitted", "visibility": "List"},
+            {"slug": " ", "visibility": "list"},
+            {"slug": "unbounded\u{7}slug", "visibility": "list"},
+            42,
+        ]});
+        let cache_path = home.path().join(".codex/models_cache.json");
+        fs::write(&cache_path, cache.to_string()).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+
+        let info = codex_model_info(path.to_str(), Some(home.path()));
+        assert_eq!(info.model.as_deref(), Some("match"));
+        assert_eq!(info.thinking_level.as_deref(), Some("high"));
+        assert!(!info.model_is_default);
+        assert_eq!(
+            info.available_models,
+            strings(&["match", "match", "next", "unbounded\u{7}slug"])
+        );
+        assert_eq!(codex_catalog_window(&path, &raw), None);
+
+        // The exact hidden first row wins over the padded slug and the later duplicate.
+        cache["models"][1]["context_window"] = serde_json::json!(u64::MAX);
+        fs::write(&cache_path, cache.to_string()).unwrap();
+        assert_eq!(codex_catalog_window(&path, &raw), Some(u64::MAX));
     }
 
     #[test]

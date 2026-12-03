@@ -317,6 +317,14 @@ package = "ferrohost-codex-mcp-target"
 paths = ["submodules/FerroHost/adapters/codex/mcp-target/**"]
 
 [[components]]
+id = "ferrohost_codex_model_evidence"
+title = "Codex Model Evidence"
+kind = "crate"
+description = "Decodes Codex rollout settings and model-cache evidence"
+package = "ferrohost-codex-model-evidence"
+paths = ["submodules/FerroHost/adapters/codex/model-evidence/**"]
+
+[[components]]
 id = "ferrohost_codex_permission_syntax"
 title = "Codex Permission Syntax"
 kind = "crate"
@@ -873,6 +881,11 @@ label = "uses native Claude assistant usage evidence"
 
 [[edges]]
 from = "fl_hub"
+to = "ferrohost_codex_model_evidence"
+label = "uses native Codex session model and context observations"
+
+[[edges]]
+from = "fl_hub"
 to = "ferrohost_codex_route_evidence"
 label = "uses native Codex transcript discovery facts for Usage"
 
@@ -1120,6 +1133,11 @@ label = "reuses bounded readers, catalog parse primitives, and ordered MCP field
 from = "ferrohost_adapter_codex"
 to = "ferrohost_codex_mcp_target"
 label = "reports the renderer's native vendor id and project destination"
+
+[[edges]]
+from = "ferrohost_adapter_codex"
+to = "ferrohost_codex_model_evidence"
+label = "shares interpretation of native Codex model cache fields"
 
 [[edges]]
 from = "ferrohost_adapter_codex"

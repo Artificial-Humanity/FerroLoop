@@ -34,6 +34,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     CLAUDE_QUOTA_EVIDENCE_COMPONENT,
     CLAUDE_ROUTE_EVIDENCE_COMPONENT,
     CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT,
+    CODEX_MODEL_EVIDENCE_COMPONENT,
     CODEX_ROUTE_EVIDENCE_COMPONENT,
     CODEX_USAGE_EVIDENCE_COMPONENT,
     GROK_ROUTE_EVIDENCE_COMPONENT,
@@ -138,6 +139,11 @@ const CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_claude_transcript_
 
 /// Workspace Cargo package name of the Claude assistant usage evidence leaf.
 pub const CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-claude-transcript-evidence";
+
+const CODEX_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_codex_model_evidence";
+
+/// Workspace Cargo package name of the Codex rollout and model-cache evidence leaf.
+pub const CODEX_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-codex-model-evidence";
 
 const CODEX_USAGE_EVIDENCE_COMPONENT: &str = "ferrohost_codex_usage_evidence";
 
@@ -285,6 +291,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             | ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
             | CLAUDE_ROUTE_EVIDENCE_PACKAGE
             | CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
+            | CODEX_MODEL_EVIDENCE_PACKAGE
             | CODEX_USAGE_EVIDENCE_PACKAGE
             | MUSE_MODEL_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
@@ -292,6 +299,9 @@ pub(crate) fn check_config_and_evidence_isolation(
             _ if HUB_ONLY_EVIDENCE_PACKAGES.contains(&to) => from == "fl-hub",
             _ if to == CODEX_APP_SERVER_PROTOCOL_PACKAGE => {
                 matches!(from, "ferrohost-adapter-codex" | "fl-wire")
+            }
+            _ if to == CODEX_MODEL_EVIDENCE_PACKAGE => {
+                matches!(from, "ferrohost-adapter-codex" | "fl-hub")
             }
             _ if ROUTE_EVIDENCE_PACKAGES.contains(&from) => to.is_empty(),
             _ if LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&from) => to == from || to == "serde_json",
@@ -320,6 +330,10 @@ pub(crate) fn check_config_and_evidence_isolation(
             || package == Some(CODEX_APP_SERVER_PROTOCOL_PACKAGE)
         {
             Some(&["ferrohost_adapter_codex", "fl_wire"])
+        } else if component.id == CODEX_MODEL_EVIDENCE_COMPONENT
+            || package == Some(CODEX_MODEL_EVIDENCE_PACKAGE)
+        {
+            Some(&["ferrohost_adapter_codex", "fl_hub"])
         } else {
             None
         };

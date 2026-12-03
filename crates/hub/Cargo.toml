@@ -12,6 +12,7 @@ ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adap
 ferrohost-claude-quota-evidence = { path = "../../submodules/FerroHost/adapters/claude/quota-evidence" }
 ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
 ferrohost-claude-transcript-evidence = { path = "../../submodules/FerroHost/adapters/claude/transcript-evidence" }
+ferrohost-codex-model-evidence = { path = "../../submodules/FerroHost/adapters/codex/model-evidence" }
 ferrohost-codex-route-evidence = { path = "../../submodules/FerroHost/adapters/codex/route-evidence" }
 ferrohost-codex-usage-evidence = { path = "../../submodules/FerroHost/adapters/codex/usage-evidence" }
 ferrohost-grok-route-evidence = { path = "../../submodules/FerroHost/adapters/grok/route-evidence" }
