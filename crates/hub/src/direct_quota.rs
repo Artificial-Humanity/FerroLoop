@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_route_evidence::QuotaRpc;
 use fl_core::telemetry::AdapterKind;
 use fl_exec::child_env::{child_env, helper_env};
 use serde_json::Value;
@@ -521,17 +522,13 @@ fn agy_live_snapshot(port: u16, csrf: &str) -> Option<AgyLive> {
 }
 
 fn fetch_agy_live(port: u16, csrf: &str) -> Option<AgyLive> {
-    let summary = crate::discovery::agy_rpc(
-        port,
-        csrf,
-        "RetrieveUserQuotaSummary",
-        "{}",
-        AGY_LIVE_MAX_BYTES,
-    );
+    let request = |rpc: QuotaRpc| {
+        let (method, body) = rpc.request();
+        crate::discovery::agy_rpc(port, csrf, method, body, AGY_LIVE_MAX_BYTES)
+    };
+    let summary = request(QuotaRpc::Summary);
     // A dead server costs one timeout, not two.
-    let status = summary.as_ref().and_then(|_| {
-        crate::discovery::agy_rpc(port, csrf, "GetUserStatus", "{}", AGY_LIVE_MAX_BYTES)
-    });
+    let status = summary.as_ref().and_then(|_| request(QuotaRpc::UserStatus));
     let mut live = AgyLive::default();
     if let Some(doc) = summary.and_then(|body| serde_json::from_str::<Value>(&body).ok()) {
         live.buckets = parse_agy_buckets(&doc);
@@ -2097,15 +2094,42 @@ mod tests {
         assert_eq!(agy_live_usage(&AgyLive::default(), None), None);
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct QuotaRequest {
+        request_line: String,
+        csrf: String,
+        content_type: String,
+        body: Vec<u8>,
+    }
+
     struct QuotaStub {
         port: u16,
-        seen: std::sync::Arc<Mutex<Vec<(String, String)>>>,
+        seen: std::sync::Arc<Mutex<Vec<QuotaRequest>>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         handle: thread::JoinHandle<()>,
     }
 
     impl QuotaStub {
         fn calls(&self) -> Vec<(String, String)> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| {
+                    (
+                        request
+                            .request_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_string(),
+                        request.csrf.clone(),
+                    )
+                })
+                .collect()
+        }
+
+        fn requests(&self) -> Vec<QuotaRequest> {
             self.seen.lock().unwrap().clone()
         }
         fn shutdown(self) {
@@ -2117,6 +2141,13 @@ mod tests {
     /// A loopback language server answering the quota calls (and the model config call that
     /// discovery makes) with the fixtures above.
     fn spawn_quota_stub(summary: &'static str, status: &'static str) -> QuotaStub {
+        spawn_quota_stub_with_status((200, summary), (200, status))
+    }
+
+    fn spawn_quota_stub_with_status(
+        summary: (u16, &'static str),
+        status: (u16, &'static str),
+    ) -> QuotaStub {
         use std::io::{BufRead, BufReader};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -2143,7 +2174,9 @@ mod tests {
                 if request_line.is_empty() {
                     continue; // the listening probe connects and hangs up
                 }
-                let (mut csrf, mut len) = (String::new(), 0usize);
+                let mut csrf = String::new();
+                let mut content_type = String::new();
+                let mut len = 0usize;
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
@@ -2153,6 +2186,8 @@ mod tests {
                     if let Some((name, value)) = line.split_once(':') {
                         if name.eq_ignore_ascii_case("x-codeium-csrf-token") {
                             csrf = value.trim().to_string();
+                        } else if name.eq_ignore_ascii_case("content-type") {
+                            content_type = value.trim().to_string();
                         } else if name.eq_ignore_ascii_case("content-length") {
                             len = value.trim().parse().unwrap();
                         }
@@ -2165,23 +2200,31 @@ mod tests {
                     .nth(1)
                     .unwrap_or("")
                     .to_string();
-                let reply = if path.ends_with("/RetrieveUserQuotaSummary") {
+                let (code, reply) = if path.ends_with("/RetrieveUserQuotaSummary") {
                     summary
                 } else if path.ends_with("/GetUserStatus") {
                     status
                 } else if path.ends_with("/GetCascadeModelConfigData") {
                     // The status document's model block, without the `userStatus` wrapper.
-                    r#"{"defaultOverrideModelConfig":{"modelOrAlias":{"model":"MODEL_PLACEHOLDER_M12"}},
-                        "clientModelConfigs":[{"modelId":"claude-opus-5-5","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M12"}}]}"#
+                    (
+                        200,
+                        r#"{"defaultOverrideModelConfig":{"modelOrAlias":{"model":"MODEL_PLACEHOLDER_M12"}},
+                        "clientModelConfigs":[{"modelId":"claude-opus-5-5","modelOrAlias":{"model":"MODEL_PLACEHOLDER_M12"}}]}"#,
+                    )
                 } else {
-                    "{}"
+                    (200, "{}")
                 };
-                seen_t.lock().unwrap().push((path, csrf));
+                seen_t.lock().unwrap().push(QuotaRequest {
+                    request_line: request_line.trim_end().to_string(),
+                    csrf,
+                    content_type,
+                    body,
+                });
                 let mut out = stream;
                 let _ = std::io::Write::write_all(
                     &mut out,
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        "HTTP/1.1 {code} fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                         reply.len()
                     )
                     .as_bytes(),
@@ -2193,6 +2236,45 @@ mod tests {
             seen,
             stop,
             handle,
+        }
+    }
+
+    #[test]
+    fn agy_quota_request_parity_preserves_wire_shape_and_summary_gate() {
+        let request = |method| QuotaRequest {
+            request_line: format!(
+                "POST /exa.language_server_pb.LanguageServerService/{method} HTTP/1.1"
+            ),
+            csrf: "fixture-csrf".to_string(),
+            content_type: "application/json".to_string(),
+            body: b"{}".to_vec(),
+        };
+
+        for (summary, status, expected_buckets, expected_tier) in [
+            ((503, AGY_SUMMARY), (200, AGY_STATUS), false, None),
+            ((200, ""), (200, AGY_STATUS), false, Some("pro")),
+            ((200, "malformed"), (200, AGY_STATUS), false, Some("pro")),
+            ((200, AGY_SUMMARY), (503, AGY_STATUS), true, None),
+            ((200, "{}"), (200, "{}"), false, None),
+        ] {
+            let stub = spawn_quota_stub_with_status(summary, status);
+            let result = fetch_agy_live(stub.port, "fixture-csrf");
+            let requests = stub.requests();
+            stub.shutdown();
+
+            let mut expected = vec![request("RetrieveUserQuotaSummary")];
+            if summary.0 == 200 {
+                expected.push(request("GetUserStatus"));
+            }
+            assert_eq!(requests, expected);
+            if expected_buckets || expected_tier.is_some() {
+                let live = result.expect("usable quota evidence");
+                assert_eq!(!live.buckets.is_empty(), expected_buckets);
+                assert_eq!(live.tier.as_deref(), expected_tier);
+                assert!(live.observed_at_ms.is_some());
+            } else {
+                assert_eq!(result, None);
+            }
         }
     }
 
