@@ -134,7 +134,7 @@ paths = ["submodules/FerroHost/adapters/antigravity/**"]
 id = "ferrohost_adapter_claude"
 title = "FerroHost Claude Adapter"
 kind = "crate"
-description = "Claude native model and effort catalog and Doctor evidence"
+description = "Claude native model and effort catalog, hosted launch arguments, and Doctor evidence"
 package = "ferrohost-adapter-claude"
 paths = [
     "submodules/FerroHost/adapters/claude/Cargo.toml",
@@ -570,6 +570,11 @@ label = "implements the Catalog and Doctor contracts"
 from = "ferrohost_adapter_claude"
 to = "ferrohost_adapter_support"
 label = "uses shared effort labels and bounded settings readers"
+
+[[edges]]
+from = "ferrohost_adapter_claude"
+to = "ferrohost_claude_terminal"
+label = "shares native Claude launch argument rendering"
 
 [[edges]]
 from = "ferrohost_adapter_codex"

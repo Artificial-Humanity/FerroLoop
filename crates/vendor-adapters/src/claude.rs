@@ -14,7 +14,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ferrohost_adapter_claude::{ClaudeCatalogAdapter, ClaudeVersionAdapter};
+use ferrohost_adapter_claude::{
+    CLAUDE_BINARY, CLAUDE_BINARY_ENV_VAR, ClaudeCatalogAdapter, ClaudeHostedLaunch,
+    ClaudeVersionAdapter, build_hosted_argv, resolve_hosted_binary, validate_hosted_config,
+};
+pub use ferrohost_adapter_claude::{
+    CLAUDE_SUPPORTED_EFFORTS, display_name_for_persona, is_plain_model_id, normalize_plain_model,
+    plain_thinking_level, safe_positional_prompt, split_window_tag,
+};
 use fl_core::vendor_adapter::{
     Adapter, AdapterDescriptor, AttachOrResumeRequest, Catalog, ConfigEffectiveScope, Launch,
     Provenance, Session, TeardownOutcome, TeardownTarget, VendorAdapterError, VendorCatalog,
@@ -26,9 +33,6 @@ use fl_core::vendor_adapter::{
 use fl_core::{VendorDoctorContext, VendorUpdateStatus};
 
 pub use fl_core::PostCompactionContext as ClaudePostCompactionContext;
-
-/// Supported effort levels accepted by `claude --effort <level>`.
-pub const CLAUDE_SUPPORTED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Concrete [`VendorHostAdapter`] for Anthropic Claude Code (`claude`).
 #[derive(Debug, Clone, Default)]
@@ -42,26 +46,13 @@ impl ClaudeHostAdapter {
     /// Resolve the `claude` binary path using `FL_WIRE_CLAUDE_BIN`, `<home>/.local/bin/claude`,
     /// or `"claude"`.
     pub fn resolve_binary(&self, home_dir: Option<&Path>) -> String {
-        if let Some(var) = self.binary_env_var()
-            && let Ok(val) = std::env::var(var)
-        {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-        let default_bin = self.default_binary();
-        let resolved_home = home_dir
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-        if let Some(h) = resolved_home {
-            let candidate = h.join(".local").join("bin").join(default_bin);
-            if candidate.is_file() {
-                return candidate.to_string_lossy().into_owned();
-            }
-        }
-        default_bin.to_string()
+        let binary_override = std::env::var(CLAUDE_BINARY_ENV_VAR).ok();
+        let environment_home = std::env::var_os("HOME");
+        resolve_hosted_binary(
+            binary_override.as_deref(),
+            home_dir,
+            environment_home.as_deref().map(Path::new),
+        )
     }
 
     /// Locate the exact `<session-uuid>.jsonl` transcript file under `<home_dir>/.claude/projects/`
@@ -109,84 +100,11 @@ impl ClaudeHostAdapter {
     }
 }
 
-/// Split a trailing context-window tag (`[1m]`, `[200k]`: one to four ASCII digits followed by
-/// lowercase `k` or `m`) off a model ID.
-pub fn split_window_tag(id: &str) -> Option<(&str, &str)> {
-    let open = id.rfind('[')?;
-    let (base, tag) = id.split_at(open);
-    let inner = tag.strip_prefix('[')?.strip_suffix(']')?;
-    let bytes = inner.as_bytes();
-    let (&unit, digits) = bytes.split_last()?;
-    let valid = matches!(unit, b'k' | b'm')
-        && (1..=4).contains(&digits.len())
-        && digits.iter().all(u8::is_ascii_digit);
-    valid.then_some((base, tag))
-}
-
-/// `true` for `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
-pub fn is_plain_model_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// Normalize a requested Claude model ID, allowing plain model IDs with an optional trailing
-/// `[1m]` or `[200k]` context-window tag (for example `opus[1m]`, `claude-sonnet-4-5[200k]`).
-pub fn normalize_plain_model(requested: Option<&str>) -> Option<String> {
-    let id = requested?.trim();
-    if id.is_empty() {
-        return None;
-    }
-    let base = split_window_tag(id).map_or(id, |(base, _)| base);
-    is_plain_model_id(base).then(|| id.to_string())
-}
-
-/// Normalize a requested thinking-effort token when it is a safe plain token (`<= 32` chars).
-pub fn plain_thinking_level(level: Option<&str>) -> Option<String> {
-    let trimmed = level?.trim();
-    if trimmed.is_empty() || trimmed.len() > 32 || !is_plain_model_id(trimmed) {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if CLAUDE_SUPPORTED_EFFORTS.contains(&lower.as_str()) {
-        Some(lower)
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// Format a positional prompt argument so leading-dash prompts cannot be parsed as CLI flags.
-pub fn safe_positional_prompt(prompt: &str) -> String {
-    if prompt.starts_with('-') {
-        format!("Prompt: {prompt}")
-    } else {
-        prompt.to_string()
-    }
-}
-
 fn validate_required_session_id<'a>(
     raw: &'a str,
     operation: &str,
 ) -> Result<&'a str, VendorAdapterError> {
     validate_claude_session_id(raw, operation)
-}
-
-/// Convert a persona identifier (`"ferris"`, `"kayla"`) into a capitalized display name
-/// (`"Ferris"`, `"Kayla"`) for `claude --name <DisplayName>`.
-pub fn display_name_for_persona(persona: &str) -> Option<String> {
-    let trimmed = persona.trim();
-    if trimmed.is_empty() || !is_plain_model_id(trimmed) {
-        return None;
-    }
-    let mut chars = trimmed.chars();
-    let first = chars.next()?;
-    let mut out = String::with_capacity(trimmed.len());
-    out.push(first.to_ascii_uppercase());
-    out.push_str(chars.as_str());
-    Some(out)
 }
 
 fn build_claude_launch_env(persona: &str, home_dir: Option<&Path>) -> Vec<(String, String)> {
@@ -288,7 +206,7 @@ impl Catalog for ClaudeHostAdapter {
 
 impl Launch for ClaudeHostAdapter {
     fn default_binary(&self) -> &str {
-        "claude"
+        CLAUDE_BINARY
     }
 
     fn prepare_launch(
@@ -308,35 +226,26 @@ impl Launch for ClaudeHostAdapter {
         let cfg =
             self.validate_config(request.model.as_deref(), request.thinking_effort.as_deref())?;
         let binary = self.resolve_binary(request.home_dir.as_deref());
-        let mut argv = vec![binary.clone()];
-        if request.remote_control {
-            argv.push("--remote-control".to_string());
-        }
-        argv.extend(permission_args.iter().cloned());
-
-        if let Some(raw_sid) = request
+        let session_id = request
             .binding
             .vendor_session_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let sid = validate_required_session_id(raw_sid, "prepare_launch")?;
-            argv.extend(["--session-id".to_string(), sid.to_string()]);
-            if let Some(display_name) = display_name_for_persona(&request.persona) {
-                argv.extend(["--name".to_string(), display_name]);
-            }
-        }
-
-        if let Some(model) = cfg.normalized_model {
-            argv.extend(["--model".to_string(), model]);
-        }
-        if let Some(effort) = cfg.normalized_thinking_effort {
-            argv.extend(["--effort".to_string(), effort]);
-        }
-        if !request.initial_prompt.trim().is_empty() {
-            argv.push(safe_positional_prompt(&request.initial_prompt));
-        }
+            .filter(|id| !id.is_empty())
+            .map(|id| validate_required_session_id(id, "prepare_launch"))
+            .transpose()?;
+        let argv = build_hosted_argv(
+            &binary,
+            request.remote_control,
+            &permission_args,
+            cfg.normalized_model.as_deref(),
+            cfg.normalized_thinking_effort.as_deref(),
+            ClaudeHostedLaunch::New {
+                session_id,
+                persona: &request.persona,
+                prompt: &request.initial_prompt,
+            },
+        );
 
         Ok(VendorLaunchPlan {
             vendor_id: self.vendor_id().to_string(),
@@ -365,26 +274,18 @@ impl Launch for ClaudeHostAdapter {
         let cfg =
             self.validate_config(request.model.as_deref(), request.thinking_effort.as_deref())?;
         let binary = self.resolve_binary(request.home_dir.as_deref());
-        let mut argv = vec![binary.clone()];
-        if request.remote_control {
-            argv.push("--remote-control".to_string());
-        }
-        argv.extend(permission_args.iter().cloned());
-        argv.extend(["--resume".to_string(), session_id.to_string()]);
-
-        if let Some(persona) = request.persona.as_deref()
-            && let Some(display_name) = display_name_for_persona(persona)
-        {
-            argv.extend(["--name".to_string(), display_name]);
-        }
-        if let Some(model) = cfg.normalized_model {
-            argv.extend(["--model".to_string(), model]);
-        }
-        if let Some(effort) = cfg.normalized_thinking_effort {
-            argv.extend(["--effort".to_string(), effort]);
-        }
-
         let persona = request.persona.as_deref().unwrap_or("");
+        let argv = build_hosted_argv(
+            &binary,
+            request.remote_control,
+            &permission_args,
+            cfg.normalized_model.as_deref(),
+            cfg.normalized_thinking_effort.as_deref(),
+            ClaudeHostedLaunch::Resume {
+                session_id,
+                persona,
+            },
+        );
         Ok(VendorLaunchPlan {
             vendor_id: self.vendor_id().to_string(),
             binary,
@@ -399,7 +300,7 @@ impl Launch for ClaudeHostAdapter {
 
 impl VendorHostAdapter for ClaudeHostAdapter {
     fn binary_env_var(&self) -> Option<&str> {
-        Some("FL_WIRE_CLAUDE_BIN")
+        Some(CLAUDE_BINARY_ENV_VAR)
     }
 
     fn validate_config(
@@ -407,30 +308,8 @@ impl VendorHostAdapter for ClaudeHostAdapter {
         model: Option<&str>,
         thinking_effort: Option<&str>,
     ) -> Result<VendorConfigSpec, VendorAdapterError> {
-        let normalized_model = match model.map(str::trim).filter(|s| !s.is_empty()) {
-            None => None,
-            Some(raw) => Some(normalize_plain_model(Some(raw)).ok_or_else(|| {
-                VendorAdapterError::InvalidConfig {
-                    vendor: "claude".into(),
-                    reason: format!(
-                        "model `{raw}` is not a valid plain Claude model ID \
-                         (expected plain model ID with optional [1m] or [200k] window tag)"
-                    ),
-                }
-            })?),
-        };
-
-        let normalized_thinking_effort =
-            match thinking_effort.map(str::trim).filter(|s| !s.is_empty()) {
-                None => None,
-                Some(raw) => Some(plain_thinking_level(Some(raw)).ok_or_else(|| {
-                    VendorAdapterError::InvalidConfig {
-                        vendor: "claude".into(),
-                        reason: format!("thinking_effort `{raw}` is not a valid plain token"),
-                    }
-                })?),
-            };
-
+        let (normalized_model, normalized_thinking_effort) =
+            validate_hosted_config(model, thinking_effort)?;
         Ok(VendorConfigSpec {
             normalized_model,
             normalized_thinking_effort,

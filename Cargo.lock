@@ -402,6 +402,7 @@ name = "ferrohost-adapter-claude"
 version = "0.1.0"
 dependencies = [
  "ferrohost-adapter-support",
+ "ferrohost-claude-terminal",
  "ferrohost-contracts",
  "serde_json",
 ]
