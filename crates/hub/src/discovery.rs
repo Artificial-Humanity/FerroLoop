@@ -6509,14 +6509,15 @@ fn workspace_paths(repo_root: &Path, value: Option<&toml::Value>) -> Vec<PathBuf
         .collect()
 }
 
+fn read_cargo_manifest(path: &Path) -> Option<toml::Value> {
+    toml::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
 /// Cargo exclusions are plain paths relative to the workspace. An independent
 /// workspace that the parent builds against can opt back into architecture
 /// checks via `[workspace.metadata.ferroloop.architecture] include`.
 fn workspace_arch_paths(repo_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let Some(manifest) = fs::read_to_string(repo_root.join("Cargo.toml"))
-        .ok()
-        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
-    else {
+    let Some(manifest) = read_cargo_manifest(&repo_root.join("Cargo.toml")) else {
         return (Vec::new(), Vec::new());
     };
     let workspace = manifest.get("workspace");
@@ -6584,10 +6585,7 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
     let mut workspace_packages = BTreeMap::new();
 
     for manifest in &manifest_paths {
-        let Ok(raw) = fs::read_to_string(manifest) else {
-            continue;
-        };
-        let Ok(parsed) = toml::from_str::<toml::Value>(&raw) else {
+        let Some(parsed) = read_cargo_manifest(manifest) else {
             continue;
         };
         let Some(pkg_name) = parsed
@@ -6607,9 +6605,26 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
         workspace_packages.insert(ident, pkg_name.to_string());
 
         let mut recorded_any = false;
-        let include_dev = fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name);
-        for deps_table in manifest_dependency_tables(&parsed, include_dev) {
+        let syntax_leaf = fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name);
+        let inherited_deps = std::cell::OnceCell::new();
+        for deps_table in manifest_dependency_tables(&parsed, syntax_leaf) {
             for (dep_key, dep_val) in deps_table {
+                // Cargo inherits the workspace package name as well as the dependency source.
+                let dep_val = if syntax_leaf
+                    && dep_val.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+                {
+                    inherited_deps
+                        .get_or_init(|| owning_workspace_dependencies(manifest, &parsed))
+                        .as_ref()
+                        .and_then(|deps| deps.get(dep_key))
+                        .ok_or_else(|| {
+                            format!(
+                                "cannot resolve inherited dependency `{dep_key}` in `{rel_manifest}` from its owning workspace"
+                            )
+                        })?
+                } else {
+                    dep_val
+                };
                 let target_pkg = dep_val
                     .as_table()
                     .and_then(|t| t.get("package"))
@@ -6677,6 +6692,61 @@ pub fn scan_workspace_for_arch(repo_root: &Path) -> Result<WorkspaceArchScan, St
         source_refs,
         repo_files,
     })
+}
+
+fn owning_workspace_dependencies(
+    manifest: &Path,
+    parsed: &toml::Value,
+) -> Option<toml::value::Table> {
+    let dependencies = |cargo: &toml::Value| {
+        cargo
+            .get("workspace")?
+            .get("dependencies")?
+            .as_table()
+            .cloned()
+    };
+    if parsed.get("workspace").is_some() {
+        return dependencies(parsed);
+    }
+
+    let directory = fs::canonicalize(manifest.parent()?).ok()?;
+    if let Some(root) = cargo_workspace_pointer(&directory, parsed) {
+        return dependencies(&read_cargo_manifest(&root)?);
+    }
+
+    let manifest = directory.join("Cargo.toml");
+    for ancestor in directory.ancestors().skip(1) {
+        let Some(candidate) = read_cargo_manifest(&ancestor.join("Cargo.toml")) else {
+            continue;
+        };
+        if let Some(workspace) = candidate.get("workspace") {
+            let matches_path = |section| {
+                workspace_paths(ancestor, workspace.get(section))
+                    .iter()
+                    .any(|path| manifest.starts_with(path))
+            };
+            if !matches_path("exclude") || matches_path("members") {
+                return dependencies(&candidate);
+            }
+        } else if let Some(root) = cargo_workspace_pointer(ancestor, &candidate) {
+            return dependencies(&read_cargo_manifest(&root)?);
+        }
+    }
+    None
+}
+
+fn cargo_workspace_pointer(directory: &Path, manifest: &toml::Value) -> Option<PathBuf> {
+    let root = manifest.get("package")?.get("workspace")?.as_str()?;
+    // Cargo removes parent components before opening a workspace pointer.
+    let mut normalized = PathBuf::new();
+    for component in directory.join(root).components() {
+        if component == std::path::Component::ParentDir {
+            normalized.pop();
+        } else {
+            normalized.push(component.as_os_str());
+        }
+    }
+    Some(normalized.join("Cargo.toml"))
 }
 
 /// Normal and build dependency tables, including target-specific forms. Also reads
@@ -7194,6 +7264,113 @@ mod tests {
             .map(|d| d.to_package.as_str())
             .collect();
         assert_eq!(deps, BTreeSet::from(["ferrohost-x", "fl-core"]));
+    }
+
+    #[test]
+    fn arch_scan_checks_inherited_target_dev_dependencies_from_the_nested_workspace() {
+        let tmp = arch_scan_fixture(
+            "exclude = [\"submodules/FerroHost\"]\n\
+             [workspace.metadata.ferroloop.architecture]\n\
+             include = [\"submodules/FerroHost\"]\n\
+             [workspace.dependencies]\n\
+             ferrohost-contracts = \"1\"\n\
+             serde_json = { package = \"fl-core\", path = \"crates/core\" }\n",
+        );
+        let leaf = "ferrohost-claude-settings-syntax";
+        let workspace_manifest = tmp.path().join("submodules/FerroHost/Cargo.toml");
+        let manifest_path = "submodules/FerroHost/adapters/claude/settings-syntax/Cargo.toml";
+        let manifest = tmp.path().join(manifest_path);
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(
+            &workspace_manifest,
+            "[workspace]\nmembers = [\"adapters/claude/settings-syntax\"]\n\
+             [workspace.dependencies]\n\
+             serde_json = \"1\"\n\
+             ferrohost-contracts = { package = \"ferrohost-adapter-claude\", path = \"adapters/claude\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            manifest,
+            format!(
+                "[package]\nname = {leaf:?}\nversion = \"0.1.0\"\n\
+                 [dependencies]\n\
+                 serde_json.workspace = true\n\
+                 shared = {{ package = \"ferrohost-contracts\", path = \"../../../contracts\" }}\n\
+                 [target.'cfg(windows)'.dev-dependencies]\n\
+                 ferrohost-contracts.workspace = true\n"
+            ),
+        )
+        .unwrap();
+        let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+        let deps: BTreeSet<&str> = scan
+            .package_deps
+            .iter()
+            .filter(|d| d.from_package == leaf)
+            .map(|d| d.to_package.as_str())
+            .collect();
+        assert_eq!(
+            deps,
+            BTreeSet::from([
+                "ferrohost-adapter-claude",
+                "ferrohost-contracts",
+                "serde_json"
+            ])
+        );
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let model: ArchitectureModel =
+            toml::from_str(&fs::read_to_string(repo.join(".fl/architecture.toml")).unwrap())
+                .unwrap();
+        let report = scan_cargo_architecture_conformance(tmp.path(), &model).unwrap();
+        let evidence = format!(
+            "package `{leaf}` must not depend on `ferrohost-adapter-claude` (in `{manifest_path}`)"
+        );
+        assert!(report.violations.iter().any(|violation| matches!(
+            violation,
+            fl_core::ArchViolation::ForbiddenDependency { evidence: actual } if actual == &evidence
+        )));
+
+        fs::write(
+            workspace_manifest,
+            "[workspace]\nmembers = [\"adapters/claude/settings-syntax\"]\n\
+             [workspace.dependencies]\nserde_json = \"1\"\n",
+        )
+        .unwrap();
+        let error = scan_workspace_for_arch(tmp.path()).unwrap_err();
+        assert!(
+            error.contains(manifest_path) && error.contains("ferrohost-contracts"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn arch_scan_resolves_inheritance_from_the_explicit_package_workspace() {
+        let tmp = arch_scan_fixture(
+            "[workspace.dependencies]\nshared = { package = \"ancestor-package\", version = \"1\" }\n",
+        );
+        let leaf = "ferrohost-codex-permission-syntax";
+        fs::create_dir(tmp.path().join("designated")).unwrap();
+        fs::write(
+            tmp.path().join("designated/Cargo.toml"),
+            "[workspace]\nmembers = [\"../crates/a\"]\n\
+             [workspace.dependencies]\nshared = { package = \"designated-package\", version = \"1\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("crates/a/Cargo.toml"),
+            format!(
+                "[package]\nname = {leaf:?}\nversion = \"0.1.0\"\nworkspace = \"unused/../../../designated\"\n\
+                 [dependencies]\nshared.workspace = true\n"
+            ),
+        )
+        .unwrap();
+        let scan = scan_workspace_for_arch(tmp.path()).unwrap();
+        let deps: BTreeSet<&str> = scan
+            .package_deps
+            .iter()
+            .filter(|d| d.from_package == leaf)
+            .map(|d| d.to_package.as_str())
+            .collect();
+        assert_eq!(deps, BTreeSet::from(["designated-package"]));
     }
 
     #[test]
