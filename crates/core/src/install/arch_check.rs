@@ -31,6 +31,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT,
     "ferrohost_antigravity_permission_syntax",
     ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT,
+    ANTIGRAVITY_TRANSCRIPT_EVIDENCE_COMPONENT,
     CLAUDE_MODEL_EVIDENCE_COMPONENT,
     CLAUDE_QUOTA_EVIDENCE_COMPONENT,
     CLAUDE_ROUTE_EVIDENCE_COMPONENT,
@@ -41,6 +42,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     GROK_MODEL_EVIDENCE_COMPONENT,
     GROK_QUOTA_EVIDENCE_COMPONENT,
     GROK_ROUTE_EVIDENCE_COMPONENT,
+    GROK_TRANSCRIPT_EVIDENCE_COMPONENT,
     MUSE_MODEL_EVIDENCE_COMPONENT,
     MUSE_QUOTA_EVIDENCE_COMPONENT,
     MUSE_ROUTE_EVIDENCE_COMPONENT,
@@ -125,6 +127,12 @@ const ROUTE_EVIDENCE_COMPONENTS: &[&str] = &[
 /// Workspace Cargo package name of the dependency-free Antigravity hosted route evidence leaf.
 pub const ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-antigravity-route-evidence";
 
+const ANTIGRAVITY_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_transcript_evidence";
+
+/// Workspace Cargo package name of the native Antigravity transcript envelope and rewind evidence leaf.
+pub const ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE: &str =
+    "ferrohost-antigravity-transcript-evidence";
+
 const CLAUDE_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-claude-route-evidence";
 const CODEX_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-codex-route-evidence";
 
@@ -172,6 +180,11 @@ const GROK_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_grok_quota_evidence";
 /// Workspace Cargo package name of the Grok account quota observation leaf.
 pub const GROK_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-grok-quota-evidence";
 
+const GROK_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_grok_transcript_evidence";
+
+/// Workspace Cargo package name of the native Grok prompt envelope evidence leaf.
+pub const GROK_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-grok-transcript-evidence";
+
 const MUSE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_muse_model_evidence";
 const MUSE_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_muse_quota_evidence";
 const MUSE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_muse_transcript_evidence";
@@ -187,12 +200,14 @@ pub const MUSE_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-muse-transcript-ev
 
 /// Native evidence leaves with Hub as their only permitted consumer.
 pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
+    ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE,
     CLAUDE_MODEL_EVIDENCE_PACKAGE,
     CLAUDE_QUOTA_EVIDENCE_PACKAGE,
     CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
     CODEX_USAGE_EVIDENCE_PACKAGE,
     GROK_MODEL_EVIDENCE_PACKAGE,
     GROK_QUOTA_EVIDENCE_PACKAGE,
+    GROK_TRANSCRIPT_EVIDENCE_PACKAGE,
     MUSE_QUOTA_EVIDENCE_PACKAGE,
     MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
 ];
@@ -322,6 +337,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
             ANTIGRAVITY_CONNECT_RPC_PACKAGE
             | ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+            | ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
             | CLAUDE_MODEL_EVIDENCE_PACKAGE
             | CLAUDE_ROUTE_EVIDENCE_PACKAGE
             | CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
@@ -333,7 +349,9 @@ pub(crate) fn check_config_and_evidence_isolation(
             | MUSE_QUOTA_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
             GROK_MODEL_EVIDENCE_PACKAGE => matches!(to, "" | "serde_json" | "toml"),
-            CLAUDE_QUOTA_EVIDENCE_PACKAGE | CODEX_APP_SERVER_PROTOCOL_PACKAGE => to.is_empty(),
+            CLAUDE_QUOTA_EVIDENCE_PACKAGE
+            | CODEX_APP_SERVER_PROTOCOL_PACKAGE
+            | GROK_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty(),
             CODEX_APP_SERVER_CLIENT_PACKAGE => matches!(
                 to,
                 "" | "base64"
@@ -372,12 +390,14 @@ pub(crate) fn check_config_and_evidence_isolation(
         let package = component.package.as_deref().map(str::trim);
         let permitted_incoming: Option<&[&str]> = if matches!(
             component.id.as_str(),
-            CLAUDE_MODEL_EVIDENCE_COMPONENT
+            ANTIGRAVITY_TRANSCRIPT_EVIDENCE_COMPONENT
+                | CLAUDE_MODEL_EVIDENCE_COMPONENT
                 | CLAUDE_QUOTA_EVIDENCE_COMPONENT
                 | CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT
                 | CODEX_USAGE_EVIDENCE_COMPONENT
                 | GROK_MODEL_EVIDENCE_COMPONENT
                 | GROK_QUOTA_EVIDENCE_COMPONENT
+                | GROK_TRANSCRIPT_EVIDENCE_COMPONENT
                 | MUSE_QUOTA_EVIDENCE_COMPONENT
                 | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
         ) || package

@@ -9,6 +9,7 @@ license.workspace = true
 ferrohost-antigravity-model-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/model-evidence" }
 ferrohost-antigravity-connect-rpc = { path = "../../submodules/FerroHost/adapters/antigravity/connect-rpc" }
 ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/route-evidence" }
+ferrohost-antigravity-transcript-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/transcript-evidence" }
 ferrohost-claude-model-evidence = { path = "../../submodules/FerroHost/adapters/claude/model-evidence" }
 ferrohost-claude-quota-evidence = { path = "../../submodules/FerroHost/adapters/claude/quota-evidence" }
 ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
@@ -20,6 +21,7 @@ ferrohost-codex-usage-evidence = { path = "../../submodules/FerroHost/adapters/c
 ferrohost-grok-model-evidence = { path = "../../submodules/FerroHost/adapters/grok/model-evidence" }
 ferrohost-grok-quota-evidence = { path = "../../submodules/FerroHost/adapters/grok/quota-evidence" }
 ferrohost-grok-route-evidence = { path = "../../submodules/FerroHost/adapters/grok/route-evidence" }
+ferrohost-grok-transcript-evidence = { path = "../../submodules/FerroHost/adapters/grok/transcript-evidence" }
 ferrohost-muse-route-evidence = { path = "../../submodules/FerroHost/adapters/muse/route-evidence" }
 ferrohost-muse-model-evidence = { path = "../../submodules/FerroHost/adapters/muse/model-evidence" }
 ferrohost-muse-quota-evidence = { path = "../../submodules/FerroHost/adapters/muse/quota-evidence" }

@@ -561,6 +561,13 @@ name = "ferrohost-antigravity-route-evidence"
 version = "0.1.0"
 
 [[package]]
+name = "ferrohost-antigravity-transcript-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ferrohost-claude-attempt"
 version = "0.1.0"
 dependencies = [
@@ -756,6 +763,10 @@ version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
 ]
+
+[[package]]
+name = "ferrohost-grok-transcript-evidence"
+version = "0.1.0"
 
 [[package]]
 name = "ferrohost-lemonade-model-evidence"
@@ -1037,6 +1048,7 @@ dependencies = [
  "ferrohost-antigravity-connect-rpc",
  "ferrohost-antigravity-model-evidence",
  "ferrohost-antigravity-route-evidence",
+ "ferrohost-antigravity-transcript-evidence",
  "ferrohost-claude-model-evidence",
  "ferrohost-claude-quota-evidence",
  "ferrohost-claude-route-evidence",
@@ -1050,6 +1062,7 @@ dependencies = [
  "ferrohost-grok-model-evidence",
  "ferrohost-grok-quota-evidence",
  "ferrohost-grok-route-evidence",
+ "ferrohost-grok-transcript-evidence",
  "ferrohost-lemonade-model-evidence",
  "ferrohost-muse-model-evidence",
  "ferrohost-muse-quota-evidence",

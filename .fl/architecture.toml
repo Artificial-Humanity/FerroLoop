@@ -198,6 +198,14 @@ package = "ferrohost-antigravity-route-evidence"
 paths = ["submodules/FerroHost/adapters/antigravity/route-evidence/**"]
 
 [[components]]
+id = "ferrohost_antigravity_transcript_evidence"
+title = "Antigravity Transcript Evidence"
+kind = "crate"
+description = "Native Antigravity display wrappers, notices, and step rewinds"
+package = "ferrohost-antigravity-transcript-evidence"
+paths = ["submodules/FerroHost/adapters/antigravity/transcript-evidence/**"]
+
+[[components]]
 id = "ferrohost_adapter_claude"
 title = "FerroHost Claude Adapter"
 kind = "crate"
@@ -431,6 +439,14 @@ kind = "crate"
 description = "Lexical transcript paths and candidate identity"
 package = "ferrohost-grok-route-evidence"
 paths = ["submodules/FerroHost/adapters/grok/route-evidence/**"]
+
+[[components]]
+id = "ferrohost_grok_transcript_evidence"
+title = "Grok Transcript Evidence"
+kind = "crate"
+description = "Native Grok prompt envelopes and scaffolding"
+package = "ferrohost-grok-transcript-evidence"
+paths = ["submodules/FerroHost/adapters/grok/transcript-evidence/**"]
 
 [[components]]
 id = "ferrohost_grok_terminal"
@@ -914,6 +930,11 @@ label = "uses native Antigravity transcript discovery facts for Usage"
 
 [[edges]]
 from = "fl_hub"
+to = "ferrohost_antigravity_transcript_evidence"
+label = "interprets native Antigravity wrappers, notices, and transcript rewind evidence"
+
+[[edges]]
+from = "fl_hub"
 to = "ferrohost_claude_model_evidence"
 label = "uses native Claude transcript and settings model and effort evidence"
 
@@ -966,6 +987,11 @@ label = "uses native Grok account quota evidence"
 from = "fl_hub"
 to = "ferrohost_grok_route_evidence"
 label = "uses native Grok transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_grok_transcript_evidence"
+label = "interprets native Grok prompt envelopes and scaffolding"
 
 [[edges]]
 from = "fl_hub"
