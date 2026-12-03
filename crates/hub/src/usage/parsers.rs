@@ -661,6 +661,241 @@ mod tests {
         assert_eq!(b.hour_ms, Some(1794312000000));
     }
     #[test]
+    fn antigravity_usage_parity_preserves_outcomes_and_serialized_state() {
+        use ParseOutcome::{Ignore, Incomplete, Malformed, Observation};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let mut saved = serde_json::to_value(ParserState {
+            parser_revision: Some(3),
+            observed_len: Some(83),
+            model: Some("saved-state".into()),
+            ..ParserState::default()
+        })
+        .unwrap();
+        saved["antigravity_seen"] = json!(vec![0u64; 128]);
+        let mut state: ParserState = serde_json::from_value(saved).unwrap();
+        let first = bucket(
+            Some("gemini:2/v1".into()),
+            Some(1794312000000),
+            counts(Some(0), Some(u64::MAX), Some(4), Some(8)),
+            0,
+        );
+        let partial = bucket(
+            None,
+            Some(1794312000000),
+            counts(None, None, None, Some(0)),
+            0,
+        );
+        let untimed = bucket(None, None, counts(Some(1), None, None, None), 0);
+        let timed = bucket(
+            None,
+            Some(1794315600000),
+            counts(Some(1), None, None, None),
+            0,
+        );
+        let cases: &[(&str, &str, ParseOutcome)] = &[
+            ("malformed", "{", Malformed),
+            ("non-object", "[]", Ignore),
+            (
+                "unknown kind",
+                r#"{"type":"planner_response","cache_write_tokens":null}"#,
+                Incomplete,
+            ),
+            (
+                "future fields",
+                r#"{"type":7,"step_index":2.0,"cached_input_tokens":3,"usage":{"input_tokens":5}}"#,
+                Ignore,
+            ),
+            (
+                "non-string content",
+                r#"{"type":"GENERIC","content":{"conversationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}"#,
+                Ignore,
+            ),
+            (
+                "links in other kinds",
+                r#"{"type":"USER_INPUT","content":"Message sent to \"ffffffff-ffff-4fff-8fff-ffffffffffff\""}"#,
+                Ignore,
+            ),
+            (
+                "both links",
+                r#"{"type":"GENERIC","step_index":2,"content":"Created At: 2026-11-10T12:30:00Z\r\nextra text\nCreated the following subagent:\n\u2003{\"conversationId\":\"\\u0041AAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA\",\"workspace\":\"private\"}Message sent to \"BBBBBBBBBBBB4BBB8BBBBBBBBBBBBBBB\". ignored"}"#,
+                Ignore,
+            ),
+            (
+                "malformed first JSON",
+                r#"{"type":"GENERIC","content":"Created At: 2026-11-10T12:30:00Z\nCreated the following subagent:\n{\"conversationId\":\"ffffffff-ffff-4fff-8fff-ffffffffffff\",}\n{\"conversationId\":\"ffffffff-ffff-4fff-8fff-ffffffffffff\"}"}"#,
+                Ignore,
+            ),
+            (
+                "first JSON only",
+                r#"{"type":"GENERIC","content":"Created At: 2026-11-10T12:30:00Z\nCreated the following subagent:\n{\"conversationId\":false}\n{\"conversationId\":\"ffffffff-ffff-4fff-8fff-ffffffffffff\"}"}"#,
+                Ignore,
+            ),
+            (
+                "CRLF marker",
+                r#"{"type":"GENERIC","content":"Created At: 2026-11-10T12:30:00Z\r\nCreated the following subagent:\r\n{\"conversationId\":\"ffffffff-ffff-4fff-8fff-ffffffffffff\"}"}"#,
+                Ignore,
+            ),
+            (
+                "exact first line",
+                r#"{"type":"GENERIC","content":" Created At: 2026-11-10T12:30:00Z\nCreated the following subagent:\n{\"conversationId\":\"ffffffff-ffff-4fff-8fff-ffffffffffff\"}"}"#,
+                Ignore,
+            ),
+            (
+                "timestamp priority",
+                r#"{"type":"PLANNER_RESPONSE","step_index":7,"timestamp":"2026-11-10T12:30:00Z","created_at":1794317400000,"recorded_at":1794321000000000,"model":"gemini:2/v1","input_tokens":0,"output_tokens":18446744073709551615,"cache_read_tokens":4,"cache_write_tokens":8}"#,
+                Observation(first),
+            ),
+            (
+                "same-time same step",
+                r#"{"type":"PLANNER_RESPONSE","step_index":7,"timestamp":"2026-11-10T12:30:00Z","input_tokens":5}"#,
+                Incomplete,
+            ),
+            (
+                "same-time later step",
+                r#"{"type":"PLANNER_RESPONSE","step_index":8,"timestamp":null,"created_at":" 1794313800 ","model":" padded ","input_tokens":-1,"output_tokens":1.25,"cache_read_tokens":"4","cache_write_tokens":0,"inputTokens":9}"#,
+                Observation(partial),
+            ),
+            (
+                "rewind",
+                r#"{"type":"USER_INPUT","step_index":1}"#,
+                Incomplete,
+            ),
+            (
+                "parent before unsafe check",
+                r#"{"type":"GENERIC","content":"Message sent to \"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}"#,
+                Incomplete,
+            ),
+            (
+                "recover with empty planner",
+                r#"{"type":"PLANNER_RESPONSE","step_index":9,"input_tokens":null,"output_tokens":[],"cache_read_tokens":-1,"cache_write_tokens":{}}"#,
+                Ignore,
+            ),
+            (
+                "same step without a time",
+                r#"{"type":"PLANNER_RESPONSE","step_index":9,"input_tokens":1}"#,
+                Incomplete,
+            ),
+            (
+                "recover with newer time",
+                r#"{"type":"FUTURE_STEP","step_index":1,"timestamp":0,"created_at":false,"recorded_at":1794313860000000}"#,
+                Ignore,
+            ),
+            (
+                "untimed charge",
+                r#"{"type":"PLANNER_RESPONSE","step_index":"1","created_at":[],"model":7,"input_tokens":1}"#,
+                Observation(untimed),
+            ),
+            (
+                "untimed replay",
+                r#"{"type":"PLANNER_RESPONSE","step_index":1.0,"created_at":{},"model":" invalid ","input_tokens":1,"future_id":"another call"}"#,
+                Incomplete,
+            ),
+            (
+                "timed charge",
+                r#"{"type":"PLANNER_RESPONSE","timestamp":"2026-11-10T13:21:00Z","created_at":"2026-11-10T12:01:00Z","input_tokens":1}"#,
+                Observation(timed.clone()),
+            ),
+            (
+                "timed replay",
+                r#"{"type":"PLANNER_RESPONSE","timestamp":"2026-11-10T13:22:00Z","created_at":1794312060000000,"input_tokens":1}"#,
+                Incomplete,
+            ),
+            (
+                "different created_at",
+                r#"{"type":"PLANNER_RESPONSE","timestamp":"2026-11-10T13:22:00Z","created_at":"2026-11-10T12:02:00Z","input_tokens":1}"#,
+                Observation(timed),
+            ),
+        ];
+        let mut trace = Vec::new();
+        for (name, line, expected) in cases {
+            let outcome = parse_line(UsageVendor::Antigravity, line.as_bytes(), &mut state);
+            assert_eq!(&outcome, expected, "{name}");
+            let outcome = match outcome {
+                Observation(bucket) => json!({"observation": bucket}),
+                Ignore | Incomplete | Malformed => json!(format!("{outcome:?}")),
+                unexpected => panic!("unexpected Antigravity outcome: {unexpected:?}"),
+            };
+            let serialized = serde_json::to_string(&state).unwrap();
+            state = serde_json::from_str(&serialized).unwrap();
+            trace.push(json!([name, outcome, serialized]));
+        }
+        assert_eq!(state.antigravity_launches.len(), 1);
+        assert_eq!(
+            state.antigravity_launches[0].session_id,
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        );
+        assert_eq!(state.antigravity_launches[0].launch_time_ms, 1794313800000);
+        assert_eq!(
+            state.antigravity_parents,
+            [
+                "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+            ]
+        );
+
+        let trace = serde_json::to_string(&trace).unwrap();
+        println!("ANTIGRAVITY_USAGE_PARITY {trace}");
+        // Captured with the legacy parser before native decoding moved to FerroHost.
+        assert_eq!(
+            format!("{:x}", Sha256::digest(trace)),
+            "29280ab5d297a2d532293cbfcbeb861660838933b8e6638926a5ad9f2ce8f939"
+        );
+    }
+
+    #[test]
+    fn antigravity_usage_link_limits_preserve_update_order() {
+        let child = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let parent = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let row = serde_json::json!({
+            "type": "GENERIC",
+            "step_index": 7,
+            "content": format!("Created At: 1794313800\nCreated the following subagent:\n{{\"conversationId\":\"{child}\"}}\nMessage sent to \"{parent}\".")
+        });
+        let row = row.to_string();
+        let parse =
+            |state: &mut ParserState| parse_line(UsageVendor::Antigravity, row.as_bytes(), state);
+        let launch = fl_watch::usage::AntigravityLaunch {
+            session_id: child.into(),
+            launch_time_ms: 1794313800000,
+        };
+        let mut state = ParserState {
+            antigravity_launches: vec![
+                fl_watch::usage::AntigravityLaunch {
+                    session_id: child.into(),
+                    launch_time_ms: 1,
+                };
+                4096
+            ],
+            ..ParserState::default()
+        };
+        let before = serde_json::to_string(&state).unwrap();
+        assert_eq!(parse(&mut state), ParseOutcome::Incomplete);
+        assert_eq!(serde_json::to_string(&state).unwrap(), before);
+
+        state.antigravity_launches.pop();
+        state.antigravity_parents = (1..=8)
+            .map(|i| uuid::Uuid::from_u128(i).to_string())
+            .collect();
+        let mut expected = state.clone();
+        expected.antigravity_launches.push(launch);
+        assert_eq!(parse(&mut state), ParseOutcome::Incomplete);
+        assert_eq!(
+            serde_json::to_string(&state).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+
+        state.antigravity_parents[7] = parent.into();
+        expected.antigravity_parents[7] = parent.into();
+        expected.antigravity_last_step = Some(7);
+        assert_eq!(parse(&mut state), ParseOutcome::Ignore);
+        assert_eq!(
+            serde_json::to_string(&state).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+    }
+    #[test]
     fn codex_cumulative_snapshots_are_deltas_and_resets_are_incomplete() {
         let mut s = ParserState::default();
         let first = br#"{"timestamp":"2026-11-10T12:30:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"cached_input_tokens":5,"output_tokens":3}}}}"#;
