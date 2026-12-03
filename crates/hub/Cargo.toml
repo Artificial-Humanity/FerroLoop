@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ferrohost-antigravity-connect-rpc = { path = "../../submodules/FerroHost/adapters/antigravity/connect-rpc" }
 ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/route-evidence" }
 ferrohost-claude-quota-evidence = { path = "../../submodules/FerroHost/adapters/claude/quota-evidence" }
 ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }

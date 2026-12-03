@@ -27,6 +27,7 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     "ferrohost_adapter_claude",
     CLAUDE_SESSION_MAINTENANCE_COMPONENT,
     CLAUDE_TERMINAL_COMPONENT,
+    ANTIGRAVITY_CONNECT_RPC_COMPONENT,
     "ferrohost_antigravity_permission_syntax",
     ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT,
     CLAUDE_QUOTA_EVIDENCE_COMPONENT,
@@ -84,6 +85,11 @@ pub const CONTRACTS_COMPONENT: &str = "ferrohost_contracts";
 
 /// Workspace Cargo package name of the FerroHost vendor adapter contracts crate.
 pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
+
+const ANTIGRAVITY_CONNECT_RPC_COMPONENT: &str = "ferrohost_antigravity_connect_rpc";
+
+/// Workspace Cargo package name of the Antigravity language-server request leaf.
+pub const ANTIGRAVITY_CONNECT_RPC_PACKAGE: &str = "ferrohost-antigravity-connect-rpc";
 
 const ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_route_evidence";
 const CLAUDE_ROUTE_EVIDENCE_COMPONENT: &str = "ferrohost_claude_route_evidence";
@@ -233,7 +239,9 @@ pub(crate) fn check_config_and_evidence_isolation(
         let to = dep.to_package.trim();
         let allowed = match from {
             CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
-            CLAUDE_ROUTE_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
+            ANTIGRAVITY_CONNECT_RPC_PACKAGE | CLAUDE_ROUTE_EVIDENCE_PACKAGE => {
+                to.is_empty() || to == "serde_json"
+            }
             CLAUDE_QUOTA_EVIDENCE_PACKAGE => to.is_empty(),
             _ if to == CLAUDE_QUOTA_EVIDENCE_PACKAGE => from == "fl-hub",
             _ if ROUTE_EVIDENCE_PACKAGES.contains(&from) => to.is_empty(),
@@ -265,7 +273,8 @@ pub(crate) fn check_config_and_evidence_isolation(
         if is_claude_quota_evidence
             || matches!(
                 component.id.as_str(),
-                CODEX_CONFIG_SYNTAX_COMPONENT
+                ANTIGRAVITY_CONNECT_RPC_COMPONENT
+                    | CODEX_CONFIG_SYNTAX_COMPONENT
                     | LEMONADE_MODEL_EVIDENCE_COMPONENT
                     | OLLAMA_MODEL_EVIDENCE_COMPONENT
             )
@@ -275,7 +284,8 @@ pub(crate) fn check_config_and_evidence_isolation(
                 .as_deref()
                 .map(str::trim)
                 .is_some_and(|package| {
-                    package == CODEX_CONFIG_SYNTAX_PACKAGE
+                    package == ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                        || package == CODEX_CONFIG_SYNTAX_PACKAGE
                         || ROUTE_EVIDENCE_PACKAGES.contains(&package)
                         || LOCAL_MODEL_EVIDENCE_PACKAGES.contains(&package)
                 })
