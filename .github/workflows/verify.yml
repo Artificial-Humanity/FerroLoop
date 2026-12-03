@@ -156,7 +156,7 @@ jobs:
         run: |
           mkdir -p "$TMPDIR"
           chmod 700 "$TMPDIR"
-          cargo test --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace
+          cargo test --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace --no-fail-fast
 
   host_windows:
     name: fl-host (windows)
@@ -197,7 +197,7 @@ jobs:
 
       - name: Test FerroHost workspace
         shell: bash
-        run: cargo test --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace
+        run: cargo test --manifest-path submodules/FerroHost/Cargo.toml --locked --workspace --no-fail-fast
 
       - name: cargo check -p fl-browse --tests
         shell: bash
