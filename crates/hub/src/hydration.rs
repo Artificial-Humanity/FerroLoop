@@ -76,7 +76,7 @@ fn registered_dir(path: &Path) -> Option<PathBuf> {
     path.is_absolute().then(|| canonical_dir(path)).flatten()
 }
 
-fn anchored_ancestor_dir(path: &Path) -> Option<PathBuf> {
+pub(crate) fn anchored_registered_dir(path: &Path) -> Option<PathBuf> {
     let canonical = registered_dir(path)?;
     same_registered_path(path, &canonical).then_some(canonical)
 }
@@ -194,7 +194,7 @@ fn trusted_ancestor_root(
     if let Some(path) = area.path.as_deref() {
         // Both records may store the same canonical path. A redirect must not make
         // two re-resolved copies of that path authorize an unrelated directory.
-        let registered = anchored_ancestor_dir(Path::new(path))?;
+        let registered = anchored_registered_dir(Path::new(path))?;
         let trusted = match resolve_bound_project(bindings?, &key).ok()? {
             Some((root, _)) => root,
             None => catalog_ancestor_root(projects?, &key)?,
