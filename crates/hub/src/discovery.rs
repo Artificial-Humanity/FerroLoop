@@ -6627,8 +6627,11 @@ mod tests {
     }
 
     #[test]
-    fn claude_quota_evidence_is_dependency_free_and_hub_only() {
-        assert_hub_only_evidence_leaf(fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE, &[]);
+    fn claude_quota_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
     }
 
     #[test]
