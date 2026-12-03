@@ -45,7 +45,7 @@ pub mod local_wire_copies {
 
 use std::sync::Arc;
 
-use fl_core::vendor_adapter::{CatalogRegistry, TerminalLaunch, valid_release_version};
+use fl_core::vendor_adapter::{CatalogRegistry, TerminalLaunch};
 use fl_core::{VendorHostAdapterRegistry, VendorVersionRegistry};
 
 /// The permission arguments of a host launch or resume plan. The caller's precompiled
