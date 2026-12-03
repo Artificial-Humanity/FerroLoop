@@ -227,13 +227,33 @@ impl VendorRoute {
 
     pub fn canonical_vendor(&self) -> &str {
         match self {
-            Self::Claude { .. } => claude_route::VENDOR_ID,
-            Self::Agy { .. } => antigravity_route::VENDOR_ID,
-            Self::Codex { .. } => codex_route::VENDOR_ID,
-            Self::Muse { .. } => muse_route::VENDOR_ID,
-            Self::Grok { .. } => grok_route::VENDOR_ID,
             Self::HostCli { vendor, .. } => canonical_vendor_id(vendor),
-            Self::Webhook { .. } => "webhook",
+            _ => self.hosted_vendor_id().unwrap_or("webhook"),
+        }
+    }
+
+    /// Vendor identity recorded for hosted lifecycle decisions. Generic CLI routes retain their
+    /// original vendor spelling, including aliases and whitespace. Webhooks have no hosted vendor.
+    pub fn hosted_vendor_id(&self) -> Option<&str> {
+        match self {
+            Self::Claude { .. } => Some(claude_route::VENDOR_ID),
+            Self::Agy { .. } => Some(antigravity_route::VENDOR_ID),
+            Self::Codex { .. } => Some(codex_route::VENDOR_ID),
+            Self::Muse { .. } => Some(muse_route::VENDOR_ID),
+            Self::Grok { .. } => Some(grok_route::VENDOR_ID),
+            Self::HostCli { vendor, .. } => Some(vendor),
+            Self::Webhook { .. } => None,
+        }
+    }
+
+    /// Match a hosted record's vendor. Only generic CLI routes compare ASCII case-insensitively.
+    pub fn matches_hosted_vendor(&self, vendor: &str) -> bool {
+        match self {
+            Self::HostCli {
+                vendor: route_vendor,
+                ..
+            } => route_vendor.eq_ignore_ascii_case(vendor),
+            _ => self.hosted_vendor_id() == Some(vendor),
         }
     }
 
