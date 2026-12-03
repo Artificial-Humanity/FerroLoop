@@ -12311,6 +12311,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::mpsc;
 
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let _agy_lock = AGY_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let _ls_env = EnvGuard::remove("ANTIGRAVITY_LS_ADDRESS");
         let _csrf_env = EnvGuard::remove("ANTIGRAVITY_CSRF_TOKEN");
