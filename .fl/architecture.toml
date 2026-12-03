@@ -139,6 +139,14 @@ package = "ferrohost-adapter-grok"
 paths = ["submodules/FerroHost/adapters/grok/**"]
 
 [[components]]
+id = "ferrohost_adapter_lemonade"
+title = "FerroHost Lemonade Catalog Adapter"
+kind = "crate"
+description = "Lemonade endpoint settings, model-list parsing, and supported model IDs"
+package = "ferrohost-adapter-lemonade"
+paths = ["submodules/FerroHost/adapters/lemonade/**"]
+
+[[components]]
 id = "ferrohost_adapter_local"
 title = "FerroHost Local Adapter"
 kind = "crate"
@@ -153,6 +161,14 @@ kind = "crate"
 description = "Muse native version and update evidence"
 package = "ferrohost-adapter-muse"
 paths = ["submodules/FerroHost/adapters/muse/**"]
+
+[[components]]
+id = "ferrohost_adapter_ollama"
+title = "FerroHost Ollama Catalog Adapter"
+kind = "crate"
+description = "Ollama endpoint settings, model-list parsing, and supported model IDs"
+package = "ferrohost-adapter-ollama"
+paths = ["submodules/FerroHost/adapters/ollama/**"]
 
 [[components]]
 id = "ferrohost_adapter_support"
@@ -424,6 +440,36 @@ label = "implements the Catalog contract"
 from = "ferrohost_adapter_local"
 to = "ferrohost_adapter_support"
 label = "reuses catalog parse primitives"
+
+[[edges]]
+from = "ferrohost_adapter_local"
+to = "ferrohost_adapter_lemonade"
+label = "reads Lemonade endpoint settings and parses model lists"
+
+[[edges]]
+from = "ferrohost_adapter_lemonade"
+to = "ferrohost_contracts"
+label = "reads catalog context settings"
+
+[[edges]]
+from = "ferrohost_adapter_lemonade"
+to = "ferrohost_adapter_support"
+label = "reuses endpoint and model-list parsing primitives"
+
+[[edges]]
+from = "ferrohost_adapter_local"
+to = "ferrohost_adapter_ollama"
+label = "reads Ollama endpoint settings and parses model lists"
+
+[[edges]]
+from = "ferrohost_adapter_ollama"
+to = "ferrohost_contracts"
+label = "reads catalog context settings"
+
+[[edges]]
+from = "ferrohost_adapter_ollama"
+to = "ferrohost_adapter_support"
+label = "reuses endpoint and model-list parsing primitives"
 
 [[edges]]
 from = "ferrohost_adapter_muse"

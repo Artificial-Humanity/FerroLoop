@@ -409,12 +409,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrohost-adapter-local"
+name = "ferrohost-adapter-lemonade"
 version = "0.1.0"
 dependencies = [
  "ferrohost-adapter-support",
  "ferrohost-contracts",
  "serde_json",
+]
+
+[[package]]
+name = "ferrohost-adapter-local"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-lemonade",
+ "ferrohost-adapter-ollama",
+ "ferrohost-adapter-support",
+ "ferrohost-contracts",
  "ureq",
 ]
 
@@ -424,6 +434,15 @@ version = "0.1.0"
 dependencies = [
  "ferrohost-adapter-support",
  "ferrohost-contracts",
+]
+
+[[package]]
+name = "ferrohost-adapter-ollama"
+version = "0.1.0"
+dependencies = [
+ "ferrohost-adapter-support",
+ "ferrohost-contracts",
+ "serde_json",
 ]
 
 [[package]]
