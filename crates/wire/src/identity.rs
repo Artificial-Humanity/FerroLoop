@@ -3857,33 +3857,21 @@ impl RouteTable {
     }
 
     fn discover_grok_routes(&mut self, home: &Path, check_proc: bool, at: &At) {
-        let grok_dir = home.join(".grok");
-        let sessions_dir = grok_dir.join("sessions");
+        let sessions_dir = grok_route::default_sessions_root(home);
 
         let mut active_sessions: BTreeMap<String, GrokActiveSession> = BTreeMap::new();
-        if let Ok(raw_active) = fs::read_to_string(grok_dir.join("active_sessions.json"))
-            && let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw_active)
+        if let Ok(raw_active) = fs::read_to_string(grok_route::active_sessions_path(home))
+            && let Ok(records) = grok_route::parse_active_sessions(&raw_active)
         {
-            for item in arr {
-                let Some(sid) = item
-                    .get("session_id")
-                    .or_else(|| item.get("sessionId"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
+            for record in records {
+                let Some(sid) = record.session_id() else {
                     continue;
                 };
-                let pid = item.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let pid = record.pid();
                 if check_proc && pid > 0 && !Path::new(&format!("/proc/{pid}")).exists() {
                     continue;
                 }
-                let cwd = item
-                    .get("cwd")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from);
+                let cwd = record.cwd().map(Path::to_path_buf);
                 let (env_persona, tmux_pane) = if check_proc && pid > 0 {
                     read_grok_proc_env(pid)
                 } else {
@@ -6017,35 +6005,22 @@ fn resolve_grok_pid_session(
     home: &Path,
     start_pid: u32,
 ) -> Option<(String, Option<PathBuf>, Option<String>)> {
-    let active_path = home.join(".grok").join("active_sessions.json");
-    let raw = fs::read_to_string(active_path).ok()?;
-    let arr = serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok()?;
+    let raw = fs::read_to_string(grok_route::active_sessions_path(home)).ok()?;
+    let records = grok_route::parse_active_sessions(&raw).ok()?;
     let mut pid = start_pid;
     for _ in 0..8 {
         if pid <= 1 {
             break;
         }
-        for item in &arr {
-            let item_pid = item.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            if item_pid == pid {
-                let sid = item
-                    .get("session_id")
-                    .or_else(|| item.get("sessionId"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?
-                    .to_string();
-                if grok_session_is_headless(home, &sid, None) {
+        for record in &records {
+            if record.pid() == pid {
+                let sid = record.session_id()?;
+                if grok_session_is_headless(home, sid, None) {
                     return None;
                 }
-                let cwd = item
-                    .get("cwd")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from);
+                let cwd = record.cwd().map(Path::to_path_buf);
                 let (_env_persona, tmux_pane) = read_grok_proc_env(pid);
-                return Some((sid, cwd, tmux_pane));
+                return Some((sid.to_string(), cwd, tmux_pane));
             }
         }
         pid = parent_pid_of(pid)?;
