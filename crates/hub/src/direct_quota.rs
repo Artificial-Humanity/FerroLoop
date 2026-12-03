@@ -19,6 +19,7 @@ use ferrohost_antigravity_model_evidence::quota as agy_quota;
 use ferrohost_antigravity_route_evidence::QuotaRpc;
 use ferrohost_claude_quota_evidence::{self as claude_quota, OAuthEndpoint};
 use ferrohost_claude_transcript_evidence::{RateLimitObservation, decode_rate_limit};
+use ferrohost_muse_quota_evidence as muse_quota;
 use fl_core::telemetry::AdapterKind;
 use fl_exec::child_env::{child_env, helper_env};
 use serde_json::Value;
@@ -166,12 +167,14 @@ pub(crate) fn muse_account_quota(home_override: Option<&Path>) -> Option<Session
     cached(ProbeKind::Muse, &key, || {
         let raw = command_stdout(
             &bin,
-            &["usage", "--json"],
+            muse_quota::USAGE_ARGS,
             Some(AdapterKind::Muse),
             PROBE_TIMEOUT,
         )?;
         let value = parse_json_document(&raw)?;
-        let mut quota = muse_allowance(&value)?;
+        let allowance = muse_quota::allowance(&value)?;
+        let mut quota =
+            quota_from_allowance(allowance.tier, allowance.primary, allowance.weekly, None)?;
         if quota.observed_at_ms.is_none() {
             quota.observed_at_ms = Some(now_ms());
         }
@@ -404,7 +407,13 @@ pub(crate) fn agy_account_quota(
             let raw = raw.to_string();
             return cached(ProbeKind::Agy, &key, move || {
                 let (value, observed_at_ms) = load_json_override(&raw)?;
-                let mut quota = agy_allowance(&value)?;
+                let allowance = agy_quota::override_allowance(&value);
+                let mut quota = quota_from_allowance(
+                    allowance.tier,
+                    allowance.primary,
+                    allowance.weekly,
+                    allowance.primary_default_minutes,
+                )?;
                 quota.observed_at_ms = observed_at_ms;
                 Some(quota)
             });
@@ -888,58 +897,20 @@ fn parse_json_document(raw: &str) -> Option<Value> {
     serde_json::from_str(&trimmed[start..]).ok()
 }
 
-fn muse_allowance(value: &Value) -> Option<SessionQuotaUsage> {
-    let allowance = value.get("allowance")?;
-    if allowance.is_null() {
-        return None;
-    }
-    let tier = allowance
-        .get("tier")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
-    let primary_window = allowance
-        .get("window")
-        .and_then(|window| window_from_usage(window, None));
-    let secondary_window = allowance
-        .get("weekly")
-        .and_then(|window| window_from_usage(window, Some(10_080)));
+fn quota_from_allowance(
+    tier: Option<&str>,
+    primary: Option<&Value>,
+    weekly: Option<&Value>,
+    primary_default_minutes: Option<u64>,
+) -> Option<SessionQuotaUsage> {
+    let primary_window =
+        primary.and_then(|window| window_from_usage(window, primary_default_minutes));
+    let secondary_window = weekly.and_then(|window| window_from_usage(window, Some(10_080)));
     if tier.is_none() && primary_window.is_none() && secondary_window.is_none() {
         return None;
     }
     Some(SessionQuotaUsage {
-        tier,
-        primary_window,
-        secondary_window,
-        exhausted_reason: None,
-        observed_at_ms: None,
-    })
-}
-
-fn agy_allowance(value: &Value) -> Option<SessionQuotaUsage> {
-    if value.get("allowance").is_some() {
-        return muse_allowance(value);
-    }
-    if value.get("window").is_some() || value.get("weekly").is_some() {
-        let wrapped = serde_json::json!({ "allowance": value });
-        return muse_allowance(&wrapped);
-    }
-    let tier = value
-        .get("tier")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
-    let primary_window = value
-        .get("primary_window")
-        .and_then(|window| window_from_usage(window, Some(300)));
-    let secondary_window = value
-        .get("secondary_window")
-        .and_then(|window| window_from_usage(window, Some(10_080)));
-    if tier.is_none() && primary_window.is_none() && secondary_window.is_none() {
-        return None;
-    }
-    Some(SessionQuotaUsage {
-        tier,
+        tier: tier.map(ToOwned::to_owned),
         primary_window,
         secondary_window,
         exhausted_reason: None,
@@ -1432,6 +1403,77 @@ printf 'mock probe\n{"ok":true}\n'
                 std::env::remove_var("FL_WIRE_DISABLE_HOST_DISCOVERY");
             }
         }
+    }
+
+    #[test]
+    fn muse_account_quota_preserves_native_allowance_precedence() {
+        with_probe_lock(|| {
+            let _clear = ClearProbeEnv;
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path();
+            let output = home.join("output");
+            let script = home.join("muse");
+            write_script(
+                &script,
+                &format!(
+                    "#!/bin/sh\n[ \"$#\" = 2 ] && [ \"$1\" = usage ] && [ \"$2\" = --json ] || exit 42\nprintf 'startup message\\n'\ncat '{}'\n",
+                    output.display()
+                ),
+            );
+            // SAFETY: this test holds PROBE_LOCK until `_clear` drops.
+            unsafe { std::env::set_var("FL_HUB_MUSE_BIN", &script) };
+
+            let read = |value: Value| {
+                fs::write(&output, value.to_string()).unwrap();
+                expire_direct_quota_cache();
+                let before = now_ms();
+                let quota = muse_account_quota(Some(home));
+                quota.map(|mut quota| {
+                    let observed = quota.observed_at_ms.take().unwrap();
+                    assert!((before..=now_ms()).contains(&observed));
+                    serde_json::to_value(quota).unwrap()
+                })
+            };
+            assert_eq!(
+                read(serde_json::json!({"allowance": {
+                    "tier": "  Pro  ",
+                    "window": {
+                        "usedPercent": 0, "used_percent": 85,
+                        "windowDurationMins": 0, "window_minutes": 300,
+                        "resetsAtMs": 4100000000000.75, "resets_at_ms": 0
+                    },
+                    "weekly": {
+                        "usedPercent": "bad", "used_percent": 11.25,
+                        "resets_at": "2100-01-01T00:00:00Z."
+                    }
+                }})),
+                Some(serde_json::json!({
+                    "tier": "  Pro  ",
+                    "primary_window": {"used_percent": 0.0, "window_minutes": 0, "resets_at_ms": 4100000000000u64},
+                    "secondary_window": {"used_percent": 11.25, "window_minutes": 10080, "resets_at_ms": 4102444800000u64}
+                }))
+            );
+            assert_eq!(
+                read(serde_json::json!({"allowance": {
+                    "tier": "",
+                    "window": {"utilization": 0.125, "resets_at": null, "resetsAt": 1},
+                    "weekly": {"used_percentage": 89, "resetsAtMs": 0, "resets_at": 4100000000u64}
+                }})),
+                Some(serde_json::json!({"primary_window": {"used_percent": 0.125}}))
+            );
+            for allowance in [
+                Value::Null,
+                serde_json::json!([]),
+                serde_json::json!({"tier": "", "window": {"usedPercent": ""}}),
+            ] {
+                assert_eq!(
+                    read(
+                        serde_json::json!({"allowance": allowance, "tier": "outside", "window": {"usedPercent": 12}})
+                    ),
+                    None
+                );
+            }
+        });
     }
 
     #[test]
@@ -2378,6 +2420,61 @@ printf 'mock probe\n{"ok":true}\n'
             assert_eq!(live.tier.as_deref(), Some("pro"));
             assert!(stub.calls().iter().all(|(_, csrf)| csrf == "env-csrf"));
             stub.shutdown();
+        });
+    }
+
+    #[test]
+    fn agy_account_quota_preserves_override_shape_precedence() {
+        with_probe_lock(|| {
+            let _clear = ClearProbeEnv;
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path();
+            let output = home.join("quota.json");
+            let mtime_ms = 1_700_000_000_000u64;
+            // SAFETY: this test holds PROBE_LOCK until `_clear` drops.
+            unsafe { std::env::set_var("FL_AGY_QUOTA_JSON", &output) };
+            let read = |value: Value| {
+                fs::write(&output, value.to_string()).unwrap();
+                fs::File::open(&output)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(mtime_ms))
+                    .unwrap();
+                expire_direct_quota_cache();
+                agy_account_quota(Some(home), &AgyQuotaTarget::default())
+                    .map(|quota| serde_json::to_value(quota).unwrap())
+            };
+            for value in [
+                serde_json::json!({"allowance": {"tier": "", "window": {"usedPercent": 0}}, "tier": "outside", "window": {"usedPercent": 5}}),
+                serde_json::json!({"tier": "", "window": {"usedPercent": 0}, "primary_window": {"usedPercent": 5}}),
+            ] {
+                assert_eq!(
+                    read(value),
+                    Some(
+                        serde_json::json!({"primary_window": {"used_percent": 0.0}, "observed_at_ms": mtime_ms})
+                    )
+                );
+            }
+            assert_eq!(
+                read(serde_json::json!({
+                    "tier": "Pro",
+                    "primary_window": {"usedPercent": "bad", "used_percent": 1.25, "resets_at": 4100000000u64},
+                    "secondary_window": {"usedPercentage": 99, "used_percentage": 2, "window_minutes": 0}
+                })),
+                Some(serde_json::json!({
+                    "tier": "Pro",
+                    "primary_window": {"used_percent": 1.25, "window_minutes": 300, "resets_at_ms": 4100000000000u64},
+                    "secondary_window": {"used_percent": 2.0, "window_minutes": 0},
+                    "observed_at_ms": mtime_ms
+                }))
+            );
+            for value in [
+                serde_json::json!({"allowance": null, "tier": "outside", "window": {"usedPercent": 5}}),
+                serde_json::json!({"allowance": "bad", "window": {"usedPercent": 5}}),
+                serde_json::json!({"window": null, "primary_window": {"usedPercent": 5}}),
+                serde_json::json!({"weekly": [], "secondary_window": {"usedPercent": 5}}),
+            ] {
+                assert_eq!(read(value), None);
+            }
         });
     }
 

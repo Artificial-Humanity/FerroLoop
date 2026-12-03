@@ -512,6 +512,14 @@ package = "ferrohost-muse-permission-syntax"
 paths = ["submodules/FerroHost/adapters/muse/permission-syntax/**"]
 
 [[components]]
+id = "ferrohost_muse_quota_evidence"
+title = "Muse Quota Evidence"
+kind = "crate"
+description = "Declares the native account usage command and decodes allowance fields"
+package = "ferrohost-muse-quota-evidence"
+paths = ["submodules/FerroHost/adapters/muse/quota-evidence/**"]
+
+[[components]]
 id = "ferrohost_muse_route_evidence"
 title = "Muse Route Evidence"
 kind = "crate"
@@ -947,6 +955,11 @@ label = "uses native Grok transcript discovery facts for Usage"
 from = "fl_hub"
 to = "ferrohost_muse_model_evidence"
 label = "uses native Muse session context limits"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_muse_quota_evidence"
+label = "uses native Muse account quota command and allowance evidence"
 
 [[edges]]
 from = "fl_hub"

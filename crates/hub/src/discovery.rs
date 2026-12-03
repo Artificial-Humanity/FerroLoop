@@ -6874,6 +6874,14 @@ mod tests {
     }
 
     #[test]
+    fn muse_quota_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::MUSE_QUOTA_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
+    }
+
+    #[test]
     fn muse_transcript_evidence_is_serde_json_only_and_hub_only() {
         assert_hub_only_evidence_leaf(
             fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,

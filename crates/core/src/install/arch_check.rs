@@ -170,10 +170,14 @@ const GROK_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_grok_quota_evidence";
 pub const GROK_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-grok-quota-evidence";
 
 const MUSE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_muse_model_evidence";
+const MUSE_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_muse_quota_evidence";
 const MUSE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_muse_transcript_evidence";
 
 /// Workspace Cargo package name of the Muse model catalog evidence leaf.
 pub const MUSE_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-muse-model-evidence";
+
+/// Workspace Cargo package name of the Muse account quota evidence leaf.
+pub const MUSE_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-muse-quota-evidence";
 
 /// Workspace Cargo package name of the Muse transcript observation leaf.
 pub const MUSE_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-muse-transcript-evidence";
@@ -186,6 +190,7 @@ pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
     CODEX_USAGE_EVIDENCE_PACKAGE,
     GROK_MODEL_EVIDENCE_PACKAGE,
     GROK_QUOTA_EVIDENCE_PACKAGE,
+    MUSE_QUOTA_EVIDENCE_PACKAGE,
     MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
 ];
 
@@ -319,6 +324,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             | CODEX_USAGE_EVIDENCE_PACKAGE
             | GROK_QUOTA_EVIDENCE_PACKAGE
             | MUSE_MODEL_EVIDENCE_PACKAGE
+            | MUSE_QUOTA_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
             GROK_MODEL_EVIDENCE_PACKAGE => matches!(to, "" | "serde_json" | "toml"),
             CLAUDE_QUOTA_EVIDENCE_PACKAGE | CODEX_APP_SERVER_PROTOCOL_PACKAGE => to.is_empty(),
@@ -350,6 +356,7 @@ pub(crate) fn check_config_and_evidence_isolation(
                 | CODEX_USAGE_EVIDENCE_COMPONENT
                 | GROK_MODEL_EVIDENCE_COMPONENT
                 | GROK_QUOTA_EVIDENCE_COMPONENT
+                | MUSE_QUOTA_EVIDENCE_COMPONENT
                 | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
         ) || package
             .is_some_and(|p| HUB_ONLY_EVIDENCE_PACKAGES.contains(&p))
