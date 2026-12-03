@@ -6550,9 +6550,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("routes.json");
         let at = "2026-12-03T12:00:00.000Z";
+        // A positive PID above Linux's PID limit has no process record to restamp.
+        let pid = 4_200_042_u32;
         let mut flat = serde_json::json!({
             "ada": {
-                "vendor":"claude", "pid":42, "session_id":" session-42 ",
+                "vendor":"claude", "pid":pid, "session_id":" session-42 ",
                 "socket_path":"../run/./42.sock", "key_path":null, "cwd":null,
                 "peer_token":"discard this legacy credential", "updated_at":at,
             },
@@ -6566,7 +6568,7 @@ mod tests {
                 "ada": {
                     "persona":"ada", "updated_at":at,
                     "route": {
-                        "kind":"claude", "pid":42, "session_id":" session-42 ",
+                        "kind":"claude", "pid":pid, "session_id":" session-42 ",
                         "socket_path":"../run/./42.sock",
                     },
                 },
@@ -6593,7 +6595,7 @@ mod tests {
             checked.entries,
         );
 
-        flat["ada"]["pid"] = serde_json::json!(4294967338_u64);
+        flat["ada"]["pid"] = serde_json::json!(u64::from(u32::MAX) + 1 + u64::from(pid));
         fs::write(&path, flat.to_string()).unwrap();
         let recovery = RouteTable::load(Some(&path));
         assert_eq!(serde_json::to_value(recovery).unwrap(), expected);
