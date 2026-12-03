@@ -24,8 +24,9 @@ use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
 use ferrohost_codex_route_evidence::DirectRouteBinding;
 use ferrohost_codex_terminal::screen as codex_screen;
 use ferrohost_contracts::{
-    HeadlessWireDialect, RouteEnvelope, TerminalPromptFallback, TerminalPromptHeadlessOutput,
-    TerminalPromptMode, TerminalPromptSubmission, is_horizontal_rule_line,
+    HeadlessWireDialect, ReadinessEvidence, RouteEnvelope, ScreenActivityEvidence,
+    ScreenBlockerEvidence, TerminalPromptFallback, TerminalPromptHeadlessOutput,
+    TerminalPromptMode, TerminalPromptSubmission, is_horizontal_rule_line, strip_dialog_box_prefix,
 };
 use ferrohost_muse_transcript_evidence::accepted_user_intent_texts as muse_accepted_user_intent_texts;
 use sha2::{Digest, Sha256};
@@ -5212,12 +5213,6 @@ fn composer_shows_target_placeholder_with_raw(
     matches_target && is_placeholder
 }
 
-fn strip_dialog_box_prefix(line: &str) -> &str {
-    let t = line.trim_start();
-    let t = t.strip_prefix('│').map_or(t, str::trim_start);
-    t.strip_prefix('┃').map_or(t, str::trim_start)
-}
-
 fn starts_with_numbered_choice(line: &str, prefix: &str) -> bool {
     let trimmed = strip_dialog_box_prefix(line);
     let after_selector = trimmed
@@ -7057,23 +7052,34 @@ pub enum HostedScreenBlocker {
 /// Classifies a rendered screen for a canonical vendor name without sending any input.
 /// A missing result means no blocker was recognized, including for unsupported vendors.
 pub fn classify_hosted_screen_blocker(vendor: &str, contents: &str) -> Option<HostedScreenBlocker> {
-    if !supports_hosted_screen_blockers(vendor) {
-        return None;
-    }
-    classify_normalized_screen_blocker(vendor, &normalize_terminal_screen(contents), false)
+    classify_hosted_screen_blocker_with_registry(
+        HostVendorAdapterRegistry::installed(),
+        vendor,
+        contents,
+    )
 }
 
-fn supports_hosted_screen_blockers(vendor: &str) -> bool {
-    matches!(vendor, "codex" | "claude" | "muse" | "grok")
+fn classify_hosted_screen_blocker_with_registry(
+    registry: Option<&HostVendorAdapterRegistry>,
+    vendor: &str,
+    contents: &str,
+) -> Option<HostedScreenBlocker> {
+    let cleaned = normalize_terminal_screen(contents);
+    if cleaned.trim().is_empty() {
+        return None;
+    }
+    let evidence =
+        HostVendorAdapterRegistry::screen_readiness_evidence(registry, vendor, &cleaned)?;
+    classify_normalized_screen_blocker(evidence, &cleaned, false)
 }
 
 fn classify_normalized_screen_blocker(
-    vendor: &str,
+    evidence: ReadinessEvidence,
     cleaned: &str,
     include_ambiguous_markers: bool,
 ) -> Option<HostedScreenBlocker> {
     // Wire must withhold input on ambiguity. A hosted status needs corroborating UI rows.
-    if (vendor == "codex" && codex_screen_is_onboarding(cleaned))
+    if evidence.blocker == Some(ScreenBlockerEvidence::SignIn)
         || (include_ambiguous_markers
             && cleaned
                 .lines()
@@ -7082,12 +7088,9 @@ fn classify_normalized_screen_blocker(
         return Some(HostedScreenBlocker::VendorSignIn);
     }
     if ((include_ambiguous_markers
-        || (vendor == "claude"
-            && ClaudeTerminalAdapter::is_workspace_trust_dialog(
-                cleaned.lines().map(strip_dialog_box_prefix),
-            )))
+        || evidence.blocker == Some(ScreenBlockerEvidence::DialogCandidate))
         && normalized_screen_has_dialog_or_menu_markers(cleaned, None, None, &[]))
-        || (vendor == "muse" && ferrohost_muse_terminal::screen_is_hook_trust_dialog(cleaned))
+        || evidence.blocker == Some(ScreenBlockerEvidence::Dialog)
     {
         return Some(HostedScreenBlocker::BlockingDialog);
     }
@@ -7098,53 +7101,38 @@ fn retained_fence_screen_gate(
     route: &VendorRoute,
     contents: &str,
 ) -> Result<(), FenceRecoveryOutcome> {
+    retained_fence_screen_gate_with_registry(
+        HostVendorAdapterRegistry::installed(),
+        route.canonical_vendor(),
+        contents,
+    )
+}
+
+fn retained_fence_screen_gate_with_registry(
+    registry: Option<&HostVendorAdapterRegistry>,
+    vendor: &str,
+    contents: &str,
+) -> Result<(), FenceRecoveryOutcome> {
     use FenceRecoveryOutcome::{
-        BlankScreen, DialogWaiting, SeatBusy, UnsupportedRoute, VendorSignIn,
+        BlankScreen, DialogWaiting, Inconclusive, SeatBusy, UnsupportedRoute, VendorSignIn,
     };
 
-    let vendor = route.canonical_vendor();
-    if !supports_hosted_screen_blockers(vendor) {
-        return Err(UnsupportedRoute);
-    }
     let cleaned = normalize_terminal_screen(contents);
+    let evidence = HostVendorAdapterRegistry::screen_readiness_evidence(registry, vendor, &cleaned)
+        .ok_or(UnsupportedRoute)?;
     if cleaned.trim().is_empty() {
         return Err(BlankScreen);
     }
-    match classify_normalized_screen_blocker(vendor, &cleaned, true) {
+    match classify_normalized_screen_blocker(evidence, &cleaned, true) {
         Some(HostedScreenBlocker::VendorSignIn) => return Err(VendorSignIn),
         Some(HostedScreenBlocker::BlockingDialog) => return Err(DialogWaiting),
         None => {}
     }
-    let busy = match vendor {
-        "claude" => claude_screen_is_busy_main(contents),
-        "codex" => return retained_fence_codex_gate(&cleaned),
-        "grok" => ferrohost_grok_terminal::screen_is_busy(&cleaned),
-        _ => false,
-    };
-    if busy {
-        return Err(SeatBusy);
+    match evidence.activity {
+        Some(ScreenActivityEvidence::Busy) => Err(SeatBusy),
+        Some(ScreenActivityEvidence::ComposerUnlocated) => Err(Inconclusive),
+        None => Ok(()),
     }
-    Ok(())
-}
-
-fn retained_fence_codex_gate(cleaned: &str) -> Result<(), FenceRecoveryOutcome> {
-    use FenceRecoveryOutcome::{Inconclusive, SeatBusy};
-
-    let lines: Vec<_> = cleaned.lines().collect();
-    let composer = codex_screen::composer_range(&lines);
-    // Scan the whole screen when the composer cannot be located. A located
-    // composer bounds the scan so text in an owner's draft is excluded.
-    let status_rows = &lines[..composer.as_ref().map_or(lines.len(), |range| range.start)];
-    if codex_screen::has_busy_status(status_rows) {
-        return Err(SeatBusy);
-    }
-    composer.map(|_| ()).ok_or(Inconclusive)
-}
-
-fn codex_screen_is_onboarding(cleaned: &str) -> bool {
-    let lines: Vec<_> = cleaned.lines().collect();
-    // A visible composer rules out onboarding, even with sign-in rows in scrollback.
-    codex_screen::composer_range(&lines).is_none() && codex_screen::has_sign_in_rows(&lines)
 }
 
 fn retained_fence_submit_proven(
@@ -22593,6 +22581,160 @@ exit 1"#,
             retained_fence_screen_readiness(&claude, &sign_in, None),
             Err(FenceRecoveryOutcome::VendorSignIn)
         );
+    }
+
+    #[test]
+    fn hosted_readiness_preserves_native_and_generic_evidence_precedence() {
+        use FenceRecoveryOutcome::{DialogWaiting, SeatBusy, VendorSignIn};
+
+        let claude = VendorRoute::Claude {
+            pid: 0,
+            session_id: "session".into(),
+            socket_path: PathBuf::new(),
+            key_path: None,
+        };
+        let busy_and_trust = "────────────────────\nQuick safety check: workspace\n\
+                              \x20 esc to interrupt\n❯ No, exit\n\
+                              Yes, I trust this folder\nEnter to confirm · Esc to cancel\n";
+        assert_eq!(
+            retained_fence_screen_gate(&claude, busy_and_trust),
+            Err(DialogWaiting)
+        );
+
+        // Padding keeps the trust rows in the native nonempty tail but takes them out of
+        // the generic dialog region. The main turn's activity still holds the replay.
+        let uncorroborated = format!("{busy_and_trust}{}", "│   │\n".repeat(12));
+        assert_eq!(
+            classify_hosted_screen_blocker("claude", &uncorroborated),
+            None
+        );
+        assert_eq!(
+            retained_fence_screen_gate(&claude, &uncorroborated),
+            Err(SeatBusy)
+        );
+
+        let codex = VendorRoute::Codex {
+            thread_id: "thread".into(),
+            cwd: None,
+        };
+        let onboarding_and_busy = "• Working…\nWelcome to Codex\n> 1. Sign in with ChatGPT";
+        assert_eq!(
+            retained_fence_screen_gate(&codex, onboarding_and_busy),
+            Err(VendorSignIn)
+        );
+        assert_eq!(
+            classify_hosted_screen_blocker("codex", onboarding_and_busy),
+            Some(HostedScreenBlocker::VendorSignIn)
+        );
+        for vendor in ["Codex", " codex ", "codex-like", "agy"] {
+            assert_eq!(
+                classify_hosted_screen_blocker(vendor, onboarding_and_busy),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_readiness_dispatch_prefers_composed_evidence_and_keeps_stock_fallback() {
+        use crate::vendor_adapter::{Adapter, Launch, LaunchSpec, Screen, TerminalLaunch};
+        use FenceRecoveryOutcome::{BlankScreen, DialogWaiting, SeatBusy, UnsupportedRoute};
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct FixtureTerminal(&'static str, Option<ReadinessEvidence>);
+
+        impl Adapter for FixtureTerminal {
+            fn vendor_id(&self) -> &'static str {
+                self.0
+            }
+        }
+
+        impl Launch for FixtureTerminal {
+            fn default_binary(&self) -> &str {
+                self.0
+            }
+        }
+
+        impl Screen for FixtureTerminal {
+            fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+                assert!(!normalized_screen.contains(['\x1b', '\r']));
+                self.1
+            }
+        }
+
+        impl TerminalLaunch for FixtureTerminal {
+            fn binary_env_var(&self) -> Option<&str> {
+                None
+            }
+
+            fn normalize_model(&self, _requested: Option<&str>) -> Option<String> {
+                None
+            }
+
+            fn supports_remote_control(&self) -> bool {
+                false
+            }
+
+            fn remote_control_args(&self) -> Vec<String> {
+                Vec::new()
+            }
+
+            fn build_launch_spec(
+                &self,
+                _binary: String,
+                _model: Option<&str>,
+                _thinking_level: Option<&str>,
+                _prompt: &str,
+                _permission_args: Vec<String>,
+                _remote_control: bool,
+            ) -> LaunchSpec {
+                panic!("screen classification must be read-only")
+            }
+        }
+
+        let registry = HostVendorAdapterRegistry::with_terminal_adapters(
+            [
+                FixtureTerminal("codex", None),
+                FixtureTerminal("grok", Some(ReadinessEvidence::default())),
+                FixtureTerminal("unsupported-fixture", None),
+                FixtureTerminal(
+                    "screen-fixture",
+                    Some(ReadinessEvidence {
+                        blocker: Some(ScreenBlockerEvidence::DialogCandidate),
+                        activity: Some(ScreenActivityEvidence::Busy),
+                    }),
+                ),
+            ]
+            .map(|fixture| Arc::new(fixture) as Arc<dyn TerminalLaunch>),
+        );
+        let status = |vendor, screen| {
+            classify_hosted_screen_blocker_with_registry(Some(&registry), vendor, screen)
+        };
+        let gate = |vendor, screen| {
+            retained_fence_screen_gate_with_registry(Some(&registry), vendor, screen)
+        };
+
+        let codex_onboarding = "Welcome to Codex\n> 1. Sign in with ChatGPT";
+        assert_eq!(
+            status("codex", codex_onboarding),
+            Some(HostedScreenBlocker::VendorSignIn)
+        );
+        assert_eq!(status("codex-fixture", codex_onboarding), None);
+        assert_eq!(gate("grok", "Thinking…"), Ok(()));
+        assert_eq!(
+            gate("unsupported-fixture", "Sign in to continue"),
+            Err(UnsupportedRoute)
+        );
+        assert_eq!(gate("unregistered", ""), Err(UnsupportedRoute));
+        assert_eq!(gate("screen-fixture", "\x1b[0m \r"), Err(BlankScreen));
+        assert_eq!(status("screen-fixture", "ordinary capture"), None);
+        assert_eq!(gate("screen-fixture", "ordinary capture"), Err(SeatBusy));
+        let corroborated = "\x1b[1m❯ 1. Allow once\r\n  2. Deny\x1b[0m";
+        assert_eq!(
+            status("screen-fixture", corroborated),
+            Some(HostedScreenBlocker::BlockingDialog)
+        );
+        assert_eq!(gate("screen-fixture", corroborated), Err(DialogWaiting));
     }
 
     #[test]
