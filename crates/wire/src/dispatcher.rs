@@ -5547,48 +5547,7 @@ fn is_known_static_ghost_placeholder(ghost_text: &str) -> bool {
 
 fn is_known_static_ghost_placeholder_for_route(ghost_text: &str, is_muse_route: bool) -> bool {
     is_known_static_ghost_placeholder(ghost_text)
-        || (is_muse_route && is_muse_placeholder_hint(ghost_text))
-}
-
-/// Muse rotates grey hint texts in an empty composer (for example
-/// `/resume reopens a past session (--last for the latest)`). The rendered capture does not
-/// always carry ghost styling for them, so recognise the maintained hint list and the
-/// leading-slash hint pattern: a `/command` followed by a descriptive sentence. This is only
-/// consulted inside the ghost gate in `composer_has_unsubmitted_content`, where the cursor
-/// sits immediately after the prompt prefix — real typed input has the cursor past the text.
-// Complete composer placeholder hint set extracted from the installed Muse build
-// Muse Code 1.4.18 (1.4.18-R8587.1), binary `~/.local/bin/muse-bin-1.4.18-R8587.1`
-// (strings table adjacent to `/resume reopens a past session (--last for the latest)`).
-const MUSE_HINTS: &[&str] = &[
-    "Type @ to search and insert workspace file paths",
-    "Start a message with ! to run a shell command yourself",
-    "Paste an image with Ctrl+V \u{2014} file paths and URLs work too",
-    "Press Alt+V to dictate instead of typing",
-    "Tab queues or steers while a run is active",
-    "Press ? on an empty composer to see keyboard shortcuts",
-    "Press Ctrl+O to expand collapsed tool output",
-    "/side asks a quick question without touching this thread",
-    "/fork branches the conversation from the latest point",
-    "/goal pins a session objective with a progress bar",
-    "/resume reopens a past session (--last for the latest)",
-    "Ask to 'use a workflow' to fan out parallel agents on big tasks",
-    "Say 'use a workflow' to fan out agents on big tasks",
-    "Ask to monitor a running build or log and get pinged on changes",
-    "/agent opens the subagent command center",
-    "/tasks shows workflows, subagents and terminals in one place",
-    "/loop 10m <prompt> schedules a recurring prompt",
-    "Ctrl+B sends the selected task to the background queue",
-    "/skills browses ready-made skills for repeatable procedures",
-    "/plugins marketplace installs new commands and skills",
-    "/effort adjusts reasoning depth vs speed",
-    "/usage shows this session's token usage",
-    "/export saves the conversation to a text file",
-];
-
-fn is_muse_placeholder_hint(ghost_text: &str) -> bool {
-    // Exact list only, Muse routes only (see `is_known_static_ghost_placeholder_for_route`):
-    // a typed `/review the open PR please` is real input, not a hint.
-    MUSE_HINTS.contains(&ghost_text)
+        || (is_muse_route && ferrohost_muse_terminal::is_muse_placeholder_hint(ghost_text))
 }
 
 /// Prompt-start candidate on a Muse route that is not a known ghost/hint, if any.
@@ -8321,6 +8280,7 @@ pub(crate) static TMUX_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrohost_muse_terminal::is_muse_placeholder_hint;
     use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
     use fl_core::mem::MemStore;
     use std::io::BufRead;
@@ -23368,10 +23328,13 @@ exit 1"#,
     fn muse_hints_complete_list_route_and_cursor_gating() {
         let rule = "─".repeat(40);
         let screen_for = |text: &str| format!("◆ Ready.\n{rule}\n❯ {text}\n{rule}\n  footer");
-        // Every listed hint: empty at prompt start on Muse, input on non-Muse.
+        let native_hints =
+            include_str!("../tests/fixtures/hosted-screen/muse-1.4.18-composer-hints.txt");
+        // Every captured hint: empty at prompt start on Muse, input on non-Muse.
         // `Press …` hints are also generic static ghosts for every vendor, so they
         // stay empty on non-Muse routes by that pre-existing rule.
-        for hint in MUSE_HINTS {
+        for hint in native_hints.lines() {
+            assert!(is_muse_placeholder_hint(hint), "{hint}");
             let screen = screen_for(hint);
             assert!(
                 !composer_has_unsubmitted_content_for_route(
