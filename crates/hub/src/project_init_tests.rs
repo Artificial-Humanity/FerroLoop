@@ -2658,20 +2658,34 @@ fn the_hub_refuses_a_shared_tracker_and_registers_the_nested_checkout_with_local
     };
     check_local_store();
 
-    let config = fs::read_to_string(hub.config()).unwrap();
-    let events = hub.workspace().registry_events_after(0).unwrap();
     let another = parent.join("Another");
     fs::create_dir(&another).unwrap();
     let request = json!({
         "github": "ARTIFICIAL-HUMANITY/Kaggle-Competitions",
         "path": another, "purpose": "Would update the child",
     });
-    let rejected = hub.patch(OWNER, "gaming-agent", &request);
-    assert_eq!(rejected.status, 409, "{}", text_of(&rejected));
-    assert!(error_of(&rejected).contains("`kaggle`"));
-    assert_eq!(fs::read_to_string(hub.config()).unwrap(), config);
-    assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
-    check_local_store();
+    for prior in [None, Some("Artificial-Humanity/Gaming-Agent")] {
+        if let Some(repo) = prior {
+            let bound = hub.patch(OWNER, "gaming-agent", &json!({ "github": repo }));
+            assert_eq!(bound.status, 200, "{}", text_of(&bound));
+        }
+        let previous = hub.entry("gaming-agent");
+        assert_eq!(
+            previous["tracker"]["repo"],
+            prior.map_or(Value::Null, |repo| json!(repo))
+        );
+        assert_eq!(previous["path"], child.to_str().unwrap());
+        let config = fs::read(hub.config()).unwrap();
+        let events = hub.workspace().registry_events_after(0).unwrap();
+
+        let rejected = hub.patch(OWNER, "gaming-agent", &request);
+        assert_eq!(rejected.status, 409, "{}", text_of(&rejected));
+        assert!(error_of(&rejected).contains("`kaggle`"));
+        assert_eq!(hub.entry("gaming-agent"), previous);
+        assert_eq!(fs::read(hub.config()).unwrap(), config);
+        assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
+        check_local_store();
+    }
 }
 
 #[test]
@@ -3311,6 +3325,57 @@ fn patch_updates_the_name_purpose_and_tracker_and_returns_the_summary() {
         hub.patch(OWNER, "patched", &json!({ "github": "" })).status,
         200
     );
+}
+
+#[test]
+fn patch_preserves_the_tracker_when_only_github_spelling_changes() {
+    use crate::project_delete::hooks::{self, Fault};
+
+    let hub = Hub::new();
+    let created = hub.post(
+        OWNER,
+        &json!({ "path": hub.work("team"), "github": "Org/Team", "credential": "env" }),
+    );
+    assert_eq!(created.status, 201, "{}", text_of(&created));
+    let mut config = fs::read_to_string(hub.config()).unwrap();
+    config.push_str("ledger = \"github\"\n");
+    fs::write(hub.config(), &config).unwrap();
+    let events = hub.workspace().registry_events_after(0).unwrap();
+
+    hooks::inject(Fault::WriteConfig);
+    let same = hub.patch(OWNER, "team", &json!({ "github": " org/team " }));
+    hooks::reset();
+    assert_eq!(same.status, 200, "{}", text_of(&same));
+    assert_eq!(
+        body_of(&same)["tracker"],
+        json!({ "kind": "github", "repo": "Org/Team", "credential": "env" }),
+    );
+    assert_eq!(fs::read_to_string(hub.config()).unwrap(), config);
+    assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
+
+    let changed = hub.patch(
+        OWNER,
+        "team",
+        &json!({ "github": "ORG/team", "credential": "app" }),
+    );
+    assert_eq!(changed.status, 200, "{}", text_of(&changed));
+    assert_eq!(
+        body_of(&changed)["tracker"],
+        json!({ "kind": "github", "repo": "Org/Team", "credential": "app" }),
+    );
+    assert_eq!(
+        fs::read_to_string(hub.config()).unwrap(),
+        config.replace("credential = \"env\"", "credential = \"app\""),
+    );
+    assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
+
+    let replaced = hub.patch(OWNER, "team", &json!({ "github": "Org/Replacement" }));
+    assert_eq!(replaced.status, 200, "{}", text_of(&replaced));
+    assert_eq!(
+        body_of(&replaced)["tracker"],
+        json!({ "kind": "github", "repo": "Org/Replacement", "credential": "app" }),
+    );
+    assert!(!fs::read_to_string(hub.config()).unwrap().contains("ledger"));
 }
 
 #[test]
@@ -4671,7 +4736,19 @@ fn tracked_project_recovery_rechecks_the_repository_binding_before_publishing() 
 
     let retry = hub.post(OWNER, &request);
     assert_eq!(retry.status, 409, "{}", text_of(&retry));
-    assert!(error_of(&retry).contains("`other`"));
+    let message = error_of(&retry);
+    assert!(message.contains("`other`"), "{message}");
+    assert!(message.contains("`lab-child`"), "{message}");
+    assert!(message.contains("`Org/Team`"), "{message}");
+    assert!(message.contains("has committed"), "{message}");
+    assert!(
+        message.contains("Manually remove or rebind the competing tracker"),
+        "{message}"
+    );
+    assert!(
+        message.contains(hub.config().to_str().unwrap()),
+        "{message}"
+    );
     assert_eq!(fs::read_to_string(hub.config()).unwrap(), config);
     assert!(crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
     assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
@@ -4687,6 +4764,55 @@ fn tracked_project_recovery_rechecks_the_repository_binding_before_publishing() 
             .starts_with(&repaired)
     );
     assert_eq!(hub.entry("lab-child")["tracker"]["repo"], "Org/Team");
+    assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_already_applied_tracker_intent_can_be_finished_before_a_safe_repair() {
+    use crate::project_delete::hooks::{self, Fault};
+
+    let hub = Hub::new();
+    let _server = serve_project_fixture(&hub);
+    let other = hub.post(
+        OWNER,
+        &json!({ "path": hub.work("other"), "github": "Org/Other" }),
+    );
+    assert_eq!(other.status, 201, "{}", text_of(&other));
+    let original = fs::read_to_string(hub.config()).unwrap();
+    let root = hub.work("child");
+    let request = json!({ "path": root, "github": "Org/Team", "create_only": true });
+    hooks::inject(Fault::LoseCommitReplyAndDisconnect);
+    let uncertain = hub.post(OWNER, &request);
+    hooks::reset();
+    assert_eq!(uncertain.status, 500, "{}", text_of(&uncertain));
+    assert!(error_of(&uncertain).contains("outcome unconfirmed"));
+    let workspace = &hub.state.config.store_path;
+    assert!(crate::project_config_edit::is_pending(workspace).unwrap());
+    let area = hub.workspace().get_area("child").unwrap().unwrap();
+    assert_eq!(area.path.as_deref(), root.to_str());
+    let events = hub.workspace().registry_events_after(0).unwrap();
+    assert_eq!(fs::read_to_string(hub.config()).unwrap(), original);
+
+    // Model a completed config publication under the old rules, with its journal still present.
+    let applied = format!(
+        "{}\n[[project]]\nname = \"child\"\nroot = {root:?}\nstore = {:?}\n\n\
+         [project.tracker]\ngithub = \"Org/Team\"\ncredential = \"app\"\n",
+        original.replace("Org/Other", "org/team"),
+        hub.data_file("child.fls"),
+    );
+    fs::write(hub.config(), &applied).unwrap();
+
+    let recovered = hub.patch(OWNER, "child", &json!({ "github": "Org/Team" }));
+    assert_eq!(recovered.status, 200, "{}", text_of(&recovered));
+    assert!(!crate::project_config_edit::is_pending(workspace).unwrap());
+    assert_eq!(fs::read_to_string(hub.config()).unwrap(), applied);
+    assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
+
+    let repaired = hub.patch(OWNER, "other", &json!({ "github": "Org/Other" }));
+    assert_eq!(repaired.status, 200, "{}", text_of(&repaired));
+    assert_eq!(hub.entry("other")["tracker"]["repo"], "Org/Other");
+    assert_eq!(hub.entry("child")["tracker"]["repo"], "Org/Team");
     assert_eq!(hub.workspace().registry_events_after(0).unwrap(), events);
 }
 

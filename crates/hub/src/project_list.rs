@@ -332,12 +332,18 @@ fn planned_tracker(
              `github: \"\"`, which clears the tracker",
         )),
         (Some(""), None) => Ok(None),
-        (Some(g), c) => Ok(Some(Tracker {
-            github: checked_github(g)?,
-            credential: c
-                .or(current.map(|t| t.credential))
-                .unwrap_or(Credential::App),
-        })),
+        (Some(g), c) => {
+            let github = checked_github(g)?;
+            let github = current
+                .filter(|t| t.github.eq_ignore_ascii_case(&github))
+                .map_or(github, |t| t.github.clone());
+            Ok(Some(Tracker {
+                github,
+                credential: c
+                    .or(current.map(|t| t.credential))
+                    .unwrap_or(Credential::App),
+            }))
+        }
         (None, Some(c)) => match current {
             Some(t) => Ok(Some(Tracker {
                 github: t.github.clone(),

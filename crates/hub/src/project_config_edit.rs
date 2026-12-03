@@ -200,6 +200,8 @@ struct ConfigChange {
     mutation: ConfigMutation,
 }
 
+type PreCommitCheck<'a> = dyn Fn(&DocumentMut) -> Result<(), InitError> + 'a;
+
 impl ConfigChange {
     fn blocks(&self, doc: &DocumentMut, path: &Path) -> Result<String, InitError> {
         let selected: ArrayOfTables = config_project_tables(doc, path)?
@@ -263,7 +265,7 @@ impl ConfigChange {
     fn reconcile(
         &self,
         path: &Path,
-        check: impl FnOnce(&DocumentMut) -> Result<(), InitError>,
+        pre_commit_check: Option<&PreCommitCheck<'_>>,
     ) -> Result<Option<String>, InitError> {
         let current = read_config(path)?;
         let text = current.as_deref().unwrap_or_default();
@@ -276,15 +278,32 @@ impl ConfigChange {
                 path.display(),
             )));
         }
-        check(&doc)?;
-        if blocks == self.after {
-            // Also accepts an equivalent block applied manually.
-            self.check_tracker(path, &doc)?;
+        let already_applied = blocks == self.after;
+        if let Some(check) = pre_commit_check {
+            check(&doc)?;
+            if already_applied {
+                // An equivalent block may have been applied manually before the commit.
+                self.check_tracker(path, &doc)?;
+            }
+        }
+        if already_applied {
+            // A committed intent can be finalized without publishing existing config again.
             return Ok(None);
         }
         let rendered = self.mutation.render(&self.slug, text, doc)?;
         if !matches!(self.mutation, ConfigMutation::Remove) {
-            self.check_tracker(path, &parse_config(path, &rendered)?)?;
+            match self.check_tracker(path, &parse_config(path, &rendered)?) {
+                Err(InitError::Conflict(message)) if pre_commit_check.is_none() => {
+                    return Err(conflict(format!(
+                        "{message}. The registry edit for project `{}` has committed and its config \
+                         update is pending. Manually remove or rebind the competing tracker in {}, \
+                         then retry a project mutation",
+                        self.slug,
+                        path.display(),
+                    )));
+                }
+                result => result?,
+            }
         }
         Ok(Some(rendered))
     }
@@ -378,7 +397,7 @@ impl Intent {
 
     fn publish_config(&self) -> Result<(), InitError> {
         self.config_target()?;
-        if let Some(text) = self.change.reconcile(&self.config, |_| Ok(()))? {
+        if let Some(text) = self.change.reconcile(&self.config, None)? {
             write_atomic(&self.config, &text)?;
         }
         flush_parent(&self.config).map_err(|e| journal_failure(&self.config, e))
@@ -463,7 +482,7 @@ pub(crate) fn apply(
         snapshot.text.as_deref().unwrap_or_default(),
         mutation,
     )?;
-    if change.reconcile(config, &check)?.is_none() {
+    if change.reconcile(config, Some(&check))?.is_none() {
         // The current config already reflects the intended result. The registry can proceed
         // without having a config operation to recover.
         return Ok(store.edit_project_areas(edit));
@@ -482,7 +501,7 @@ pub(crate) fn apply(
     // the store edit. If validation fails here, no writer has received the operation.
     if let Err(err) = snapshot
         .check_target()
-        .and_then(|()| intent.change.reconcile(config, &check))
+        .and_then(|()| intent.change.reconcile(config, Some(&check)))
     {
         intent.finish(&journal, ProjectAreaResolution::Cancelled)?;
         return Err(err);
