@@ -244,7 +244,7 @@ paths = ["submodules/FerroHost/adapters/claude/model-evidence/**"]
 id = "ferrohost_claude_quota_evidence"
 title = "Claude Quota Evidence"
 kind = "crate"
-description = "Account quota request metadata"
+description = "Native account quota request metadata and credential, plan, and usage document fields"
 package = "ferrohost-claude-quota-evidence"
 paths = ["submodules/FerroHost/adapters/claude/quota-evidence/**"]
 
@@ -949,7 +949,7 @@ label = "uses native Claude transcript and settings model and effort evidence"
 [[edges]]
 from = "fl_hub"
 to = "ferrohost_claude_quota_evidence"
-label = "uses native Claude account quota request metadata"
+label = "uses native Claude account quota request metadata and document evidence"
 
 [[edges]]
 from = "fl_hub"

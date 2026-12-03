@@ -155,7 +155,7 @@ pub const CLAUDE_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-claude-model-evidence
 
 const CLAUDE_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_claude_quota_evidence";
 
-/// Workspace Cargo package name of the Claude account quota request leaf.
+/// Workspace Cargo package name of the Claude account quota evidence leaf.
 pub const CLAUDE_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-claude-quota-evidence";
 
 const CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_claude_transcript_evidence";
@@ -346,6 +346,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             | ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
             | ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
             | CLAUDE_MODEL_EVIDENCE_PACKAGE
+            | CLAUDE_QUOTA_EVIDENCE_PACKAGE
             | CLAUDE_ROUTE_EVIDENCE_PACKAGE
             | CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
             | CODEX_MODEL_EVIDENCE_PACKAGE
@@ -360,9 +361,7 @@ pub(crate) fn check_config_and_evidence_isolation(
                 matches!(to, "" | CONTRACTS_PACKAGE | "serde" | "serde_json")
             }
             GROK_MODEL_EVIDENCE_PACKAGE => matches!(to, "" | "serde_json" | "toml"),
-            CLAUDE_QUOTA_EVIDENCE_PACKAGE
-            | CODEX_APP_SERVER_PROTOCOL_PACKAGE
-            | GROK_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty(),
+            CODEX_APP_SERVER_PROTOCOL_PACKAGE | GROK_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty(),
             CODEX_APP_SERVER_CLIENT_PACKAGE => matches!(
                 to,
                 "" | "base64"
@@ -1317,6 +1316,39 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn claude_quota_evidence_uses_json_and_only_hub_ingress() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let package = CLAUDE_QUOTA_EVIDENCE_PACKAGE;
+        let component = CLAUDE_QUOTA_EVIDENCE_COMPONENT;
+        let mut model = good_model();
+        model.edges.push(edge("fl_hub", component));
+        let mut deps = vec![dep("fl-hub", package), dep(package, "serde_json")];
+        assert!(check_config_and_evidence_isolation(&deps, &model).is_empty());
+
+        deps.extend([
+            dep(package, "serde"),
+            dep(package, CONTRACTS_PACKAGE),
+            dep("fl-wire", package),
+        ]);
+        model.edges.push(edge("fl_wire", component));
+        assert_eq!(
+            check_config_and_evidence_isolation(&deps, &model),
+            [
+                format!("component `fl_wire` must not depend on `{component}`"),
+                format!(
+                    "package `{package}` must not depend on `{CONTRACTS_PACKAGE}` (in `Cargo.toml`)"
+                ),
+                format!("package `{package}` must not depend on `serde` (in `Cargo.toml`)"),
+                format!("package `fl-wire` must not depend on `{package}` (in `Cargo.toml`)"),
+            ],
+        );
     }
 
     #[test]

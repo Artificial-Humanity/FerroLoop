@@ -592,6 +592,9 @@ dependencies = [
 [[package]]
 name = "ferrohost-claude-quota-evidence"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "ferrohost-claude-route-evidence"
