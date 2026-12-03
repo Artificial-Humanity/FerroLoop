@@ -47,9 +47,12 @@ use ferrohost_claude_model_evidence::{
     ModelSettings, latest_transcript_signal as latest_claude_transcript_signal,
     settings_path as claude_settings_path,
 };
+use ferrohost_codex_config_syntax as codex_config;
 use ferrohost_codex_model_evidence::{
+    BUILT_IN_MODEL_IDS as CODEX_DEFAULT_MODELS,
     context_window_for_model as codex_context_window_for_model,
-    listed_model_slugs as codex_listed_models, rollout_settings as codex_rollout_settings,
+    listed_model_slugs as codex_listed_models, model_cache_path as codex_model_cache_path,
+    rollout_settings as codex_rollout_settings,
 };
 use ferrohost_codex_transcript_evidence::{RolloutRecord, rollout_record};
 use ferrohost_codex_usage_evidence::{account_plan_from_auth, normalize_codex_plan, quota_records};
@@ -1234,13 +1237,6 @@ fn discover_sessions_from_routes(
 // ---------------------------------------------------------------------------
 
 const CLAUDE_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"];
-const CODEX_DEFAULT_MODELS: [&str; 5] = [
-    "gpt-6.1-terra",
-    "gpt-6.1-sol",
-    "gpt-6-astra",
-    "gpt-6-sol",
-    "gpt-6-luna",
-];
 
 /// Connect and per-read timeout for each language-server call.
 const AGY_RPC_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1346,15 +1342,6 @@ fn read_toml_file(path: &Path) -> Option<toml::Table> {
     read_capped_string(path, MODEL_FILE_MAX_BYTES)?
         .parse::<toml::Table>()
         .ok()
-}
-
-fn toml_non_empty_str(table: &toml::Table, key: &str) -> Option<String> {
-    table
-        .get(key)
-        .and_then(toml::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 // --- Antigravity ------------------------------------------------------------
@@ -1769,19 +1756,19 @@ fn codex_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessi
         .and_then(|p| read_file_tail(Path::new(p), CLAUDE_TRANSCRIPT_TAIL_BYTES))
         .map(|tail| codex_rollout_settings(&tail))
         .unwrap_or_default();
-    let codex_dir = home.map(|h| h.join(".codex"));
+    let codex_dir = home.map(codex_config::default_config_home);
     let config = codex_dir
-        .as_ref()
-        .and_then(|d| read_toml_file(&d.join("config.toml")));
+        .as_deref()
+        .and_then(|dir| read_toml_file(&codex_config::config_path(dir)));
     let mut available_models = codex_dir
-        .as_ref()
-        .and_then(|d| read_json_file(&d.join("models_cache.json")))
+        .as_deref()
+        .and_then(|dir| read_json_file(&codex_model_cache_path(dir)))
         .map(|cache| codex_listed_models(&cache))
         .unwrap_or_default();
     if available_models.is_empty() {
         available_models = owned_strings(&CODEX_DEFAULT_MODELS);
     }
-    let config_model = config.as_ref().and_then(|c| toml_non_empty_str(c, "model"));
+    let config_model = config.as_ref().and_then(codex_config::configured_model);
     // The config default stands in when the rollout tail names no model; it is no live report.
     // Only fall back to config's `model_reasoning_effort` when no session model was observed in
     // the rollout, so a live rollout model without an effort is never paired with config's effort.
@@ -1792,12 +1779,13 @@ fn codex_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessi
             .then(|| {
                 config
                     .as_ref()
-                    .and_then(|c| toml_non_empty_str(c, "model_reasoning_effort"))
+                    .and_then(codex_config::configured_reasoning_effort)
+                    .map(str::to_owned)
             })
             .flatten()
     });
     SessionModelInfo {
-        model: session_model.or(config_model),
+        model: session_model.or_else(|| config_model.map(str::to_owned)),
         thinking_level,
         available_models,
         model_is_default,
@@ -3104,16 +3092,14 @@ pub(crate) fn grok_catalog_windows_in(
 /// newest `payload.model`, else `config.toml`'s `model`), from the `.codex` directory above
 /// `tpath`.
 fn codex_catalog_window(tpath: &Path, raw: &str) -> Option<u64> {
-    let codex_dir = tpath
-        .ancestors()
-        .find(|a| a.file_name().and_then(|s| s.to_str()) == Some(".codex"))?;
+    let codex_dir = codex_config::enclosing_config_home(tpath)?;
     let model = codex_rollout_settings(str_tail(raw, CLAUDE_TRANSCRIPT_TAIL_BYTES))
         .0
         .or_else(|| {
-            read_toml_file(&codex_dir.join("config.toml"))
-                .and_then(|c| toml_non_empty_str(&c, "model"))
+            let config = read_toml_file(&codex_config::config_path(codex_dir))?;
+            codex_config::configured_model(&config).map(str::to_owned)
         })?;
-    let cache = read_json_file(&codex_dir.join("models_cache.json"))?;
+    let cache = read_json_file(&codex_model_cache_path(codex_dir))?;
     codex_context_window_for_model(&cache, &model)
 }
 
@@ -9736,7 +9722,7 @@ not json
         fs::create_dir_all(&codex).unwrap();
         fs::write(
             codex.join("config.toml"),
-            "model = \"gpt-6.1-terra\"\nmodel_reasoning_effort = \"high\"\n",
+            "model = \" gpt-6.1-terra \"\nmodel_reasoning_effort = \" high \"\n",
         )
         .unwrap();
         fs::write(
@@ -14732,6 +14718,32 @@ not json
         cache["models"][1]["context_window"] = serde_json::json!(u64::MAX);
         fs::write(&cache_path, cache.to_string()).unwrap();
         assert_eq!(codex_catalog_window(&path, &raw), Some(u64::MAX));
+    }
+
+    #[test]
+    fn codex_catalog_window_uses_the_nearest_codex_directory() {
+        let home = TempDir::new().unwrap();
+        let outer = home.path().join(".codex");
+        let inner = outer.join("nested/.codex");
+        let rollouts = inner.join("sessions");
+        fs::create_dir_all(&rollouts).unwrap();
+        for (dir, window) in [(&outer, 100), (&inner, 200)] {
+            fs::write(dir.join("config.toml"), "model = \" model-a \"\n").unwrap();
+            fs::write(
+                dir.join("models_cache.json"),
+                serde_json::json!({"models": [{"slug": "model-a", "context_window": window}]})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        let path = rollouts.join("rollout.jsonl");
+        assert_eq!(codex_catalog_window(&path, ""), Some(200));
+
+        // An unusable inner default does not fall through to the outer config.
+        fs::write(inner.join("config.toml"), "model = 42\n").unwrap();
+        assert_eq!(codex_catalog_window(&path, ""), None);
+        let raw = r#"{"type":"turn_context","payload":{"model":"model-a"}}"#;
+        assert_eq!(codex_catalog_window(&path, raw), Some(200));
     }
 
     #[test]
