@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ferrohost_adapter_codex::{
-    CODEX_BINARY, CODEX_BINARY_ENV_VAR, CodexVersionAdapter, build_hosted_argv,
-    preflight_hosted_codex_daemon, probe_codex_launch_auth, resolve_hosted_binary,
-    validate_hosted_config,
+    CODEX_BINARY, CODEX_BINARY_ENV_VAR, CodexVersionAdapter, archive_codex_target,
+    preflight_hosted_codex_daemon, prepare_hosted_launch, probe_codex_launch_auth,
+    resolve_hosted_binary, resolve_hosted_control_socket, validate_hosted_config,
 };
 pub use ferrohost_adapter_codex::{
     CODEX_CONTROL_SOCKET_REL, CODEX_RPC_TIMEOUT, archive_codex_thread, interrupt_codex_turn,
@@ -57,41 +57,8 @@ impl CodexHostAdapter {
         explicit_endpoint: Option<&str>,
         home_dir: Option<&Path>,
     ) -> Result<PathBuf, String> {
-        if let Some(ep) = explicit_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
-            let stripped = ep.strip_prefix("unix://").unwrap_or(ep);
-            return Ok(PathBuf::from(stripped));
-        }
-        if let Some(h) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
-            return Ok(h.join(".codex").join(CODEX_CONTROL_SOCKET_REL));
-        }
-        let env_sock = std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK");
-        let env_codex_home = std::env::var_os("CODEX_HOME");
-        let env_home = std::env::var_os("HOME");
-        resolve_codex_control_socket(
-            env_sock.as_deref(),
-            env_codex_home.as_deref(),
-            env_home.as_deref(),
-        )
+        resolve_hosted_control_socket(explicit_endpoint, home_dir)
     }
-}
-
-fn build_codex_launch_env(home_dir: Option<&Path>) -> Vec<(String, String)> {
-    // Codex shares a single `codex app-server` across all personas, so `AGENT_PERSONA`
-    // MUST NOT be injected into its environment (or the first persona to start the daemon
-    // would poison `AGENT_PERSONA` for every subsequent Codex session).
-    let mut env = Vec::new();
-    let resolved_home = home_dir
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-    if let Some(h) = resolved_home {
-        let local_bin = h.join(".local").join("bin");
-        let path_val = match std::env::var("PATH") {
-            Ok(curr) if !curr.is_empty() => format!("{}:{curr}", local_bin.display()),
-            _ => format!("{}:/usr/local/bin:/usr/bin:/bin", local_bin.display()),
-        };
-        env.push(("PATH".to_string(), path_val));
-    }
-    env
 }
 
 impl fl_core::VendorVersionAdapter for CodexHostAdapter {
@@ -183,27 +150,7 @@ impl Launch for CodexHostAdapter {
             request.posture,
             request.auto_approval,
         )?;
-        let cfg =
-            self.validate_config(request.model.as_deref(), request.thinking_effort.as_deref())?;
-        let binary = self.resolve_binary(request.home_dir.as_deref());
-        let argv = build_hosted_argv(
-            &binary,
-            &permission_args,
-            request.remote_control,
-            cfg.normalized_model.as_deref(),
-            cfg.normalized_thinking_effort.as_deref(),
-            &request.initial_prompt,
-        );
-
-        Ok(VendorLaunchPlan {
-            vendor_id: self.vendor_id().to_string(),
-            binary,
-            argv,
-            env: build_codex_launch_env(request.home_dir.as_deref()),
-            cwd: request.cwd.clone(),
-            remote_control: request.remote_control,
-            permission_args,
-        })
+        prepare_hosted_launch(request, permission_args)
     }
 }
 
@@ -230,25 +177,7 @@ impl VendorHostAdapter for CodexHostAdapter {
 
 impl Session for CodexHostAdapter {
     fn archive(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-        let thread_id = target
-            .vendor_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| VendorAdapterError::MissingSessionIdentity {
-                vendor: "codex".into(),
-                reason: "Codex archive requires an explicit owned thread_id".into(),
-            })?;
-        let sock = self
-            .resolve_control_socket_path(
-                target.control_endpoint.as_deref(),
-                target.home_dir.as_deref(),
-            )
-            .map_err(|reason| VendorAdapterError::Transport {
-                vendor: "codex".into(),
-                reason,
-            })?;
-        archive_codex_thread(&sock, thread_id, self.rpc_timeout)
+        archive_codex_target(target, self.rpc_timeout)
     }
 }
 
@@ -295,6 +224,14 @@ mod tests {
         expected.push("Hydrate".into());
         assert_eq!(&plan.argv[1..], expected.as_slice());
         assert_eq!(plan.permission_args, args);
+
+        let empty = VendorLaunchRequest {
+            permission_args: Some(Vec::new()),
+            ..req
+        };
+        let plan = adapter.prepare_launch(&empty).unwrap();
+        assert_eq!(&plan.argv[1..], ["Hydrate"]);
+        assert!(plan.permission_args.is_empty());
     }
 
     #[test]
@@ -371,6 +308,7 @@ mod tests {
         assert_eq!(dash_plan.argv.last().unwrap(), "Prompt: -m injected");
 
         let ask_req = VendorLaunchRequest {
+            model: Some("--invalid-model".into()),
             posture: fl_core::permissions::Posture::Ask,
             ..req
         };
