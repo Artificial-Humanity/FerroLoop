@@ -3954,7 +3954,7 @@ fn deep_nested_project_routes_agree_and_protect_parent_links() {
 }
 
 #[test]
-fn deep_nested_project_creation_respects_the_shared_parent_link_limit() {
+fn nested_project_creation_stores_links_beyond_the_legacy_view_limit() {
     use fl_core::authority::MAX_AREA_DEPTH;
 
     let hub = Hub::new();
@@ -3972,21 +3972,36 @@ fn deep_nested_project_creation_respects_the_shared_parent_link_limit() {
     assert_eq!(row["ancestors"].as_array().unwrap().len(), MAX_AREA_DEPTH);
     assert_eq!(row["name"], name);
 
-    let areas = hub.workspace().list_areas().unwrap();
     let root = hub.work("overflow");
-    let rejected = hub.post(
+    let created = hub.post(
         OWNER,
         &json!({
             "name": format!("{name}/Overflow"), "slug": "depth-overflow", "path": root,
             "git_init": true,
         }),
     );
-    assert_eq!(rejected.status, 409, "{}", text_of(&rejected));
-    assert!(error_of(&rejected).contains(&format!("more than {MAX_AREA_DEPTH} parent links")));
-    assert_eq!(hub.workspace().list_areas().unwrap(), areas);
-    assert!(!hub.config().exists());
-    assert!(!root.exists());
-    assert!(!hub.data_file("depth-overflow.fls").exists());
+    assert_eq!(created.status, 201, "{}", text_of(&created));
+    assert_eq!(body_of(&created)["ancestors"], json!([]));
+    assert_eq!(
+        hub.workspace()
+            .get_area("depth-overflow")
+            .unwrap()
+            .unwrap()
+            .parent
+            .as_deref(),
+        Some("depth-edge")
+    );
+    let compact = body_of(&hub.get("/api/v1/projects?include_ancestors=0"));
+    let row = compact["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "depth-overflow")
+        .unwrap();
+    assert_eq!(row["parent"], "depth-edge");
+    assert!(hub.config().exists());
+    assert!(root.join(".git").is_dir());
+    assert!(hub.data_file("depth-overflow.fls").is_file());
 }
 
 #[test]

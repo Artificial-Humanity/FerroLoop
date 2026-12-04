@@ -1,12 +1,11 @@
 //! Store transaction inputs and validation for staged Owner Director edits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 use fl_core::agent::{AgentRecord, AreaRecord};
 use fl_core::at::At;
 use fl_core::authority::{
-    AreaTreeError, AuthorityAudit, DirectorSetting, ParentLinkError, authority_runtime_args,
-    parent_chain, relink_area,
+    AuthorityAudit, DirectorSetting, ParentLinkError, authority_runtime_args, relink_area,
 };
 use fl_core::state::{StateEntry, StatePayload, UpsertStateArgs};
 use fl_core::store::StoreError;
@@ -489,17 +488,35 @@ pub(crate) fn validate_registry_import_tree(
             ));
         }
     }
-    for area in areas.values() {
-        parent_chain(&areas, area).map_err(|error| {
-            let message = match error {
-                AreaTreeError::Cycle(_) => "registry import leaves an area parent cycle",
-                AreaTreeError::UnknownParent { .. } => {
-                    "registry import leaves an area with an unknown parent"
+    let mut visited_by = HashMap::with_capacity(areas.len());
+    for start in areas.keys().map(String::as_str) {
+        let mut current = start;
+        loop {
+            match visited_by.entry(current) {
+                Entry::Occupied(entry) => {
+                    // An earlier walk verified this suffix. Only the current
+                    // walk can revisit a key whose suffix is still unchecked.
+                    if *entry.get() == start {
+                        return Err(StoreError::InvalidState(
+                            "registry import leaves an area parent cycle".into(),
+                        ));
+                    }
+                    break;
                 }
-                AreaTreeError::TooDeep(_) => "registry import exceeds the area parent depth limit",
-            };
-            StoreError::InvalidState(message.into())
-        })?;
+                Entry::Vacant(entry) => {
+                    let area = areas.get(current).ok_or_else(|| {
+                        StoreError::InvalidState(
+                            "registry import leaves an area with an unknown parent".into(),
+                        )
+                    })?;
+                    entry.insert(start);
+                    let Some(parent) = area.parent.as_deref() else {
+                        break;
+                    };
+                    current = parent;
+                }
+            }
+        }
     }
     Ok(())
 }

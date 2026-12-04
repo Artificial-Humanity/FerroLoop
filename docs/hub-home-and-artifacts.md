@@ -136,8 +136,9 @@ an ancestor. The full display name can have up to 80 characters and each slug up
 ancestors as virtual groups when it can derive an available slug for each. Create an ancestor with
 an explicit slug first if needed. The Hub returns `400` for a missing ancestor when `create_parent`
 is `false` or for an underivable ancestor slug. An ambiguous ancestor name, incompatible ancestor
-chain, occupied ancestor slug, or chain deeper than 32 parent links returns `409`. Reusing a legacy
-project's slug preserves its existing placement, even if its stored name contains `/`.
+chain, or occupied ancestor slug returns `409`. Display-path placement still looks up existing
+ancestors through at most 32 parent links. Reusing a legacy project's slug preserves its existing
+placement, even if its stored name contains `/`.
 The first parent link raises the workspace store to schema 10. Upgrade all binaries that open
 the store, then send `raise_format: true` to consent. Without consent, the Hub returns `409` with
 `needs_raise_format: true` before project setup. New links and their Owner audits commit together.
