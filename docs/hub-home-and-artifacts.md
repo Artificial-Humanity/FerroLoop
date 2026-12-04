@@ -158,6 +158,19 @@ The author recorded is the caller's name. The config is the Hub's `$XDG_CONFIG_H
 and the workspace area goes into the Hub store. A group writes its area and any requested missing
 ancestors. A successful request broadcasts `project.created` on the `projects` channel.
 
+To select an existing parent directly, send its slug in `parent`. Supply a single leaf `name`
+without `/`. Use this form for either kind of project, at any supported registry depth. For
+example, `{ "kind": "virtual", "name": "Experiments", "parent": "kaggle" }` creates the
+`experiments` group under the registered `kaggle` area. `create_parent: true` is invalid with
+`parent`. An unknown parent returns `400`, and a missing or cyclic link in the selected parent's
+ancestry returns `409`.
+
+A request with `parent` always uses create-or-retry behavior. A matching slug, leaf name, parent
+and, for a project, root can be retried. A matching legacy child stored with a slash-separated
+display name keeps that name. A different identity or parent returns `409`. The first-link
+format consent still applies. The response and `project.created` event contain the verified
+immediate `parent` and omit `ancestors`, like the compact GET response.
+
 `PATCH /api/v1/projects/:slug` changes any of these, all optional:
 
 ```json
