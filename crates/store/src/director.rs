@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
-use fl_core::agent::{AgentRecord, AreaRecord};
+use fl_core::agent::{AgentRecord, AmbiguousProjectAssignment, AreaRecord, ProjectAssignments};
 use fl_core::at::At;
 use fl_core::authority::{
     AuthorityAudit, DirectorSetting, ParentLinkError, authority_runtime_args, relink_area,
@@ -59,6 +59,8 @@ pub enum DirectorEditError {
     ProjectHasChild { area: String, child: String },
     #[error("project has active agents")]
     ProjectHasAgents(Vec<String>),
+    #[error(transparent)]
+    ProjectAmbiguousAssignment(#[from] AmbiguousProjectAssignment),
     #[error("a parent link requires format consent")]
     FormatConsent(Option<u64>),
     #[error(transparent)]
@@ -393,16 +395,16 @@ impl ProjectAreaEdit<'_> {
                     plan.delete = Some(deleted);
                 }
                 if let Some(list_agents) = final_agents {
-                    let mut active = list_agents()?
-                        .into_iter()
-                        .filter(|agent| {
-                            agent.active_in_project(key, before.map(|area| area.name.as_str()))
-                        })
-                        .collect::<Vec<_>>();
+                    let agents = list_agents()?;
+                    let assignments = ProjectAssignments::new(areas.values());
+                    let mut active = assignments.for_project(key).deletion_members(&agents)?;
                     if !active.is_empty() {
                         active.sort_by(|a, b| a.name_key.cmp(&b.name_key));
                         return Err(DirectorEditError::ProjectHasAgents(
-                            active.into_iter().map(|agent| agent.display_name).collect(),
+                            active
+                                .into_iter()
+                                .map(|agent| agent.display_name.clone())
+                                .collect(),
                         ));
                     }
                 }

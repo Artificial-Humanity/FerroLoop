@@ -21,7 +21,10 @@
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 
-use fl_core::agent::{AgentRecord, AgentRole, AreaRecord, RegisterAgentArgs};
+use fl_core::agent::{
+    AgentRecord, AgentRole, AreaRecord, ProjectAssignmentMatcher, ProjectAssignments,
+    RegisterAgentArgs,
+};
 use fl_core::store::{AgentRegistry, Catalog, StoreError, check_project_removable};
 use fl_store::AnyStore;
 use fl_store::director::{DirectorEditError, ProjectAreaEdit};
@@ -35,9 +38,7 @@ use crate::project_init::{
     ConfigEntry, InitError, InitPaths, ProjectKind, checked_slug, config_entries, conflict,
     default_purpose, failed, invalid, recover_project_configuration, same_root,
 };
-use crate::project_list::{
-    ProjectSummary, StoreHint, agent_in_project, held_slug, list_projects_from_entries,
-};
+use crate::project_list::{ProjectSummary, StoreHint, held_slug, list_projects_from_entries};
 
 /// The extension of a FerroStore file.
 const FLS: &str = "fls";
@@ -726,8 +727,12 @@ impl CurrentBindings {
 
 /// The agents moved to `target`: `project` becomes the target when it named this project, and an
 /// extra area of this project becomes the target.
-fn moved(agent: &AgentRecord, target: &str, hit: &dyn Fn(&str) -> bool) -> (String, Vec<String>) {
-    let project = if hit(&agent.project) {
+fn moved(
+    agent: &AgentRecord,
+    target: &str,
+    membership: &ProjectAssignmentMatcher<'_>,
+) -> (String, Vec<String>) {
+    let project = if membership.matches(&agent.project) {
         target.to_string()
     } else {
         agent.project.clone()
@@ -735,10 +740,15 @@ fn moved(agent: &AgentRecord, target: &str, hit: &dyn Fn(&str) -> bool) -> (Stri
     let mut extra: Vec<String> = agent
         .extra_areas
         .iter()
-        .filter(|a| !hit(a))
+        .filter(|area| !membership.matches(area))
         .cloned()
         .collect();
-    if agent.extra_areas.iter().any(|a| hit(a)) && project != target {
+    if agent
+        .extra_areas
+        .iter()
+        .any(|area| membership.matches(area))
+        && project != target
+    {
         extra.push(target.to_string());
     }
     extra.retain(|a| *a != project);
@@ -840,12 +850,16 @@ where
     let personas = {
         let ws = open_workspace()?;
         let slug = checked_slug(slug)?;
-        let area = ws.get_area(&slug).map_err(|e| failed(e.to_string()))?;
-        ws.list_agents(None, false)
-            .map_err(|e| failed(e.to_string()))?
+        let st = |e: StoreError| failed(format!("workspace store: {e}"));
+        let areas = ws.list_areas().map_err(st)?;
+        let agents = ws.list_agents(None, false).map_err(st)?;
+        ProjectAssignments::new(&areas)
+            .for_project(&slug)
+            .deletion_members(&agents)
+            .map_err(DirectorEditError::from)
+            .map_err(InitError::from)?
             .into_iter()
-            .filter(|a| agent_in_project(a, &slug, area.as_ref().map(|a| a.name.as_str())))
-            .map(|a| a.name_key)
+            .map(|a| a.name_key.clone())
             .collect::<Vec<_>>()
     };
     lifecycle::with_lifecycle_fences(ctx.lifecycle, &personas, "project-delete", |env| {
@@ -947,19 +961,14 @@ where
         )
         .into());
     }
-    let area_name = area.as_ref().map(|a| a.name.clone());
-    let hit = |name: &str| {
-        name.trim().eq_ignore_ascii_case(&slug)
-            || area_name
-                .as_deref()
-                .is_some_and(|n| name.trim().eq_ignore_ascii_case(n.trim()))
-    };
+    let areas = ws.list_areas().map_err(st)?;
+    let assignments = ProjectAssignments::new(&areas);
+    let membership = assignments.for_project(&slug);
     let everyone = ws.list_agents(None, false).map_err(st)?;
-    let agents: Vec<AgentRecord> = everyone
-        .iter()
-        .filter(|a| agent_in_project(a, &slug, area_name.as_deref()))
-        .cloned()
-        .collect();
+    let agents = membership
+        .deletion_members(&everyone)
+        .map_err(DirectorEditError::from)
+        .map_err(InitError::from)?;
     // The candidate set is not authority: after all fences, repeat every original validation
     // and refuse a newly assigned persona before any decommission or unregister effect.
     if (req.decommission_agents || req.reassign_to.is_some())
@@ -1089,7 +1098,7 @@ where
             .map_err(InitError::from)?;
         }
         for agent in &agents {
-            let (project, extra_areas) = moved(agent, &t.slug, &hit);
+            let (project, extra_areas) = moved(agent, &t.slug, &membership);
             ws.register_agent_with_policy(
                 RegisterAgentArgs {
                     display_name: agent.display_name.clone(),

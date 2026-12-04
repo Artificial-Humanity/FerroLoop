@@ -498,6 +498,61 @@ fn project_removal_refuses_agents_registered_after_its_preflight() {
 }
 
 #[test]
+fn project_removal_revalidates_legacy_alias_ambiguity_in_the_transaction() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs, RegistryEvent, RegistryEventKind};
+
+    for_each_engine(|store| {
+        let at = At::from_unix_millis(10);
+        seed_director_areas(store, &at, &["leaf", "other"]);
+        let mut leaf = store.get_area("leaf").unwrap().unwrap();
+        leaf.name = "Shared Legacy Name".into();
+        store.upsert_area(leaf.clone()).unwrap();
+        let edit = ProjectAreaEdit::Delete {
+            key: "leaf",
+            before: Some(&leaf),
+            owner: true,
+            at: &at,
+            by: "owner",
+        };
+        store.check_project_area_edit(&edit).unwrap();
+
+        let mut agent = store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Legacy".into(),
+                email: None,
+                project: "other".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: false,
+                replace: false,
+                at: at.clone(),
+                by: "test".into(),
+            })
+            .unwrap();
+        agent.extra_areas = vec!["shared legacy name".into()];
+        let mut other = store.get_area("other").unwrap().unwrap();
+        other.name = leaf.name.clone();
+        store.upsert_area(other).unwrap();
+        store
+            .import_registry_events(&[RegistryEvent {
+                event_id: fl_core::ids::seq_iri(1),
+                at: at.clone(),
+                by: "legacy-fixture".into(),
+                kind: RegistryEventKind::AgentUpsert(agent),
+            }])
+            .unwrap();
+
+        let events = store.registry_events_after(0).unwrap();
+        assert!(matches!(
+            store.edit_project_areas(&edit),
+            Err(DirectorEditError::ProjectAmbiguousAssignment(_))
+        ));
+        assert_eq!(store.get_area("leaf").unwrap(), Some(leaf));
+        assert_eq!(store.registry_events_after(0).unwrap(), events);
+    });
+}
+
+#[test]
 fn project_area_cancellation_fences_delayed_writes_after_a_later_receipt() {
     for_each_engine(|store| {
         let at = At::from_unix_millis(10);

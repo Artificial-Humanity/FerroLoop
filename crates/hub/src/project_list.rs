@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use fl_core::agent::{AgentRecord, AreaRecord};
+use fl_core::agent::{AgentRecord, AreaRecord, ProjectAssignments};
 use fl_core::ids::ProjectId;
 use fl_core::model::Project;
 use fl_core::state::validate_slug;
@@ -225,11 +225,12 @@ fn list_projects_from_entries_with_projection<R: AgentRegistry + ?Sized>(
         .collect();
     let hierarchy = AreaHierarchy::new(&areas, projection);
     let agents = registry.list_agents(None, false).map_err(st)?;
+    let assignments = ProjectAssignments::new(areas.values());
     let count = |slug: &str| {
-        let name = areas.get(slug).map(|a| a.name.as_str());
+        let project = assignments.for_project(slug);
         agents
             .iter()
-            .filter(|a| agent_in_project(a, slug, name))
+            .filter(|agent| project.includes(agent))
             .count()
     };
     let make = |slug: &str, kind, path: Option<&str>, tracker, store: Option<String>| {
@@ -319,10 +320,8 @@ fn list_projects_from_entries_with_projection<R: AgentRegistry + ?Sized>(
     Ok(out.into_values().collect())
 }
 
-/// Whether `agent` is an active agent of the project `slug`, whose area is named `area_name`:
-/// its `project` or one of its extra areas equals the slug or the area's name, ignoring ASCII
-/// case (`FerroLoop`, `FERROLOOP` and `ferroloop` are one project). This is the one matcher
-/// the active-agent count and the removal of a project use.
+/// Match a single known project without resolving other registry entries.
+/// Registry-backed callers use [`ProjectAssignments`] for slug precedence and alias ambiguity.
 pub fn agent_in_project(agent: &AgentRecord, slug: &str, area_name: Option<&str>) -> bool {
     agent.active_in_project(slug, area_name)
 }

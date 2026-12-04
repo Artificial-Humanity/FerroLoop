@@ -1807,8 +1807,7 @@ fn a_virtual_group_and_a_project_with_no_store_keep_a_null_store_path() {
 
 #[test]
 fn the_agent_matcher_ignores_case_matches_the_area_name_and_skips_the_inactive() {
-    use crate::project_list::agent_in_project;
-    use fl_core::agent::{AgentRecord, AgentRole, AgentStatus};
+    use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, AreaRecord, ProjectAssignments};
     use fl_core::ids::AgentId;
     let agent = |project: &str, extra: &[&str], status| AgentRecord {
         id: AgentId(fl_core::ids::seq_iri(1)),
@@ -1822,37 +1821,36 @@ fn the_agent_matcher_ignores_case_matches_the_area_name_and_skips_the_inactive()
         updated_at: fl_core::at::At::from_unix_millis(1),
         by: "t".into(),
     };
+    let unbound = ProjectAssignments::new([]);
+    let project = unbound.for_project("ferroloop");
     for stored in ["ferroloop", "FerroLoop", "FERROLOOP", " ferroloop "] {
         assert!(
-            agent_in_project(&agent(stored, &[], AgentStatus::Active), "ferroloop", None),
+            project.includes(&agent(stored, &[], AgentStatus::Active)),
             "{stored:?}"
         );
     }
-    assert!(!agent_in_project(
-        &agent("sonora", &[], AgentStatus::Active),
-        "ferroloop",
-        None
-    ));
-    assert!(!agent_in_project(
-        &agent("ferroloop2", &[], AgentStatus::Active),
-        "ferroloop",
-        None
-    ));
+    assert!(!project.includes(&agent("sonora", &[], AgentStatus::Active)));
+    assert!(!project.includes(&agent("ferroloop2", &[], AgentStatus::Active)));
     // The area's name matches too, as spelt in the registry.
     let named = agent("Ferro-Loop", &[], AgentStatus::Active);
-    assert!(!agent_in_project(&named, "ferroloop", None));
-    assert!(agent_in_project(&named, "ferroloop", Some("ferro-LOOP")));
+    assert!(!project.includes(&named));
+    let mut area = AreaRecord::new(
+        "ferroloop",
+        None,
+        "test",
+        fl_core::At::from_unix_millis(1),
+        "t",
+    )
+    .unwrap();
+    area.name = "ferro-LOOP".into();
+    assert!(
+        ProjectAssignments::new([&area])
+            .for_project("ferroloop")
+            .includes(&named)
+    );
     // An extra area counts; a retired agent never does.
-    assert!(agent_in_project(
-        &agent("sonora", &["FerroLoop"], AgentStatus::Active),
-        "ferroloop",
-        None
-    ));
-    assert!(!agent_in_project(
-        &agent("ferroloop", &[], AgentStatus::Retired),
-        "ferroloop",
-        None
-    ));
+    assert!(project.includes(&agent("sonora", &["FerroLoop"], AgentStatus::Active)));
+    assert!(!project.includes(&agent("ferroloop", &[], AgentStatus::Retired)));
 }
 
 #[test]
@@ -1877,8 +1875,7 @@ fn the_active_agent_count_uses_the_matcher() {
             .unwrap();
         }
     }
-    // Registry rules keep agent projects lowercase, so the mixed case is written through the
-    // in-memory list the matcher reads: the count itself is `agent_in_project` over it.
+    // Registry rules keep new assignments lowercase. The matcher test covers legacy spellings.
     register(&sb, "ada", "ferroloop", &[], AgentRole::Lead);
     register(&sb, "bea", "other", &[], AgentRole::Lead);
     let listed = sb.list();
@@ -3985,6 +3982,127 @@ fn delete_can_reassign_or_decommission_the_agents_but_not_both() {
     assert_eq!(body_of(&retired)["decommissioned_agents"], 1);
     let bo = hub.workspace().agent_by_name("bo").unwrap().unwrap();
     assert_eq!(bo.status, fl_core::agent::AgentStatus::Retired);
+}
+
+#[test]
+fn deleting_a_nested_project_uses_assigned_slugs_even_when_leaf_labels_match() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+
+    let hub = Hub::new();
+    for name in ["Alpha", "Beta", "Elsewhere"] {
+        let resp = hub.post(OWNER, &json!({ "kind": "virtual", "name": name }));
+        assert_eq!(resp.status, 201, "{}", text_of(&resp));
+    }
+    for (slug, parent) in [("notes", "alpha"), ("beta-notes", "beta")] {
+        let resp = hub.post(
+            OWNER,
+            &json!({
+                "name": "Notes", "slug": slug, "parent": parent,
+                "path": hub.work(slug), "raise_format": true,
+            }),
+        );
+        assert_eq!(resp.status, 201, "{}", text_of(&resp));
+        assert_eq!(body_of(&resp)["name"], "Notes");
+    }
+    hub.agent("Ada", "notes", AgentRole::Assistant);
+    hub.workspace()
+        .register_agent(RegisterAgentArgs {
+            display_name: "Bo".into(),
+            email: None,
+            project: "notes".into(),
+            role: AgentRole::Assistant,
+            extra_areas: vec!["beta-notes".into()],
+            create_area: false,
+            replace: false,
+            at: fl_core::At::from_unix_millis(5),
+            by: "tester".into(),
+        })
+        .unwrap();
+    assert_eq!(hub.entry("notes")["active_agent_count"], 2);
+    assert_eq!(hub.entry("beta-notes")["active_agent_count"], 1);
+
+    let moved = hub.delete(
+        OWNER,
+        "beta-notes",
+        Some(&json!({ "reassign_to": "elsewhere" })),
+    );
+    assert_eq!(moved.status, 200, "{}", text_of(&moved));
+    assert_eq!(body_of(&moved)["reassigned_agents"], 1);
+    let store = hub.workspace();
+    let ada = store.agent_by_name("ada").unwrap().unwrap();
+    assert_eq!(ada.project, "notes");
+    assert!(ada.extra_areas.is_empty());
+    let bo = store.agent_by_name("bo").unwrap().unwrap();
+    assert_eq!(bo.project, "notes");
+    assert_eq!(bo.extra_areas, ["elsewhere"]);
+    assert!(store.get_area("beta-notes").unwrap().is_none());
+}
+
+#[test]
+fn deletion_refuses_ambiguous_legacy_aliases_and_keeps_unique_aliases_working() {
+    use fl_core::agent::{AgentRole, RegistryEvent, RegistryEventKind};
+
+    let hub = Hub::new();
+    for (slug, name) in [
+        ("alpha-notes", "Team Notes"),
+        ("beta-notes", "team notes"),
+        ("journal", "Team Journal"),
+        ("elsewhere", "Elsewhere"),
+    ] {
+        let resp = hub.post(
+            OWNER,
+            &json!({ "kind": "virtual", "name": name, "slug": slug }),
+        );
+        assert_eq!(resp.status, 201, "{}", text_of(&resp));
+    }
+    hub.agent("Ada", "elsewhere", AgentRole::Assistant);
+    hub.agent("Bo", "elsewhere", AgentRole::Assistant);
+    {
+        let store = hub.workspace();
+        let mut ada = store.agent_by_name("ada").unwrap().unwrap();
+        let mut bo = store.agent_by_name("bo").unwrap().unwrap();
+        ada.extra_areas = vec![" TEAM Notes ".into()];
+        bo.project = " TEAM Journal ".into();
+        store
+            .import_registry_events(&[ada, bo].map(|agent| RegistryEvent {
+                event_id: fl_core::ids::seq_iri(if agent.name_key == "ada" { 1 } else { 2 }),
+                at: fl_core::At::from_unix_millis(6),
+                by: "legacy-fixture".into(),
+                kind: RegistryEventKind::AgentUpsert(agent),
+            }))
+            .unwrap();
+    }
+    assert_eq!(hub.entry("alpha-notes")["active_agent_count"], 0);
+    assert_eq!(hub.entry("beta-notes")["active_agent_count"], 0);
+    assert_eq!(hub.entry("journal")["active_agent_count"], 1);
+
+    let reassignment = json!({ "reassign_to": "elsewhere" });
+    let decommission = json!({ "decommission_agents": true });
+    for (slug, body) in [
+        ("alpha-notes", &reassignment),
+        ("beta-notes", &decommission),
+    ] {
+        let resp = hub.delete(OWNER, slug, Some(body));
+        assert_eq!(resp.status, 409, "{}", text_of(&resp));
+        let message = error_of(&resp);
+        assert!(
+            message.contains("ambiguous legacy area assignment"),
+            "{message}"
+        );
+        assert!(hub.workspace().get_area(slug).unwrap().is_some());
+    }
+    let resp = hub.delete(OWNER, "journal", Some(&reassignment));
+    assert_eq!(resp.status, 200, "{}", text_of(&resp));
+    assert_eq!(body_of(&resp)["reassigned_agents"], 1);
+    let store = hub.workspace();
+    let ada = store.agent_by_name("ada").unwrap().unwrap();
+    assert_eq!(ada.project, "elsewhere");
+    assert_eq!(ada.extra_areas, [" TEAM Notes "]);
+    assert_eq!(ada.status, fl_core::agent::AgentStatus::Active);
+    assert_eq!(
+        store.agent_by_name("bo").unwrap().unwrap().project,
+        "elsewhere"
+    );
 }
 
 #[test]
