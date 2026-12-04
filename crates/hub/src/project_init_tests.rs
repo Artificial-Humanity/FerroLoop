@@ -4216,6 +4216,29 @@ fn exact_project_bindings_without_area_rows_win_over_nested_display_names() {
                 }])
                 .unwrap();
         }
+        if listing_slug == "Notes" {
+            // The CLI scanner accepts mixed-case names. Hub's HTTP discovery requires
+            // canonical filenames, so exercise the shared listing with the actual CLI hints.
+            let file = hub.data_file("Notes.fls");
+            let hints = crate::project_list::scan_store_dir(file.parent().unwrap(), "fls");
+            let store = hub.workspace();
+            let held = store.list_projects().unwrap();
+            let projects =
+                crate::project_list::list_projects(&hub.config(), &hints, &held, &*store).unwrap();
+            let mixed_case = projects
+                .iter()
+                .find(|project| project.slug == "Notes")
+                .unwrap();
+            assert_eq!(mixed_case.store_path.as_deref(), file.to_str());
+            assert_eq!(mixed_case.active_agent_count, 1);
+            let nested = projects
+                .iter()
+                .find(|project| project.slug == "beta-notes")
+                .unwrap();
+            assert_eq!(nested.active_agent_count, 0);
+            continue;
+        }
+
         assert_eq!(hub.entry(listing_slug)["active_agent_count"], 1, "{source}");
         assert_eq!(hub.entry("beta-notes")["active_agent_count"], 0, "{source}");
 
