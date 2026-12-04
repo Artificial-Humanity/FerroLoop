@@ -1248,6 +1248,16 @@ label = "delegates Ollama launch"
 
 [[edges]]
 from = "fl_vendor_adapter_compat"
+to = "ferrohost_codex_permission_syntax"
+label = "classifies native network receipts for catalog descriptions"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
+to = "ferrohost_muse_permission_syntax"
+label = "classifies native network receipts for catalog descriptions"
+
+[[edges]]
+from = "fl_vendor_adapter_compat"
 to = "fl_core"
 label = "composes hosted launch and catalogs with FerroLoop policy"
 

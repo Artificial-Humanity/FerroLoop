@@ -31,6 +31,9 @@ use ferrohost_claude_settings_syntax::merge_inline_settings;
 use ferrohost_codex_config_syntax::{
     ConfigOverrideError, config_override_args, config_override_keys, parse_config_overrides,
 };
+use ferrohost_codex_permission_syntax::{
+    ApprovalPolicy, is_mcp_server_override, is_workspace_writable_roots_override,
+};
 use ferrohost_contracts::PermissionPreset;
 use serde::{Deserialize, Serialize};
 
@@ -216,17 +219,16 @@ const CODEX_UNTRUSTED: &str = "the interactive CLI no longer accepts approval un
 /// prefix-rule form (no pattern, or a pure glob), which the gate does not see. The refusal names
 /// that rule when the receipts show it.
 fn refuse_codex_untrusted(plan: &CompiledPlan, posture: Posture) -> Result<(), CompileRefusal> {
-    let untrusted = plan
-        .launch_args
-        .windows(2)
-        .any(|w| (w[0] == "-a" || w[0] == "--ask-for-approval") && w[1] == "untrusted");
-    if plan.vendor != Vendor::Codex || !untrusted {
+    if plan.vendor != Vendor::Codex || !ApprovalPolicy::Untrusted.appears_in_args(&plan.launch_args)
+    {
         return Ok(());
     }
     let ask = plan.receipts.iter().find(|l| {
         l.effect == Some(Effect::Ask)
             && matches!(l.subject, ReceiptSubject::Capability(_))
-            && l.native.iter().any(|n| n == "-a untrusted")
+            && l.native
+                .iter()
+                .any(|n| ApprovalPolicy::Untrusted.matches_receipt(n))
     });
     Err(match ask {
         Some(line) => CompileRefusal::UnenforceableAsk {
@@ -341,7 +343,7 @@ fn refuse_mcp_server_override(
     target: ConfigTarget,
     key: &str,
 ) -> Result<(), CompileRefusal> {
-    if key.starts_with("mcp_servers.") {
+    if is_mcp_server_override(key) {
         return Err(CompileRefusal::NoPerSessionForm {
             vendor,
             target,
@@ -355,9 +357,6 @@ fn refuse_mcp_server_override(
     Ok(())
 }
 
-/// The `-c` key a Codex `--remote` client may not set: the shared app-server owns it.
-const CODEX_REMOTE_REFUSED_KEY: &str = "sandbox_workspace_write.writable_roots";
-
 /// Refuses a `-c sandbox_workspace_write.writable_roots=…` override on a launch that is a
 /// `codex --remote` client of a shared app-server ([`VendorFacts::remote_app_server`]). Codex
 /// 0.172.0 exits at startup with "sandbox_workspace_write.writable_roots overrides are not
@@ -370,7 +369,10 @@ fn refuse_remote_server_override(
     key: &str,
     facts: &VendorFacts,
 ) -> Result<(), CompileRefusal> {
-    if vendor == Vendor::Codex && facts.remote_app_server && key == CODEX_REMOTE_REFUSED_KEY {
+    if vendor == Vendor::Codex
+        && facts.remote_app_server
+        && is_workspace_writable_roots_override(key)
+    {
         return Err(CompileRefusal::NoPerSessionForm {
             vendor,
             target,
