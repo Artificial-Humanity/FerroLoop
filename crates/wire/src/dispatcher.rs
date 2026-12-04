@@ -39,8 +39,8 @@ use ferrohost_contracts::{
     ComposerGeometry, HeadlessWireDialect, ReadinessEvidence, RouteEnvelope,
     ScreenActivityEvidence, ScreenBlockerEvidence, TerminalPromptFallback,
     TerminalPromptHeadlessOutput, TerminalPromptMode, TerminalPromptSubmission,
-    ansi_stream_styles_ghost_text, is_horizontal_rule_line, normalize_terminal_screen,
-    strip_dialog_box_prefix,
+    ansi_stream_styles_ghost_text, cursor_at_ruled_prompt_start, is_horizontal_rule_line,
+    normalize_terminal_screen, strip_dialog_box_prefix,
 };
 use ferrohost_grok_route_evidence as grok_route;
 use ferrohost_grok_terminal as grok_terminal;
@@ -3544,25 +3544,13 @@ impl RenderedCursorScreen {
         if !line_starts_with_prompt(line) {
             return None;
         }
-        let leading_ws = line.chars().take_while(|c| c.is_whitespace()).count();
-        if usize::from(cs.col) > leading_ws + 2 {
-            return None;
-        }
-        if cs
-            .dims
-            .is_some_and(|(_, cols)| cols > 0 && line.chars().count() >= usize::from(cols))
-        {
-            return None;
-        }
-        let prompt_idx = top_rule + 1 + rel_idx;
-        let lines_below = lines.len().saturating_sub(1 + prompt_idx);
-        let exact_row = usize::from(cs.row) == prompt_idx;
-        let soft_wrapped_scrollback_row = composer_lines.len() == rel_idx + 1
-            && cs.dims.is_some_and(|(rows, _)| {
-                usize::from(cs.row) >= prompt_idx
-                    && usize::from(cs.row).saturating_add(lines_below) < usize::from(rows)
-            });
-        if !exact_row && !soft_wrapped_scrollback_row {
+        if !cursor_at_ruled_prompt_start(
+            &lines,
+            top_rule + 1 + rel_idx,
+            composer_lines.len() == rel_idx + 1,
+            (cs.row, cs.col),
+            cs.dims,
+        ) {
             return None;
         }
         let ghost_text = strip_composer_prompt_prefix(line).trim();
@@ -5338,23 +5326,13 @@ fn unlisted_muse_prompt_start_candidate(
         return None;
     }
     let cs = cursor?;
-    let leading_ws = line.chars().take_while(|c| c.is_whitespace()).count();
-    if usize::from(cs.col) > leading_ws + 2
-        || !cs
-            .dims
-            .is_none_or(|(_, cols)| cols == 0 || line.chars().count() < usize::from(cols))
-    {
-        return None;
-    }
-    let prompt_idx = top_rule + 1 + rel_idx;
-    let lines_below = lines.len().saturating_sub(1 + prompt_idx);
-    let exact_row = usize::from(cs.row) == prompt_idx;
-    let soft_wrapped = composer_lines.len() == rel_idx + 1
-        && cs.dims.is_some_and(|(rows, _)| {
-            usize::from(cs.row) >= prompt_idx
-                && usize::from(cs.row).saturating_add(lines_below) < usize::from(rows)
-        });
-    if !exact_row && !soft_wrapped {
+    if !cursor_at_ruled_prompt_start(
+        &lines,
+        top_rule + 1 + rel_idx,
+        composer_lines.len() == rel_idx + 1,
+        (cs.row, cs.col),
+        cs.dims,
+    ) {
         return None;
     }
     let ghost_text = strip_composer_prompt_prefix(line).trim();
@@ -5488,29 +5466,21 @@ fn composer_has_unsubmitted_content_for_route(
     }
     if let [(rel_idx, line)] = non_empty.as_slice()
         && line_starts_with_prompt(line)
+        && let Some(cs) = cursor
+        && cursor_at_ruled_prompt_start(
+            &lines,
+            top_rule + 1 + rel_idx,
+            composer_lines.len() == rel_idx + 1,
+            (cs.row, cs.col),
+            cs.dims,
+        )
     {
-        let leading_ws = line.chars().take_while(|c| c.is_whitespace()).count();
-        if let Some(cs) = cursor
-            && usize::from(cs.col) <= leading_ws + 2
-            && cs
-                .dims
-                .is_none_or(|(_, cols)| cols == 0 || line.chars().count() < usize::from(cols))
+        let ghost_text = strip_composer_prompt_prefix(line).trim();
+        if cs.ghost_styled
+            || is_known_static_ghost_placeholder_for_route(ghost_text, is_muse_route)
+            || ansi_stream_styles_ghost_text(screen, ghost_text)
         {
-            let prompt_idx = top_rule + 1 + rel_idx;
-            let lines_below = lines.len().saturating_sub(1 + prompt_idx);
-            let exact_row = usize::from(cs.row) == prompt_idx;
-            let soft_wrapped_scrollback_row = composer_lines.len() == rel_idx + 1
-                && cs.dims.is_some_and(|(rows, _)| {
-                    usize::from(cs.row) >= prompt_idx
-                        && usize::from(cs.row).saturating_add(lines_below) < usize::from(rows)
-                });
-            let ghost_text = strip_composer_prompt_prefix(line).trim();
-            let proven_ghost = cs.ghost_styled
-                || is_known_static_ghost_placeholder_for_route(ghost_text, is_muse_route)
-                || ansi_stream_styles_ghost_text(screen, ghost_text);
-            if (exact_row || soft_wrapped_scrollback_row) && proven_ghost {
-                return false;
-            }
+            return false;
         }
     }
     true
@@ -23751,6 +23721,107 @@ exit 1"#,
             Some(CursorState::new(2, 2)),
             true
         ));
+    }
+
+    #[test]
+    fn ruled_prompt_start_geometry_agrees_across_ghost_probe_muse_warning_and_occupancy() {
+        // The prompt has four Unicode scalar values; its indented prefix ends at column 3.
+        let framed = |composer: &str| format!("history\n────────\n{composer}\n────────\nfooter");
+        let prompt = "　❯ é";
+        let one_row = framed(prompt);
+        let trailing_blank = framed(&format!("{prompt}\n "));
+        let leading_blank = framed(&format!(" \n{prompt}"));
+        let malformed = format!("history\n────────\n{prompt}");
+        let cases = [
+            // name, screen, cursor, dimensions, geometry, region located
+            ("exact", &one_row, Some((2, 3)), None, true, true),
+            ("past prefix", &one_row, Some((2, 4)), None, false, true),
+            ("absent cursor", &one_row, None, None, false, true),
+            ("above", &one_row, Some((1, 3)), Some((8, 5)), false, true),
+            ("off row", &one_row, Some((3, 3)), None, false, true),
+            (
+                "width boundary",
+                &one_row,
+                Some((2, 3)),
+                Some((8, 4)),
+                false,
+                true,
+            ),
+            (
+                "zero width",
+                &one_row,
+                Some((2, 3)),
+                Some((0, 0)),
+                true,
+                true,
+            ),
+            (
+                "soft wrap",
+                &one_row,
+                Some((3, 3)),
+                Some((6, 5)),
+                true,
+                true,
+            ),
+            (
+                "footer below viewport",
+                &one_row,
+                Some((3, 3)),
+                Some((5, 5)),
+                false,
+                true,
+            ),
+            (
+                "following blank",
+                &trailing_blank,
+                Some((3, 3)),
+                Some((8, 5)),
+                false,
+                true,
+            ),
+            (
+                "preceding blank",
+                &leading_blank,
+                Some((4, 3)),
+                Some((7, 5)),
+                true,
+                true,
+            ),
+            (
+                "missing rule",
+                &malformed,
+                Some((2, 3)),
+                Some((8, 5)),
+                false,
+                false,
+            ),
+        ];
+        for (name, screen, cursor, dims, aligned, located) in cases {
+            for ghost_styled in [false, true] {
+                let rendered = RenderedCursorScreen {
+                    contents: screen.clone(),
+                    cursor,
+                    dims,
+                    ghost_styled,
+                };
+                let state = rendered.cursor_state();
+                assert_eq!(
+                    rendered.prompt_start_ghost_candidate().as_deref(),
+                    aligned.then_some("é"),
+                    "{name}"
+                );
+                assert_eq!(
+                    unlisted_muse_prompt_start_candidate(screen, state).as_deref(),
+                    (aligned && !ghost_styled).then_some("é"),
+                    "{name}"
+                );
+                assert_eq!(
+                    composer_has_unsubmitted_content_for_route(screen, state, true),
+                    located && !(aligned && ghost_styled),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]
