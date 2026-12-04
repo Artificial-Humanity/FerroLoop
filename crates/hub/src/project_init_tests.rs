@@ -3852,53 +3852,79 @@ fn delete_refuses_an_unknown_field_and_a_bad_slug() {
 }
 
 #[test]
-fn nested_project_routes_agree_and_protect_parent_links() {
+fn deep_nested_project_routes_agree_and_protect_parent_links() {
     let hub = Hub::new();
     let root = hub.work("real-project");
     let directory = hub.post(OWNER, &json!({"name": "Kaggle", "path": root}));
     assert_eq!(directory.status, 201, "{}", error_of(&directory));
 
     let request = json!({
-        "name": "Kaggle / Pokémon / Audit / 結果",
+        "name": "Kaggle / Poke\u{301}mon / Audit / Review / 結果",
         "slug": "audit-results",
         "kind": "virtual",
         "create_parent": true
     });
-    assert_eq!(hub.post(PEER, &request).status, 403);
-    assert!(
-        hub.workspace()
-            .get_area("kaggle-pokemon")
-            .unwrap()
-            .is_none()
-    );
+    let config = fs::read(hub.config()).unwrap();
+    let areas = hub.workspace().list_areas().unwrap();
     let format = hub.workspace().format_version().unwrap();
+    assert_eq!(hub.post(PEER, &request).status, 403);
+    assert_eq!(hub.workspace().list_areas().unwrap(), areas);
+    assert_eq!(fs::read(hub.config()).unwrap(), config);
     let refused = hub.post(OWNER, &request);
     assert_eq!(refused.status, 409, "{}", text_of(&refused));
     assert_eq!(body_of(&refused)["needs_raise_format"], true);
     assert_eq!(hub.workspace().format_version().unwrap(), format);
-    assert!(
-        hub.workspace()
-            .get_area("kaggle-pokemon")
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(hub.workspace().list_areas().unwrap(), areas);
+    assert_eq!(fs::read(hub.config()).unwrap(), config);
 
     let mut approved = request.clone();
     approved["raise_format"] = json!(true);
     let resp = hub.post(OWNER, &approved);
     assert_eq!(resp.status, 201, "{}", error_of(&resp));
-    assert_eq!(body_of(&resp)["name"], "Kaggle/Pokémon/Audit/結果");
-    assert_eq!(body_of(&resp)["parent"], "kaggle-pokemon-audit");
-    let expected = json!(["kaggle", "kaggle-pokemon", "kaggle-pokemon-audit"]);
-    assert_eq!(hub.entry("audit-results")["ancestors"], expected);
+    assert_eq!(body_of(&resp)["name"], "Kaggle/Pokémon/Audit/Review/結果");
+    let expected = json!([
+        "kaggle",
+        "kaggle-pokemon",
+        "kaggle-pokemon-audit",
+        "kaggle-pokemon-audit-review"
+    ]);
+    assert_eq!(body_of(&resp)["ancestors"], expected);
+
+    let bench = hub.work("bench");
+    let directory = hub.post(
+        OWNER,
+        &json!({
+            "name": "Kaggle/Pokémon/Audit/Review/結果/Bench",
+            "slug": "audit-bench",
+            "path": bench
+        }),
+    );
+    assert_eq!(directory.status, 201, "{}", error_of(&directory));
+    let bench_ancestors = json!([
+        "kaggle",
+        "kaggle-pokemon",
+        "kaggle-pokemon-audit",
+        "kaggle-pokemon-audit-review",
+        "audit-results"
+    ]);
+    assert_eq!(body_of(&directory)["ancestors"], bench_ancestors);
+    assert!(bench.join(".fl/mcp.toml").is_file());
+    assert!(hub.data_file("audit-bench.fls").is_file());
+    assert!(!hub.data_file("audit-results.fls").exists());
+
     let roster = body_of(&hub.get("/api/v1/agents"));
     let areas = roster["areas"].as_array().unwrap();
-    let child = areas
-        .iter()
-        .find(|a| a["area_key"] == "audit-results")
-        .unwrap();
-    assert_eq!(child["ancestors"], expected);
-    assert_eq!(child["parent"], "kaggle-pokemon-audit");
+    for (slug, parent, ancestors) in [
+        ("audit-results", "kaggle-pokemon-audit-review", &expected),
+        ("audit-bench", "audit-results", &bench_ancestors),
+    ] {
+        let entry = hub.entry(slug);
+        assert_eq!(entry["parent"], parent);
+        assert_eq!(&entry["ancestors"], ancestors);
+        let child = areas.iter().find(|a| a["area_key"] == slug).unwrap();
+        assert_eq!(child["parent"], parent);
+        assert_eq!(&child["ancestors"], ancestors);
+    }
     assert_eq!(hub.post(OWNER, &request).status, 200);
     assert_eq!(
         hub.patch(OWNER, "audit-results", &json!({"name": "Detached"}))
@@ -3925,6 +3951,42 @@ fn nested_project_routes_agree_and_protect_parent_links() {
     assert!(root.is_dir());
     assert!(hub.data_file("kaggle.fls").is_file());
     assert_eq!(hub.entry("audit-results")["ancestors"], expected);
+}
+
+#[test]
+fn deep_nested_project_creation_respects_the_shared_parent_link_limit() {
+    use fl_core::authority::MAX_AREA_DEPTH;
+
+    let hub = Hub::new();
+    let prefix = ["A"; MAX_AREA_DEPTH].join("/");
+    let name = format!("{prefix}/Edge");
+    let accepted = hub.post(
+        OWNER,
+        &json!({
+            "name": name, "slug": "depth-edge", "kind": "virtual",
+            "create_parent": true, "raise_format": true,
+        }),
+    );
+    assert_eq!(accepted.status, 201, "{}", error_of(&accepted));
+    let row = body_of(&accepted);
+    assert_eq!(row["ancestors"].as_array().unwrap().len(), MAX_AREA_DEPTH);
+    assert_eq!(row["name"], name);
+
+    let areas = hub.workspace().list_areas().unwrap();
+    let root = hub.work("overflow");
+    let rejected = hub.post(
+        OWNER,
+        &json!({
+            "name": format!("{name}/Overflow"), "slug": "depth-overflow", "path": root,
+            "git_init": true,
+        }),
+    );
+    assert_eq!(rejected.status, 409, "{}", text_of(&rejected));
+    assert!(error_of(&rejected).contains(&format!("more than {MAX_AREA_DEPTH} parent links")));
+    assert_eq!(hub.workspace().list_areas().unwrap(), areas);
+    assert!(!hub.config().exists());
+    assert!(!root.exists());
+    assert!(!hub.data_file("depth-overflow.fls").exists());
 }
 
 #[test]
@@ -4305,7 +4367,7 @@ fn a_durable_nested_create_keeps_its_config_when_sync_delivery_fails() {
 fn nested_project_creation_preflights_names_and_slug_collisions() {
     let hub = Hub::new();
     let root = hub.work("must-not-exist");
-    for display in ["/Child", "Parent//Child", "A/B/C/D/E", "München/結果"] {
+    for display in ["/Child", "Parent//Child", "Parent/ /Child", "München/結果"] {
         let rejected = hub.post(
             OWNER,
             &json!({
@@ -4409,7 +4471,7 @@ fn nested_readers_keep_legacy_and_malformed_areas_visible_as_roots() {
 }
 
 #[test]
-fn legacy_project_retry_preserves_bound_flat_names_outside_the_hierarchy_grammar() {
+fn legacy_project_retry_preserves_bound_flat_names_with_slashes() {
     let sb = Sandbox::new();
     for (slug, name) in [("old-empty", "Legacy//Child"), ("old-deep", "A/B/C/D/E")] {
         let root = sb.dir(slug);

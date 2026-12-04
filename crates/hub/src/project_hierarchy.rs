@@ -13,10 +13,8 @@ use crate::project_init::{
 pub(crate) fn display_path(raw: &str) -> Result<String, InitError> {
     let name = checked_display_name(raw)?;
     let segments: Vec<_> = name.split('/').map(str::trim).collect();
-    if segments.len() > 4 || segments.iter().any(|s| s.is_empty()) {
-        return Err(invalid(
-            "name: use one to four nonempty parts separated by '/'",
-        ));
+    if segments.iter().any(|s| s.is_empty()) {
+        return Err(invalid("name: use nonempty parts separated by '/'"));
     }
     Ok(segments.join("/").nfc().collect())
 }

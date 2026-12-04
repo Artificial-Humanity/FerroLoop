@@ -220,8 +220,10 @@ projects with `POST`, update them with `PATCH`, and delete them with `DELETE`.
 #### Create nested projects
 
 An authenticated Owner creates nested projects and groups through
-[`POST /api/v1/projects`](hub-home-and-artifacts.md#get-apiv1projects-post-apiv1projects-patch-apiv1projectsslug-delete-apiv1projectsslug). Use `/` to separate up to four
-nonempty display-name segments. The parent can be a directory-backed project or a virtual group.
+[`POST /api/v1/projects`](hub-home-and-artifacts.md#get-apiv1projects-post-apiv1projects-patch-apiv1projectsslug-delete-apiv1projectsslug).
+Use `/` to separate nonempty display-name segments. The full display name can have up to 80
+characters, including slashes. A project can sit up to 32 parent links below its root, and each
+parent can be a directory-backed project or a virtual group.
 For example, create the virtual group `Kaggle` with `fl project create --virtual --name Kaggle`,
 then submit the child to the Owner API:
 
@@ -230,9 +232,9 @@ then submit the child to the Owner API:
 ```
 
 The default slug is flat ASCII. Here it is `kaggle-pokemon` because derivation folds accents and
-joins segments with hyphens. Set `slug` explicitly for a name that cannot convert to ASCII. Set
-`create_parent: true` to create missing ancestors as virtual groups. If a missing ancestor needs
-its own explicit slug, create it first.
+joins segments with hyphens. Set `slug` explicitly if derivation cannot produce a valid ASCII slug
+within the 64-character limit. Set `create_parent: true` to create missing ancestors as virtual
+groups. If a missing ancestor needs its own explicit slug, create it first.
 
 The JSON list reports the immediate parent's slug in `parent` and the chain from the root to
 that parent in `ancestors`. Existing projects without a saved parent appear at the top level,

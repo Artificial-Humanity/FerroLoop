@@ -124,13 +124,14 @@ already made or `PATCH` set it.
 `kind` is `"project"` (the default) or `"virtual"`. `"virtual": true` is the same as
 `"kind": "virtual"`. Unknown fields are refused. If `slug` is omitted or blank, the Hub uses the
 configured slug for the path if available, then derives one from `name`, then falls back to the
-directory when no name is supplied. Names with `/` can have up to four nonempty segments. Each
-prefix names an ancestor. `create_parent` is an optional boolean and defaults to `false`. With
-`true`, the Hub creates missing ancestors as virtual groups when it can derive an available slug
-for each. Create an ancestor with an explicit slug first if needed. The Hub returns `400` for a
-missing ancestor when `create_parent` is `false` or for an underivable ancestor slug. An ambiguous
-ancestor name, incompatible ancestor chain, or occupied ancestor slug returns `409`. Reusing a
-legacy project's slug preserves its existing placement, even if its stored name contains `/`.
+directory when no name is supplied. Use `/` to separate nonempty segments, each prefix naming
+an ancestor. The full display name can have up to 80 characters and each slug up to 64 characters.
+`create_parent` is an optional boolean and defaults to `false`. With `true`, the Hub creates missing
+ancestors as virtual groups when it can derive an available slug for each. Create an ancestor with
+an explicit slug first if needed. The Hub returns `400` for a missing ancestor when `create_parent`
+is `false` or for an underivable ancestor slug. An ambiguous ancestor name, incompatible ancestor
+chain, occupied ancestor slug, or chain deeper than 32 parent links returns `409`. Reusing a legacy
+project's slug preserves its existing placement, even if its stored name contains `/`.
 The first parent link raises the workspace store to schema 10. Upgrade all binaries that open
 the store, then send `raise_format: true` to consent. Without consent, the Hub returns `409` with
 `needs_raise_format: true` before project setup. New links and their Owner audits commit together.
