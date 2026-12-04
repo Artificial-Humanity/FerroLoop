@@ -304,6 +304,7 @@ impl ProjectAreaEdit<'_> {
         read_setting: impl FnOnce() -> Result<DirectorSetting, StoreError>,
         format_version: impl FnOnce() -> Result<Option<u64>, StoreError>,
         final_agents: Option<impl FnOnce() -> Result<Vec<AgentRecord>, StoreError>>,
+        project_slugs: &[String],
     ) -> Result<ProjectAreaPlan, DirectorEditError> {
         let mut areas: BTreeMap<_, _> = list_areas()?
             .into_iter()
@@ -396,7 +397,8 @@ impl ProjectAreaEdit<'_> {
                 }
                 if let Some(list_agents) = final_agents {
                     let agents = list_agents()?;
-                    let assignments = ProjectAssignments::new(areas.values());
+                    let assignments =
+                        ProjectAssignments::new(areas.values()).with_project_slugs(project_slugs);
                     let mut active = assignments.for_project(key).deletion_members(&agents)?;
                     if !active.is_empty() {
                         active.sort_by(|a, b| a.name_key.cmp(&b.name_key));

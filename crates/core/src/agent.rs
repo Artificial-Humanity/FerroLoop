@@ -9,7 +9,7 @@ use crate::state::{
 };
 use crate::store::{StateStore, StoreError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -274,6 +274,7 @@ impl AgentRecord {
 pub struct ProjectAssignments<'a> {
     area_names: BTreeMap<&'a str, &'a str>,
     display_name_counts: BTreeMap<String, usize>,
+    project_slugs: BTreeSet<&'a str>,
 }
 
 impl<'a> ProjectAssignments<'a> {
@@ -290,14 +291,23 @@ impl<'a> ProjectAssignments<'a> {
         Self {
             area_names,
             display_name_counts,
+            project_slugs: BTreeSet::new(),
         }
+    }
+
+    /// Include exact project bindings that need not have a registered area.
+    pub fn with_project_slugs(mut self, slugs: &'a [String]) -> Self {
+        self.project_slugs.extend(slugs.iter().map(String::as_str));
+        self
     }
 
     pub fn for_project<'b>(&'b self, slug: &'b str) -> ProjectAssignmentMatcher<'b> {
         let legacy_alias = self.area_names.get(slug).and_then(|name| {
             let normalized = name.to_ascii_lowercase();
-            // A stored slug always names its own area, even if another area displays it.
-            if self.area_names.contains_key(normalized.as_str()) {
+            // An exact binding takes precedence over another area's display name.
+            if self.area_names.contains_key(normalized.as_str())
+                || self.project_slugs.contains(normalized.as_str())
+            {
                 return None;
             }
             Some(if self.display_name_counts[&normalized] > 1 {
@@ -332,15 +342,29 @@ pub struct AmbiguousProjectAssignment {
 
 impl ProjectAssignmentMatcher<'_> {
     /// Exact slugs also match for projects found outside of the area registry.
+    pub fn matches_slug(&self, assignment: &str) -> bool {
+        assignment.trim().eq_ignore_ascii_case(self.slug)
+    }
+
     pub fn matches(&self, assignment: &str) -> bool {
-        let assignment = assignment.trim();
-        assignment.eq_ignore_ascii_case(self.slug)
+        self.matches_slug(assignment)
             || matches!(self.legacy_alias, Some(LegacyProjectAlias::Unique(alias))
-                if assignment.eq_ignore_ascii_case(alias))
+                if assignment.trim().eq_ignore_ascii_case(alias))
     }
 
     pub fn includes(&self, agent: &AgentRecord) -> bool {
         agent.active_assignments().any(|area| self.matches(area))
+    }
+
+    /// The legacy alias used by this active agent, when it resolves only to this project.
+    pub fn legacy_assignment(&self, agent: &AgentRecord) -> Option<&str> {
+        let Some(LegacyProjectAlias::Unique(alias)) = self.legacy_alias else {
+            return None;
+        };
+        agent
+            .active_assignments()
+            .any(|area| area.trim().eq_ignore_ascii_case(alias))
+            .then_some(alias)
     }
 
     /// Refuse a deletion when an active legacy assignment could mean this project.

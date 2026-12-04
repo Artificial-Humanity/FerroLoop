@@ -38,7 +38,9 @@ use crate::project_init::{
     ConfigEntry, InitError, InitPaths, ProjectKind, checked_slug, config_entries, conflict,
     default_purpose, failed, invalid, recover_project_configuration, same_root,
 };
-use crate::project_list::{ProjectSummary, StoreHint, held_slug, list_projects_from_entries};
+use crate::project_list::{
+    ProjectSummary, StoreHint, held_slug, known_project_slugs, list_projects_from_entries,
+};
 
 /// The extension of a FerroStore file.
 const FLS: &str = "fls";
@@ -732,7 +734,7 @@ fn moved(
     target: &str,
     membership: &ProjectAssignmentMatcher<'_>,
 ) -> (String, Vec<String>) {
-    let project = if membership.matches(&agent.project) {
+    let project = if membership.matches_slug(&agent.project) {
         target.to_string()
     } else {
         agent.project.clone()
@@ -740,13 +742,13 @@ fn moved(
     let mut extra: Vec<String> = agent
         .extra_areas
         .iter()
-        .filter(|area| !membership.matches(area))
+        .filter(|area| !membership.matches_slug(area))
         .cloned()
         .collect();
     if agent
         .extra_areas
         .iter()
-        .any(|area| membership.matches(area))
+        .any(|area| membership.matches_slug(area))
         && project != target
     {
         extra.push(target.to_string());
@@ -851,9 +853,14 @@ where
         let ws = open_workspace()?;
         let slug = checked_slug(slug)?;
         let st = |e: StoreError| failed(format!("workspace store: {e}"));
+        let config = ConfigSnapshot::read(&ctx.paths.config_path)?;
+        let entries = config_entries(&config.document()?, &ctx.paths.config_path)?;
+        let held = ws.list_projects().map_err(st)?;
+        let project_slugs = known_project_slugs(&entries, ctx.stores, &held);
         let areas = ws.list_areas().map_err(st)?;
         let agents = ws.list_agents(None, false).map_err(st)?;
         ProjectAssignments::new(&areas)
+            .with_project_slugs(&project_slugs)
             .for_project(&slug)
             .deletion_members(&agents)
             .map_err(DirectorEditError::from)
@@ -962,7 +969,8 @@ where
         .into());
     }
     let areas = ws.list_areas().map_err(st)?;
-    let assignments = ProjectAssignments::new(&areas);
+    let project_slugs = known_project_slugs(&entries, ctx.stores, &held);
+    let assignments = ProjectAssignments::new(&areas).with_project_slugs(&project_slugs);
     let membership = assignments.for_project(&slug);
     let everyone = ws.list_agents(None, false).map_err(st)?;
     let agents = membership
@@ -986,6 +994,22 @@ where
         return Err(DeleteError::ActiveAgents {
             agents: agents.iter().map(|a| a.display_name.clone()).collect(),
         });
+    }
+    #[cfg(test)]
+    hooks::run_before_membership_effects(&ws);
+    // A registry import can introduce another meaning for a legacy name at any time.
+    // Membership effects require canonical assignments, even when the alias resolves now.
+    if let Some((agent, alias)) = agents.iter().find_map(|agent| {
+        membership
+            .legacy_assignment(agent)
+            .map(|alias| (agent, alias))
+    }) {
+        return Err(conflict(format!(
+            "cannot delete project `{slug}`: agent `{}` has legacy area assignment `{alias}`. \
+             Reassign it to an exact area slug before requesting reassignment or decommission",
+            agent.display_name
+        ))
+        .into());
     }
 
     let target: Option<&ProjectSummary> = match &req.reassign_to {
@@ -1171,6 +1195,7 @@ where
         &ws,
         &edit,
         Some(ConfigMutation::Remove),
+        &project_slugs,
         |doc| {
             if dir.is_none() && store.is_none() {
                 return Ok(());
@@ -1274,6 +1299,10 @@ where
 pub(crate) mod hooks {
     use std::cell::RefCell;
 
+    use fl_store::AnyStore;
+
+    type MembershipHook = Box<dyn FnOnce(&AnyStore)>;
+
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) enum Fault {
         /// `delete_area` fails.
@@ -1291,6 +1320,7 @@ pub(crate) mod hooks {
     #[derive(Default)]
     pub(crate) struct Hooks {
         pub(crate) fault: Option<Fault>,
+        pub(crate) before_membership_effects: Option<MembershipHook>,
         pub(crate) before_unregister: Option<Box<dyn FnOnce()>>,
         pub(crate) after_unregister: Option<Box<dyn FnOnce()>>,
     }
@@ -1301,6 +1331,13 @@ pub(crate) mod hooks {
 
     pub(crate) fn fails(which: Fault) -> bool {
         HOOKS.with(|h| h.borrow().fault == Some(which))
+    }
+
+    pub(crate) fn run_before_membership_effects(store: &AnyStore) {
+        let hook = HOOKS.with(|h| h.borrow_mut().before_membership_effects.take());
+        if let Some(hook) = hook {
+            hook(store);
+        }
     }
 
     pub(crate) fn run_before_unregister() {
@@ -1319,6 +1356,10 @@ pub(crate) mod hooks {
 
     pub(crate) fn inject(fault: Fault) {
         HOOKS.with(|h| h.borrow_mut().fault = Some(fault));
+    }
+
+    pub(crate) fn before_membership_effects(f: impl FnOnce(&AnyStore) + 'static) {
+        HOOKS.with(|h| h.borrow_mut().before_membership_effects = Some(Box::new(f)));
     }
 
     pub(crate) fn before_unregister(f: impl FnOnce() + 'static) {

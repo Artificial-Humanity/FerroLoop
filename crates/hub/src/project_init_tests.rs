@@ -4039,8 +4039,8 @@ fn deleting_a_nested_project_uses_assigned_slugs_even_when_leaf_labels_match() {
 }
 
 #[test]
-fn deletion_refuses_ambiguous_legacy_aliases_and_keeps_unique_aliases_working() {
-    use fl_core::agent::{AgentRole, RegistryEvent, RegistryEventKind};
+fn deletion_requires_exact_membership_for_effects_and_counts_unique_legacy_aliases() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs, RegistryEvent, RegistryEventKind};
 
     let hub = Hub::new();
     for (slug, name) in [
@@ -4091,6 +4091,30 @@ fn deletion_refuses_ambiguous_legacy_aliases_and_keeps_unique_aliases_working() 
         );
         assert!(hub.workspace().get_area(slug).unwrap().is_some());
     }
+    let resp = hub.delete(OWNER, "journal", None);
+    assert_eq!(resp.status, 409, "{}", text_of(&resp));
+    assert_eq!(body_of(&resp)["active_agents"], json!(["Bo"]));
+    for body in [&reassignment, &decommission] {
+        let resp = hub.delete(OWNER, "journal", Some(body));
+        assert_eq!(resp.status, 409, "{}", text_of(&resp));
+        assert!(error_of(&resp).contains("Reassign it to an exact area slug"));
+        let bo = hub.workspace().agent_by_name("bo").unwrap().unwrap();
+        assert_eq!(bo.project, " TEAM Journal ");
+        assert_eq!(bo.status, fl_core::agent::AgentStatus::Active);
+    }
+    hub.workspace()
+        .register_agent(RegisterAgentArgs {
+            display_name: "Bo".into(),
+            email: None,
+            project: "journal".into(),
+            role: AgentRole::Assistant,
+            extra_areas: vec![],
+            create_area: false,
+            replace: true,
+            at: fl_core::At::from_unix_millis(10),
+            by: "tester".into(),
+        })
+        .unwrap();
     let resp = hub.delete(OWNER, "journal", Some(&reassignment));
     assert_eq!(resp.status, 200, "{}", text_of(&resp));
     assert_eq!(body_of(&resp)["reassigned_agents"], 1);
@@ -4103,6 +4127,81 @@ fn deletion_refuses_ambiguous_legacy_aliases_and_keeps_unique_aliases_working() 
         store.agent_by_name("bo").unwrap().unwrap().project,
         "elsewhere"
     );
+}
+
+#[test]
+fn exact_project_bindings_without_area_rows_win_over_nested_display_names() {
+    use fl_core::agent::{AgentRole, AgentStatus, RegistryEvent, RegistryEventKind};
+
+    for (source, deletion) in [
+        ("config", None),
+        ("store", Some(json!({ "decommission_agents": true }))),
+        ("catalog", Some(json!({ "reassign_to": "beta" }))),
+    ] {
+        let hub = Hub::new();
+        let resp = hub.post(OWNER, &json!({ "kind": "virtual", "name": "Beta" }));
+        assert_eq!(resp.status, 201, "{}", text_of(&resp));
+        let resp = hub.post(
+            OWNER,
+            &json!({
+                "name": "Notes", "slug": "beta-notes", "parent": "beta",
+                "path": hub.work("beta-notes"), "raise_format": true,
+            }),
+        );
+        assert_eq!(resp.status, 201, "{}", text_of(&resp));
+        match source {
+            "config" => {
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(hub.config())
+                    .unwrap();
+                writeln!(
+                    file,
+                    "\n[[project]]\nname = \"notes\"\nroot = {:?}",
+                    hub.work("notes")
+                )
+                .unwrap();
+            }
+            "store" => {
+                fs::File::create(hub.data_file("notes.fls")).unwrap();
+            }
+            "catalog" => {
+                hub.workspace()
+                    .add_project(hub.work("notes").to_str().unwrap())
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        hub.agent("Ada", "beta", AgentRole::Assistant);
+        {
+            let store = hub.workspace();
+            assert!(store.get_area("notes").unwrap().is_none(), "{source}");
+            let mut ada = store.agent_by_name("ada").unwrap().unwrap();
+            ada.project = "notes".into();
+            store
+                .import_registry_events(&[RegistryEvent {
+                    event_id: fl_core::ids::seq_iri(1),
+                    at: fl_core::At::from_unix_millis(6),
+                    by: "legacy-fixture".into(),
+                    kind: RegistryEventKind::AgentUpsert(ada),
+                }])
+                .unwrap();
+        }
+        assert_eq!(hub.entry("notes")["active_agent_count"], 1, "{source}");
+        assert_eq!(hub.entry("beta-notes")["active_agent_count"], 0, "{source}");
+
+        let resp = hub.delete(OWNER, "beta-notes", deletion.as_ref());
+        assert_eq!(resp.status, 200, "{source}: {}", text_of(&resp));
+        assert_eq!(body_of(&resp)["reassigned_agents"], 0, "{source}");
+        assert_eq!(body_of(&resp)["decommissioned_agents"], 0, "{source}");
+        let store = hub.workspace();
+        let ada = store.agent_by_name("ada").unwrap().unwrap();
+        assert_eq!(ada.project, "notes", "{source}");
+        assert_eq!(ada.status, AgentStatus::Active, "{source}");
+        assert!(store.get_area("beta-notes").unwrap().is_none(), "{source}");
+        assert!(store.get_area("notes").unwrap().is_none(), "{source}");
+    }
 }
 
 #[test]

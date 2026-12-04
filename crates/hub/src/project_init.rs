@@ -1693,6 +1693,7 @@ where
         workspace_store,
         &edit,
         planned_config(&resolved)?,
+        &[],
         |doc| {
             check_virtual_projects(
                 placement.missing.iter().map(|area| area.area_key.as_str()),
@@ -1820,19 +1821,27 @@ where
         ancestors: &placement.missing,
         owner_raise_format: policy.owner_raise_format,
     };
-    crate::project_config_edit::apply(&paths.workspace_store, &config, ws, &edit, None, |doc| {
-        check_virtual_projects(
-            std::iter::once(area.area_key.as_str()).chain(
-                placement
-                    .missing
-                    .iter()
-                    .map(|parent| parent.area_key.as_str()),
-            ),
-            paths,
-            ws,
-            doc,
-        )
-    })??;
+    crate::project_config_edit::apply(
+        &paths.workspace_store,
+        &config,
+        ws,
+        &edit,
+        None,
+        &[],
+        |doc| {
+            check_virtual_projects(
+                std::iter::once(area.area_key.as_str()).chain(
+                    placement
+                        .missing
+                        .iter()
+                        .map(|parent| parent.area_key.as_str()),
+                ),
+                paths,
+                ws,
+                doc,
+            )
+        },
+    )??;
     Ok(virtual_outcome(area, before.is_none()))
 }
 

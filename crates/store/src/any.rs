@@ -1214,12 +1214,12 @@ impl AnyStore {
         &self,
         edit: &ProjectAreaEdit<'_>,
     ) -> Result<(), DirectorEditError> {
-        self.run_project_area_edit(edit, false, None)
+        self.run_project_area_edit(edit, false, None, &[])
     }
 
     /// Validate and commit project registry events, format changes, and authority audits together.
     pub fn edit_project_areas(&self, edit: &ProjectAreaEdit<'_>) -> Result<(), DirectorEditError> {
-        self.run_project_area_edit(edit, true, None)
+        self.run_project_area_edit(edit, true, None, &[])
     }
 
     /// Prepare a fenced operation for a config-bearing project edit.
@@ -1238,7 +1238,18 @@ impl AnyStore {
         edit: &ProjectAreaEdit<'_>,
         operation: &ProjectAreaOperation,
     ) -> Result<(), DirectorEditError> {
-        self.run_project_area_edit(edit, true, Some(operation))
+        self.run_project_area_edit(edit, true, Some(operation), &[])
+    }
+
+    /// Commit a project edit with the caller's exact bindings outside the area registry.
+    /// These take precedence over legacy display names in the final membership check.
+    pub fn edit_project_areas_with_bindings(
+        &self,
+        edit: &ProjectAreaEdit<'_>,
+        operation: Option<&ProjectAreaOperation>,
+        project_slugs: &[String],
+    ) -> Result<(), DirectorEditError> {
+        self.run_project_area_edit(edit, true, operation, project_slugs)
     }
 
     /// Return a previously committed outcome or durably cancel a write that may
@@ -1259,10 +1270,11 @@ impl AnyStore {
         edit: &ProjectAreaEdit<'_>,
         apply: bool,
         operation: Option<&ProjectAreaOperation>,
+        project_slugs: &[String],
     ) -> Result<(), DirectorEditError> {
         match &self.backend {
-            Backend::Ferro(s) => s.edit_project_areas(edit, apply, operation),
-            Backend::Redb(s) => s.edit_project_areas(edit, apply, operation),
+            Backend::Ferro(s) => s.edit_project_areas(edit, apply, operation, project_slugs),
+            Backend::Redb(s) => s.edit_project_areas(edit, apply, operation, project_slugs),
         }
     }
 

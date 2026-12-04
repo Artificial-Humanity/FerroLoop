@@ -411,6 +411,7 @@ impl FerroStore {
         edit: &ProjectAreaEdit<'_>,
         apply: bool,
         operation: Option<&ProjectAreaOperation>,
+        project_slugs: &[String],
     ) -> Result<(), DirectorEditError> {
         self.with_write(|txn| {
             if let Some(operation) = operation
@@ -428,6 +429,7 @@ impl FerroStore {
                 },
                 || doc::schema_version(txn),
                 apply.then_some(|| doc::scan_json(txn, AGENTS)),
+                project_slugs,
             ) {
                 Ok(plan) => plan,
                 Err(DirectorEditError::Store(error)) => return Err(error),

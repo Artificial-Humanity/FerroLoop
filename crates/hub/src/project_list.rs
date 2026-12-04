@@ -74,6 +74,19 @@ pub(crate) fn held_slug(root: &str) -> Option<String> {
         .or_else(|| slug_from_display(base).ok())
 }
 
+pub(crate) fn known_project_slugs(
+    entries: &[ConfigEntry],
+    stores: &[StoreHint],
+    held: &[Project],
+) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|entry| entry.slug().filter(|slug| validate_slug(slug).is_ok()))
+        .chain(stores.iter().map(|(slug, _)| slug.clone()))
+        .chain(held.iter().filter_map(|project| held_slug(&project.root)))
+        .collect()
+}
+
 /// Whether the list shows `slug` as a project and not as a virtual group: a `[[project]]` block
 /// names it, a per-project store file is known for it (`stores`, the default project among
 /// them), or the workspace store holds a project row of that name (`held`). This is the one
@@ -225,7 +238,8 @@ fn list_projects_from_entries_with_projection<R: AgentRegistry + ?Sized>(
         .collect();
     let hierarchy = AreaHierarchy::new(&areas, projection);
     let agents = registry.list_agents(None, false).map_err(st)?;
-    let assignments = ProjectAssignments::new(areas.values());
+    let project_slugs = known_project_slugs(entries, stores, held);
+    let assignments = ProjectAssignments::new(areas.values()).with_project_slugs(&project_slugs);
     let count = |slug: &str| {
         let project = assignments.for_project(slug);
         agents

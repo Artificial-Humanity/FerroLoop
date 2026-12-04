@@ -646,6 +646,7 @@ impl RedbStore {
         edit: &ProjectAreaEdit<'_>,
         apply: bool,
         operation: Option<&ProjectAreaOperation>,
+        project_slugs: &[String],
     ) -> Result<(), DirectorEditError> {
         let tx = self.db.begin_write().map_err(backend)?;
         if let Some(operation) = operation
@@ -658,6 +659,7 @@ impl RedbStore {
             || director_setting_from_entry(self.authority_state_in(&tx, DIRECTOR_SETTING_SLUG)?),
             || Self::format_version_in(&tx),
             apply.then_some(|| Self::list_project_agents_in(&tx)),
+            project_slugs,
         )?;
         if !apply {
             return Ok(());
