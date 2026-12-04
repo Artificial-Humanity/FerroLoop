@@ -30,7 +30,7 @@ use crate::director::{
 use crate::manifest::{Manifest, ManifestError};
 use crate::{FerroStore, ImportReport, RedbStore, backend};
 use fl_core::agent::AgentRegistrationPolicy;
-use fl_core::store::WireReceiptSnapshotRow;
+use fl_core::store::WireReceiptSnapshot;
 use fl_core::{
     AgentId, AgentRecord, AgentRegistry, AreaRecord, At, Attempt, Bindings, CachedSegment, Catalog,
     Decision, DeliveryReceipt, DeliveryStatus, Escalations, Finding, FindingId, Flushed,
@@ -1453,7 +1453,7 @@ delegate! {
         fn update_wire_receipt(&self, message_id: &MessageId, recipient: &str, status: DeliveryStatus, increment_attempts: bool, at: At) -> Result<Option<DeliveryReceipt>, StoreError>;
         fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError>;
         fn wire_receipts_after(&self, after_seq: u64) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError>;
-        fn wire_receipt_snapshot_after(&self, after_seq: u64) -> Result<Vec<WireReceiptSnapshotRow>, StoreError>;
+        fn wire_receipt_snapshot_after(&self, after_seq: u64) -> Result<WireReceiptSnapshot, StoreError>;
         fn import_wire_batch(&self, messages: &[WireMessage], receipts: &[DeliveryReceipt]) -> Result<WireImportReport, StoreError>;
         fn prune_wire(&self, before: At) -> Result<usize, StoreError>;
         fn send_wire_awaiting_daemon(&self, args: SendWireArgs) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;

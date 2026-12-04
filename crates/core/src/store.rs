@@ -1118,12 +1118,43 @@ pub trait StateStore {
     fn set_sync_cursor(&self, cursor: StateSyncCursor) -> Result<(), StoreError>;
 }
 
-/// A retained receipt event and the address classification of its attached message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WireReceiptSnapshotRow {
-    pub sequence: u64,
-    pub receipt: DeliveryReceipt,
-    pub is_tree: bool,
+/// Retained receipt events in sequence order and the tree messages whose
+/// repeated receipt keys have different values within those events.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WireReceiptSnapshot {
+    pub rows: Vec<(u64, DeliveryReceipt)>,
+    pub tree_messages: BTreeSet<MessageId>,
+}
+
+impl WireReceiptSnapshot {
+    /// Classify only messages that could need historical receipt projection,
+    /// at most once per message. The caller supplies the same read view as
+    /// the one used to collect the retained rows.
+    pub fn capture(
+        rows: Vec<(u64, DeliveryReceipt)>,
+        mut is_tree: impl FnMut(&MessageId) -> Result<bool, StoreError>,
+    ) -> Result<Self, StoreError> {
+        let mut last_by_key = BTreeMap::new();
+        let mut candidates = BTreeSet::new();
+        for (_, receipt) in rows.iter().rev() {
+            let last = last_by_key
+                .entry((&receipt.message_id, &receipt.recipient_id))
+                .or_insert(receipt);
+            if receipt != *last {
+                candidates.insert(&receipt.message_id);
+            }
+        }
+        let mut tree_messages = BTreeSet::new();
+        for id in candidates {
+            if is_tree(id)? {
+                tree_messages.insert(id.clone());
+            }
+        }
+        Ok(Self {
+            rows,
+            tree_messages,
+        })
+    }
 }
 
 /// Durable agent-to-agent and human-to-agent messaging store (FerroWire spec §1.4).
@@ -1185,36 +1216,19 @@ pub trait MessageStore {
         after_seq: u64,
     ) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError>;
 
-    /// Export the retained suffix in sequence order with each attached message's
-    /// address classification. Concurrent stores must override the compatibility
-    /// implementation to read the receipt and message from a single snapshot.
+    /// Export the retained suffix and identify tree messages that need
+    /// historical receipt projection. Concurrent stores must override the
+    /// compatibility implementation to use a single read view.
     fn wire_receipt_snapshot_after(
         &self,
         after_seq: u64,
-    ) -> Result<Vec<WireReceiptSnapshotRow>, StoreError> {
-        use std::collections::btree_map::Entry;
-
-        let mut tree_by_message = BTreeMap::new();
-        self.wire_receipts_after(after_seq)?
-            .into_iter()
-            .map(|(sequence, receipt)| {
-                let is_tree = match tree_by_message.entry(receipt.message_id.clone()) {
-                    Entry::Occupied(entry) => *entry.get(),
-                    Entry::Vacant(entry) => {
-                        let message =
-                            self.get_wire_message(&receipt.message_id)?.ok_or_else(|| {
-                                StoreError::MessageNotFound(receipt.message_id.clone())
-                            })?;
-                        *entry.insert(message.to.is_tree())
-                    }
-                };
-                Ok(WireReceiptSnapshotRow {
-                    sequence,
-                    receipt,
-                    is_tree,
-                })
-            })
-            .collect()
+    ) -> Result<WireReceiptSnapshot, StoreError> {
+        WireReceiptSnapshot::capture(self.wire_receipts_after(after_seq)?, |id| {
+            let message = self
+                .get_wire_message(id)?
+                .ok_or_else(|| StoreError::MessageNotFound(id.clone()))?;
+            Ok(message.to.is_tree())
+        })
     }
 
     /// Import messages and receipts from a remote peer or `fl/state` branch, enforcing

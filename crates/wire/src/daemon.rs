@@ -32,7 +32,7 @@ use fl_core::ferrowire::{
 };
 use fl_core::ids::MessageId;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
-use fl_core::store::{AgentRegistry, MessageStore, StateStore, StoreError, WireReceiptSnapshotRow};
+use fl_core::store::{AgentRegistry, MessageStore, StateStore, StoreError, WireReceiptSnapshot};
 use fl_store::AnyStore;
 use fl_store::registry_authority::{RegistryAuthorityGuard, RegistryAuthorityIdentity};
 use serde::{Deserialize, Serialize};
@@ -4476,26 +4476,28 @@ where
         }
     }
 
-    fn project_historical_tree_receipts(rows: &mut [WireReceiptSnapshotRow]) {
+    fn project_historical_tree_receipts(snapshot: &mut WireReceiptSnapshot) {
         // The sender's receipt cursor counts slots, even when several slots
         // describe the same key. Use only the final receipt in this snapshot
         // so a chunk boundary cannot expose an already resolved delivery.
         let replacements = {
             let mut last_by_key = BTreeMap::new();
             let mut replacements = Vec::new();
-            for (index, row) in rows.iter().enumerate().rev().filter(|(_, row)| row.is_tree) {
-                let receipt = &row.receipt;
+            for (index, (_, receipt)) in snapshot.rows.iter().enumerate().rev() {
+                if !snapshot.tree_messages.contains(&receipt.message_id) {
+                    continue;
+                }
                 let last = *last_by_key
                     .entry((&receipt.message_id, &receipt.recipient_id))
                     .or_insert(index);
-                if last != index && receipt != &rows[last].receipt {
+                if last != index && receipt != &snapshot.rows[last].1 {
                     replacements.push((index, last));
                 }
             }
             replacements
         };
         for (index, last) in replacements {
-            rows[index].receipt = rows[last].receipt.clone();
+            snapshot.rows[index].1 = snapshot.rows[last].1.clone();
         }
     }
 
@@ -4529,8 +4531,9 @@ where
         drop(order);
         Self::project_historical_tree_receipts(&mut receipt_snapshot);
         let receipts = receipt_snapshot
+            .rows
             .into_iter()
-            .map(|row| row.receipt)
+            .map(|(_, receipt)| receipt)
             .collect();
         Ok((
             peer_id,
@@ -6051,10 +6054,7 @@ mod tests {
             lock(&self.calls).push("receipts_after");
             self.inner.wire_receipts_after(seq)
         }
-        fn wire_receipt_snapshot_after(
-            &self,
-            seq: u64,
-        ) -> Result<Vec<WireReceiptSnapshotRow>, StoreError> {
+        fn wire_receipt_snapshot_after(&self, seq: u64) -> Result<WireReceiptSnapshot, StoreError> {
             lock(&self.calls).push("receipt_snapshot_after");
             if self.fail_receipt_snapshot.load(Ordering::SeqCst) {
                 return Err(StoreError::Backend(SECRET_FAULT.into()));

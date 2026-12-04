@@ -10,7 +10,7 @@ use fl_core::ferrowire::{
 };
 use fl_core::ids::Kind;
 use fl_core::iri::Iri;
-use fl_core::store::{AgentRegistry, MessageStore, WireReceiptSnapshotRow};
+use fl_core::store::{AgentRegistry, MessageStore, WireReceiptSnapshot};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::thread;
@@ -286,8 +286,8 @@ impl Served {
     }
 }
 
-fn check_wire_receipt_snapshot(store: &impl MessageStore) {
-    let args = |at| SendWireArgs {
+fn receipt_snapshot_args(at: u64) -> SendWireArgs {
+    SendWireArgs {
         id: Some(fl_core::ids::MessageId(fl_core::ids::seq_iri(100 + at))),
         sender_id: None,
         sender_name: "jarvis".into(),
@@ -302,10 +302,15 @@ fn check_wire_receipt_snapshot(store: &impl MessageStore) {
         thread_id: None,
         deadline_at: None,
         at: At::from_unix_millis(at),
-    };
-    let (legacy, legacy_receipts) = store.send_wire(args(1)).unwrap();
+    }
+}
+
+fn check_wire_receipt_snapshot(store: &impl MessageStore) {
+    let (legacy, legacy_receipts) = store.send_wire(receipt_snapshot_args(1)).unwrap();
     let legacy_pending = legacy_receipts.into_iter().next().unwrap();
-    let (mut tree, tree_receipts) = fl_core::MemStore::default().send_wire(args(2)).unwrap();
+    let (mut tree, tree_receipts) = fl_core::MemStore::default()
+        .send_wire(receipt_snapshot_args(2))
+        .unwrap();
     tree.to = WireAddress::parse("@tree:ops/tester").unwrap();
     let tree_pending = tree_receipts.into_iter().next().unwrap();
     let mut tree_acked = tree_pending.clone();
@@ -328,33 +333,39 @@ fn check_wire_receipt_snapshot(store: &impl MessageStore) {
         .unwrap()
         .unwrap();
 
+    let tree_id = tree_pending.message_id.clone();
     let expected = [
-        (1, legacy_pending, false),
-        (2, tree_pending, true),
-        (3, tree_acked, true),
-        (4, legacy_delivered, false),
-    ]
-    .map(|(sequence, receipt, is_tree)| WireReceiptSnapshotRow {
-        sequence,
-        receipt,
-        is_tree,
-    });
-    assert_eq!(store.wire_receipt_snapshot_after(0).unwrap(), expected);
-    assert_eq!(store.wire_receipt_snapshot_after(2).unwrap(), expected[2..]);
+        (1, legacy_pending),
+        (2, tree_pending),
+        (3, tree_acked),
+        (4, legacy_delivered),
+    ];
     assert_eq!(
-        store.wire_receipts_after(0).unwrap(),
-        expected.clone().map(|row| (row.sequence, row.receipt))
+        store.wire_receipt_snapshot_after(0).unwrap(),
+        WireReceiptSnapshot {
+            rows: expected.to_vec(),
+            tree_messages: [tree_id].into(),
+        },
     );
+    assert_eq!(
+        store.wire_receipt_snapshot_after(2).unwrap(),
+        WireReceiptSnapshot {
+            rows: expected[2..].to_vec(),
+            tree_messages: Default::default(),
+        },
+    );
+    assert_eq!(store.wire_receipts_after(0).unwrap(), expected);
     assert_eq!(store.prune_wire(At::from_unix_millis(4)).unwrap(), 1);
     assert_eq!(
         store.wire_receipt_snapshot_after(0).unwrap(),
-        [expected[0].clone(), expected[3].clone()]
+        WireReceiptSnapshot {
+            rows: vec![expected[0].clone(), expected[3].clone()],
+            tree_messages: Default::default(),
+        },
     );
-    assert!(
-        store
-            .wire_receipt_snapshot_after(u64::MAX)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.wire_receipt_snapshot_after(u64::MAX).unwrap(),
+        WireReceiptSnapshot::default(),
     );
 }
 
@@ -370,6 +381,106 @@ fn wire_receipt_snapshot_preserves_classification_and_sequences_across_stores() 
     let remote = crate::AnyStore::from(served.client);
     assert!(remote.is_remote());
     check_wire_receipt_snapshot(&remote);
+}
+
+#[test]
+fn receipt_snapshot_classifies_each_message_with_changed_exact_keys_once() {
+    let source = fl_core::MemStore::default();
+    let pending = |at| {
+        let (_, mut receipts) = source.send_wire(receipt_snapshot_args(at)).unwrap();
+        receipts.pop().unwrap()
+    };
+    let changed = pending(1);
+    let mut other_recipient = changed.clone();
+    other_recipient.recipient_id = fl_core::ids::seq_iri(201);
+    let mut acked = changed.clone();
+    acked.status = DeliveryStatus::Acked;
+    let mut other_acked = acked.clone();
+    other_acked.recipient_id = other_recipient.recipient_id.clone();
+    let identical = pending(2);
+    let distinct = pending(3);
+    let mut distinct_acked = distinct.clone();
+    distinct_acked.recipient_id = fl_core::ids::seq_iri(202);
+    distinct_acked.status = DeliveryStatus::Acked;
+    let singleton = pending(4);
+    let rows = [
+        changed.clone(),
+        identical.clone(),
+        distinct,
+        other_recipient,
+        other_acked,
+        identical,
+        distinct_acked,
+        acked,
+        singleton,
+    ]
+    .into_iter()
+    .zip(1_u64..)
+    .map(|(receipt, sequence)| (sequence, receipt))
+    .collect::<Vec<_>>();
+
+    let mut classified = Vec::new();
+    let snapshot = WireReceiptSnapshot::capture(rows.clone(), |id| {
+        classified.push(id.clone());
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(
+        classified.as_slice(),
+        std::slice::from_ref(&changed.message_id)
+    );
+    assert_eq!(snapshot.rows, rows);
+    assert_eq!(snapshot.tree_messages, [changed.message_id].into());
+}
+
+#[test]
+fn redb_receipt_snapshot_decodes_only_bodies_needed_for_projection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::RedbStore::open(&tmp.path().join("snapshot.redb")).unwrap();
+    let (legacy, _) = store.send_wire(receipt_snapshot_args(1)).unwrap();
+    let (mut tree, mut receipts) = fl_core::MemStore::default()
+        .send_wire(receipt_snapshot_args(2))
+        .unwrap();
+    tree.to = WireAddress::parse("@tree:ops/tester").unwrap();
+    let pending = receipts.pop().unwrap();
+    let mut acked = pending.clone();
+    acked.status = DeliveryStatus::Acked;
+    acked.acked_at = Some(acked.updated_at.clone());
+    assert!(
+        store
+            .import_wire_batch(std::slice::from_ref(&tree), &[pending, acked])
+            .unwrap()
+            .is_clean()
+    );
+    let raw = store.wire_receipts_after(0).unwrap();
+    assert_eq!(raw.len(), 3);
+    assert!(store.wire_receipt_snapshot_after(0).is_ok());
+
+    let corrupt_body = |message: &WireMessage| {
+        let tx = store.db.begin_write().unwrap();
+        {
+            let mut messages = tx.open_table(crate::ferrowire::WIRE_MESSAGES).unwrap();
+            messages.insert(message.id.as_str(), "bad JSON").unwrap();
+        }
+        tx.commit().unwrap();
+    };
+    corrupt_body(&legacy);
+    assert_eq!(store.wire_receipts_after(0).unwrap(), raw);
+    assert!(
+        store.wire_receipt_snapshot_after(0).is_ok(),
+        "a singleton corrupt body must not obstruct valid repeated receipts"
+    );
+
+    corrupt_body(&tree);
+    assert_eq!(store.wire_receipts_after(0).unwrap(), raw);
+    assert!(
+        store.wire_receipt_snapshot_after(0).is_err(),
+        "failed classification of a changed repeated receipt must stop catch-up"
+    );
+    assert!(
+        store.wire_receipt_snapshot_after(2).is_ok(),
+        "a cursor that leaves only the final receipt needs no body classification"
+    );
 }
 
 #[test]

@@ -29,7 +29,7 @@ use crate::state::{
 };
 use crate::store::{
     AgentRegistry, Catalog, Handles, Ledger, MessageStore, RegistryImportDeferrals,
-    RegistryImportReport, StateStore, StoreError, Tracker, WireReceiptSnapshotRow, WorkflowStore,
+    RegistryImportReport, StateStore, StoreError, Tracker, WireReceiptSnapshot, WorkflowStore,
     check_state_revision_key, check_state_revision_relocation_source,
 };
 use crate::workflow::{WorkflowDef, WorkflowRun, validate_workflow_def};
@@ -199,6 +199,17 @@ impl Inner {
             self.wire_replies.insert((corr.clone(), msg.id.clone()));
         }
         self.wire_messages.insert(msg.id.clone(), msg);
+    }
+
+    fn wire_receipt_rows(&self, after_seq: u64) -> Vec<(u64, DeliveryReceipt)> {
+        self.wire_rcpt_log
+            .range((
+                std::ops::Bound::Excluded(after_seq),
+                std::ops::Bound::Unbounded,
+            ))
+            .filter(|(_, receipt)| self.wire_messages.contains_key(&receipt.message_id))
+            .map(|(&sequence, receipt)| (sequence, receipt.clone()))
+            .collect()
     }
 
     fn append_wire_receipt(&mut self, rcpt: DeliveryReceipt) {
@@ -2355,32 +2366,21 @@ impl MessageStore for MemStore {
         &self,
         after_seq: u64,
     ) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError> {
-        Ok(self
-            .wire_receipt_snapshot_after(after_seq)?
-            .into_iter()
-            .map(|row| (row.sequence, row.receipt))
-            .collect())
+        Ok(self.inner.borrow().wire_receipt_rows(after_seq))
     }
 
     fn wire_receipt_snapshot_after(
         &self,
         after_seq: u64,
-    ) -> Result<Vec<WireReceiptSnapshotRow>, StoreError> {
+    ) -> Result<WireReceiptSnapshot, StoreError> {
         let s = self.inner.borrow();
-        Ok(s.wire_rcpt_log
-            .range((
-                std::ops::Bound::Excluded(after_seq),
-                std::ops::Bound::Unbounded,
-            ))
-            .filter_map(|(&sequence, receipt)| {
-                let message = s.wire_messages.get(&receipt.message_id)?;
-                Some(WireReceiptSnapshotRow {
-                    sequence,
-                    receipt: receipt.clone(),
-                    is_tree: message.to.is_tree(),
-                })
-            })
-            .collect())
+        WireReceiptSnapshot::capture(s.wire_receipt_rows(after_seq), |id| {
+            let message = s
+                .wire_messages
+                .get(id)
+                .ok_or_else(|| StoreError::MessageNotFound(id.clone()))?;
+            Ok(message.to.is_tree())
+        })
     }
 
     fn import_wire_batch(
