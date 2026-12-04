@@ -1180,10 +1180,10 @@ pub trait MessageStore {
     /// Import messages and receipts from a remote peer or `fl/state` branch, enforcing
     /// byte-for-byte immutability on `WireMessage` and monotonic convergence on `DeliveryReceipt`.
     ///
-    /// Every item is judged alone. A message that fails validation, differs from the copy already
+    /// A message that fails validation, differs from the copy already
     /// stored under its id, or collides with another kind of id is skipped and listed in the
-    /// returned [`WireImportReport`]; so is a receipt for a message this store does not hold. The
-    /// other items are still imported. A skipped item is never stored. `Err` is for a store
+    /// returned [`WireImportReport`]; so is a receipt for an unknown message or one accompanying
+    /// a rejected copy of a tree message. The other items are still imported. `Err` is for a store
     /// failure only. What an `Err` leaves behind depends on the store: the redb and FerroStore
     /// stores import the whole batch in one transaction, so nothing from the batch is kept;
     /// `MemStore` writes item by item, so an `Err` partway through can leave the earlier

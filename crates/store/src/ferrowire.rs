@@ -4,9 +4,9 @@ use fl_core::agent::{AgentRecord, AgentStatus, AreaRecord};
 use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, MessageKind, SendWireArgs, ThreadId, WireFilter,
-    WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage, check_group_address,
-    check_local_wire_address, resolve_recipients, validate_sender_name, validate_subject,
-    validate_wire_body,
+    WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage,
+    check_group_address, check_local_wire_address, resolve_recipients, validate_sender_name,
+    validate_subject, validate_wire_body,
 };
 use fl_core::ids::{Kind, MessageId};
 use fl_core::iri::Iri;
@@ -1009,7 +1009,7 @@ impl MessageStore for RedbStore {
         if messages.is_empty() && receipts.is_empty() {
             return Ok(WireImportReport::default());
         }
-        let mut report = WireImportReport::default();
+        let mut batch = WireImportBatch::default();
         let tx = self.db.begin_write().map_err(backend)?;
         raise_format(&tx, FORMAT_WITH_WIRE)?;
         let all_agents = self.all_agents_in_wtx(&tx)?;
@@ -1018,12 +1018,7 @@ impl MessageStore for RedbStore {
         for msg in messages {
             // Each message stands or falls alone: a skip writes nothing for it.
             if let Err(e) = msg.validate() {
-                report.reject(
-                    &msg.id,
-                    false,
-                    WireImportRejectReason::InvalidMessage,
-                    e.to_string(),
-                );
+                batch.reject_message(msg, WireImportRejectReason::InvalidMessage, e.to_string());
                 continue;
             }
             let existing: Option<WireMessage> = {
@@ -1035,9 +1030,8 @@ impl MessageStore for RedbStore {
             };
             if let Some(ex) = existing {
                 if &ex != msg {
-                    report.reject(
-                        &msg.id,
-                        false,
+                    batch.reject_message(
+                        msg,
                         WireImportRejectReason::TamperedMessage,
                         "imported wire message differs from stored copy",
                     );
@@ -1047,18 +1041,13 @@ impl MessageStore for RedbStore {
             match self.index_message_id_in(&tx, msg.id.iri()) {
                 Ok(()) => {}
                 Err(e @ StoreError::WrongKind { .. }) => {
-                    report.reject(
-                        &msg.id,
-                        false,
-                        WireImportRejectReason::IdCollision,
-                        e.to_string(),
-                    );
+                    batch.reject_message(msg, WireImportRejectReason::IdCollision, e.to_string());
                     continue;
                 }
                 Err(e) => return Err(e),
             }
             self.append_wire_message_in(&tx, msg)?;
-            report.imported_messages += 1;
+            batch.record_new_message(msg);
 
             let resolved = resolve_recipients(
                 &msg.to,
@@ -1099,64 +1088,32 @@ impl MessageStore for RedbStore {
         }
 
         for rcpt in receipts {
-            let msg_exists = tx
-                .open_table(WIRE_MESSAGES)
-                .map_err(backend)?
-                .get(rcpt.message_id.as_str())
-                .map_err(backend)?
-                .is_some();
-            if !msg_exists {
-                report.reject(
-                    &rcpt.message_id,
-                    true,
-                    WireImportRejectReason::UnknownMessage,
-                    "no such wire message",
-                );
+            if !batch.accepts_receipt(rcpt, || {
+                let table = tx.open_table(WIRE_MESSAGES).map_err(backend)?;
+                table
+                    .get(rcpt.message_id.as_str())
+                    .map_err(backend)?
+                    .map(|row| serde_json::from_str(row.value()).map_err(decode))
+                    .transpose()
+            })? {
                 continue;
             }
-            let existing: Option<DeliveryReceipt> = {
-                let inbox = tx.open_table(WIRE_INBOX).map_err(backend)?;
-                match inbox
-                    .get((rcpt.recipient_id.as_str(), rcpt.message_id.as_str()))
-                    .map_err(backend)?
-                {
-                    Some(g) => Some(serde_json::from_str(g.value()).map_err(decode)?),
-                    None => None,
-                }
-            };
-            match existing {
-                Some(ex) => {
-                    let merged = ex.merge(rcpt);
-                    if merged != ex {
-                        let json = serde_json::to_string(&merged).map_err(backend)?;
-                        tx.open_table(WIRE_INBOX)
-                            .map_err(backend)?
-                            .insert(
-                                (rcpt.recipient_id.as_str(), rcpt.message_id.as_str()),
-                                json.as_str(),
-                            )
-                            .map_err(backend)?;
-                        self.append_wire_receipt_in(&tx, &merged)?;
-                        report.imported_receipts += 1;
-                    }
-                }
-                None => {
-                    let json = serde_json::to_string(rcpt).map_err(backend)?;
-                    tx.open_table(WIRE_INBOX)
-                        .map_err(backend)?
-                        .insert(
-                            (rcpt.recipient_id.as_str(), rcpt.message_id.as_str()),
-                            json.as_str(),
-                        )
-                        .map_err(backend)?;
-                    self.append_wire_receipt_in(&tx, rcpt)?;
-                    report.imported_receipts += 1;
-                }
+            let mut inbox = tx.open_table(WIRE_INBOX).map_err(backend)?;
+            let key = (rcpt.recipient_id.as_str(), rcpt.message_id.as_str());
+            let previous = inbox
+                .get(key)
+                .map_err(backend)?
+                .map(|row| serde_json::from_str(row.value()).map_err(decode))
+                .transpose()?;
+            if let Some(merged) = batch.merge_receipt(previous, rcpt) {
+                let json = serde_json::to_string(&merged).map_err(backend)?;
+                inbox.insert(key, json.as_str()).map_err(backend)?;
+                self.append_wire_receipt_in(&tx, &merged)?;
             }
         }
 
         tx.commit().map_err(backend)?;
-        Ok(report)
+        Ok(batch.finish())
     }
 
     fn prune_wire(&self, before: At) -> Result<usize, StoreError> {

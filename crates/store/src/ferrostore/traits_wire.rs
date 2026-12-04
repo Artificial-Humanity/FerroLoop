@@ -11,9 +11,9 @@ use fl_core::agent::{AgentRecord, AgentStatus, AreaRecord};
 use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, MessageKind, SendWireArgs, ThreadId, WireFilter,
-    WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage, check_group_address,
-    check_local_wire_address, resolve_recipients, validate_sender_name, validate_subject,
-    validate_wire_body,
+    WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage,
+    check_group_address, check_local_wire_address, resolve_recipients, validate_sender_name,
+    validate_subject, validate_wire_body,
 };
 use fl_core::ids::{Kind, MessageId};
 use fl_core::iri::Iri;
@@ -569,16 +569,15 @@ impl MessageStore for FerroStore {
         let messages = messages.to_vec();
         let receipts = receipts.to_vec();
         self.with_write(|txn| {
-            let mut report = WireImportReport::default();
+            let mut batch = WireImportBatch::default();
             doc::raise_format(txn, FORMAT_WITH_WIRE)?;
             let all_agents = doc::scan_json::<AgentRecord>(txn, AGENTS)?;
             let areas = doc::scan_json::<AreaRecord>(txn, AREAS)?;
             for msg in &messages {
                 // Each message stands or falls alone: a skip writes nothing for it.
                 if let Err(err) = msg.validate() {
-                    report.reject(
-                        &msg.id,
-                        false,
+                    batch.reject_message(
+                        msg,
                         WireImportRejectReason::InvalidMessage,
                         err.to_string(),
                     );
@@ -588,9 +587,8 @@ impl MessageStore for FerroStore {
                     doc::get_json::<WireMessage>(txn, WIRE_MESSAGES, msg.id.as_str())?
                 {
                     if &existing != msg {
-                        report.reject(
-                            &msg.id,
-                            false,
+                        batch.reject_message(
+                            msg,
                             WireImportRejectReason::TamperedMessage,
                             "imported wire message differs from stored copy",
                         );
@@ -600,9 +598,8 @@ impl MessageStore for FerroStore {
                 match index_message_id(txn, msg.id.iri()) {
                     Ok(()) => {}
                     Err(err @ StoreError::WrongKind { .. }) => {
-                        report.reject(
-                            &msg.id,
-                            false,
+                        batch.reject_message(
+                            msg,
                             WireImportRejectReason::IdCollision,
                             err.to_string(),
                         );
@@ -611,7 +608,7 @@ impl MessageStore for FerroStore {
                     Err(err) => return Err(err),
                 }
                 append_wire_message(txn, msg)?;
-                report.imported_messages += 1;
+                batch.record_new_message(msg);
                 let resolved = resolve_recipients(
                     &msg.to,
                     msg.sender_id.as_ref(),
@@ -641,35 +638,19 @@ impl MessageStore for FerroStore {
                 }
             }
             for rcpt in &receipts {
-                if doc::get_json::<WireMessage>(txn, WIRE_MESSAGES, rcpt.message_id.as_str())?
-                    .is_none()
-                {
-                    report.reject(
-                        &rcpt.message_id,
-                        true,
-                        WireImportRejectReason::UnknownMessage,
-                        "no such wire message",
-                    );
+                if !batch.accepts_receipt(rcpt, || {
+                    doc::get_json::<WireMessage>(txn, WIRE_MESSAGES, rcpt.message_id.as_str())
+                })? {
                     continue;
                 }
                 let key = doc::pair(rcpt.recipient_id.as_str(), rcpt.message_id.as_str());
-                match doc::get_json::<DeliveryReceipt>(txn, WIRE_INBOX, &key)? {
-                    Some(existing) => {
-                        let merged = existing.merge(rcpt);
-                        if merged != existing {
-                            doc::put_json(txn, WIRE_INBOX, &key, &merged)?;
-                            append_wire_receipt(txn, &merged)?;
-                            report.imported_receipts += 1;
-                        }
-                    }
-                    None => {
-                        doc::put_json(txn, WIRE_INBOX, &key, rcpt)?;
-                        append_wire_receipt(txn, rcpt)?;
-                        report.imported_receipts += 1;
-                    }
+                let previous = doc::get_json::<DeliveryReceipt>(txn, WIRE_INBOX, &key)?;
+                if let Some(merged) = batch.merge_receipt(previous, rcpt) {
+                    doc::put_json(txn, WIRE_INBOX, &key, &merged)?;
+                    append_wire_receipt(txn, &merged)?;
                 }
             }
-            Ok(report)
+            Ok(batch.finish())
         })
     }
 
