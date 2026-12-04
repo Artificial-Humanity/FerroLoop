@@ -11,8 +11,8 @@ use fl_core::ferrowire::{
 use fl_core::ids::{Kind, MessageId};
 use fl_core::iri::Iri;
 use fl_core::state::{StateError, validate_slug};
-use fl_core::store::{MessageStore, StoreError};
-use redb::{ReadableTable, TableDefinition, TableHandle};
+use fl_core::store::{MessageStore, StoreError, WireReceiptSnapshot};
+use redb::{ReadOnlyTable, ReadableTable, TableDefinition, TableHandle};
 
 use crate::state::{AGENT_BY_NAME, AGENTS, AREAS};
 use crate::{
@@ -60,6 +60,46 @@ pub(crate) fn append_wire_receipt_in(
 }
 
 impl RedbStore {
+    fn read_wire_receipt_rows<T: Default>(
+        &self,
+        after_seq: u64,
+        finish: impl FnOnce(
+            Vec<(u64, DeliveryReceipt)>,
+            &ReadOnlyTable<&str, &str>,
+        ) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let tx = self.db.begin_read().map_err(backend)?;
+        let log = match tx.open_table(WIRE_RCPT_LOG) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(T::default()),
+            Err(err) => return Err(backend(err)),
+        };
+        let messages = match tx.open_table(WIRE_MESSAGES) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(T::default()),
+            Err(err) => return Err(backend(err)),
+        };
+        let mut rows = Vec::new();
+        for row in log
+            .range((
+                std::ops::Bound::Excluded(after_seq),
+                std::ops::Bound::Unbounded,
+            ))
+            .map_err(backend)?
+        {
+            let (sequence, value) = row.map_err(backend)?;
+            let receipt: DeliveryReceipt = serde_json::from_str(value.value()).map_err(decode)?;
+            if messages
+                .get(receipt.message_id.as_str())
+                .map_err(backend)?
+                .is_some()
+            {
+                rows.push((sequence.value(), receipt));
+            }
+        }
+        finish(rows, &messages)
+    }
+
     fn wtx_has_table(tx: &redb::WriteTransaction, name: &str) -> Result<bool, StoreError> {
         Ok(tx.list_tables().map_err(backend)?.any(|h| h.name() == name))
     }
@@ -969,36 +1009,23 @@ impl MessageStore for RedbStore {
         &self,
         after_seq: u64,
     ) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError> {
-        let tx = self.db.begin_read().map_err(backend)?;
-        let log = match tx.open_table(WIRE_RCPT_LOG) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(backend(e)),
-        };
-        let messages = match tx.open_table(WIRE_MESSAGES) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(backend(e)),
-        };
-        let mut out = Vec::new();
-        for row in log
-            .range((
-                std::ops::Bound::Excluded(after_seq),
-                std::ops::Bound::Unbounded,
-            ))
-            .map_err(backend)?
-        {
-            let (k, v) = row.map_err(backend)?;
-            let rcpt: DeliveryReceipt = serde_json::from_str(v.value()).map_err(decode)?;
-            if messages
-                .get(rcpt.message_id.as_str())
-                .map_err(backend)?
-                .is_some()
-            {
-                out.push((k.value(), rcpt));
-            }
-        }
-        Ok(out)
+        self.read_wire_receipt_rows(after_seq, |rows, _| Ok(rows))
+    }
+
+    fn wire_receipt_snapshot_after(
+        &self,
+        after_seq: u64,
+    ) -> Result<WireReceiptSnapshot, StoreError> {
+        self.read_wire_receipt_rows(after_seq, |rows, messages| {
+            WireReceiptSnapshot::capture(rows, |id| {
+                let value = messages
+                    .get(id.as_str())
+                    .map_err(backend)?
+                    .ok_or_else(|| StoreError::MessageNotFound(id.clone()))?;
+                let message: WireMessage = serde_json::from_str(value.value()).map_err(decode)?;
+                Ok(message.to.is_tree())
+            })
+        })
     }
 
     fn import_wire_batch(

@@ -10,7 +10,7 @@ use crate::{FORMAT_WITH_WIRE, decode, mint};
 use fl_core::agent::{AgentRecord, AgentStatus, AreaRecord};
 use fl_core::at::At;
 use fl_core::ferrowire::{
-    DeliveryReceipt, DeliveryStatus, MessageKind, SendWireArgs, ThreadId, WireFilter,
+    DeliveryReceipt, DeliveryStatus, MessageKind, SendWireArgs, ThreadId, WireAddress, WireFilter,
     WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage,
     check_group_address, check_local_wire_address, resolve_recipients, validate_sender_name,
     validate_subject, validate_wire_body,
@@ -18,7 +18,24 @@ use fl_core::ferrowire::{
 use fl_core::ids::{Kind, MessageId};
 use fl_core::iri::Iri;
 use fl_core::state::{StateError, validate_slug};
-use fl_core::store::{MessageStore, StoreError};
+use fl_core::store::{MessageStore, StoreError, WireReceiptSnapshot};
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
+fn read_wire_receipt_rows(
+    txn: &super::Txn,
+    after_seq: u64,
+    mut is_retained: impl FnMut(&MessageId) -> Result<bool, StoreError>,
+) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError> {
+    let mut rows = Vec::new();
+    for (sequence, receipt) in doc::scan_u64::<DeliveryReceipt>(txn, WIRE_RCPT_LOG)? {
+        if sequence > after_seq && is_retained(&receipt.message_id)? {
+            rows.push((sequence, receipt));
+        }
+    }
+    Ok(rows)
+}
 
 fn index_message_id(txn: &mut super::Txn, id: &Iri) -> Result<(), StoreError> {
     if let Some(wire) = doc::get_json::<String>(txn, IDS, id.as_str())? {
@@ -543,18 +560,37 @@ impl MessageStore for FerroStore {
         after_seq: u64,
     ) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError> {
         self.with_read(|txn| {
-            let mut out = Vec::new();
-            for (seq, rcpt) in doc::scan_u64::<DeliveryReceipt>(txn, WIRE_RCPT_LOG)? {
-                if seq <= after_seq {
-                    continue;
-                }
-                if doc::get_json::<WireMessage>(txn, WIRE_MESSAGES, rcpt.message_id.as_str())?
-                    .is_some()
-                {
-                    out.push((seq, rcpt));
-                }
-            }
-            Ok(out)
+            read_wire_receipt_rows(txn, after_seq, |id| {
+                Ok(doc::get_json::<WireMessage>(txn, WIRE_MESSAGES, id.as_str())?.is_some())
+            })
+        })
+    }
+
+    fn wire_receipt_snapshot_after(
+        &self,
+        after_seq: u64,
+    ) -> Result<WireReceiptSnapshot, StoreError> {
+        self.with_read(|txn| {
+            // This backend decodes the document to check retention. Keep its
+            // address here so a repeated key needs no second document read.
+            let mut addresses = BTreeMap::new();
+            let rows = read_wire_receipt_rows(txn, after_seq, |id| {
+                let address = match addresses.entry(id.clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(
+                        doc::get_json::<WireMessage>(txn, WIRE_MESSAGES, id.as_str())?
+                            .map(|message| message.to),
+                    ),
+                };
+                Ok(address.is_some())
+            })?;
+            WireReceiptSnapshot::capture(rows, |id| {
+                addresses
+                    .get(id)
+                    .and_then(Option::as_ref)
+                    .map(WireAddress::is_tree)
+                    .ok_or_else(|| StoreError::MessageNotFound(id.clone()))
+            })
         })
     }
 
