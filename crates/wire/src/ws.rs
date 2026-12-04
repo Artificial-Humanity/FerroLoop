@@ -994,111 +994,112 @@ mod tests {
         let mut eof = &b"GET / HTTP/1.1\r\n"[..];
         assert!(read_http_headers(&mut eof).is_err());
     }
-}
-#[test]
-fn peer_tls_reads_while_encrypted_output_is_backpressured() {
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-    use std::sync::mpsc;
 
-    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../store/src/ferrostore/testdata/tls");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from_pem_file(testdata.join("server.pem")).unwrap()],
-            PrivateKeyDer::from_pem_file(testdata.join("server.key")).unwrap(),
-        )
-        .unwrap();
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(CertificateDer::from_pem_file(testdata.join("ca.pem")).unwrap())
-        .unwrap();
-    let client_cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    socket2::SockRef::from(&listener)
-        .set_recv_buffer_size(4096)
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    let (blocked, wait_for_backpressure) = mpsc::channel();
-    let (resume, wait_to_read) = mpsc::channel();
-    let timeout = Duration::from_secs(5);
-    let payload = vec![b'x'; 192 * 1024];
-    std::thread::scope(|scope| {
-        let expected = &payload;
-        let server = scope.spawn(move || {
-            let (socket, _) = listener.accept().unwrap();
+    #[test]
+    fn peer_tls_reads_while_encrypted_output_is_backpressured() {
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use std::sync::mpsc;
+
+        let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../store/src/ferrostore/testdata/tls");
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_file(testdata.join("server.pem")).unwrap()],
+                PrivateKeyDer::from_pem_file(testdata.join("server.key")).unwrap(),
+            )
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_file(testdata.join("ca.pem")).unwrap())
+            .unwrap();
+        let client_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket2::SockRef::from(&listener)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (blocked, wait_for_backpressure) = mpsc::channel();
+        let (resume, wait_to_read) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let payload = vec![b'x'; 192 * 1024];
+        std::thread::scope(|scope| {
+            let expected = &payload;
+            let server = scope.spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(timeout)).unwrap();
+                socket.set_write_timeout(Some(timeout)).unwrap();
+                let conn = rustls::ServerConnection::new(Arc::new(server_cfg)).unwrap();
+                let mut stream = StreamOwned::new(conn, socket);
+                while stream.conn.is_handshaking() {
+                    stream.conn.complete_io(&mut stream.sock).unwrap();
+                }
+                let frame_len = wait_for_backpressure.recv_timeout(timeout).unwrap();
+                stream.write_all(b"\x81\x04peer").unwrap();
+                stream.flush().unwrap();
+                wait_to_read.recv_timeout(timeout).unwrap();
+                let mut encoded = vec![0; frame_len];
+                stream.read_exact(&mut encoded).unwrap();
+                let (received, used) = parse_frame(&encoded, false).unwrap().unwrap();
+                assert_eq!(used, frame_len);
+                assert_eq!(received.opcode, WsOpcode::Binary);
+                assert_eq!(&received.payload, expected);
+            });
+
+            let socket = TcpStream::connect(address).unwrap();
             socket.set_read_timeout(Some(timeout)).unwrap();
             socket.set_write_timeout(Some(timeout)).unwrap();
-            let conn = rustls::ServerConnection::new(Arc::new(server_cfg)).unwrap();
+            let conn = ClientConnection::new(
+                Arc::new(client_cfg),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
             let mut stream = StreamOwned::new(conn, socket);
             while stream.conn.is_handshaking() {
                 stream.conn.complete_io(&mut stream.sock).unwrap();
             }
-            let frame_len = wait_for_backpressure.recv_timeout(timeout).unwrap();
-            stream.write_all(b"\x81\x04peer").unwrap();
-            stream.flush().unwrap();
-            wait_to_read.recv_timeout(timeout).unwrap();
-            let mut encoded = vec![0; frame_len];
-            stream.read_exact(&mut encoded).unwrap();
-            let (received, used) = parse_frame(&encoded, false).unwrap().unwrap();
-            assert_eq!(used, frame_len);
-            assert_eq!(received.opcode, WsOpcode::Binary);
-            assert_eq!(&received.payload, expected);
-        });
-
-        let socket = TcpStream::connect(address).unwrap();
-        socket.set_read_timeout(Some(timeout)).unwrap();
-        socket.set_write_timeout(Some(timeout)).unwrap();
-        let conn = ClientConnection::new(
-            Arc::new(client_cfg),
-            ServerName::try_from("localhost").unwrap(),
-        )
-        .unwrap();
-        let mut stream = StreamOwned::new(conn, socket);
-        while stream.conn.is_handshaking() {
-            stream.conn.complete_io(&mut stream.sock).unwrap();
-        }
-        let mut ws = WsStream {
-            transport: Transport::Tls(Box::new(stream)),
-            is_client: true,
-            rng: SystemRandom::new(),
-            rbuf: Vec::new(),
-            last_rx: Instant::now(),
-        };
-        ws.limit_test_socket_buffers(4096);
-        ws.enter_peer_mode().unwrap();
-        let mut pending = Some(ws.prepare_peer_write(WsOpcode::Binary, &payload).unwrap());
-        let frame_len = pending.as_ref().unwrap().bytes.len();
-        while ws.advance_peer_write(&mut pending, timeout).unwrap() {}
-        assert!(pending.is_some(), "expected a partial WebSocket write");
-        assert!(matches!(&ws.transport, Transport::Tls(stream) if stream.conn.wants_write()));
-        blocked.send(frame_len).unwrap();
-        let deadline = Instant::now() + timeout;
-        let received = loop {
-            match ws.read_peer_frame() {
-                Ok(frame) => break frame,
-                Err(WsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "TLS read stalled behind output");
+            let mut ws = WsStream {
+                transport: Transport::Tls(Box::new(stream)),
+                is_client: true,
+                rng: SystemRandom::new(),
+                rbuf: Vec::new(),
+                last_rx: Instant::now(),
+            };
+            ws.limit_test_socket_buffers(4096);
+            ws.enter_peer_mode().unwrap();
+            let mut pending = Some(ws.prepare_peer_write(WsOpcode::Binary, &payload).unwrap());
+            let frame_len = pending.as_ref().unwrap().bytes.len();
+            while ws.advance_peer_write(&mut pending, timeout).unwrap() {}
+            assert!(pending.is_some(), "expected a partial WebSocket write");
+            assert!(matches!(&ws.transport, Transport::Tls(stream) if stream.conn.wants_write()));
+            blocked.send(frame_len).unwrap();
+            let deadline = Instant::now() + timeout;
+            let received = loop {
+                match ws.read_peer_frame() {
+                    Ok(frame) => break frame,
+                    Err(WsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "TLS read stalled behind output");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("TLS read failed: {error}"),
+                }
+            };
+            assert_eq!(received.opcode, WsOpcode::Text);
+            assert_eq!(received.payload, b"peer");
+            resume.send(()).unwrap();
+            while pending.is_some() {
+                if !ws.advance_peer_write(&mut pending, timeout).unwrap() {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(error) => panic!("TLS read failed: {error}"),
             }
-        };
-        assert_eq!(received.opcode, WsOpcode::Text);
-        assert_eq!(received.payload, b"peer");
-        resume.send(()).unwrap();
-        while pending.is_some() {
-            if !ws.advance_peer_write(&mut pending, timeout).unwrap() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        server.join().unwrap();
-    });
+            server.join().unwrap();
+        });
+    }
 }
