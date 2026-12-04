@@ -3424,23 +3424,6 @@ fn normalize_role(raw: &str) -> String {
     }
 }
 
-fn clean_sender_token(raw: &str) -> String {
-    let mut s = raw.trim();
-    loop {
-        let before = s;
-        s = s.trim_matches(|c| c == '"' || c == '\'');
-        s = s.trim_end_matches([',', ';', ']', ')', '}']);
-        s = s.trim_matches(|c| c == '"' || c == '\'');
-        if s == before {
-            break;
-        }
-    }
-    s.to_string()
-}
-
-/// First words of the harness preamble in front of a `<SYSTEM_MESSAGE>` block.
-const SYSTEM_MESSAGE_PREAMBLE: &str = "The following is a <SYSTEM_MESSAGE>";
-
 /// What a Codex hook turn that carries FerroWire mail holds (see [`hook_prompt_wire_mails`]).
 enum HookWire<'a> {
     /// The mails, split at the exact join.
@@ -3590,11 +3573,8 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
     let content = unwrapped.as_str();
     let trimmed_content = content.trim();
     let is_notice = agy_transcript::is_notice(trimmed_content);
-    // A block in the middle of the text counts only after the harness's own preamble (or in a
-    // `system` turn). An operator message that merely quotes the tag keeps its own text.
-    let has_system_msg_block = trimmed_content.starts_with("<SYSTEM_MESSAGE>")
-        || ((role == "system" || trimmed_content.starts_with(SYSTEM_MESSAGE_PREAMBLE))
-            && content.contains("\n<SYSTEM_MESSAGE>"));
+    let block = agy_transcript::system_message_block(content, role == "system");
+    let has_system_msg_block = block != agy_transcript::SystemMessageBlock::Absent;
     let has_claude_peer_wrapper = claude_display::starts_peer_message(trimmed_content);
     let has_wire_or_operator_prefix = trimmed_content.starts_with("[Operator Prompt via FerroDeck")
         || trimmed_content.starts_with("[Incoming NATS Message")
@@ -3612,18 +3592,10 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
         return (role.to_string(), content.to_string());
     }
 
-    let mut inner = claude_display::peer_message_body(trimmed_content).unwrap_or(trimmed_content);
-    if has_system_msg_block {
-        let before_close = match content.rfind("</SYSTEM_MESSAGE>") {
-            Some(close_idx) => &content[..close_idx],
-            None => content,
-        };
-        if let Some(rest) = before_close.trim_start().strip_prefix("<SYSTEM_MESSAGE>") {
-            inner = rest.trim();
-        } else if let Some(idx) = before_close.find("\n<SYSTEM_MESSAGE>") {
-            inner = before_close[idx + "\n<SYSTEM_MESSAGE>".len()..].trim();
-        }
-    }
+    let mut inner = match block {
+        agy_transcript::SystemMessageBlock::Body(body) => body,
+        _ => claude_display::peer_message_body(trimmed_content).unwrap_or(trimmed_content),
+    };
 
     let inner_owned_pre = if !pasted_unwrapped && (has_claude_peer_wrapper || has_system_msg_block)
     {
@@ -3636,29 +3608,12 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
         inner = s.as_str();
     }
 
-    let mut msg_sender = String::new();
-    if inner.starts_with("[Message]") {
-        let first_line_end = inner.find('\n').unwrap_or(inner.len());
-        let first_line = &inner[..first_line_end];
-        let header_end = first_line.find(" content=").unwrap_or(first_line.len());
-        let header = &first_line[..header_end];
-        if let Some(pos) = header.match_indices("sender=").map(|(p, _)| p).find(|&p| {
-            p == 0
-                || header[..p]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_whitespace())
-        }) {
-            let after = &header[pos + "sender=".len()..];
-            let raw_token = after
-                .split(|c: char| c.is_whitespace())
-                .next()
-                .unwrap_or("");
-            msg_sender = clean_sender_token(raw_token);
-        }
-        if let Some(pos) = inner[..first_line_end].find(" content=") {
-            inner = inner[pos + " content=".len()..].trim();
-        }
+    let envelope = agy_transcript::message_envelope(inner);
+    let msg_sender = envelope
+        .and_then(|envelope| envelope.sender)
+        .unwrap_or_default();
+    if let Some(envelope) = envelope {
+        inner = envelope.content;
     }
 
     let inner_owned_post = if !pasted_unwrapped && has_system_msg_block {
