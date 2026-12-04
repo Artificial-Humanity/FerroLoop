@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256};
 
 use fl_core::at::At;
 use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireMessage};
-use fl_core::store::MessageStore;
+use fl_core::ids::MessageId;
+use fl_core::store::{MessageStore, StoreError};
 use fl_core::telemetry::AdapterKind;
 
 use crate::dispatch_diagnostics::{
@@ -8412,6 +8413,9 @@ fn dispatch_to_route_for_recipient_with_push_error(
     }
 }
 
+pub(crate) type DispatchReceiptWriter<'a> = dyn Fn(&MessageId, &str, DeliveryStatus, bool, At) -> Result<Option<DeliveryReceipt>, StoreError>
+    + 'a;
+
 /// Attempt push delivery for all pending recipients of `msg` on this host,
 /// updating `store` receipts (`Acked` on verified push, `Pending` with `attempts + 1` on failure)
 /// and returning any modified `DeliveryReceipt`s.
@@ -8430,6 +8434,7 @@ pub fn dispatch_message_for_store<S: MessageStore>(
         now,
         None,
         &mut DispatchReport::default(),
+        None,
         None,
         dispatch_to_route_for_recipient_with_push_error,
     )
@@ -8454,10 +8459,12 @@ pub(crate) fn dispatch_message_for_recipient<S: MessageStore>(
         now,
         recipient,
         &mut DispatchReport::default(),
+        None,
     )
 }
 
 /// Observe the same recipient pass without changing dispatch or receipt decisions.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
     store: &S,
     routes: &mut RouteTable,
@@ -8466,6 +8473,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
     now: At,
     recipient: &str,
     report: &mut DispatchReport,
+    write_receipt: Option<&DispatchReceiptWriter<'_>>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
         store,
@@ -8476,6 +8484,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
         Some(recipient),
         report,
         None,
+        write_receipt,
         dispatch_to_route_for_recipient_with_push_error,
     )
 }
@@ -8492,6 +8501,7 @@ pub(crate) fn dispatch_message_for_recipient_on_recovery_target<S: MessageStore>
     report: &mut DispatchReport,
     entry: &RouteEntry,
     target: RecoveryTarget,
+    write_receipt: &DispatchReceiptWriter<'_>,
     still_current: impl Fn() -> Result<bool, FenceRecoveryOutcome>,
 ) -> Result<(Vec<DeliveryReceipt>, Option<bool>), FenceRecoveryOutcome> {
     let mut refusal = None;
@@ -8508,6 +8518,7 @@ pub(crate) fn dispatch_message_for_recipient_on_recovery_target<S: MessageStore>
             deliver: &mut |message| target.clone().dispatch(entry, message, &still_current),
             refusal: &mut refusal,
         }),
+        Some(write_receipt),
         dispatch_to_route_for_recipient_with_push_error,
     );
     match refusal {
@@ -8528,6 +8539,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
     now: At,
     recipient: &str,
     report: &mut DispatchReport,
+    write_receipt: Option<&DispatchReceiptWriter<'_>>,
     dispatch: impl FnMut(&VendorRoute, &WireMessage) -> Result<(), String>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected(
@@ -8538,6 +8550,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
         now,
         Some(recipient),
         report,
+        write_receipt,
         dispatch,
     )
 }
@@ -8552,6 +8565,7 @@ fn dispatch_message_selected<S: MessageStore>(
     now: At,
     recipient: Option<&str>,
     report: &mut DispatchReport,
+    write_receipt: Option<&DispatchReceiptWriter<'_>>,
     mut dispatch: impl FnMut(&VendorRoute, &WireMessage) -> Result<(), String>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
@@ -8563,6 +8577,7 @@ fn dispatch_message_selected<S: MessageStore>(
         recipient,
         report,
         None,
+        write_receipt,
         |route, _recipient, msg| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
@@ -8589,12 +8604,17 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     recipient: Option<&str>,
     report: &mut DispatchReport,
     mut recovery: Option<FixedRecoveryDispatch<'_>>,
+    write_receipt: Option<&DispatchReceiptWriter<'_>>,
     mut dispatch: impl FnMut(
         &VendorRoute,
         Option<&str>,
         &WireMessage,
     ) -> Result<DeliveryStatus, PushError>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
+    let store_receipt = |id: &MessageId, recipient: &str, status, increment, at| {
+        store.update_wire_receipt(id, recipient, status, increment, at)
+    };
+    let write_receipt = write_receipt.unwrap_or(&store_receipt);
     let Ok(mut receipts) = store.list_wire_receipts(&msg.id) else {
         report.record_failure(FailureStage::InitialReceiptReadError);
         return (Vec::new(), None);
@@ -8751,7 +8771,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 may_have_sent_keys || !is_composer_occupied_zero_keys_error(err.as_str()),
             ),
         };
-        match store.update_wire_receipt(
+        match write_receipt(
             &msg.id,
             &rcpt.recipient_name,
             target_status,
@@ -9687,6 +9707,7 @@ mod tests {
             At::from_unix_millis(20),
             "diagnostic-recipient",
             &mut report,
+            None,
         );
         assert_eq!(result, (vec![], None));
         assert_eq!(*store.calls.borrow(), ["receipts"]);
@@ -9722,6 +9743,7 @@ mod tests {
             At::from_unix_millis(20),
             Some("DIAGNOSTIC-RECIPIENT"),
             &mut report,
+            None,
             |_, _| {
                 transports += 1;
                 Ok(())
@@ -9770,6 +9792,7 @@ mod tests {
             At::from_unix_millis(20),
             Some("diagnostic-recipient"),
             &mut report,
+            None,
             |_, _| {
                 transports += 1;
                 Ok(())
@@ -9866,6 +9889,7 @@ mod tests {
             At::from_unix_millis(20),
             Some("diagnostic-recipient"),
             &mut report,
+            None,
             |_, _| {
                 transports += 1;
                 Ok(())
@@ -9922,6 +9946,7 @@ mod tests {
             At::from_unix_millis(20),
             Some("other-recipient"),
             &mut report,
+            None,
             |_, _| panic!("no matching receipt must not dispatch"),
         );
         assert_eq!(result, (vec![], Some(false)));
@@ -9942,6 +9967,7 @@ mod tests {
                 At::from_unix_millis(20),
                 Some("diagnostic-recipient"),
                 &mut report,
+                None,
                 |_, _| panic!("{DIAGNOSTIC_ERROR_SENTINEL}"),
             )
         }));
@@ -9984,6 +10010,7 @@ mod tests {
                 At::from_unix_millis(20),
                 Some("diagnostic-recipient"),
                 &mut report,
+                None,
                 |route: &VendorRoute, _: &WireMessage| {
                     calls.push(route.session_identity().unwrap().1.to_owned());
                     if calls.len() == 1 {
@@ -14998,6 +15025,7 @@ exit 1"#,
                 At::from_unix_millis(200),
                 "fiona",
                 &mut report,
+                None,
             );
             server.join().unwrap();
             assert_eq!(attempted, Some(true));
@@ -18394,6 +18422,7 @@ exit 1"#,
                 At::from_unix_millis(200),
                 "quarantine",
                 &mut report,
+                None,
             );
             assert_eq!(attempted, Some(true), "{label}");
             assert_eq!(updated.len(), 1, "{label}");
@@ -20741,6 +20770,7 @@ exit 1"#,
                 At::from_unix_millis(200),
                 "melisandre",
                 &mut report,
+                None,
             );
             assert_eq!(attempted, Some(true), "{label}");
             assert_eq!(updated[0].status, DeliveryStatus::Pending, "{label}");
@@ -23428,6 +23458,7 @@ exit 1"#,
             At::from_unix_millis(30),
             "kacey",
             &mut report,
+            None,
             |_, _| Err(composer_occupied_by_non_wire_input_error()),
         );
         assert_eq!(attempted, Some(true));
@@ -23452,6 +23483,7 @@ exit 1"#,
             At::from_unix_millis(40),
             "kacey",
             &mut post_report,
+            None,
             |_, _| Err(composer_occupied_after_paste_error()),
         );
         assert_eq!(updated_post.len(), 1);
@@ -23515,6 +23547,7 @@ exit 1"#,
             At::from_unix_millis(30),
             "kacey",
             &mut report,
+            None,
             |_, _| {
                 let n = calls.get() + 1;
                 calls.set(n);

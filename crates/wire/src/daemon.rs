@@ -32,7 +32,7 @@ use fl_core::ferrowire::{
 };
 use fl_core::ids::MessageId;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
-use fl_core::store::{AgentRegistry, MessageStore, StateStore};
+use fl_core::store::{AgentRegistry, MessageStore, StateStore, StoreError};
 use fl_store::AnyStore;
 use fl_store::registry_authority::{RegistryAuthorityGuard, RegistryAuthorityIdentity};
 use serde::{Deserialize, Serialize};
@@ -1478,6 +1478,8 @@ struct DaemonInner<S> {
     routes_disk: Mutex<RouteTable>,
     /// Serializes only persistence and enqueue, never vendor execution.
     enqueue_gate: Mutex<()>,
+    #[cfg(test)]
+    before_worker_receipt_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     dispatch_queues: Mutex<BTreeMap<String, RecipientDispatchQueue>>,
     /// Recipients that could not acquire a worker; blocked until daemon restart so later
     /// messages cannot overtake their already-stored backlog.
@@ -1602,6 +1604,38 @@ where
         });
     }
 
+    fn commit_worker_receipt(
+        &self,
+        id: &MessageId,
+        recipient: &str,
+        status: DeliveryStatus,
+        increment_attempts: bool,
+        at: At,
+    ) -> Result<Option<DeliveryReceipt>, StoreError> {
+        #[cfg(test)]
+        {
+            let hook = lock(&self.before_worker_receipt_write).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // Peer catch-up snapshots and registers under this same gate. An update
+        // must go to a joining peer via either its snapshot or its live queue.
+        let _order = lock(&self.enqueue_gate);
+        let updated =
+            self.store
+                .update_wire_receipt(id, recipient, status, increment_attempts, at)?;
+        if let Some(receipt) = &updated {
+            self.broadcast_to_peers(
+                None,
+                &PeerFrame::ReceiptUpdate {
+                    receipt: receipt.clone(),
+                },
+            );
+        }
+        Ok(updated)
+    }
+
     fn dispatch_and_propagate(
         self: &Arc<Self>,
         msg: &WireMessage,
@@ -1621,6 +1655,9 @@ where
                 report,
                 entry,
                 target,
+                &|id, recipient, status, increment, at| {
+                    self.commit_worker_receipt(id, recipient, status, increment, at)
+                },
                 || {
                     let binding_check = if let Some(ref expected) = binding {
                         (self.recovery_host_lookup)(self.store.as_ref(), recipient, entry).and_then(
@@ -1682,7 +1719,6 @@ where
         let confirmed_update = recovery_submitted && updated.iter().any(is_confirmed_receipt);
         for rcpt in updated {
             self.notify_subscribers_receipt(&rcpt);
-            self.broadcast_to_peers(None, &PeerFrame::ReceiptUpdate { receipt: rcpt });
         }
         let receipt = match self.store.list_wire_receipts(&msg.id) {
             Ok(receipts) => {
@@ -1819,6 +1855,9 @@ where
             now.clone(),
             recipient,
             report,
+            Some(&|id, recipient, status, increment, at| {
+                self.commit_worker_receipt(id, recipient, status, increment, at)
+            }),
         );
         // Discovery inside the dispatch also learns replaced sessions and prunes dead routes;
         // carry both back, and persist them so a restart starts from the refreshed table.
@@ -5408,6 +5447,8 @@ where
         routes: Mutex::new(initial_routes.clone()),
         routes_disk: Mutex::new(initial_routes),
         enqueue_gate: Mutex::new(()),
+        #[cfg(test)]
+        before_worker_receipt_write: Mutex::new(None),
         dispatch_queues: Mutex::new(BTreeMap::new()),
         overflow_recipients: Mutex::new(BTreeSet::new()),
         overflow_capacity_exhausted: AtomicBool::new(false),
@@ -5838,6 +5879,7 @@ mod tests {
             routes: Mutex::new(initial_routes.clone()),
             routes_disk: Mutex::new(initial_routes),
             enqueue_gate: Mutex::new(()),
+            before_worker_receipt_write: Mutex::new(None),
             dispatch_queues: Mutex::new(BTreeMap::new()),
             overflow_recipients: Mutex::new(BTreeSet::new()),
             overflow_capacity_exhausted: AtomicBool::new(false),
@@ -5917,7 +5959,7 @@ mod tests {
         gets: Mutex<VecDeque<Fault>>,
         reads: Mutex<VecDeque<Fault>>,
         writes: Mutex<VecDeque<Fault>>,
-        before_receipt_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        after_receipt_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         after_message_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         calls: Mutex<Vec<&'static str>>,
     }
@@ -5979,11 +6021,7 @@ mod tests {
         ) -> Result<Option<DeliveryReceipt>, StoreError> {
             lock(&self.calls).push("update");
             let fault = self.fault(&self.writes);
-            let hook = lock(&self.before_receipt_write).take();
-            if let Some(hook) = hook {
-                hook();
-            }
-            match fault {
+            let result = match fault {
                 Fault::Error => Err(StoreError::Backend(SECRET_FAULT.into())),
                 Fault::Missing => Ok(None),
                 Fault::Panic => panic!("{SECRET_FAULT}"),
@@ -5997,7 +6035,12 @@ mod tests {
                     increment,
                     at,
                 ),
+            };
+            let hook = lock(&self.after_receipt_write).take();
+            if let Some(hook) = hook {
+                hook();
             }
+            result
         }
         fn list_wire_inbox(&self, filter: &WireFilter) -> Result<Vec<WireInboxItem>, StoreError> {
             lock(&self.calls).push("inbox");
@@ -6084,7 +6127,7 @@ mod tests {
             gets: Mutex::new(VecDeque::new()),
             reads: Mutex::new(VecDeque::new()),
             writes: Mutex::new(VecDeque::new()),
-            before_receipt_write: Mutex::new(None),
+            after_receipt_write: Mutex::new(None),
             after_message_snapshot: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
         });
@@ -6128,6 +6171,7 @@ mod tests {
         TRANSPORT_RESULT.with(|cell| cell.borrow().is_some())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_with_test_transport<S: MessageStore>(
         store: &S,
         routes: &mut RouteTable,
@@ -6136,6 +6180,7 @@ mod tests {
         now: At,
         recipient: &str,
         report: &mut DispatchReport,
+        write_receipt: Option<&crate::dispatcher::DispatchReceiptWriter<'_>>,
     ) -> (Vec<DeliveryReceipt>, Option<bool>) {
         if TRANSPORT_RESULT.with(|cell| cell.borrow().is_some()) {
             crate::dispatcher::dispatch_message_for_recipient_with_test_dispatch(
@@ -6146,6 +6191,7 @@ mod tests {
                 now,
                 recipient,
                 report,
+                write_receipt,
                 |_, _| {
                     TRANSPORT_CALLS.with(|n| n.set(n.get() + 1));
                     TRANSPORT_PANIC.with(|flag| {
@@ -6158,7 +6204,14 @@ mod tests {
             )
         } else {
             dispatch_message_for_recipient_with_report(
-                store, routes, home, msg, now, recipient, report,
+                store,
+                routes,
+                home,
+                msg,
+                now,
+                recipient,
+                report,
+                write_receipt,
             )
         }
     }
@@ -6913,7 +6966,7 @@ mod tests {
         let (_tmp, inner, listener, first, since) = timed_recovery_fixture();
         let tail = send_to_held_recipient(&inner, "waiting behind the submitted message");
         let daemon = Arc::downgrade(&inner);
-        *lock(&inner.store.before_receipt_write) = Some(Box::new(move || {
+        *lock(&inner.before_worker_receipt_write) = Some(Box::new(move || {
             let inner = daemon.upgrade().unwrap();
             let mut queues = lock(&inner.dispatch_queues);
             assert!(queues.get_mut("held").unwrap().recovery.take().is_some());
@@ -7105,7 +7158,7 @@ mod tests {
             let (_tmp, inner, listener, _, since) = timed_recovery_fixture();
             if matches!(fault, Fault::Forward) {
                 let daemon = Arc::downgrade(&inner);
-                *lock(&inner.store.before_receipt_write) = Some(Box::new(move || {
+                *lock(&inner.before_worker_receipt_write) = Some(Box::new(move || {
                     lock(&daemon.upgrade().unwrap().store.reads).push_back(Fault::Error);
                 }));
             }
@@ -7220,15 +7273,15 @@ mod tests {
         let tail = send_to_held_recipient(&inner, "waiting behind the first message");
         let acknowledger = Arc::downgrade(&inner);
         let ack_id = first.clone();
-        *lock(&inner.store.before_receipt_write) = Some(Box::new(move || {
+        *lock(&inner.before_worker_receipt_write) = Some(Box::new(move || {
             let inner = acknowledger.upgrade().unwrap();
             let (response, _) = inner.handle_local_request(LocalRequest::Ack {
                 recipient: "held".into(),
                 message_ids: vec![ack_id],
             });
             assert!(matches!(response, LocalResponse::Acked { .. }));
+            lock(&inner.store.writes).push_back(Fault::Error);
         }));
-        lock(&inner.store.writes).push_back(Fault::Error);
         *lock(&inner.fence_recovery_probe_hook) = Some(Box::new(|| {
             RecoveryReadiness::Ready(RecoveryTarget::FixtureWebhook)
         }));
@@ -7276,7 +7329,7 @@ mod tests {
             let _replacement = crate::test_isolation::bind_unix_fixture(&replacement_path).unwrap();
             let (write_entered_tx, write_entered_rx) = mpsc::channel();
             let (write_resume_tx, write_resume_rx) = mpsc::channel();
-            *lock(&inner.store.before_receipt_write) = Some(Box::new(move || {
+            *lock(&inner.before_worker_receipt_write) = Some(Box::new(move || {
                 write_entered_tx.send(()).unwrap();
                 write_resume_rx
                     .recv_timeout(Duration::from_secs(5))
@@ -7377,7 +7430,7 @@ mod tests {
             let block_receipt_write = || {
                 let (entered_tx, entered_rx) = mpsc::channel();
                 let (resume_tx, resume_rx) = mpsc::channel();
-                *lock(&inner.store.before_receipt_write) = Some(Box::new(move || {
+                *lock(&inner.before_worker_receipt_write) = Some(Box::new(move || {
                     entered_tx.send(()).unwrap();
                     resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 }));
@@ -7408,7 +7461,6 @@ mod tests {
             );
             let tail = send_to_held_recipient(&inner, "admitted prefix tail");
             let (tail_write, finish_tail) = block_receipt_write();
-            lock(&inner.store.writes).push_back(Fault::Error);
             if overflow_during_tail {
                 finish_first.send(()).unwrap();
                 tail_write.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -7433,6 +7485,7 @@ mod tests {
             inner.poll_retained_fences(At::from_unix_millis(due + 1));
             register(tail_path.clone());
             assert!(lock(&inner.dispatch_queues)["held"].overflowed);
+            lock(&inner.store.writes).push_back(Fault::Error);
             finish_tail.send(()).unwrap();
             wait_on_recovery(|| !lock(&inner.dispatch_queues).contains_key("held"));
 
@@ -7500,7 +7553,7 @@ mod tests {
             let block_receipt_write = || {
                 let (entered_tx, entered_rx) = mpsc::channel();
                 let (resume_tx, resume_rx) = mpsc::channel();
-                *lock(&inner.store.before_receipt_write) = Some(Box::new(move || {
+                *lock(&inner.before_worker_receipt_write) = Some(Box::new(move || {
                     entered_tx.send(()).unwrap();
                     resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 }));
@@ -11460,6 +11513,64 @@ mod tests {
                 PeerFrame::ReceiptUpdate { receipt },
             ]
         );
+        inner.unregister_peer(peer);
+    }
+
+    #[test]
+    fn peer_catchup_gets_a_worker_receipt_exactly_once() {
+        let (_tmp, inner) = fault_rig();
+        let timeout = Duration::from_secs(5);
+        let (committed_tx, committed_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        *lock(&inner.store.after_receipt_write) = Some(Box::new(move || {
+            committed_tx.send(()).unwrap();
+            resume_rx.recv_timeout(timeout).unwrap();
+        }));
+        let worker = {
+            let inner = inner.clone();
+            std::thread::spawn(move || with_transport(Ok(()), || run_fault_job(&inner, "held")))
+        };
+        committed_rx.recv_timeout(timeout).unwrap();
+
+        let join_peer = || {
+            inner.register_peer_with_catchup(crate::peer::PeerHandshakeOutcome {
+                remote_node_id: "joining".into(),
+                remote_host: "host".into(),
+                remote_last_msg_seq: 0,
+                remote_last_rcpt_seq: 0,
+                remote_last_agent_seq: 0,
+            })
+        };
+        let (peer, catchup, live) = if inner.enqueue_gate.try_lock().is_ok() {
+            // An unguarded write lets the peer see the committed receipt before
+            // its live relay has been queued. Force that ordering as a control.
+            let joined = join_peer();
+            resume_tx.send(()).unwrap();
+            joined
+        } else {
+            resume_tx.send(()).unwrap();
+            join_peer()
+        };
+        worker.join().unwrap();
+        let received: Vec<_> = catchup
+            .into_iter()
+            .chain(live.try_iter())
+            .flat_map(|frame| match frame {
+                PeerFrame::SyncBatch { receipts, .. } => receipts,
+                PeerFrame::ReceiptUpdate { receipt } => vec![receipt],
+                _ => Vec::new(),
+            })
+            .collect();
+        let journal: Vec<_> = inner
+            .store
+            .wire_receipts_after(0)
+            .unwrap()
+            .into_iter()
+            .map(|(_, receipt)| receipt)
+            .collect();
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal[1].status, DeliveryStatus::Acked);
+        assert_eq!(received, journal);
         inner.unregister_peer(peer);
     }
 
