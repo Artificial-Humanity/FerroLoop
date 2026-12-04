@@ -11794,7 +11794,7 @@ mod tests {
                 remote_last_agent_seq: 0,
             })
         };
-        let (peer, catchup, live) = if inner.enqueue_gate.try_lock().is_ok() {
+        let registration = if inner.enqueue_gate.try_lock().is_ok() {
             // An unguarded write lets the peer see the committed receipt before
             // its live relay has been queued. Force that ordering as a control.
             let joined = join_peer();
@@ -11804,6 +11804,7 @@ mod tests {
             resume_tx.send(()).unwrap();
             join_peer()
         };
+        let (peer, catchup, live) = registration.expect("register peer with catch-up");
         worker.join().unwrap();
         let received: Vec<_> = catchup
             .into_iter()
