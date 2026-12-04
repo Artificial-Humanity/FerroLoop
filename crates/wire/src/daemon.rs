@@ -55,7 +55,7 @@ use crate::dispatcher::{
 use crate::hosted_socket_hook::HostedClaudeHook;
 use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona};
 use crate::peer::{PeerFrame, handshake_peer_with_cursors};
-use crate::ws::{MAX_FRAME_PAYLOAD, WsError, WsStream};
+use crate::ws::{MAX_FRAME_PAYLOAD, WsError, WsOpcode, WsStream};
 
 /// How long a [`LocalClient`] waits for `fl wire daemon` to read a request or answer it: the
 /// socket's read and write timeout. A daemon's store is a remote FerroStore, so a reply can take
@@ -4617,7 +4617,7 @@ where
                 cursors
             },
         )?;
-        ws.set_read_timeout(Some(Duration::from_millis(50)))?;
+        ws.enter_peer_mode()?;
         let (peer_id, catchup, rx) = self
             .register_peer_with_catchup(hs, advertised_receipt_cursor)
             .map_err(|_| {
@@ -4625,51 +4625,97 @@ where
             })?;
         let mut catchup = catchup.into_iter();
         let mut last_ping = Instant::now();
+        let mut pending = None;
+        let mut pending_pong: Option<Vec<u8>> = None;
+        let mut closing = None;
+        let mut close_queued = false;
 
-        let res = 'peer_loop: loop {
-            if self.shutdown.load(Ordering::SeqCst) {
-                let _ = ws.close();
-                break Ok(());
-            }
+        let res = loop {
             // We ping every PEER_PING_INTERVAL; a live peer answers with a pong. Silence for
             // PEER_READ_TIMEOUT means the connection is dead (or the peer is hung).
-            if ws.idle_for() >= crate::peer::PEER_READ_TIMEOUT {
-                let _ = ws.close();
-                break Err(WsError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "peer sent nothing for the read timeout",
-                )));
-            }
-
-            // Catch-up frames always go first, even if live updates are already queued.
-            while let Some(out_frame) = catchup.next().or_else(|| rx.try_recv().ok()) {
-                if let Err(e) = ws.send_json(&out_frame) {
-                    break 'peer_loop Err(e);
+            if closing.is_none() {
+                if self.shutdown.load(Ordering::SeqCst) {
+                    closing = Some(Ok(()));
+                } else if ws.idle_for() >= crate::peer::PEER_READ_TIMEOUT {
+                    closing = Some(Err(WsError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "peer sent nothing for the read timeout",
+                    ))));
                 }
             }
 
-            if last_ping.elapsed() >= crate::peer::PEER_PING_INTERVAL {
-                let _ = ws.send_ping(b"ka");
-                last_ping = Instant::now();
+            // Never interrupt an encoded frame with another frame, even for Pong or Close.
+            if pending.is_none() {
+                if close_queued && let Some(result) = closing.take() {
+                    break result;
+                }
+                let next = if closing.is_some() {
+                    close_queued = true;
+                    ws.prepare_peer_write(WsOpcode::Close, &[]).map(Some)
+                } else if let Some(payload) = pending_pong.take() {
+                    ws.prepare_peer_write(WsOpcode::Pong, &payload).map(Some)
+                } else if last_ping.elapsed() >= crate::peer::PEER_PING_INTERVAL {
+                    last_ping = Instant::now();
+                    ws.prepare_peer_write(WsOpcode::Ping, b"ka").map(Some)
+                } else {
+                    // Catch-up frames always go first, even when live updates are queued.
+                    catchup
+                        .next()
+                        .or_else(|| rx.try_recv().ok())
+                        .map(|frame| ws.prepare_peer_json(&frame))
+                        .transpose()
+                };
+                pending = match next {
+                    Ok(next) => next,
+                    Err(error) => break closing.unwrap_or(Err(error)),
+                };
             }
 
-            match ws.recv_json::<PeerFrame>() {
+            let wrote = match ws.advance_peer_write(&mut pending, crate::peer::HANDSHAKE_TIMEOUT) {
+                Ok(wrote) => wrote,
+                Err(error) => break closing.unwrap_or(Err(error)),
+            };
+            let read = match ws.read_peer_frame() {
                 Ok(frame) => {
-                    if self.process_incoming_peer_frame(peer_id, frame).is_err() {
-                        // Later batches cannot advance the cursor past a failed import.
-                        break Err(WsError::Io(io::Error::other(
-                            "could not import the peer catch-up batch",
-                        )));
+                    if closing.is_none() {
+                        match frame.opcode {
+                            WsOpcode::Text | WsOpcode::Binary => {
+                                let incoming = match serde_json::from_slice(&frame.payload) {
+                                    Ok(incoming) => incoming,
+                                    Err(error) => break Err(error.into()),
+                                };
+                                if self.process_incoming_peer_frame(peer_id, incoming).is_err() {
+                                    // Later batches cannot advance the cursor past a failed import.
+                                    break Err(WsError::Io(io::Error::other(
+                                        "could not import the peer catch-up batch",
+                                    )));
+                                }
+                            }
+                            WsOpcode::Ping => pending_pong = Some(frame.payload),
+                            WsOpcode::Pong => {}
+                            WsOpcode::Close => closing = Some(Ok(())),
+                            WsOpcode::Continuation => {
+                                break Err(WsError::Protocol(
+                                    "unexpected fragmented continuation frame".into(),
+                                ));
+                            }
+                        }
                     }
+                    true
                 }
-                Err(WsError::Io(ref e))
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut =>
+                Err(WsError::Io(ref error))
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
                 {
-                    continue;
+                    false
                 }
-                Err(WsError::Closed) => break Ok(()),
-                Err(e) => break Err(e),
+                Err(WsError::Closed) => break closing.unwrap_or(Ok(())),
+                Err(error) => break closing.unwrap_or(Err(error)),
+            };
+            if !wrote && !read {
+                std::thread::sleep(Duration::from_millis(10));
             }
         };
 
@@ -11622,6 +11668,119 @@ mod tests {
                 .list_wire_receipts(&message.id)
                 .unwrap(),
             [receipt]
+        );
+    }
+
+    #[test]
+    fn peer_catchup_makes_progress_when_both_receipt_suffixes_fill_the_socket() {
+        const ROWS: usize = MAX_SYNC_BATCH_ITEMS + 1;
+        const SOCKET_BUFFER: usize = 4096;
+        let make_peer = |name: &str| {
+            let temp = TempDir::new().unwrap();
+            let store = Arc::new(RedbStore::open(&temp.path().join("wire.redb")).unwrap());
+            let mut peer = rig_inner(&temp, store, hosted_reference::<RedbStore>, |_, _, _| {});
+            Arc::get_mut(&mut peer).unwrap().config.node_id = name.into();
+            (temp, peer)
+        };
+        let (_left_temp, left) = make_peer("left");
+        let (_right_temp, right) = make_peer("right");
+        let source = rig();
+        let (message, template) = tree_delivery(&source.source, DeliveryStatus::Acked, 10);
+        let make_receipt = |side: &str, index: usize| {
+            let mut receipt = template.clone();
+            receipt.recipient_id =
+                fl_core::iri::Iri::parse(&format!("urn:agent:{side}-{index}")).unwrap();
+            receipt.recipient_name = format!("{side}-{index}");
+            receipt
+        };
+        let prepare = |peer: &DaemonInner<RedbStore>, other: &str| {
+            let receipts: Vec<_> = (0..ROWS)
+                .map(|index| make_receipt(&peer.config.node_id, index))
+                .collect();
+            let batches = build_sync_batches(vec![], vec![], receipts.clone());
+            let frame_bytes = serde_json::to_vec(&batches[0]).unwrap().len();
+            assert_eq!(batches.len(), 2);
+            peer.store
+                .import_wire_batch(std::slice::from_ref(&message), &receipts)
+                .unwrap();
+            // Only receipts need to replay. Both peers already know the message envelope.
+            lock(&peer.peer_sync_cursors).insert(other.into(), (1, 0, 0));
+            frame_bytes
+        };
+        let left_bytes = prepare(&left, "right");
+        let right_bytes = prepare(&right, "left");
+        let live = make_receipt("left", ROWS);
+        let (events, observed) = mpsc::sync_channel(ROWS + 4);
+        lock(&right.subscribers).push(Subscriber {
+            recipient: None,
+            correlation_id: None,
+            tx: events,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listening = socket2::SockRef::from(&listener);
+        listening.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
+        let _fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (left_result, right_result, delivered) = std::thread::scope(|scope| {
+            let left_run = scope.spawn(|| {
+                let ws = WsStream::connect(&format!("ws://{address}/wire"), Duration::from_secs(5))
+                    .unwrap();
+                assert!(left_bytes > 2 * ws.limit_test_socket_buffers(SOCKET_BUFFER));
+                left.handle_peer_connection(ws)
+            });
+            let right_run = scope.spawn(|| {
+                let (stream, _) = listener.accept().unwrap();
+                let ws = WsStream::accept(stream, Duration::from_secs(5)).unwrap();
+                assert!(right_bytes > 2 * ws.limit_test_socket_buffers(SOCKET_BUFFER));
+                right.handle_peer_connection(ws)
+            });
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while lock(&left.peers).is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            left.store
+                .import_wire_batch(&[], std::slice::from_ref(&live))
+                .unwrap();
+            left.broadcast_to_peers(
+                None,
+                &PeerFrame::ReceiptUpdate {
+                    receipt: live.clone(),
+                },
+            );
+            let mut delivered = Vec::new();
+            while Instant::now() < deadline {
+                if let Ok(LocalEvent::Receipt { receipt }) =
+                    observed.recv_timeout(Duration::from_millis(10))
+                {
+                    delivered.push(receipt);
+                }
+                if delivered.last() == Some(&live)
+                    && lock(&left.peer_sync_cursors)["right"].1 == ROWS as u64
+                {
+                    break;
+                }
+            }
+            left.shutdown.store(true, Ordering::SeqCst);
+            right.shutdown.store(true, Ordering::SeqCst);
+            (
+                left_run.join().unwrap(),
+                right_run.join().unwrap(),
+                delivered,
+            )
+        });
+
+        assert_eq!(
+            lock(&left.peer_sync_cursors)["right"].1,
+            ROWS as u64,
+            "left={left_result:?}, right={right_result:?}"
+        );
+        assert_eq!(lock(&right.peer_sync_cursors)["left"].1, ROWS as u64);
+        assert_eq!(
+            delivered,
+            (0..=ROWS)
+                .map(|index| make_receipt("left", index))
+                .collect::<Vec<_>>()
         );
     }
 
