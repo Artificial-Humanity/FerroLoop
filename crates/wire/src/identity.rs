@@ -6573,7 +6573,9 @@ mod tests {
         let bytes = valid.to_string();
         fs::write(&path, &bytes).unwrap();
         let recovered = RouteTable::decode_legacy_route_file(&bytes).unwrap();
-        let checked = RouteTable::load_exact_snapshot(&path).unwrap();
+        let checked = RouteTable::read_writer_file(&path)
+            .unwrap()
+            .expect("the fixture wrote the route file");
         assert_eq!(recovered.entries, checked.entries);
         for (persona, route) in expected.as_object().unwrap() {
             assert_eq!(
@@ -6616,7 +6618,7 @@ mod tests {
             }
             fs::write(&path, &bytes).unwrap();
             assert_eq!(
-                RouteTable::load_exact_snapshot(&path).unwrap_err().kind(),
+                RouteTable::read_writer_file(&path).unwrap_err().kind(),
                 io::ErrorKind::InvalidData,
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
