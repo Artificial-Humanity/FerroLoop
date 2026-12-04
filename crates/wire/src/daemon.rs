@@ -27,10 +27,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RegistryEvent};
 use fl_core::at::At;
 use fl_core::ferrowire::{
-    DeliveryReceipt, DeliveryStatus, SendWireArgs, WireFilter, WireImportReport, WireInboxItem,
-    WireMessage,
+    DeliveryReceipt, DeliveryStatus, SendWireArgs, WireAddress, WireFilter, WireImportReport,
+    WireInboxItem, WireMessage,
 };
 use fl_core::ids::MessageId;
+use fl_core::iri::Iri;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
 use fl_core::store::{AgentRegistry, MessageStore, StateStore};
 use fl_store::AnyStore;
@@ -1535,13 +1536,22 @@ where
     }
 
     fn notify_subscribers_message(&self, msg: &WireMessage, receipts: &[DeliveryReceipt]) {
+        self.notify_subscribers_message_scoped(msg, receipts, false);
+    }
+
+    fn notify_subscribers_message_scoped(
+        &self,
+        msg: &WireMessage,
+        receipts: &[DeliveryReceipt],
+        recipient_only: bool,
+    ) {
         let mut subs = lock(&self.subscribers);
         subs.retain(|sub| {
             let matches_corr = sub
                 .correlation_id
                 .as_ref()
                 .is_none_or(|cid| msg.correlation_id.as_ref() == Some(cid));
-            let matches_rcpt = sub.recipient.as_ref().is_none_or(|r| {
+            let matches_rcpt = sub.recipient.as_ref().map_or(!recipient_only, |r| {
                 let norm = r.to_ascii_lowercase();
                 receipts.iter().any(|rcpt| rcpt.recipient_name == norm)
             });
@@ -4590,6 +4600,74 @@ where
         }
     }
 
+    /// Find the receipt IDs a peer may add to already stored tree messages. The
+    /// caller holds `enqueue_gate` through import and admission.
+    fn new_tree_receipt_ids<'a>(
+        &self,
+        receipts: impl IntoIterator<Item = &'a DeliveryReceipt>,
+    ) -> Vec<(WireMessage, BTreeSet<Iri>)> {
+        let mut by_message = BTreeMap::<_, BTreeSet<_>>::new();
+        for receipt in receipts {
+            by_message
+                .entry(&receipt.message_id)
+                .or_default()
+                .insert(receipt.recipient_id.clone());
+        }
+        by_message
+            .into_iter()
+            .filter_map(|(id, mut ids)| {
+                let message = self.store.get_wire_message(id).ok().flatten()?;
+                if !matches!(message.to, WireAddress::Tree { .. }) {
+                    return None;
+                }
+                for existing in self.store.list_wire_receipts(id).ok()? {
+                    ids.remove(&existing.recipient_id);
+                }
+                (!ids.is_empty()).then_some((message, ids))
+            })
+            .collect()
+    }
+
+    fn admit_imported_tree_receipts(
+        self: &Arc<Self>,
+        from_peer_id: u64,
+        candidates: Vec<(WireMessage, BTreeSet<Iri>)>,
+        report: &WireImportReport,
+        now: &At,
+        notify_receipts: bool,
+        first_holds: &mut Vec<FenceDiagnostic>,
+    ) {
+        for (message, ids) in candidates {
+            if report.rejects(&message.id) {
+                continue;
+            }
+            let Ok(mut receipts) = self.store.list_wire_receipts(&message.id) else {
+                continue;
+            };
+            // Use committed receipt state. A batch may contain several revisions
+            // for an ID, including a terminal update after its first receipt.
+            receipts.retain(|r| ids.contains(&r.recipient_id));
+            self.admit_pending_receipts(&message, &receipts);
+            self.notify_subscribers_message_scoped(&message, &receipts, true);
+            for receipt in &receipts {
+                if notify_receipts {
+                    self.notify_subscribers_receipt(receipt);
+                }
+                self.broadcast_to_peers(
+                    Some(from_peer_id),
+                    &PeerFrame::ReceiptUpdate {
+                        receipt: receipt.clone(),
+                    },
+                );
+            }
+            if let Err(error) =
+                self.schedule_dispatch(&message, &receipts, now.clone(), first_holds)
+            {
+                warn(&format!("peer message scheduling failed: {error}"));
+            }
+        }
+    }
+
     fn process_incoming_peer_frame(self: &Arc<Self>, from_peer_id: u64, frame: PeerFrame) {
         let now = now_at();
         match frame {
@@ -4620,6 +4698,7 @@ where
                         new_msgs.push(m.clone());
                     }
                 }
+                let new_tree_receipts = self.new_tree_receipt_ids(&receipts);
                 let imported = self.store.import_wire_batch(&messages, &receipts);
                 self.warn_on_import(from_peer_id, "SyncBatch", &imported);
                 // One bad item no longer drops the batch, so what is announced and dispatched
@@ -4644,6 +4723,14 @@ where
                             warn(&format!("peer message scheduling failed: {error}"));
                         }
                     }
+                    self.admit_imported_tree_receipts(
+                        from_peer_id,
+                        new_tree_receipts,
+                        &report,
+                        &now,
+                        false,
+                        &mut first_holds,
+                    );
                     for r in receipts {
                         if !report.rejects(&r.message_id) {
                             if !matches!(
@@ -4669,6 +4756,8 @@ where
                     .ok()
                     .flatten()
                     .is_some();
+                let new_tree_receipts = self
+                    .new_tree_receipt_ids(receipts.iter().filter(|r| r.message_id == message.id));
                 let imported = self
                     .store
                     .import_wire_batch(std::slice::from_ref(&message), &receipts);
@@ -4699,6 +4788,14 @@ where
                         warn(&format!("peer message scheduling failed: {error}"));
                     }
                 } else if let Ok(ref report) = imported {
+                    self.admit_imported_tree_receipts(
+                        from_peer_id,
+                        new_tree_receipts,
+                        report,
+                        &now,
+                        true,
+                        &mut first_holds,
+                    );
                     for r in &receipts {
                         if !report.rejects(&r.message_id)
                             && !matches!(
@@ -4715,6 +4812,9 @@ where
             }
             PeerFrame::ReceiptUpdate { receipt } => {
                 self.advance_peer_sync_cursors(from_peer_id, 0, 1, 0);
+                let mut first_holds = Vec::new();
+                let _order = lock(&self.enqueue_gate);
+                let new_tree_receipts = self.new_tree_receipt_ids([&receipt]);
                 let prev_rank = self
                     .store
                     .list_wire_receipts(&receipt.message_id)
@@ -4732,7 +4832,18 @@ where
                     .store
                     .import_wire_batch(&[], std::slice::from_ref(&receipt));
                 self.warn_on_import(from_peer_id, "ReceiptUpdate", &imported);
-                if imported.as_ref().is_ok_and(WireImportReport::is_clean)
+                if !new_tree_receipts.is_empty() {
+                    if let Ok(report) = &imported {
+                        self.admit_imported_tree_receipts(
+                            from_peer_id,
+                            new_tree_receipts,
+                            report,
+                            &now,
+                            true,
+                            &mut first_holds,
+                        );
+                    }
+                } else if imported.as_ref().is_ok_and(WireImportReport::is_clean)
                     && receipt.status.rank() > prev_rank
                 {
                     if !matches!(
@@ -4747,6 +4858,8 @@ where
                         &PeerFrame::ReceiptUpdate { receipt },
                     );
                 }
+                drop(_order);
+                log_first_holds(first_holds);
             }
             PeerFrame::RegistryUpdate { event } => {
                 self.advance_peer_sync_cursors(from_peer_id, 0, 0, 1);

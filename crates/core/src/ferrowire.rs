@@ -39,7 +39,7 @@ pub fn fallback_agent_iri(name_key: &str) -> Iri {
     Iri::parse(&format!("urn:fl:agent:{norm}")).expect("urn:fl:agent:<slug> is a valid IRI")
 }
 
-/// Parse a role selector in `@role:<role>` or `@area:<slug>/<role>` (or `agent-msg register --role`),
+/// Parse a role selector in `@role:<role>`, `@area:<slug>/<role>` or `@tree:<slug>/<role>`,
 /// accepting built-in roles, `custom:<slug>`, or a bare `<slug>` mapped to `AgentRole::Custom`.
 pub fn parse_role_selector(raw: &str) -> Result<AgentRole, StateError> {
     AgentRole::from_wire(raw).or_else(|_| validate_slug(raw).map(AgentRole::Custom))
@@ -66,6 +66,11 @@ pub enum WireAddress {
     /// extra areas include that area, when the area is virtual (has no path). A bare
     /// `ops` stays the persona `ops`; `@council` and `@all` are never groups.
     Group(String),
+    /// An area and its logical descendants (`@tree:<slug>[/<role>]`).
+    Tree {
+        area: String,
+        role: Option<AgentRole>,
+    },
 }
 
 /// The area whose agents `@council` reaches, besides every strategist.
@@ -106,6 +111,18 @@ impl WireAddress {
                 validate_slug(rest).map_err(|_| StateError::InvalidAddress(raw.to_string()))?;
             return Ok(Self::Area(area));
         }
+        if let Some(rest) = trimmed.strip_prefix("@tree:") {
+            let (area_raw, role_raw) = rest
+                .split_once('/')
+                .map_or((rest, None), |(area, role)| (area, Some(role)));
+            let area =
+                validate_slug(area_raw).map_err(|_| StateError::InvalidAddress(raw.to_string()))?;
+            let role = role_raw
+                .map(parse_role_selector)
+                .transpose()
+                .map_err(|_| StateError::InvalidAddress(raw.to_string()))?;
+            return Ok(Self::Tree { area, role });
+        }
         if let Some(role_raw) = trimmed.strip_prefix("@role:") {
             let role = parse_role_selector(role_raw)
                 .map_err(|_| StateError::InvalidAddress(raw.to_string()))?;
@@ -133,6 +150,11 @@ impl WireAddress {
             Self::AreaRole { area, role } => format!("@area:{area}/{}", role.as_wire()),
             Self::Council => "@council".to_string(),
             Self::Group(g) => format!("@{g}"),
+            Self::Tree { area, role: None } => format!("@tree:{area}"),
+            Self::Tree {
+                area,
+                role: Some(role),
+            } => format!("@tree:{area}/{}", role.as_wire()),
         }
     }
 }
@@ -461,8 +483,9 @@ impl WireImportReport {
     }
 }
 
-/// Resolve `to` against the current `AgentRegistry` roster (spec §1.2).
+/// Resolve a legacy address against the current `AgentRegistry` roster (spec §1.2).
 /// Returns `(recipient_id, recipient_name)` pairs in deterministic order.
+/// A tree address uses its origin's stored receipts and does not expand here.
 ///
 /// `areas` is the registry's areas: a [`WireAddress::Group`] reaches its members only when the
 /// area it names is there and is virtual, so a mistyped or non-virtual `@name` reaches no one.
@@ -566,7 +589,18 @@ pub fn resolve_recipients(
             out.sort_by(|a, b| a.1.cmp(&b.1));
             out
         }
+        WireAddress::Tree { .. } => Vec::new(),
     }
+}
+
+/// Validate a local send before claiming its message ID or writing history.
+pub fn check_local_wire_address(to: &WireAddress) -> Result<(), crate::store::StoreError> {
+    if matches!(to, WireAddress::Tree { .. }) {
+        return Err(crate::store::StoreError::InvalidState(
+            "Tree addresses are read-only in this release".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a send to `@<area_key>` when that is not a virtual area of `areas`: a typo or a real
@@ -685,6 +719,7 @@ mod tests {
             // A selector name that is not a prefix form stays a group, never a selector.
             ("@area", WireAddress::Group("area".into()), "@area"),
             ("@role", WireAddress::Group("role".into()), "@role"),
+            ("@TrEe", WireAddress::Group("tree".into()), "@tree"),
             (
                 "@area:FerroLoop",
                 WireAddress::Area("ferroloop".into()),
@@ -734,6 +769,30 @@ mod tests {
                 },
                 "@area:ferroloop/lead",
             ),
+            (
+                " @tree:FerroLoop ",
+                WireAddress::Tree {
+                    area: "ferroloop".into(),
+                    role: None,
+                },
+                "@tree:ferroloop",
+            ),
+            (
+                "@tree:Kaggle/SCRIBE",
+                WireAddress::Tree {
+                    area: "kaggle".into(),
+                    role: Some(AgentRole::Journalist),
+                },
+                "@tree:kaggle/journalist",
+            ),
+            (
+                "@tree:Kaggle/Auditor",
+                WireAddress::Tree {
+                    area: "kaggle".into(),
+                    role: Some(AgentRole::Custom("auditor".into())),
+                },
+                "@tree:kaggle/custom:auditor",
+            ),
         ];
 
         for (raw, expected, wire) in cases {
@@ -753,6 +812,11 @@ mod tests {
 
         for bad in [
             "",
+            "@Tree:ferroloop",
+            "@tree:",
+            "@tree:/lead",
+            "@tree:ferroloop/",
+            "@tree:ferroloop/lead/assistant",
             "@",
             "@1ops",
             "@o ps",

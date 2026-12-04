@@ -12,7 +12,8 @@ use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, MessageKind, SendWireArgs, ThreadId, WireFilter,
     WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage, check_group_address,
-    resolve_recipients, validate_sender_name, validate_subject, validate_wire_body,
+    check_local_wire_address, resolve_recipients, validate_sender_name, validate_subject,
+    validate_wire_body,
 };
 use fl_core::ids::{Kind, MessageId};
 use fl_core::iri::Iri;
@@ -167,6 +168,7 @@ impl FerroStore {
         awaiting_daemon: bool,
         once: bool,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
+        check_local_wire_address(&args.to)?;
         if once && args.id.is_none() {
             return Err(StoreError::InvalidState(
                 "Wire send-once requires a message id".into(),

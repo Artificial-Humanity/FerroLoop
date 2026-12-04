@@ -2617,7 +2617,7 @@ const AGENT_REGISTRY_CASES: usize = 14;
 /// How many cases [`state_store`] runs. Update deliberately — see [`run_suite`].
 const STATE_STORE_CASES: usize = 11;
 /// How many cases [`message_store`] runs. Update deliberately — see [`run_suite`].
-const MESSAGE_STORE_CASES: usize = 11;
+const MESSAGE_STORE_CASES: usize = 12;
 /// How many cases [`workflow_store`] runs. Update deliberately — see [`run_suite`].
 const WORKFLOW_STORE_CASES: usize = 3;
 
@@ -2667,6 +2667,7 @@ pub fn message_store<S: MessageStore + AgentRegistry + Catalog + Handles, G>(
         direct_and_unregistered_persona_addressing_round_trips_across_registration::<S>,
         group_selectors_expand_active_agents_and_exclude_sender::<S>,
         council_and_virtual_group_selectors_reach_their_members::<S>,
+        tree_import_waits_for_origin_receipts::<S>,
         ask_reply_and_thread_indexing_validate_and_correlate::<S>,
         receipt_transitions_and_batch_imports_converge_monotonically::<S>,
         wire_import_deduplicates_and_refuses_tampered_message::<S>,
@@ -4895,6 +4896,116 @@ fn council_and_virtual_group_selectors_reach_their_members<
         names(send("@area:ferroloop", 24).unwrap().1),
         ["bea", "di", "ed"]
     );
+}
+
+fn tree_import_waits_for_origin_receipts<S: MessageStore + AgentRegistry>(s: &S) {
+    use crate::agent::{AgentRole, RegisterAgentArgs};
+    use crate::ferrowire::{
+        DeliveryReceipt, DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
+        WireFilter, WireMessage,
+    };
+    use crate::ids::{MessageId, seq_iri};
+
+    let at = At::from_unix_millis(10);
+    let local = s
+        .register_agent(RegisterAgentArgs {
+            display_name: "Local".into(),
+            email: None,
+            project: "ops".into(),
+            role: AgentRole::Tester,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: at.clone(),
+            by: "owner".into(),
+        })
+        .unwrap();
+    let message = WireMessage {
+        id: MessageId(seq_iri(901)),
+        thread_id: MessageId(seq_iri(901)),
+        reply_to: None,
+        correlation_id: None,
+        sender_id: None,
+        sender_name: "owner".into(),
+        sender_host: Some("origin".into()),
+        to: WireAddress::parse("@tree:ops/tester").unwrap(),
+        kind: MessageKind::Mail,
+        urgency: MessageUrgency::Normal,
+        durable: false,
+        subject: "A message from the origin".into(),
+        body: "Only the sender's recipients see this".into(),
+        created_at: at.clone(),
+        deadline_at: None,
+    };
+    let send = SendWireArgs {
+        id: Some(message.id.clone()),
+        sender_id: None,
+        sender_name: message.sender_name.clone(),
+        sender_host: None,
+        to: message.to.clone(),
+        kind: message.kind,
+        urgency: message.urgency,
+        durable: message.durable,
+        subject: message.subject.clone(),
+        body: message.body.clone(),
+        reply_to: None,
+        thread_id: None,
+        deadline_at: None,
+        at: at.clone(),
+    };
+    assert!(s.send_wire(send.clone()).is_err());
+    assert!(s.send_wire_awaiting_daemon(send.clone()).is_err());
+    assert!(s.send_wire_once_awaiting_daemon(send.clone()).is_err());
+    assert!(s.wire_messages_after(0).unwrap().is_empty());
+    assert!(s.wire_receipts_after(0).unwrap().is_empty());
+    assert!(s.list_wire_awaiting_daemon().unwrap().is_empty());
+
+    let json = serde_json::to_string(&message).unwrap();
+    let decoded = serde_json::from_str(&json).unwrap();
+    let first = s.import_wire_batch(&[decoded], &[]).unwrap();
+    assert!(first.is_clean());
+    assert_eq!(first.imported_messages, 1);
+    assert_eq!(
+        s.get_wire_message(&message.id).unwrap(),
+        Some(message.clone())
+    );
+    assert_eq!(s.wire_messages_after(0).unwrap()[0].1, message);
+    assert!(s.list_wire_receipts(&message.id).unwrap().is_empty());
+    assert!(s.wire_receipts_after(0).unwrap().is_empty());
+    assert!(s.send_wire_once_awaiting_daemon(send).is_err());
+
+    let receipt = DeliveryReceipt {
+        message_id: message.id.clone(),
+        recipient_id: seq_iri(902),
+        recipient_name: "remote".into(),
+        status: DeliveryStatus::Pending,
+        attempts: 0,
+        updated_at: at,
+        acked_at: None,
+    };
+    let later = s
+        .import_wire_batch(&[], std::slice::from_ref(&receipt))
+        .unwrap();
+    assert!(later.is_clean());
+    assert_eq!(later.imported_receipts, 1);
+    assert_eq!(
+        s.list_wire_receipts(&message.id).unwrap(),
+        [receipt.clone()]
+    );
+    let inbox = |recipient: String| {
+        s.list_wire_inbox(&WireFilter {
+            recipient: Some(recipient),
+            unread_only: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    assert!(inbox(local.name_key).is_empty());
+    assert_eq!(inbox(receipt.recipient_name.clone())[0].receipt, receipt);
+    assert_eq!(s.wire_receipts_after(0).unwrap()[0].1, receipt);
+    let replay = s.import_wire_batch(&[message], &[receipt]).unwrap();
+    assert!(replay.is_clean());
+    assert_eq!((replay.imported_messages, replay.imported_receipts), (0, 0));
 }
 
 fn ask_reply_and_thread_indexing_validate_and_correlate<S: MessageStore>(s: &S) {
