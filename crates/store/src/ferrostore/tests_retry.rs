@@ -633,7 +633,7 @@ pub(super) fn run_public_writes_over<G>(fresh: impl Fn() -> (FerroStore, G)) {
                 },
                 true,
                 Some(&operation),
-                &[],
+                Default::default(),
             )
             .unwrap();
         store
@@ -647,7 +647,7 @@ pub(super) fn run_public_writes_over<G>(fresh: impl Fn() -> (FerroStore, G)) {
                 },
                 true,
                 None,
-                &[],
+                Default::default(),
             )
             .unwrap();
     }
@@ -740,7 +740,7 @@ fn a_remote_project_delete_rechecks_the_roster_when_registration_wins_the_cas() 
         },
         true,
         None,
-        &[],
+        Default::default(),
     );
     assert!(matches!(
         result,

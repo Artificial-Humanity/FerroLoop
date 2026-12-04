@@ -147,6 +147,7 @@ const fn method(name: &'static str, scope: Scope, writes: bool) -> MethodRule {
     }
 }
 
+pub(super) const COMMIT_REGISTRY_IMPORT: &str = "commit_registry_import";
 pub(super) const REGISTRY_STORE_PATH_METHOD: &str = "registry_store_path";
 
 /// Every method the server answers, and the only place a method's scope is
@@ -179,6 +180,7 @@ pub(super) const METHODS: &[MethodRule] = &[
     method("search_hybrid", Scope::Read, false),
     method("search_knowledge", Scope::Read, false),
     method("commit_txn", Scope::Write, true),
+    method(COMMIT_REGISTRY_IMPORT, Scope::Write, true),
     method("put_doc", Scope::Write, true),
     method("delete_doc", Scope::Write, true),
     method("publish_mq", Scope::Write, true),
@@ -1469,6 +1471,16 @@ fn recv_auth(read: &mut dyn JsonIo) -> Result<Value, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_import_commit_requires_write_scope_and_request_deduplication() {
+        assert!(authorize(Scope::Read, COMMIT_REGISTRY_IMPORT).is_err());
+        assert!(
+            authorize(Scope::Write, COMMIT_REGISTRY_IMPORT)
+                .unwrap()
+                .writes
+        );
+    }
 
     #[test]
     fn tiered_mq_rpc_scopes_and_dedup_classification() {

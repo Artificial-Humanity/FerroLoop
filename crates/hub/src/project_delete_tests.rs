@@ -1524,6 +1524,92 @@ fn active_agents_refuse_the_deletion_and_are_named() {
 }
 
 #[test]
+fn sibling_assignment_change_before_project_effect_preserves_the_agent() {
+    use fl_core::agent::{RegistryEvent, RegistryEventKind};
+    for decommission in [false, true] {
+        let fx = Fx::new();
+        fx.virtual_group("Source");
+        fx.virtual_group("Sibling");
+        fx.virtual_group("Destination");
+        fx.agent("Ada", "source", AgentRole::Assistant, &[]);
+        hooks::before_membership_effects(|store| {
+            let mut ada = store.agent_by_name("ada").unwrap().unwrap();
+            let at = At::from_unix_millis(30);
+            ada.project = "sibling".into();
+            ada.updated_at = at.clone();
+            let events = [RegistryEvent {
+                event_id: fl_core::ids::seq_iri(9),
+                at,
+                by: "sync-fixture".into(),
+                kind: RegistryEventKind::AgentUpsert(ada),
+            }];
+            // Inject an already committed competing assignment between the snapshots.
+            store.import_registry_events(&events).unwrap();
+        });
+        let error = fx
+            .call(
+                "source",
+                &DeleteRequest {
+                    reassign_to: (!decommission).then(|| "destination".into()),
+                    decommission_agents: decommission,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, DeleteError::Init(InitError::Conflict(_))),
+            "{error}"
+        );
+        assert!(error.to_string().contains("changed before"), "{error}");
+        let store = fx.ws();
+        let ada = store.agent_by_name("ada").unwrap().unwrap();
+        assert_eq!(ada.project, "sibling");
+        assert_eq!(ada.status, AgentStatus::Active);
+        assert!(store.get_area("source").unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_catalog_project_rebound_or_populated_after_selection_survives_deletion() {
+    use fl_core::store::Tracker;
+    for rename in [false, true] {
+        let fx = Fx::new();
+        let project = fx.ws().add_project("/work/notes").unwrap();
+        let workspace = fx.paths.workspace_store.clone();
+        let selected = project.clone();
+        hooks::before_unregister(move || {
+            let store = fl_store::open_store(&workspace).unwrap();
+            if rename {
+                store.set_project_root(&selected, "/work/sibling").unwrap();
+            } else {
+                store.add_record(&selected, "new record").unwrap();
+            }
+        });
+        let error = fx.call("notes", &DeleteRequest::default()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(if rename { "changed" } else { "records" }),
+            "{error}"
+        );
+        let store = fx.ws();
+        let kept = store.get_project(&project).unwrap().unwrap();
+        assert_eq!(
+            kept.root,
+            if rename {
+                "/work/sibling"
+            } else {
+                "/work/notes"
+            }
+        );
+        assert_eq!(
+            store.list_records(&project).unwrap().len(),
+            usize::from(!rename)
+        );
+    }
+}
+
+#[test]
 fn an_ordinary_import_after_membership_selection_cannot_trigger_legacy_member_effects() {
     use fl_core::agent::{RegistryEvent, RegistryEventKind};
 

@@ -1677,7 +1677,7 @@ where
         workspace_store,
         &edit,
         planned_config(&resolved)?,
-        &[],
+        Default::default(),
         |doc| {
             check_virtual_projects(
                 placement.missing.iter().map(|area| area.area_key.as_str()),
@@ -1811,7 +1811,7 @@ where
         ws,
         &edit,
         None,
-        &[],
+        Default::default(),
         |doc| {
             check_virtual_projects(
                 std::iter::once(area.area_key.as_str()).chain(

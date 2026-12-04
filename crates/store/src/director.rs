@@ -283,10 +283,20 @@ pub enum ProjectAreaEdit<'a> {
     },
 }
 
+/// External membership and catalog selection for one final project transaction.
+#[derive(Default, Clone, Copy)]
+pub struct ProjectAreaBindings<'a> {
+    pub slugs: &'a [String],
+    pub incomplete_store_scan: bool,
+    /// Catalog rows selected for removal, including their original roots.
+    pub catalog: Option<&'a [fl_core::Project]>,
+}
+
 #[derive(Default)]
 pub(crate) struct ProjectAreaPlan {
     pub upserts: Vec<AreaRecord>,
     pub delete: Option<AreaRecord>,
+    pub remove_projects: Vec<fl_core::ids::ProjectId>,
     pub audits: Vec<AuthorityAudit>,
 }
 
@@ -306,7 +316,7 @@ impl ProjectAreaEdit<'_> {
         read_setting: impl FnOnce() -> Result<DirectorSetting, StoreError>,
         format_version: impl FnOnce() -> Result<Option<u64>, StoreError>,
         final_membership: Option<impl FnOnce() -> Result<ProjectMembershipRows, StoreError>>,
-        project_slugs: &[String],
+        bindings: ProjectAreaBindings<'_>,
     ) -> Result<ProjectAreaPlan, DirectorEditError> {
         let mut areas: BTreeMap<_, _> = list_areas()?
             .into_iter()
@@ -399,8 +409,25 @@ impl ProjectAreaEdit<'_> {
                 }
                 if let Some(read_membership) = final_membership {
                     let (agents, projects) = read_membership()?;
+                    if let Some(expected) = bindings.catalog {
+                        let current = projects
+                            .iter()
+                            .filter(|p| {
+                                fl_core::state::catalog_project_slug(&p.root).as_deref()
+                                    == Some(key)
+                            })
+                            .collect::<Vec<_>>();
+                        if current.len() != expected.len()
+                            || current.iter().any(|p| !expected.contains(p))
+                        {
+                            return Err(DirectorEditError::ProjectChanged(key.to_owned()));
+                        }
+                        plan.remove_projects
+                            .extend(current.into_iter().map(|p| p.id.clone()));
+                    }
                     let assignments = ProjectAssignments::new(areas.values())
-                        .with_project_slugs(project_slugs)
+                        .with_project_slugs(bindings.slugs)
+                        .with_incomplete_store_scan(bindings.incomplete_store_scan)
                         .with_catalog_projects(&projects);
                     let mut active = assignments.for_project(key).deletion_members(&agents)?;
                     if !active.is_empty() {

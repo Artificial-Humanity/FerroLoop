@@ -39,7 +39,7 @@ use crate::project_init::{
     default_purpose, failed, invalid, recover_project_configuration, same_root,
 };
 use crate::project_list::{
-    ProjectSummary, StoreHint, external_project_slugs, held_slug, list_projects_from_entries,
+    ExternalBindings, ProjectSummary, StoreHint, held_slug, list_projects_from_entries,
 };
 
 /// The extension of a FerroStore file.
@@ -697,7 +697,8 @@ impl CurrentBindings {
         let st = |e: StoreError| failed(format!("workspace store: {e}"));
         let entries = config_entries(doc, &ctx.paths.config_path)?;
         let held = ws.list_projects().map_err(st)?;
-        let listed = list_projects_from_entries(&entries, ctx.stores, &held, ws)?;
+        let listed =
+            list_projects_from_entries(&ctx.paths.store_dir, &entries, ctx.stores, &held, ws)?;
         let area = ws.get_area(slug).map_err(st)?;
         Ok(Self {
             entries,
@@ -856,11 +857,22 @@ where
         let config = ConfigSnapshot::read(&ctx.paths.config_path)?;
         let entries = config_entries(&config.document()?, &ctx.paths.config_path)?;
         let held = ws.list_projects().map_err(st)?;
-        let project_slugs = external_project_slugs(&entries, ctx.stores);
         let areas = ws.list_areas().map_err(st)?;
+        let bindings = ExternalBindings::read(
+            &entries,
+            ctx.stores,
+            Some(&ctx.paths.store_dir),
+            areas
+                .iter()
+                .filter(|area| {
+                    area.area_key == slug && !area.name.trim().eq_ignore_ascii_case(&slug)
+                })
+                .map(|area| area.name.as_str()),
+        );
         let agents = ws.list_agents(None, false).map_err(st)?;
         ProjectAssignments::new(&areas)
-            .with_project_slugs(&project_slugs)
+            .with_project_slugs(&bindings.slugs)
+            .with_incomplete_store_scan(bindings.incomplete)
             .with_catalog_projects(&held)
             .for_project(&slug)
             .deletion_members(&agents)
@@ -931,13 +943,15 @@ where
     let ws = open_workspace()?;
     let _assignments = if req.reassign_to.is_some() || req.decommission_agents {
         Some(
-            lifecycle::protect_registry_assignments(&ws, caller).map_err(|error| {
-                if let lifecycle::LifecycleError::Conflict(detail) = error {
-                    conflict(detail)
-                } else {
-                    failed(error.to_string())
-                }
-            })?,
+            lifecycle::RegistryAuthorityGuard::acquire(&ws, true)
+                .map_err(lifecycle::LifecycleError::from)
+                .map_err(|error| {
+                    if let lifecycle::LifecycleError::Conflict(detail) = error {
+                        conflict(detail)
+                    } else {
+                        failed(error.to_string())
+                    }
+                })?,
         )
     } else {
         None
@@ -954,6 +968,16 @@ where
         return Err(InitError::NotFound(format!("no project `{slug}`")).into());
     };
     let at = fl_exec::stamp::now();
+    let held_projects: Vec<_> = held
+        .iter()
+        .filter(|p| held_slug(&p.root).as_deref() == Some(slug.as_str()))
+        .cloned()
+        .collect();
+    let display = area
+        .as_ref()
+        .map(|a| a.name.as_str())
+        .filter(|name| !name.trim().eq_ignore_ascii_case(&slug));
+    let bindings = ExternalBindings::read(&entries, ctx.stores, Some(&paths.store_dir), display);
     let edit = ProjectAreaEdit::Delete {
         key: &slug,
         before: area.as_ref(),
@@ -970,9 +994,9 @@ where
         .into());
     }
     let areas = ws.list_areas().map_err(st)?;
-    let project_slugs = external_project_slugs(&entries, ctx.stores);
     let assignments = ProjectAssignments::new(&areas)
-        .with_project_slugs(&project_slugs)
+        .with_project_slugs(&bindings.slugs)
+        .with_incomplete_store_scan(bindings.incomplete)
         .with_catalog_projects(&held);
     let membership = assignments.for_project(&slug);
     let everyone = ws.list_agents(None, false).map_err(st)?;
@@ -1046,6 +1070,13 @@ where
     // Validate every affected assignment before creating a destination or decommissioning
     // the first seat. The registry also checks each write against the current record.
     for agent in &agents {
+        if ws.agent_by_name(&agent.name_key).map_err(st)?.as_ref() != Some(*agent) {
+            return Err(conflict(format!(
+                "agent `{}` changed before the project membership update; retry",
+                agent.display_name
+            ))
+            .into());
+        }
         if req.reassign_to.is_some() {
             registry_policy.check_registration(&agent.role, true, Some(agent))
         } else {
@@ -1056,13 +1087,8 @@ where
 
     // The workspace store's own rows for this project (`fl project add`, the Hub's records):
     // they go with it, or the list would keep it. A row that holds data stops the deletion.
-    let held_ids: Vec<fl_core::ids::ProjectId> = held
-        .iter()
-        .filter(|p| held_slug(&p.root).as_deref() == Some(slug.as_str()))
-        .map(|p| p.id.clone())
-        .collect();
-    for id in &held_ids {
-        check_project_removable(&*ws, id).map_err(|e| {
+    for project in &held_projects {
+        check_project_removable(&*ws, &project.id).map_err(|e| {
             invalid(format!(
                 "refusing to delete `{slug}`: the workspace store holds data for it ({e}). \
                  Nothing was changed"
@@ -1198,8 +1224,31 @@ where
         &ws,
         &edit,
         Some(ConfigMutation::Remove),
-        &project_slugs,
+        fl_store::director::ProjectAreaBindings {
+            slugs: &bindings.slugs,
+            incomplete_store_scan: bindings.incomplete,
+            catalog: Some(&held_projects),
+        },
         |doc| {
+            // Reconciliation may accept a change to another project. Its exact binding
+            // can determine whether this project's display name is a member assignment.
+            if let Some(name) = display.and_then(|n| fl_core::state::validate_slug(n.trim()).ok()) {
+                let current_entries = config_entries(doc, &paths.config_path)?;
+                let current = ExternalBindings::read(
+                    &current_entries,
+                    ctx.stores,
+                    Some(&paths.store_dir),
+                    display,
+                );
+                let known = bindings.slugs.contains(&name);
+                if known != current.slugs.contains(&name)
+                    || (!known && bindings.incomplete != current.incomplete)
+                {
+                    return Err(conflict(format!(
+                        "project bindings for `{slug}` changed after preflight; retry"
+                    )));
+                }
+            }
             if dir.is_none() && store.is_none() {
                 return Ok(());
             }
@@ -1226,14 +1275,6 @@ where
             return Err(DeleteError::ActiveAgents { agents });
         }
         Err(error) => return Err(InitError::from(error).into()),
-    }
-    for id in &held_ids {
-        ws.remove_project(id).map_err(|e| {
-            failed(format!(
-                "`{slug}` is unregistered, but the workspace store's own row for it could not be \
-                 removed: {e}. Nothing on disk was deleted"
-            ))
-        })?;
     }
     #[cfg(test)]
     hooks::run_after_unregister();

@@ -35,7 +35,7 @@ pub(crate) const DEFAULT_PROJECT: &str = "ferroloop";
 const RESERVED_PROJECT: &str = "fl";
 const MAX_PROJECT_LEN: usize = 64;
 /// Most directory entries the project scan reads.
-const MAX_PROJECT_SCAN: usize = 200;
+use crate::project_list::MAX_PROJECT_SCAN;
 const MAX_TITLE_CHARS: usize = 500;
 const MAX_RECORD_ID_LEN: usize = 256;
 

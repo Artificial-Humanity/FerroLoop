@@ -4133,8 +4133,11 @@ fn deletion_requires_exact_membership_for_effects_and_counts_unique_legacy_alias
 fn exact_project_bindings_without_area_rows_win_over_nested_display_names() {
     use fl_core::agent::{AgentRole, AgentStatus, RegistryEvent, RegistryEventKind};
 
-    for (source, listing_slug, deletion, rename_catalog) in [
+    for (source, listing_slug, deletion, changed) in [
         ("config", "notes", None, false),
+        ("config", "notes", None, true),
+        ("legacy-store", "notes", None, false),
+        ("store", "notes", None, true),
         (
             "store",
             "notes",
@@ -4169,6 +4172,13 @@ fn exact_project_bindings_without_area_rows_win_over_nested_display_names() {
         match source {
             "config" => {
                 use std::io::Write;
+                let original = fs::read(hub.config()).unwrap();
+                if changed {
+                    let config = hub.config();
+                    crate::project_delete::hooks::before_unregister(move || {
+                        fs::write(config, original).unwrap()
+                    });
+                }
                 let mut file = fs::OpenOptions::new()
                     .append(true)
                     .open(hub.config())
@@ -4180,15 +4190,22 @@ fn exact_project_bindings_without_area_rows_win_over_nested_display_names() {
                 )
                 .unwrap();
             }
-            "store" => {
-                fs::File::create(hub.data_file(&format!("{listing_slug}.fls"))).unwrap();
+            "store" | "legacy-store" => {
+                let ext = if source == "store" { "fls" } else { "redb" };
+                let path = hub.data_file(&format!("{listing_slug}.{ext}"));
+                fs::File::create(&path).unwrap();
+                if changed {
+                    crate::project_delete::hooks::before_unregister(move || {
+                        fs::remove_file(path).unwrap()
+                    });
+                }
             }
             "catalog" => {
                 let project = hub
                     .workspace()
                     .add_project(hub.work("notes").to_str().unwrap())
                     .unwrap();
-                if rename_catalog {
+                if changed {
                     let physical = hub.state.config.store_path.with_extension("fls");
                     let renamed = hub.work("renamed");
                     crate::project_delete::hooks::before_unregister(move || {
@@ -4236,18 +4253,35 @@ fn exact_project_bindings_without_area_rows_win_over_nested_display_names() {
                 .find(|project| project.slug == "beta-notes")
                 .unwrap();
             assert_eq!(nested.active_agent_count, 0);
-            continue;
         }
-
-        assert_eq!(hub.entry(listing_slug)["active_agent_count"], 1, "{source}");
+        if listing_slug == "Notes" || source == "legacy-store" {
+            assert!(hub.entry(listing_slug).is_null(), "{source}");
+        } else {
+            assert_eq!(hub.entry(listing_slug)["active_agent_count"], 1, "{source}");
+        }
         assert_eq!(hub.entry("beta-notes")["active_agent_count"], 0, "{source}");
 
         let original = fs::read(hub.config()).unwrap();
         let resp = hub.delete(OWNER, "beta-notes", deletion.as_ref());
-        if rename_catalog {
+        if changed {
             assert_eq!(resp.status, 409, "{source}: {}", text_of(&resp));
-            assert_eq!(body_of(&resp)["active_agents"], json!(["Ada"]));
-            assert_eq!(fs::read(hub.config()).unwrap(), original);
+            if source == "catalog" {
+                assert_eq!(body_of(&resp)["active_agents"], json!(["Ada"]));
+            } else {
+                assert!(
+                    error_of(&resp).contains("bindings"),
+                    "{source}: {}",
+                    text_of(&resp)
+                );
+            }
+            if source != "config" {
+                assert_eq!(fs::read(hub.config()).unwrap(), original);
+            }
+            assert!(
+                fs::read_to_string(hub.config())
+                    .unwrap()
+                    .contains("beta-notes")
+            );
             assert!(!crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
         } else {
             assert_eq!(resp.status, 200, "{source}: {}", text_of(&resp));
@@ -4260,11 +4294,63 @@ fn exact_project_bindings_without_area_rows_win_over_nested_display_names() {
         assert_eq!(ada.status, AgentStatus::Active, "{source}");
         assert_eq!(
             store.get_area("beta-notes").unwrap().is_some(),
-            rename_catalog,
+            changed,
             "{source}"
         );
         assert!(store.get_area("notes").unwrap().is_none(), "{source}");
     }
+}
+
+#[test]
+fn a_project_omitted_from_the_store_scan_still_owns_its_legacy_assignment() {
+    use fl_core::agent::{AgentRole, RegistryEvent, RegistryEventKind};
+    let hub = Hub::new();
+    assert_eq!(
+        hub.post(OWNER, &json!({"kind":"virtual", "name":"Beta"}))
+            .status,
+        201
+    );
+    assert_eq!(hub.post(OWNER, &json!({"kind":"virtual", "parent":"beta", "slug":"beta-notes", "name":"Notes","raise_format":true})).status, 201);
+    hub.agent("Ada", "beta", AgentRole::Assistant);
+    fs::create_dir_all(hub.data_file("unused").parent().unwrap()).unwrap();
+    for i in 0..225 {
+        fs::File::create(hub.data_file(&format!("legacy-{i}.fls"))).unwrap();
+    }
+    // read_dir ordering varies by filesystem. Select an actual omitted slug.
+    let listed = hub.get("/api/v1/projects").json_value().unwrap();
+    let listed = listed["projects"].as_array().unwrap();
+    let omitted = (0..225)
+        .map(|i| format!("legacy-{i}"))
+        .find(|slug| !listed.iter().any(|p| p["slug"] == *slug))
+        .unwrap();
+    {
+        let store = hub.workspace();
+        let mut nested = store.get_area("beta-notes").unwrap().unwrap();
+        nested.name = omitted.clone();
+        store.upsert_area(nested).unwrap();
+        let mut agent = store.agent_by_name("ada").unwrap().unwrap();
+        agent.project = omitted.clone();
+        store
+            .import_registry_events(&[RegistryEvent {
+                event_id: fl_core::ids::seq_iri(1),
+                at: fl_core::At::from_unix_millis(12),
+                by: "legacy".into(),
+                kind: RegistryEventKind::AgentUpsert(agent),
+            }])
+            .unwrap();
+    }
+    assert!(hub.entry(&omitted).is_null());
+    assert_eq!(hub.entry("beta-notes")["active_agent_count"], 0);
+    let resp = hub.delete(OWNER, "beta-notes", None);
+    assert_eq!(resp.status, 200, "{}", text_of(&resp));
+    assert_eq!(
+        hub.workspace()
+            .agent_by_name("ada")
+            .unwrap()
+            .unwrap()
+            .project,
+        omitted
+    );
 }
 
 #[test]

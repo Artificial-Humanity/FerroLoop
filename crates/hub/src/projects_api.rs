@@ -119,7 +119,14 @@ fn list_with_held(
     let held = ws
         .list_projects()
         .map_err(|e| InitError::Failed(format!("workspace store: {e}")))?;
-    list_projects_with_projection(&paths.config_path, hints, &held, ws, projection)
+    list_projects_with_projection(
+        Some(&paths.store_dir),
+        &paths.config_path,
+        hints,
+        &held,
+        ws,
+        projection,
+    )
 }
 
 fn summary_of(

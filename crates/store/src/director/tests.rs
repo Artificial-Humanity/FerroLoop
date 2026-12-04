@@ -332,6 +332,99 @@ fn director_owner_edits_use_remote_ferrostore_transactions() {
 }
 
 #[test]
+fn project_catalog_removals_commit_with_the_area_and_receipt_on_both_engines() {
+    use fl_core::store::Tracker;
+
+    for_each_engine(|store| {
+        let at = At::from_unix_millis(20);
+        seed_director_areas(store, &at, &["leaf"]);
+        let area = store.get_area("leaf").unwrap().unwrap();
+        let first = store.add_project("/workspace/leaf").unwrap();
+        let second = store.add_project("/sibling/leaf").unwrap();
+        let catalog = store.list_projects().unwrap();
+        let edit = ProjectAreaEdit::Delete {
+            key: "leaf",
+            before: Some(&area),
+            owner: true,
+            at: &at,
+            by: "owner",
+        };
+        let operation = store.prepare_project_area_operation().unwrap();
+        let bindings = ProjectAreaBindings {
+            catalog: Some(&catalog),
+            ..Default::default()
+        };
+        store.set_project_root(&second, "/sibling/other").unwrap();
+        assert!(matches!(
+            store.edit_project_areas_with_bindings(&edit, Some(&operation), bindings),
+            Err(DirectorEditError::ProjectChanged(_))
+        ));
+        assert_eq!(store.get_area("leaf").unwrap().as_ref(), Some(&area));
+        let current = store.get_project(&first).unwrap().unwrap();
+        let selection = std::slice::from_ref(&current);
+        let bindings = ProjectAreaBindings {
+            catalog: Some(selection),
+            ..Default::default()
+        };
+        store
+            .edit_project_areas_with_bindings(&edit, Some(&operation), bindings)
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_project_area_operation(&operation, at.clone())
+                .unwrap(),
+            ProjectAreaResolution::Committed
+        );
+        assert!(store.get_area("leaf").unwrap().is_none());
+        assert!(store.get_project(&first).unwrap().is_none());
+        assert_eq!(
+            store.get_project(&second).unwrap().unwrap().root,
+            "/sibling/other"
+        );
+
+        // Data added after preflight cancels all rows and the area in that transaction.
+        seed_director_areas(store, &at, &["busy"]);
+        let area = store.get_area("busy").unwrap().unwrap();
+        let one = store.add_project("/one/busy").unwrap();
+        let two = store.add_project("/two/busy").unwrap();
+        let catalog = [
+            store.get_project(&one).unwrap().unwrap(),
+            store.get_project(&two).unwrap().unwrap(),
+        ];
+        let edit = ProjectAreaEdit::Delete {
+            key: "busy",
+            before: Some(&area),
+            owner: true,
+            at: &at,
+            by: "owner",
+        };
+        store.check_project_area_edit(&edit).unwrap();
+        store.add_record(&two, "retained").unwrap();
+        let operation = store.prepare_project_area_operation().unwrap();
+        let bindings = ProjectAreaBindings {
+            catalog: Some(&catalog),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .edit_project_areas_with_bindings(&edit, Some(&operation), bindings)
+                .unwrap_err()
+                .to_string()
+                .contains("records")
+        );
+        assert_eq!(
+            store
+                .resolve_project_area_operation(&operation, at)
+                .unwrap(),
+            ProjectAreaResolution::Cancelled
+        );
+        assert_eq!(store.get_area("busy").unwrap().as_ref(), Some(&area));
+        assert!(store.get_project(&one).unwrap().is_some());
+        assert!(store.get_project(&two).unwrap().is_some());
+    });
+}
+
+#[test]
 fn director_edits_can_relink_a_subtree_beyond_64_links_on_both_engines() {
     for_each_engine(|store| {
         let at = At::from_unix_millis(10);
@@ -565,7 +658,14 @@ fn project_removal_revalidates_legacy_aliases_and_exact_bindings_in_the_transact
 
         let operation = store.prepare_project_area_operation().unwrap();
         store
-            .edit_project_areas_with_bindings(&edit, Some(&operation), &["Notes".into()])
+            .edit_project_areas_with_bindings(
+                &edit,
+                Some(&operation),
+                ProjectAreaBindings {
+                    slugs: &["Notes".into()],
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert!(store.get_area("leaf").unwrap().is_none());
         assert_eq!(

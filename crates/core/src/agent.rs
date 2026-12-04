@@ -275,6 +275,7 @@ pub struct ProjectAssignments<'a> {
     area_names: BTreeMap<&'a str, &'a str>,
     display_name_counts: BTreeMap<String, usize>,
     project_slugs: BTreeSet<String>,
+    store_scan_incomplete: bool,
 }
 
 impl<'a> ProjectAssignments<'a> {
@@ -292,6 +293,7 @@ impl<'a> ProjectAssignments<'a> {
             area_names,
             display_name_counts,
             project_slugs: BTreeSet::new(),
+            store_scan_incomplete: false,
         }
     }
 
@@ -299,6 +301,12 @@ impl<'a> ProjectAssignments<'a> {
     pub fn with_project_slugs(mut self, slugs: &[String]) -> Self {
         self.project_slugs
             .extend(slugs.iter().filter_map(|slug| validate_slug(slug).ok()));
+        self
+    }
+
+    /// An omitted physical slug might own a slug-shaped display name.
+    pub fn with_incomplete_store_scan(mut self, incomplete: bool) -> Self {
+        self.store_scan_incomplete = incomplete;
         self
     }
 
@@ -320,11 +328,15 @@ impl<'a> ProjectAssignments<'a> {
             {
                 return None;
             }
-            Some(if self.display_name_counts[&normalized] > 1 {
-                LegacyProjectAlias::Ambiguous(name)
-            } else {
-                LegacyProjectAlias::Unique(name)
-            })
+            Some(
+                if self.display_name_counts[&normalized] > 1
+                    || (self.store_scan_incomplete && validate_slug(name).is_ok())
+                {
+                    LegacyProjectAlias::Ambiguous(name)
+                } else {
+                    LegacyProjectAlias::Unique(name)
+                },
+            )
         });
         ProjectAssignmentMatcher { slug, legacy_alias }
     }

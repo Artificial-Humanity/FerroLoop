@@ -24,8 +24,9 @@
 //!   initialise an empty file). It never migrates.
 
 use crate::director::{
-    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit,
-    ProjectAreaOperation, ProjectAreaReceipt, ProjectAreaResolution,
+    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG,
+    ProjectAreaBindings, ProjectAreaEdit, ProjectAreaOperation, ProjectAreaReceipt,
+    ProjectAreaResolution,
 };
 use crate::manifest::{Manifest, ManifestError};
 use crate::{FerroStore, ImportReport, RedbStore, backend};
@@ -1214,12 +1215,12 @@ impl AnyStore {
         &self,
         edit: &ProjectAreaEdit<'_>,
     ) -> Result<(), DirectorEditError> {
-        self.run_project_area_edit(edit, false, None, &[])
+        self.run_project_area_edit(edit, false, None, Default::default())
     }
 
     /// Validate and commit project registry events, format changes, and authority audits together.
     pub fn edit_project_areas(&self, edit: &ProjectAreaEdit<'_>) -> Result<(), DirectorEditError> {
-        self.run_project_area_edit(edit, true, None, &[])
+        self.run_project_area_edit(edit, true, None, Default::default())
     }
 
     /// Prepare a fenced operation for a config-bearing project edit.
@@ -1238,7 +1239,7 @@ impl AnyStore {
         edit: &ProjectAreaEdit<'_>,
         operation: &ProjectAreaOperation,
     ) -> Result<(), DirectorEditError> {
-        self.run_project_area_edit(edit, true, Some(operation), &[])
+        self.run_project_area_edit(edit, true, Some(operation), Default::default())
     }
 
     /// Commit a project edit with the caller's exact bindings outside the area registry.
@@ -1247,9 +1248,9 @@ impl AnyStore {
         &self,
         edit: &ProjectAreaEdit<'_>,
         operation: Option<&ProjectAreaOperation>,
-        project_slugs: &[String],
+        bindings: ProjectAreaBindings<'_>,
     ) -> Result<(), DirectorEditError> {
-        self.run_project_area_edit(edit, true, operation, project_slugs)
+        self.run_project_area_edit(edit, true, operation, bindings)
     }
 
     /// Return a previously committed outcome or durably cancel a write that may
@@ -1270,11 +1271,11 @@ impl AnyStore {
         edit: &ProjectAreaEdit<'_>,
         apply: bool,
         operation: Option<&ProjectAreaOperation>,
-        project_slugs: &[String],
+        bindings: ProjectAreaBindings<'_>,
     ) -> Result<(), DirectorEditError> {
         match &self.backend {
-            Backend::Ferro(s) => s.edit_project_areas(edit, apply, operation, project_slugs),
-            Backend::Redb(s) => s.edit_project_areas(edit, apply, operation, project_slugs),
+            Backend::Ferro(s) => s.edit_project_areas(edit, apply, operation, bindings),
+            Backend::Redb(s) => s.edit_project_areas(edit, apply, operation, bindings),
         }
     }
 

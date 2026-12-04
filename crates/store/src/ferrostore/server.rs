@@ -1340,7 +1340,8 @@ fn dispatch(
                 }
             }
         }
-        "commit_txn" => session::commit_txn(store, &state.sessions, conn, params),
+        "commit_txn" => session::commit_txn(store, &state.sessions, conn, params, false),
+        "commit_registry_import" => session::commit_txn(store, &state.sessions, conn, params, true),
         "put_doc" => {
             let collection = param_str(params, "collection")?;
             let id = param_str(params, "id")?;
@@ -2294,11 +2295,16 @@ impl RemoteShared {
 pub(super) struct RemoteClient {
     shared: Arc<RemoteShared>,
     reader: Mutex<Option<JoinHandle<()>>>,
-    local_owner_unix: bool,
+    pub(super) local_owner_unix: bool,
 }
 
 impl RemoteClient {
     pub(super) fn registry_path(&self) -> Result<PathBuf, StoreError> {
+        self.optional_registry_path()?
+            .ok_or_else(|| backend("registry authority requires a bound workspace store"))
+    }
+
+    pub(super) fn optional_registry_path(&self) -> Result<Option<PathBuf>, StoreError> {
         if !self.local_owner_unix {
             return Err(backend(
                 "registry authority requires a local owner Unix store connection",
@@ -2311,8 +2317,12 @@ impl RemoteClient {
             backend("invalid registry authority path from the local FerroStore daemon")
         })?;
         let path = bytes.map(|bytes| PathBuf::from(OsString::from_vec(bytes)));
-        path.filter(|path| path.is_absolute())
-            .ok_or_else(|| backend("registry authority requires a bound workspace store"))
+        if path.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(backend(
+                "registry authority requires a bound workspace store",
+            ));
+        }
+        Ok(path)
     }
 
     pub(super) fn call(&self, method: &str, params: Value) -> Result<Value, StoreError> {
@@ -2358,7 +2368,7 @@ impl RemoteClient {
         session: Option<(u64, u64)>,
         reads: &[(ReadKey, String)],
         ops: &[Op],
-        silent: bool,
+        mode: super::CommitMode,
     ) -> Result<Option<u64>, StoreError> {
         let mut params = serde_json::Map::new();
         if let Some((session, base_seq)) = session {
@@ -2376,10 +2386,24 @@ impl RemoteClient {
             "ops".into(),
             Value::Array(ops.iter().map(op_value).collect()),
         );
-        if silent {
+        if matches!(mode, super::CommitMode::Silent) {
             params.insert("silent".into(), Value::Bool(true));
         }
-        let value = self.call_req("commit_txn", Value::Object(params))?;
+        let method = if matches!(mode, super::CommitMode::RegistryImport) {
+            auth::COMMIT_REGISTRY_IMPORT
+        } else {
+            "commit_txn"
+        };
+        let value = self.call_req(method, Value::Object(params)).map_err(|err| {
+            if method == auth::COMMIT_REGISTRY_IMPORT
+                && matches!(&err, StoreError::Backend(message) if message.contains("no such method `commit_registry_import`")) {
+                if let Some((id, _)) = session {
+                    self.shared.send_only("close_session", json!({"session": id}));
+                }
+                return backend(format!("{err}; update the remote FerroStore before importing agent assignments"));
+            }
+            err
+        })?;
         match value.get("committed").and_then(Value::as_bool) {
             Some(false) => Ok(None),
             Some(true) => value
@@ -3626,6 +3650,7 @@ mod tests {
             for (expected, ok) in [
                 ("get_doc", true),
                 (auth::REGISTRY_STORE_PATH_METHOD, false),
+                (auth::COMMIT_REGISTRY_IMPORT, false),
                 ("get_doc", true),
             ] {
                 let Incoming::Value(request) = wire.read_value(MAX_FRAME_BYTES as usize).unwrap()
@@ -3647,6 +3672,13 @@ mod tests {
             Some(json!("legacy"))
         );
         let error = client.registry_path().unwrap_err();
+        assert!(error.to_string().contains("no such method"), "{error}");
+        let super::super::Inner::Remote(remote) = &client.inner else {
+            unreachable!()
+        };
+        let error = remote
+            .commit_txn(None, &[], &[], super::super::CommitMode::RegistryImport)
+            .unwrap_err();
         assert!(error.to_string().contains("no such method"), "{error}");
         assert_eq!(
             client.get_doc("test", "row").unwrap(),

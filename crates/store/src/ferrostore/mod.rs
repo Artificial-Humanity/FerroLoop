@@ -947,6 +947,13 @@ fn load_full(
     })
 }
 
+#[derive(Clone, Copy)]
+enum CommitMode {
+    Normal,
+    Silent,
+    RegistryImport,
+}
+
 /// One transaction: an overlay of pending changes on a shared base state,
 /// plus the ops that produced them. The base is never changed.
 ///
@@ -957,6 +964,8 @@ struct Txn {
     base: Base,
     overlay: Overlay,
     ops: Vec<Op>,
+    /// The remote store must hold its own assignment fence during this commit.
+    commit_mode: CommitMode,
     /// A staged op failed part way. The body saw that error; a body that
     /// carries on regardless still cannot commit.
     failed: bool,
@@ -987,6 +996,7 @@ impl Txn {
             base,
             overlay: Overlay::default(),
             ops: Vec::new(),
+            commit_mode: CommitMode::Normal,
             failed: false,
         }
     }
@@ -3942,7 +3952,7 @@ impl FerroStore {
         let ops = std::mem::take(&mut txn.ops);
         let committed = {
             let _gate = lock_mutex(&self.commit_gate);
-            self.commit_remote(remote, pinned, &reads, ops, false)?
+            self.commit_remote(remote, pinned, &reads, ops, txn.commit_mode)?
         };
         match committed {
             Some(committed) => {
@@ -3969,9 +3979,10 @@ impl FerroStore {
         session: Option<(u64, u64)>,
         reads: &[(session::ReadKey, String)],
         ops: Vec<Op>,
-        silent: bool,
+        mode: CommitMode,
     ) -> Result<Option<RemoteCommit>, StoreError> {
-        let (seq, server) = match remote.commit_txn(session, reads, &ops, silent) {
+        let silent = matches!(mode, CommitMode::Silent);
+        let (seq, server) = match remote.commit_txn(session, reads, &ops, mode) {
             Ok(None) => return Ok(None),
             Ok(Some(seq)) => (seq, None),
             Err(err @ StoreError::Undelivered { .. }) => {
@@ -4046,7 +4057,17 @@ impl FerroStore {
                         None
                     } else {
                         let _gate = lock_mutex(&self.commit_gate);
-                        self.commit_remote(remote, None, &[], vec![op.clone()], silent)?
+                        self.commit_remote(
+                            remote,
+                            None,
+                            &[],
+                            vec![op.clone()],
+                            if silent {
+                                CommitMode::Silent
+                            } else {
+                                CommitMode::Normal
+                            },
+                        )?
                     };
                     if let Some(committed) = committed {
                         self.deliver_remote(committed)?;

@@ -26,8 +26,8 @@ use fl_core::store::{
 use redb::{ReadableTable, TableDefinition};
 
 use crate::director::{
-    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit,
-    ProjectAreaOperation, ProjectAreaResolution,
+    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG,
+    ProjectAreaBindings, ProjectAreaEdit, ProjectAreaOperation, ProjectAreaResolution,
 };
 use crate::{
     ALIASES, FORMAT_KEY, FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE,
@@ -646,7 +646,7 @@ impl RedbStore {
         edit: &ProjectAreaEdit<'_>,
         apply: bool,
         operation: Option<&ProjectAreaOperation>,
-        project_slugs: &[String],
+        bindings: ProjectAreaBindings<'_>,
     ) -> Result<(), DirectorEditError> {
         let tx = self.db.begin_write().map_err(backend)?;
         if let Some(operation) = operation
@@ -671,10 +671,19 @@ impl RedbStore {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok((Self::list_project_agents_in(&tx)?, projects))
             }),
-            project_slugs,
+            bindings,
         )?;
         if !apply {
             return Ok(());
+        }
+        for id in &plan.remove_projects {
+            // The write transaction excludes competing writers, so the committed read
+            // views used by this check stay current through the catalog removal.
+            fl_core::store::check_project_removable(self, id)?;
+            tx.open_table(PROJECTS)
+                .map_err(backend)?
+                .remove(id.iri().as_str())
+                .map_err(backend)?;
         }
         for area in &plan.upserts {
             self.upsert_area_in(&tx, area)?;
@@ -1196,6 +1205,14 @@ impl AgentRegistry for RedbStore {
         &self,
         events: &[RegistryEvent],
     ) -> Result<RegistryImportReport, StoreError> {
+        let _guard = if crate::registry_authority::imports_agent_assignment(events) {
+            crate::registry_authority::RegistryAuthorityGuard::for_import(
+                self.registry_path.clone(),
+                crate::BackendKind::Redb,
+            )?
+        } else {
+            None
+        };
         self.import_registry_events_in_transaction(
             events,
             crate::owner_registry::RegistryImportMode::Ordinary,

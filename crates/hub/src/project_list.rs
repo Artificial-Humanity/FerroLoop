@@ -14,7 +14,7 @@
 //!
 //! The first three make a project and win over the last, so a slug is one kind.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
@@ -62,16 +62,104 @@ pub struct ProjectSummary {
     pub active_agent_count: usize,
 }
 
+pub(crate) const MAX_PROJECT_SCAN: usize = 200;
+
 /// A per-project store file the caller knows of: its slug, and where the file is (`None` when
 /// the project is listed without one, as the Hub's default project).
 pub type StoreHint = (String, Option<PathBuf>);
 
-pub(crate) fn external_project_slugs(entries: &[ConfigEntry], stores: &[StoreHint]) -> Vec<String> {
-    entries
-        .iter()
-        .filter_map(|entry| entry.slug().filter(|slug| validate_slug(slug).is_ok()))
-        .chain(stores.iter().map(|(slug, _)| slug.clone()))
-        .collect()
+/// Binding evidence is separate from the presentation inventory. Both engines and mixed-case
+/// filenames can reserve an assignment even when the Hub does not offer that project.
+#[derive(Default)]
+pub(crate) struct ExternalBindings {
+    pub slugs: Vec<String>,
+    pub incomplete: bool,
+}
+
+impl ExternalBindings {
+    pub(crate) fn read<'a>(
+        entries: &[ConfigEntry],
+        stores: &[StoreHint],
+        dir: Option<&Path>,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let mut slugs: BTreeSet<_> = entries
+            .iter()
+            .filter_map(|entry| validate_slug(&entry.slug()?).ok())
+            .collect();
+        for (name, path) in stores {
+            if path
+                .as_ref()
+                .is_none_or(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
+                && let Ok(slug) = validate_slug(name)
+            {
+                slugs.insert(slug);
+            }
+        }
+        let mut incomplete = false;
+        let names: BTreeSet<_> = names
+            .into_iter()
+            .map(str::trim)
+            .filter(|name| validate_slug(name).is_ok())
+            .collect();
+        if let Some(dir) = dir.filter(|_| !names.is_empty()) {
+            match std::fs::read_dir(dir) {
+                Ok(items) => {
+                    for (index, item) in items.take(MAX_PROJECT_SCAN + 1).enumerate() {
+                        if index == MAX_PROJECT_SCAN {
+                            incomplete = true;
+                            break;
+                        }
+                        let Ok(item) = item else {
+                            incomplete = true;
+                            continue;
+                        };
+                        let path = item.path();
+                        if !matches!(
+                            path.extension().and_then(|s| s.to_str()),
+                            Some("fls" | "redb")
+                        ) {
+                            continue;
+                        }
+                        match item.file_type() {
+                            Ok(ty) if ty.is_file() => {
+                                if let Some(slug) = path
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .and_then(|s| validate_slug(s).ok())
+                                {
+                                    slugs.insert(slug);
+                                }
+                            }
+                            Err(_) => incomplete = true,
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) => incomplete = e.kind() != std::io::ErrorKind::NotFound,
+            }
+            if incomplete {
+                for name in names {
+                    let Ok(slug) = validate_slug(name) else {
+                        continue;
+                    };
+                    if [slug.as_str(), name].into_iter().any(|stem| {
+                        ["fls", "redb"].into_iter().any(|ext| {
+                            dir.join(format!("{stem}.{ext}"))
+                                .symlink_metadata()
+                                .is_ok_and(|m| m.is_file())
+                        })
+                    }) {
+                        slugs.insert(slug);
+                    }
+                }
+            }
+        }
+        Self {
+            slugs: slugs.into_iter().collect(),
+            incomplete,
+        }
+    }
 }
 
 /// Whether the list shows `slug` as a project and not as a virtual group: a `[[project]]` block
@@ -100,7 +188,7 @@ pub fn scan_store_dir(dir: &Path, ext: &str) -> Vec<StoreHint> {
     };
     let suffix = format!(".{ext}");
     let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for entry in entries.take(200).flatten() {
+    for entry in entries.take(MAX_PROJECT_SCAN).flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
@@ -174,6 +262,7 @@ pub fn list_projects<R: AgentRegistry + ?Sized>(
     registry: &R,
 ) -> Result<Vec<ProjectSummary>, InitError> {
     list_projects_with_projection(
+        None,
         config_path,
         stores,
         held,
@@ -182,7 +271,25 @@ pub fn list_projects<R: AgentRegistry + ?Sized>(
     )
 }
 
+/// List projects using the caller's physical store directory for assignment resolution.
+pub fn list_projects_in<R: AgentRegistry + ?Sized>(
+    paths: &InitPaths,
+    stores: &[StoreHint],
+    held: &[Project],
+    registry: &R,
+) -> Result<Vec<ProjectSummary>, InitError> {
+    list_projects_with_projection(
+        Some(&paths.store_dir),
+        &paths.config_path,
+        stores,
+        held,
+        registry,
+        HierarchyProjection::Full,
+    )
+}
+
 pub(crate) fn list_projects_with_projection<R: AgentRegistry + ?Sized>(
+    store_dir: Option<&Path>,
     config_path: &Path,
     stores: &[StoreHint],
     held: &[Project],
@@ -191,16 +298,20 @@ pub(crate) fn list_projects_with_projection<R: AgentRegistry + ?Sized>(
 ) -> Result<Vec<ProjectSummary>, InitError> {
     let doc = read_config(config_path)?;
     let entries = config_entries(&doc, config_path)?;
-    list_projects_from_entries_with_projection(&entries, stores, held, registry, projection)
+    list_projects_from_entries_with_projection(
+        store_dir, &entries, stores, held, registry, projection,
+    )
 }
 
 pub(crate) fn list_projects_from_entries<R: AgentRegistry + ?Sized>(
+    store_dir: &Path,
     entries: &[ConfigEntry],
     stores: &[StoreHint],
     held: &[Project],
     registry: &R,
 ) -> Result<Vec<ProjectSummary>, InitError> {
     list_projects_from_entries_with_projection(
+        Some(store_dir),
         entries,
         stores,
         held,
@@ -210,6 +321,7 @@ pub(crate) fn list_projects_from_entries<R: AgentRegistry + ?Sized>(
 }
 
 fn list_projects_from_entries_with_projection<R: AgentRegistry + ?Sized>(
+    store_dir: Option<&Path>,
     entries: &[ConfigEntry],
     stores: &[StoreHint],
     held: &[Project],
@@ -225,9 +337,18 @@ fn list_projects_from_entries_with_projection<R: AgentRegistry + ?Sized>(
         .collect();
     let hierarchy = AreaHierarchy::new(&areas, projection);
     let agents = registry.list_agents(None, false).map_err(st)?;
-    let project_slugs = external_project_slugs(entries, stores);
+    let bindings = ExternalBindings::read(
+        entries,
+        stores,
+        store_dir,
+        areas
+            .values()
+            .filter(|area| !area.name.trim().eq_ignore_ascii_case(&area.area_key))
+            .map(|area| area.name.as_str()),
+    );
     let assignments = ProjectAssignments::new(areas.values())
-        .with_project_slugs(&project_slugs)
+        .with_project_slugs(&bindings.slugs)
+        .with_incomplete_store_scan(bindings.incomplete)
         .with_catalog_projects(held);
     let count = |slug: &str| {
         let project = assignments.for_project(slug);
@@ -489,7 +610,7 @@ where
     let ws = open_workspace()?;
     crate::project_config_edit::recover(&paths.workspace_store, &ws, Some(&paths.config_path))?;
     let held = ws.list_projects().map_err(st)?;
-    let listed = list_projects(&paths.config_path, stores, &held, &*ws)?;
+    let listed = list_projects_in(paths, stores, &held, &*ws)?;
     let Some(current) = listed.into_iter().find(|p| p.slug == slug) else {
         return Err(InitError::NotFound(format!("no project `{slug}`")));
     };
@@ -725,7 +846,7 @@ fn refreshed<R: AgentRegistry + Catalog + ?Sized>(
     let held = ws
         .list_projects()
         .map_err(|e| failed(format!("workspace store: {e}")))?;
-    list_projects(&paths.config_path, stores, &held, ws)?
+    list_projects_in(paths, stores, &held, ws)?
         .into_iter()
         .find(|p| p.slug == slug)
         .ok_or_else(|| failed("the project vanished while it was updated"))
