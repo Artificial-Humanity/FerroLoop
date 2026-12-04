@@ -112,6 +112,8 @@ paths = [
     "submodules/FerroHost/Cargo.lock",
     "submodules/FerroHost/Cargo.toml",
     "submodules/FerroHost/LICENSE",
+    "submodules/FerroHost/README.md",
+    "submodules/FerroHost/docs/assets/ferrohost-hero.webp",
 ]
 
 [[components]]
