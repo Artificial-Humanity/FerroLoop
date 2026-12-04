@@ -9035,6 +9035,7 @@ mod tests {
                 At::from_unix_millis(20),
                 "diagnostic-recipient",
                 &mut report,
+                None,
             );
             assert_eq!(attempted, Some(true));
             assert_eq!(updated.len(), 1);
