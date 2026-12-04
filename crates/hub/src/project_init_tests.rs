@@ -2603,6 +2603,7 @@ fn explicit_parent_refuses_unusable_requests_before_project_setup() {
     assert!(!hub.base.join("home/.local/share/fl/child.fls").exists());
     assert!(!hub.config().exists());
     assert!(hub.workspace().get_area("child").unwrap().is_none());
+    drop(hub);
 
     // The malformed chain fixtures wrote raw parent links before this request. Use a
     // separate workspace to exercise the first-link format gate on its actual starting format.
