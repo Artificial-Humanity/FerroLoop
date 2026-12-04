@@ -222,8 +222,8 @@ projects with `POST`, update them with `PATCH`, and delete them with `DELETE`.
 An authenticated Owner creates nested projects and groups through
 [`POST /api/v1/projects`](hub-home-and-artifacts.md#get-apiv1projects-post-apiv1projects-patch-apiv1projectsslug-delete-apiv1projectsslug).
 Use `/` to separate nonempty display-name segments. The full display name can have up to 80
-characters, including slashes. A project can sit up to 32 parent links below its root, and each
-parent can be a directory-backed project or a virtual group.
+characters, including slashes. This form looks up existing ancestors through at most 32 parent
+links. A parent can be a directory-backed project or a virtual group.
 For example, create the virtual group `Kaggle` with `fl project create --virtual --name Kaggle`,
 then submit the child to the Owner API:
 
@@ -236,9 +236,20 @@ joins segments with hyphens. Set `slug` explicitly if derivation cannot produce 
 within the 64-character limit. Set `create_parent: true` to create missing ancestors as virtual
 groups. If a missing ancestor needs its own explicit slug, create it first.
 
-The JSON list reports the immediate parent's slug in `parent` and the chain from the root to
-that parent in `ancestors`. Existing projects without a saved parent appear at the top level,
-including names that already contain a slash.
+To link a child directly at any registry depth, send the existing parent's slug in `parent`
+and a single leaf `name` without slashes. This form creates the child or retries a matching
+request. It cannot create missing parents.
+
+```json
+{ "kind": "virtual", "name": "Experiments", "parent": "kaggle" }
+```
+
+The CLI JSON list and default Hub project and agent lists report the immediate parent's slug
+in `parent` and the root-to-parent chain in `ancestors` for chains up to 32 links. Deeper
+projects appear as roots in these lists. Add `?include_ancestors=0` to `GET /api/v1/projects`
+or `GET /api/v1/agents` for verified immediate links at any depth. This compact view and the
+explicit-parent create response omit `ancestors`. Existing projects without a saved parent
+appear at the top level, including projects with a slash in their name.
 
 After the workspace reaches schema 10, an Owner can also create children in FerroDeck.
 Choose **Create Project / Group** in Projects settings and enable **Create missing parent groups**
@@ -251,7 +262,9 @@ A directory-backed project's filesystem path remains editable in Projects settin
 [Project hierarchy #310](https://github.com/Artificial-Humanity/FerroLoop/issues/310)
 
 Upgrade store readers, writers, and registry replicas before sending `raise_format: true`
-for the first parent link. That write raises the workspace store to schema 10. [Store schema and upgrade](ferrostore-spec.md#schema-version)
+for the first parent link. That write raises the workspace store to schema 10. Before writing
+a chain longer than 32 links, verify that deployed consumers and Owner-designated Git replicas
+support deep chains, even if they already support schema 10. [Store schema and upgrade](ferrostore-spec.md#schema-version)
 
 ### Delete a project: `fl project delete`
 
