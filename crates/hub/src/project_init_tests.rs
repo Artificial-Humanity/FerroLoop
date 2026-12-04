@@ -2506,6 +2506,230 @@ fn get_lists_both_kinds_in_the_canonical_shape_with_the_artifact_fields() {
 }
 
 #[test]
+fn explicit_parent_creates_project_and_virtual_group_with_compact_responses() {
+    let hub = Hub::new();
+    let seeded = hub.post(OWNER, &json!({ "kind": "virtual", "name": "Division" }));
+    assert_eq!(seeded.status, 201, "{}", text_of(&seeded));
+    let mut frames = hub.state.subscribe();
+    let group = hub.post(
+        OWNER,
+        &json!({
+            "kind": "virtual", "name": "Lab", "parent": "division", "raise_format": true,
+        }),
+    );
+    assert_eq!(group.status, 201, "{}", text_of(&group));
+    let group = body_of(&group);
+    assert_eq!(group["name"], "Lab");
+    assert_eq!(group["slug"], "lab");
+    assert_eq!(group["parent"], "division");
+    assert!(group.get("ancestors").is_none());
+    assert_eq!(frames.try_recv().unwrap().data, group);
+
+    let root = hub.work("checkout");
+    let created = hub.post(
+        OWNER,
+        &json!({ "name": "Work Item", "parent": "lab", "path": root, "github": "acme/work" }),
+    );
+    assert_eq!(created.status, 201, "{}", text_of(&created));
+    let created = body_of(&created);
+    assert_eq!(created["name"], "Work Item");
+    assert_eq!(created["slug"], "work-item");
+    assert_eq!(created["parent"], "lab");
+    assert_eq!(created["tracker"]["repo"], "acme/work");
+    assert!(created.get("ancestors").is_none());
+    let frame = frames.try_recv().unwrap();
+    assert_eq!(frame.event, "project.created");
+    assert_eq!(frame.data, created);
+    assert!(root.join(".fl/mcp.toml").is_file());
+    assert_eq!(
+        hub.entry("work-item")["ancestors"],
+        json!(["division", "lab"])
+    );
+    let store = created["store_path"].as_str().unwrap();
+    let store = fl_store::open_store(Path::new(store)).unwrap();
+    assert_eq!(
+        store.list_projects().unwrap()[0].root,
+        root.to_string_lossy()
+    );
+}
+
+#[test]
+fn explicit_parent_refuses_unusable_requests_before_project_setup() {
+    let hub = Hub::new();
+    let seeded = hub.post(OWNER, &json!({ "kind": "virtual", "name": "Lab" }));
+    assert_eq!(seeded.status, 201, "{}", text_of(&seeded));
+    let workspace = hub.workspace();
+    let mut broken = workspace.get_area("lab").unwrap().unwrap();
+    broken.area_key = "broken".into();
+    broken.parent = Some("missing".into());
+    workspace.upsert_area(broken.clone()).unwrap();
+    broken.area_key = "cyclic".into();
+    broken.parent = Some("cycle-parent".into());
+    workspace.upsert_area(broken.clone()).unwrap();
+    broken.area_key = "cycle-parent".into();
+    broken.parent = Some("cyclic".into());
+    workspace.upsert_area(broken).unwrap();
+    drop(workspace);
+
+    let path = hub.work("refused");
+    let mut valid = json!({ "name": "Child", "parent": "lab", "path": path, "git_init": true });
+    assert_eq!(hub.post(PEER, &valid).status, 403);
+    for (change, expected, evidence) in [
+        (json!({ "parent": "  " }), 400, "parent"),
+        (json!({ "parent": null }), 400, "string"),
+        (json!({ "parent": 2 }), 400, "string"),
+        (json!({ "parent": "Lab/Other" }), 400, "parent"),
+        (json!({ "name": null }), 400, "name"),
+        (json!({ "name": "Lab/Child" }), 400, "name"),
+        (json!({ "name": "a".repeat(81) }), 400, "name"),
+        (json!({ "create_parent": true }), 400, "create_parent"),
+        (json!({ "parent": "missing" }), 400, "missing"),
+        (json!({ "parent": "broken" }), 409, "unknown parent"),
+        (json!({ "parent": "cyclic" }), 409, "cycle"),
+    ] {
+        let mut body = valid.clone();
+        body.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let response = hub.post(OWNER, &body);
+        assert_eq!(response.status, expected, "{body}: {}", text_of(&response));
+        assert!(
+            error_of(&response).contains(evidence),
+            "{body}: {}",
+            text_of(&response)
+        );
+    }
+    assert!(!path.exists());
+    assert!(!hub.base.join("home/.local/share/fl/child.fls").exists());
+    assert!(!hub.config().exists());
+    assert!(hub.workspace().get_area("child").unwrap().is_none());
+
+    // The malformed chain fixtures wrote raw parent links before this request. Use a
+    // separate workspace to exercise the first-link format gate on its actual starting format.
+    let clean = Hub::new();
+    assert_eq!(
+        clean
+            .post(OWNER, &json!({ "kind": "virtual", "name": "Lab" }))
+            .status,
+        201
+    );
+    let path = clean.work("unconsented");
+    valid["path"] = json!(path);
+    let unconsented = clean.post(OWNER, &valid);
+    assert_eq!(unconsented.status, 409, "{}", text_of(&unconsented));
+    assert_eq!(body_of(&unconsented)["needs_raise_format"], true);
+    assert!(!path.exists());
+    assert!(!clean.base.join("home/.local/share/fl/child.fls").exists());
+    assert!(!clean.config().exists());
+    assert!(clean.workspace().get_area("child").unwrap().is_none());
+}
+
+#[test]
+fn explicit_parent_retries_legacy_leaf_but_never_reattaches_existing_projects() {
+    let hub = Hub::new();
+    let path = hub.work("child");
+    let legacy = hub.post(
+        OWNER,
+        &json!({
+            "name": "Lab/Café", "path": path, "create_parent": true, "raise_format": true,
+            "purpose": "original", "github": "acme/child",
+        }),
+    );
+    assert_eq!(legacy.status, 201, "{}", text_of(&legacy));
+    for name in ["Other", "Flat"] {
+        assert_eq!(
+            hub.post(OWNER, &json!({ "kind": "virtual", "name": name }))
+                .status,
+            201
+        );
+    }
+    let legacy_group = hub.post(OWNER, &json!({ "kind": "virtual", "name": "Lab/Society" }));
+    assert_eq!(legacy_group.status, 201, "{}", text_of(&legacy_group));
+
+    let config = fs::read(hub.config()).unwrap();
+    let areas = hub.workspace().list_areas().unwrap();
+    let repeated = hub.post(
+        OWNER,
+        &json!({
+            "name": "Cafe\u{301}", "path": path, "parent": "lab", "git_init": true,
+            "purpose": "replacement", "github": "acme/replacement",
+        }),
+    );
+    assert_eq!(repeated.status, 200, "{}", text_of(&repeated));
+    let mut original = body_of(&legacy);
+    original.as_object_mut().unwrap().remove("ancestors");
+    assert_eq!(body_of(&repeated), original);
+    let repeated = hub.post(
+        OWNER,
+        &json!({
+            "kind": "virtual", "name": "Society", "slug": "lab-society", "parent": "lab",
+        }),
+    );
+    assert_eq!(repeated.status, 200, "{}", text_of(&repeated));
+    assert_eq!(body_of(&repeated)["name"], "Lab/Society");
+
+    let wrong_root = hub.work("another");
+    for body in [
+        json!({ "name": "Café", "path": path, "parent": "other" }),
+        json!({ "name": "Different", "path": path, "parent": "lab" }),
+        json!({ "name": "Café", "slug": "lab-cafe", "path": wrong_root, "parent": "lab" }),
+        json!({ "kind": "virtual", "name": "Flat", "parent": "lab" }),
+        json!({ "kind": "virtual", "name": "Society", "slug": "lab-society", "parent": "other" }),
+    ] {
+        let response = hub.post(OWNER, &body);
+        assert_eq!(response.status, 409, "{body}: {}", text_of(&response));
+    }
+    assert!(!wrong_root.exists());
+    assert!(!has_git(&path));
+    assert_eq!(fs::read(hub.config()).unwrap(), config);
+    assert_eq!(hub.workspace().list_areas().unwrap(), areas);
+}
+
+#[test]
+fn explicit_parent_creates_below_registry_chains_longer_than_display_paths() {
+    let hub = Hub::new();
+    let workspace = hub.workspace();
+    let parent_depth = 67;
+    for depth in 0..=parent_depth {
+        workspace
+            .upsert_area(fl_core::agent::AreaRecord {
+                area_key: format!("level-{depth}"),
+                name: format!("Level {depth}"),
+                path: None,
+                parent: (depth > 0).then(|| format!("level-{}", depth - 1)),
+                purpose: "Depth fixture".into(),
+                updated_at: fl_exec::stamp::now(),
+                by: "tester".into(),
+            })
+            .unwrap();
+    }
+    drop(workspace);
+
+    let parent = format!("level-{parent_depth}");
+    let response = hub.post(
+        OWNER,
+        &json!({ "kind": "virtual", "name": "Child", "parent": parent }),
+    );
+    assert_eq!(response.status, 201, "{}", text_of(&response));
+    assert_eq!(body_of(&response)["parent"], parent);
+    assert!(body_of(&response).get("ancestors").is_none());
+    let stored = hub.workspace().get_area("child").unwrap().unwrap();
+    assert_eq!(stored.name, "Child");
+    assert_eq!(stored.parent.as_deref(), Some(parent.as_str()));
+    assert!(hub.entry("child")["parent"].is_null());
+    let compact = hub.get("/api/v1/projects?include_ancestors=0");
+    assert_eq!(compact.status, 200);
+    let compact = body_of(&compact);
+    let row = compact["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["slug"] == "child")
+        .unwrap();
+    assert_eq!(row["parent"], parent);
+}
+
+#[test]
 fn get_counts_the_active_agents_of_each_project() {
     use fl_core::agent::AgentRole;
     let hub = Hub::new();
@@ -4354,8 +4578,8 @@ fn a_durable_nested_create_keeps_its_config_when_sync_delivery_fails() {
         &request,
         &sb.paths,
         crate::project_init::InitPolicy {
-            create_only: false,
             owner_raise_format: Some(true),
+            ..crate::project_init::InitPolicy::default()
         },
         || Ok(Box::new(store.into())),
         |resolved| Sandbox::open_project(&resolved.store),
@@ -4660,8 +4884,8 @@ fn legacy_project_retry_preserves_an_unbound_old_slug_and_its_existing_store() {
         &request,
         &sb.paths,
         crate::project_init::InitPolicy {
-            create_only: false,
             owner_raise_format: Some(true),
+            ..crate::project_init::InitPolicy::default()
         },
         || sb.open_ws(),
         |resolved| Sandbox::open_project(&resolved.store),

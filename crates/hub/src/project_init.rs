@@ -41,6 +41,7 @@ use crate::project_hierarchy::{
 };
 use crate::project_list::{StoreHint, is_project_slug};
 use fl_core::agent::AreaRecord;
+use fl_core::authority::complete_parent_chain;
 use fl_core::routing::{Routes, RoutingMap, Tier};
 use fl_core::state::{validate_slug, validate_summary};
 use fl_core::store::{AgentRegistry, Catalog};
@@ -1321,6 +1322,35 @@ struct Placement {
     missing: Vec<AreaRecord>,
 }
 
+fn plan_explicit_placement(
+    slug: &str,
+    name: &str,
+    parent: &str,
+    areas: &BTreeMap<String, AreaRecord>,
+) -> Result<Placement, InitError> {
+    let record = areas
+        .get(parent)
+        .ok_or_else(|| invalid(format!("unknown project parent `{parent}`")))?;
+    complete_parent_chain(areas, record)
+        .map_err(|error| conflict(format!("project parent `{parent}`: {error}")))?;
+    let name = if let Some(area) = areas.get(slug) {
+        let leaf = area.name.rsplit('/').next().unwrap_or(&area.name);
+        if area.parent.as_deref() != Some(parent) || !matches_display_path(leaf, name) {
+            return Err(conflict(format!(
+                "project or group `{slug}` has a different name or parent"
+            )));
+        }
+        area.name.clone()
+    } else {
+        name.to_owned()
+    };
+    Ok(Placement {
+        name,
+        parent: Some(parent.to_owned()),
+        missing: Vec::new(),
+    })
+}
+
 fn plan_placement(
     slug: &str,
     name: String,
@@ -1406,13 +1436,20 @@ fn check_held_project(slug: &str, held: &[fl_core::model::Project]) -> Result<()
 
 /// Only the authenticated project API supplies an Owner policy. The CLI uses the default.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct InitPolicy {
+pub(crate) struct InitPolicy<'a> {
     pub create_only: bool,
     pub owner_raise_format: Option<bool>,
+    pub parent: Option<&'a str>,
+}
+
+impl InitPolicy<'_> {
+    fn create_only(self) -> bool {
+        self.create_only || self.parent.is_some()
+    }
 }
 
 fn require_owner_for_nested_creation(
-    policy: InitPolicy,
+    policy: InitPolicy<'_>,
     before: Option<&AreaRecord>,
     name: &str,
 ) -> Result<(), InitError> {
@@ -1467,7 +1504,7 @@ where
 pub(crate) fn init_project_with_policy<P, W>(
     req: &InitRequest,
     paths: &InitPaths,
-    policy: InitPolicy,
+    policy: InitPolicy<'_>,
     open_workspace: impl FnOnce() -> Result<W, InitError>,
     open_project: impl FnOnce(&Resolved) -> Result<P, InitError>,
 ) -> Result<InitOutcome, InitError>
@@ -1476,7 +1513,7 @@ where
     W: Deref<Target = AnyStore>,
 {
     let _one_at_a_time = lock_project_configuration(&paths.config_path)?;
-    let create_only = policy.create_only;
+    let create_only = policy.create_only();
     let mut workspace = InitWorkspace::new(paths, open_workspace);
     workspace.recover_before_resolution()?;
     let config = ConfigSnapshot::read(&paths.config_path)?;
@@ -1529,18 +1566,21 @@ where
         .clone()
         .unwrap_or_else(|| before.map_or_else(|| resolved.slug.clone(), |area| area.name.clone()));
     let preserve_area = create_only && before.is_some();
-    let placement = if let Some(area) = before.filter(|_| create_only) {
-        if !matches_display_path(&area.name, &name)
+    if let Some(area) = before.filter(|_| create_only)
+        && ((policy.parent.is_none() && !matches_display_path(&area.name, &name))
             || !area
                 .path
                 .as_deref()
-                .is_some_and(|path| same_root(path, &resolved.root))
-        {
-            return Err(conflict(format!(
-                "a different project or group with the slug `{}` already exists. Choose another slug",
-                resolved.slug
-            )));
-        }
+                .is_some_and(|path| same_root(path, &resolved.root)))
+    {
+        return Err(conflict(format!(
+            "a different project or group with the slug `{}` already exists. Choose another slug",
+            resolved.slug
+        )));
+    }
+    let placement = if let Some(parent) = policy.parent {
+        plan_explicit_placement(&resolved.slug, &name, parent, registry)?
+    } else if let Some(area) = before.filter(|_| create_only) {
         Placement {
             name: area.name.clone(),
             parent: area.parent.clone(),
@@ -1697,7 +1737,7 @@ where
 pub(crate) fn create_virtual_with_policy<W>(
     req: &VirtualRequest,
     paths: &InitPaths,
-    policy: InitPolicy,
+    policy: InitPolicy<'_>,
     open_workspace: impl FnOnce() -> Result<W, InitError>,
 ) -> Result<InitOutcome, InitError>
 where
@@ -1729,10 +1769,14 @@ where
             "`{slug}` is already an area for the project at {path}, so it cannot also be a virtual group. Choose another slug"
         )));
     }
-    if policy.create_only
+    let explicit = policy
+        .parent
+        .map(|parent| plan_explicit_placement(&slug, &display, parent, registry))
+        .transpose()?;
+    if policy.create_only()
         && let Some(area) = before
     {
-        return if matches_display_path(&area.name, &display) {
+        return if explicit.is_some() || matches_display_path(&area.name, &display) {
             Ok(virtual_outcome(area.clone(), false))
         } else {
             Err(conflict(format!(
@@ -1740,18 +1784,22 @@ where
             )))
         };
     }
-    require_owner_for_nested_creation(policy, before, &display)?;
-    let placement = plan_placement(
-        &slug,
-        display,
-        req.create_parent,
-        &req.by,
-        registry,
-        |parent| {
-            check_virtual_slug(parent, paths, &entries)?;
-            check_held_project(parent, &held)
-        },
-    )?;
+    let placement = if let Some(placement) = explicit {
+        placement
+    } else {
+        require_owner_for_nested_creation(policy, before, &display)?;
+        plan_placement(
+            &slug,
+            display,
+            req.create_parent,
+            &req.by,
+            registry,
+            |parent| {
+                check_virtual_slug(parent, paths, &entries)?;
+                check_held_project(parent, &held)
+            },
+        )?
+    };
     let area = AreaRecord {
         purpose: purpose.unwrap_or_else(|| {
             before.map_or_else(
