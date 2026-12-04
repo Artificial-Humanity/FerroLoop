@@ -4662,33 +4662,18 @@ where
     }
 
     fn relay_imported_tree_receipts(&self, from_peer_id: u64, report: &WireImportReport) {
-        let writes = &report.tree_receipt_appends;
-        let keys: usize = report.tree.values().map(|tree| tree.receipts.len()).sum();
-        if writes.len() == keys {
-            for receipt in writes {
-                self.broadcast_to_peers(
-                    Some(from_peer_id),
-                    &PeerFrame::ReceiptUpdate {
-                        receipt: receipt.clone(),
-                    },
-                );
-            }
-            return;
-        }
-        // Repeated writes count separately on the wire, but the receiver must
-        // converge them before admitting any intermediate Pending delivery.
-        let frame = PeerFrame::SyncBatch {
-            registry_events: Vec::new(),
-            messages: Vec::new(),
-            receipts: writes.clone(),
-        };
-        if serde_json::to_vec(&frame).is_ok_and(|payload| payload.len() <= MAX_FRAME_PAYLOAD) {
-            self.broadcast_to_peers(Some(from_peer_id), &frame);
-        } else {
-            // Merging prior state can make the receipt rows larger than the input frame.
-            for frame in build_sync_batches(Vec::new(), Vec::new(), writes.clone()) {
-                self.broadcast_to_peers(Some(from_peer_id), &frame);
-            }
+        // Preserve each journal position while exposing only the transaction's
+        // final receipt for a key. A split across frames cannot admit an
+        // intermediate Pending delivery that this transaction already resolved.
+        for written in &report.tree_receipt_appends {
+            let receipt =
+                &report.tree[&written.message_id].receipts[&written.recipient_id].committed;
+            self.broadcast_to_peers(
+                Some(from_peer_id),
+                &PeerFrame::ReceiptUpdate {
+                    receipt: receipt.clone(),
+                },
+            );
         }
     }
 
@@ -11037,15 +11022,18 @@ mod tests {
         send(PeerFrame::SyncBatch {
             registry_events: vec![],
             messages: vec![],
-            receipts: vec![expired.clone(), acked.clone(), late.clone(), acked.clone()],
+            receipts: vec![expired, acked.clone(), late.clone(), acked.clone()],
         });
         assert_eq!(
             rig.observed.try_iter().collect::<Vec<_>>(),
-            [PeerFrame::SyncBatch {
-                registry_events: vec![],
-                messages: vec![],
-                receipts: vec![expired, acked.clone()],
-            }]
+            [
+                PeerFrame::ReceiptUpdate {
+                    receipt: acked.clone(),
+                },
+                PeerFrame::ReceiptUpdate {
+                    receipt: acked.clone(),
+                },
+            ]
         );
         assert!(matches!(events.try_iter().collect::<Vec<_>>().as_slice(),
                 [LocalEvent::Receipt { receipt }] if receipt == &acked));
@@ -11153,13 +11141,16 @@ mod tests {
                     message: message.clone(),
                     receipts: vec![]
                 },
-                PeerFrame::SyncBatch {
-                    registry_events: vec![],
-                    messages: vec![],
-                    receipts: vec![pending, acked.clone()],
+                PeerFrame::ReceiptUpdate {
+                    receipt: acked.clone(),
+                },
+                PeerFrame::ReceiptUpdate {
+                    receipt: acked.clone(),
                 },
             ]
         );
+        let upstream_rows = upstream.inner.store.wire_receipts_after(0).unwrap();
+        assert_eq!(upstream_rows, [(1, pending), (2, acked.clone())]);
         for frame in relayed {
             downstream
                 .inner
@@ -11170,9 +11161,7 @@ mod tests {
             (1, 2, 0)
         );
         let rows = downstream.inner.store.wire_receipts_after(0).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].1.status, DeliveryStatus::Pending);
-        assert_eq!(rows[1].1, acked);
+        assert_eq!(rows, [(1, acked.clone())]);
         assert_eq!(lock(&downstream.inner.pending_by_recipient).len(), 0);
         assert!(matches!(events.try_iter().collect::<Vec<_>>().as_slice(),
                 [LocalEvent::Message { .. }, LocalEvent::Receipt { receipt }] if receipt == &acked));
@@ -11253,6 +11242,112 @@ mod tests {
                 },
                 PeerFrame::ReceiptUpdate { receipt },
             ]
+        );
+    }
+
+    #[test]
+    fn oversized_tree_relay_never_admits_pending_before_same_batch_ack() {
+        let upstream = rig();
+        let downstream = rig();
+        downstream.inner.shutdown.store(true, Ordering::SeqCst);
+        let events = subscribe_all(&downstream);
+        let (message, pending) = tree_delivery(&upstream.source, DeliveryStatus::Pending, 1);
+        let mut acked = pending.clone();
+        acked.status = DeliveryStatus::Acked;
+        acked.acked_at = Some(acked.updated_at.clone());
+        for rig in [&upstream, &downstream] {
+            rig.inner
+                .store
+                .import_wire_batch(std::slice::from_ref(&message), &[])
+                .unwrap();
+        }
+
+        let mut incoming = vec![pending.clone()];
+        for at in [10, 20, 30] {
+            let (other, mut prior) = tree_delivery(&upstream.source, DeliveryStatus::Pending, at);
+            // The longer stored name wins the equal-rank lexical merge with "z".
+            prior.recipient_name = "a".repeat(3 * 1024 * 1024);
+            upstream
+                .inner
+                .store
+                .import_wire_batch(std::slice::from_ref(&other), std::slice::from_ref(&prior))
+                .unwrap();
+            downstream
+                .inner
+                .store
+                .import_wire_batch(std::slice::from_ref(&other), &[])
+                .unwrap();
+            prior.recipient_name = "z".into();
+            prior.attempts = 1;
+            incoming.push(prior.clone());
+            prior.status = DeliveryStatus::Acked;
+            prior.acked_at = Some(prior.updated_at.clone());
+            incoming.push(prior);
+        }
+        incoming.push(acked.clone());
+        let input = PeerFrame::SyncBatch {
+            registry_events: vec![],
+            messages: vec![],
+            receipts: incoming,
+        };
+        assert!(serde_json::to_vec(&input).unwrap().len() < 4096);
+        upstream
+            .inner
+            .process_incoming_peer_frame(upstream.sender, input);
+
+        let journal: Vec<_> = upstream
+            .inner
+            .store
+            .wire_receipts_after(3)
+            .unwrap()
+            .into_iter()
+            .map(|(_, receipt)| receipt)
+            .collect();
+        assert_eq!(journal.len(), 8);
+        assert_eq!(journal.first(), Some(&pending));
+        assert_eq!(journal.last(), Some(&acked));
+        assert!(
+            journal
+                .iter()
+                .map(|receipt| receipt.recipient_name.len())
+                .sum::<usize>()
+                > MAX_FRAME_PAYLOAD
+        );
+        for frame in upstream.observed.try_iter() {
+            assert!(serde_json::to_vec(&frame).unwrap().len() <= MAX_FRAME_PAYLOAD);
+            downstream
+                .inner
+                .process_incoming_peer_frame(downstream.sender, frame);
+            assert!(
+                !lock(&downstream.inner.pending_by_recipient)
+                    .values()
+                    .any(|mail| mail.contains_key(&message.id)),
+                "admitted the ordinary recipient before its same-batch acknowledgment"
+            );
+        }
+        assert_eq!(
+            lock(&downstream.inner.peer_sync_cursors)["peer-a"],
+            (0, 8, 0)
+        );
+        assert_eq!(
+            downstream
+                .inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap(),
+            std::slice::from_ref(&acked)
+        );
+        assert_eq!(
+            events
+                .try_iter()
+                .filter_map(|event| match event {
+                    LocalEvent::Receipt { receipt } if receipt.message_id == message.id => {
+                        Some(receipt)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [acked]
         );
     }
 
