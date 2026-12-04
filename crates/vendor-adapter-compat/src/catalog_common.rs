@@ -8,9 +8,11 @@ use std::sync::{Mutex, PoisonError};
 use ferrohost_adapter_antigravity::AntigravityCatalogAdapter;
 use ferrohost_adapter_codex::CodexCatalogAdapter;
 use ferrohost_adapter_support::catalog::ParseReport;
+use ferrohost_codex_permission_syntax::ENABLED_NETWORK_RECEIPT;
 use ferrohost_contracts::{
     CatalogPermissionMetadata, PermissionAxis, TailoredPermissionPreset, TailoredPresetNote,
 };
+use ferrohost_muse_permission_syntax::NetworkMode;
 use fl_core::permissions::{
     AutoApproval, CODEX_HOSTED_WRITABLE_ROOTS_NOTE, Capability, CompileRefusal, CompiledPlan,
     Effect, Origin, PermissionPolicy, Posture, Preset as RulePreset, PresetPolicy, ReceiptClass,
@@ -175,7 +177,7 @@ fn auto_description(auto_approval: AutoApproval, grants: Grants) -> String {
 const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network.";
 
 /// [`OPEN_NETWORK_SENTENCE`] when the open network is Codex's `network_access=true`
-/// ([`SERVER_NETWORK_FORM`]). A hosted Codex seat is a `--remote` client of the shared
+/// ([`ENABLED_NETWORK_RECEIPT`]). A hosted Codex seat is a `--remote` client of the shared
 /// app-server, which runs the sandbox, and it is not yet runtime-proven that the server applies
 /// the key (#697). The sentence still says that commands can reach any host (the safe side) and
 /// marks only the hosted case unproven; it never reads as a closed network. It is terse so that
@@ -183,22 +185,13 @@ const OPEN_NETWORK_SENTENCE: &str = " Commands can reach any host on the network
 /// accept (#699).
 const SERVER_NETWORK_SENTENCE: &str = " Commands can reach any host (unproven if hosted).";
 
-/// The native form of a web allow that a hosted Codex seat passes to the shared app-server
-/// rather than to a sandbox of its own ([`SERVER_NETWORK_SENTENCE`]).
-const SERVER_NETWORK_FORM: &str = "network_access=true";
-
-/// The native forms of a web allow that open the sandbox network to every host for commands,
-/// as the compiler records them on the allow's receipt lines: Codex's workspace-write sandbox
-/// setting and Muse's network mode. The plan has no typed field for this (a receipt line
-/// keeps no surface), so the native form is the narrowest signal the plan carries; a web allow
-/// whose native forms are tool rules (`WebFetch`, `WebSearch`) is scoped to those tools.
-const SANDBOX_NETWORK_FORMS: [&str; 2] = ["network_access=true", "--sandbox-network enabled"];
-
 /// Whether any exact receipt line of a rule allow of `network_web` in `plan` opens the sandbox
-/// network: its native form is one of [`SANDBOX_NETWORK_FORMS`]. Other lines of the same allow
+/// network: its native form enables the Codex or Muse sandbox network. Other lines of the same allow
 /// may be downgraded; the network is still open.
 fn opens_sandbox_network(plan: &CompiledPlan) -> bool {
-    web_allow_has_exact_form(plan, |form| SANDBOX_NETWORK_FORMS.contains(&form))
+    web_allow_has_exact_form(plan, |form| {
+        form == ENABLED_NETWORK_RECEIPT || NetworkMode::Enabled.matches_receipt(form)
+    })
 }
 
 /// Whether any exact receipt line of a rule allow of `network_web` in `plan` has a native form
@@ -224,7 +217,7 @@ struct Grants {
     /// An exact line of the web allow opens the sandbox network for commands
     /// ([`opens_sandbox_network`]), even when the whole allow is not granted exactly.
     open_network: bool,
-    /// That open network is Codex's `network_access=true` ([`SERVER_NETWORK_FORM`]), which a
+    /// That open network is Codex's `network_access=true` ([`ENABLED_NETWORK_RECEIPT`]), which a
     /// hosted seat passes to the shared app-server, unproven to apply there.
     server_network: bool,
 }
@@ -630,7 +623,7 @@ fn grants_of(plan: &CompiledPlan) -> Grants {
         writes: grants_exactly(plan, Capability::FsWriteWorkspace),
         web: grants_exactly(plan, Capability::NetworkWeb),
         open_network: opens_sandbox_network(plan),
-        server_network: web_allow_has_exact_form(plan, |form| form == SERVER_NETWORK_FORM),
+        server_network: web_allow_has_exact_form(plan, |form| form == ENABLED_NETWORK_RECEIPT),
     }
 }
 
@@ -2045,6 +2038,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn open_network_disclosures_match_exact_receipts_across_vendors() {
+        let (mut plan, _) = compile_preset(
+            Vendor::Codex,
+            Posture::Auto,
+            SandboxChoice::VendorDefault,
+            Some(RulePreset::WorkspaceWeb),
+            None,
+        )
+        .unwrap();
+        plan.receipts
+            .retain(|line| line.native.iter().any(|form| form == "network_access=true"));
+        assert_eq!(plan.receipts.len(), 1);
+        for (form, opens, server) in [
+            ("network_access=true", true, true),
+            ("--sandbox-network enabled", true, false),
+            ("network_access=true ", false, false),
+            ("network_access=True", false, false),
+            ("--sandbox-network  enabled", false, false),
+            ("--sandbox-network proxy-only", false, false),
+        ] {
+            plan.receipts[0].native = vec![form.to_owned()];
+            let grants = grants_of(&plan);
+            assert_eq!(
+                (grants.open_network, grants.server_network),
+                (opens, server),
+                "{form:?}"
+            );
+        }
+    }
+
     /// A web allow that is only partly granted (one receipt line downgraded) but whose exact
     /// sandbox-network line opens the network: the description makes no web claim, has the
     /// not-granted note, and still says that commands can reach any host. No vendor emits such
@@ -2068,11 +2092,7 @@ mod tests {
             .find(|line| {
                 line.subject == ReceiptSubject::Capability(Capability::NetworkWeb)
                     && line.effect == Some(Effect::Allow)
-                    && line
-                        .native
-                        .iter()
-                        .all(|form| !SANDBOX_NETWORK_FORMS.contains(&form.as_str()))
-                    && !line.native.is_empty()
+                    && line.native.iter().any(|form| form == "--search")
             })
             .unwrap();
         search.class = ReceiptClass::StricterDowngrade;
