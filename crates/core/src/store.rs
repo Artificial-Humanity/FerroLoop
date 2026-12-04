@@ -1118,6 +1118,45 @@ pub trait StateStore {
     fn set_sync_cursor(&self, cursor: StateSyncCursor) -> Result<(), StoreError>;
 }
 
+/// Retained receipt events in sequence order and the tree messages whose
+/// repeated receipt keys have different values within those events.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WireReceiptSnapshot {
+    pub rows: Vec<(u64, DeliveryReceipt)>,
+    pub tree_messages: BTreeSet<MessageId>,
+}
+
+impl WireReceiptSnapshot {
+    /// Classify only messages that could need historical receipt projection,
+    /// at most once per message. The caller supplies the same read view as
+    /// the one used to collect the retained rows.
+    pub fn capture(
+        rows: Vec<(u64, DeliveryReceipt)>,
+        mut is_tree: impl FnMut(&MessageId) -> Result<bool, StoreError>,
+    ) -> Result<Self, StoreError> {
+        let mut last_by_key = BTreeMap::new();
+        let mut candidates = BTreeSet::new();
+        for (_, receipt) in rows.iter().rev() {
+            let last = last_by_key
+                .entry((&receipt.message_id, &receipt.recipient_id))
+                .or_insert(receipt);
+            if receipt != *last {
+                candidates.insert(&receipt.message_id);
+            }
+        }
+        let mut tree_messages = BTreeSet::new();
+        for id in candidates {
+            if is_tree(id)? {
+                tree_messages.insert(id.clone());
+            }
+        }
+        Ok(Self {
+            rows,
+            tree_messages,
+        })
+    }
+}
+
 /// Durable agent-to-agent and human-to-agent messaging store (FerroWire spec §1.4).
 pub trait MessageStore {
     /// Record a new message and create initial `Pending` receipts for all resolved recipients.
@@ -1177,13 +1216,28 @@ pub trait MessageStore {
         after_seq: u64,
     ) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError>;
 
+    /// Export the retained suffix and identify tree messages that need
+    /// historical receipt projection. Concurrent stores must override the
+    /// compatibility implementation to use a single read view.
+    fn wire_receipt_snapshot_after(
+        &self,
+        after_seq: u64,
+    ) -> Result<WireReceiptSnapshot, StoreError> {
+        WireReceiptSnapshot::capture(self.wire_receipts_after(after_seq)?, |id| {
+            let message = self
+                .get_wire_message(id)?
+                .ok_or_else(|| StoreError::MessageNotFound(id.clone()))?;
+            Ok(message.to.is_tree())
+        })
+    }
+
     /// Import messages and receipts from a remote peer or `fl/state` branch, enforcing
     /// byte-for-byte immutability on `WireMessage` and monotonic convergence on `DeliveryReceipt`.
     ///
-    /// Every item is judged alone. A message that fails validation, differs from the copy already
+    /// A message that fails validation, differs from the copy already
     /// stored under its id, or collides with another kind of id is skipped and listed in the
-    /// returned [`WireImportReport`]; so is a receipt for a message this store does not hold. The
-    /// other items are still imported. A skipped item is never stored. `Err` is for a store
+    /// returned [`WireImportReport`]; so is a receipt for an unknown message or one accompanying
+    /// a rejected copy of a tree message. The other items are still imported. `Err` is for a store
     /// failure only. What an `Err` leaves behind depends on the store: the redb and FerroStore
     /// stores import the whole batch in one transaction, so nothing from the batch is kept;
     /// `MemStore` writes item by item, so an `Err` partway through can leave the earlier
