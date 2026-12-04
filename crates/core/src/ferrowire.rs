@@ -7,6 +7,7 @@ use crate::ids::{AgentId, MessageId};
 use crate::iri::Iri;
 use crate::state::{StateError, validate_slug};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt;
 use std::str::FromStr;
 
@@ -39,7 +40,7 @@ pub fn fallback_agent_iri(name_key: &str) -> Iri {
     Iri::parse(&format!("urn:fl:agent:{norm}")).expect("urn:fl:agent:<slug> is a valid IRI")
 }
 
-/// Parse a role selector in `@role:<role>` or `@area:<slug>/<role>` (or `agent-msg register --role`),
+/// Parse a role selector in `@role:<role>`, `@area:<slug>/<role>` or `@tree:<slug>/<role>`,
 /// accepting built-in roles, `custom:<slug>`, or a bare `<slug>` mapped to `AgentRole::Custom`.
 pub fn parse_role_selector(raw: &str) -> Result<AgentRole, StateError> {
     AgentRole::from_wire(raw).or_else(|_| validate_slug(raw).map(AgentRole::Custom))
@@ -66,12 +67,21 @@ pub enum WireAddress {
     /// extra areas include that area, when the area is virtual (has no path). A bare
     /// `ops` stays the persona `ops`; `@council` and `@all` are never groups.
     Group(String),
+    /// An area and its logical descendants (`@tree:<slug>[/<role>]`).
+    Tree {
+        area: String,
+        role: Option<AgentRole>,
+    },
 }
 
 /// The area whose agents `@council` reaches, besides every strategist.
 pub const COUNCIL_AREA: &str = "council";
 
 impl WireAddress {
+    pub fn is_tree(&self) -> bool {
+        matches!(self, Self::Tree { .. })
+    }
+
     pub fn parse(raw: &str) -> Result<Self, StateError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -106,6 +116,18 @@ impl WireAddress {
                 validate_slug(rest).map_err(|_| StateError::InvalidAddress(raw.to_string()))?;
             return Ok(Self::Area(area));
         }
+        if let Some(rest) = trimmed.strip_prefix("@tree:") {
+            let (area_raw, role_raw) = rest
+                .split_once('/')
+                .map_or((rest, None), |(area, role)| (area, Some(role)));
+            let area =
+                validate_slug(area_raw).map_err(|_| StateError::InvalidAddress(raw.to_string()))?;
+            let role = role_raw
+                .map(parse_role_selector)
+                .transpose()
+                .map_err(|_| StateError::InvalidAddress(raw.to_string()))?;
+            return Ok(Self::Tree { area, role });
+        }
         if let Some(role_raw) = trimmed.strip_prefix("@role:") {
             let role = parse_role_selector(role_raw)
                 .map_err(|_| StateError::InvalidAddress(raw.to_string()))?;
@@ -133,6 +155,11 @@ impl WireAddress {
             Self::AreaRole { area, role } => format!("@area:{area}/{}", role.as_wire()),
             Self::Council => "@council".to_string(),
             Self::Group(g) => format!("@{g}"),
+            Self::Tree { area, role: None } => format!("@tree:{area}"),
+            Self::Tree {
+                area,
+                role: Some(role),
+            } => format!("@tree:{area}/{}", role.as_wire()),
         }
     }
 }
@@ -370,6 +397,10 @@ pub enum WireImportRejectReason {
     IdCollision,
     /// A receipt for a message this store does not hold. It was not stored.
     UnknownMessage,
+    /// At least one supplied copy of the tree message failed validation or differed.
+    ConflictingMessage,
+    /// A tree receipt in a peer publish names a different message from its envelope.
+    MismatchedReceipt,
 }
 
 impl fmt::Display for WireImportRejectReason {
@@ -379,6 +410,8 @@ impl fmt::Display for WireImportRejectReason {
             Self::TamperedMessage => "differs from the stored copy",
             Self::IdCollision => "id belongs to another kind of object",
             Self::UnknownMessage => "receipt for an unknown message",
+            Self::ConflictingMessage => "receipt accompanied by a rejected tree message copy",
+            Self::MismatchedReceipt => "tree receipt does not match its publish envelope",
         })
     }
 }
@@ -396,9 +429,8 @@ pub struct WireImportRejection {
 }
 
 /// What [`MessageStore::import_wire_batch`](crate::store::MessageStore::import_wire_batch)
-/// did with a batch. Every item is judged alone: a bad one is listed in `rejected` and skipped,
-/// and the good ones are still imported. A skipped item is never stored, so a rejection never
-/// means an unchecked message got in.
+/// did with a batch. Rejected items are skipped. A rejected copy of a tree message also
+/// prevents the batch from writing receipts for that ID.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WireImportReport {
     /// Messages stored for the first time by this call.
@@ -406,6 +438,24 @@ pub struct WireImportReport {
     /// Receipts stored or advanced by this call.
     pub imported_receipts: usize,
     pub rejected: Vec<WireImportRejection>,
+    /// Canonical tree messages admitted or targeted by receipts in the write transaction.
+    pub tree: BTreeMap<MessageId, TreeWireImport>,
+    /// Every appended tree receipt in journal order, including repeated changes to a key.
+    pub tree_receipt_appends: Vec<DeliveryReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeWireImport {
+    pub message: WireMessage,
+    pub new_message: bool,
+    /// Converged changes keyed by recipient ID, using the exact persisted receipt key.
+    pub receipts: BTreeMap<Iri, TreeWireReceiptChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeWireReceiptChange {
+    pub previous: Option<DeliveryReceipt>,
+    pub committed: DeliveryReceipt,
 }
 
 impl WireImportReport {
@@ -438,7 +488,10 @@ impl WireImportReport {
             WireImportRejectReason::UnknownMessage => {
                 StoreError::MessageNotFound(r.message_id.clone())
             }
-            WireImportRejectReason::InvalidMessage | WireImportRejectReason::IdCollision => {
+            WireImportRejectReason::InvalidMessage
+            | WireImportRejectReason::IdCollision
+            | WireImportRejectReason::ConflictingMessage
+            | WireImportRejectReason::MismatchedReceipt => {
                 StoreError::InvalidState(r.detail.clone())
             }
         })
@@ -461,8 +514,139 @@ impl WireImportReport {
     }
 }
 
-/// Resolve `to` against the current `AgentRegistry` roster (spec §1.2).
+#[derive(Clone, Copy)]
+enum ReceiptTarget {
+    Missing,
+    Legacy,
+    Tree,
+}
+
+/// Shared import bookkeeping. Backends perform the reads and writes in their own transaction.
+#[derive(Default)]
+pub struct WireImportBatch {
+    report: WireImportReport,
+    targets: BTreeMap<MessageId, ReceiptTarget>,
+    rejected_messages: BTreeMap<MessageId, bool>,
+}
+
+impl WireImportBatch {
+    pub fn finish(self) -> WireImportReport {
+        self.report
+    }
+
+    pub fn reject_message(
+        &mut self,
+        message: &WireMessage,
+        reason: WireImportRejectReason,
+        detail: impl Into<String>,
+    ) {
+        let rejected_tree = self
+            .rejected_messages
+            .entry(message.id.clone())
+            .or_default();
+        *rejected_tree |= message.to.is_tree();
+        self.report.reject(&message.id, false, reason, detail);
+    }
+
+    pub fn record_new_message(&mut self, message: &WireMessage) {
+        self.report.imported_messages += 1;
+        if message.to.is_tree() {
+            self.report.tree.insert(
+                message.id.clone(),
+                TreeWireImport {
+                    message: message.clone(),
+                    new_message: true,
+                    receipts: BTreeMap::new(),
+                },
+            );
+            self.targets.insert(message.id.clone(), ReceiptTarget::Tree);
+        } else {
+            self.targets
+                .insert(message.id.clone(), ReceiptTarget::Legacy);
+        }
+    }
+
+    pub fn accepts_receipt(
+        &mut self,
+        receipt: &DeliveryReceipt,
+        read_message: impl FnOnce() -> Result<Option<WireMessage>, crate::store::StoreError>,
+    ) -> Result<bool, crate::store::StoreError> {
+        let id = &receipt.message_id;
+        let target = match self.targets.entry(id.clone()) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(match read_message()? {
+                Some(message) if message.to.is_tree() => {
+                    self.report.tree.insert(
+                        id.clone(),
+                        TreeWireImport {
+                            message,
+                            new_message: false,
+                            receipts: BTreeMap::new(),
+                        },
+                    );
+                    ReceiptTarget::Tree
+                }
+                Some(_) => ReceiptTarget::Legacy,
+                None => ReceiptTarget::Missing,
+            }),
+        };
+        if matches!(target, ReceiptTarget::Missing) {
+            self.report.reject(
+                id,
+                true,
+                WireImportRejectReason::UnknownMessage,
+                "no such wire message",
+            );
+            return Ok(false);
+        }
+        if self
+            .rejected_messages
+            .get(id)
+            .is_some_and(|tree_copy| *tree_copy || matches!(target, ReceiptTarget::Tree))
+        {
+            self.report.reject(
+                id,
+                true,
+                WireImportRejectReason::ConflictingMessage,
+                "receipt accompanied by a rejected tree message copy",
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Return the exact inbox and log row to write. A replay does not create a new log row.
+    pub fn merge_receipt(
+        &mut self,
+        previous: Option<DeliveryReceipt>,
+        incoming: &DeliveryReceipt,
+    ) -> Option<DeliveryReceipt> {
+        let merged = previous
+            .as_ref()
+            .map_or_else(|| incoming.clone(), |prior| prior.merge(incoming));
+        if previous.as_ref() == Some(&merged) {
+            return None;
+        }
+        self.report.imported_receipts += 1;
+        if let Some(tree) = self.report.tree.get_mut(&incoming.message_id) {
+            self.report.tree_receipt_appends.push(merged.clone());
+            match tree.receipts.entry(incoming.recipient_id.clone()) {
+                Entry::Occupied(mut entry) => entry.get_mut().committed = merged.clone(),
+                Entry::Vacant(entry) => {
+                    entry.insert(TreeWireReceiptChange {
+                        previous,
+                        committed: merged.clone(),
+                    });
+                }
+            }
+        }
+        Some(merged)
+    }
+}
+
+/// Resolve a legacy address against the current `AgentRegistry` roster (spec §1.2).
 /// Returns `(recipient_id, recipient_name)` pairs in deterministic order.
+/// A tree address uses its origin's stored receipts and does not expand here.
 ///
 /// `areas` is the registry's areas: a [`WireAddress::Group`] reaches its members only when the
 /// area it names is there and is virtual, so a mistyped or non-virtual `@name` reaches no one.
@@ -566,7 +750,18 @@ pub fn resolve_recipients(
             out.sort_by(|a, b| a.1.cmp(&b.1));
             out
         }
+        WireAddress::Tree { .. } => Vec::new(),
     }
+}
+
+/// Validate a local send before claiming its message ID or writing history.
+pub fn check_local_wire_address(to: &WireAddress) -> Result<(), crate::store::StoreError> {
+    if matches!(to, WireAddress::Tree { .. }) {
+        return Err(crate::store::StoreError::InvalidState(
+            "Tree addresses are read-only in this release".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a send to `@<area_key>` when that is not a virtual area of `areas`: a typo or a real
@@ -685,6 +880,7 @@ mod tests {
             // A selector name that is not a prefix form stays a group, never a selector.
             ("@area", WireAddress::Group("area".into()), "@area"),
             ("@role", WireAddress::Group("role".into()), "@role"),
+            ("@TrEe", WireAddress::Group("tree".into()), "@tree"),
             (
                 "@area:FerroLoop",
                 WireAddress::Area("ferroloop".into()),
@@ -734,6 +930,30 @@ mod tests {
                 },
                 "@area:ferroloop/lead",
             ),
+            (
+                " @tree:FerroLoop ",
+                WireAddress::Tree {
+                    area: "ferroloop".into(),
+                    role: None,
+                },
+                "@tree:ferroloop",
+            ),
+            (
+                "@tree:Kaggle/SCRIBE",
+                WireAddress::Tree {
+                    area: "kaggle".into(),
+                    role: Some(AgentRole::Journalist),
+                },
+                "@tree:kaggle/journalist",
+            ),
+            (
+                "@tree:Kaggle/Auditor",
+                WireAddress::Tree {
+                    area: "kaggle".into(),
+                    role: Some(AgentRole::Custom("auditor".into())),
+                },
+                "@tree:kaggle/custom:auditor",
+            ),
         ];
 
         for (raw, expected, wire) in cases {
@@ -753,6 +973,11 @@ mod tests {
 
         for bad in [
             "",
+            "@Tree:ferroloop",
+            "@tree:",
+            "@tree:/lead",
+            "@tree:ferroloop/",
+            "@tree:ferroloop/lead/assistant",
             "@",
             "@1ops",
             "@o ps",

@@ -7,8 +7,9 @@ use crate::authority::{DIRECTOR_SETTING_SLUG, director_setting_from_entry};
 use crate::escalation::{EscalationFault, Escalations, Mark, Tombstone, escalate_command};
 use crate::ferrowire::{
     DeliveryReceipt, DeliveryStatus, MessageKind, SendWireArgs, ThreadId, WireFilter,
-    WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage, check_group_address,
-    resolve_recipients, validate_sender_name, validate_subject, validate_wire_body,
+    WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage,
+    check_group_address, check_local_wire_address, resolve_recipients, validate_sender_name,
+    validate_subject, validate_wire_body,
 };
 use crate::finding::{Finding, FindingState};
 use crate::ids::{
@@ -28,8 +29,8 @@ use crate::state::{
 };
 use crate::store::{
     AgentRegistry, Catalog, Handles, Ledger, MessageStore, RegistryImportDeferrals,
-    RegistryImportReport, StateStore, StoreError, Tracker, WorkflowStore, check_state_revision_key,
-    check_state_revision_relocation_source,
+    RegistryImportReport, StateStore, StoreError, Tracker, WireReceiptSnapshot, WorkflowStore,
+    check_state_revision_key, check_state_revision_relocation_source,
 };
 use crate::workflow::{WorkflowDef, WorkflowRun, validate_workflow_def};
 use std::cell::RefCell;
@@ -198,6 +199,17 @@ impl Inner {
             self.wire_replies.insert((corr.clone(), msg.id.clone()));
         }
         self.wire_messages.insert(msg.id.clone(), msg);
+    }
+
+    fn wire_receipt_rows(&self, after_seq: u64) -> Vec<(u64, DeliveryReceipt)> {
+        self.wire_rcpt_log
+            .range((
+                std::ops::Bound::Excluded(after_seq),
+                std::ops::Bound::Unbounded,
+            ))
+            .filter(|(_, receipt)| self.wire_messages.contains_key(&receipt.message_id))
+            .map(|(&sequence, receipt)| (sequence, receipt.clone()))
+            .collect()
     }
 
     fn append_wire_receipt(&mut self, rcpt: DeliveryReceipt) {
@@ -2014,6 +2026,7 @@ impl MemStore {
         awaiting_daemon: bool,
         once: bool,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
+        check_local_wire_address(&args.to)?;
         if once && args.id.is_none() {
             return Err(StoreError::InvalidState(
                 "Wire send-once requires a message id".into(),
@@ -2353,15 +2366,21 @@ impl MessageStore for MemStore {
         &self,
         after_seq: u64,
     ) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError> {
+        Ok(self.inner.borrow().wire_receipt_rows(after_seq))
+    }
+
+    fn wire_receipt_snapshot_after(
+        &self,
+        after_seq: u64,
+    ) -> Result<WireReceiptSnapshot, StoreError> {
         let s = self.inner.borrow();
-        Ok(s.wire_rcpt_log
-            .range((
-                std::ops::Bound::Excluded(after_seq),
-                std::ops::Bound::Unbounded,
-            ))
-            .filter(|(_, rcpt)| s.wire_messages.contains_key(&rcpt.message_id))
-            .map(|(&seq, rcpt)| (seq, rcpt.clone()))
-            .collect())
+        WireReceiptSnapshot::capture(s.wire_receipt_rows(after_seq), |id| {
+            let message = s
+                .wire_messages
+                .get(id)
+                .ok_or_else(|| StoreError::MessageNotFound(id.clone()))?;
+            Ok(message.to.is_tree())
+        })
     }
 
     fn import_wire_batch(
@@ -2369,26 +2388,20 @@ impl MessageStore for MemStore {
         messages: &[WireMessage],
         receipts: &[DeliveryReceipt],
     ) -> Result<WireImportReport, StoreError> {
-        let mut report = WireImportReport::default();
+        let mut batch = WireImportBatch::default();
         let mut s = self.inner.borrow_mut();
         let all_agents: Vec<AgentRecord> = s.agents.values().cloned().collect();
 
         for msg in messages {
             // Each message stands or falls alone: a skip writes nothing for it.
             if let Err(e) = msg.validate() {
-                report.reject(
-                    &msg.id,
-                    false,
-                    WireImportRejectReason::InvalidMessage,
-                    e.to_string(),
-                );
+                batch.reject_message(msg, WireImportRejectReason::InvalidMessage, e.to_string());
                 continue;
             }
             if let Some(existing) = s.wire_messages.get(&msg.id) {
                 if existing != msg {
-                    report.reject(
-                        &msg.id,
-                        false,
+                    batch.reject_message(
+                        msg,
                         WireImportRejectReason::TamperedMessage,
                         "imported wire message differs from stored copy",
                     );
@@ -2398,18 +2411,13 @@ impl MessageStore for MemStore {
             match s.index_imported_unhanded(Kind::Message, msg.id.iri()) {
                 Ok(()) => {}
                 Err(e @ StoreError::WrongKind { .. }) => {
-                    report.reject(
-                        &msg.id,
-                        false,
-                        WireImportRejectReason::IdCollision,
-                        e.to_string(),
-                    );
+                    batch.reject_message(msg, WireImportRejectReason::IdCollision, e.to_string());
                     continue;
                 }
                 Err(e) => return Err(e),
             }
             s.append_wire_message(msg.clone());
-            report.imported_messages += 1;
+            batch.record_new_message(msg);
 
             let resolved = resolve_recipients(
                 &msg.to,
@@ -2440,33 +2448,19 @@ impl MessageStore for MemStore {
         }
 
         for rcpt in receipts {
-            if !s.wire_messages.contains_key(&rcpt.message_id) {
-                report.reject(
-                    &rcpt.message_id,
-                    true,
-                    WireImportRejectReason::UnknownMessage,
-                    "no such wire message",
-                );
+            if !batch
+                .accepts_receipt(rcpt, || Ok(s.wire_messages.get(&rcpt.message_id).cloned()))?
+            {
                 continue;
             }
             let key = (rcpt.recipient_id.clone(), rcpt.message_id.clone());
-            match s.wire_inbox.get(&key).cloned() {
-                Some(existing) => {
-                    let merged = existing.merge(rcpt);
-                    if merged != existing {
-                        s.wire_inbox.insert(key, merged.clone());
-                        s.append_wire_receipt(merged);
-                        report.imported_receipts += 1;
-                    }
-                }
-                None => {
-                    s.wire_inbox.insert(key, rcpt.clone());
-                    s.append_wire_receipt(rcpt.clone());
-                    report.imported_receipts += 1;
-                }
+            let previous = s.wire_inbox.get(&key).cloned();
+            if let Some(merged) = batch.merge_receipt(previous, rcpt) {
+                s.wire_inbox.insert(key, merged.clone());
+                s.append_wire_receipt(merged);
             }
         }
-        Ok(report)
+        Ok(batch.finish())
     }
 
     fn prune_wire(&self, before: At) -> Result<usize, StoreError> {
