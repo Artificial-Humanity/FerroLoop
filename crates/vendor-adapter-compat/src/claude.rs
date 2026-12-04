@@ -1,22 +1,10 @@
-//! Slice 4b: Concrete [`VendorHostAdapter`] implementation for Anthropic Claude Code (`claude`).
-//!
-//! Enforces:
-//! - `--remote-control` placed **before** `--enable-auto-mode` so Commander.js
-//!   `--remote-control [name]` never consumes a trailing positional `<prompt>` when `model` and
-//!   `thinking_effort` are both `None`.
-//! - Explicit session-ID binding on launch (`--session-id <uuid>` and `--name <DisplayName>` when
-//!   bound) and resume (`--resume <vendor_session_id>`), preserving genuine project/worktree `cwd`
-//!   without mutating global `~/.claude/settings.json` and forbidding `--continue` or
-//!   newest-by-`mtime` scanning in shared directories.
-//! - Exact-session `.jsonl` transcript lookup and tail repair, and session-scoped `archive`
-//!   teardown strictly by `vendor_session_id`.
+//! FerroLoop compatibility API for hosted Claude, Doctor and the compiled catalog.
 
 use std::path::{Path, PathBuf};
 
 use ferrohost_adapter_claude::{
     CLAUDE_BINARY, CLAUDE_BINARY_ENV_VAR, ClaudeCatalogAdapter, ClaudeSessionAdapter,
-    ClaudeVersionAdapter, prepare_hosted_launch, prepare_hosted_resume,
-    resolve_hosted_binary_from_env, validate_hosted_config_spec,
+    ClaudeVersionAdapter, HostedClaudeAdapter, resolve_hosted_binary_from_env,
 };
 pub use ferrohost_adapter_claude::{
     CLAUDE_SUPPORTED_EFFORTS, display_name_for_persona, is_plain_model_id, normalize_plain_model,
@@ -31,13 +19,17 @@ use fl_core::{VendorDoctorContext, VendorUpdateStatus};
 
 pub use fl_core::PostCompactionContext as ClaudePostCompactionContext;
 
-/// Concrete [`VendorHostAdapter`] for Anthropic Claude Code (`claude`).
+/// Compatibility adapter for hosted Anthropic Claude Code (`claude`).
 #[derive(Debug, Clone, Default)]
 pub struct ClaudeHostAdapter;
 
 impl ClaudeHostAdapter {
     pub fn new() -> Self {
         Self
+    }
+
+    fn native(&self) -> HostedClaudeAdapter {
+        HostedClaudeAdapter::new(crate::CLAUDE_PERMISSION_FALLBACK)
     }
 
     /// Resolve the `claude` binary path using `FL_WIRE_CLAUDE_BIN`, `<home>/.local/bin/claude`,
@@ -66,7 +58,8 @@ impl ClaudeHostAdapter {
         home_dir: &Path,
         vendor_session_id: &str,
     ) -> Result<Option<PathBuf>, VendorAdapterError> {
-        ClaudeSessionAdapter.find_active_session_transcript_path(home_dir, vendor_session_id)
+        self.native()
+            .find_active_session_transcript_path(home_dir, vendor_session_id)
     }
 
     /// Inspect only the final non-empty line of `<session-uuid>.jsonl` and truncate any torn
@@ -78,7 +71,8 @@ impl ClaudeHostAdapter {
         &self,
         transcript_path: &Path,
     ) -> Result<usize, VendorAdapterError> {
-        ClaudeSessionAdapter.repair_session_transcript_tail(transcript_path)
+        self.native()
+            .repair_session_transcript_tail(transcript_path)
     }
 
     /// Estimate post-compaction active context tokens, conversational byte volume, latest real
@@ -87,14 +81,13 @@ impl ClaudeHostAdapter {
         &self,
         transcript_path: &Path,
     ) -> Result<ClaudePostCompactionContext, VendorAdapterError> {
-        ClaudeSessionAdapter.estimate_post_compaction_context(transcript_path)
+        self.native()
+            .estimate_post_compaction_context(transcript_path)
     }
 }
 
 pub(crate) fn version_adapter() -> ClaudeVersionAdapter {
-    ClaudeVersionAdapter::new(|args, payload| {
-        fl_core::permissions::merge_claude_settings(args, payload).map_err(|err| err.to_string())
-    })
+    ClaudeVersionAdapter::default()
 }
 
 impl fl_core::VendorVersionAdapter for ClaudeHostAdapter {
@@ -132,8 +125,7 @@ pub use ferrohost_adapter_claude::CLAUDE_HOSTED_SETTINGS;
 pub(crate) use ferrohost_adapter_claude::CLAUDE_MANAGED_DIR;
 
 /// Merges [`CLAUDE_HOSTED_SETTINGS`] into the inline JSON `--settings` of `options` (Claude
-/// arguments without the executable and without anything after `--`), with the launch
-/// permission merge ([`fl_core::permissions::merge_claude_settings`]), so they hold one
+/// arguments without the executable and without anything after `--`), so they hold one
 /// `--settings` carrying both. `Ok(false)`, unchanged: `options` has no `--settings`, or one
 /// that is not an inline JSON object (a settings file). `Err`: a value of the existing settings
 /// disagrees with the hosted ones; it is refused, never overwritten.
@@ -172,28 +164,14 @@ impl Launch for ClaudeHostAdapter {
         &self,
         request: &VendorLaunchRequest,
     ) -> Result<VendorLaunchPlan, VendorAdapterError> {
-        let permission_args = crate::host_permission_args(
-            fl_core::permissions::Vendor::Claude,
-            self.vendor_id(),
-            request.permission_args.as_deref(),
-            request.posture,
-            request.auto_approval,
-        )?;
-        prepare_hosted_launch(request, permission_args)
+        self.native().prepare_launch(request)
     }
 
     fn prepare_resume(
         &self,
         request: &AttachOrResumeRequest,
     ) -> Result<VendorLaunchPlan, VendorAdapterError> {
-        let permission_args = crate::host_permission_args(
-            fl_core::permissions::Vendor::Claude,
-            self.vendor_id(),
-            request.permission_args.as_deref(),
-            request.posture,
-            request.auto_approval,
-        )?;
-        prepare_hosted_resume(request, permission_args)
+        self.native().prepare_resume(request)
     }
 }
 
@@ -207,7 +185,7 @@ impl VendorHostAdapter for ClaudeHostAdapter {
         model: Option<&str>,
         thinking_effort: Option<&str>,
     ) -> Result<VendorConfigSpec, VendorAdapterError> {
-        validate_hosted_config_spec(model, thinking_effort)
+        self.native().validate_config(model, thinking_effort)
     }
 }
 
@@ -217,25 +195,28 @@ impl Session for ClaudeHostAdapter {
         home_dir: &Path,
         vendor_session_id: &str,
     ) -> Result<Option<PathBuf>, VendorAdapterError> {
-        Self::find_active_session_transcript_path(self, home_dir, vendor_session_id)
+        self.native()
+            .find_active_session_transcript_path(home_dir, vendor_session_id)
     }
 
     fn repair_session_transcript_tail(
         &self,
         transcript_path: &Path,
     ) -> Result<usize, VendorAdapterError> {
-        Self::repair_session_transcript_tail(self, transcript_path)
+        self.native()
+            .repair_session_transcript_tail(transcript_path)
     }
 
     fn estimate_post_compaction_context(
         &self,
         transcript_path: &Path,
     ) -> Result<ClaudePostCompactionContext, VendorAdapterError> {
-        Self::estimate_post_compaction_context(self, transcript_path)
+        self.native()
+            .estimate_post_compaction_context(transcript_path)
     }
 
     fn archive(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-        ClaudeSessionAdapter.archive(target)
+        self.native().archive(target)
     }
 }
 
@@ -254,6 +235,54 @@ mod tests {
 
     fn sample_binding() -> AdapterIdentityBinding {
         AdapterIdentityBinding::new("claude:ferris", 7, "Ferris.claude", Some((5150, 12345)))
+    }
+
+    #[test]
+    fn composed_claude_catalog_preserves_stock_models_and_permission_choices() {
+        let catalog = ClaudeHostAdapter::new().built_in();
+        let all_efforts = ["low", "medium", "high", "xhigh", "max"];
+        let expected = [
+            ("claude-opus-5-5", Some(1_000_000), all_efforts.as_slice()),
+            ("claude-sonnet-5-5", Some(1_000_000), all_efforts.as_slice()),
+            ("claude-haiku-4-5", Some(200_000), &all_efforts[..3]),
+        ];
+        assert_eq!(catalog.models.len(), expected.len());
+        for (model, (id, window, efforts)) in catalog.models.iter().zip(expected) {
+            assert_eq!(model.id, id);
+            assert_eq!(model.context_window, window);
+            assert_eq!(
+                model
+                    .efforts
+                    .iter()
+                    .map(|effort| effort.id.as_str())
+                    .collect::<Vec<_>>(),
+                efforts,
+            );
+        }
+        let native = ClaudeCatalogAdapter.built_in();
+        assert_eq!(catalog.models, native.models);
+        assert_eq!(catalog.models_source, Provenance::built_in());
+        assert_eq!(catalog.permission_source, Provenance::built_in());
+        assert_eq!(
+            catalog
+                .permission_modes
+                .iter()
+                .map(|mode| (mode.posture.as_str(), mode.is_default))
+                .collect::<Vec<_>>(),
+            [
+                ("ask", false),
+                ("accept-edits", false),
+                ("auto", true),
+                ("plan", false),
+                ("bypass", false),
+            ]
+        );
+        assert!(!catalog.permission_presets.is_empty());
+        assert_eq!(
+            catalog.permission_presets,
+            crate::catalog_common::default_presets(fl_core::permissions::Vendor::Claude)
+        );
+        assert_eq!(catalog.validate(), Ok(()));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! filesystem or a version: everything it may rely on beyond the policy is in [`VendorFacts`].
 
 use super::policy::{AutoApproval, Capability};
+use crate::telemetry::AdapterKind;
 use ferrohost_contracts::NativePermissionSupport;
 pub use ferrohost_contracts::Transport;
 use serde::{Deserialize, Serialize};
@@ -29,13 +30,14 @@ impl Vendor {
     ];
 
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Vendor::Claude => "claude",
-            Vendor::Codex => "codex",
-            Vendor::Muse => "muse",
-            Vendor::Grok => "grok",
-            Vendor::Antigravity => "antigravity",
-        }
+        let adapter = match self {
+            Self::Claude => AdapterKind::Claude,
+            Self::Codex => AdapterKind::Codex,
+            Self::Muse => AdapterKind::Muse,
+            Self::Grok => AdapterKind::Grok,
+            Self::Antigravity => AdapterKind::Antigravity,
+        };
+        adapter.vendor_id()
     }
 
     const fn permission_support(self) -> NativePermissionSupport {
@@ -86,14 +88,11 @@ impl std::str::FromStr for Vendor {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            "muse" => Ok(Self::Muse),
-            "grok" => Ok(Self::Grok),
-            "antigravity" => Ok(Self::Antigravity),
-            _ => Err("vendor must be claude, codex, muse, grok or antigravity".to_string()),
-        }
+        let vendor_id = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|vendor| vendor.as_str().eq_ignore_ascii_case(vendor_id))
+            .ok_or_else(|| "vendor must be claude, codex, muse, grok or antigravity".to_string())
     }
 }
 
@@ -260,5 +259,36 @@ impl VendorFacts {
             return Err(format!("sandbox_profile `{p}` is not an id"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Vendor;
+
+    #[test]
+    fn vendor_names_keep_permission_cli_and_serde_spellings() {
+        for (vendor, id) in
+            Vendor::ALL
+                .into_iter()
+                .zip(["claude", "codex", "muse", "grok", "antigravity"])
+        {
+            assert_eq!(vendor.as_str(), id);
+            assert_eq!(vendor.to_string(), id);
+            assert_eq!(id.parse(), Ok(vendor));
+            assert_eq!(
+                format!("\u{2003}{}\u{00a0}", id.to_ascii_uppercase()).parse(),
+                Ok(vendor)
+            );
+            assert_eq!(serde_json::to_value(vendor).unwrap(), id);
+        }
+
+        for id in ["agy", "codex-cli", "muſe", "gрok", ""] {
+            assert_eq!(
+                id.parse::<Vendor>().unwrap_err(),
+                "vendor must be claude, codex, muse, grok or antigravity"
+            );
+        }
+        assert!(serde_json::from_str::<Vendor>("\" CoDeX \"").is_err());
     }
 }

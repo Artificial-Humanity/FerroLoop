@@ -64,12 +64,8 @@ impl HostRuntimePort {
         let sessions = client
             .list_sessions()
             .map_err(|err| transport(binding, "list host sessions", err))?;
-        let session = unit_to_host_session_id(&binding.host_session).and_then(|wanted| {
-            sessions
-                .into_iter()
-                .filter(|summary| summary.stream.session == wanted)
-                .max_by_key(|summary| summary.stream.epoch.0)
-        });
+        let session = unit_to_host_session_id(&binding.host_session)
+            .and_then(|wanted| SessionSummary::latest_for_session(sessions, &wanted));
         Ok((client, session))
     }
 }
@@ -89,13 +85,10 @@ fn transport(
 }
 
 fn pid_matches(binding: &AdapterIdentityBinding, summary: &SessionSummary) -> bool {
-    let record = match &summary.state {
-        ChildState::Running(record)
-        | ChildState::LeaderExited(record)
-        | ChildState::CleanupComplete(record) => record,
-    };
     // Birth ticks and agent generation are different clocks from host timestamps and epochs.
-    binding.pid_birth.is_none_or(|(pid, _)| pid == record.pid)
+    binding
+        .pid_birth
+        .is_none_or(|(pid, _)| pid == summary.state.record().pid)
 }
 
 fn require_bound_session(
@@ -173,16 +166,12 @@ impl RuntimePort for HostRuntimePort {
     ) -> Result<String, VendorAdapterError> {
         let (mut client, session) = self.lookup(binding)?;
         let summary = require_bound_session(binding, session)?;
-        if summary.mode == SessionMode::Pty
-            && let Ok(screen) = client.capture_rendered(summary.stream.clone())
-        {
-            return Ok(screen.contents);
-        }
+        let pty_stream = (summary.mode == SessionMode::Pty).then(|| summary.stream.clone());
         let limit = u32::try_from(max_bytes)
             .unwrap_or(u32::MAX)
             .min(MAX_RAW_INPUT as u32);
         client
-            .capture_output(summary.stream.session, limit)
+            .capture_rendered_or_raw(pty_stream, summary.stream.session, limit)
             .map_err(|err| transport(binding, "capture raw output", err))
     }
 

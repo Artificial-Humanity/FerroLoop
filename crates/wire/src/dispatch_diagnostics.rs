@@ -7,6 +7,12 @@ use fl_core::{at::At, ids::MessageId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use ferrohost_antigravity_route_evidence as antigravity_route;
+use ferrohost_claude_route_evidence as claude_route;
+use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_grok_route_evidence as grok_route;
+use ferrohost_muse_route_evidence as muse_route;
+
 use crate::identity::{RouteEntry, VendorRoute, normalize_persona};
 
 const MAX_FAILURE_STAGES: usize = 4;
@@ -258,11 +264,11 @@ impl RouteAdapter {
 
     pub fn from_vendor_str(vendor: &str) -> Self {
         match vendor.trim().to_ascii_lowercase().as_str() {
-            "claude" => Self::Claude,
-            "agy" | "antigravity" => Self::Agy,
-            "codex" => Self::Codex,
-            "muse" => Self::Muse,
-            "grok" => Self::Grok,
+            claude_route::VENDOR_ID => Self::Claude,
+            antigravity_route::LEGACY_ROUTE_ID | antigravity_route::VENDOR_ID => Self::Agy,
+            codex_route::VENDOR_ID => Self::Codex,
+            muse_route::VENDOR_ID => Self::Muse,
+            grok_route::VENDOR_ID => Self::Grok,
             "webhook" => Self::Webhook,
             _ => Self::HostCli,
         }

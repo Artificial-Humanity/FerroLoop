@@ -16,7 +16,8 @@ pub const UNKNOWN: &str = "unknown";
 /// Hex digits of the commit shown in the short form.
 pub const SHORT_COMMIT_LEN: usize = 12;
 
-/// How a binary was built. All fields serialise, `null` when unknown.
+/// How a binary was built. Unknown fields serialise as `null`, except the optional
+/// FerroHost commit, which is omitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildInfo {
     /// The crate version (`CARGO_PKG_VERSION`).
@@ -25,6 +26,10 @@ pub struct BuildInfo {
     pub commit: String,
     /// The first [`SHORT_COMMIT_LEN`] digits of `commit`, or `unknown`.
     pub commit_short: String,
+    /// The FerroHost checkout's full commit when its sources were build inputs and
+    /// the commit could be read. The dirty flag describes changes to those inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ferrohost_commit: Option<String>,
     /// Whether a file the binary is built from differs from `commit`; `None` when git could
     /// not say.
     pub dirty: Option<bool>,
@@ -39,6 +44,15 @@ pub struct BuildInfo {
     pub release_id: Option<String>,
 }
 
+fn commit_hash(stamp: &str) -> Option<&str> {
+    let commit = stamp.trim();
+    (matches!(commit.len(), 40 | 64)
+        && commit
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(commit)
+}
+
 impl BuildInfo {
     /// Read the raw stamp strings: a malformed value becomes unknown, never an error.
     pub fn from_stamp(
@@ -48,12 +62,7 @@ impl BuildInfo {
         build_time: &str,
         release_id: Option<&str>,
     ) -> Self {
-        let commit = commit.trim();
-        let valid = matches!(commit.len(), 40 | 64)
-            && commit
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        let (commit, commit_short) = if valid {
+        let (commit, commit_short) = if let Some(commit) = commit_hash(commit) {
             (commit.to_string(), commit[..SHORT_COMMIT_LEN].to_string())
         } else {
             (UNKNOWN.to_string(), UNKNOWN.to_string())
@@ -67,6 +76,7 @@ impl BuildInfo {
             version: version.to_string(),
             commit,
             commit_short,
+            ferrohost_commit: None,
             dirty,
             build_time_unix: build_time.trim().parse().ok(),
             source: SOURCE_BUILD.to_string(),
@@ -75,6 +85,12 @@ impl BuildInfo {
                 .filter(|s| !s.is_empty() && dirty == Some(false))
                 .map(str::to_string),
         }
+    }
+
+    /// Attach the checked-out FerroHost commit if the build script supplied a full hash.
+    pub fn with_ferrohost_commit(mut self, commit: Option<&str>) -> Self {
+        self.ferrohost_commit = commit.and_then(commit_hash).map(str::to_owned);
+        self
     }
 
     /// Whether the commit is known.
@@ -107,7 +123,7 @@ impl BuildInfo {
         format!("{name} {} ({})", self.version, self.note())
     }
 
-    /// `name` plus every field, as the JSON object `--version --json` prints.
+    /// `name` plus the build fields, as the JSON object `--version --json` prints.
     pub fn to_json(&self, name: &str) -> serde_json::Value {
         let mut v = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
         if let serde_json::Value::Object(o) = &mut v {
@@ -130,6 +146,7 @@ macro_rules! build_info {
             env!("FL_BUILD_TIME"),
             option_env!("FL_RELEASE_ID"),
         )
+        .with_ferrohost_commit(option_env!("FL_BUILD_FERROHOST_COMMIT"))
     };
 }
 
@@ -237,5 +254,23 @@ mod tests {
         let u = BuildInfo::from_stamp("0.1.0", "x", "x", "x", None).to_json("fl");
         assert_eq!(u["dirty"], json!(null));
         assert_eq!(u["build_time_unix"], json!(null));
+    }
+
+    #[test]
+    fn json_reports_a_valid_ferrohost_commit_without_changing_the_human_line() {
+        let b = BuildInfo::from_stamp("0.1.0", C, "true", "42", None);
+        for child in ["a".repeat(40), "b".repeat(64)] {
+            let stamped = b.clone().with_ferrohost_commit(Some(&child));
+            let v = stamped.to_json("fl");
+            assert_eq!(v["ferrohost_commit"], child);
+            assert_eq!(v["commit"], C);
+            assert_eq!(stamped.human_line("fl"), b.human_line("fl"));
+            let back: BuildInfo = serde_json::from_value(v).unwrap();
+            assert_eq!(back, stamped);
+        }
+        for child in [None, Some("unknown"), Some("abc"), Some(&C.to_uppercase())] {
+            let v = b.clone().with_ferrohost_commit(child).to_json("fl");
+            assert!(v.get("ferrohost_commit").is_none(), "{v}");
+        }
     }
 }

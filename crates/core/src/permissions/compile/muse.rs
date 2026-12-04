@@ -8,6 +8,7 @@
 
 use ferrohost_muse_permission_syntax::{
     ApprovalBehavior, ApprovalIntent, ApprovalMode, LaunchAxes, NetworkMode, Profile,
+    file_rules::{FileAccess, FileCoverage, FileEffect, FileRuleOutcome},
 };
 
 use super::{Cx, surface_of};
@@ -164,6 +165,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
     }
 
     // Rules.
+    let confines_external = profile.is_some() && cx.proves(&ProvenFact::ProfileConfinesExternal);
     let mut net = None;
     for cap in Capability::ALL {
         let rules = cx.rules(cap);
@@ -220,96 +222,89 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
             }
             continue;
         }
+        let file_access = match cap {
+            Capability::FsReadWorkspace => Some(FileAccess::WorkspaceRead),
+            Capability::FsWriteWorkspace => Some(FileAccess::WorkspaceWrite),
+            Capability::FsWriteProtected => Some(FileAccess::ProtectedWrite),
+            Capability::FsReadExternal | Capability::FsWriteExternal => Some(FileAccess::External),
+            Capability::ShellExec | Capability::NetworkWeb | Capability::McpToolCall => None,
+        };
         let restricted = rules.iter().any(|r| r.effect != Effect::Allow);
         let hard = cx.proves(&ProvenFact::HardDeny(cap));
+        let emit_proven_deny = |cx: &mut Cx, r: &Rule| {
+            cx.push(
+                sub,
+                Origin::Rule,
+                Some(Effect::Deny),
+                r.describe(),
+                vec![],
+                ReceiptClass::Exact,
+                surface,
+                "enforcement asserted by the facts (HardDeny)",
+            );
+        };
+        let refuse_unless_hard = |cx: &mut Cx, r: &Rule, why: &str| {
+            if hard {
+                emit_proven_deny(cx, r);
+                Ok(())
+            } else {
+                Err(cx.refuse_deny(r, why))
+            }
+        };
         let mut ask_seen = false;
         for r in &rules {
-            let refuse_unless_hard =
-                |cx: &mut Cx, r: &Rule, why: &str| -> Result<(), CompileRefusal> {
-                    if hard {
-                        cx.push(
-                            sub,
-                            Origin::Rule,
-                            Some(Effect::Deny),
-                            r.describe(),
-                            vec![],
-                            ReceiptClass::Exact,
-                            surface,
-                            "enforcement asserted by the facts (HardDeny)",
-                        );
-                        Ok(())
-                    } else {
-                        Err(cx.refuse_deny(r, why.to_owned()))
-                    }
+            if let Some(access) = file_access {
+                if restricted
+                    && r.effect == Effect::Allow
+                    && matches!(access, FileAccess::WorkspaceWrite | FileAccess::External)
+                {
+                    cx.withdrawn_allow(r, surface);
+                    continue;
+                }
+                // An external hard deny provides direct enforcement evidence before considering a
+                // profile. Workspace restrictions first try the native read-only boundary.
+                if hard && r.effect == Effect::Deny && access == FileAccess::External {
+                    emit_proven_deny(cx, r);
+                    continue;
+                }
+                let effect = match r.effect {
+                    Effect::Allow => FileEffect::Allow,
+                    Effect::Deny => FileEffect::Deny,
+                    Effect::Ask => FileEffect::Ask,
                 };
-            match (cap, r.effect) {
-                (Capability::FsReadWorkspace, Effect::Allow) => cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(), vec![],
-                    if r.pattern.is_none() { ReceiptClass::Exact } else { ReceiptClass::Unsupported }, surface,
-                    if r.pattern.is_none() { "profiles read the workspace" } else { "profiles read the workspace as a whole; a narrower allow is not narrowed and nothing was emitted" }),
-                (Capability::FsReadWorkspace, Effect::Deny) => refuse_unless_hard(cx, r, "no profile can hide workspace files")?,
-                (Capability::FsReadWorkspace, Effect::Ask) => return Err(CompileRefusal::UnenforceableAsk {
-                    vendor, rule: r.describe(), reason: "workspace reads are not prompted".into() }),
-                (Capability::FsWriteWorkspace | Capability::FsWriteProtected, Effect::Deny | Effect::Ask) => {
-                    if boundary {
-                        let exact = cap == Capability::FsWriteWorkspace && r.effect == Effect::Deny && r.pattern.is_none();
-                        cx.push(sub, Origin::Rule, Some(r.effect), r.describe(), vec![],
-                            if exact { ReceiptClass::Exact } else { ReceiptClass::StricterDowngrade }, surface,
-                            "the read-only profile blocks every workspace write (stricter for a pattern, a class or an ask)");
-                    } else if r.effect == Effect::Deny {
-                        refuse_unless_hard(cx, r, if off {
-                            "sandbox off removes the boundary the read-only profile relies on"
-                        } else {
-                            "no verified read-only profile can stand in for a scoped write deny"
-                        })?;
-                    } else {
-                        return Err(CompileRefusal::UnenforceableAsk { vendor, rule: r.describe(),
-                            reason: if off {
-                                "sandbox off removes the boundary the read-only profile relies on, so the write would run"
-                            } else {
-                                "no verified read-only profile to make writes prompt"
-                            }.into() });
-                    }
-                }
-                (Capability::FsWriteWorkspace, Effect::Allow) => {
-                    if restricted {
-                        cx.withdrawn_allow(r, surface);
-                    } else if r.pattern.is_none() && matches!(profile, Some(Profile::Workspace(_))) {
-                        cx.push(sub, Origin::Rule, Some(Effect::Allow), r.describe(), vec![], ReceiptClass::Exact, surface,
-                            "the workspace profile grants workspace writes");
-                    } else if r.pattern.is_none() {
-                        cx.dropped_allow(r, surface, "no verified workspace profile within the policy");
-                    } else {
-                        cx.dropped_allow(r, surface, "profiles carry no path grammar");
-                    }
-                }
-                (Capability::FsWriteProtected, Effect::Allow) => cx.dropped_allow(r, surface, "the vendor has no protected-path concept"),
-                (Capability::FsReadExternal | Capability::FsWriteExternal, Effect::Deny | Effect::Ask) => {
-                    // Enforcement needs a selected verified profile that confines access to the
-                    // workspace (a fact), or a proven hard deny. Never an empty-handed Exact.
-                    let confined = profile.is_some() && cx.proves(&ProvenFact::ProfileConfinesExternal);
-                    if hard && r.effect == Effect::Deny {
-                        cx.push(sub, Origin::Rule, Some(Effect::Deny), r.describe(), vec![], ReceiptClass::Exact, surface,
-                            "enforcement asserted by the facts (HardDeny)");
-                    } else if off || !confined {
-                        let why = if off {
-                            "sandbox off leaves no boundary outside the workspace"
-                        } else {
-                            "no selected verified profile is proven to confine access to the workspace"
-                        };
-                        return Err(if r.effect == Effect::Deny {
-                            cx.refuse_deny(r, why)
-                        } else {
-                            CompileRefusal::UnenforceableAsk { vendor, rule: r.describe(), reason: why.into() }
+                match access.translate(effect, r.pattern.is_some(), profile, off, confines_external)
+                {
+                    FileRuleOutcome::Report {
+                        coverage,
+                        profile_evidence,
+                        note,
+                    } => cx.push(
+                        sub,
+                        Origin::Rule,
+                        Some(r.effect),
+                        r.describe(),
+                        profile_evidence.into_iter().map(Profile::receipt).collect(),
+                        match coverage {
+                            FileCoverage::Exact => ReceiptClass::Exact,
+                            FileCoverage::Stricter => ReceiptClass::StricterDowngrade,
+                            FileCoverage::Unsupported => ReceiptClass::Unsupported,
+                        },
+                        surface,
+                        note,
+                    ),
+                    FileRuleOutcome::DroppedAllow(why) => cx.dropped_allow(r, surface, why),
+                    FileRuleOutcome::UnenforcedDeny(why) => refuse_unless_hard(cx, r, why)?,
+                    FileRuleOutcome::UnenforcedAsk(why) => {
+                        return Err(CompileRefusal::UnenforceableAsk {
+                            vendor,
+                            rule: r.describe(),
+                            reason: why.into(),
                         });
-                    } else {
-                        cx.push(sub, Origin::Rule, Some(r.effect), r.describe(), profile.into_iter().map(Profile::receipt).collect(),
-                            if r.effect == Effect::Deny && r.pattern.is_none() { ReceiptClass::Exact } else { ReceiptClass::StricterDowngrade }, surface,
-                            "the selected profile confines access to the workspace (asserted by the facts); every external path is blocked or prompts (stricter for a pattern)");
                     }
                 }
-                (Capability::FsReadExternal | Capability::FsWriteExternal, Effect::Allow) => {
-                    if restricted { cx.withdrawn_allow(r, surface) } else { cx.dropped_allow(r, surface, "profiles have no external-path grant") }
-                }
+                continue;
+            }
+            match (cap, r.effect) {
                 (Capability::ShellExec, Effect::Deny) => refuse_unless_hard(cx, r, "profiles carry no command grammar and no proven shell deny")?,
                 (Capability::ShellExec, Effect::Ask) => {
                     ask_seen = true;
@@ -323,6 +318,7 @@ pub(super) fn compile(cx: &mut Cx) -> Result<(), CompileRefusal> {
                 }
                 (Capability::McpToolCall, Effect::Deny) => refuse_unless_hard(cx, r, "no proven native MCP deny")?,
                 (Capability::NetworkWeb, _) => {}
+                _ => unreachable!("filesystem capabilities are handled above"),
             }
         }
         if cap == Capability::FsWriteProtected {

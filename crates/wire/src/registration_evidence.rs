@@ -323,6 +323,33 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn versioned_registration_refuses_unknown_null_row_metadata() {
+        let (_dir, source, entry) = fixture();
+        let mut legacy_entry = serde_json::to_value(&entry).unwrap();
+        legacy_entry["future"] = serde_json::Value::Null;
+        let legacy = serde_json::json!({"entries":{"ada":legacy_entry}});
+        std::fs::write(&source, legacy.to_string()).unwrap();
+        let binding = ClaudeRegistrationBinding::from_intent(source.clone(), "ada")
+            .unwrap()
+            .unwrap();
+        assert!(RouteTable::load_for_write(Some(&source)).is_err());
+
+        let mut versioned_entry = envelope_entry(&entry);
+        versioned_entry["future"] = serde_json::Value::Null;
+        let versioned = serde_json::json!({
+            "route_format":"ferrowire-route-envelope-v1",
+            "entries":{"ada":versioned_entry},
+        });
+        std::fs::write(&source, versioned.to_string()).unwrap();
+        assert!(matches!(
+            binding.revalidate(),
+            Err(RegistrationError::Source(_))
+        ));
+        assert!(RouteTable::load_for_write(Some(&source)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn wrapped_route_format_rejects_malformed_markers_for_registration() {
         let (_dir, source, entry) = fixture();
         write_entry(&source, &entry);

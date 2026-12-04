@@ -13,7 +13,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ferrohost_antigravity_connect_rpc::control::delete_trajectory;
+use ferrohost_antigravity_route_evidence::{CSRF_TOKEN_ENV, LS_ADDRESS_ENV};
 use ferrohost_codex_config_syntax as codex_config;
+use ferrohost_muse_route_evidence::{
+    is_shared_tmux_window_target as is_muse_window_target, shared_tmux_spawn_prefix,
+    shared_tmux_window_target,
+};
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
     get_role, normalize_role_slug,
@@ -36,7 +41,7 @@ use fl_wire::hosted_recovery_notice;
 use fl_wire::identity::{
     RouteTable, VendorRoute, is_native_session_id, legacy_routes_path, resolve_routes_path,
 };
-use fl_wire::vendor_adapter::{StartupPromptRule, VendorCliAdapter};
+use fl_wire::vendor_adapter::{StartupPromptRule, VendorCliAdapter, VendorLaunchOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{reforge_role_label, synthesize_decommission_prompt};
@@ -775,13 +780,13 @@ pub(crate) const HOSTED_MARK: &str = "@fl_hosted";
 
 /// The one tmux session every Muse agent's window lives in (`muse-sessions` hosts them there as
 /// windows named by persona). Never created or killed per persona: only a window is.
-pub(crate) const MUSE_SESSION: &str = "muse";
+pub(crate) use ferrohost_muse_route_evidence::SHARED_TMUX_SESSION as MUSE_SESSION;
 
 /// The tmux target a hosted session of `vendor` is addressed by: `muse:<persona>` for Muse (a
 /// window of the shared session), `<Display>:<vendor>` for every other vendor.
 fn hosted_tmux_target(vendor: &str, persona: &str) -> String {
     if vendor == "muse" {
-        format!("{MUSE_SESSION}:{persona}")
+        shared_tmux_window_target(persona)
     } else {
         format!("{}:{vendor}", capitalize(persona))
     }
@@ -794,14 +799,6 @@ fn runtime_names(vendor: &str, persona: &str) -> (String, String) {
     } else {
         (capitalize(persona), vendor.to_string())
     }
-}
-
-/// `true` for a target that names a window of the shared Muse session.
-fn is_muse_window_target(tmux_target: &str) -> bool {
-    tmux_target
-        .strip_prefix(MUSE_SESSION)
-        .and_then(|rest| rest.strip_prefix(':'))
-        .is_some_and(|window| !window.is_empty())
 }
 
 /// The runtime unit a `Session:window` target stands for: the whole target for a window of the
@@ -1467,28 +1464,34 @@ fn permission_field(permission: &fl_core::permissions::LaunchPermission) -> &'st
     }
 }
 
-/// Compiles `permission` for a launch of `vendor` with the Hub's auto-approval setting for the
-/// vendor ([`LifecycleEnv::auto_approval_for`]; the permission's own explicit choice stays). The
-/// one compile of a launch: the arguments go to the adapter as they are, and the receipts are
-/// the ones the spin-up and remodel report. An `Err` is the refusal text; every caller turns it
-/// into a 400 under [`permission_field`], and a launch never falls back to the posture alone.
+/// Validate permission for a launch using the Hub's current options for the vendor.
+fn compile_launch_for(
+    env: &LifecycleEnv<'_>,
+    vendor: &str,
+    permission: &fl_core::permissions::LaunchPermission,
+) -> Result<fl_wire::vendor_adapter::LaunchPermissions, String> {
+    let options = env.vendor_launch_options_for_vendor(vendor, permission.posture());
+    compile_launch_with_options(vendor, permission, &options)
+}
+
+/// Compiles permission arguments and receipts with the same reviewer and launch form.
 ///
 /// The vendor's CLI update policy must apply to the compiled arguments without overwriting
 /// anything they set (`Doctor::check_cli_update_policy`; for Claude, the hosted update settings
 /// merge into the permission's one `--settings`). A conflict is refused here, before any side
 /// effect, so the policy applied at launch (`finalize_vendor_launch_spec`) never meets one.
-fn compile_launch_for(
-    env: &LifecycleEnv<'_>,
+fn compile_launch_with_options(
     vendor: &str,
     permission: &fl_core::permissions::LaunchPermission,
+    options: &VendorLaunchOptions,
 ) -> Result<fl_wire::vendor_adapter::LaunchPermissions, String> {
     // The launch form is part of the compile: a hosted Codex launch is a `--remote` client of
     // the shared app-server, which takes no `writable_roots` override (#697).
     let compiled = fl_wire::vendor_adapter::compile_launch_permission(
         vendor,
         permission,
-        env.auto_approval_for(vendor),
-        remote_control_enabled(),
+        options.auto_approval,
+        options.remote_control,
     )?;
     if let Some(adapter) =
         launch_versions::vendor_version_adapters().and_then(|adapters| adapters.lookup(vendor))
@@ -1501,38 +1504,35 @@ fn compile_launch_for(
     Ok(compiled)
 }
 
-/// [`compile_launch_for`] as a spin-up or remodel reports it before any side effect:
-/// `posture: <why>` (or `permission: <why>`).
-fn compile_launch_receipts(
+/// Capture options and receipts from one permissions compile. Posture-only launches still use
+/// native rendering with the captured options, for example Muse's `--disable-sandbox` on `auto`.
+fn compile_launch_options_for(
     env: &LifecycleEnv<'_>,
     vendor: &str,
     permission: &fl_core::permissions::LaunchPermission,
-) -> Result<Vec<fl_wire::vendor_adapter::PermissionReceipt>, LifecycleError> {
-    compile_launch_for(env, vendor, permission)
-        .map(|compiled| compiled.receipts)
-        .map_err(|why| LifecycleError::Invalid(format!("{}: {why}", permission_field(permission))))
+) -> Result<
+    (
+        VendorLaunchOptions,
+        Vec<fl_wire::vendor_adapter::PermissionReceipt>,
+    ),
+    String,
+> {
+    let mut options = env.vendor_launch_options_for_vendor(vendor, permission.posture());
+    let compiled = compile_launch_with_options(vendor, permission, &options)?;
+    if !permission.is_posture_only() {
+        options.permission_args = Some(compiled.args);
+    }
+    Ok((options, compiled.receipts))
 }
 
-/// The adapter options of a launch of `vendor` with `permission`: the posture and the Hub's
-/// auto-approval as before, and the per-session permission arguments compiled once here
-/// ([`compile_launch_for`]). Both launch tiers put exactly these arguments where their permission
-/// flags go and compile or add none of their own, so the argv carries the permission once.
-///
-/// A permission that is only a posture passes no arguments (`permission_args: None`; the compile
-/// here is still the gate): the adapter compiles that posture with the same auto-approval, and
-/// keeps its posture-only launch behaviour, for example Muse's `--disable-sandbox` on `auto`.
 fn launch_options_for(
     env: &LifecycleEnv<'_>,
     vendor: &str,
     permission: &fl_core::permissions::LaunchPermission,
-) -> Result<fl_wire::vendor_adapter::VendorLaunchOptions, LifecycleError> {
-    let compiled = compile_launch_for(env, vendor, permission)
-        .map_err(|why| invalid_field(permission_field(permission), &why))?;
-    let mut options = env.vendor_launch_options_for_vendor(vendor, permission.posture());
-    if !permission.is_posture_only() {
-        options.permission_args = Some(compiled.args);
-    }
-    Ok(options)
+) -> Result<VendorLaunchOptions, LifecycleError> {
+    compile_launch_options_for(env, vendor, permission)
+        .map(|(options, _)| options)
+        .map_err(|why| invalid_field(permission_field(permission), &why))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1554,7 +1554,7 @@ fn launch_spec_for_with_session(
         persona,
         model,
         thinking_level,
-        permission,
+        || launch_options_for(env, vendor, permission),
         prompt,
         cwd,
         vendor_session_id,
@@ -1575,7 +1575,7 @@ fn prepare_vendor_launch_spec(
     persona: &str,
     model: Option<&str>,
     thinking_level: Option<&str>,
-    permission: &fl_core::permissions::LaunchPermission,
+    options: impl FnOnce() -> Result<VendorLaunchOptions, LifecycleError>,
     prompt: &str,
     cwd: Option<&str>,
     vendor_session_id: Option<&str>,
@@ -1589,7 +1589,7 @@ fn prepare_vendor_launch_spec(
     if host_adapter.is_none() && env.vendor_adapter(vendor).is_none() {
         return Ok(None);
     }
-    let options = launch_options_for(env, vendor, permission)?;
+    let options = options()?;
     if let Some(host_adapter) = host_adapter {
         let mut binding = fl_core::AdapterIdentityBinding::new(
             format!("{vendor}:{persona}"),
@@ -1676,22 +1676,9 @@ fn resolve_native_vendor_executable(
     spec: &mut LaunchSpec,
 ) -> Result<(), LifecycleError> {
     let default = adapter.default_binary();
-    let name = Path::new(default);
-    let executable = if cfg!(windows) && name.extension().is_none() {
-        name.with_extension("exe")
-    } else {
-        name.to_path_buf()
-    };
-    // Host receives UTF-8 argv and launches without a shell or PATH search.
-    if let Some(binary) = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(&executable))
-            .find_map(|path| {
-                let binary = path.to_str()?;
-                can_execute_native_vendor_binary(&path).then(|| binary.to_owned())
-            })
-    }) {
+    if let Some(binary) = std::env::var_os("PATH")
+        .and_then(|path| fl_host_proto::resolve_terminal_executable(default, &path))
+    {
         spec.argv[0] = binary;
         return Ok(());
     }
@@ -1703,26 +1690,6 @@ fn resolve_native_vendor_executable(
         "cannot launch {}: `{default}` is not executable in an absolute directory on the fl process PATH; install it{setting}",
         adapter.vendor_id()
     )))
-}
-
-fn can_execute_native_vendor_binary(path: &Path) -> bool {
-    if !crate::runtime_matrix::is_executable_file(path) {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-
-        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-            return false;
-        };
-        // SAFETY: The path is NUL-terminated and remains alive for the access check.
-        unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2356,15 +2323,6 @@ fn exact_host_unit(unit: &str, hosted_id: &str) -> Option<fl_host_proto::Session
     fl_wire::vendor_adapter::unit_to_host_session_id(&target)
 }
 
-fn host_supports_session_owner(client: &mut fl_host_proto::BlockingHostClient) -> Result<bool, ()> {
-    match client.extension_request(fl_host_proto::ExtensionRequest::Capabilities) {
-        Ok(fl_host_proto::ExtensionResponse::Capabilities { features, .. }) => {
-            Ok(features & fl_host_proto::SESSION_OWNER_FEATURE != 0)
-        }
-        _ => Err(()),
-    }
-}
-
 fn host_spawn_slot_is_free(
     sessions: &[fl_host_proto::SessionSummary],
     id: &fl_host_proto::SessionId,
@@ -2407,7 +2365,7 @@ fn kill_host_unit(unit: &str, hosted_id: &str, owner_mode: bool) -> bool {
     if ids.is_empty() {
         return true;
     }
-    let Ok(owner_capable) = host_supports_session_owner(&mut client) else {
+    let Ok(owner_capable) = client.supports_session_owner() else {
         return false;
     };
     // A durable runtime_spawned record is the compatibility proof for an older daemon.
@@ -2468,7 +2426,7 @@ impl SessionRuntime for HostRuntime {
         let mut client = connect_host_client().ok_or_else(|| {
             LifecycleError::Conflict("cannot connect to ferroloop-host.service".to_string())
         })?;
-        if !host_supports_session_owner(&mut client).unwrap_or(false) {
+        if !client.supports_session_owner().unwrap_or(false) {
             return Err(host_owner_upgrade_required());
         }
         Ok(())
@@ -2525,7 +2483,7 @@ impl SessionRuntime for HostRuntime {
         }) else {
             return Ok(());
         };
-        if !host_supports_session_owner(&mut client).map_err(|_| refusal())? {
+        if !client.supports_session_owner().map_err(|_| refusal())? {
             return if recorded {
                 Ok(())
             } else {
@@ -2629,9 +2587,7 @@ impl SessionRuntime for HostRuntime {
         // satisfy the survival check or safely clean up the newly launched runtime.
         if hosted_id.is_empty()
             || hosted_id.len() > fl_host_proto::MAX_HOSTED_OWNER_BYTES
-            || !matches!(client.extension_request(fl_host_proto::ExtensionRequest::Capabilities),
-                Ok(fl_host_proto::ExtensionResponse::Capabilities { features, .. })
-                    if features & fl_host_proto::SESSION_OWNER_FEATURE != 0)
+            || !client.supports_session_owner().unwrap_or(false)
         {
             return (false, None, None);
         }
@@ -2657,38 +2613,19 @@ impl SessionRuntime for HostRuntime {
             .filter(|d| Path::new(d).is_dir())
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-        let (mut env_map, mut env_allow) = build_host_spawn_env(launch, hosted_id);
+        let (env, env_allow) = build_host_spawn_env(launch, hosted_id);
         let use_pty_mode = cfg!(unix)
             && std::env::var_os("FL_HOST_DISABLE_PTY_MODE")
                 .is_none_or(|v| v != "1" && !v.eq_ignore_ascii_case("true"));
-        if use_pty_mode {
-            let pty_spec = fl_host_proto::SpawnSpec {
-                session: session_id.clone(),
-                kind: fl_host_proto::SpawnKind::Pty,
-                argv: argv.clone(),
-                cwd: cwd_path.clone(),
-                env: env_map.clone(),
-                env_allow: env_allow.clone(),
-            };
-            match client.spawn_pty_session(pty_spec, None) {
-                Ok((id, child)) => return (true, Some(id), running_leader_pid(child)),
-                Err(err)
-                    if matches!(err, fl_host_proto::HostError::Unsupported { .. })
-                        || err.to_string().contains("Unsupported") => {}
-                Err(_) => return (false, None, None),
-            }
-        }
-        env_allow.insert("FL_HOST_PTY".to_string());
-        env_map.insert("FL_HOST_PTY".to_string(), "1".to_string());
-        let pipe_spec = fl_host_proto::SpawnSpec {
+        let spec = fl_host_proto::SpawnSpec {
             session: session_id,
             kind: fl_host_proto::SpawnKind::Pipe,
             argv,
             cwd: cwd_path,
-            env: env_map,
+            env,
             env_allow,
         };
-        if let Ok((id, child)) = client.spawn_reliable_session(pipe_spec) {
+        if let Ok((id, child)) = client.spawn_terminal_session(spec, use_pty_mode) {
             (true, Some(id), running_leader_pid(child))
         } else {
             (false, None, None)
@@ -2751,18 +2688,17 @@ impl SessionRuntime for HostRuntime {
         let Some(id) = target_id else {
             return String::new();
         };
-        if let Some(summary) = sessions
+        let pty_stream = sessions
             .iter()
             .find(|s| {
                 s.stream.session == id && matches!(s.state, fl_host_proto::ChildState::Running(_))
             })
             .or_else(|| sessions.iter().find(|s| s.stream.session == id))
-            && summary.mode == fl_host_proto::SessionMode::Pty
-            && let Ok(screen) = client.capture_rendered(summary.stream.clone())
-        {
-            return screen.contents;
-        }
-        client.capture_output(id, 16_384).unwrap_or_default()
+            .filter(|summary| summary.mode == fl_host_proto::SessionMode::Pty)
+            .map(|summary| summary.stream.clone());
+        client
+            .capture_rendered_or_raw(pty_stream, id, 16_384)
+            .unwrap_or_default()
     }
 
     fn send_keys(&self, unit: &str, keys: &str) -> bool {
@@ -2949,10 +2885,9 @@ fn select_host_recorded_leader_pid(
                 s.stream.epoch.0,
             )
         })
-        .and_then(|s| match &s.state {
-            fl_host_proto::ChildState::Running(r)
-            | fl_host_proto::ChildState::LeaderExited(r)
-            | fl_host_proto::ChildState::CleanupComplete(r) => (r.pid > 0).then_some(r.pid),
+        .and_then(|s| {
+            let pid = s.state.record().pid;
+            (pid > 0).then_some(pid)
         })
 }
 
@@ -2961,10 +2896,7 @@ fn select_host_recorded_exit_code(
     wanted: &fl_host_proto::SessionId,
     expected_pid: Option<u32>,
 ) -> Option<i32> {
-    sessions
-        .iter()
-        .filter(|s| &s.stream.session == wanted)
-        .max_by_key(|s| s.stream.epoch.0)
+    fl_host_proto::SessionSummary::latest_for_session(sessions, wanted)
         .and_then(|s| host_exit_code(&s.state, expected_pid))
 }
 
@@ -4304,12 +4236,12 @@ impl SpinUpRequest {
 
     /// [`Self::validate`], then the `permission_preset` resolved from the vendor's catalog
     /// ([`resolve_permission_preset`]) and the launch permission compiled with the Hub's
-    /// auto-approval setting for the vendor: the receipts are those of the launch. Every check
-    /// runs before any side effect.
+    /// auto-approval setting for the vendor. Returns the validated request with receipts and
+    /// the adapter options from the same compile. Every check runs before any side effect.
     fn validate_with_permission(
         &self,
         env: &LifecycleEnv<'_>,
-    ) -> Result<ValidSpinUp, LifecycleError> {
+    ) -> Result<(ValidSpinUp, VendorLaunchOptions), LifecycleError> {
         let mut v = self.validate()?;
         if let Some(id) = v.permission_preset.take() {
             let preset =
@@ -4329,8 +4261,12 @@ impl SpinUpRequest {
                 confirmed_permission: confirmed.then(|| ConfirmedPermission::of(&preset)),
             });
         }
-        v.permission_receipts = compile_launch_receipts(env, &v.vendor, &v.permission)?;
-        Ok(v)
+        let (options, receipts) = compile_launch_options_for(env, &v.vendor, &v.permission)
+            .map_err(|why| {
+                LifecycleError::Invalid(format!("{}: {why}", permission_field(&v.permission)))
+            })?;
+        v.permission_receipts = receipts;
+        Ok((v, options))
     }
 }
 
@@ -6340,37 +6276,7 @@ fn tmux_muse_spawn_args_with_hosted_id(
     hosted_id: &str,
     output_format: &str,
 ) -> Vec<String> {
-    // `-P -F '#{window_id}'` prints the new window's id, to mark the window by.
-    let mut args: Vec<String> = if session_runs {
-        let target = format!("={MUSE_SESSION}:");
-        [
-            "new-window",
-            "-d",
-            "-P",
-            "-F",
-            output_format,
-            "-t",
-            &target,
-            "-n",
-            window,
-        ]
-        .map(String::from)
-        .into()
-    } else {
-        [
-            "new-session",
-            "-d",
-            "-P",
-            "-F",
-            output_format,
-            "-s",
-            MUSE_SESSION,
-            "-n",
-            window,
-        ]
-        .map(String::from)
-        .into()
-    };
+    let mut args = shared_tmux_spawn_prefix(session_runs, window, output_format);
     push_cwd_and_launch_with_hosted_id(&mut args, cwd, launch, hosted_id);
     args
 }
@@ -7518,7 +7424,7 @@ where
 {
     let persona = req.validate()?.persona;
     if env.lifecycle_fence.is_some_and(|f| f.covers(&persona)) {
-        return spin_up_fenced_with_admission(
+        return spin_up_fenced_with_origin(
             store_guard,
             &mut reopen_store,
             env,
@@ -7526,13 +7432,13 @@ where
             by,
             caller,
             LaunchAuth::Observe,
-            true,
+            SpinUpOrigin::Direct,
         );
     }
     drop(store_guard);
     with_lifecycle_fence(env, &persona, "spin-up", |env| {
         let store_guard = reopen_store()?;
-        spin_up_fenced_with_admission(
+        spin_up_fenced_with_origin(
             store_guard,
             &mut reopen_store,
             env,
@@ -7540,9 +7446,42 @@ where
             by,
             caller,
             LaunchAuth::Observe,
-            true,
+            SpinUpOrigin::Direct,
         )
     })
+}
+
+/// Run ordinary HTTP Spin Up with the persona fence already held by the handler.
+pub(crate) fn spin_up_http_fenced<S, G, F>(
+    store_guard: G,
+    reopen_store: F,
+    env: &LifecycleEnv<'_>,
+    req: &SpinUpRequest,
+    by: &str,
+    caller: Caller,
+) -> Result<SpinUpResponse, LifecycleError>
+where
+    S: AgentRegistry + StateStore + Catalog + MessageStore,
+    G: std::ops::Deref<Target = S>,
+    F: FnMut() -> Result<G, LifecycleError>,
+{
+    spin_up_fenced_with_origin(
+        store_guard,
+        reopen_store,
+        env,
+        req,
+        by,
+        caller,
+        LaunchAuth::Observe,
+        SpinUpOrigin::Http,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpinUpOrigin {
+    Direct,
+    Http,
+    Remodel,
 }
 
 fn spin_up_fenced<S, G, F>(
@@ -7559,7 +7498,7 @@ where
     G: std::ops::Deref<Target = S>,
     F: FnMut() -> Result<G, LifecycleError>,
 {
-    spin_up_fenced_with_admission(
+    spin_up_fenced_with_origin(
         store_guard,
         reopen_store,
         env,
@@ -7567,12 +7506,12 @@ where
         by,
         caller,
         launch_auth,
-        false,
+        SpinUpOrigin::Remodel,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spin_up_fenced_with_admission<S, G, F>(
+fn spin_up_fenced_with_origin<S, G, F>(
     store_guard: G,
     mut reopen_store: F,
     env: &LifecycleEnv<'_>,
@@ -7580,7 +7519,7 @@ fn spin_up_fenced_with_admission<S, G, F>(
     by: &str,
     caller: Caller,
     launch_auth: LaunchAuth<'_>,
-    admit_implicit_paths: bool,
+    origin: SpinUpOrigin,
 ) -> Result<SpinUpResponse, LifecycleError>
 where
     S: AgentRegistry + StateStore + Catalog + MessageStore,
@@ -7588,7 +7527,7 @@ where
     F: FnMut() -> Result<G, LifecycleError>,
 {
     let store: &S = &store_guard;
-    let mut v = req.validate_with_permission(env)?;
+    let (mut v, validated_options) = req.validate_with_permission(env)?;
     let recast_assignment = current_recast_assignment(store, &v.persona)?;
     let recast_staged_in_store = recast_assignment.is_some();
     if let Some(agent) = recast_assignment {
@@ -7652,7 +7591,7 @@ where
         check_registration(store, &v, OwnAgent::AsIs, policy)?;
         drop(store_guard);
         let issue = target.probe(env);
-        return spin_up_fenced_with_admission(
+        return spin_up_fenced_with_origin(
             reopen_store()?,
             reopen_store,
             env,
@@ -7660,7 +7599,7 @@ where
             by,
             caller,
             LaunchAuth::Observed(target, issue),
-            admit_implicit_paths,
+            origin,
         );
     }
     let mut warnings: Vec<_> = launch_auth
@@ -7799,14 +7738,21 @@ where
                     &v.persona,
                     v.model.as_deref(),
                     v.thinking_level.as_deref(),
-                    &v.permission,
+                    || {
+                        // Spawn admission can observe a vacancy even if the reuse check saw a child.
+                        if origin == SpinUpOrigin::Http {
+                            Ok(validated_options)
+                        } else {
+                            launch_options_for(env, &v.vendor, &v.permission)
+                        }
+                    },
                     &guidance.text,
                     v.cwd.as_deref(),
                     sid.as_deref(),
                     Some(&hydration_generation),
                 )?;
                 if let Some(mut prepared) = prepared {
-                    if admit_implicit_paths
+                    if origin != SpinUpOrigin::Remodel
                         && let Some(adapter) = prepared.implicit_binary
                         && let Some(target) = tmux_target.as_deref()
                     {
@@ -8946,12 +8892,12 @@ fn delete_agy_cascade_trajectories(
     let (ls_addr, csrf) = match route_ls_addr {
         Some(addr) => (Some(addr), route_csrf),
         None if crate::discovery::agy_env_fallback_allowed(home_override) => {
-            let env_addr = std::env::var("ANTIGRAVITY_LS_ADDRESS")
+            let env_addr = std::env::var(LS_ADDRESS_ENV)
                 .ok()
                 .map(|a| a.trim().to_string())
                 .filter(|a| !a.is_empty());
             let env_csrf = env_addr.as_ref().and_then(|_| {
-                std::env::var("ANTIGRAVITY_CSRF_TOKEN")
+                std::env::var(CSRF_TOKEN_ENV)
                     .ok()
                     .map(|t| t.trim().to_string())
                     .filter(|t| !t.is_empty())
@@ -11994,7 +11940,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
             old_cwd.clone()
         }
     };
-    let mut to = SpinUpRequest {
+    let (mut to, _) = SpinUpRequest {
         persona: target.persona.clone(),
         project: project.clone(),
         role: role.clone(),
@@ -25187,6 +25133,16 @@ mod tests {
             select_host_stream_exit_code(std::slice::from_ref(&e2_clean), &e2_clean.stream, None),
             Some(0)
         );
+        let same_stream = mk_summary(1, 1111, Some(2), false);
+        let duplicates = [e1_fail.clone(), same_stream];
+        assert_eq!(
+            select_host_stream_exit_code(&duplicates, &e1_fail.stream, None),
+            Some(1)
+        );
+        assert_eq!(
+            select_host_recorded_exit_code(&duplicates, &wanted, None),
+            Some(2)
+        );
         // Both slice orders must pick epoch 2 (exit code 0).
         assert_eq!(
             select_host_recorded_exit_code(&[e1_fail.clone(), e2_clean.clone()], &wanted, None),
@@ -25218,6 +25174,27 @@ mod tests {
             select_host_recorded_exit_code(std::slice::from_ref(&e2_clean), &wanted, Some(2222)),
             Some(0)
         );
+        assert_eq!(
+            select_host_recorded_exit_code(std::slice::from_ref(&e2_clean), &wanted, Some(0)),
+            Some(0)
+        );
+        let mut cleanup = mk_summary(3, 0, Some(1), false);
+        let mut record = cleanup.state.record().clone();
+        cleanup.state = fl_host_proto::ChildState::CleanupComplete(record.clone());
+        assert_eq!(
+            select_host_recorded_exit_code(std::slice::from_ref(&cleanup), &wanted, Some(2222)),
+            Some(1)
+        );
+        assert_eq!(
+            select_host_recorded_leader_pid(std::slice::from_ref(&cleanup), &wanted),
+            None
+        );
+        record.exit.as_mut().unwrap().signal = Some(15);
+        cleanup.state = fl_host_proto::ChildState::CleanupComplete(record);
+        assert_eq!(
+            select_host_recorded_exit_code(&[cleanup], &wanted, None),
+            None
+        );
 
         // When the highest epoch is `Running`, `select_host_recorded_exit_code` returns `None`
         // even if an older epoch exited cleanly.
@@ -25236,6 +25213,10 @@ mod tests {
         assert_eq!(
             select_host_recorded_pid(&[e1_run.clone(), e2_run.clone()], &wanted),
             Some(2222)
+        );
+        assert_eq!(
+            select_host_recorded_leader_pid(&[e1_run.clone(), e2_fail], &wanted),
+            Some(1111)
         );
         assert_eq!(
             select_host_recorded_pid(&[e2_run, e1_run], &wanted),

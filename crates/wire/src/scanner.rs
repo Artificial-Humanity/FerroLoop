@@ -12,6 +12,11 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use ferrohost_antigravity_route_evidence as antigravity_route;
+use ferrohost_claude_route_evidence as claude_route;
+use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_grok_route_evidence as grok_route;
+use ferrohost_muse_route_evidence as muse_route;
 use fl_core::vendor::VendorRegistry;
 
 use crate::identity::VendorRoute;
@@ -19,12 +24,12 @@ use crate::identity::VendorRoute;
 /// Ids that name a vendor wire already discovers itself, in the spellings wire uses. The
 /// vendor registry's own built-in ids are refused too (see [`register_wire_scanner`]).
 const WIRE_BUILTIN_IDS: &[&str] = &[
-    "claude",
-    "agy",
-    "antigravity",
-    "codex",
-    "muse",
-    "grok",
+    claude_route::VENDOR_ID,
+    antigravity_route::LEGACY_ROUTE_ID,
+    antigravity_route::VENDOR_ID,
+    codex_route::VENDOR_ID,
+    muse_route::VENDOR_ID,
+    grok_route::VENDOR_ID,
     "webhook",
 ];
 

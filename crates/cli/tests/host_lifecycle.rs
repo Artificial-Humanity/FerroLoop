@@ -139,13 +139,14 @@ impl Fixture {
         serde_json::from_slice(&out.stdout).unwrap()
     }
     fn owner_spin_up(&self, command: Command, request: Value) -> Value {
-        self.owner_spin_up_with_status(command, request, 200)
+        self.owner_spin_up_with_status(command, request, 200, None)
     }
     fn owner_spin_up_with_status(
         &self,
         mut command: Command,
         request: Value,
         expected_status: u16,
+        retry_busy_persona: Option<&str>,
     ) -> Value {
         let token = "private-host-fixture-owner-token";
         let token_file = self.root.path().join("owner.token");
@@ -173,14 +174,37 @@ impl Fixture {
             .http_status_as_error(false)
             .build()
             .new_agent();
-        let mut reply = agent
-            .post(format!("{url}/api/v1/sessions/spin-up"))
-            .header("Authorization", format!("Bearer {token}"))
-            .send_json(&request)
-            .unwrap();
-        let body: Value = reply.body_mut().read_json().unwrap();
-        assert_eq!(reply.status(), expected_status, "{request}: {body}");
-        body
+        let busy_error = retry_busy_persona
+            .map(|persona| format!("lifecycle operation for `{persona}` is in progress"));
+        let deadline = retry_busy_persona.map(|_| Instant::now() + Duration::from_secs(3));
+        loop {
+            let mut post = agent
+                .post(format!("{url}/api/v1/sessions/spin-up"))
+                .header("Authorization", format!("Bearer {token}"));
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "lifecycle lock did not clear");
+                post = post.config().timeout_global(Some(remaining)).build();
+            }
+            let mut reply = post.send_json(&request).unwrap();
+            let body: Value = reply.body_mut().read_json().unwrap();
+            assert_eq!(reply.status(), expected_status, "{request}: {body}");
+            let Some(deadline) = deadline else {
+                return body;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "lifecycle lock did not clear: {body}");
+            let lock_busy = reply.status() == 409
+                && body["error"]
+                    .as_str()
+                    .zip(busy_error.as_deref())
+                    .and_then(|(error, prefix)| error.strip_prefix(prefix))
+                    .is_some_and(|detail| detail.is_empty() || detail.starts_with("; holder "));
+            if !lock_busy {
+                return body;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
     }
     fn spin(&self, vendor: &str, no_spawn: bool) -> Value {
         self.json(
@@ -522,7 +546,8 @@ fn hosted_vendor_path_launch_checks_admission_before_registration() {
         command.env_remove("FL_WIRE_AGY_BIN").env("PATH", &path_dir);
         command
     };
-    let refusal = f.owner_spin_up_with_status(command(), request("missing", "FerroLoop"), 400);
+    let refusal =
+        f.owner_spin_up_with_status(command(), request("missing", "FerroLoop"), 400, None);
     let error = refusal["error"].as_str().unwrap();
     assert!(error.contains("`agy` is not executable"), "{error}");
     assert!(error.contains("FL_WIRE_AGY_BIN"), "{error}");
@@ -549,7 +574,13 @@ fn hosted_vendor_path_launch_checks_admission_before_registration() {
     unhosted_request["hosted"] = false.into();
     let unhosted = f.owner_spin_up(command(), unhosted_request);
     assert_eq!(unhosted["runtime_spawned"], false, "{unhosted}");
-    let conflict = f.owner_spin_up_with_status(command(), request("unhosted", "Other"), 409);
+    // Hub startup reconciliation can briefly hold this persona's lifecycle lock.
+    let conflict = f.owner_spin_up_with_status(
+        command(),
+        request("unhosted", "Other"),
+        409,
+        Some("unhosted"),
+    );
     assert!(
         conflict["error"]
             .as_str()

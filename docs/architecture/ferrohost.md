@@ -26,7 +26,10 @@ Survey of `main` at `a24ad898` (2026-11-28).
   | `VendorCliAdapter` | `crates/wire/src/vendor_adapter.rs` | Launch specs for seven vendors. Its interrupt, reset and paste methods disagree with what the dispatcher does. |
   | `VendorDescriptor` | `crates/core/src/vendor.rs` | Display names, MCP paths, environment prefixes. FerroDeck never receives it. |
 
-  The table shows `main` at the time of the survey. Later, the launch, session and screen data types moved to `ferrohost/contracts/src/` in #652. `VendorHostAdapter` and `VendorCliAdapter` stay in their crates. They now extend the `Launch` and `Session` contracts, and `VendorCliAdapter` also extends `Screen` (#635).
+  The table shows `main` at the time of the survey. The `VendorHostAdapter` contract now
+  lives with `Launch` and `Session` in FerroHost's contracts crate. Core re-exports it and
+  owns the hosted registry and `RuntimePort`. Wire owns `VendorCliAdapter` and composes it
+  with the native terminal contracts.
 
 * **A closed enum carries vendor identity.** `VendorRoute` (`crates/wire/src/identity.rs`) has one variant for each vendor. It is saved in `routes.json`. `git grep VendorRoute -- crates` finds it on 1,043 lines, tests included. 835 of those lines name a variant (`VendorRoute::Claude` and the others). Outside separate test files, Wire has 507 such lines, the Hub 184 and the CLI 86. Those figures still include test modules inside source files.
 * **Vendor logic outside any adapter** (approximate lines of production code):
@@ -121,7 +124,7 @@ All contracts are in `ferrohost-contracts`. That crate depends on no FerroLoop c
 ### One binary and a pinned FerroHost submodule
 
 * FerroLoop records an exact FerroHost commit in the `submodules/FerroHost` gitlink. Both repositories own their `Cargo.lock`. FerroLoop consumes the checked-out child crates through path dependencies and builds with its own lockfile.
-* `fl` stays one binary. The host runs as `fl host serve`, and supervisors start the same binary again. An embedded host reports the FerroLoop build identity. A standalone FerroHost build reports its own commit. Parent builds track dirtiness of both the gitlink and child build inputs. A follow-up can expose the child commit in the install receipt and Doctor's release identity check.
+* `fl` stays one binary. The host runs as `fl host serve`, and supervisors start the same binary again. An embedded host reports the FerroLoop build identity. A standalone FerroHost build reports its own commit. When a FerroLoop binary builds from a FerroHost checkout with readable Git metadata, its machine-readable build stamp includes `ferrohost_commit` from the child's checked-out `HEAD`. The parent dirty flag still tracks the gitlink and child build inputs. The install receipt and Doctor's release identity check can use the child commit in a follow-up.
 * `git submodule update --init -- submodules/FerroHost` fetches the required checkout. The six other submodules remain optional. Commit the reviewed child change in FerroHost, make the commit available to CI, then submit the pin update to FerroLoop.
 * `fl install --from-git` needs the exact child commit from a local checkout to build from the reviewed parent tree offline. The required checkout is resolved before compilation and the optional submodules stay empty. Existing installs need a [compatible installer for the first FerroHost gitlink](../installer.md#upgrading-to-the-first-ferrohost-gitlink). The formal test sandbox also copies the exact child tree from local Git objects.
 * Both repositories are public. Users and CI can fetch the pinned commit without credentials.
@@ -199,7 +202,10 @@ The CLI facade, `fl-vendor-adapters`, re-exports the native terminal defaults, p
 renderers and standalone attempt dialects from FerroHost's `ferrohost-adapter-registry`.
 The facade also exports catalog, hosted launch and Doctor defaults from FerroLoop's
 `fl-vendor-adapter-compat`, which supplies Core policy. Only the CLI depends on the facade.
-Hub tests exercise compatibility adapters and the built-in MCP renderers.
+The hosted registry installs FerroHost's Claude and Codex hosted adapters directly.
+FerroLoop injects its posture compiler for legacy requests. The adapters use any explicit
+permission argument vector verbatim, including an empty one. Hub tests exercise the
+default hosted registry and the built-in MCP renderers.
 
 Hub discovery uses FerroHost model-evidence crates for native model IDs, context windows,
 and session observations.

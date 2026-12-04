@@ -7,7 +7,9 @@
 //! not add a dependency: a build script has none of the crate's.
 //!
 //! A build script calls [`emit`]; it prints these `cargo:` lines:
-//! - `rustc-env=FL_BUILD_COMMIT`: the 40-hex `HEAD` commit, or `unknown`.
+//! - `rustc-env=FL_BUILD_COMMIT`: the full `HEAD` commit, or `unknown`.
+//! - `rustc-env=FL_BUILD_FERROHOST_COMMIT`: the FerroHost checkout's full `HEAD` commit
+//!   when the build uses its sources and Git can read its checkout, or `unknown`.
 //! - `rustc-env=FL_BUILD_DIRTY`: `true`, `false` or `unknown`. Dirty means: a file the binary is
 //!   built from (the `src`, `build`, `build.rs` and `Cargo.toml` of every crate in the
 //!   package's path-dependency closure, and the workspace `Cargo.toml` and `Cargo.lock`)
@@ -30,6 +32,7 @@
 
 #![allow(dead_code)] // each consumer uses a subset
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -41,6 +44,8 @@ pub const UNKNOWN: &str = "unknown";
 pub struct Stamp {
     /// A full lowercase hex commit id, or [`UNKNOWN`].
     pub commit: String,
+    /// The checked-out FerroHost commit, when FerroHost is a build input.
+    pub ferrohost_commit: Option<String>,
     /// `None` when git could not say.
     pub dirty: Option<bool>,
     /// Unix seconds.
@@ -122,6 +127,7 @@ pub fn make_stamp(
     let time = resolve_time(source_date_epoch, commit.as_ref().and(commit_time), now);
     Stamp {
         commit: commit.unwrap_or_else(|| UNKNOWN.to_string()),
+        ferrohost_commit: None,
         dirty,
         time,
     }
@@ -188,24 +194,90 @@ pub fn common_dir(git_dir: &Path) -> PathBuf {
     }
 }
 
+fn symbolic_head(git_dir: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let reference = head.trim().strip_prefix("ref:")?.trim();
+    // A ref name is a relative path under `refs/`; refuse anything that climbs out.
+    (reference.starts_with("refs/") && !reference.split('/').any(|c| c == ".." || c.is_empty()))
+        .then(|| reference.to_string())
+}
+
 /// The files whose change moves the commit: `HEAD`, the ref it names and `packed-refs`. Not
 /// the index: a `git add` changes no commit and no dirty state, and a rerun costs a rebuild.
 /// Only those that exist: a path that is missing makes cargo rerun the script on every build.
 pub fn watch_paths(git_dir: &Path) -> Vec<PathBuf> {
     let common = common_dir(git_dir);
     let mut out = vec![git_dir.join("HEAD")];
-    if let Ok(head) = std::fs::read_to_string(git_dir.join("HEAD"))
-        && let Some(r) = head.trim().strip_prefix("ref:")
-    {
-        let r = r.trim();
-        // A ref name is a relative path under `refs/`; refuse anything that climbs out.
-        if r.starts_with("refs/") && !r.split('/').any(|c| c == ".." || c.is_empty()) {
-            out.push(common.join(r));
-        }
+    if let Some(reference) = symbolic_head(git_dir) {
+        out.push(common.join(reference));
     }
     out.push(common.join("packed-refs"));
     out.retain(|p| p.exists());
     out
+}
+
+fn watch_for_loose_head(git_dir: &Path) -> Option<PathBuf> {
+    let reference = symbolic_head(git_dir)?;
+    if reference.contains('\\') {
+        return None;
+    }
+    let common = common_dir(git_dir);
+    let loose = common.join(reference);
+    if loose.exists() {
+        return None;
+    }
+    // When HEAD resolves from packed-refs, the next commit can create a loose ref
+    // without changing HEAD or packed-refs. Watch its nearest existing directory.
+    loose
+        .ancestors()
+        .skip(1)
+        .take_while(|path| path.starts_with(&common))
+        .find(|path| path.is_dir())
+        .map(Path::to_path_buf)
+}
+
+fn ferrohost_watch_paths(host: &Path, parent_git: Option<&Path>, known: bool) -> Vec<PathBuf> {
+    let mut watch = Vec::new();
+    let git_file = host.join(".git");
+    if git_file.is_file() {
+        watch.push(git_file);
+    }
+    if let Some(git) = checkout_git_dir(host).and_then(|dir| dir.canonicalize().ok()) {
+        let parent_common = parent_git.and_then(|dir| common_dir(dir).canonicalize().ok());
+        let common = common_dir(&git).canonicalize().ok();
+        // An alias to the parent cannot supply child identity. Watch its gitfile so it
+        // can be corrected, without recursing into the enclosing checkout's metadata.
+        if common.is_some() && common == parent_common {
+            return watch;
+        }
+        watch.extend(watch_paths(&git));
+        // Git's worktree configuration can change which checkout owns HEAD without
+        // changing HEAD itself. Watch files only for a checkout with known identity.
+        let mut config = vec![git.join("commondir"), git.join("config.worktree")];
+        if let Some(common) = &common {
+            config.push(common.join("config"));
+        }
+        watch.extend(config.into_iter().filter(|path| path.is_file()));
+        if known {
+            watch.extend(watch_for_loose_head(&git));
+        } else {
+            for dir in [Some(git), common].into_iter().flatten() {
+                if dir.is_dir()
+                    && !parent_common
+                        .as_ref()
+                        .is_some_and(|parent| parent.starts_with(&dir))
+                    && !watch.contains(&dir)
+                {
+                    watch.push(dir);
+                }
+            }
+        }
+    }
+    // Git init or repair can create metadata without touching any build input.
+    if !known {
+        watch.push(host.to_path_buf());
+    }
+    watch
 }
 
 /// What of a crate's directory the compiler reads; the dirty flag and the rerun list use
@@ -255,13 +327,42 @@ pub fn inputs(manifest_dir: &Path, crates: &[&str]) -> Vec<PathBuf> {
     out
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
+fn run_git(dir: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Option<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
     let out = scrub_git_env(&mut cmd).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn ferrohost_commit(host: &Path, parent_git: Option<&Path>) -> Option<String> {
+    let child_git = checkout_git_dir(host)?.canonicalize().ok()?;
+    if let Some(parent_git) = parent_git {
+        let child_common = common_dir(&child_git).canonicalize().ok()?;
+        if common_dir(parent_git).canonicalize().ok().as_ref() == Some(&child_common) {
+            return None;
+        }
+    }
+    // The exact Git directory prevents ancestor discovery. Check the worktree root too:
+    // a child gitfile can point at another repository's configured worktree.
+    let evidence = run_git(
+        host,
+        [
+            OsStr::new("--git-dir"),
+            child_git.as_os_str(),
+            OsStr::new("rev-parse"),
+            OsStr::new("--is-inside-work-tree"),
+            OsStr::new("--show-prefix"),
+            OsStr::new("--verify"),
+            OsStr::new("HEAD^{commit}"),
+        ],
+    )?;
+    let mut lines = evidence.lines();
+    match (lines.next(), lines.next(), lines.next(), lines.next()) {
+        (Some("true"), Some(""), Some(commit), None) => parse_commit(commit),
+        _ => None,
+    }
 }
 
 fn git_status<'a>(
@@ -276,7 +377,7 @@ fn git_status<'a>(
         args.push("--");
         args.extend(paths.iter().map(|p| p.as_ref()));
     }
-    run_git(dir, &args)
+    run_git(dir, args)
 }
 
 fn workspace_status(dir: &Path, paths: &[PathBuf]) -> Option<String> {
@@ -325,24 +426,31 @@ pub fn collect_in(
     source_date_epoch: Option<&str>,
     now: u64,
 ) -> Stamp {
-    let have_git = git_dir_until(manifest_dir, ceilings).is_some();
+    let parent_git = git_dir_until(manifest_dir, ceilings);
+    let have_git = parent_git.is_some();
     let rev = have_git
-        .then(|| run_git(manifest_dir, &["rev-parse", "HEAD"]))
+        .then(|| run_git(manifest_dir, ["rev-parse", "HEAD"]))
         .flatten();
     // Dirty is the state of the binary's own inputs; with none given, of the whole tree.
     let status = have_git
         .then(|| workspace_status(manifest_dir, inputs))
         .flatten();
     let ct = have_git
-        .then(|| run_git(manifest_dir, &["log", "-1", "--format=%ct", "HEAD"]))
+        .then(|| run_git(manifest_dir, ["log", "-1", "--format=%ct", "HEAD"]))
         .flatten();
-    make_stamp(
+    let mut stamp = make_stamp(
         rev.as_deref(),
         status.as_deref(),
         ct.as_deref(),
         source_date_epoch,
         now,
-    )
+    );
+    stamp.ferrohost_commit = ferrohost_input_root(manifest_dir, inputs).and_then(|host| {
+        // Even a parent outside the Git ceilings cannot serve as child metadata.
+        let parent_git = parent_git.or_else(|| git_dir(manifest_dir));
+        ferrohost_commit(&host, parent_git.as_deref())
+    });
+    stamp
 }
 
 /// The `cargo:` lines for `stamp`. `release_id` is `$FL_RELEASE_ID`; `watch` are the paths
@@ -350,6 +458,10 @@ pub fn collect_in(
 pub fn cargo_lines(stamp: &Stamp, release_id: Option<&str>, watch: &[PathBuf]) -> Vec<String> {
     let mut lines = vec![
         format!("cargo:rustc-env=FL_BUILD_COMMIT={}", stamp.commit),
+        format!(
+            "cargo:rustc-env=FL_BUILD_FERROHOST_COMMIT={}",
+            stamp.ferrohost_commit.as_deref().unwrap_or(UNKNOWN)
+        ),
         format!("cargo:rustc-env=FL_BUILD_DIRTY={}", dirty_str(stamp.dirty)),
         format!("cargo:rustc-env=FL_BUILD_TIME={}", stamp.time),
     ];
@@ -377,13 +489,14 @@ pub fn emit(crates: &[&str]) {
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let inputs = inputs(&manifest_dir, crates);
     let stamp = collect(&manifest_dir, &inputs);
-    let mut watch = git_dir(&manifest_dir)
-        .map(|g| watch_paths(&g))
-        .unwrap_or_default();
-    if let Some(host) = ferrohost_input_root(&manifest_dir, &inputs)
-        && let Some(git) = checkout_git_dir(&host)
-    {
-        watch.extend(watch_paths(&git));
+    let parent_git = git_dir(&manifest_dir);
+    let mut watch = parent_git.as_deref().map(watch_paths).unwrap_or_default();
+    if let Some(host) = ferrohost_input_root(&manifest_dir, &inputs) {
+        watch.extend(ferrohost_watch_paths(
+            &host,
+            parent_git.as_deref(),
+            stamp.ferrohost_commit.is_some(),
+        ));
     }
     watch.extend(inputs);
     let release = std::env::var("FL_RELEASE_ID").ok();
@@ -462,6 +575,7 @@ mod tests {
             clean,
             Stamp {
                 commit: C.into(),
+                ferrohost_commit: None,
                 dirty: Some(false),
                 time: 1234
             }
@@ -506,6 +620,7 @@ mod tests {
         let s = make_stamp(Some(C), Some(""), None, Some("5"), 9);
         let lines = cargo_lines(&s, None, &[PathBuf::from("/x/HEAD")]);
         assert!(lines.contains(&format!("cargo:rustc-env=FL_BUILD_COMMIT={C}")));
+        assert!(lines.contains(&"cargo:rustc-env=FL_BUILD_FERROHOST_COMMIT=unknown".to_string()));
         assert!(lines.contains(&"cargo:rustc-env=FL_BUILD_DIRTY=false".to_string()));
         assert!(lines.contains(&"cargo:rustc-env=FL_BUILD_TIME=5".to_string()));
         assert!(lines.contains(&"cargo:rerun-if-changed=/x/HEAD".to_string()));
@@ -748,26 +863,79 @@ mod tests {
         assert!(git(&repo, &["add", "."]));
         assert!(git(&repo, &["commit", "-q", "-m", "pin"]));
         let host = repo.join(FERROHOST_SUBMODULE);
-        let inputs = inputs(&manifest, &[".", "../../submodules/FerroHost/host"]);
-        let stamp = || collect_in(&manifest, &[], &inputs, None, 1);
+        let build_inputs = inputs(&manifest, &[".", "../../submodules/FerroHost/host"]);
+        let stamp = || collect_in(&manifest, &[], &build_inputs, None, 1);
         let clean = stamp();
-        assert_ne!(
-            clean.commit,
-            run_git(&host, &["rev-parse", "HEAD"]).unwrap().trim()
-        );
+        let pinned_head = run_git(&host, ["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(clean.ferrohost_commit.as_deref(), Some(pinned_head.trim()));
+        assert_ne!(clean.commit, pinned_head.trim());
         assert_eq!(clean.dirty, Some(false));
-        assert!(checkout_git_dir(&host).unwrap().join("HEAD").is_file());
+        assert!(cargo_lines(&clean, None, &[]).contains(&format!(
+            "cargo:rustc-env=FL_BUILD_FERROHOST_COMMIT={}",
+            pinned_head.trim()
+        )));
+        let host_git = checkout_git_dir(&host).unwrap();
+        let head_file = host_git.join("HEAD");
+        assert!(watch_paths(&host_git).contains(&head_file));
+        let without_host = collect_in(&manifest, &[], &inputs(&manifest, &["."]), None, 1);
+        assert_eq!(without_host.ferrohost_commit, None);
+        assert_eq!(without_host.dirty, Some(false));
         std::fs::write(host.join("host/tests/fixture.rs"), "unrelated edit").unwrap();
         assert_eq!(stamp(), clean);
         std::fs::write(host.join("host/src/lib.rs"), "modified build input").unwrap();
-        assert_eq!(stamp().dirty, Some(true));
-        assert!(git(&host, &["add", "host/src/lib.rs"]));
+        let edited = stamp();
+        assert_eq!(edited.dirty, Some(true));
+        assert_eq!(edited.ferrohost_commit, clean.ferrohost_commit);
+        assert!(git(&host, &["checkout", "--", "host/src/lib.rs"]));
+        assert_eq!(stamp(), clean);
+        // A child-only commit changes the stamp and dirties the gitlink even with
+        // byte-identical build inputs.
         assert!(git(
             &host,
-            &["commit", "-q", "-m", "different child commit"]
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "different child commit"
+            ]
         ));
-        assert_eq!(stamp().dirty, Some(true));
-        assert_eq!(stamp().commit, clean.commit);
+        let alternate_head = run_git(&host, ["rev-parse", "HEAD"]).unwrap();
+        assert_ne!(alternate_head, pinned_head);
+        let alternate = stamp();
+        assert_eq!(
+            alternate.ferrohost_commit.as_deref(),
+            Some(alternate_head.trim())
+        );
+        assert_eq!(alternate.dirty, Some(true));
+        assert_eq!(alternate.commit, clean.commit);
+
+        // An unreadable child HEAD, a source-only child, or a child .git file pointing
+        // at the parent must never report the parent's commit as FerroHost's.
+        std::fs::write(head_file, "unreadable HEAD\n").unwrap();
+        assert_eq!(stamp().ferrohost_commit, None);
+        std::fs::remove_file(host.join(".git")).unwrap();
+        assert_eq!(stamp().ferrohost_commit, None);
+        std::fs::write(host.join(".git"), "gitdir: ../../.git\n").unwrap();
+        let alias = stamp();
+        assert_eq!(alias.commit, clean.commit);
+        assert_eq!(alias.ferrohost_commit, None);
+        assert_eq!(
+            ferrohost_watch_paths(&host, Some(&repo.join(".git")), false),
+            [host.join(".git")]
+        );
+
+        // An unrelated gitfile can resolve a valid commit without owning this worktree.
+        assert!(git(
+            &seed,
+            &["config", "core.worktree", seed.to_str().unwrap()]
+        ));
+        std::fs::write(host.join(".git"), "gitdir: ../../../child/.git\n").unwrap();
+        assert_eq!(
+            run_git(&host, ["rev-parse", "HEAD"]).as_deref(),
+            Some(pinned_head.as_str())
+        );
+        assert_eq!(stamp().ferrohost_commit, None);
     }
 
     #[test]

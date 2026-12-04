@@ -733,16 +733,7 @@ pub fn collect_codex_route_queues(
         return Vec::new();
     }
 
-    let resolved_sock = if let Some(home) = home_override {
-        crate::codex_control::resolve_control_socket(None, None, None, Some(home.as_os_str()))
-    } else {
-        crate::codex_control::resolve_control_socket(
-            std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-            std::env::var_os("FL_WIRE_CODEX_BIN").as_deref(),
-            std::env::var_os("CODEX_HOME").as_deref(),
-            std::env::var_os("HOME").as_deref(),
-        )
-    };
+    let resolved_sock = crate::codex_control::resolve_control_socket_for_home(home_override);
 
     match resolved_sock {
         Ok(Some(sock)) => {
@@ -784,11 +775,7 @@ pub fn collect_codex_route_queues(
             })
             .collect(),
         Err(err) => {
-            let safe_err = if err.starts_with("CODEX_HOME must be an absolute path") {
-                "CODEX_HOME must be an absolute path".to_string()
-            } else {
-                err
-            };
+            let safe_err = crate::codex_control::queue_status_socket_diagnostic(err);
             items
                 .into_iter()
                 .map(|item| {
@@ -3742,8 +3729,8 @@ where
         {
             return Err(refused());
         }
-        if let VendorRoute::Codex { cwd, .. } = &registration.route
-            && value["cwd"].as_str().map(Path::new) != cwd.as_deref()
+        if let Some(binding) = registration.route.codex_binding()
+            && value["cwd"].as_str().map(Path::new) != binding.cwd()
         {
             return Err(refused());
         }
@@ -10945,16 +10932,13 @@ mod tests {
                 ..
             }
         ));
-        let new = r#"{"op":"register_route","persona":"ada","route":{"kind":"codex","thread_id":"t"},"explicit":true}"#;
+        let new = r#"{"op":"register_route","persona":"ada","route":{"kind":"codex","thread_id":" t ","cwd":"../work/./repo"},"explicit":true}"#;
         let request = serde_json::from_str::<LocalRequest>(new).unwrap();
         assert!(matches!(
             request,
             LocalRequest::RegisterRoute { explicit: true, .. }
         ));
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            serde_json::from_str::<serde_json::Value>(new).unwrap()
-        );
+        assert_eq!(serde_json::to_string(&request).unwrap(), new);
     }
 
     #[test]
@@ -13321,6 +13305,15 @@ mod tests {
         let stale = dir.path().join("stale.sock");
         let stale_listener = UnixListener::bind(&stale).unwrap();
         let _stale_fixture = crate::test_isolation::register_unix_socket(&stale).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+
+            // A concurrent fork can hold the listener open until exec.
+            // SAFETY: stale_listener owns the descriptor throughout this call.
+            let result = unsafe { libc::shutdown(stale_listener.as_raw_fd(), libc::SHUT_RDWR) };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        }
         drop(stale_listener);
         for sock in [dir.path().join("none.sock"), stale] {
             let started = Instant::now();
@@ -13847,6 +13840,22 @@ mod tests {
                 estimated_oldest_age_secs: None,
                 verified_codex_version: CODEX_VERSION.into(),
             }
+        );
+
+        let unavailable =
+            collect_codex_route_queues(&status.routes, None, Some(Path::new("")), now_ms);
+        assert_eq!(unavailable[0].persona, "felix");
+        assert_eq!(
+            unavailable[0].queue,
+            CodexQueueInspection::unknown(
+                "cannot locate the Codex app-server control socket: set FL_WIRE_CODEX_CONTROL_SOCK, CODEX_HOME or HOME",
+                None,
+            )
+        );
+        assert_eq!(unavailable[1].persona, "ghost");
+        assert_eq!(
+            unavailable[1].queue,
+            CodexQueueInspection::unknown("Codex route has no thread_id", None)
         );
 
         // Older daemon JSON without `codex_queues` still deserializes cleanly to empty Vec.

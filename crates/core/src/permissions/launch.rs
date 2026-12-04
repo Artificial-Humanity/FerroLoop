@@ -28,6 +28,9 @@ use super::plan::{
 };
 use super::policy::{AutoApproval, Capability, Effect, PermissionPolicy, Posture, SandboxChoice};
 use ferrohost_claude_settings_syntax::merge_inline_settings;
+use ferrohost_codex_config_syntax::{
+    ConfigOverrideError, config_override_args, config_override_keys, parse_config_overrides,
+};
 use ferrohost_contracts::PermissionPreset;
 use serde::{Deserialize, Serialize};
 
@@ -284,13 +287,12 @@ fn per_session(
                 for (key, value) in overrides {
                     refuse_mcp_server_override(vendor, file.target, &key)?;
                     refuse_remote_server_override(vendor, file.target, &key, facts)?;
-                    if codex_override_keys(&plan.launch_args).any(|k| k == key) {
+                    if config_override_keys(&plan.launch_args).any(|k| k == key) {
                         return Err(CompileRefusal::InternalInvariant(format!(
                             "`-c {key}` is set twice"
                         )));
                     }
-                    plan.launch_args
-                        .extend(["-c".to_owned(), format!("{key}={value}")]);
+                    plan.launch_args.extend(config_override_args(&key, &value));
                 }
             }
             (Vendor::Codex, ConfigTarget::CodexRules) => {
@@ -384,99 +386,21 @@ fn refuse_remote_server_override(
     Ok(())
 }
 
-/// The keys of the `-c key=value` overrides already in `args`.
-fn codex_override_keys(args: &[String]) -> impl Iterator<Item = &str> {
-    args.windows(2)
-        .filter(|w| w[0] == "-c" || w[0] == "--config")
-        .filter_map(|w| w[1].split_once('=').map(|(k, _)| k.trim()))
-}
-
-/// The `config.toml` file as `(dotted key, TOML value)` overrides, in key order.
+/// Decode the native config, mapping its syntax errors to the launch compiler's refusals.
 fn codex_overrides(
     vendor: Vendor,
     file: &NativeFile,
 ) -> Result<Vec<(String, String)>, CompileRefusal> {
-    let table: toml::Table = toml::from_str(&file.content).map_err(|e| {
-        CompileRefusal::InternalInvariant(format!("the compiled Codex config is not TOML: {e}"))
-    })?;
-    let mut out = Vec::new();
-    flatten(&table, &mut Vec::new(), &mut out).map_err(|reason| {
-        CompileRefusal::NoPerSessionForm {
+    parse_config_overrides(&file.content).map_err(|error| match error {
+        ConfigOverrideError::InvalidToml(error) => CompileRefusal::InternalInvariant(format!(
+            "the compiled Codex config is not TOML: {error}"
+        )),
+        ConfigOverrideError::Unrepresentable(reason) => CompileRefusal::NoPerSessionForm {
             vendor,
             target: file.target,
             reason,
-        }
-    })?;
-    Ok(out)
-}
-
-fn flatten<'a>(
-    table: &'a toml::Table,
-    path: &mut Vec<&'a str>,
-    out: &mut Vec<(String, String)>,
-) -> Result<(), String> {
-    for (key, value) in table {
-        // Codex splits an override key on `.`, so each segment must be a plain bare key.
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            return Err(format!(
-                "the key `{key}` cannot be one segment of a dotted `-c` key"
-            ));
-        }
-        path.push(key);
-        match value {
-            toml::Value::Table(inner) => flatten(inner, path, out)?,
-            leaf => out.push((path.join("."), toml_value(leaf)?)),
-        }
-        path.pop();
-    }
-    Ok(())
-}
-
-/// A leaf value in TOML spelling: a boolean, an integer, a basic string or an array of those.
-fn toml_value(value: &toml::Value) -> Result<String, String> {
-    Ok(match value {
-        toml::Value::Boolean(b) => b.to_string(),
-        toml::Value::Integer(i) => i.to_string(),
-        toml::Value::String(s) => toml_string(s),
-        toml::Value::Array(items) => {
-            let items: Result<Vec<String>, String> = items
-                .iter()
-                .map(|item| match item {
-                    toml::Value::Array(_) | toml::Value::Table(_) => {
-                        Err("a nested array or table has no `-c` spelling here".to_owned())
-                    }
-                    item => toml_value(item),
-                })
-                .collect();
-            format!("[{}]", items?.join(", "))
-        }
-        other => {
-            return Err(format!(
-                "a {} value has no `-c` spelling here",
-                other.type_str()
-            ));
-        }
+        },
     })
-}
-
-/// A TOML basic string: `"` and `\` escaped, control characters as `\uXXXX`.
-fn toml_string(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            c if c.is_control() => o.push_str(&format!("\\u{:04X}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
 }
 
 #[cfg(test)]

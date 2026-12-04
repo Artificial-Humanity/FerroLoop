@@ -102,44 +102,32 @@ fn read_source(
 }
 
 fn claude_subagent_parent(source: &UsageSource) -> Option<&str> {
-    if source.vendor != UsageVendor::Claude || !source.session_id.starts_with("agent-") {
+    if source.vendor != UsageVendor::Claude {
         return None;
     }
-    let subagents = source
-        .path
-        .parent()?
-        .ancestors()
-        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("subagents"))?;
-    let parent = subagents.parent()?.file_name()?.to_str()?;
+    let parent = claude::usage_subagent_parent_candidate(&source.session_id, &source.path)?;
     uuid::Uuid::parse_str(parent).ok()?;
     Some(parent)
 }
 /// Structural Claude child identity; read only the first bounded record for launch time.
 fn claude_subagent_identity(source: &UsageSource) -> Option<IdentityMappingDocument> {
     use std::io::{BufRead, BufReader, Read};
+    const MAX_FIRST_RECORD_BYTES: usize = 1024 * 1024;
+
     let parent = claude_subagent_parent(source)?;
     let file = std::fs::File::open(&source.path).ok()?;
     let mut first = Vec::new();
     BufReader::new(file)
-        .take(1024 * 1024 + 1)
+        .take(MAX_FIRST_RECORD_BYTES as u64 + 1)
         .read_until(b'\n', &mut first)
         .ok()?;
-    let record: Option<serde_json::Value> = if first.len() <= 1024 * 1024 {
-        serde_json::from_slice(&first).ok()
-    } else {
-        None
-    };
-    if let Some(session) = record
-        .as_ref()
-        .and_then(|v| v.get("sessionId"))
-        .and_then(|v| v.as_str())
-        && session != parent
-    {
-        return None;
-    }
+    let record = claude::usage_subagent_first_record(
+        (first.len() <= MAX_FIRST_RECORD_BYTES).then_some(first.as_slice()),
+        parent,
+    )?;
     let launch_time_ms = record
+        .timestamp
         .as_ref()
-        .and_then(|v| v.get("timestamp"))
         .and_then(crate::discovery::parse_timestamp_value_ms);
     Some(IdentityMappingDocument {
         session_id: source.session_id.clone(),
@@ -1256,6 +1244,69 @@ mod tests {
         let err = collect_hub(&state, &mut CollectionScheduler::default()).unwrap_err();
         assert!(err.downcast_ref::<UsageUnsupported>().is_some());
     }
+    #[test]
+    fn claude_subagent_identity_reads_only_the_first_bounded_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+        let directory = temp.path().join(parent).join("subagents");
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = UsageSource {
+            source_id: "fixture".into(),
+            session_id: "agent-child".into(),
+            vendor: UsageVendor::Claude,
+            path: directory.join("alternative.jsonl"),
+        };
+        assert_eq!(claude_subagent_parent(&source), Some(parent));
+        assert!(claude_subagent_identity(&source).is_none());
+
+        let matching = serde_json::json!({
+            "sessionId": parent,
+            "timestamp": "2026-11-10T12:30:00Z"
+        })
+        .to_string();
+        let conflicting = serde_json::json!({"sessionId": parent.to_ascii_lowercase()});
+        std::fs::write(&source.path, format!("{conflicting}\n{matching}\n")).unwrap();
+        assert!(claude_subagent_identity(&source).is_none());
+
+        for (first_line_bytes, launch_time_ms) in [
+            (1024 * 1024, Some(1_794_313_800_000)),
+            (1024 * 1024 + 1, None),
+        ] {
+            let mut transcript = matching.as_bytes().to_vec();
+            transcript.resize(first_line_bytes - 1, b' ');
+            transcript.extend_from_slice(format!("\n{conflicting}\n").as_bytes());
+            std::fs::write(&source.path, transcript).unwrap();
+            let identity = claude_subagent_identity(&source).unwrap();
+            assert_eq!(identity.session_id, "agent-child");
+            assert_eq!(identity.parent_id.as_deref(), Some(parent));
+            assert_eq!(identity.launch_time_ms, launch_time_ms);
+            assert_eq!(
+                identity.provenance,
+                format!("claude-subagent-path:{parent}")
+            );
+        }
+    }
+
+    #[test]
+    fn claude_subagent_parent_requires_claude_and_a_valid_nearest_parent() {
+        let mut source = UsageSource {
+            source_id: "fixture".into(),
+            session_id: "agent-child".into(),
+            vendor: UsageVendor::Claude,
+            path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/subagents/agent-child.jsonl".into(),
+        };
+        assert!(claude_subagent_parent(&source).is_some());
+
+        source.vendor = UsageVendor::Codex;
+        assert_eq!(claude_subagent_parent(&source), None);
+
+        source.vendor = UsageVendor::Claude;
+        source.path =
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/subagents/invalid/subagents/agent-child.jsonl"
+                .into();
+        assert_eq!(claude_subagent_parent(&source), None);
+    }
+
     #[test]
     fn claude_subagent_path_attributes_usage_and_counts_launch() {
         let (_dir, store) = store();

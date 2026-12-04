@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ferrohost_claude_terminal::{ClaudeContextEvidence, claude_context_evidence};
+use ferrohost_grok_model_evidence as grok_model_evidence;
 use fl_core::vendor_adapter::ModelContextLookup;
+
+use crate::discovery::grok_catalog_lookup_in;
 
 /// A validated window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,59 +31,13 @@ fn not_selectable(vendor: &str) -> String {
     }
 }
 
-fn list(sizes: &[u64]) -> String {
-    sizes
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// What a vendor's window must satisfy whatever the model: Grok, and a positive size (the
 /// model's list decides at use time). Used for the hub-wide defaults, which name a vendor and
 /// no model.
 pub(crate) fn validate_default(vendor: &str, tokens: u64) -> Result<(), String> {
     match vendor {
-        "grok" if tokens > 0 => Ok(()),
-        "grok" => Err("grok's context window must be a positive number of tokens".to_string()),
+        "grok" => grok_model_evidence::validate_default_context_window(tokens),
         other => Err(not_selectable(other)),
-    }
-}
-
-/// Check `tokens` against the sizes Grok's cache lists for `model`. The model id is matched
-/// exactly (case-sensitive, no alias), as Phase 1's display does. The sizes on offer are the
-/// model's `context_windows` list together with the model's own `context_window` when present:
-/// a model with only `context_window` accepts exactly that size (choosing it changes nothing but
-/// is valid). A model that is absent from the cache and a cache that cannot be read are
-/// different refusals.
-fn grok_window(model: Option<&str>, tokens: u64, home: Option<&Path>) -> Result<u64, String> {
-    use crate::discovery::grok_catalog_lookup_in;
-    let Some(model) = model else {
-        return Err(
-            "the offered sizes for grok's default model are not available: name a model"
-                .to_string(),
-        );
-    };
-    let unavailable = || format!("the offered sizes for {model} are not available");
-    let grok_dir = grok_dir(home).ok_or_else(unavailable)?;
-    let (window, mut offered) = match grok_catalog_lookup_in(&grok_dir, model) {
-        ModelContextLookup::Unreadable => return Err(unavailable()),
-        ModelContextLookup::Absent => return Err(format!("{model} is not in Grok's model list")),
-        ModelContextLookup::Found { window, offered } => (window, offered),
-    };
-    offered.extend(window);
-    offered.sort_unstable();
-    offered.dedup();
-    if offered.is_empty() {
-        return Err(unavailable());
-    }
-    if offered.contains(&tokens) {
-        Ok(tokens)
-    } else {
-        Err(format!(
-            "{model} does not offer a window of {tokens} tokens; it offers {}",
-            list(&offered)
-        ))
     }
 }
 
@@ -88,7 +45,7 @@ fn grok_window(model: Option<&str>, tokens: u64, home: Option<&Path>) -> Result<
 fn grok_dir(home: Option<&Path>) -> Option<PathBuf> {
     home.map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .map(|h| h.join(".grok"))
+        .map(|home| grok_model_evidence::default_data_dir(&home))
 }
 
 /// Accept `tokens` as the context window of a `vendor` session running `model`, or refuse with
@@ -111,7 +68,12 @@ pub(crate) fn validate_context_window(
     }
     let model = model.map(str::trim).filter(|m| !m.is_empty());
     match vendor {
-        "grok" => grok_window(model, tokens, home).map(|tokens| ValidatedWindow {
+        "grok" => grok_model_evidence::validate_context_window(model, tokens, |model| {
+            grok_dir(home).map_or(ModelContextLookup::Unreadable, |dir| {
+                grok_catalog_lookup_in(&dir, model)
+            })
+        })
+        .map(|()| ValidatedWindow {
             tokens,
             launch_model: model.map(str::to_string),
         }),
@@ -222,6 +184,16 @@ mod tests {
     ) -> Result<ValidatedWindow, String> {
         let _catalog = TestCatalogRegistry::install_defaults();
         validate_context_window(vendor, model, tokens, Some(home.path()))
+    }
+
+    #[test]
+    fn grok_directory_uses_an_explicit_home_lexically_even_when_empty() {
+        let home = Path::new("base/../home %2F 雪");
+        assert_eq!(
+            grok_dir(Some(home)).unwrap().as_os_str(),
+            home.join(".grok").as_os_str()
+        );
+        assert_eq!(grok_dir(Some(Path::new(""))), Some(PathBuf::from(".grok")));
     }
 
     #[test]

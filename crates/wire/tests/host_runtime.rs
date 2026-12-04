@@ -197,6 +197,20 @@ fn readiness_selects_newest_exact_session_before_pid_guard() {
         },
     );
     with_host(
+        vec![
+            summary("ada.claude", 5, SessionMode::Pty, 0),
+            summary("ada.claude", 5, SessionMode::Pty, 1),
+            summary("Ada.claude", 6, SessionMode::Pty, 2),
+        ],
+        vec![],
+        |port| {
+            assert_eq!(
+                port.session_readiness(&binding("ada.claude")).unwrap(),
+                AdapterReadiness::Exiting
+            );
+        },
+    );
+    with_host(
         vec![summary("ada.claude", 4, SessionMode::Pty, 0)],
         vec![],
         |port| {

@@ -133,10 +133,13 @@ async fn old_host_status_explicitly_reports_unavailable() {
                         id,
                         response: Resp::Sessions { records: vec![] },
                     },
-                    HostRequest::List { id } if minor == 0 => HostResponse::Listed {
-                        id,
-                        children: vec![],
-                    },
+                    HostRequest::List { id } if minor == 0 => {
+                        assert_eq!(id, fl_host_proto::RequestId(1));
+                        HostResponse::Listed {
+                            id,
+                            children: vec![],
+                        }
+                    }
                     other => panic!("unexpected old-host request {other:?}"),
                 };
                 conn.respond(&response).await.unwrap();

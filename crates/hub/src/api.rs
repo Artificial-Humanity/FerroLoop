@@ -6388,35 +6388,52 @@ fn dispatch_operator_prompt_with_intent_for_session(
             match state.prompt_queue_target(session_id) {
                 Ok(Some(target)) => {
                     if !target.accepts(route) {
-                        return Err(PushError::NotConnected("resolved route does not serve the queued Antigravity session".into()));
+                        return Err(PushError::NotConnected(
+                            "resolved route does not serve the queued Antigravity session".into(),
+                        ));
                     }
                     // A retained queue can outlive passive identity evidence. Revalidate
                     // at the push boundary, including each rediscovery retry.
                     if !state.session_queue(session_id).is_empty()
-                        && crate::lifecycle::rescan_route(state.config.home_override.as_deref(),
-                            session_route_query(persona, session_id)).as_ref() != Some(route)
+                        && crate::lifecycle::rescan_route(
+                            state.config.home_override.as_deref(),
+                            session_route_query(persona, session_id),
+                        )
+                        .as_ref()
+                            != Some(route)
                     {
-                        return Err(PushError::NotConnected("queued session route is no longer current".into()));
+                        return Err(PushError::NotConnected(
+                            "queued session route is no longer current".into(),
+                        ));
                     }
                 }
-                Err(()) => return Err(PushError::NotConnected("ambiguous queued session alias".into())),
+                Err(()) => {
+                    return Err(PushError::NotConnected(
+                        "ambiguous queued session alias".into(),
+                    ));
+                }
                 _ => {}
             }
             #[cfg(test)]
             if REFUSE_PROMPT_PUSH.with(|hook| {
-                if let Some(f) = hook.borrow_mut().take() { f(); true } else { false }
+                if let Some(f) = hook.borrow_mut().take() {
+                    f();
+                    true
+                } else {
+                    false
+                }
             }) {
                 return Err(PushError::NotConnected("synthetic connect refusal".into()));
             }
             // A pinned Codex Send Now remains a typed route refusal even if
             // rediscovery finds a different vendor before reaching its branch.
-            let codex_mismatch = intent == OperatorPromptIntent::OwnerSendNow
-                && match intended_codex_thread_id {
-                    Some(intended) => !matches!(route,
-                        fl_wire::identity::VendorRoute::Codex { thread_id, .. } if thread_id == intended),
-                    None => matches!(route, fl_wire::identity::VendorRoute::Codex { .. })
-                        && !route.matches_session_id(session_id),
-                };
+            let codex_mismatch = intent == OperatorPromptIntent::OwnerSendNow && {
+                let actual_thread = route.codex_binding().map(|binding| binding.raw_thread_id());
+                match intended_codex_thread_id {
+                    Some(intended) => actual_thread != Some(intended),
+                    None => actual_thread.is_some() && !route.matches_session_id(session_id),
+                }
+            };
             if codex_mismatch {
                 let error = CodexSteerError::Refused {
                     stage: fl_wire::dispatcher::CodexSteerStage::Route,
@@ -6437,7 +6454,9 @@ fn dispatch_operator_prompt_with_intent_for_session(
             // rediscovery. Independently established peer delivery stays peer-only.
             if matches!(route, fl_wire::identity::VendorRoute::Claude { .. }) {
                 if fl_wire::dispatcher::is_owner_sender(sender_name) {
-                    return Err(PushError::Failed("Claude registration is unbound; re-register and resubmit".into()));
+                    return Err(PushError::Failed(
+                        "Claude registration is unbound; re-register and resubmit".into(),
+                    ));
                 }
                 return fl_wire::dispatcher::dispatch_claude_peer_prompt(route, sender_name, body)
                     .map(|()| OperatorPromptOutcome::TransportAccepted)
@@ -8403,11 +8422,20 @@ mod model_delivery_tests {
             Err("composer_occupied_by_non_wire_input: holding delivery without sending keys".into())
         });
         assert_eq!(occupied.0, "held");
-        let applied =
-            model_delivery_outcome("claude", false, Some(&route), "new", Some("high"), |_| {
+        let mut commands = Vec::new();
+        let applied = model_delivery_outcome(
+            "claude",
+            false,
+            Some(&route),
+            "opus[1m]",
+            Some("high"),
+            |command| {
+                commands.push(command.to_string());
                 Ok(())
-            });
-        assert_eq!(applied.0, "applied");
+            },
+        );
+        assert_eq!(applied, ("applied", "terminal-paste", true));
+        assert_eq!(commands, ["/model opus[1m]", "/effort high"]);
         for error in [
             "delivery failed",
             "composer_occupied_by_non_wire_input: without sending keys",
@@ -9056,7 +9084,7 @@ fn handle_post_session_spin_up(
         if payload.context_window.is_none() {
             payload.context_window = default_context_window_for(state, &payload);
         }
-        lifecycle::spin_up_with_store(
+        lifecycle::spin_up_http_fenced(
             store,
             || state.reopen_registry_store(&assignments),
             &env,
@@ -14379,6 +14407,15 @@ mod council_guidance_tests {
         // 2. Connection refused (bound and closed UnixListener leaving stale socket file).
         let refused_sock = tmp.path().join("refused-wire.sock");
         let listener = std::os::unix::net::UnixListener::bind(&refused_sock).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+
+            // A concurrent fork can hold the listener open until exec.
+            // SAFETY: listener owns the descriptor throughout this call.
+            let result = unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        }
         drop(listener);
         assert!(refused_sock.exists());
 

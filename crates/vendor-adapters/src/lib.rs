@@ -8,7 +8,7 @@ pub use ferrohost_adapter_registry::{
 pub use fl_vendor_adapter_compat::{
     ClaudeHostAdapter, ClaudePostCompactionContext, CodexHostAdapter, claude, codex,
     default_catalog_registry, default_vendor_host_adapter_registry,
-    default_vendor_version_registry,
+    default_vendor_version_registry, prune_muse_restore_roster,
 };
 #[doc(hidden)]
 pub use fl_vendor_adapter_compat::{local_wire_copies, muse_wire_copies};

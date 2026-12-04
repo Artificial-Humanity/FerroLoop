@@ -11,161 +11,102 @@ use crate::permissions::policy::{
 };
 use ferrohost_claude_settings_syntax::{self as claude_syntax, PermissionMode};
 use ferrohost_grok_permission_syntax as grok_syntax;
+use ferrohost_tool_permission_syntax as native_syntax;
 
-/// The protected globs of a class, by vendor.
-fn protected_globs(vendor: Vendor, class: PathClass) -> &'static [&'static str] {
-    match (vendor, class) {
-        (Vendor::Grok, PathClass::Settings) => grok_syntax::PROTECTED_SETTINGS_GLOBS,
-        (Vendor::Grok, PathClass::ToolConfig) => grok_syntax::PROTECTED_TOOL_CONFIG_GLOBS,
-        (_, PathClass::Settings) => claude_syntax::PROTECTED_SETTINGS_GLOBS,
-        (_, PathClass::ToolConfig) => claude_syntax::PROTECTED_TOOL_CONFIG_GLOBS,
-        (_, PathClass::Git) => &[".git/**"],
+fn protected_path(class: PathClass) -> native_syntax::ProtectedPath {
+    match class {
+        PathClass::Settings => native_syntax::ProtectedPath::Settings,
+        PathClass::Git => native_syntax::ProtectedPath::Git,
+        PathClass::ToolConfig => native_syntax::ProtectedPath::ToolConfig,
     }
 }
 
-/// A workspace glob anchored with `./`, so a bare name (`Makefile`, `*.rs`) is not read with
-/// gitignore any-depth semantics, which would widen an allow.
-fn anchored(p: &Option<Pattern>) -> String {
-    match p {
-        Some(Pattern::PathGlob { glob }) => format!("./{glob}"),
-        _ => "./**".to_owned(),
-    }
-}
+/// Project one canonical rule into the shared native grammar.
+fn translate(vendor: Vendor, rule: &Rule) -> Translation {
+    use native_syntax::{FileAccess, Rule as NativeRule};
 
-/// Choose the native file-write syntax after the compiler has selected a path.
-fn write_rules(vendor: Vendor, path: &str) -> Vec<String> {
-    if vendor == Vendor::Claude {
-        Vec::from(claude_syntax::write_rules(path))
+    let effect = if rule.effect == Effect::Allow {
+        native_syntax::Effect::Allow
     } else {
-        Vec::from(grok_syntax::write_rules(path))
-    }
-}
-
-fn native(entries: Vec<String>, class: ReceiptClass, note: &str) -> Translation {
-    Translation::Native {
-        entries,
-        class,
-        note: note.to_owned(),
-    }
-}
-
-/// A rule in Claude-compatible syntax.
-pub(super) fn translate(vendor: Vendor, rule: &Rule) -> Translation {
-    // A deny or ask through a tool rule does not bind other access paths.
-    let scoped = if rule.effect == Effect::Allow {
-        ReceiptClass::Exact
-    } else {
-        ReceiptClass::ToolScopedEmulation
+        native_syntax::Effect::Restrict
     };
-    let tool_note = if rule.effect == Effect::Allow {
-        "tool rule"
-    } else {
-        "tool-scoped: binds this tool only, not shell, MCP or plugins"
-    };
-    match (rule.capability, &rule.pattern) {
-        (Capability::FsReadWorkspace, p) => {
-            let g = anchored(p);
-            native(vec![claude_syntax::read_rule(&g)], scoped, tool_note)
-        }
-        (Capability::FsWriteWorkspace, p) => {
-            let g = anchored(p);
-            native(write_rules(vendor, &g), scoped, tool_note)
-        }
-        (Capability::FsReadExternal, Some(Pattern::AbsPathGlob { glob })) => {
-            native(vec![claude_syntax::read_rule(&format!("/{glob}"))], scoped, tool_note)
-        }
-        (Capability::FsWriteExternal, Some(Pattern::AbsPathGlob { glob })) => {
-            native(write_rules(vendor, &format!("/{glob}")), scoped, tool_note)
-        }
-        (Capability::FsReadExternal | Capability::FsWriteExternal, _) => Translation::Unsupported(
-            "every path outside the workspace cannot be separated from workspace paths in a tool rule"
-                .to_owned(),
-        ),
-        (Capability::FsWriteProtected, p) => {
-            let classes: Vec<PathClass> = match p {
-                Some(Pattern::PathClass { class }) => vec![*class],
-                _ => PathClass::ALL.to_vec(),
-            };
-            let mut v = Vec::new();
-            for c in classes {
-                for g in protected_globs(vendor, c) {
-                    v.extend(write_rules(vendor, g));
-                }
-            }
-            let note = if vendor == Vendor::Claude {
-                "emulation: the vendor has no protected-path rule; Edit rules bind the file-editing tools only"
+    let protected_paths;
+    let request = match (rule.capability, &rule.pattern) {
+        (cap @ (Capability::FsReadWorkspace | Capability::FsWriteWorkspace), pattern) => {
+            let access = if cap == Capability::FsReadWorkspace {
+                FileAccess::Read
             } else {
-                "emulation: the vendor has no protected-path rule; Edit/Write rules bind those tools only"
+                FileAccess::Write
             };
-            native(v, ReceiptClass::ToolScopedEmulation, note)
+            let glob = match pattern {
+                Some(Pattern::PathGlob { glob }) => Some(glob.as_str()),
+                _ => None,
+            };
+            NativeRule::WorkspaceFile(access, glob)
         }
-        (Capability::ShellExec, None) => native(
-            vec![claude_syntax::BASH_TOOL_RULE.to_owned()],
-            ReceiptClass::Exact,
-            "whole Bash tool",
-        ),
+        (cap @ (Capability::FsReadExternal | Capability::FsWriteExternal), pattern) => {
+            let access = if cap == Capability::FsReadExternal {
+                FileAccess::Read
+            } else {
+                FileAccess::Write
+            };
+            let glob = match pattern {
+                Some(Pattern::AbsPathGlob { glob }) => Some(glob.as_str()),
+                _ => None,
+            };
+            NativeRule::ExternalFile(access, glob)
+        }
+        (Capability::FsWriteProtected, pattern) => {
+            let classes = match pattern {
+                Some(Pattern::PathClass { class }) => std::slice::from_ref(class),
+                _ => &PathClass::ALL,
+            };
+            protected_paths = classes
+                .iter()
+                .copied()
+                .map(protected_path)
+                .collect::<Vec<_>>();
+            NativeRule::ProtectedWrite(&protected_paths)
+        }
+        (Capability::ShellExec, None) => NativeRule::ShellTool,
         (Capability::ShellExec, Some(Pattern::ArgvPrefix { argv })) => {
             let safe = argv.iter().take_while(|t| safe_token(t)).count();
-            if safe == argv.len() {
-                native(
-                    Vec::from(claude_syntax::bash_prefix_rules(argv)),
-                    ReceiptClass::Exact,
-                    "argv prefix as `prefix` and `prefix *`",
-                )
-            } else if rule.effect == Effect::Allow || safe == 0 {
-                Translation::Unsupported(
-                    "an argv token needs shell quoting or holds a wildcard, which a Bash rule cannot state exactly"
-                        .to_owned(),
-                )
-            } else {
-                native(
-                    Vec::from(claude_syntax::bash_prefix_rules(&argv[..safe])),
-                    ReceiptClass::StricterDowngrade,
-                    "truncated at the first token that needs quoting: matches more than requested (stricter)",
-                )
+            NativeRule::ShellPrefix {
+                safe: &argv[..safe],
+                complete: safe == argv.len(),
             }
         }
-        (Capability::ShellExec, Some(Pattern::ShellGlob { glob })) if glob.ends_with(":*") => {
-            // The legacy prefix form: the vendor would read it as every command starting there.
-            Translation::Unsupported("a trailing `:*` reads as a legacy prefix and matches more".to_owned())
-        }
-        (Capability::ShellExec, Some(Pattern::ShellGlob { glob })) => {
-            native(vec![claude_syntax::bash_rule(glob)], ReceiptClass::Exact, "string glob")
-        }
-        (Capability::ShellExec, _) => Translation::Unsupported("pattern kind".to_owned()),
-        (Capability::NetworkWeb, None) => native(
-            vec![
-                claude_syntax::WEB_FETCH_TOOL_RULE.to_owned(),
-                claude_syntax::WEB_SEARCH_TOOL_RULE.to_owned(),
-            ],
-            scoped,
-            tool_note,
-        ),
-        (Capability::NetworkWeb, Some(Pattern::Domain { domain })) => {
-            if domain.starts_with("*.") {
-                if rule.effect == Effect::Allow {
-                    Translation::Unsupported("a wildcard domain has no documented WebFetch form".to_owned())
-                } else {
-                    native(
-                        vec![claude_syntax::WEB_FETCH_TOOL_RULE.to_owned()],
-                        ReceiptClass::ToolScopedEmulation,
-                        "a wildcard domain has no documented form: every WebFetch is covered (stricter); tool-scoped",
-                    )
-                }
-            } else {
-                native(vec![claude_syntax::web_fetch_domain_rule(domain)], scoped, tool_note)
-            }
-        }
-        (Capability::NetworkWeb, _) => Translation::Unsupported("pattern kind".to_owned()),
-        (Capability::McpToolCall, Some(Pattern::Mcp { server, tool })) => {
-            native(
-                vec![claude_syntax::mcp_rule(server, tool.as_deref())],
-                ReceiptClass::Exact,
-                "MCP rule",
-            )
-        }
-        (Capability::McpToolCall, _) => {
-            Translation::Unsupported("every MCP server has no documented wildcard form".to_owned())
+        (Capability::ShellExec, Some(Pattern::ShellGlob { glob })) => NativeRule::ShellGlob(glob),
+        (Capability::NetworkWeb, None) => NativeRule::WebTools,
+        (Capability::NetworkWeb, Some(Pattern::Domain { domain })) => NativeRule::WebDomain(domain),
+        (Capability::ShellExec | Capability::NetworkWeb, _) => NativeRule::UnsupportedPattern,
+        (Capability::McpToolCall, Some(Pattern::Mcp { server, tool })) => NativeRule::Mcp {
+            server,
+            tool: tool.as_deref(),
+        },
+        (Capability::McpToolCall, _) => NativeRule::McpWithoutTarget,
+    };
+    let rendered = if vendor == Vendor::Grok {
+        grok_syntax::render_rule(request, effect)
+    } else {
+        claude_syntax::render_rule(request, effect)
+    };
+    match rendered {
+        native_syntax::Translation::Native {
+            entries,
+            fidelity,
+            detail,
+        } => Translation::Native {
+            entries,
+            class: match fidelity {
+                native_syntax::Fidelity::Exact => ReceiptClass::Exact,
+                native_syntax::Fidelity::ToolScoped => ReceiptClass::ToolScopedEmulation,
+                native_syntax::Fidelity::BroaderRestriction => ReceiptClass::StricterDowngrade,
+            },
+            note: detail.to_owned(),
+        },
+        native_syntax::Translation::Unsupported(detail) => {
+            Translation::Unsupported(detail.to_owned())
         }
     }
 }

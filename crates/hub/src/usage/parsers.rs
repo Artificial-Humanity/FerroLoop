@@ -2,7 +2,9 @@ use ferrohost_antigravity_transcript_evidence::{
     UsageKind, decode_usage as decode_antigravity_usage,
 };
 use ferrohost_claude_transcript_evidence::{AssistantUsage, decode_assistant_usage};
-use ferrohost_codex_usage_evidence::{UsageCounters, UsageEvidence, decode_usage};
+use ferrohost_codex_usage_evidence::{
+    SnapshotCursor, SnapshotReconciliation, UsageCounters, UsageEvidence, decode_usage,
+};
 use ferrohost_muse_transcript_evidence::{CompletedUsage, decode_completed_usage};
 use fl_watch::usage::{ParserState, TokenCounts, UsageBucket, UsageVendor};
 
@@ -33,28 +35,34 @@ fn codex_counts(counters: UsageCounters) -> TokenCounts {
     }
 }
 
-fn difference(
-    now: &fl_watch::usage::TokenCounts,
-    prev: &fl_watch::usage::TokenCounts,
-) -> Option<fl_watch::usage::TokenCounts> {
-    fn delta(a: Option<u64>, b: Option<u64>) -> Option<Option<u64>> {
-        match (a, b) {
-            (Some(a), Some(b)) => a.checked_sub(b).map(Some),
-            (None, None) => Some(None),
-            _ => None,
-        }
-    }
-    Some(fl_watch::usage::TokenCounts {
-        input: delta(now.input, prev.input)?,
-        output: delta(now.output, prev.output)?,
-        cache_read: delta(now.cache_read, prev.cache_read)?,
-        cache_write: delta(now.cache_write, prev.cache_write)?,
-    })
-}
-fn empty(c: &fl_watch::usage::TokenCounts) -> bool {
-    [c.input, c.output, c.cache_read, c.cache_write]
-        .into_iter()
-        .all(|x| x.unwrap_or(0) == 0)
+fn reconcile_codex_snapshot(
+    state: &mut ParserState,
+    total: UsageCounters,
+    last: Option<UsageCounters>,
+    ordinal: Option<u64>,
+) -> SnapshotReconciliation {
+    let mut cursor = SnapshotCursor {
+        totals: state.codex_totals.as_ref().map(|counts| UsageCounters {
+            input: counts.input,
+            output: counts.output,
+            cache_read: counts.cache_read,
+            cache_write: counts.cache_write,
+        }),
+        legacy_unsafe: state.codex_unsafe,
+        baseline_only: state.codex_baseline_only,
+        fork_start_ordinal: state.codex_fork_start_ordinal,
+        fork_unbounded: state.codex_fork_unbounded,
+        fork_baseline_seen: state.codex_fork_baseline_seen,
+        model_changed: state.codex_model_changed,
+    };
+    let result = cursor.reconcile(total, last, ordinal);
+    state.codex_totals = cursor.totals.map(codex_counts);
+    state.codex_unsafe = cursor.legacy_unsafe;
+    state.codex_baseline_only = cursor.baseline_only;
+    state.codex_fork_unbounded = cursor.fork_unbounded;
+    state.codex_fork_baseline_seen = cursor.fork_baseline_seen;
+    state.codex_model_changed = cursor.model_changed;
+    result
 }
 
 fn bucket(
@@ -249,7 +257,7 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
             ParseOutcome::Observation(bucket(model, hour, c, 0))
         }
         UsageVendor::Codex => {
-            let (c, last, ordinal) = match decode_usage(&v) {
+            let (total, last, ordinal) = match decode_usage(&v) {
                 UsageEvidence::SessionMeta {
                     parent_thread_id,
                     timestamp,
@@ -277,77 +285,24 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
                     ordinal,
                     total: Some(total),
                     last,
-                } => (codex_counts(total), last.map(codex_counts), ordinal),
+                } => (total, last, ordinal),
                 UsageEvidence::Other | UsageEvidence::TokenCount { total: None, .. } => {
                     return ParseOutcome::Ignore;
                 }
             };
-            if state.codex_fork_unbounded {
-                state.codex_fork_unbounded = false;
-                if last.as_ref() != Some(&c)
-                    || [c.input, c.output, c.cache_read, c.cache_write]
-                        .iter()
-                        .all(Option::is_none)
-                {
-                    state.codex_totals = Some(c);
-                    return ParseOutcome::Incomplete;
+            match reconcile_codex_snapshot(state, total, last, ordinal) {
+                SnapshotReconciliation::Ignore => ParseOutcome::Ignore,
+                SnapshotReconciliation::Incomplete => ParseOutcome::Incomplete,
+                SnapshotReconciliation::Delta(delta) => ParseOutcome::Observation(bucket(
+                    state.model.clone(),
+                    hour,
+                    codex_counts(delta),
+                    0,
+                )),
+                SnapshotReconciliation::AmbiguousModelDelta(delta) => {
+                    ParseOutcome::IncompleteObservation(bucket(None, hour, codex_counts(delta), 0))
                 }
             }
-            if let Some(start) = state.codex_fork_start_ordinal {
-                match ordinal {
-                    Some(ordinal) if ordinal < start => {
-                        state.codex_totals = Some(c);
-                        state.codex_fork_baseline_seen = true;
-                        return ParseOutcome::Ignore;
-                    }
-                    Some(_) if !state.codex_fork_baseline_seen => {
-                        state.codex_totals = Some(c);
-                        state.codex_fork_baseline_seen = true;
-                        return ParseOutcome::Incomplete;
-                    }
-                    None => {
-                        state.codex_totals = Some(c);
-                        return ParseOutcome::Incomplete;
-                    }
-                    Some(_) => {}
-                }
-            }
-            if state.codex_baseline_only {
-                state.codex_totals = Some(c);
-                state.codex_baseline_only = false;
-                state.codex_unsafe = false;
-                return ParseOutcome::Incomplete;
-            }
-            if state.codex_unsafe {
-                // Older documents could be left unsafe indefinitely after a
-                // counter reset. Establish one conservative baseline and resume.
-                state.codex_totals = Some(c);
-                state.codex_unsafe = false;
-                return ParseOutcome::Incomplete;
-            }
-            let delta = if let Some(previous) = &state.codex_totals {
-                let Some(delta) = difference(&c, previous) else {
-                    state.codex_totals = Some(c);
-                    state.codex_unsafe = false;
-                    return ParseOutcome::Incomplete;
-                };
-                delta
-            } else {
-                c.clone()
-            };
-            state.codex_totals = Some(c);
-            if empty(&delta) {
-                return ParseOutcome::Ignore;
-            }
-            if state.codex_model_changed {
-                state.codex_model_changed = false;
-                // The last-response counters prove the entire delta belongs to
-                // the new model. Otherwise a late snapshot may straddle models.
-                if last.as_ref() != Some(&delta) {
-                    return ParseOutcome::IncompleteObservation(bucket(None, hour, delta, 0));
-                }
-            }
-            ParseOutcome::Observation(bucket(state.model.clone(), hour, delta, 0))
         }
         UsageVendor::Claude => {
             let AssistantUsage::Observed(observation) = decode_assistant_usage(&v) else {
@@ -1120,6 +1075,10 @@ mod tests {
             UsageVendor::Codex,
             br#"{"type":"turn_context","payload":{"model":"b"}}"#,
             &mut state,
+        );
+        assert_eq!(
+            parse_line(UsageVendor::Codex, event(20).as_bytes(), &mut state),
+            ParseOutcome::Ignore
         );
         let ParseOutcome::IncompleteObservation(bucket) =
             parse_line(UsageVendor::Codex, event(30).as_bytes(), &mut state)
