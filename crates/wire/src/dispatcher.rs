@@ -2,21 +2,38 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use ferrohost_antigravity_route_evidence::{
-    VENDOR_ID as AGY_VENDOR_ID, host_fallback_persona_hint, host_fallback_transcript_path,
+use ferrohost_antigravity_connect_rpc::{control as agy_control, transport as agy_connect};
+use ferrohost_antigravity_model_evidence::parse_default_plan_model;
+use ferrohost_antigravity_route_evidence::agentapi::{
+    AgentApiEndpoint, AgentApiSendPlan, SEND_MESSAGE_ENV_REMOVALS, SEND_MESSAGE_LABEL,
 };
+use ferrohost_antigravity_route_evidence::{
+    AGENTAPI_EXE_ENV, CSRF_TOKEN_ENV, LS_ADDRESS_ENV, VENDOR_ID as AGY_VENDOR_ID,
+    compact_transcript_path, full_transcript_path, host_fallback_persona_hint,
+    host_fallback_transcript_path,
+};
+use ferrohost_antigravity_transcript_evidence::reset_transcript_content;
 use ferrohost_claude_route_evidence::{
     self as claude_route, project_transcript_candidates, session_ids_for_reported_tmux_pane,
 };
 use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
-use ferrohost_contracts::is_horizontal_rule_line;
+use ferrohost_codex_route_evidence::DirectRouteBinding;
+use ferrohost_codex_terminal::{
+    CODEX_BINARY_ENV_VAR, delivery as codex_delivery, screen as codex_screen,
+};
+use ferrohost_contracts::{
+    HeadlessWireDialect, ReadinessEvidence, RouteEnvelope, ScreenActivityEvidence,
+    ScreenBlockerEvidence, TerminalPromptFallback, TerminalPromptHeadlessOutput,
+    TerminalPromptMode, TerminalPromptSubmission, is_horizontal_rule_line, strip_dialog_box_prefix,
+};
+use ferrohost_muse_transcript_evidence::accepted_user_intent_texts as muse_accepted_user_intent_texts;
 use sha2::{Digest, Sha256};
 
 use fl_core::at::At;
@@ -31,6 +48,8 @@ use crate::identity::{
     RouteEntry, RouteTable, VendorRoute, normalize_persona, resolve_agy_exe,
     resolve_claude_key_path,
 };
+
+use crate::vendor_adapter::HostVendorAdapterRegistry;
 
 /// `clear` sends the vendor reset command only. `reforge` sends that command
 /// and then the canonical hydration prompt.
@@ -148,8 +167,16 @@ pub fn dispatch_to_route_for_recipient_with_status(
             session_id,
             socket_path,
             key_path,
-        } => dispatch_to_claude(*pid, session_id, socket_path, key_path.as_deref(), msg)
-            .map(|()| DeliveryStatus::Acked),
+        } => dispatch_to_claude(
+            claude_route::DirectRouteBinding::new(
+                *pid,
+                session_id,
+                socket_path,
+                key_path.as_deref(),
+            ),
+            msg,
+        )
+        .map(|()| DeliveryStatus::Acked),
         VendorRoute::Agy {
             conversation_id,
             ls_address,
@@ -189,40 +216,17 @@ pub fn dispatch_to_route_for_recipient_with_status(
         }
         VendorRoute::Codex { thread_id, cwd } => {
             let formatted = format_push_message(msg);
-            dispatch_codex_wire_message(thread_id, cwd.as_ref(), &formatted)
-        }
-        VendorRoute::Muse {
-            session_id,
-            cwd,
-            tmux_target,
-            tmux_pane,
-        } => {
-            let formatted = format_push_message(msg);
-            deliver_to_muse_route(
-                session_id,
-                cwd.as_ref(),
-                tmux_target.as_deref(),
-                tmux_pane.as_deref(),
+            dispatch_codex_wire_message(
+                DirectRouteBinding::new(thread_id, cwd.as_deref()),
                 &formatted,
             )
-            .map(|()| DeliveryStatus::Acked)
         }
-        VendorRoute::Grok {
-            session_id,
-            cwd,
-            tmux_target,
-            tmux_pane,
-        } => {
-            let formatted = format_push_message(msg);
-            deliver_to_grok_route(
-                session_id,
-                cwd.as_ref(),
-                tmux_target.as_deref(),
-                tmux_pane.as_deref(),
-                &formatted,
-            )
-            .map(|()| DeliveryStatus::Acked)
-        }
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => deliver_legacy_terminal_prompt(
+            route,
+            TerminalPromptMode::Prompt,
+            &format_push_message(msg),
+        )
+        .map(|()| DeliveryStatus::Acked),
         VendorRoute::HostCli {
             vendor,
             session_id,
@@ -253,20 +257,19 @@ pub fn dispatch_to_route_for_recipient_with_status(
 /// session hook still sees and acknowledges the message. Any other steer refusal or error returns
 /// `Err`, keeping the receipt `DeliveryStatus::Pending` for hook/read delivery.
 fn dispatch_codex_wire_message(
-    thread_id: &str,
-    cwd: Option<&PathBuf>,
+    binding: DirectRouteBinding<'_>,
     formatted: &str,
 ) -> Result<DeliveryStatus, String> {
     let sock = crate::codex_control::resolve_control_socket(
         std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-        std::env::var_os("FL_WIRE_CODEX_BIN").as_deref(),
+        std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
         std::env::var_os("CODEX_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )?;
     if let Some(sock) = sock {
         match crate::codex_control::steer_active_turn(
             &sock,
-            thread_id,
+            binding.raw_thread_id(),
             formatted,
             crate::codex_control::STEER_TIMEOUT,
         ) {
@@ -284,7 +287,7 @@ fn dispatch_codex_wire_message(
             Err(err) => return Err(err.to_string()),
         }
     }
-    deliver_to_codex_route(thread_id, cwd, formatted).map(|()| DeliveryStatus::Delivered)
+    deliver_to_codex_route(binding, formatted).map(|()| DeliveryStatus::Delivered)
 }
 
 /// Why a push failed, for a caller that may send to another route instead.
@@ -404,7 +407,7 @@ pub fn push_operator_prompt_with_intent(
         if body.trim().eq_ignore_ascii_case("/compact") {
             let socket = crate::codex_control::resolve_control_socket(
                 std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-                std::env::var_os("FL_WIRE_CODEX_BIN").as_deref(),
+                std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
                 std::env::var_os("CODEX_HOME").as_deref(),
                 std::env::var_os("HOME").as_deref(),
             )
@@ -497,12 +500,13 @@ fn push_webhook_line(socket_path: &Path, mut line: String) -> Result<(), PushErr
 /// session, and a tmux paste into an idle prompt may merge with a half-typed draft the operator
 /// left there.
 fn dispatch_to_claude(
-    pid: u32,
-    session_id: &str,
-    socket_path: &Path,
-    key_path: Option<&Path>,
+    binding: claude_route::DirectRouteBinding<'_>,
     msg: &WireMessage,
 ) -> Result<(), String> {
+    let pid = binding.raw_pid();
+    let session_id = binding.raw_session_id();
+    let socket_path = binding.socket_path();
+    let key_path = binding.key_path();
     if pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
         return Err(format!("claude pid {pid} is no longer running"));
     }
@@ -555,9 +559,7 @@ fn push_claude_socket(
         ));
     }
     let (kpath, key_json) = read_claude_key(pid, socket_path, key_path)?;
-    let peer_token = key_json
-        .get("peerToken")
-        .and_then(|v| v.as_str())
+    let peer_token = claude_route::peer_token(&key_json)
         .ok_or_else(|| format!("missing `peerToken` in {}", kpath.display()))?;
 
     #[cfg(feature = "wire-test-isolation")]
@@ -570,20 +572,8 @@ fn push_claude_socket(
     })?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-    let auth_frame = serde_json::json!({
-        "type": "auth",
-        "token": peer_token,
-    });
-    let user_frame = serde_json::json!({
-        "type": "user",
-        "from": msg.sender_name,
-        "priority": "next",
-        "message": {
-            "role": "user",
-            "content": format_push_message(msg),
-        }
-    });
-    let payload = format!("{auth_frame}\n{user_frame}\n");
+    let payload =
+        claude_route::peer_prompt_payload(peer_token, &msg.sender_name, &format_push_message(msg));
     stream
         .write_all(payload.as_bytes())
         .and_then(|()| stream.flush())
@@ -961,15 +951,15 @@ fn cli_timeout(kind: CliKind) -> Duration {
 /// `FERROGATE_*`, `GITHUB_*`, `GH_*`, proxy, `AWS_*` or `SSH_AUTH_SOCK`), then `extra`. The wire
 /// crate has no adapter config, so there is no `env_pass` here: an operator who needs a proxy
 /// for these fallbacks has to wait for the hub to load `[adapters.*].env_pass` into the wire
-/// dispatcher. Every headless vendor launch goes through this function; set no variable on
-/// `cmd` before calling (it is cleared) and pass it as `extra` instead.
+/// dispatcher. This function and `run_vendor_cli_captured` rebuild the environment, so pass
+/// native settings via `extra`.
 fn run_vendor_cli(
     cmd: &mut Command,
-    vendor: AdapterKind,
+    vendor: Option<AdapterKind>,
     extra: &[(OsString, OsString)],
     kind: CliKind,
 ) -> std::io::Result<std::process::ExitStatus> {
-    cmd.env_clear().envs(vendor_child_env(vendor, extra));
+    cmd.env_clear().envs(wire_cli_environment(vendor, extra));
     run_status_with_timeout(cmd, cli_timeout(kind))
 }
 
@@ -978,17 +968,31 @@ fn run_vendor_cli(
 /// apply; the caller sets no stdio on `cmd`.
 fn run_vendor_cli_captured(
     cmd: &mut Command,
-    vendor: AdapterKind,
+    vendor: Option<AdapterKind>,
     extra: &[(OsString, OsString)],
+    env_removals: &[&str],
     kind: CliKind,
 ) -> std::io::Result<CapturedRun> {
-    cmd.env_clear().envs(vendor_child_env(vendor, extra));
-    if vendor == AdapterKind::Antigravity {
-        cmd.env_remove("ANTIGRAVITY_PROJECT_ID")
-            .env_remove("ANTIGRAVITY_TRAJECTORY_ID")
-            .env_remove("ANTIGRAVITY_SOURCE_METADATA");
+    cmd.env_clear().envs(wire_cli_environment(vendor, extra));
+    if vendor == Some(AdapterKind::Antigravity) {
+        for key in SEND_MESSAGE_ENV_REMOVALS {
+            cmd.env_remove(key);
+        }
+    }
+    for key in env_removals {
+        cmd.env_remove(key);
     }
     run_captured_with_timeout(cmd, cli_timeout(kind))
+}
+
+fn wire_cli_environment(
+    vendor: Option<AdapterKind>,
+    extra: &[(OsString, OsString)],
+) -> Vec<(OsString, OsString)> {
+    match vendor {
+        Some(vendor) => vendor_child_env(vendor, extra),
+        None => fl_core::child_env::helper_env_from(std::env::vars_os(), &[], extra),
+    }
 }
 
 /// The scrubbed environment of a `vendor` child, read from this process's environment.
@@ -1158,7 +1162,7 @@ pub fn steer_codex_active_turn(
     route: &VendorRoute,
     body: &str,
 ) -> Result<CodexSteerAck, CodexSteerError> {
-    let VendorRoute::Codex { thread_id, .. } = route else {
+    let Some(binding) = route.codex_binding() else {
         return Err(CodexSteerError::Refused {
             stage: CodexSteerStage::Route,
             reason: CodexSteerRefusalReason::Unsupported,
@@ -1167,7 +1171,7 @@ pub fn steer_codex_active_turn(
     };
     let sock = crate::codex_control::resolve_control_socket(
         std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-        std::env::var_os("FL_WIRE_CODEX_BIN").as_deref(),
+        std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
         std::env::var_os("CODEX_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
@@ -1184,17 +1188,14 @@ pub fn steer_codex_active_turn(
     })?;
     crate::codex_control::steer_active_turn(
         &sock,
-        thread_id,
+        binding.raw_thread_id(),
         body,
         crate::codex_control::STEER_TIMEOUT,
     )
 }
 
-fn deliver_to_codex_route(
-    thread_id: &str,
-    cwd: Option<&PathBuf>,
-    text: &str,
-) -> Result<(), String> {
+fn deliver_to_codex_route(binding: DirectRouteBinding<'_>, text: &str) -> Result<(), String> {
+    let thread_id = binding.raw_thread_id();
     if ["/new", "/clear"]
         .iter()
         .any(|slash| text.trim().eq_ignore_ascii_case(slash))
@@ -1208,7 +1209,7 @@ fn deliver_to_codex_route(
     if text.trim().eq_ignore_ascii_case("/compact")
         && let Some(sock) = crate::codex_control::resolve_control_socket(
             std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-            std::env::var_os("FL_WIRE_CODEX_BIN").as_deref(),
+            std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
             std::env::var_os("CODEX_HOME").as_deref(),
             std::env::var_os("HOME").as_deref(),
         )?
@@ -1220,22 +1221,15 @@ fn deliver_to_codex_route(
         );
     }
 
-    let mut bins = Vec::new();
-    if let Some(custom) = std::env::var_os("FL_WIRE_CODEX_BIN") {
-        bins.push(PathBuf::from(custom));
-    } else {
-        bins.push(PathBuf::from("codex"));
-        if let Some(home) = std::env::var_os("HOME") {
-            let local_bin = PathBuf::from(home).join(".local").join("bin").join("codex");
-            if local_bin.is_file() {
-                bins.push(local_bin);
-            }
-        }
-    }
+    let (primary, fallback) = codex_delivery::queue_binary_candidates(
+        std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    );
+    let bins = std::iter::once(primary).chain(fallback.filter(|bin| bin.is_file()));
 
     let mut last_err = String::new();
     for bin in bins {
-        match run_codex_queue(&bin, thread_id, cwd, text) {
+        match run_codex_queue(&bin, thread_id, binding.cwd(), text) {
             Ok(()) => return Ok(()),
             Err(CodexQueueError::Spawn(e)) => last_err = e,
             Err(CodexQueueError::Exit(e)) => {
@@ -1266,14 +1260,14 @@ enum CodexQueueError {
 fn run_codex_queue(
     bin: &Path,
     thread_id: &str,
-    cwd: Option<&PathBuf>,
+    cwd: Option<&Path>,
     text: &str,
 ) -> Result<(), CodexQueueError> {
     #[cfg(feature = "wire-test-isolation")]
     crate::test_isolation::ensure_executable(bin)
         .map_err(|err| CodexQueueError::Spawn(err.to_string()))?;
     let mut cmd = Command::new(bin);
-    cmd.args(["queue", "--thread", thread_id, "--message", text])
+    cmd.args(codex_delivery::queue_args(thread_id, text))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     if let Some(dir) = cwd
@@ -1298,203 +1292,179 @@ fn run_codex_queue(
     }
 }
 
-/// Deliver a human operator chat prompt from FerroDeck directly to a live vendor session
-/// without creating a FerroWire `WireMessage` or inbox entry.
-fn deliver_to_muse_route(
-    session_id: &str,
-    cwd: Option<&PathBuf>,
-    tmux_target: Option<&str>,
-    tmux_pane: Option<&str>,
-    text: &str,
-) -> Result<(), String> {
-    let use_tmux = std::env::var_os("FL_WIRE_TMUX_BIN").is_some()
-        || std::env::var_os("FL_WIRE_MUSE_BIN").is_none();
-    if use_tmux {
-        let mut candidates = Vec::new();
-        if let Some(t) = tmux_target.map(str::trim).filter(|s| !s.is_empty()) {
-            candidates.push(t.to_string());
-        }
-        if let Some(p) = tmux_pane.map(str::trim).filter(|s| !s.is_empty())
-            && !candidates.iter().any(|c| c == p)
-        {
-            candidates.push(p.to_string());
-        }
-        for target in &candidates {
-            if tmux_target_alive(target) {
-                return deliver_via_tmux_paste_with_session(
-                    target,
-                    text,
-                    false,
-                    Some(session_id).filter(|s| !s.trim().is_empty()),
-                    true,
-                );
-            }
-        }
-    }
-
-    // A route made from a live tmux window has no session id until Muse writes a transcript.
-    // `muse exec --session-id ""` would start a stray session, so refuse it.
-    if session_id.trim().is_empty() {
-        return Err(
-            "muse route has no session id yet and its tmux window is not live, so the prompt \
-             cannot be delivered"
-                .to_string(),
-        );
-    }
-    let bin = std::env::var_os("FL_WIRE_MUSE_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("muse"));
-    run_muse_exec(&bin, session_id, cwd, text)
-}
-
-/// The non-tmux fallback: `muse exec` runs the whole turn, so it gets the headless ceiling.
-fn run_muse_exec(
-    bin: &Path,
-    session_id: &str,
-    cwd: Option<&PathBuf>,
-    text: &str,
-) -> Result<(), String> {
-    #[cfg(feature = "wire-test-isolation")]
-    crate::test_isolation::ensure_executable(bin).map_err(|err| err.to_string())?;
-    let mut cmd = Command::new(bin);
-    cmd.args(["exec", "--session-id", session_id, "--json", text])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if let Some(dir) = cwd
-        && dir.exists()
-    {
-        cmd.current_dir(dir);
-    }
-    let extra = [(OsString::from("MUSE_NO_AUTO_UPDATE"), OsString::from("1"))];
-    let status = run_vendor_cli(&mut cmd, AdapterKind::Muse, &extra, CliKind::Headless)
-        .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
-    if !status.success() {
-        return Err(format!("muse exec exited with {status}"));
-    }
-    Ok(())
-}
-
-/// The first live tmux target of a Grok route: its pane id, else its `session:window` target.
-fn live_grok_target(tmux_target: Option<&str>, tmux_pane: Option<&str>) -> Option<String> {
-    let mut candidates = Vec::new();
-    if let Some(p) = tmux_pane.map(str::trim).filter(|s| !s.is_empty()) {
-        candidates.push(p.to_string());
-    }
-    if let Some(t) = tmux_target.map(str::trim).filter(|s| !s.is_empty())
-        && !candidates.iter().any(|c| c == t)
-    {
-        candidates.push(t.to_string());
-    }
-    candidates.into_iter().find(|c| tmux_target_alive(c))
-}
-
-/// Paste `text` into a Grok route's live tmux pane and press Enter, and nothing else.
-///
-/// Unlike [`dispatch_operator_prompt_to_route`], a route whose pane (and window) is not live
-/// is an error: there is no headless `grok -p` fallback, which would be a separate process that
-/// can spend a model turn while the live TUI stays unchanged. Use it for a slash command that
-/// only means something to the running TUI. Any route that is not a Grok route is an error.
+/// Paste `text` into a Grok route's live pane or window and press Enter.
+/// A missing live target fails without starting a separate headless turn.
 pub fn deliver_to_live_grok_pane(route: &VendorRoute, text: &str) -> Result<(), String> {
-    let VendorRoute::Grok {
-        tmux_target,
-        tmux_pane,
-        ..
-    } = route
-    else {
-        return Err("not a grok route".to_string());
-    };
-    match live_grok_target(tmux_target.as_deref(), tmux_pane.as_deref()) {
-        Some(target) => deliver_via_tmux_paste(&target, text),
-        None => Err("the grok route's tmux pane is not live".to_string()),
+    if !matches!(route, VendorRoute::Grok { .. }) {
+        return Err("not a grok route".to_owned());
     }
+    deliver_legacy_terminal_prompt(route, TerminalPromptMode::LiveOnly, text)
 }
 
-fn deliver_to_grok_route(
-    session_id: &str,
-    cwd: Option<&PathBuf>,
-    tmux_target: Option<&str>,
-    tmux_pane: Option<&str>,
+/// Wire chooses the transcript evidence allowed by the admitted legacy route.
+#[derive(Clone, Copy)]
+enum LegacyPromptTranscript {
+    InferFromTarget,
+    Muse,
+}
+
+fn deliver_legacy_terminal_prompt(
+    route: &VendorRoute,
+    mode: TerminalPromptMode,
     text: &str,
 ) -> Result<(), String> {
-    let use_tmux = std::env::var_os("FL_WIRE_TMUX_BIN").is_some()
-        || std::env::var_os("FL_WIRE_GROK_BIN").is_none();
-    if use_tmux && let Some(target) = live_grok_target(tmux_target, tmux_pane) {
-        return deliver_via_tmux_paste(&target, text);
-    }
-    // A live-window placeholder has no session file yet. Headless `grok -r` with an empty id
-    // would create or resume the wrong session, so it runs only after tmux delivery did not.
-    if session_id.trim().is_empty() {
-        return Err("grok route has no session id and tmux delivery did not run".to_string());
-    }
-
-    let bin = std::env::var_os("FL_WIRE_GROK_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("grok"));
-    run_grok_headless(&bin, session_id, cwd, text)
+    let (binding, cwd) = route
+        .terminal_prompt_binding()
+        .ok_or_else(|| "route has no terminal prompt binding".to_owned())?;
+    let transcript = match route {
+        VendorRoute::Muse { .. } => LegacyPromptTranscript::Muse,
+        _ => LegacyPromptTranscript::InferFromTarget,
+    };
+    deliver_terminal_prompt(
+        HostVendorAdapterRegistry::global(),
+        &binding,
+        cwd,
+        transcript,
+        mode,
+        text,
+    )
 }
 
-/// The non-tmux fallback: `grok -p` runs the whole turn, so it gets the headless ceiling.
-///
-/// `-r <id>` resumes an existing session; `-s <id>` only creates one and fails on an id that is
-/// already in use. So the turn resumes first, and falls back to `-s` once when grok reports that
-/// the session is not found (its file is not on disk yet).
-fn run_grok_headless(
+/// The caller has admitted the route. Wire selects a live endpoint and enforces the requested
+/// transport limit before running a native fallback.
+fn deliver_terminal_prompt(
+    registry: &HostVendorAdapterRegistry,
+    route: &RouteEnvelope<serde_json::Value>,
+    cwd: Option<&Path>,
+    transcript: LegacyPromptTranscript,
+    mode: TerminalPromptMode,
+    text: &str,
+) -> Result<(), String> {
+    let adapter = registry
+        .terminal_prompt_route(&route.vendor)
+        .ok_or_else(|| format!("{} terminal prompt route is not configured", route.vendor))?;
+    let headless_override = if mode == TerminalPromptMode::Prompt {
+        adapter
+            .headless_override_variable()
+            .and_then(std::env::var_os)
+    } else {
+        None
+    };
+    let plan = adapter.plan_prompt(
+        route,
+        mode,
+        std::env::var_os("FL_WIRE_TMUX_BIN").is_some(),
+        headless_override.as_deref(),
+    )?;
+    if let Some(target) = plan
+        .targets
+        .into_iter()
+        .find(|target| tmux_target_alive(target))
+    {
+        return match plan.submission {
+            TerminalPromptSubmission::TargetDefault => deliver_via_tmux_paste(&target, text),
+            TerminalPromptSubmission::RuledComposer => {
+                let is_muse_route = matches!(transcript, LegacyPromptTranscript::Muse);
+                deliver_via_tmux_paste_with_opts(
+                    &target,
+                    text,
+                    TmuxPasteOptions {
+                        session_id: route.native_id.as_deref().filter(|_| is_muse_route),
+                        is_muse_route,
+                        composer_style: ComposerStyle::Ruled,
+                        ..TmuxPasteOptions::verified(false)
+                    },
+                )
+            }
+        };
+    }
+    let (executable, output) = match plan.fallback {
+        TerminalPromptFallback::Refuse(reason) => return Err(reason.to_owned()),
+        TerminalPromptFallback::Headless { .. } if mode == TerminalPromptMode::LiveOnly => {
+            return Err("the route has no live terminal".to_owned());
+        }
+        TerminalPromptFallback::Headless { executable, output } => (executable, output),
+    };
+    let native_id = route
+        .native_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| format!("{} route has no native session id", adapter.vendor_id()))?;
+    let dialect = adapter.headless_dialect().ok_or_else(|| {
+        format!(
+            "{} headless wire dialect is not configured",
+            adapter.vendor_id()
+        )
+    })?;
+    run_terminal_headless(
+        adapter.vendor_id(),
+        dialect,
+        &executable,
+        native_id,
+        cwd,
+        text,
+        output,
+    )
+}
+
+/// Wire enforces the launch ceiling and child environment. Captured stderr can permit one retry.
+fn run_terminal_headless(
+    vendor: &str,
+    dialect: &dyn HeadlessWireDialect,
     bin: &Path,
     session_id: &str,
-    cwd: Option<&PathBuf>,
+    cwd: Option<&Path>,
     text: &str,
+    output: TerminalPromptHeadlessOutput,
 ) -> Result<(), String> {
-    let resumed = run_grok_turn(bin, "-r", session_id, cwd, text)?;
+    let vendor_kind = AdapterKind::from_wire(vendor);
+    let mut resume = terminal_turn_command(bin, cwd)?;
+    resume.args(dialect.resume_argv(session_id, text));
+    let extra = dialect.extra_environment();
+    let spawn_error = |e| format!("failed to spawn {}: {e}", bin.display());
+
+    if let TerminalPromptHeadlessOutput::StatusOnly { diagnostic_label } = output {
+        resume
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let status = run_vendor_cli(&mut resume, vendor_kind, &extra, CliKind::Headless)
+            .map_err(spawn_error)?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{diagnostic_label} exited with {status}"))
+        };
+    }
+
+    let resumed = run_vendor_cli_captured(&mut resume, vendor_kind, &extra, &[], CliKind::Headless)
+        .map_err(spawn_error)?;
     if resumed.status.success() {
         return Ok(());
     }
-    if !grok_session_missing(&resumed) {
-        return Err(failure_with_output("grok", &resumed));
-    }
-    let created = run_grok_turn(bin, "-s", session_id, cwd, text)?;
-    if created.status.success() {
+    // Only stderr is native evidence. Stdout holds model output from a turn that may have run.
+    let Some(retry_argv) = dialect.retry_argv(session_id, text, &resumed.stderr) else {
+        return Err(failure_with_output(vendor, &resumed));
+    };
+    let mut retry = terminal_turn_command(bin, cwd)?;
+    retry.args(retry_argv);
+    let retried = run_vendor_cli_captured(&mut retry, vendor_kind, &extra, &[], CliKind::Headless)
+        .map_err(spawn_error)?;
+    if retried.status.success() {
         return Ok(());
     }
-    Err(failure_with_output("grok", &created))
+    Err(failure_with_output(vendor, &retried))
 }
 
-/// One `grok -p` turn with `session_flag` (`-r` or `-s`) naming the session.
-fn run_grok_turn(
-    bin: &Path,
-    session_flag: &str,
-    session_id: &str,
-    cwd: Option<&PathBuf>,
-    text: &str,
-) -> Result<CapturedRun, String> {
+fn terminal_turn_command(bin: &Path, cwd: Option<&Path>) -> Result<Command, String> {
     #[cfg(feature = "wire-test-isolation")]
     crate::test_isolation::ensure_executable(bin).map_err(|err| err.to_string())?;
     let mut cmd = Command::new(bin);
-    cmd.args([
-        "--no-auto-update",
-        "--no-alt-screen",
-        "--always-approve",
-        session_flag,
-        session_id,
-        "-p",
-        text,
-    ]);
     if let Some(dir) = cwd
         && dir.exists()
     {
         cmd.current_dir(dir);
     }
-    run_vendor_cli_captured(&mut cmd, AdapterKind::Grok, &[], CliKind::Headless)
-        .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))
-}
-
-/// Whether a failed `grok -r` run says the session does not exist. Only stderr counts: in
-/// headless `-p` mode stdout is the model's own output, so a turn that ran and then failed
-/// (a tool printing "file not found") must not start a second turn. grok 1.0.70 prints
-/// `Session "<id>" not found locally` and `Failed to restore session from remote` to stderr.
-fn grok_session_missing(run: &CapturedRun) -> bool {
-    let said = run.stderr.to_ascii_lowercase();
-    (said.contains("session") && said.contains("not found"))
-        || said.contains("failed to restore session")
+    Ok(cmd)
 }
 
 fn resolve_agy_host_fallback_target(
@@ -1588,112 +1558,62 @@ fn deliver_to_agy_route(
     title: &str,
     body: &str,
 ) -> Result<(), String> {
-    let env_exe = std::env::var_os("ANTIGRAVITY_AGENTAPI_EXE").map(PathBuf::from);
+    let env_exe = std::env::var_os(AGENTAPI_EXE_ENV).map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let exe = resolve_agy_exe(agentapi_exe.as_deref(), env_exe.as_deref(), home.as_deref());
     // Mock binaries (`FL_WIRE_AGY_BIN`) may target a port with no listener.
     // Otherwise a dead route port must not clobber a live language server.
     let trust_unverified = std::env::var_os("FL_WIRE_AGY_BIN").is_some();
-    let accept = |addr: &str| {
-        !addr.is_empty() && (trust_unverified || crate::identity::agy_ls_address_listening(addr))
-    };
-    let route_addr = ls_address
-        .as_deref()
-        .filter(|addr| accept(addr))
-        .map(str::to_string);
-    let env_addr = std::env::var("ANTIGRAVITY_LS_ADDRESS")
-        .ok()
-        .filter(|addr| accept(addr));
-    let env_csrf = std::env::var("ANTIGRAVITY_CSRF_TOKEN")
-        .ok()
-        .filter(|token| !token.trim().is_empty());
-    let (addr, csrf) = if let Some(r_addr) = route_addr {
-        let r_csrf = csrf_token
-            .clone()
-            .filter(|token| !token.trim().is_empty())
-            .or_else(|| {
-                let same_port = match (
-                    crate::identity::agy_ls_port(&r_addr),
-                    env_addr.as_deref().and_then(crate::identity::agy_ls_port),
-                ) {
-                    (Some(rp), Some(ep)) => rp == ep,
-                    (None, None) => env_addr.as_deref() == Some(r_addr.as_str()),
-                    _ => false,
-                };
-                same_port.then(|| env_csrf.clone()).flatten()
-            })
-            .unwrap_or_default();
-        (r_addr, r_csrf)
-    } else if let Some(e_addr) = env_addr {
-        (e_addr, env_csrf.unwrap_or_default())
-    } else {
-        let r_csrf = csrf_token
-            .clone()
-            .filter(|token| !token.trim().is_empty())
-            .or(env_csrf)
-            .unwrap_or_default();
-        (String::new(), r_csrf)
-    };
+    let env_address = std::env::var(LS_ADDRESS_ENV).ok();
+    let env_token = std::env::var(CSRF_TOKEN_ENV).ok();
+    let plan = AgentApiSendPlan::new(
+        exe,
+        conversation_id,
+        title,
+        body,
+        AgentApiEndpoint {
+            address: ls_address.as_deref(),
+            csrf_token: csrf_token.as_deref(),
+        },
+        AgentApiEndpoint {
+            address: env_address.as_deref(),
+            csrf_token: env_token.as_deref(),
+        },
+        |address| trust_unverified || crate::identity::agy_ls_address_listening(address),
+    );
 
     #[cfg(feature = "wire-test-isolation")]
-    crate::test_isolation::ensure_executable(&exe).map_err(|err| err.to_string())?;
-    let mut cmd = Command::new(&exe);
-    // `agy agentapi send-message [--title=<title>] <recipient_id> <content>`: a bare title
-    // would be read as the recipient.
-    let clean_title = title.strip_prefix("--title=").unwrap_or(title);
-    cmd.args(["agentapi", "send-message"])
-        .arg(format!("--title={clean_title}"))
-        .args([conversation_id, body])
-        .env_remove("ANTIGRAVITY_PROJECT_ID")
-        .env_remove("ANTIGRAVITY_TRAJECTORY_ID")
-        .env_remove("ANTIGRAVITY_SOURCE_METADATA");
-    let mut extra = vec![
-        (
-            OsString::from("ANTIGRAVITY_CONVERSATION_ID"),
-            OsString::from(conversation_id),
-        ),
-        (
-            OsString::from("ANTIGRAVITY_AGENTAPI_EXE"),
-            exe.clone().into_os_string(),
-        ),
-    ];
-    if !addr.is_empty() {
-        extra.push((
-            OsString::from("ANTIGRAVITY_LS_ADDRESS"),
-            OsString::from(&addr),
-        ));
-    }
-    if !csrf.is_empty() {
-        extra.push((
-            OsString::from("ANTIGRAVITY_CSRF_TOKEN"),
-            OsString::from(&csrf),
-        ));
-    }
-    let run =
-        match run_vendor_cli_captured(&mut cmd, AdapterKind::Antigravity, &extra, CliKind::Enqueue)
-        {
-            Ok(run) => run,
-            Err(e) => {
-                if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
-                    && let Some(host_target) =
-                        resolve_agy_host_fallback_target(persona, conversation_id)
-                {
-                    return deliver_via_tmux_paste_opts(
-                        &host_target,
-                        &sanitize_for_paste(body),
-                        true,
-                    );
-                }
-                return Err(format!("failed to spawn {}: {e}", exe.display()));
+    crate::test_isolation::ensure_executable(&plan.executable).map_err(|err| err.to_string())?;
+    let mut cmd = Command::new(&plan.executable);
+    cmd.args(&plan.args);
+    let run = match run_vendor_cli_captured(
+        &mut cmd,
+        Some(AdapterKind::Antigravity),
+        &plan.env_overrides,
+        &plan.env_removals,
+        CliKind::Enqueue,
+    ) {
+        Ok(run) => run,
+        Err(e) => {
+            if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
+                && let Some(host_target) =
+                    resolve_agy_host_fallback_target(persona, conversation_id)
+            {
+                return deliver_via_tmux_paste_opts(&host_target, &sanitize_for_paste(body), true);
             }
-        };
+            return Err(format!(
+                "failed to spawn {}: {e}",
+                plan.executable.display()
+            ));
+        }
+    };
     if !run.status.success() {
         if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
             && let Some(host_target) = resolve_agy_host_fallback_target(persona, conversation_id)
         {
             return deliver_via_tmux_paste_opts(&host_target, &sanitize_for_paste(body), true);
         }
-        return Err(failure_with_output("agy send-message", &run));
+        return Err(failure_with_output(SEND_MESSAGE_LABEL, &run));
     }
     Ok(())
 }
@@ -1742,7 +1662,13 @@ fn reset_agy_cascade_in_place(
         let port = crate::identity::agy_ls_port(addr)
             .ok_or_else(|| format!("antigravity reset could not parse a port from {addr}"))?;
         validate_agy_conversation_id(conversation_id)?;
-        post_revert_to_cascade_step(port, csrf, conversation_id)?;
+        agy_control::revert_to_start(
+            port,
+            csrf,
+            conversation_id,
+            parse_default_plan_model,
+            check_agy_rpc_target,
+        )?;
         truncate_agy_transcripts(conversation_id)?;
         return Ok(true);
     }
@@ -1822,131 +1748,10 @@ fn validate_agy_conversation_id(conversation_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-const DEFAULT_AGY_PLAN_MODEL: &str = "MODEL_PLACEHOLDER_M418";
-const MAX_AGY_RPC_BODY_BYTES: usize = 256 * 1024;
-
-fn revert_to_cascade_step_body(conversation_id: &str, plan_model: &str) -> String {
-    serde_json::json!({
-        "cascadeId": conversation_id,
-        "stepIndex": 0,
-        "conversationOnly": true,
-        "overrideConfig": {
-            "plannerConfig": {
-                "planModel": plan_model,
-                "requestedModel": {
-                    "model": plan_model,
-                },
-            },
-        },
-    })
-    .to_string()
-}
-
-/// Longest accepted response status, header or chunk-size line.
-const MAX_AGY_HEADER_LINE_BYTES: u64 = 8 * 1024;
-/// Longest accepted response header section, status line included.
-const MAX_AGY_HEADER_SECTION_BYTES: usize = 64 * 1024;
-
-/// A [`TcpStream`] reader that fails with `TimedOut` once `deadline` has passed and never
-/// waits on one read for longer than the time left. `timeout` caps a single read.
-struct DeadlineReader {
-    inner: TcpStream,
-    deadline: Instant,
-    timeout: Duration,
-    expired: std::cell::Cell<bool>,
-}
-
-impl Read for DeadlineReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            self.expired.set(true);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "antigravity response deadline exceeded",
-            ));
-        }
-        self.inner.set_read_timeout(Some(self.timeout.min(left)))?;
-        let result = self.inner.read(buf);
-        if result.is_err() && Instant::now() >= self.deadline {
-            self.expired.set(true);
-        }
-        result
-    }
-}
-
-/// Read one line of at most [`MAX_AGY_HEADER_LINE_BYTES`] into `line`. A longer line is an error.
-fn read_bounded_agy_line<R: BufRead>(reader: &mut R, line: &mut String) -> std::io::Result<usize> {
-    let read = (&mut *reader)
-        .take(MAX_AGY_HEADER_LINE_BYTES)
-        .read_line(line)?;
-    if read as u64 >= MAX_AGY_HEADER_LINE_BYTES && !line.ends_with('\n') {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "antigravity response line is too long",
-        ));
-    }
-    Ok(read)
-}
-
-fn read_agy_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        match read_bounded_agy_line(reader, &mut size_line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let hex = size_line.trim().split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
-            break;
-        };
-        if chunk_len == 0 {
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
-            break;
-        }
-        let remaining = max_bytes.saturating_sub(out.len());
-        let to_read = chunk_len.min(remaining);
-        if to_read == 0 {
-            break;
-        }
-        let start = out.len();
-        out.resize(start + to_read, 0);
-        if reader.read_exact(&mut out[start..]).is_err() {
-            out.truncate(start);
-            break;
-        }
-        if chunk_len > to_read {
-            break;
-        }
-        let mut crlf = [0u8; 2];
-        if reader.read_exact(&mut crlf).is_err() {
-            break;
-        }
-    }
-    out
-}
-
-fn post_agy_connect_rpc(
-    port: u16,
-    csrf: &str,
-    procedure: &str,
-    body: &str,
-    timeout: Duration,
-) -> Result<(u16, String, String), String> {
-    post_agy_connect_rpc_limited(port, csrf, procedure, body, timeout, MAX_AGY_RPC_BODY_BYTES)
-}
-
-/// How many times `timeout` the whole call may take. `timeout` itself bounds one connect,
-/// read or write, so a peer that sends a byte per read would otherwise hold the caller.
-const AGY_RPC_DEADLINE_FACTOR: u32 = 4;
-
 /// POST a JSON body to the Antigravity language server on `127.0.0.1:port` and return
-/// `(status code, status line, body)`. `timeout` bounds the connect and each read or write,
-/// and the whole call must finish within [`AGY_RPC_DEADLINE_FACTOR`] times `timeout`. A
-/// status or header line over 8 KiB, or a header section over 64 KiB, is an error.
-/// The response body is cut off at `max_body_bytes`.
+/// `(status code, status line, body)`. `timeout` bounds the connect and each read or write.
+/// Response reads use an overall deadline four times `timeout`. A status or header line over
+/// 8 KiB, or a header section over 64 KiB, is an error. The body is cut off at `max_body_bytes`.
 pub fn post_agy_connect_rpc_limited(
     port: u16,
     csrf: &str,
@@ -1955,18 +1760,28 @@ pub fn post_agy_connect_rpc_limited(
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<(u16, String, String), String> {
-    post_agy_connect_rpc_with_deadline(
+    agy_connect::post_loopback(
         port,
         csrf,
         procedure,
         body,
-        timeout,
-        max_body_bytes,
-        timeout.saturating_mul(AGY_RPC_DEADLINE_FACTOR),
+        agy_connect::Limits::new(timeout, max_body_bytes),
+        check_agy_rpc_target,
     )
 }
 
-/// [`post_agy_connect_rpc_limited`] with an explicit overall time limit `overall`.
+// Preserve Wire's fixture isolation at the pre-connect boundary.
+#[cfg(feature = "wire-test-isolation")]
+fn check_agy_rpc_target(target: &SocketAddr) -> std::io::Result<()> {
+    crate::test_isolation::ensure_tcp(target)
+}
+
+#[cfg(not(feature = "wire-test-isolation"))]
+fn check_agy_rpc_target(_: &SocketAddr) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
 fn post_agy_connect_rpc_with_deadline(
     port: u16,
     csrf: &str,
@@ -1976,188 +1791,27 @@ fn post_agy_connect_rpc_with_deadline(
     max_body_bytes: usize,
     overall: Duration,
 ) -> Result<(u16, String, String), String> {
-    let deadline = Instant::now() + overall;
-    let host = format!("127.0.0.1:{port}");
-    // `procedure` and `csrf` are written into the request line and a header: a CR, LF or space
-    // would end that field and let the caller add headers or a second request.
-    for (what, value) in [("procedure", procedure), ("csrf token", csrf)] {
-        if value.bytes().any(|b| b.is_ascii_control() || b == b' ') {
-            return Err(format!(
-                "antigravity revert {what} is not a single header-safe token"
-            ));
-        }
-    }
-    let request = format!(
-        "POST {procedure} HTTP/1.1\r\n\
-         Host: {host}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\
-         x-codeium-csrf-token: {csrf}\r\n\
-         \r\n\
-         {body}",
-        body.len()
-    );
-    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    #[cfg(feature = "wire-test-isolation")]
-    crate::test_isolation::ensure_tcp(&target).map_err(|e| e.to_string())?;
-    let mut stream = TcpStream::connect_timeout(&target, timeout)
-        .map_err(|err| format!("antigravity revert connect to {host} failed: {err}"))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|err| format!("antigravity revert read timeout failed: {err}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|err| format!("antigravity revert write timeout failed: {err}"))?;
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|err| format!("antigravity revert write to {host} failed: {err}"))?;
-    let mut reader = std::io::BufReader::new(DeadlineReader {
-        inner: stream,
-        deadline,
-        timeout,
-        expired: std::cell::Cell::new(false),
-    });
-    let mut status = String::new();
-    read_bounded_agy_line(&mut reader, &mut status)
-        .map_err(|err| format!("antigravity revert read from {host} failed: {err}"))?;
-    // A server that closes without answering is not an HTTP "status 0".
-    if status
-        .split_whitespace()
-        .nth(1)
-        .and_then(|raw| raw.parse::<u16>().ok())
-        .is_none()
-    {
-        return Err(format!(
-            "antigravity revert read from {host} returned no valid HTTP status line"
-        ));
-    }
-    let mut header_bytes = status.len();
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    loop {
-        let mut line = String::new();
-        match read_bounded_agy_line(&mut reader, &mut line) {
-            Ok(0) => break,
-            Ok(read) => {
-                header_bytes += read;
-                if header_bytes > MAX_AGY_HEADER_SECTION_BYTES {
-                    return Err(format!(
-                        "antigravity revert response headers from {host} are too long"
-                    ));
-                }
-                if line == "\r\n" || line == "\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    let name = name.trim();
-                    let value = value.trim();
-                    if name.eq_ignore_ascii_case("content-length") {
-                        content_length = value.parse::<usize>().ok();
-                    } else if name.eq_ignore_ascii_case("transfer-encoding")
-                        && value.to_ascii_lowercase().contains("chunked")
-                    {
-                        is_chunked = true;
-                    }
-                }
-            }
-            Err(err) if reader.get_ref().expired.get() => {
-                return Err(format!("antigravity revert read from {host} failed: {err}"));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                return Err(format!("antigravity revert read from {host} failed: {err}"));
-            }
-            Err(_) => break,
-        }
-    }
-    let resp_bytes = if is_chunked {
-        read_agy_chunked_body(&mut reader, max_body_bytes)
-    } else {
-        let max_body = content_length.unwrap_or(max_body_bytes).min(max_body_bytes);
-        let mut buf = Vec::new();
-        if max_body > 0 {
-            let _ = (&mut reader).take(max_body as u64).read_to_end(&mut buf);
-        }
-        buf
-    };
-    if reader.get_ref().expired.get() {
-        return Err(format!(
-            "antigravity revert read from {host} exceeded its {overall:?} deadline"
-        ));
-    }
-    let resp_body = String::from_utf8_lossy(&resp_bytes).into_owned();
-    let code = status
-        .split_whitespace()
-        .nth(1)
-        .and_then(|raw| raw.parse::<u16>().ok())
-        .unwrap_or(0);
-    Ok((code, status.trim().to_string(), resp_body))
-}
-
-fn fetch_agy_default_plan_model(port: u16, csrf: &str) -> Option<String> {
-    let (code, _, body) = post_agy_connect_rpc(
+    agy_connect::post_loopback(
         port,
         csrf,
-        "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData",
-        "{}",
-        Duration::from_secs(2),
+        procedure,
+        body,
+        agy_connect::Limits {
+            timeout,
+            overall_timeout: overall,
+            max_body_bytes,
+        },
+        check_agy_rpc_target,
     )
-    .ok()?;
-    if code != 200 {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
-    val.get("defaultOverrideModelConfig")?
-        .get("modelOrAlias")?
-        .get("model")?
-        .as_str()
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .map(str::to_string)
-}
-
-fn post_revert_to_cascade_step(port: u16, csrf: &str, conversation_id: &str) -> Result<(), String> {
-    let procedure = "/exa.language_server_pb.LanguageServerService/RevertToCascadeStep";
-    let body = revert_to_cascade_step_body(conversation_id, DEFAULT_AGY_PLAN_MODEL);
-    let (mut code, mut status_line, mut resp_body) =
-        post_agy_connect_rpc(port, csrf, procedure, &body, Duration::from_secs(5))?;
-    if code == 200 {
-        return Ok(());
-    }
-    if resp_body.to_ascii_lowercase().contains("model")
-        && let Some(model) =
-            fetch_agy_default_plan_model(port, csrf).filter(|m| m != DEFAULT_AGY_PLAN_MODEL)
-    {
-        let retry_body = revert_to_cascade_step_body(conversation_id, &model);
-        (code, status_line, resp_body) =
-            post_agy_connect_rpc(port, csrf, procedure, &retry_body, Duration::from_secs(5))?;
-        if code == 200 {
-            return Ok(());
-        }
-    }
-    let detail: String = resp_body.trim().chars().take(512).collect();
-    if detail.is_empty() {
-        Err(format!("antigravity revert returned {status_line}"))
-    } else {
-        Err(format!(
-            "antigravity revert returned {status_line}: {detail}"
-        ))
-    }
 }
 
 fn truncate_agy_transcripts(conversation_id: &str) -> Result<(), String> {
     let Some(home) = std::env::var_os("HOME") else {
         return Ok(());
     };
-    let logs = PathBuf::from(home)
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("brain")
-        .join(conversation_id)
-        .join(".system_generated")
-        .join("logs");
-    for name in ["transcript.jsonl", "transcript_full.jsonl"] {
-        let path = logs.join(name);
+    let compact = compact_transcript_path(Path::new(&home), conversation_id);
+    let full = full_transcript_path(&compact);
+    for path in [compact, full] {
         if path.is_file() {
             truncate_agy_transcript_file(&path)?;
         }
@@ -2168,21 +1822,8 @@ fn truncate_agy_transcripts(conversation_id: &str) -> Result<(), String> {
 fn truncate_agy_transcript_file(path: &Path) -> Result<(), String> {
     let raw = fs::read_to_string(path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let keep = match raw.lines().next() {
-        Some(line) => {
-            let step_zero = serde_json::from_str::<serde_json::Value>(line.trim())
-                .ok()
-                .and_then(|val| val.get("step_index").and_then(|step| step.as_u64()))
-                == Some(0);
-            if step_zero {
-                format!("{line}\n")
-            } else {
-                String::new()
-            }
-        }
-        None => String::new(),
-    };
-    fs::write(path, keep).map_err(|err| format!("failed to truncate {}: {err}", path.display()))
+    fs::write(path, reset_transcript_content(&raw))
+        .map_err(|err| format!("failed to truncate {}: {err}", path.display()))
 }
 
 /// Reset a supported live vendor session, then deliver the hydration prompt for Reforge.
@@ -2335,9 +1976,6 @@ pub const INTERRUPT_METHOD_AGY: &str = "agy-cancel-cascade";
 /// input, and a second one quits Claude Code and Codex, so a stray interrupt could kill the
 /// session. One key per interrupt also avoids the double-`Escape` rewind menu in Claude Code.
 const INTERRUPT_TMUX_KEY: &str = "Escape";
-
-const AGY_CANCEL_PROCEDURE: &str =
-    "/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation";
 
 /// How [`run_interrupt`] will interrupt one route. Building the plan touches nothing
 /// outside this process, so a caller can plan and then decide whether to run it.
@@ -2509,25 +2147,7 @@ pub fn run_interrupt(plan: &InterruptPlan) -> Result<(), String> {
             let port = crate::identity::agy_ls_port(&addr).ok_or_else(|| {
                 format!("antigravity interrupt could not parse a port from {addr}")
             })?;
-            let body = serde_json::json!({ "cascadeId": conversation_id }).to_string();
-            let (code, status_line, resp_body) = post_agy_connect_rpc(
-                port,
-                &csrf,
-                AGY_CANCEL_PROCEDURE,
-                &body,
-                Duration::from_secs(5),
-            )?;
-            if code == 200 {
-                return Ok(());
-            }
-            let detail: String = resp_body.trim().chars().take(512).collect();
-            if detail.is_empty() {
-                Err(format!("antigravity interrupt returned {status_line}"))
-            } else {
-                Err(format!(
-                    "antigravity interrupt returned {status_line}: {detail}"
-                ))
-            }
+            agy_control::cancel_invocation(port, &csrf, conversation_id, check_agy_rpc_target)
         }
     }
 }
@@ -4125,31 +3745,6 @@ fn deliver_via_tmux_paste_with_style(
     deliver_via_tmux_paste_with_opts(target, text, opts)
 }
 
-fn deliver_via_tmux_paste_with_session(
-    target: &str,
-    text: &str,
-    bracketed: bool,
-    session_id: Option<&str>,
-    is_muse_route: bool,
-) -> Result<(), String> {
-    deliver_via_tmux_paste_with_opts(
-        target,
-        text,
-        TmuxPasteOptions {
-            bracketed,
-            verify_submission: true,
-            session_id,
-            is_muse_route,
-            is_claude_route: false,
-            composer_style: if is_muse_route {
-                ComposerStyle::Ruled
-            } else {
-                ComposerStyle::for_host_session(target)
-            },
-        },
-    )
-}
-
 fn deliver_via_tmux_paste_with_opts(
     target: &str,
     text: &str,
@@ -5481,12 +5076,6 @@ fn composer_shows_target_placeholder_with_raw(
     matches_target && is_placeholder
 }
 
-fn strip_dialog_box_prefix(line: &str) -> &str {
-    let t = line.trim_start();
-    let t = t.strip_prefix('│').map_or(t, str::trim_start);
-    t.strip_prefix('┃').map_or(t, str::trim_start)
-}
-
 fn starts_with_numbered_choice(line: &str, prefix: &str) -> bool {
     let trimmed = strip_dialog_box_prefix(line);
     let after_selector = trimmed
@@ -5807,58 +5396,16 @@ fn composer_proven_earlier_wire_delivery(screen: &str, route_keys: &[String]) ->
 }
 
 fn is_known_static_ghost_placeholder(ghost_text: &str) -> bool {
-    matches!(
-        ghost_text,
-        "Ask Codex to do anything" | "Type a message..." | "Type your message"
-    ) || ghost_text.starts_with("Try \"")
+    codex_screen::is_ghost_placeholder(ghost_text)
+        || matches!(ghost_text, "Type a message..." | "Type your message")
+        || ghost_text.starts_with("Try \"")
         || ghost_text.starts_with("Press ")
         || ghost_text.starts_with("? for shortcuts")
 }
 
 fn is_known_static_ghost_placeholder_for_route(ghost_text: &str, is_muse_route: bool) -> bool {
     is_known_static_ghost_placeholder(ghost_text)
-        || (is_muse_route && is_muse_placeholder_hint(ghost_text))
-}
-
-/// Muse rotates grey hint texts in an empty composer (for example
-/// `/resume reopens a past session (--last for the latest)`). The rendered capture does not
-/// always carry ghost styling for them, so recognise the maintained hint list and the
-/// leading-slash hint pattern: a `/command` followed by a descriptive sentence. This is only
-/// consulted inside the ghost gate in `composer_has_unsubmitted_content`, where the cursor
-/// sits immediately after the prompt prefix — real typed input has the cursor past the text.
-// Complete composer placeholder hint set extracted from the installed Muse build
-// Muse Code 1.4.18 (1.4.18-R8587.1), binary `~/.local/bin/muse-bin-1.4.18-R8587.1`
-// (strings table adjacent to `/resume reopens a past session (--last for the latest)`).
-const MUSE_HINTS: &[&str] = &[
-    "Type @ to search and insert workspace file paths",
-    "Start a message with ! to run a shell command yourself",
-    "Paste an image with Ctrl+V \u{2014} file paths and URLs work too",
-    "Press Alt+V to dictate instead of typing",
-    "Tab queues or steers while a run is active",
-    "Press ? on an empty composer to see keyboard shortcuts",
-    "Press Ctrl+O to expand collapsed tool output",
-    "/side asks a quick question without touching this thread",
-    "/fork branches the conversation from the latest point",
-    "/goal pins a session objective with a progress bar",
-    "/resume reopens a past session (--last for the latest)",
-    "Ask to 'use a workflow' to fan out parallel agents on big tasks",
-    "Say 'use a workflow' to fan out agents on big tasks",
-    "Ask to monitor a running build or log and get pinged on changes",
-    "/agent opens the subagent command center",
-    "/tasks shows workflows, subagents and terminals in one place",
-    "/loop 10m <prompt> schedules a recurring prompt",
-    "Ctrl+B sends the selected task to the background queue",
-    "/skills browses ready-made skills for repeatable procedures",
-    "/plugins marketplace installs new commands and skills",
-    "/effort adjusts reasoning depth vs speed",
-    "/usage shows this session's token usage",
-    "/export saves the conversation to a text file",
-];
-
-fn is_muse_placeholder_hint(ghost_text: &str) -> bool {
-    // Exact list only, Muse routes only (see `is_known_static_ghost_placeholder_for_route`):
-    // a typed `/review the open PR please` is real input, not a hint.
-    MUSE_HINTS.contains(&ghost_text)
+        || (is_muse_route && ferrohost_muse_terminal::is_muse_placeholder_hint(ghost_text))
 }
 
 /// Prompt-start candidate on a Muse route that is not a known ghost/hint, if any.
@@ -5941,10 +5488,11 @@ fn codex_unlocatable_log_line(screen: &str) -> Option<String> {
     }
     let cleaned = normalize_terminal_screen(screen);
     let lines: Vec<&str> = cleaned.lines().collect();
-    let footer_lines_seen = lines.iter().filter(|l| is_codex_footer_line(l)).count();
-    let has_prompt = lines
+    let footer_lines_seen = lines
         .iter()
-        .any(|l| l.trim_start().starts_with("› ") || l.trim_start() == "›");
+        .filter(|line| codex_screen::is_footer_row(line))
+        .count();
+    let has_prompt = lines.iter().any(|line| codex_screen::is_prompt_row(line));
     let part = if has_prompt {
         "footer not recognised"
     } else {
@@ -6124,9 +5672,6 @@ fn composer_region_located(screen: &str) -> bool {
     composer_region_lines(&lines).is_some()
 }
 
-/// Ghost placeholder Codex prints in an empty composer (capture, 2026-11-13).
-const CODEX_GHOST_PLACEHOLDER: &str = "Ask Codex to do anything";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodexComposerState {
     Empty,
@@ -6134,56 +5679,17 @@ enum CodexComposerState {
     Unlocatable,
 }
 
-/// Footer lines in real Codex captures are two-space indented and carry a ` · `
-/// separator (model line and shortcuts line).
-fn is_codex_footer_line(line: &str) -> bool {
-    line.starts_with("  ") && line.contains('·')
-}
-
-/// Locate a ruleless Codex composer (#520): the last `› ` prompt line above the
-/// footer. Everything between the prompt line and the footer (continuation lines,
-/// slash-menu lines) is composer content; only the ghost placeholder is empty.
-/// No prompt line, or an unrecognisable footer, is `Unlocatable` (fail closed).
 fn codex_composer_state(screen: &str) -> CodexComposerState {
     let cleaned = normalize_terminal_screen(screen);
     let lines: Vec<&str> = cleaned.lines().collect();
-    let Some(composer) = codex_composer_lines(&lines) else {
+    let Some(composer) = codex_screen::composer_range(&lines) else {
         return CodexComposerState::Unlocatable;
     };
-    let first = strip_composer_prompt_prefix(composer[0]).trim();
-    if (first.is_empty() || first == CODEX_GHOST_PLACEHOLDER)
-        && composer[1..].iter().all(|line| line.trim().is_empty())
-    {
+    if codex_screen::composer_is_empty(&lines[composer]) {
         CodexComposerState::Empty
     } else {
         CodexComposerState::Occupied
     }
-}
-
-fn codex_composer_lines<'a>(lines: &'a [&'a str]) -> Option<&'a [&'a str]> {
-    Some(&lines[codex_composer_range(lines)?])
-}
-
-fn codex_composer_range(lines: &[&str]) -> Option<std::ops::Range<usize>> {
-    let prompt = lines
-        .iter()
-        .rposition(|line| line.trim_start().starts_with("› ") || line.trim_start() == "›")?;
-    let last = lines.iter().rposition(|line| !line.trim().is_empty())?;
-    if last <= prompt {
-        return None;
-    }
-    let mut footer_start = last;
-    while footer_start > 0 && !lines[footer_start - 1].trim().is_empty() {
-        footer_start -= 1;
-    }
-    if footer_start <= prompt
-        || !lines[footer_start..=last]
-            .iter()
-            .all(|line| is_codex_footer_line(line))
-    {
-        return None;
-    }
-    Some(prompt..footer_start)
 }
 
 fn composer_located_for_style(screen: &str, style: ComposerStyle) -> bool {
@@ -6609,81 +6115,6 @@ fn header_line_carries_wire_id(line: &str, wire_id: &str) -> bool {
     !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
 }
 
-fn muse_accepted_user_intent_texts(line: &str) -> Vec<String> {
-    let trimmed = line.trim();
-    if !trimmed.contains("runtime.user_intent.accepted") {
-        return Vec::new();
-    }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return Vec::new();
-    };
-    if val.get("payload_type").and_then(serde_json::Value::as_str)
-        != Some("runtime.user_intent.accepted")
-    {
-        return Vec::new();
-    }
-    let Some(payload) = val.get("payload") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    if let Some(text) = payload.get("text").and_then(serde_json::Value::as_str)
-        && !text.is_empty()
-    {
-        out.push(text.to_string());
-    }
-    if let Some(msgs) = payload
-        .get("model_messages")
-        .and_then(serde_json::Value::as_array)
-    {
-        let mut msg_parts = Vec::new();
-        for msg in msgs {
-            let role_ok = msg
-                .get("role")
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(|r| r == "user");
-            if !role_ok {
-                continue;
-            }
-            match msg.get("content") {
-                Some(serde_json::Value::String(s)) if !s.is_empty() => {
-                    msg_parts.push(s.to_string());
-                }
-                Some(serde_json::Value::Array(blocks)) => {
-                    let mut block_parts = Vec::new();
-                    for block in blocks {
-                        let kind_ok = block
-                            .get("kind")
-                            .and_then(serde_json::Value::as_str)
-                            .is_none_or(|k| k == "text");
-                        let type_ok = block
-                            .get("type")
-                            .and_then(serde_json::Value::as_str)
-                            .is_none_or(|t| t == "text");
-                        if kind_ok
-                            && type_ok
-                            && let Some(t) = block.get("text").and_then(serde_json::Value::as_str)
-                            && !t.is_empty()
-                        {
-                            block_parts.push(t);
-                        }
-                    }
-                    if !block_parts.is_empty() {
-                        msg_parts.push(block_parts.join("\n"));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !msg_parts.is_empty() {
-            let joined = msg_parts.join("\n");
-            if !out.contains(&joined) {
-                out.push(joined);
-            }
-        }
-    }
-    out
-}
-
 fn muse_user_intent_carries_wire_id(intent_text: &str, wire_id: &str) -> bool {
     let trimmed = intent_text.trim_start();
     if !trimmed.starts_with("[fl-wire ") {
@@ -6719,45 +6150,12 @@ fn muse_jsonl_line_confirms_delivery(line: &str, wire_id: Option<&str>, probes: 
 }
 
 fn claude_jsonl_line_is_user_turn_with_wire_id(line: &str, wire_id: &str) -> bool {
-    let trimmed = line.trim();
-    if wire_id.is_empty() || !trimmed.contains("urn:uuid:") || !trimmed.contains("\"user\"") {
+    if wire_id.is_empty() || !line.contains("urn:uuid:") {
         return false;
     }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+    let Some(user_text) = claude_route::user_turn_text(line) else {
         return false;
     };
-    if val.get("type").and_then(|v| v.as_str()) != Some("user") {
-        return false;
-    }
-    if val.get("isMeta").and_then(|v| v.as_bool()) == Some(true) {
-        return false;
-    }
-    if val.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true) {
-        return false;
-    }
-    if val.get("synthetic_reason").is_some() || val.pointer("/message/synthetic_reason").is_some() {
-        return false;
-    }
-    if val.get("toolUseResult").is_some() {
-        return false;
-    }
-    let mut user_text = String::new();
-    match val.pointer("/message/content") {
-        Some(serde_json::Value::String(s)) => user_text.push_str(s),
-        Some(serde_json::Value::Array(blocks)) => {
-            for block in blocks {
-                if block.get("type").and_then(|v| v.as_str()) == Some("text")
-                    && let Some(text) = block.get("text").and_then(|v| v.as_str())
-                {
-                    if !user_text.is_empty() {
-                        user_text.push('\n');
-                    }
-                    user_text.push_str(text);
-                }
-            }
-        }
-        _ => return false,
-    }
     let trimmed_user = user_text.trim_start();
     let Some(first_line) = trimmed_user.lines().next() else {
         return false;
@@ -7129,21 +6527,14 @@ fn read_claude_key(
 /// pane that is not alive/found. The interrupt of a session the hub does not host uses it as the
 /// pane to send `Escape` to.
 pub fn claude_route_live_pane(route: &VendorRoute) -> Option<String> {
-    let VendorRoute::Claude {
-        pid,
-        socket_path,
-        key_path,
-        ..
-    } = route
-    else {
-        return None;
-    };
-    if *pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
+    let binding = route.claude_binding()?;
+    let pid = binding.raw_pid();
+    if pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
         return None;
     }
-    let record = read_claude_session_record(*pid, key_path.as_deref());
-    claude_live_pane(*pid, record.as_ref(), || {
-        read_claude_key(*pid, socket_path, key_path.as_deref())
+    let record = read_claude_session_record(pid, binding.key_path());
+    claude_live_pane(pid, record.as_ref(), || {
+        read_claude_key(pid, binding.socket_path(), binding.key_path())
             .ok()
             .map(|(_, v)| v)
     })
@@ -7491,23 +6882,34 @@ pub enum HostedScreenBlocker {
 /// Classifies a rendered screen for a canonical vendor name without sending any input.
 /// A missing result means no blocker was recognized, including for unsupported vendors.
 pub fn classify_hosted_screen_blocker(vendor: &str, contents: &str) -> Option<HostedScreenBlocker> {
-    if !supports_hosted_screen_blockers(vendor) {
-        return None;
-    }
-    classify_normalized_screen_blocker(vendor, &normalize_terminal_screen(contents), false)
+    classify_hosted_screen_blocker_with_registry(
+        HostVendorAdapterRegistry::installed(),
+        vendor,
+        contents,
+    )
 }
 
-fn supports_hosted_screen_blockers(vendor: &str) -> bool {
-    matches!(vendor, "codex" | "claude" | "muse" | "grok")
+fn classify_hosted_screen_blocker_with_registry(
+    registry: Option<&HostVendorAdapterRegistry>,
+    vendor: &str,
+    contents: &str,
+) -> Option<HostedScreenBlocker> {
+    let cleaned = normalize_terminal_screen(contents);
+    if cleaned.trim().is_empty() {
+        return None;
+    }
+    let evidence =
+        HostVendorAdapterRegistry::screen_readiness_evidence(registry, vendor, &cleaned)?;
+    classify_normalized_screen_blocker(evidence, &cleaned, false)
 }
 
 fn classify_normalized_screen_blocker(
-    vendor: &str,
+    evidence: ReadinessEvidence,
     cleaned: &str,
     include_ambiguous_markers: bool,
 ) -> Option<HostedScreenBlocker> {
     // Wire must withhold input on ambiguity. A hosted status needs corroborating UI rows.
-    if (vendor == "codex" && codex_screen_is_onboarding(cleaned))
+    if evidence.blocker == Some(ScreenBlockerEvidence::SignIn)
         || (include_ambiguous_markers
             && cleaned
                 .lines()
@@ -7516,9 +6918,9 @@ fn classify_normalized_screen_blocker(
         return Some(HostedScreenBlocker::VendorSignIn);
     }
     if ((include_ambiguous_markers
-        || (vendor == "claude" && claude_screen_is_workspace_trust_dialog(cleaned)))
+        || evidence.blocker == Some(ScreenBlockerEvidence::DialogCandidate))
         && normalized_screen_has_dialog_or_menu_markers(cleaned, None, None, &[]))
-        || (vendor == "muse" && ferrohost_muse_terminal::screen_is_hook_trust_dialog(cleaned))
+        || evidence.blocker == Some(ScreenBlockerEvidence::Dialog)
     {
         return Some(HostedScreenBlocker::BlockingDialog);
     }
@@ -7529,95 +6931,38 @@ fn retained_fence_screen_gate(
     route: &VendorRoute,
     contents: &str,
 ) -> Result<(), FenceRecoveryOutcome> {
+    retained_fence_screen_gate_with_registry(
+        HostVendorAdapterRegistry::installed(),
+        route.canonical_vendor(),
+        contents,
+    )
+}
+
+fn retained_fence_screen_gate_with_registry(
+    registry: Option<&HostVendorAdapterRegistry>,
+    vendor: &str,
+    contents: &str,
+) -> Result<(), FenceRecoveryOutcome> {
     use FenceRecoveryOutcome::{
-        BlankScreen, DialogWaiting, SeatBusy, UnsupportedRoute, VendorSignIn,
+        BlankScreen, DialogWaiting, Inconclusive, SeatBusy, UnsupportedRoute, VendorSignIn,
     };
 
-    let vendor = route.canonical_vendor();
-    if !supports_hosted_screen_blockers(vendor) {
-        return Err(UnsupportedRoute);
-    }
     let cleaned = normalize_terminal_screen(contents);
+    let evidence = HostVendorAdapterRegistry::screen_readiness_evidence(registry, vendor, &cleaned)
+        .ok_or(UnsupportedRoute)?;
     if cleaned.trim().is_empty() {
         return Err(BlankScreen);
     }
-    match classify_normalized_screen_blocker(vendor, &cleaned, true) {
+    match classify_normalized_screen_blocker(evidence, &cleaned, true) {
         Some(HostedScreenBlocker::VendorSignIn) => return Err(VendorSignIn),
         Some(HostedScreenBlocker::BlockingDialog) => return Err(DialogWaiting),
         None => {}
     }
-    let busy = match vendor {
-        "claude" => claude_screen_is_busy_main(contents),
-        "codex" => return retained_fence_codex_gate(&cleaned),
-        "grok" => ferrohost_grok_terminal::screen_is_busy(&cleaned),
-        _ => false,
-    };
-    if busy {
-        return Err(SeatBusy);
+    match evidence.activity {
+        Some(ScreenActivityEvidence::Busy) => Err(SeatBusy),
+        Some(ScreenActivityEvidence::ComposerUnlocated) => Err(Inconclusive),
+        None => Ok(()),
     }
-    Ok(())
-}
-
-fn retained_fence_codex_gate(cleaned: &str) -> Result<(), FenceRecoveryOutcome> {
-    use FenceRecoveryOutcome::{Inconclusive, SeatBusy};
-
-    let lines: Vec<_> = cleaned.lines().collect();
-    let composer = codex_composer_range(&lines);
-    // Scan the whole screen when the composer cannot be located. A located
-    // composer bounds the scan so text in an owner's draft is excluded.
-    let status_rows = &lines[..composer.as_ref().map_or(lines.len(), |range| range.start)];
-    if status_rows.iter().any(|row| {
-        let status = row.trim();
-        status.starts_with("• Working (")
-            || status.starts_with("• Working...")
-            || status.starts_with("• Working…")
-            || (row.starts_with("• ") && row.trim_end().ends_with("esc to interrupt)"))
-    }) {
-        return Err(SeatBusy);
-    }
-    composer.map(|_| ()).ok_or(Inconclusive)
-}
-
-fn codex_screen_is_onboarding(cleaned: &str) -> bool {
-    let lines: Vec<_> = cleaned.lines().collect();
-    // Onboarding replaces the composer. Match the heading and choice as
-    // standalone UI rows, so references in an ordinary reply are not a login screen.
-    codex_composer_range(&lines).is_none()
-        && lines
-            .iter()
-            .rposition(|line| {
-                matches!(
-                    line.trim(),
-                    "Welcome to Codex" | "Welcome to Codex, OpenAI's command-line coding agent"
-                )
-            })
-            .is_some_and(|heading| {
-                lines[heading + 1..].iter().take(12).any(|line| {
-                    line.trim_start().trim_start_matches(['>', '›']).trim()
-                        == "1. Sign in with ChatGPT"
-                })
-            })
-}
-
-fn claude_screen_is_workspace_trust_dialog(cleaned: &str) -> bool {
-    let mut lines = cleaned
-        .lines()
-        .rev()
-        .map(|line| {
-            strip_dialog_box_prefix(line)
-                .trim_end()
-                .trim_end_matches(['│', '┃'])
-                .trim_end()
-        })
-        .filter(|line| !line.is_empty())
-        .take(12);
-    lines.next() == Some("Enter to confirm · Esc to cancel")
-        && lines
-            .by_ref()
-            .take(2)
-            .map(|line| line.trim_start_matches('❯').trim_start())
-            .eq(["Yes, I trust this folder", "No, exit"])
-        && lines.any(|line| line.starts_with("Quick safety check:"))
 }
 
 fn retained_fence_submit_proven(
@@ -7634,7 +6979,7 @@ fn retained_fence_submit_proven(
         Some(top + 1..top + 1 + composer.len())
     };
     let composer = match vendor {
-        "codex" => codex_composer_range(&lines),
+        "codex" => codex_screen::composer_range(&lines),
         "grok" => ruled_range().or_else(|| {
             // A wrapped Wire header can extend beyond the generic ruleless tail.
             lines
@@ -7655,7 +7000,7 @@ fn retained_fence_submit_proven(
         // The visible composer exactly matches this Wire paste. Inspect the
         // surrounding UI with an empty prompt so mail text cannot mimic it.
         let empty_composer: &[&str] = match vendor {
-            "codex" => &["› ", ""], // Keep the blank separator above the footer.
+            "codex" => &[codex_screen::EMPTY_COMPOSER_PROMPT_ROW, ""], // Keep the footer separator.
             "grok" => &["> "],
             _ => &["❯ "],
         };
@@ -7819,27 +7164,24 @@ pub(crate) fn claude_host_target(raw: &str) -> Option<String> {
 
 /// Deliver a Claude slash command to its terminal only. Never fall back to the peer socket.
 pub fn deliver_to_live_claude_pane(route: &VendorRoute, text: &str) -> Result<(), String> {
-    let VendorRoute::Claude {
-        pid,
-        session_id,
-        socket_path,
-        key_path,
-    } = route
-    else {
+    let Some(binding) = route.claude_binding() else {
         return Err("not a claude route".into());
     };
-    if !claude_pid_may_be_alive(*pid) {
+    let pid = binding.raw_pid();
+    let session_id = binding.raw_session_id();
+    let key_path = binding.key_path();
+    if !claude_pid_may_be_alive(pid) {
         return Err(format!("claude pid {pid} is no longer running"));
     }
-    let key = read_claude_key(*pid, socket_path, key_path.as_deref())
+    let key = read_claude_key(pid, binding.socket_path(), key_path)
         .ok()
         .map(|(_, key)| key);
-    let record = read_claude_session_record(*pid, key_path.as_deref());
-    let discovered = claude_live_pane(*pid, record.as_ref(), || key.clone());
+    let record = read_claude_session_record(pid, key_path);
+    let discovered = claude_live_pane(pid, record.as_ref(), || key.clone());
     let opts = TmuxPasteOptions {
         bracketed: true,
         verify_submission: true,
-        session_id: Some(session_id.as_str()).filter(|s| !s.trim().is_empty()),
+        session_id: Some(session_id).filter(|s| !s.trim().is_empty()),
         is_muse_route: false,
         is_claude_route: true,
         composer_style: ComposerStyle::Ruled,
@@ -7859,7 +7201,7 @@ pub fn deliver_to_live_claude_pane(route: &VendorRoute, text: &str) -> Result<()
         None if claude_session_busy(record.as_ref()) => return Err(composer_session_busy_error()),
         None => return Err("the claude route has no live terminal".to_string()),
     };
-    let mut host = match resolve_claude_host(&target, *pid) {
+    let mut host = match resolve_claude_host(&target, pid) {
         Ok(host) => host,
         Err(_) if claude_session_busy(record.as_ref()) => return Err(composer_session_busy_error()),
         Err(error) => return Err(error),
@@ -7883,29 +7225,20 @@ pub fn dispatch_claude_peer_prompt(
     sender_name: &str,
     body: &str,
 ) -> Result<(), String> {
-    let VendorRoute::Claude {
-        pid,
-        socket_path,
-        key_path,
-        ..
-    } = route
-    else {
+    let Some(binding) = route.claude_binding() else {
         return Err("not a Claude peer route".into());
     };
-    let (_, key) = read_claude_key(*pid, socket_path, key_path.as_deref())?;
-    let token = key
-        .get("peerToken")
-        .and_then(|v| v.as_str())
+    let socket_path = binding.socket_path();
+    let (_, key) = read_claude_key(binding.raw_pid(), socket_path, binding.key_path())?;
+    let token = claude_route::peer_token(&key)
         .ok_or_else(|| "Claude peer token unavailable".to_string())?;
     #[cfg(feature = "wire-test-isolation")]
     crate::test_isolation::ensure_socket(socket_path).map_err(|e| e.to_string())?;
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("failed to connect to Claude peer socket: {e}"))?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let auth = serde_json::json!({"type": "auth", "token": token});
-    let frame = serde_json::json!({"type": "user", "from": sender_name, "priority": "next", "message": {"role": "user", "content": body}});
     stream
-        .write_all(format!("{auth}\n{frame}\n").as_bytes())
+        .write_all(claude_route::peer_prompt_payload(token, sender_name, body).as_bytes())
         .and_then(|()| stream.flush())
         .map_err(|e| format!("failed to write to Claude peer socket: {e}"))
 }
@@ -8289,9 +7622,7 @@ pub fn dispatch_operator_prompt_to_route(
                 let host = resolve_claude_host(&host_target, *pid)?;
                 return deliver_resolved_claude_host(&host_target, &text, opts, host);
             }
-            let peer_token = key_json
-                .get("peerToken")
-                .and_then(|v| v.as_str())
+            let peer_token = claude_route::peer_token(&key_json)
                 .ok_or_else(|| format!("missing `peerToken` in {}", kpath.display()))?;
 
             #[cfg(feature = "wire-test-isolation")]
@@ -8304,20 +7635,7 @@ pub fn dispatch_operator_prompt_to_route(
             })?;
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-            let auth_frame = serde_json::json!({
-                "type": "auth",
-                "token": peer_token,
-            });
-            let user_frame = serde_json::json!({
-                "type": "user",
-                "from": sender_name,
-                "priority": "next",
-                "message": {
-                    "role": "user",
-                    "content": body,
-                }
-            });
-            let payload = format!("{auth_frame}\n{user_frame}\n");
+            let payload = claude_route::peer_prompt_payload(peer_token, sender_name, body);
             stream
                 .write_all(payload.as_bytes())
                 .and_then(|()| stream.flush())
@@ -8353,32 +7671,11 @@ pub fn dispatch_operator_prompt_to_route(
             )
         }
         VendorRoute::Codex { thread_id, cwd } => {
-            deliver_to_codex_route(thread_id, cwd.as_ref(), body)
+            deliver_to_codex_route(DirectRouteBinding::new(thread_id, cwd.as_deref()), body)
         }
-        VendorRoute::Muse {
-            session_id,
-            cwd,
-            tmux_target,
-            tmux_pane,
-        } => deliver_to_muse_route(
-            session_id,
-            cwd.as_ref(),
-            tmux_target.as_deref(),
-            tmux_pane.as_deref(),
-            body,
-        ),
-        VendorRoute::Grok {
-            session_id,
-            cwd,
-            tmux_target,
-            tmux_pane,
-        } => deliver_to_grok_route(
-            session_id,
-            cwd.as_ref(),
-            tmux_target.as_deref(),
-            tmux_pane.as_deref(),
-            body,
-        ),
+        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => {
+            deliver_legacy_terminal_prompt(route, TerminalPromptMode::Prompt, body)
+        }
         VendorRoute::HostCli {
             vendor,
             session_id,
@@ -8783,9 +8080,11 @@ pub(crate) static TMUX_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrohost_muse_terminal::is_muse_placeholder_hint;
     use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
     use fl_core::mem::MemStore;
     use std::io::BufRead;
+    use std::net::{Ipv4Addr, TcpStream};
     use std::os::unix::net::UnixListener;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -9673,6 +8972,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn muse_headless_status_preserves_wire_receipts_and_redacted_route_diagnostics() {
+        use crate::dispatch_diagnostics::RouteAdapter;
+
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _no_tmux = EnvGuard::remove("FL_WIRE_TMUX_BIN");
+        for (code, expected_status, expected_outcome) in [
+            (0, DeliveryStatus::Acked, DispatchCallOutcome::ReturnedOk),
+            (
+                7,
+                DeliveryStatus::Pending,
+                DispatchCallOutcome::ReturnedError,
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let calls = tmp.path().join("muse-calls");
+            let bin = write_script(
+                tmp.path(),
+                "muse-fixture.sh",
+                &format!(
+                    "printf 'ran\\n' >> \"{}\"\necho SECRET_SESSION_ID\necho 'session not found' >&2\nexit {code}",
+                    calls.display()
+                ),
+            );
+            let _muse = EnvGuard::set("FL_WIRE_MUSE_BIN", &bin);
+            let (store, msg, mut routes) = diagnostic_fixture();
+            let route = VendorRoute::Muse {
+                session_id: "SECRET_SESSION_ID".into(),
+                cwd: Some(tmp.path().join("SECRET_CWD")),
+                tmux_target: None,
+                tmux_pane: None,
+            };
+            let at = At::from_unix_millis(10);
+            routes.upsert("diagnostic-recipient", route.clone(), at.clone());
+            let mut report = DispatchReport::default();
+            let (updated, attempted) = dispatch_message_for_recipient_with_report(
+                &store,
+                &mut routes,
+                Some(tmp.path()),
+                &msg,
+                At::from_unix_millis(20),
+                "diagnostic-recipient",
+                &mut report,
+            );
+            assert_eq!(attempted, Some(true));
+            assert_eq!(updated.len(), 1);
+            assert_eq!(updated[0].status, expected_status);
+            assert_eq!(updated[0].attempts, 1);
+            assert_eq!(*store.calls.borrow(), ["receipts", "update"]);
+            assert_eq!(fs::read_to_string(&calls).unwrap(), "ran\n");
+            assert_eq!(report.route_dispatch_calls, 1);
+            let [observed] = report.route_observations.as_slice() else {
+                panic!("expected one route observation");
+            };
+            assert_eq!(observed.adapter, RouteAdapter::Muse);
+            assert_eq!(observed.outcome, expected_outcome);
+            assert_eq!(observed.route_updated_at, Some(at));
+            assert_eq!(observed.paste_settle_ms, None);
+            assert_eq!(
+                observed.identity_digest.as_deref(),
+                Some("2ed8fb71b2d76704139510758b3865c464e18bcdf2c73c45009d72053d491ba4")
+            );
+            assert_safe_report(&report);
+            if code == 0 {
+                assert!(report.failure_stages.is_empty());
+            } else {
+                assert_eq!(report.failure_stages, [FailureStage::TransportError]);
+                let error =
+                    dispatch_operator_prompt_to_route(&route, "owner", "hello").unwrap_err();
+                assert_eq!(error, "muse exec exited with exit status: 7");
+                assert_eq!(fs::read_to_string(&calls).unwrap(), "ran\nran\n");
+            }
+        }
+    }
+
     // Removing receipt-read observation, adding any retry/read/write, or changing None breaks this.
     #[test]
     fn diagnostics_receipt_read_failure_has_zero_dispatch_calls() {
@@ -10098,7 +9472,14 @@ mod tests {
             std::env::remove_var("FL_WIRE_TMUX_BIN");
             std::env::set_var("FL_WIRE_GROK_BIN", "grok-not-invoked");
         }
-        let err = deliver_to_grok_route("", None, Some("Felicia:grok"), None, "hello").unwrap_err();
+        let route = VendorRoute::Grok {
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: Some("Felicia:grok".to_owned()),
+            tmux_pane: None,
+        };
+        let err = deliver_legacy_terminal_prompt(&route, TerminalPromptMode::Prompt, "hello")
+            .unwrap_err();
         unsafe {
             match prev_tmux {
                 Some(v) => std::env::set_var("FL_WIRE_TMUX_BIN", v),
@@ -10120,15 +9501,7 @@ mod tests {
         fs::write(&key_path, "{\"peerToken\":\"tok-xyz\"}").unwrap();
 
         let listener = crate::test_isolation::bind_unix_fixture(&sock_path).unwrap();
-        let handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let reader = std::io::BufReader::new(stream);
-            reader
-                .lines()
-                .take(2)
-                .map(|l| l.unwrap())
-                .collect::<Vec<_>>()
-        });
+        listener.set_nonblocking(true).unwrap();
 
         let store = MemStore::default();
         let (msg, _) = store
@@ -10142,7 +9515,7 @@ mod tests {
                 urgency: MessageUrgency::Urgent,
                 durable: false,
                 subject: "ping".into(),
-                body: "hello synthetic".into(),
+                body: "hello \"synthetic\"\nsecond line".into(),
                 reply_to: None,
                 thread_id: None,
                 deadline_at: None,
@@ -10173,19 +9546,15 @@ mod tests {
         assert_eq!(updated[0].status, DeliveryStatus::Acked);
         assert_eq!(updated[0].attempts, 1);
 
-        let lines = handle.join().unwrap();
-        let auth: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
-        assert_eq!(auth["type"], "auth");
-        assert_eq!(auth["token"], "tok-xyz");
-        let user: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
-        assert_eq!(user["type"], "user");
-        assert_eq!(user["from"], "synthetic-sender");
-        assert!(
-            user["message"]["content"]
-                .as_str()
-                .unwrap()
-                .contains("hello synthetic")
+        let expected = format!(
+            concat!(
+                "{{\"token\":\"tok-xyz\",\"type\":\"auth\"}}\n",
+                r#"{{"from":"synthetic-sender","message":{{"content":"[fl-wire mail/urgent] from synthetic-sender (id: {}, thread: {}): ping\n\nhello \"synthetic\"\nsecond line","role":"user"}},"priority":"next","type":"user"}}"#,
+                "\n",
+            ),
+            msg.id, msg.thread_id,
         );
+        assert_eq!(socket_payload(&listener).unwrap(), expected);
     }
 
     #[test]
@@ -10638,6 +10007,177 @@ mod tests {
     }
 
     #[test]
+    fn grok_push_and_operator_prompts_paste_into_the_preferred_live_pane() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (tmux_bin, tmux_out, stdin_out) = write_fake_tmux(tmp.path(), true);
+        let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
+        let _grok = EnvGuard::set("FL_WIRE_GROK_BIN", Path::new("fixture-must-not-run"));
+
+        let route = VendorRoute::Grok {
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: Some("grok:ada".into()),
+            tmux_pane: Some("%12".into()),
+        };
+        let msg = claude_fallback_msg(&MemStore::default(), "ada");
+        assert_eq!(
+            dispatch_to_route_with_status(&route, &msg).unwrap(),
+            DeliveryStatus::Acked
+        );
+        assert_eq!(
+            fs::read_to_string(&stdin_out).unwrap(),
+            format!("{}\n", format_push_message(&msg))
+        );
+
+        dispatch_operator_prompt_to_route(&route, "Owner", "hello").unwrap();
+        assert_eq!(fs::read_to_string(stdin_out).unwrap(), "hello\n");
+        let cmds = fs::read_to_string(tmux_out).unwrap();
+        assert!(cmds.contains("display-message -p -t %12"), "{cmds}");
+        assert!(!cmds.contains("list-panes"), "{cmds}");
+    }
+
+    #[test]
+    fn grok_operator_prompt_uses_the_live_window_when_the_pane_is_gone() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let commands = tmp.path().join("tmux-commands");
+        let input = tmp.path().join("tmux-input");
+        let binary = write_script(
+            tmp.path(),
+            "fake-tmux-window.sh",
+            &format!(
+                "echo \"$*\" >> \"{}\"\ncase \"$1\" in\ndisplay-message) exit 1;;\nlist-panes) echo '%24';;\nload-buffer) cat > \"{}\";;\nesac",
+                commands.display(),
+                input.display()
+            ),
+        );
+        let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &binary);
+
+        dispatch_operator_prompt_to_route(&grok_route_in_pane(), "Owner", "hello").unwrap();
+        assert_eq!(fs::read_to_string(input).unwrap(), "hello\n");
+        let commands = fs::read_to_string(commands).unwrap();
+        let pane = commands.find("display-message -p -t %12").unwrap();
+        let window = commands.find("list-panes -t =grok:=ada").unwrap();
+        assert!(pane < window, "{commands}");
+        assert!(
+            commands.contains("send-keys -t =grok:=ada Enter"),
+            "{commands}"
+        );
+    }
+
+    #[test]
+    fn injected_prompt_route_uses_the_shared_executor_and_live_only_fence() {
+        use ferrohost_contracts::{TerminalPromptPlan, TerminalPromptRoute};
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct FixtureRoute(PathBuf);
+
+        impl crate::vendor_adapter::Adapter for FixtureRoute {
+            fn vendor_id(&self) -> &'static str {
+                "terminal-fixture"
+            }
+        }
+
+        impl TerminalPromptRoute for FixtureRoute {
+            fn headless_dialect(&self) -> Option<&dyn HeadlessWireDialect> {
+                Some(self)
+            }
+
+            fn plan_prompt(
+                &self,
+                route: &RouteEnvelope<serde_json::Value>,
+                _mode: TerminalPromptMode,
+                _terminal_override_set: bool,
+                _headless_override: Option<&OsStr>,
+            ) -> Result<TerminalPromptPlan, String> {
+                let destination = route.payload["destination"]
+                    .as_str()
+                    .ok_or("missing target")?;
+                Ok(TerminalPromptPlan {
+                    targets: vec![destination.to_owned()],
+                    submission: TerminalPromptSubmission::TargetDefault,
+                    fallback: TerminalPromptFallback::Headless {
+                        executable: self.0.clone(),
+                        output: TerminalPromptHeadlessOutput::CaptureForRetry,
+                    },
+                })
+            }
+        }
+
+        impl HeadlessWireDialect for FixtureRoute {
+            fn resume_argv(&self, native_id: &str, text: &str) -> Vec<String> {
+                [native_id, text].map(str::to_owned).into()
+            }
+        }
+
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let live_dir = TempDir::new().unwrap();
+        let dead_dir = TempDir::new().unwrap();
+        let (live_tmux, tmux_out, input) = write_fake_tmux(live_dir.path(), true);
+        let (dead_tmux, _, _) = write_fake_tmux(dead_dir.path(), false);
+        let marker = dead_dir.path().join("native-input");
+        let command = write_script(
+            dead_dir.path(),
+            "fixture-terminal.sh",
+            &format!("printf '%s\\n' \"$@\" > \"{}\"", marker.display()),
+        );
+        let adapter = Arc::new(FixtureRoute(command));
+        let registry = HostVendorAdapterRegistry::default()
+            .with_terminal_prompt_routes([adapter as Arc<dyn TerminalPromptRoute>]);
+        let route = RouteEnvelope {
+            vendor: "terminal-fixture".into(),
+            native_id: Some("native-id".into()),
+            payload: serde_json::json!({ "destination": "%12" }),
+        };
+
+        {
+            let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &live_tmux);
+            deliver_terminal_prompt(
+                &registry,
+                &route,
+                None,
+                LegacyPromptTranscript::InferFromTarget,
+                TerminalPromptMode::Prompt,
+                "hello",
+            )
+            .unwrap();
+        }
+        assert!(
+            fs::read_to_string(tmux_out)
+                .unwrap()
+                .contains("display-message -p -t %12")
+        );
+        assert_eq!(fs::read_to_string(input).unwrap(), "hello\n");
+        assert!(!marker.exists());
+
+        let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &dead_tmux);
+        let error = deliver_terminal_prompt(
+            &registry,
+            &route,
+            None,
+            LegacyPromptTranscript::InferFromTarget,
+            TerminalPromptMode::LiveOnly,
+            "hello",
+        )
+        .unwrap_err();
+        assert_eq!(error, "the route has no live terminal");
+        assert!(!marker.exists());
+        deliver_terminal_prompt(
+            &registry,
+            &route,
+            None,
+            LegacyPromptTranscript::InferFromTarget,
+            TerminalPromptMode::Prompt,
+            "hello",
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(marker).unwrap(), "native-id\nhello\n");
+    }
+
+    #[test]
     fn a_dead_grok_pane_is_an_error_and_never_runs_grok_headless() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -10660,11 +10200,8 @@ mod tests {
         assert!(err.contains("not live"), "{err}");
         assert!(!marker.exists(), "grok ran headless");
         assert!(!stdin_out.exists(), "something was pasted");
-        assert!(
-            !fs::read_to_string(tmux_out)
-                .unwrap()
-                .contains("load-buffer")
-        );
+        let attempted_commands = fs::read_to_string(&tmux_out).unwrap();
+        assert!(!attempted_commands.contains("load-buffer"));
         // A route that is not Grok is refused without touching tmux.
         let other = VendorRoute::Muse {
             session_id: "m".into(),
@@ -10672,7 +10209,11 @@ mod tests {
             tmux_target: None,
             tmux_pane: Some("%1".into()),
         };
-        assert!(deliver_to_live_grok_pane(&other, "x").is_err());
+        assert_eq!(
+            deliver_to_live_grok_pane(&other, "x"),
+            Err("not a grok route".to_owned())
+        );
+        assert_eq!(fs::read_to_string(&tmux_out).unwrap(), attempted_commands);
     }
 
     #[test]
@@ -11052,6 +10593,48 @@ mod tests {
         Some(reader.lines().take(2).map(|l| l.unwrap()).collect())
     }
 
+    fn socket_payload(listener: &UnixListener) -> Option<String> {
+        let (mut stream, _) = listener.accept().ok()?;
+        stream.set_nonblocking(false).unwrap();
+        let mut payload = String::new();
+        stream.read_to_string(&mut payload).unwrap();
+        Some(payload)
+    }
+
+    #[test]
+    fn claude_peer_prompt_sends_raw_frames_without_terminal_fallback() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (tmux_bin, tmux_out, _) = write_fake_tmux(tmp.path(), true);
+        let _env = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
+        let (route, listener) = claude_route_with_mock_socket(tmp.path(), Some("Felicity:@12.%12"));
+        let key = tmp.path().join("0.key");
+        fs::write(
+            &key,
+            r#"{"peerToken":"  tok-\"\\\n  ","tmux":"Felicity:@12.%12"}"#,
+        )
+        .unwrap();
+
+        dispatch_claude_peer_prompt(&route, "peer", "first \"line\"\nsecond\\line\0").unwrap();
+        assert_eq!(
+            socket_payload(&listener).unwrap(),
+            concat!(
+                r#"{"token":"  tok-\"\\\n  ","type":"auth"}"#,
+                "\n",
+                r#"{"from":"peer","message":{"content":"first \"line\"\nsecond\\line\u0000","role":"user"},"priority":"next","type":"user"}"#,
+                "\n",
+            ),
+        );
+
+        fs::write(&key, r#"{"peerToken":42,"tmux":"Felicity:@12.%12"}"#).unwrap();
+        assert_eq!(
+            dispatch_claude_peer_prompt(&route, "peer", "refused").unwrap_err(),
+            "Claude peer token unavailable"
+        );
+        assert!(socket_payload(&listener).is_none());
+        assert!(!tmux_out.exists());
+    }
+
     #[test]
     fn claude_owner_prompt_with_live_tmux_pane_is_pasted_not_sent_to_the_peer_socket() {
         let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -11137,10 +10720,16 @@ mod tests {
         let (tmux_bin, tmux_out, _) = write_fake_tmux(tmp.path(), true);
         let _env = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
         let (route, listener) = claude_route_with_mock_socket(tmp.path(), None);
-        dispatch_operator_prompt_to_route(&route, "owner", "no field").unwrap();
-        let frames = socket_frames(&listener).expect("socket path");
-        let user: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
-        assert_eq!(user["message"]["content"], "no field");
+        dispatch_operator_prompt_to_route(&route, "owner", "no field\n\"second line\"").unwrap();
+        assert_eq!(
+            socket_payload(&listener).unwrap(),
+            concat!(
+                r#"{"token":"tok-t","type":"auth"}"#,
+                "\n",
+                r#"{"from":"owner","message":{"content":"no field\n\"second line\"","role":"user"},"priority":"next","type":"user"}"#,
+                "\n",
+            ),
+        );
         assert!(!tmux_out.exists(), "tmux must not be used without a field");
         drop(listener);
         let _ = fs::remove_file(tmp.path().join("claude-tmux.sock"));
@@ -11646,10 +11235,15 @@ mod tests {
         let (tmux_bin, out) = write_fake_tmux_prefix_matching(tmp.path());
         let _env = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
         // `kacey` is gone, `kacey-2` is live; the route has no session id yet.
-        let gone = deliver_to_muse_route("", None, Some("muse:kacey"), None, "hello");
+        let route = |window: &str| VendorRoute::Muse {
+            session_id: String::new(),
+            cwd: None,
+            tmux_target: Some(window.into()),
+            tmux_pane: None,
+        };
+        let gone = dispatch_operator_prompt_to_route(&route("muse:kacey"), "owner", "hello");
         assert!(gone.is_err(), "{gone:?}");
-        let live = deliver_to_muse_route("", None, Some("muse:kacey-2"), None, "hello");
-        assert!(live.is_ok(), "{live:?}");
+        dispatch_operator_prompt_to_route(&route("muse:kacey-2"), "owner", "hello").unwrap();
         // The paste and the Enter name the window exactly.
         deliver_via_tmux_paste("muse:kacey-2", "x").unwrap();
         assert!(deliver_via_tmux_paste("muse:kacey", "x").is_err());
@@ -11663,6 +11257,49 @@ mod tests {
             "{log}"
         );
         assert!(log.contains("send-keys -t =muse:=kacey-2 Enter"), "{log}");
+    }
+
+    #[test]
+    fn muse_prompts_try_the_window_before_the_pane_and_live_only_refuses_headless() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (tmux_bin, out) = write_fake_tmux_prefix_matching(tmp.path());
+        let (muse_bin, marker) = write_marker_muse(tmp.path());
+        let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
+        let _muse = EnvGuard::set("FL_WIRE_MUSE_BIN", &muse_bin);
+        let route = |window: &str, pane: Option<&str>| VendorRoute::Muse {
+            session_id: "native-muse-fixture".into(),
+            cwd: None,
+            tmux_target: Some(window.into()),
+            tmux_pane: pane.map(str::to_owned),
+        };
+
+        let msg = claude_fallback_msg(&MemStore::default(), "kacey");
+        assert_eq!(
+            dispatch_to_route_with_status(&route("muse:kacey-2", Some("%5")), &msg).unwrap(),
+            DeliveryStatus::Acked
+        );
+        let log = fs::read_to_string(&out).unwrap();
+        assert!(log.starts_with("list-panes -t =muse:=kacey-2 -F"), "{log}");
+        assert!(log.contains("send-keys -t =muse:=kacey-2 Enter"), "{log}");
+        assert!(!log.contains("display-message -p -t %5"), "{log}");
+
+        fs::write(&out, "").unwrap();
+        dispatch_operator_prompt_to_route(&route("muse:kacey", Some("%5")), "owner", "hello")
+            .unwrap();
+        let log = fs::read_to_string(&out).unwrap();
+        assert!(log.starts_with("list-panes -t =muse:=kacey -F"), "{log}");
+        assert!(log.contains("display-message -p -t %5"), "{log}");
+        assert!(log.contains("send-keys -t %5 Enter"), "{log}");
+
+        let error = deliver_legacy_terminal_prompt(
+            &route("muse:kacey", None),
+            TerminalPromptMode::LiveOnly,
+            "hello",
+        )
+        .unwrap_err();
+        assert_eq!(error, "the muse route's tmux window and pane are not live");
+        assert!(!marker.exists());
     }
 
     #[test]
@@ -11950,6 +11587,7 @@ mod tests {
     fn active_turn_steering_returns_ack_and_never_runs_the_queue_binary() {
         use crate::codex_control::fake_server;
 
+        const RAW_THREAD_ID: &str = " thread-9 ";
         let _codex_lock = CODEX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let tmp = TempDir::new().unwrap();
         let (bin, out) = fake_codex_queue_bin(tmp.path());
@@ -11959,7 +11597,7 @@ mod tests {
             c.send_text(r#"{"id":1,"result":{}}"#);
             c.expect_json();
             c.expect_json();
-            c.send_text(r#"{"id":2,"result":{"thread":{"id":"thread-9","sessionId":"session-9","cliVersion":"0.166.0","createdAt":1,"updatedAt":2,"cwd":"/tmp/mock-project","ephemeral":false,"modelProvider":"openai","preview":"fixture","projectId":null,"source":"cli","status":{"type":"active","activeFlags":[]},"canAcceptDirectInput":true,"turns":[]}}}"#);
+            c.send_text(r#"{"id":2,"result":{"thread":{"id":" thread-9 ","sessionId":"session-9","cliVersion":"0.166.0","createdAt":1,"updatedAt":2,"cwd":"/tmp/mock-project","ephemeral":false,"modelProvider":"openai","preview":"fixture","projectId":null,"source":"cli","status":{"type":"active","activeFlags":[]},"canAcceptDirectInput":true,"turns":[]}}}"#);
             c.expect_json();
             c.send_text(r#"{"id":3,"result":{"data":[{"id":"turn-7","status":"inProgress","items":[],"itemsView":"notLoaded"}],"nextCursor":null,"backwardsCursor":null}}"#);
             c.expect_json();
@@ -11969,7 +11607,7 @@ mod tests {
         let _bin_env = EnvGuard::set("FL_WIRE_CODEX_BIN", &bin);
         let _sock_env = EnvGuard::set("FL_WIRE_CODEX_CONTROL_SOCK", &sock);
         assert_eq!(
-            steer_codex_active_turn(&codex_route("thread-9"), "owner input")
+            steer_codex_active_turn(&codex_route(RAW_THREAD_ID), "owner input")
                 .unwrap()
                 .turn_id,
             "turn-7"
@@ -11990,6 +11628,9 @@ mod tests {
                 "turn/steer"
             ]
         );
+        for frame in &log[2..5] {
+            assert_eq!(frame.json()["params"]["threadId"], RAW_THREAD_ID);
+        }
         assert!(!out.exists(), "steering must never run codex queue");
     }
 
@@ -12051,7 +11692,7 @@ mod tests {
         // Case and surrounding whitespace do not matter.
         assert_eq!(
             push_operator_prompt_with_intent(
-                &codex_route("thread-9"),
+                &codex_route(" thread-9 "),
                 "owner",
                 " /Compact\n",
                 OperatorPromptIntent::OwnerSendNow
@@ -12071,7 +11712,7 @@ mod tests {
             methods,
             ["initialize", "initialized", "thread/compact/start"]
         );
-        assert_eq!(log[2].json()["params"]["threadId"], "thread-9");
+        assert_eq!(log[2].json()["params"]["threadId"], " thread-9 ");
         assert!(!out.exists(), "`codex queue` must not run for /compact");
     }
 
@@ -12108,25 +11749,58 @@ mod tests {
             &tmp.path().join("no-such.sock"),
         );
 
-        dispatch_operator_prompt_to_route(&codex_route("thread-9"), "owner", "hello there")
-            .unwrap();
-        dispatch_operator_prompt_to_route(&codex_route("thread-9"), "owner", "/compact now")
-            .unwrap();
+        let route = codex_route(" thread-9 ");
+        dispatch_operator_prompt_to_route(&route, "owner", "hello there").unwrap();
+        dispatch_operator_prompt_to_route(&route, "owner", "/compact now").unwrap();
         let log = fs::read_to_string(&out).unwrap();
         assert_eq!(
             log.lines().collect::<Vec<_>>(),
             [
                 "queue",
                 "--thread",
-                "thread-9",
+                " thread-9 ",
                 "--message",
                 "hello there", //
                 "queue",
                 "--thread",
-                "thread-9",
+                " thread-9 ",
                 "--message",
                 "/compact now",
             ]
+        );
+    }
+
+    #[test]
+    fn codex_queue_preserves_argument_boundaries_and_route_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("codex.out");
+        let cwd = tmp.path().join("project with spaces");
+        fs::create_dir(&cwd).unwrap();
+        let bin = write_script(
+            tmp.path(),
+            "fake codex.sh",
+            &format!("printf '%s\\000' \"$PWD\" \"$@\" > \"{}\"", out.display()),
+        );
+        let thread_id = " thread-id\nraw ";
+        let message = "--possible-flag\n雪\n";
+
+        assert!(run_codex_queue(&bin, thread_id, Some(&cwd), message).is_ok());
+        let bytes = fs::read(&out).unwrap();
+        let args: Vec<_> = bytes.split(|byte| *byte == 0).collect();
+        assert_eq!(
+            args,
+            [
+                fs::canonicalize(cwd)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes(),
+                b"queue",
+                b"--thread",
+                thread_id.as_bytes(),
+                b"--message",
+                message.as_bytes(),
+                b"",
+            ],
         );
     }
 
@@ -12443,16 +12117,17 @@ mod tests {
         let _cleanup = RemoveDir(logs.parent().unwrap().parent().unwrap().to_path_buf());
         let transcript = logs.join("transcript.jsonl");
         let full = logs.join("transcript_full.jsonl");
-        let step_zero = "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"keep me\"}\n";
+        let first_row = " \t{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"keep me\"} ";
+        let step_zero = format!("{first_row}\n");
         let write_logs = || {
             fs::write(
                 &transcript,
-                format!("{step_zero}{{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"content\":\"old\"}}\n"),
+                format!("{first_row}\r\n{{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"content\":\"old\"}}\r\n"),
             )
             .unwrap();
             fs::write(
                 &full,
-                "{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"content\":\"drop\"}\n",
+                format!("{{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"content\":\"drop\"}}\n{step_zero}"),
             )
             .unwrap();
         };
@@ -12565,6 +12240,48 @@ mod tests {
         assert!(failed.contains("500"), "{failed}");
         assert!(failed.contains("database locked"), "{failed}");
         assert_eq!(fs::read_to_string(&transcript).unwrap(), before);
+        let failed_request = req_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(failed_request.contains("RevertToCascadeStep"));
+
+        let full_before = fs::read(&full).unwrap();
+        let prompt_log_before = fs::read(&out).unwrap();
+        status_tx
+            .send((500, "unexpected PLAN MODEL".into()))
+            .unwrap();
+        status_tx
+            .send((
+                200,
+                r#"{"defaultOverrideModelConfig":{"modelOrAlias":{"model":"MODEL_PLACEHOLDER_M417"}}}"#
+                    .into(),
+            ))
+            .unwrap();
+        let detail = "é".repeat(512);
+        status_tx.send((409, format!("  {detail}END  "))).unwrap();
+        let retry_error = clear_or_reforge_session(
+            &route,
+            SessionResetMode::Reforge,
+            "owner",
+            Some("must not send this"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            retry_error,
+            format!("antigravity revert returned HTTP/1.1 409 ERR: {detail}")
+        );
+        let methods = [
+            "RevertToCascadeStep",
+            "GetCascadeModelConfigData",
+            "RevertToCascadeStep",
+        ];
+        for method in methods {
+            let request = req_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(request.starts_with(&format!(
+                "POST /exa.language_server_pb.LanguageServerService/{method} HTTP/1.1\r\n"
+            )));
+        }
+        assert_eq!(fs::read_to_string(&transcript).unwrap(), before);
+        assert_eq!(fs::read(&full).unwrap(), full_before);
+        assert_eq!(fs::read(&out).unwrap(), prompt_log_before);
         drop(_home_env);
         drop(_bin_env);
         drop(_csrf_env);
@@ -12696,18 +12413,28 @@ mod tests {
     fn tcp_registration_is_revoked_while_listener_still_reserves_port() {
         assert!(crate::test_isolation::is_enabled());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
         assert!(crate::test_isolation::ensure_tcp(&address).is_ok());
         drop(fixture);
+        let expected = crate::test_isolation::ensure_tcp(&address).unwrap_err();
+        assert_eq!(expected.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(
-            crate::test_isolation::ensure_tcp(&address)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
+            post_agy_connect_rpc_limited(
+                address.port(),
+                "csrf",
+                "/p",
+                "{}",
+                Duration::from_millis(100),
+                1024,
+            ),
+            Err(expected.to_string())
         );
-        // Keep the listener alive through the assertion so no other test can reuse its port.
-        drop(listener);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
@@ -13571,6 +13298,136 @@ mod tests {
     }
 
     #[test]
+    fn agy_wire_and_operator_sends_preserve_native_arguments_and_endpoint_pairing() {
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _agy = AGY_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let dump = tmp.path().join("send.dump");
+        let script = write_script(
+            tmp.path(),
+            "fake-agy.sh",
+            &format!(
+                r#"printf '%s\000' "$@" "$ANTIGRAVITY_CONVERSATION_ID" "$ANTIGRAVITY_AGENTAPI_EXE" "${{ANTIGRAVITY_LS_ADDRESS-unset}}" "${{ANTIGRAVITY_CSRF_TOKEN-unset}}" > "{}""#,
+                dump.display()
+            ),
+        );
+        let capture = || {
+            let bytes = fs::read(&dump).unwrap();
+            let fields: Vec<_> = bytes.split(|byte| *byte == 0).collect();
+            assert_eq!(fields.last(), Some(&b"".as_slice()));
+            fields[..fields.len() - 1]
+                .iter()
+                .map(|field| String::from_utf8(field.to_vec()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let _no_mock = EnvGuard::remove("FL_WIRE_AGY_BIN");
+        let first = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let second = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _first_fixture = crate::test_isolation::register_tcp_listener(&first).unwrap();
+        let _second_fixture = crate::test_isolation::register_tcp_listener(&second).unwrap();
+        let env_address = first.local_addr().unwrap().to_string();
+        let env_address_guard = EnvGuard::set("ANTIGRAVITY_LS_ADDRESS", Path::new(&env_address));
+        let env_csrf_guard = EnvGuard::set("ANTIGRAVITY_CSRF_TOKEN", Path::new("env-token"));
+        let first_alias = format!("localhost:{}", first.local_addr().unwrap().port());
+        let second_address = second.local_addr().unwrap().to_string();
+        let route = |ls_address: &str, csrf_token: Option<&str>| VendorRoute::Agy {
+            conversation_id: "conv-9".into(),
+            ls_pid: None,
+            ls_address: Some(ls_address.into()),
+            csrf_token: csrf_token.map(str::to_owned),
+            agentapi_exe: Some(script.clone()),
+        };
+        let msg = mail_to(&MemStore::default(), "synthetic-recipient-i");
+        let header = format!(
+            "[fl-wire mail/normal] from synthetic-sender (id: {}, thread: {}): discovery",
+            msg.id, msg.thread_id
+        );
+        assert_eq!(
+            dispatch_to_route_with_status(&route(&first_alias, Some(" \t")), &msg).unwrap(),
+            DeliveryStatus::Acked
+        );
+        assert_eq!(
+            capture(),
+            [
+                "agentapi",
+                "send-message",
+                &format!("--title={header}"),
+                "conv-9",
+                &format!("{header}\n\nbody"),
+                "conv-9",
+                script.to_str().unwrap(),
+                &first_alias,
+                "env-token",
+            ]
+        );
+
+        drop(env_address_guard);
+        drop(env_csrf_guard);
+        let cases = [
+            (
+                second_address.as_str(),
+                None,
+                env_address.as_str(),
+                "env-token",
+                second_address.as_str(),
+                "unset",
+            ),
+            (
+                second_address.as_str(),
+                Some(" raw-token "),
+                env_address.as_str(),
+                "env-token",
+                second_address.as_str(),
+                " raw-token ",
+            ),
+            (
+                "foreign.invalid:1",
+                Some("foreign-token"),
+                env_address.as_str(),
+                "env-token",
+                env_address.as_str(),
+                "env-token",
+            ),
+            (
+                "foreign.invalid:2",
+                None,
+                "foreign.invalid:1",
+                "env-token",
+                "unset",
+                "env-token",
+            ),
+            (
+                "foreign.invalid:2",
+                None,
+                "foreign.invalid:1",
+                "",
+                "unset",
+                "unset",
+            ),
+        ];
+        let actual = cases.map(|(address, token, env_address, env_token, _, _)| {
+            let _env_address = EnvGuard::set("ANTIGRAVITY_LS_ADDRESS", Path::new(env_address));
+            let _env_token = EnvGuard::set("ANTIGRAVITY_CSRF_TOKEN", Path::new(env_token));
+            dispatch_operator_prompt_to_route(&route(address, token), "owner", "  /new  ").unwrap();
+            capture()
+        });
+        let expected = cases.map(|(_, _, _, _, address, token)| {
+            [
+                "agentapi",
+                "send-message",
+                "--title=[Operator Prompt via FerroDeck]",
+                "conv-9",
+                "/new",
+                "conv-9",
+                script.to_str().unwrap(),
+                address,
+                token,
+            ]
+        });
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn the_agy_launch_passes_the_agentapi_exe_it_chose() {
         let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let _agy = AGY_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -13712,6 +13569,69 @@ exit 1"#,
         );
     }
 
+    fn run_headless_fixture(route: &VendorRoute, bin: &Path, text: &str) -> Result<(), String> {
+        let (binding, cwd) = route.terminal_prompt_binding().unwrap();
+        let adapter = HostVendorAdapterRegistry::global()
+            .terminal_prompt_route(&binding.vendor)
+            .unwrap();
+        let plan = adapter
+            .plan_prompt(
+                &binding,
+                TerminalPromptMode::Prompt,
+                false,
+                Some(bin.as_os_str()),
+            )
+            .unwrap();
+        let TerminalPromptFallback::Headless { executable, output } = plan.fallback else {
+            panic!("expected a headless plan");
+        };
+        run_terminal_headless(
+            adapter.vendor_id(),
+            adapter.headless_dialect().unwrap(),
+            &executable,
+            binding.native_id.as_deref().unwrap(),
+            cwd,
+            text,
+            output,
+        )
+    }
+
+    fn run_muse_exec(
+        bin: &Path,
+        session_id: &str,
+        cwd: Option<&Path>,
+        text: &str,
+    ) -> Result<(), String> {
+        run_headless_fixture(
+            &VendorRoute::Muse {
+                session_id: session_id.into(),
+                cwd: cwd.map(Path::to_path_buf),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            bin,
+            text,
+        )
+    }
+
+    fn run_grok_headless(
+        bin: &Path,
+        session_id: &str,
+        cwd: Option<&Path>,
+        text: &str,
+    ) -> Result<(), String> {
+        run_headless_fixture(
+            &VendorRoute::Grok {
+                session_id: session_id.into(),
+                cwd: cwd.map(Path::to_path_buf),
+                tmux_target: None,
+                tmux_pane: None,
+            },
+            bin,
+            text,
+        )
+    }
+
     /// A fake grok that logs each launch's flags to `calls` and reports according to `body`.
     fn grok_call_log(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
         let calls = dir.join("calls.txt");
@@ -13760,7 +13680,7 @@ exit 0"#,
         let tmp = TempDir::new().unwrap();
         let (bin, calls) = grok_call_log(
             tmp.path(),
-            r#"if [ "$4" = "-r" ]; then echo 'tool error: file not found'; echo 'turn failed' >&2; exit 1; fi
+            r#"if [ "$4" = "-r" ]; then echo 'Session "sid-5" not found locally'; echo 'turn failed' >&2; exit 1; fi
 echo 'Error: Session ID sid-5 is already in use' >&2
 exit 1"#,
         );
@@ -15456,7 +15376,7 @@ exit 1"#,
 
         // 2. Raw ANSI cursor-positioned output fallback (when CaptureRendered is Unsupported)
         // also detects the unsubmitted inline composer and sends a retry Enter, including on
-        // the FerroWire mail path (`dispatch_to_route` -> `deliver_to_muse_route`).
+        // the FerroWire mail path (`dispatch_to_route` -> `deliver_legacy_terminal_prompt`).
         writes.lock().unwrap().clear();
         enter_count.store(0, Ordering::SeqCst);
         drop_enters.store(1, Ordering::SeqCst);
@@ -17811,7 +17731,7 @@ exit 1"#,
         // (2) Unrecorded operator `[Pasted Content N chars]` MUST fail closed with 0 Enters, whereas
         // recorded unconfirmed `[fl-wire ...]` `[Pasted Content N chars]` flushes first into
         // `session.jsonl` (`FlushedEarlierProceedToPaste`), re-captures `transcript`, and retries a
-        // dropped post-paste Enter on both `deliver_via_tmux_paste_with_session` and
+        // dropped post-paste Enter on both `deliver_legacy_terminal_prompt` and
         // `host_write_text_then_enter`!
         let identical_op = "Verify FerroStore checkpoint durability and MVCC snapshot isolation. "
             .repeat(6)
@@ -17856,7 +17776,7 @@ exit 1"#,
         long_wire_c.body = identical_op.clone();
         let fmt_wire_c = format_push_message(&long_wire_c);
 
-        // (2i) Via `dispatch_to_route` (`deliver_via_tmux_paste_with_session`):
+        // (2i) Via `dispatch_to_route` (`deliver_legacy_terminal_prompt`):
         record_unconfirmed_wire_delivery(
             &["host:muse.melisandre".to_string()],
             long_wire_a.id.as_str(),
@@ -17878,7 +17798,7 @@ exit 1"#,
         assert_eq!(
             submitted_items.lock().unwrap().clone(),
             vec![fmt_wire_a.clone(), fmt_wire_b.clone()],
-            "both long wire messages must be submitted via deliver_via_tmux_paste_with_session"
+            "both long wire messages must be submitted via the shared terminal prompt executor"
         );
 
         // (2ii) Via `host_write_text_then_enter`:
@@ -18926,8 +18846,11 @@ exit 1"#,
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
 
+        let muse_persona = "late-self-submit";
+        let muse_host_slot = format!("muse.{muse_persona}");
+        let muse_route_keys = [format!("host:{muse_host_slot}")];
         let store = MemStore::default();
-        let mut muse_mail = mail_to(&store, "melisandre");
+        let mut muse_mail = mail_to(&store, muse_persona);
         muse_mail.body = "Late self-submit Muse body ".repeat(20);
         let fmt_muse_mail = format_push_message(&muse_mail);
 
@@ -18970,7 +18893,7 @@ exit 1"#,
 
         let sock_path = tmp.path().join("fl-host.sock");
         let endpoint = HostEndpoint::unix(&sock_path).unwrap();
-        let muse_host_sid = SessionId::new("muse.melisandre").unwrap();
+        let muse_host_sid = SessionId::new(&muse_host_slot).unwrap();
         let claude_host_sid = SessionId::new(claude_uuid).unwrap();
         let summaries = vec![
             SessionSummary {
@@ -19112,16 +19035,12 @@ exit 1"#,
 
         // Seed `UNCONFIRMED_WIRE_DELIVERIES` from the timed-out first attempt and verify retry
         // clears it and performs 0 writes / 0 Enters!
-        record_unconfirmed_wire_delivery(
-            &["host:muse.melisandre".to_string()],
-            muse_mail.id.as_str(),
-            &fmt_muse_mail,
-        );
+        record_unconfirmed_wire_delivery(&muse_route_keys, muse_mail.id.as_str(), &fmt_muse_mail);
         let muse_route = VendorRoute::Muse {
             session_id: muse_sid.into(),
             cwd: None,
-            tmux_target: Some("muse:melisandre".into()),
-            tmux_pane: Some("muse.melisandre".into()),
+            tmux_target: Some(format!("muse:{muse_persona}")),
+            tmux_pane: Some(muse_host_slot),
         };
         dispatch_to_route(&muse_route, &muse_mail)
             .expect("Muse late self-submit retry must succeed via transcript tail URN check");
@@ -19129,9 +19048,7 @@ exit 1"#,
             writes.lock().unwrap().is_empty(),
             "Muse late self-submit retry must perform 0 writes and 0 Enters"
         );
-        assert!(!route_has_unconfirmed_wire_deliveries(&[
-            "host:muse.melisandre".to_string()
-        ]));
+        assert!(!route_has_unconfirmed_wire_deliveries(&muse_route_keys));
 
         // Claude retry via `fl-host` fallback:
         record_unconfirmed_wire_delivery(
@@ -19394,6 +19311,23 @@ exit 1"#,
             enter_sends, 2,
             "expected initial Enter + 1 retry Enter even when FL_WIRE_TMUX_BIN is set, got:\n{ok_calls}"
         );
+    }
+
+    #[test]
+    fn claude_delivery_evidence_requires_a_literal_urn_and_a_first_line_header() {
+        let id = "urn:uuid:550e8400-e29b-41d4-a716-446655440101";
+        let row = r#"{"type":"user","message":{"content":"  [fl-wire mail/normal] from ferris (id: urn:uuid:550e8400-e29b-41d4-a716-446655440101)"}}"#;
+        assert!(claude_jsonl_line_is_user_turn_with_wire_id(row, id));
+        let escaped_urn = row.replace("urn:uuid:", r"urn\u003auuid:");
+        assert!(!claude_jsonl_line_is_user_turn_with_wire_id(
+            &escaped_urn,
+            id
+        ));
+        let second_line = row.replace("  [fl-wire", r"quoted\n[fl-wire");
+        assert!(!claude_jsonl_line_is_user_turn_with_wire_id(
+            &second_line,
+            id
+        ));
     }
 
     #[test]
@@ -20920,6 +20854,59 @@ exit 1"#,
 
         let _ = stop_tx.send(());
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn muse_accepted_intent_texts_preserve_wire_content_filters() {
+        let mixed = serde_json::json!({
+            "payload_type": "runtime.user_intent.accepted",
+            "payload": {
+                "text": " root ",
+                "model_messages": [
+                    {"role": "user", "content": " first "},
+                    {"role": null, "content": " "},
+                    {"role": "USER", "content": "wrong case"},
+                    {"role": "assistant", "content": "assistant"},
+                    {"content": [
+                        {"text": "without tags"},
+                        {"kind": null, "type": 7, "text": "nonstring tags"},
+                        {"kind": "text", "type": "text", "text": "exact tags"},
+                        {"kind": "TEXT", "text": "wrong kind"},
+                        {"kind": "text", "type": "image", "text": "wrong type"},
+                        {"type": "text", "text": ""},
+                        {"type": "text", "text": 4},
+                        "not a block"
+                    ]},
+                    {"role": 7, "content": " last "},
+                    {"content": ""},
+                    {"content": {}}
+                ]
+            }
+        });
+        assert_eq!(
+            muse_accepted_user_intent_texts(&format!("  {mixed}  ")),
+            [
+                " root ",
+                " first \n \nwithout tags\nnonstring tags\nexact tags\n last "
+            ]
+        );
+
+        let duplicate = r#"{"payload_type":"runtime.user_intent.accepted","payload":{"text":"kept\nwords","model_messages":[{"content":["ignored",{"text":"kept"},{"text":"words"}]}]}}"#;
+        assert_eq!(muse_accepted_user_intent_texts(duplicate), ["kept\nwords"]);
+
+        for rejected in [
+            r#"{"payload_type":"runtime.user_intent.accepted"}"#,
+            r#"{"payload_type":"runtime.user_intent.accepted","payload":null}"#,
+            r#"{"payload_type":"runtime.user_intent.accepted","payload":{"text":"","model_messages":"ignored"}}"#,
+            r#"{"payload_type":"runtime.tool.completed","payload":{"text":"runtime.user_intent.accepted"}}"#,
+            r#"{"payload_type":"\u0072untime.user_intent.accepted","payload":{"text":"prefilter skips this"}}"#,
+            r#"{"payload_type":"runtime.user_intent.accepted","payload":"#,
+        ] {
+            assert!(
+                muse_accepted_user_intent_texts(rejected).is_empty(),
+                "{rejected}"
+            );
+        }
     }
 
     #[test]
@@ -22459,6 +22446,53 @@ exit 1"#,
     }
 
     #[test]
+    fn codex_terminal_grammar_keeps_busy_and_sign_in_matching_exact() {
+        let codex = VendorRoute::Codex {
+            thread_id: "thread".into(),
+            cwd: None,
+        };
+        let idle = "›\n\n  gpt-test·~/example";
+        for (row, expected) in [
+            ("  • Working…", Err(FenceRecoveryOutcome::SeatBusy)),
+            ("• working…", Ok(())),
+            (
+                "• Compacting (4s · esc to interrupt) ",
+                Err(FenceRecoveryOutcome::SeatBusy),
+            ),
+            ("  • Compacting (4s · esc to interrupt)", Ok(())),
+        ] {
+            assert_eq!(
+                retained_fence_screen_gate(&codex, &format!("{row}\n\n{idle}")),
+                expected,
+                "{row:?}"
+            );
+        }
+
+        let choice = "  › 1. Sign in with ChatGPT";
+        for (screen, expected) in [
+            (
+                format!("Welcome to Codex\n{}{choice}", "\n".repeat(11)),
+                Some(HostedScreenBlocker::VendorSignIn),
+            ),
+            (
+                format!("Welcome to Codex\n{}{choice}", "\n".repeat(12)),
+                None,
+            ),
+            (format!("Welcome to codex\n{choice}"), None),
+            (
+                format!("Welcome to Codex\n{choice}\nWelcome to Codex"),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                classify_hosted_screen_blocker("codex", &screen),
+                expected,
+                "{screen:?}"
+            );
+        }
+    }
+
+    #[test]
     fn retained_fence_recovery_classifies_captured_trust_dialogs() {
         let claude = VendorRoute::Claude {
             pid: 0,
@@ -22519,6 +22553,242 @@ exit 1"#,
             Ok(())
         );
         assert_eq!(classify_hosted_screen_blocker("muse", &muse_idle), None);
+    }
+
+    #[test]
+    fn claude_workspace_trust_dialog_preserves_exact_terminal_rows() {
+        let heading = "Quick safety check: example workspace";
+        let no = "❯ No, exit";
+        let yes = "  Yes, I trust this folder";
+        let footer = "Enter to confirm · Esc to cancel";
+        let dialog = [heading, no, yes, footer].join("\n");
+        let at_limit = format!("{heading}\n{}{no}\n{yes}\n{footer}", "Details\n".repeat(8));
+        let past_limit = format!("{heading}\n{}{no}\n{yes}\n{footer}", "Details\n".repeat(9));
+        let boxed = format!(
+            "\x1b[1m\u{2003}│\t┃ {heading} │┃ \x1b[0m\r\n\
+             \u{2003}│   │\r\n\
+             │ ❯❯\u{a0}No, exit ┃\r\n\
+             ┃ {yes}\t││\u{2003}\r\n\
+             │\u{a0}{footer}\u{2003}┃│\t\r\n\
+             ┃\u{2003}┃"
+        );
+        for (screen, expected) in [
+            (dialog.clone(), true),
+            (at_limit, true),
+            (boxed.clone(), true),
+            (past_limit, false),
+            (dialog.replace(heading, "Obsolete workspace"), false),
+            (
+                dialog.replace("Quick safety check:", "Quick Safety check:"),
+                false,
+            ),
+            (
+                dialog.replace("Quick safety check:", "Quoted Quick safety check:"),
+                false,
+            ),
+            ([heading, yes, no, footer].join("\n"), false),
+            ([heading, no, footer].join("\n"), false),
+            (
+                [heading, no, yes, "Another choice", footer].join("\n"),
+                false,
+            ),
+            (dialog.replace("❯", ">"), false),
+            (dialog.replace("❯", "›"), false),
+            (dialog.replace("❯", "❯ ❯"), false),
+            (dialog.replace("Yes, I trust", "yes, I trust"), false),
+            (dialog.replace("Esc", "esc"), false),
+            (dialog.replace('·', "."), false),
+            (dialog.replace("confirm ·", "confirm\u{a0}·"), false),
+            (boxed.replace("│\u{a0}", "┃│\u{a0}"), false),
+            (boxed.replace("┃│\t", "┃ │\t"), false),
+            (format!("{dialog}\nApplication status"), false),
+            // Generic corroboration still examines the active region independently.
+            (format!("{dialog}\n{}", "│   │\n".repeat(12)), false),
+        ] {
+            assert_eq!(
+                classify_hosted_screen_blocker("claude", &screen),
+                expected.then_some(HostedScreenBlocker::BlockingDialog),
+                "{screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_retained_fence_keeps_generic_blockers_and_sign_in_precedence() {
+        let claude = VendorRoute::Claude {
+            pid: 0,
+            session_id: "session".into(),
+            socket_path: PathBuf::new(),
+            key_path: None,
+        };
+        let generic_dialog = "❯ 1. Allow once\n  2. Deny\nEnter to confirm · Esc to cancel";
+        assert_eq!(
+            classify_hosted_screen_blocker("claude", generic_dialog),
+            None
+        );
+        assert_eq!(
+            retained_fence_screen_readiness(&claude, generic_dialog, None),
+            Err(FenceRecoveryOutcome::DialogWaiting)
+        );
+        let sign_in = format!("Sign in to continue\n{generic_dialog}");
+        assert_eq!(
+            retained_fence_screen_readiness(&claude, &sign_in, None),
+            Err(FenceRecoveryOutcome::VendorSignIn)
+        );
+    }
+
+    #[test]
+    fn hosted_readiness_preserves_native_and_generic_evidence_precedence() {
+        use FenceRecoveryOutcome::{DialogWaiting, SeatBusy, VendorSignIn};
+
+        let claude = VendorRoute::Claude {
+            pid: 0,
+            session_id: "session".into(),
+            socket_path: PathBuf::new(),
+            key_path: None,
+        };
+        let busy_and_trust = "────────────────────\nQuick safety check: workspace\n\
+                              \x20 esc to interrupt\n❯ No, exit\n\
+                              Yes, I trust this folder\nEnter to confirm · Esc to cancel\n";
+        assert_eq!(
+            retained_fence_screen_gate(&claude, busy_and_trust),
+            Err(DialogWaiting)
+        );
+
+        // Padding keeps the trust rows in the native nonempty tail but takes them out of
+        // the generic dialog region. The main turn's activity still holds the replay.
+        let uncorroborated = format!("{busy_and_trust}{}", "│   │\n".repeat(12));
+        assert_eq!(
+            classify_hosted_screen_blocker("claude", &uncorroborated),
+            None
+        );
+        assert_eq!(
+            retained_fence_screen_gate(&claude, &uncorroborated),
+            Err(SeatBusy)
+        );
+
+        let codex = VendorRoute::Codex {
+            thread_id: "thread".into(),
+            cwd: None,
+        };
+        let onboarding_and_busy = "• Working…\nWelcome to Codex\n> 1. Sign in with ChatGPT";
+        assert_eq!(
+            retained_fence_screen_gate(&codex, onboarding_and_busy),
+            Err(VendorSignIn)
+        );
+        assert_eq!(
+            classify_hosted_screen_blocker("codex", onboarding_and_busy),
+            Some(HostedScreenBlocker::VendorSignIn)
+        );
+        for vendor in ["Codex", " codex ", "codex-like", "agy"] {
+            assert_eq!(
+                classify_hosted_screen_blocker(vendor, onboarding_and_busy),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_readiness_dispatch_prefers_composed_evidence_and_keeps_stock_fallback() {
+        use crate::vendor_adapter::{Adapter, Launch, LaunchSpec, Screen, TerminalLaunch};
+        use FenceRecoveryOutcome::{BlankScreen, DialogWaiting, SeatBusy, UnsupportedRoute};
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct FixtureTerminal(&'static str, Option<ReadinessEvidence>);
+
+        impl Adapter for FixtureTerminal {
+            fn vendor_id(&self) -> &'static str {
+                self.0
+            }
+        }
+
+        impl Launch for FixtureTerminal {
+            fn default_binary(&self) -> &str {
+                self.0
+            }
+        }
+
+        impl Screen for FixtureTerminal {
+            fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+                assert!(!normalized_screen.contains(['\x1b', '\r']));
+                self.1
+            }
+        }
+
+        impl TerminalLaunch for FixtureTerminal {
+            fn binary_env_var(&self) -> Option<&str> {
+                None
+            }
+
+            fn normalize_model(&self, _requested: Option<&str>) -> Option<String> {
+                None
+            }
+
+            fn supports_remote_control(&self) -> bool {
+                false
+            }
+
+            fn remote_control_args(&self) -> Vec<String> {
+                Vec::new()
+            }
+
+            fn build_launch_spec(
+                &self,
+                _binary: String,
+                _model: Option<&str>,
+                _thinking_level: Option<&str>,
+                _prompt: &str,
+                _permission_args: Vec<String>,
+                _remote_control: bool,
+            ) -> LaunchSpec {
+                panic!("screen classification must be read-only")
+            }
+        }
+
+        let registry = HostVendorAdapterRegistry::with_terminal_adapters(
+            [
+                FixtureTerminal("codex", None),
+                FixtureTerminal("grok", Some(ReadinessEvidence::default())),
+                FixtureTerminal("unsupported-fixture", None),
+                FixtureTerminal(
+                    "screen-fixture",
+                    Some(ReadinessEvidence {
+                        blocker: Some(ScreenBlockerEvidence::DialogCandidate),
+                        activity: Some(ScreenActivityEvidence::Busy),
+                    }),
+                ),
+            ]
+            .map(|fixture| Arc::new(fixture) as Arc<dyn TerminalLaunch>),
+        );
+        let status = |vendor, screen| {
+            classify_hosted_screen_blocker_with_registry(Some(&registry), vendor, screen)
+        };
+        let gate = |vendor, screen| {
+            retained_fence_screen_gate_with_registry(Some(&registry), vendor, screen)
+        };
+
+        let codex_onboarding = "Welcome to Codex\n> 1. Sign in with ChatGPT";
+        assert_eq!(
+            status("codex", codex_onboarding),
+            Some(HostedScreenBlocker::VendorSignIn)
+        );
+        assert_eq!(status("codex-fixture", codex_onboarding), None);
+        assert_eq!(gate("grok", "Thinking…"), Ok(()));
+        assert_eq!(
+            gate("unsupported-fixture", "Sign in to continue"),
+            Err(UnsupportedRoute)
+        );
+        assert_eq!(gate("unregistered", ""), Err(UnsupportedRoute));
+        assert_eq!(gate("screen-fixture", "\x1b[0m \r"), Err(BlankScreen));
+        assert_eq!(status("screen-fixture", "ordinary capture"), None);
+        assert_eq!(gate("screen-fixture", "ordinary capture"), Err(SeatBusy));
+        let corroborated = "\x1b[1m❯ 1. Allow once\r\n  2. Deny\x1b[0m";
+        assert_eq!(
+            status("screen-fixture", corroborated),
+            Some(HostedScreenBlocker::BlockingDialog)
+        );
+        assert_eq!(gate("screen-fixture", corroborated), Err(DialogWaiting));
     }
 
     #[test]
@@ -22639,6 +22909,8 @@ exit 1"#,
         };
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
+
+        const CAPTURED_GHOST_PLACEHOLDER: &str = "Ask Codex to do anything";
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Scenario {
@@ -22767,17 +23039,17 @@ exit 1"#,
                                                 format!("{busy_preview}\n\n› {composer}\n\n{footer}")
                                             }
                                             CapturedBusyBeforeEnter => CODEX_BUSY_WARNING_CAPTURE
-                                                .replacen(CODEX_GHOST_PLACEHOLDER, &composer, 1),
+                                                .replacen(CAPTURED_GHOST_PLACEHOLDER, &composer, 1),
                                             RejectedSteerBeforeEnter => {
                                                 let pasted = idle_capture.replacen(
-                                                    CODEX_GHOST_PLACEHOLDER,
+                                                    CAPTURED_GHOST_PLACEHOLDER,
                                                     &composer,
                                                     1,
                                                 );
                                                 format!("{rejected_steer_preview}\n\n{pasted}")
                                             }
                                             CodexIncidentMail => idle_capture
-                                                .replacen(CODEX_GHOST_PLACEHOLDER, &composer, 1),
+                                                .replacen(CAPTURED_GHOST_PLACEHOLDER, &composer, 1),
                                             _ => format!("› {composer}\n\n{footer}"),
                                         }
                                     }
@@ -23102,6 +23374,50 @@ exit 1"#,
     }
 
     #[test]
+    fn codex_terminal_grammar_preserves_prompt_footer_and_ghost_geometry() {
+        let footer = "  gpt-test·~/example";
+        for (screen, expected) in [
+            (format!("\x1b[90m  ›\x1b[0m\r\r{footer}\r\r"), Some(true)),
+            (
+                format!("› \tAsk Codex to do anything \n\n{footer}"),
+                Some(true),
+            ),
+            (
+                format!("› Ask codex to do anything\n\n{footer}"),
+                Some(false),
+            ),
+            (format!("›\tAsk Codex to do anything\n\n{footer}"), None),
+            (format!("❯ Ask Codex to do anything\n\n{footer}"), None),
+            (format!("›\n{footer}"), None),
+            (
+                format!("›\n\n{footer}\n private footer without separator"),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                probe_composer_ready_from_screen(
+                    &screen,
+                    None,
+                    &[],
+                    ComposerStyle::CodexPrompt,
+                    false
+                ),
+                expected,
+                "{screen:?}"
+            );
+        }
+        assert_eq!(
+            codex_unlocatable_log_line(&format!(
+                "› owner draft\n\n{footer}\n private footer without separator"
+            ))
+            .as_deref(),
+            Some(
+                "codex composer could not be located: footer not recognised (footer_lines_seen=1)"
+            )
+        );
+    }
+
+    #[test]
     fn codex_unlocatable_logs_distinct_line_only_on_unlocatable_refusal() {
         let footer = "  GPT-6.1-Sol medium · ~/Projects/x\n  ← for agents · ? for shortcuts";
         let idle = format!("› Ask Codex to do anything\n\n{footer}");
@@ -23272,10 +23588,13 @@ exit 1"#,
     fn muse_hints_complete_list_route_and_cursor_gating() {
         let rule = "─".repeat(40);
         let screen_for = |text: &str| format!("◆ Ready.\n{rule}\n❯ {text}\n{rule}\n  footer");
-        // Every listed hint: empty at prompt start on Muse, input on non-Muse.
+        let native_hints =
+            include_str!("../tests/fixtures/hosted-screen/muse-1.4.18-composer-hints.txt");
+        // Every captured hint: empty at prompt start on Muse, input on non-Muse.
         // `Press …` hints are also generic static ghosts for every vendor, so they
         // stay empty on non-Muse routes by that pre-existing rule.
-        for hint in MUSE_HINTS {
+        for hint in native_hints.lines() {
+            assert!(is_muse_placeholder_hint(hint), "{hint}");
             let screen = screen_for(hint);
             assert!(
                 !composer_has_unsubmitted_content_for_route(

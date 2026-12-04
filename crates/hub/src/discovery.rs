@@ -39,22 +39,32 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ferrohost_antigravity_connect_rpc::{LANGUAGE_SERVER_SERVICE, ModelObservationRequest};
+use ferrohost_antigravity_connect_rpc::{ModelObservationRequest, language_server_procedure};
 use ferrohost_antigravity_model_evidence as agy_model;
-use ferrohost_antigravity_route_evidence::compact_transcript_path as agy_compact_transcript_path;
+use ferrohost_antigravity_route_evidence as agy_route;
+use ferrohost_antigravity_transcript_evidence::{self as agy_transcript, WrapperKind};
 use ferrohost_claude_model_evidence::{
     ModelSettings, latest_transcript_signal as latest_claude_transcript_signal,
     settings_path as claude_settings_path,
 };
+use ferrohost_codex_config_syntax as codex_config;
 use ferrohost_codex_model_evidence::{
+    BUILT_IN_MODEL_IDS as CODEX_DEFAULT_MODELS,
     context_window_for_model as codex_context_window_for_model,
-    listed_model_slugs as codex_listed_models, rollout_settings as codex_rollout_settings,
+    listed_model_slugs as codex_listed_models, model_cache_path as codex_model_cache_path,
+    rollout_settings as codex_rollout_settings,
 };
-use ferrohost_codex_usage_evidence::{normalize_codex_plan, quota_records};
+use ferrohost_codex_transcript_evidence::{RolloutRecord, rollout_record};
+use ferrohost_codex_usage_evidence::{
+    account_plan_from_auth, latest_context_usage as codex_latest_context_usage,
+    normalize_codex_plan, quota_records,
+};
 use ferrohost_grok_model_evidence as grok_model_evidence;
 use ferrohost_grok_quota_evidence::{billing_log_path, billing_records};
+use ferrohost_grok_route_evidence as grok_route;
+use ferrohost_grok_transcript_evidence::{UserText as GrokUserText, classify_user_text};
 use ferrohost_muse_model_evidence::session_catalog_context_limit as muse_catalog_context_limit;
-use ferrohost_muse_route_evidence::is_session_transcript as is_muse_session_transcript;
+use ferrohost_muse_route_evidence as muse_route;
 use ferrohost_muse_transcript_evidence::{
     self as muse_transcript, DisplayEvent as MuseDisplayEvent, QuotaEvent as MuseQuotaEvent,
     latest_model_id as muse_transcript_model_id,
@@ -1058,7 +1068,7 @@ fn discover_sessions_from_routes(
                     .as_deref()
                     .filter(|_| is_safe_path_component(conversation_id))
                     .and_then(|h| {
-                        let p = agy_compact_transcript_path(h, conversation_id);
+                        let p = agy_route::compact_transcript_path(h, conversation_id);
                         p.is_file().then(|| p.display().to_string())
                     });
                 ("antigravity", None, tpath)
@@ -1230,13 +1240,6 @@ fn discover_sessions_from_routes(
 // ---------------------------------------------------------------------------
 
 const CLAUDE_MODELS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"];
-const CODEX_DEFAULT_MODELS: [&str; 5] = [
-    "gpt-6.1-terra",
-    "gpt-6.1-sol",
-    "gpt-6-astra",
-    "gpt-6-sol",
-    "gpt-6-luna",
-];
 
 /// Connect and per-read timeout for each language-server call.
 const AGY_RPC_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1344,15 +1347,6 @@ fn read_toml_file(path: &Path) -> Option<toml::Table> {
         .ok()
 }
 
-fn toml_non_empty_str(table: &toml::Table, key: &str) -> Option<String> {
-    table
-        .get(key)
-        .and_then(toml::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-}
-
 // --- Antigravity ------------------------------------------------------------
 
 fn agy_built_in_model_ids() -> Vec<String> {
@@ -1434,7 +1428,7 @@ pub(crate) fn agy_rpc(
     body: &str,
     max_bytes: usize,
 ) -> Option<String> {
-    let procedure = format!("{LANGUAGE_SERVER_SERVICE}/{method}");
+    let procedure = language_server_procedure(method);
     let (code, _, resp) = fl_wire::dispatcher::post_agy_connect_rpc_limited(
         port,
         csrf,
@@ -1765,19 +1759,19 @@ fn codex_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessi
         .and_then(|p| read_file_tail(Path::new(p), CLAUDE_TRANSCRIPT_TAIL_BYTES))
         .map(|tail| codex_rollout_settings(&tail))
         .unwrap_or_default();
-    let codex_dir = home.map(|h| h.join(".codex"));
+    let codex_dir = home.map(codex_config::default_config_home);
     let config = codex_dir
-        .as_ref()
-        .and_then(|d| read_toml_file(&d.join("config.toml")));
+        .as_deref()
+        .and_then(|dir| read_toml_file(&codex_config::config_path(dir)));
     let mut available_models = codex_dir
-        .as_ref()
-        .and_then(|d| read_json_file(&d.join("models_cache.json")))
+        .as_deref()
+        .and_then(|dir| read_json_file(&codex_model_cache_path(dir)))
         .map(|cache| codex_listed_models(&cache))
         .unwrap_or_default();
     if available_models.is_empty() {
         available_models = owned_strings(&CODEX_DEFAULT_MODELS);
     }
-    let config_model = config.as_ref().and_then(|c| toml_non_empty_str(c, "model"));
+    let config_model = config.as_ref().and_then(codex_config::configured_model);
     // The config default stands in when the rollout tail names no model; it is no live report.
     // Only fall back to config's `model_reasoning_effort` when no session model was observed in
     // the rollout, so a live rollout model without an effort is never paired with config's effort.
@@ -1788,12 +1782,13 @@ fn codex_model_info(transcript_path: Option<&str>, home: Option<&Path>) -> Sessi
             .then(|| {
                 config
                     .as_ref()
-                    .and_then(|c| toml_non_empty_str(c, "model_reasoning_effort"))
+                    .and_then(codex_config::configured_reasoning_effort)
+                    .map(str::to_owned)
             })
             .flatten()
     });
     SessionModelInfo {
-        model: session_model.or(config_model),
+        model: session_model.or_else(|| config_model.map(str::to_owned)),
         thinking_level,
         available_models,
         model_is_default,
@@ -1849,35 +1844,29 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
     if !is_safe_path_component(session_id) {
         return None;
     }
-    let agy = agy_compact_transcript_path(home, session_id);
+    let agy = agy_route::compact_transcript_path(home, session_id);
     if agy.is_file() {
         return Some(agy.display().to_string());
     }
 
-    let muse = home
-        .join(".local")
-        .join("share")
-        .join("muse")
-        .join("sessions")
-        .join(session_id)
-        .join("session.jsonl");
+    let muse = muse_route::default_transcript_path(home, session_id);
     if muse.is_file() {
         return Some(muse.display().to_string());
     }
 
-    let grok_sessions = home.join(".grok").join("sessions");
+    let grok_sessions = grok_route::default_sessions_root(home);
     if grok_sessions.is_dir() {
-        let direct_chat = grok_sessions.join(session_id).join("chat_history.jsonl");
+        let direct_chat = grok_route::session_history_path(&grok_sessions.join(session_id));
         if direct_chat.is_file() {
             return Some(direct_chat.display().to_string());
         }
-        let direct_jsonl = grok_sessions.join(format!("{session_id}.jsonl"));
+        let direct_jsonl = grok_route::flat_transcript_path(&grok_sessions, session_id);
         if direct_jsonl.is_file() {
             return Some(direct_jsonl.display().to_string());
         }
         if let Ok(entries) = fs::read_dir(&grok_sessions) {
             for entry in entries.flatten() {
-                let candidate = entry.path().join(session_id).join("chat_history.jsonl");
+                let candidate = grok_route::session_history_path(&entry.path().join(session_id));
                 if candidate.is_file() {
                     return Some(candidate.display().to_string());
                 }
@@ -1926,14 +1915,11 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
             {
                 return Some(p.display().to_string());
             }
-            if matches!(
-                p.file_name().and_then(|s| s.to_str()),
-                Some("session.jsonl" | "chat_history.jsonl")
-            ) && p
-                .parent()
-                .and_then(|parent| parent.file_name())
-                .and_then(|s| s.to_str())
-                == Some(session_id)
+            if (muse_route::is_session_transcript(p) || grok_route::is_session_history(p))
+                && p.parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|s| s.to_str())
+                    == Some(session_id)
             {
                 return Some(p.display().to_string());
             }
@@ -1943,29 +1929,9 @@ fn find_transcript_file_in_home(home: &Path, session_id: &str) -> Option<String>
 }
 
 fn read_codex_configured_context_window(tpath: &Path) -> Option<u64> {
-    let codex_dir = tpath
-        .ancestors()
-        .find(|a| a.file_name().and_then(|s| s.to_str()) == Some(".codex"))?;
-    let raw = fs::read_to_string(codex_dir.join("config.toml")).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.split('#').next().unwrap_or("").trim();
-        if let Some(rest) = trimmed.strip_prefix("model_context_window") {
-            let Some(after_eq) = rest.trim_start().strip_prefix('=') else {
-                continue;
-            };
-            let cleaned: String = after_eq
-                .trim()
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(val) = cleaned.parse::<u64>()
-                && val > 0
-            {
-                return Some(val);
-            }
-        }
-    }
-    None
+    let codex_dir = codex_config::enclosing_config_home(tpath)?;
+    let raw = fs::read_to_string(codex_config::config_path(codex_dir)).ok()?;
+    codex_config::parse_configured_context_window(&raw)
 }
 
 pub(crate) fn json_f64(value: Option<&Value>) -> Option<f64> {
@@ -1974,10 +1940,6 @@ pub(crate) fn json_f64(value: Option<&Value>) -> Option<f64> {
         .as_f64()
         .or_else(|| value.as_i64().map(|n| n as f64))
         .or_else(|| value.as_u64().map(|n| n as f64))
-}
-
-fn json_u64_token(value: Option<&Value>) -> u64 {
-    json_f64(value).map(|n| n.max(0.0) as u64).unwrap_or(0)
 }
 
 /// Normalize an ISO-8601 timestamp to Unix milliseconds.
@@ -2215,7 +2177,6 @@ fn open_sandboxed_codex_auth(_home: &Path) -> Option<fs::File> {
 /// Read only the plan claim from Codex's current account file. The token is never returned
 /// or included in an error. A home override is hermetic and ignores ambient CODEX_HOME.
 fn codex_auth_plan(home_override: Option<&Path>) -> Option<String> {
-    use base64::Engine as _;
     use std::io::Read as _;
 
     const MAX_AUTH_BYTES: u64 = 256 * 1024;
@@ -2255,34 +2216,7 @@ fn codex_auth_plan(home_override: Option<&Path>) -> Option<String> {
     if bytes.len() as u64 > MAX_AUTH_BYTES {
         return None;
     }
-    let auth: Value = serde_json::from_slice(&bytes).ok()?;
-    let token = auth.pointer("/tokens/id_token")?.as_str()?;
-    let mut segments = token.split('.');
-    let _header = segments.next()?;
-    let payload = segments.next()?;
-    let _signature = segments.next()?;
-    if segments.next().is_some() || payload.is_empty() {
-        return None;
-    }
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
-        .ok()?;
-    let claims: Value = serde_json::from_slice(&payload).ok()?;
-    let plan = claims
-        .get("https://api.openai.com/auth")?
-        .get("chatgpt_plan_type")?
-        .as_str()?
-        .trim();
-    if plan.is_empty()
-        || plan.len() > 64
-        || !plan
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
-        return None;
-    }
-    Some(normalize_codex_plan(plan))
+    account_plan_from_auth(&bytes)
 }
 
 /// Home binding prevents mixing different credential directories. It cannot prove that
@@ -2679,201 +2613,32 @@ fn muse_quota_from_session(raw: &str) -> Option<SessionQuotaUsage> {
     })
 }
 
-fn is_antigravity_transcript(path: &Path) -> bool {
-    let lossy = path.to_string_lossy();
-    lossy.contains(".system_generated/logs/transcript.jsonl")
-        || lossy.contains(".system_generated\\logs\\transcript.jsonl")
-}
-
-/// Hydrate truncated `content` and `thinking` fields on Antigravity `transcript.jsonl` turns
-/// from the sibling `transcript_full.jsonl` when present, while keeping tool outputs (`GENERIC`,
-/// `TOOL_RESULT`, `CHECKPOINT`) and `tool_calls` compact.
 fn hydrate_agy_truncated_turns(path: &Path, compact_raw: &str) -> std::io::Result<Option<String>> {
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufReader, Read};
 
-    if !is_antigravity_transcript(path) || !compact_raw.contains("\"truncated_fields\"") {
+    if !agy_route::is_compact_transcript(path)
+        || !agy_transcript::has_truncation_marker(compact_raw)
+    {
         return Ok(None);
     }
-    let full_path = path.with_file_name("transcript_full.jsonl");
+    let full_path = agy_route::full_transcript_path(path);
     if !fs::metadata(&full_path).is_ok_and(|m| m.is_file()) {
         return Ok(None);
     }
 
-    struct PendingHydration {
-        compact_idx: usize,
-        step_index: Option<u64>,
-        created_at: Option<String>,
-        line_type: Option<String>,
-        needs_content: bool,
-        needs_thinking: bool,
-        val: Value,
-        hydrated: bool,
-    }
-
-    let compact_lines: Vec<&str> = compact_raw.lines().collect();
-    let mut pending = Vec::new();
-    for (compact_idx, line) in compact_lines.iter().enumerate() {
-        if !line.contains("\"truncated_fields\"") {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        let line_type = val.get("type").and_then(Value::as_str).map(str::to_string);
-        if matches!(
-            line_type.as_deref(),
-            Some("GENERIC" | "TOOL_RESULT" | "tool_result" | "tool" | "CHECKPOINT")
-        ) {
-            continue;
-        }
-        let Some(trunc_arr) = val.get("truncated_fields").and_then(Value::as_array) else {
-            continue;
-        };
-        let needs_content = trunc_arr.iter().any(|v| v.as_str() == Some("content"));
-        let needs_thinking = trunc_arr.iter().any(|v| v.as_str() == Some("thinking"));
-        if !needs_content && !needs_thinking {
-            continue;
-        }
-        let step_index = val.get("step_index").and_then(Value::as_u64);
-        let created_at = val
-            .get("created_at")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        pending.push(PendingHydration {
-            compact_idx,
-            step_index,
-            created_at,
-            line_type,
-            needs_content,
-            needs_thinking,
-            val,
-            hydrated: false,
-        });
-    }
-
-    if pending.is_empty() {
-        return Ok(None);
-    }
-
-    let file = fs::File::open(&full_path)?;
-    let mut reader = BufReader::new(file.take(TRANSCRIPT_READ_MAX_BYTES * 2));
-    let mut buf = Vec::new();
-    let mut full_idx = 0usize;
-    loop {
-        if reader.read_until(b'\n', &mut buf)? == 0 {
-            break;
-        }
-        let full_line = String::from_utf8_lossy(&buf);
-        let trimmed = full_line.trim();
-        if !trimmed.is_empty() {
-            let candidate = pending.iter().any(|p| {
-                !p.hydrated
-                    && (p.compact_idx == full_idx
-                        || p.created_at
-                            .as_deref()
-                            .is_some_and(|ca| trimmed.contains(ca))
-                        || (p.created_at.is_none() && p.step_index.is_some()))
-            });
-            if candidate && let Ok(full_val) = serde_json::from_str::<Value>(trimmed) {
-                let full_step = full_val.get("step_index").and_then(Value::as_u64);
-                let full_ca = full_val.get("created_at").and_then(Value::as_str);
-                let full_type = full_val.get("type").and_then(Value::as_str);
-                if let Some(p) = pending.iter_mut().find(|p| {
-                    !p.hydrated
-                        && p.step_index == full_step
-                        && p.created_at.as_deref() == full_ca
-                        && p.line_type.as_deref() == full_type
-                }) {
-                    if let Some(obj) = p.val.as_object_mut() {
-                        if p.needs_content
-                            && let Some(full_content) = full_val.get("content")
-                        {
-                            obj.insert("content".to_string(), full_content.clone());
-                        }
-                        if p.needs_thinking
-                            && let Some(full_thinking) = full_val.get("thinking")
-                        {
-                            obj.insert("thinking".to_string(), full_thinking.clone());
-                        }
-                        if let Some(trunc) = obj
-                            .get_mut("truncated_fields")
-                            .and_then(Value::as_array_mut)
-                        {
-                            trunc.retain(|v| !matches!(v.as_str(), Some("content" | "thinking")));
-                        }
-                    }
-                    p.hydrated = true;
-                    if pending.iter().all(|p| p.hydrated) {
-                        break;
-                    }
-                }
-            }
-        }
-        buf.clear();
-        full_idx += 1;
-    }
-
-    if !pending.iter().any(|p| p.hydrated) {
-        return Ok(None);
-    }
-
-    let mut out_lines: Vec<String> = compact_lines.iter().map(|&s| s.to_string()).collect();
-    for p in pending {
-        if p.hydrated
-            && let Ok(serialized) = serde_json::to_string(&p.val)
-        {
-            out_lines[p.compact_idx] = serialized;
-        }
-    }
-    Ok(Some(out_lines.join("\n")))
+    agy_transcript::hydrate_truncated_turns(compact_raw, || {
+        let file = fs::File::open(&full_path)?;
+        Ok(BufReader::new(file.take(TRANSCRIPT_READ_MAX_BYTES * 2)))
+    })
 }
 
 fn antigravity_context_from_transcript(raw: &str) -> Option<SessionContextUsage> {
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut last_step_index: Option<u64> = None;
-    let mut segment_start = 0usize;
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if let Some(step) = val.get("step_index").and_then(Value::as_u64)
-            && last_step_index.is_some_and(|prev| agy_step_is_rewind(step, prev))
-        {
-            segment_start = index;
-        }
-        if let Some(step) = val.get("step_index").and_then(Value::as_u64) {
-            last_step_index = Some(step);
-        }
-    }
-
-    let mut latest: Option<SessionContextUsage> = None;
-    for line in lines.iter().skip(segment_start) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains("PLANNER_RESPONSE") {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if val.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
-            continue;
-        }
-        let used_tokens = json_u64_token(val.get("input_tokens"))
-            .saturating_add(json_u64_token(val.get("cache_read_tokens")))
-            .saturating_add(json_u64_token(val.get("output_tokens")));
-        if used_tokens > 0 {
-            // No file on this machine names an Antigravity model's window: assumed.
-            latest = Some(SessionContextUsage::assumed(
-                used_tokens,
-                ASSUMED_LARGE_CONTEXT_WINDOW,
-            ));
-        }
-    }
-    latest
+    let used_tokens = agy_transcript::latest_planner_context_tokens(raw)?;
+    // No file on this machine names an Antigravity model's window: assumed.
+    Some(SessionContextUsage::assumed(
+        used_tokens,
+        ASSUMED_LARGE_CONTEXT_WINDOW,
+    ))
 }
 
 #[cfg(test)]
@@ -2930,8 +2695,8 @@ impl TranscriptReads {
         }
         let path = Path::new(path);
         let main = one(path).ok()?;
-        let agy_full = if is_antigravity_transcript(path) {
-            match one(&path.with_file_name("transcript_full.jsonl")) {
+        let agy_full = if agy_route::is_compact_transcript(path) {
+            match one(&agy_route::full_transcript_path(path)) {
                 Ok(stamp) => Some(stamp),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => return None,
@@ -3240,13 +3005,13 @@ fn adapter_for_transcript(path: &Path) -> Option<String> {
     if lossy.contains(".grok") {
         return Some("grok".to_string());
     }
-    if is_muse_session_transcript(path) && lossy.contains("muse") {
+    if muse_route::is_session_transcript(path) && lossy.contains("muse") {
         return Some("muse".to_string());
     }
     if lossy.contains(".claude") {
         return Some("claude".to_string());
     }
-    if is_antigravity_transcript(path) {
+    if agy_route::is_compact_transcript(path) {
         return Some("antigravity".to_string());
     }
     None
@@ -3310,16 +3075,14 @@ pub(crate) fn grok_catalog_windows_in(
 /// newest `payload.model`, else `config.toml`'s `model`), from the `.codex` directory above
 /// `tpath`.
 fn codex_catalog_window(tpath: &Path, raw: &str) -> Option<u64> {
-    let codex_dir = tpath
-        .ancestors()
-        .find(|a| a.file_name().and_then(|s| s.to_str()) == Some(".codex"))?;
+    let codex_dir = codex_config::enclosing_config_home(tpath)?;
     let model = codex_rollout_settings(str_tail(raw, CLAUDE_TRANSCRIPT_TAIL_BYTES))
         .0
         .or_else(|| {
-            read_toml_file(&codex_dir.join("config.toml"))
-                .and_then(|c| toml_non_empty_str(&c, "model"))
+            let config = read_toml_file(&codex_config::config_path(codex_dir))?;
+            codex_config::configured_model(&config).map(str::to_owned)
         })?;
-    let cache = read_json_file(&codex_dir.join("models_cache.json"))?;
+    let cache = read_json_file(&codex_model_cache_path(codex_dir))?;
     codex_context_window_for_model(&cache, &model)
 }
 
@@ -3436,38 +3199,8 @@ fn context_usage_for_transcript(
         && let Some(raw) = files.raw(tpath_str)
     {
         let configured_max = read_codex_configured_context_window(&tpath);
-        for line in raw.lines().rev() {
-            let trimmed_line = line.trim();
-            if trimmed_line.is_empty() || !trimmed_line.contains("\"token_count\"") {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed_line) else {
-                continue;
-            };
-            if val.get("type").and_then(Value::as_str) != Some("event_msg")
-                || val.pointer("/payload/type").and_then(Value::as_str) != Some("token_count")
-            {
-                continue;
-            }
-            let used_tokens = val
-                .pointer("/payload/info/last_token_usage/total_tokens")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-                .or_else(|| {
-                    val.pointer("/payload/info/total_token_usage/total_tokens")
-                        .and_then(Value::as_u64)
-                        .filter(|&n| n > 0)
-                });
-            let Some(used_tokens) = used_tokens else {
-                continue;
-            };
-            let (max_tokens, source) = if let Some(n) = configured_max {
-                (n, ContextWindowSource::Reported)
-            } else if let Some(n) = val
-                .pointer("/payload/info/model_context_window")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-            {
+        if let Some(usage) = codex_latest_context_usage(raw) {
+            let (max_tokens, source) = if let Some(n) = configured_max.or(usage.reported_max) {
                 (n, ContextWindowSource::Reported)
             } else if let Some(n) = codex_catalog_window(&tpath, raw) {
                 (n, ContextWindowSource::Catalog)
@@ -3479,7 +3212,7 @@ fn context_usage_for_transcript(
             };
             // `max_context_window` in the cache is a cap, not a list of selectable sizes.
             return Some(SessionContextUsage::new(
-                used_tokens,
+                usage.used_tokens,
                 max_tokens,
                 source,
                 Vec::new(),
@@ -3495,7 +3228,7 @@ fn context_usage_for_transcript(
         }
     }
 
-    if is_muse_session_transcript(&tpath)
+    if muse_route::is_session_transcript(&tpath)
         && let Some(raw) = files.raw(tpath_str)
         && let Some(usage) = muse_transcript::latest_completed_context_usage(raw)
     {
@@ -3583,7 +3316,7 @@ fn context_usage_for_transcript(
         }
     }
 
-    if is_antigravity_transcript(&tpath)
+    if agy_route::is_compact_transcript(&tpath)
         && let Some(raw) = files.raw(tpath_str)
         && let Some(usage) = antigravity_context_from_transcript(raw)
     {
@@ -3756,38 +3489,25 @@ pub(crate) fn read_session_transcript_observation_from_snapshot(
     )
 }
 
-/// A lower step rewinds. Step 0 or 1 also rewinds when it repeats.
-/// A repeat above 1 is the same step, such as a command moving to the background.
-/// `step < prev || step <= 1` is wrong: it rewinds the normal `0 -> 1` transition.
-fn agy_step_is_rewind(step: u64, prev: u64) -> bool {
-    step < prev || (step <= 1 && step <= prev)
-}
-
-/// Apply [`agy_step_is_rewind`]. `step_index` 0 drops any saved step 0 turn before
-/// the clear. A displayable step 0 line is saved again after it is pushed. A later
-/// rewind keeps that turn.
+/// Apply native rewind evidence to the assembled turns. Keep the last displayed
+/// step-zero turn when rewinding to a later index.
 fn apply_agy_step_rewind(
-    step_index: Option<u64>,
-    last_step_index: &mut Option<u64>,
+    step: agy_transcript::StepObservation,
     step_zero_turn: &mut Option<TranscriptTurn>,
     turns: &mut Vec<TranscriptTurn>,
 ) {
-    let Some(step) = step_index else {
-        return;
-    };
-    if step == 0 {
+    if step.index == 0 {
         *step_zero_turn = None;
     }
-    if last_step_index.is_some_and(|prev| agy_step_is_rewind(step, prev)) {
+    if step.rewound {
         turns.clear();
-        if step > 0
+        if step.index > 0
             && let Some(mut zero) = step_zero_turn.clone()
         {
             zero.index = 0;
             turns.push(zero);
         }
     }
-    *last_step_index = Some(step);
 }
 
 fn remember_agy_step_zero(
@@ -3808,7 +3528,7 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
     #[cfg(test)]
     cost_counters::bump(&cost_counters::TRANSCRIPT_PARSES);
     let mut turns = Vec::new();
-    let mut last_step_index: Option<u64> = None;
+    let mut steps = agy_transcript::StepSequence::default();
     let mut step_zero_turn: Option<TranscriptTurn> = None;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -3821,13 +3541,11 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
         let Some(obj) = val.as_object() else {
             continue;
         };
-        let step_index = obj.get("step_index").and_then(Value::as_u64);
-        apply_agy_step_rewind(
-            step_index,
-            &mut last_step_index,
-            &mut step_zero_turn,
-            &mut turns,
-        );
+        let step = steps.observe(&val);
+        if let Some(step) = step {
+            apply_agy_step_rewind(step, &mut step_zero_turn, &mut turns);
+        }
+        let step_index = step.map(|step| step.index);
 
         let created_at = obj
             .get("created_at")
@@ -3993,14 +3711,14 @@ pub fn parse_jsonl_transcript(text: &str) -> Vec<TranscriptTurn> {
         let is_compact_summary = effective_role == "user"
             && obj.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
         if effective_role == "user" {
-            let trimmed_raw = raw_joined.trim();
-            if is_compact_summary
-                || obj.get("synthetic_reason").is_some()
-                || is_grok_scaffolding_turn(trimmed_raw)
-            {
+            if is_compact_summary || obj.get("synthetic_reason").is_some() {
                 effective_role = "system".to_string();
             } else {
-                raw_joined = strip_grok_user_query_wrapper(&raw_joined);
+                match classify_user_text(&raw_joined) {
+                    GrokUserText::Scaffolding => effective_role = "system".to_string(),
+                    GrokUserText::WrappedQuery(query) => raw_joined = query.to_owned(),
+                    GrokUserText::Plain => {}
+                }
             }
         }
         let (mut role, mut content) = if is_compact_summary {
@@ -4085,29 +3803,19 @@ fn handle_codex_rollout_line(
     created_at: Option<String>,
     turns: &mut Vec<TranscriptTurn>,
 ) -> bool {
-    let Some(top_type) = val.get("type").and_then(Value::as_str) else {
+    let Some(record) = rollout_record(val) else {
         return false;
     };
-    if matches!(top_type, "session_meta" | "turn_context" | "event_msg") {
-        return true;
-    }
-    if top_type != "response_item" {
-        return false;
-    }
-    let Some(payload) = val.get("payload") else {
-        return true;
-    };
-    let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
-    match ptype {
-        "message" => {
-            let raw_role = payload
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("assistant");
+    match record {
+        RolloutRecord::Ignored => {}
+        RolloutRecord::Message {
+            role: raw_role,
+            content,
+        } => {
             let mut content_parts = Vec::new();
             let mut thinking_parts = Vec::new();
             let mut tool_calls = Vec::new();
-            if let Some(c) = payload.get("content") {
+            if let Some(c) = content {
                 extract_content_and_tools(
                     c,
                     &mut content_parts,
@@ -4167,23 +3875,8 @@ fn handle_codex_rollout_line(
                 tool_calls,
                 created_at,
             });
-            true
         }
-        "reasoning" => {
-            let mut thinking_parts = Vec::new();
-            if let Some(summary_arr) = payload.get("summary").and_then(Value::as_array) {
-                for item in summary_arr {
-                    if let Some(s) = item.as_str() {
-                        if !s.trim().is_empty() {
-                            thinking_parts.push(s.to_string());
-                        }
-                    } else if let Some(t) = item.get("text").and_then(Value::as_str)
-                        && !t.trim().is_empty()
-                    {
-                        thinking_parts.push(t.to_string());
-                    }
-                }
-            }
+        RolloutRecord::Reasoning(thinking_parts) => {
             if !thinking_parts.is_empty() {
                 let index = turns.len();
                 turns.push(TranscriptTurn {
@@ -4195,41 +3888,29 @@ fn handle_codex_rollout_line(
                     created_at,
                 });
             }
-            true
         }
-        "custom_tool_call" | "function_call" => {
-            if let Some(tc) = parse_tool_call_item(payload) {
-                if let Some(prev) = turns.last_mut()
-                    && prev.role == "assistant"
-                    && prev.tool_calls.is_empty()
-                {
-                    prev.tool_calls.push(tc);
-                } else {
-                    let index = turns.len();
-                    turns.push(TranscriptTurn {
-                        index,
-                        role: "assistant".to_string(),
-                        content: String::new(),
-                        thinking: None,
-                        tool_calls: vec![tc],
-                        created_at,
-                    });
-                }
+        RolloutRecord::ToolCall { name, arguments } => {
+            let call = transcript_tool_call(name, arguments);
+            if let Some(prev) = turns.last_mut()
+                && prev.role == "assistant"
+                && prev.tool_calls.is_empty()
+            {
+                prev.tool_calls.push(call);
+            } else {
+                let index = turns.len();
+                turns.push(TranscriptTurn {
+                    index,
+                    role: "assistant".to_string(),
+                    content: String::new(),
+                    thinking: None,
+                    tool_calls: vec![call],
+                    created_at,
+                });
             }
-            true
         }
-        "custom_tool_call_output" | "function_call_output" => {
+        RolloutRecord::ToolOutput(output) => {
             let mut content_parts = Vec::new();
-            let mut thinking_parts = Vec::new();
-            let mut tool_calls = Vec::new();
-            if let Some(out) = payload.get("output") {
-                extract_content_and_tools(
-                    out,
-                    &mut content_parts,
-                    &mut thinking_parts,
-                    &mut tool_calls,
-                );
-            }
+            extract_content_and_tools(output, &mut content_parts, &mut Vec::new(), &mut Vec::new());
             let content = content_parts.join("\n");
             if !content.is_empty() {
                 let index = turns.len();
@@ -4242,174 +3923,9 @@ fn handle_codex_rollout_line(
                     created_at,
                 });
             }
-            true
-        }
-        _ => true,
-    }
-}
-
-/// Leading tags of the prompt scaffolding Grok writes as separate `user` rows: the
-/// `<user_info>` + `<rules>` preamble and `<system-reminder>` notices.
-const GROK_SCAFFOLDING_OPENERS: [&str; 4] =
-    ["<user_info>", "<rules>", "<user_rules", "<system-reminder>"];
-
-fn starts_with_grok_scaffolding(trimmed: &str) -> bool {
-    GROK_SCAFFOLDING_OPENERS
-        .iter()
-        .any(|tag| trimmed.starts_with(tag))
-}
-
-/// True for a Grok `user` row that is harness scaffolding, not an operator prompt: it opens
-/// with a scaffolding tag and carries no `<user_query>`. Only a leading tag counts, so a prompt
-/// that mentions `<rules>` mid-sentence is not scaffolding.
-fn is_grok_scaffolding_turn(trimmed: &str) -> bool {
-    !trimmed.contains("<user_query>") && starts_with_grok_scaffolding(trimmed)
-}
-
-fn strip_grok_user_query_wrapper(content: &str) -> String {
-    const OPEN: &str = "<user_query>";
-    const CLOSE: &str = "</user_query>";
-    let trimmed = content.trim();
-    let after_notice = trimmed
-        .strip_prefix("The user sent a message while you were working:\n")
-        .or_else(|| trimmed.strip_prefix("The user sent a message while you were working:\r\n"))
-        .unwrap_or(trimmed)
-        .trim_start();
-    // Scaffolding and the prompt can share one message. The prompt is then the last
-    // `<user_query>` block and everything around it is scaffolding.
-    let inner = if let Some(inner) = after_notice.strip_prefix(OPEN) {
-        inner
-    } else if starts_with_grok_scaffolding(after_notice)
-        && let Some(at) = after_notice.rfind(OPEN)
-    {
-        &after_notice[at + OPEN.len()..]
-    } else {
-        return content.to_string();
-    };
-    // A truncated block has no close tag and keeps the rest of the text.
-    let body = match inner.rfind(CLOSE) {
-        Some(at) => &inner[..at],
-        None => inner,
-    };
-    body.trim().to_string()
-}
-
-/// Wrapper tags Antigravity puts around operator and notice turns.
-const AGY_WRAPPER_TAGS: [&str; 5] = [
-    "user_request",
-    "additional_metadata",
-    "ephemeral_message",
-    "user_settings_change",
-    "context_summary",
-];
-
-/// Strip Antigravity `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<EPHEMERAL_MESSAGE>`,
-/// `<USER_SETTINGS_CHANGE>` and `<CONTEXT_SUMMARY>` wrappers from a user turn. Mirrors the UI's `stripAgyUserRequestWrapper`.
-///
-/// Content that does not start with one of these tags is returned unchanged, so a message
-/// that merely quotes a tag stays intact. Otherwise every `<ADDITIONAL_METADATA>`,
-/// `<USER_SETTINGS_CHANGE>` and `<CONTEXT_SUMMARY>` block is removed, every `<USER_REQUEST>` and `<EPHEMERAL_MESSAGE>` block is replaced by its trimmed
-/// inner text, runs of three or more newlines become two, and the result is trimmed.
-pub(crate) fn strip_agy_user_request_wrapper(content: &str) -> String {
-    if !starts_with_agy_wrapper_tag(content) {
-        return content.to_string();
-    }
-    let (without_metadata, _) =
-        replace_agy_blocks(content, "additional_metadata", |_| String::new());
-    // Settings notices and compaction summaries go before `<USER_REQUEST>` so a summary that
-    // quotes a request tag cannot be mistaken for one.
-    let (without_settings, _) =
-        replace_agy_blocks(&without_metadata, "user_settings_change", |_| String::new());
-    let (without_summary, _) =
-        replace_agy_blocks(&without_settings, "context_summary", |_| String::new());
-    let (without_request, _) = replace_agy_blocks(&without_summary, "user_request", |inner| {
-        inner.trim().to_string()
-    });
-    let (unwrapped, _) = replace_agy_blocks(&without_request, "ephemeral_message", |inner| {
-        inner.trim().to_string()
-    });
-    collapse_blank_runs(&unwrapped).trim().to_string()
-}
-
-/// True when `text` starts with `prefix`, ASCII case-insensitively. Only the leading bytes are
-/// compared: no copy of the text is made.
-fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
-    text.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
-/// True when `text` holds `needle` anywhere, ASCII case-insensitively, without a lowercase copy.
-fn contains_ignore_ascii_case(text: &str, needle: &str) -> bool {
-    let needle = needle.as_bytes();
-    !needle.is_empty()
-        && text
-            .as_bytes()
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
-fn starts_with_agy_wrapper_tag(content: &str) -> bool {
-    let head = content.trim_start();
-    AGY_WRAPPER_TAGS.iter().any(|tag| {
-        let bytes = head.as_bytes();
-        // `<tag>`: the tag name sits between a `<` and a `>`.
-        bytes.len() >= tag.len() + 2
-            && bytes[0] == b'<'
-            && bytes[1..=tag.len()].eq_ignore_ascii_case(tag.as_bytes())
-            && bytes[tag.len() + 1] == b'>'
-    })
-}
-
-/// True when the turn starts with an Antigravity wrapper tag and holds a complete
-/// `<EPHEMERAL_MESSAGE>` block: a system notice, not an operator message.
-fn is_agy_ephemeral_message(content: &str) -> bool {
-    starts_with_agy_wrapper_tag(content)
-        && replace_agy_blocks(content, "ephemeral_message", |_| String::new()).1
-}
-
-/// Replace each complete `<tag>...</tag>` block (ASCII case-insensitive, non-greedy) with
-/// `replace(inner)`. An opening tag with no closing tag is left as it is.
-fn replace_agy_blocks(text: &str, tag: &str, replace: impl Fn(&str) -> String) -> (String, bool) {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    // ASCII lowercasing keeps byte offsets, so indexes into `lowered` are valid in `text`.
-    let lowered = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    let mut found = false;
-    while let Some(rel_open) = lowered[cursor..].find(&open) {
-        let open_at = cursor + rel_open;
-        let inner_at = open_at + open.len();
-        let Some(rel_close) = lowered[inner_at..].find(&close) else {
-            break;
-        };
-        let close_at = inner_at + rel_close;
-        out.push_str(&text[cursor..open_at]);
-        out.push_str(&replace(&text[inner_at..close_at]));
-        cursor = close_at + close.len();
-        found = true;
-    }
-    out.push_str(&text[cursor..]);
-    (out, found)
-}
-
-/// Collapse every run of three or more newlines into exactly two.
-fn collapse_blank_runs(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut run = 0;
-    for ch in text.chars() {
-        if ch == '\n' {
-            run += 1;
-            if run <= 2 {
-                out.push(ch);
-            }
-        } else {
-            run = 0;
-            out.push(ch);
         }
     }
-    out
+    true
 }
 
 /// Return `true` when the latest turn in `turns` indicates the agent session is actively working
@@ -4836,19 +4352,13 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
     if let Some(turn) = normalize_hook_prompt_wire_turn(role, content) {
         return turn;
     }
-    let from_ephemeral = is_agy_ephemeral_message(content);
-    let unwrapped = strip_agy_user_request_wrapper(content);
-    // An Antigravity turn that is only metadata, a settings notice or a compaction summary
-    // holds no operator text. A summary may quote `<USER_REQUEST>`, so a leading
-    // `<CONTEXT_SUMMARY>` decides on its own unless the turn also has a closed request.
-    if starts_with_agy_wrapper_tag(content) {
-        let is_summary_only =
-            starts_with_ignore_ascii_case(content.trim_start(), "<context_summary>")
-                && !contains_ignore_ascii_case(content, "<user_request>");
-        if unwrapped.trim().is_empty() || is_summary_only {
-            return ("system".to_string(), unwrapped);
+    let (unwrapped, from_ephemeral) = match agy_transcript::inspect_wrapper(content) {
+        Some(wrapper) if wrapper.kind == WrapperKind::NoOperatorText => {
+            return ("system".to_string(), wrapper.content);
         }
-    }
+        Some(wrapper) => (wrapper.content, wrapper.kind == WrapperKind::Ephemeral),
+        None => (content.to_string(), false),
+    };
     let mut pasted_unwrapped = false;
     let unwrapped = if let Some(inner_paste) = strip_outer_pasted_content_wrapper(&unwrapped) {
         pasted_unwrapped = true;
@@ -4858,7 +4368,7 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
     };
     let content = unwrapped.as_str();
     let trimmed_content = content.trim();
-    let is_notice = trimmed_content.starts_with("[Notice] ");
+    let is_notice = agy_transcript::is_notice(trimmed_content);
     // A block in the middle of the text counts only after the harness's own preamble (or in a
     // `system` turn). An operator message that merely quotes the tag keeps its own text.
     let has_system_msg_block = trimmed_content.starts_with("<SYSTEM_MESSAGE>")
@@ -5040,7 +4550,7 @@ fn normalize_system_turn(role: &str, content: &str) -> (String, String) {
 
     // An Antigravity `[Notice]` or `<EPHEMERAL_MESSAGE>` is a system notice, never an
     // operator message, even though the transcript labels it as a user turn.
-    if from_ephemeral || inner.starts_with("[Notice] ") {
+    if from_ephemeral || agy_transcript::is_notice(inner) {
         return ("system".to_string(), inner.to_string());
     }
 
@@ -5144,20 +4654,27 @@ fn parse_tool_call_item(v: &Value) -> Option<TranscriptToolCall> {
         .get("name")
         .or_else(|| obj.get("tool_name"))
         .or_else(|| v.pointer("/function/name"))
-        .and_then(Value::as_str)?
-        .to_string();
-    let raw_args = obj
+        .and_then(Value::as_str)?;
+    let arguments = obj
         .get("arguments")
         .or_else(|| obj.get("input"))
         .or_else(|| obj.get("args"))
-        .or_else(|| v.pointer("/function/arguments"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let arguments = match raw_args {
-        Value::String(ref s) => serde_json::from_str::<Value>(s).unwrap_or(raw_args),
-        other => other,
+        .or_else(|| v.pointer("/function/arguments"));
+    Some(transcript_tool_call(name, arguments))
+}
+
+fn transcript_tool_call(name: &str, arguments: Option<&Value>) -> TranscriptToolCall {
+    let arguments = match arguments {
+        Some(Value::String(json)) => {
+            serde_json::from_str(json).unwrap_or_else(|_| Value::String(json.clone()))
+        }
+        Some(value) => value.clone(),
+        None => Value::Null,
     };
-    Some(TranscriptToolCall { name, arguments })
+    TranscriptToolCall {
+        name: name.to_string(),
+        arguments,
+    }
 }
 
 fn format_unix_micros_iso8601(micros: i64) -> Option<String> {
@@ -5525,10 +5042,13 @@ fn scan_workspace_for_arch_inner(
                 pkg_name,
                 fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
                     | fl_core::install::ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
                     | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
                     | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                     | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
                     | fl_core::install::MUSE_MODEL_EVIDENCE_PACKAGE
+                    | fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
             );
         let strict_leaf = uses_empty_dependency_marker
             || fl_core::install::PERMISSION_SYNTAX_PACKAGES.contains(&pkg_name)
@@ -5574,9 +5094,13 @@ fn scan_workspace_for_arch_inner(
                     || fl_core::install::HUB_ONLY_EVIDENCE_PACKAGES.contains(&target_pkg)
                     || matches!(
                         target_pkg,
-                        fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
+                        fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                            | fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
+                            | fl_core::install::CODEX_APP_SERVER_CLIENT_PACKAGE
                             | fl_core::install::CODEX_APP_SERVER_PROTOCOL_PACKAGE
                             | fl_core::install::CODEX_MODEL_EVIDENCE_PACKAGE
+                            | fl_core::install::CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
+                            | fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
                     )
                 {
                     package_deps.push(dep);
@@ -6824,24 +6348,24 @@ mod tests {
     #[test]
     fn route_evidence_rejects_outbound_dependencies() {
         for package in fl_core::install::ROUTE_EVIDENCE_PACKAGES {
-            let allowed: &[&str] = if matches!(
-                *package,
-                "ferrohost-claude-route-evidence" | "ferrohost-codex-route-evidence"
-            ) {
-                &["serde_json"]
-            } else {
-                &[]
+            let allowed: &[&str] = match *package {
+                "ferrohost-antigravity-route-evidence"
+                | "ferrohost-claude-route-evidence"
+                | "ferrohost-codex-route-evidence" => &["serde", "serde_json"],
+                "ferrohost-grok-route-evidence" | "ferrohost-muse-route-evidence" => {
+                    &["ferrohost-contracts", "serde", "serde_json"]
+                }
+                _ => &[],
             };
             assert_isolated_evidence_leaf(package, allowed);
         }
     }
 
     #[test]
-    fn antigravity_connect_rpc_isolation_allows_only_serde_json() {
-        assert_isolated_evidence_leaf(
-            fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE,
-            &["serde_json"],
-        );
+    fn antigravity_connect_rpc_dependencies_are_limited_to_json_and_http() {
+        const PACKAGE: &str = fl_core::install::ANTIGRAVITY_CONNECT_RPC_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json", "ureq"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
     }
 
     #[test]
@@ -6876,8 +6400,11 @@ mod tests {
     }
 
     #[test]
-    fn claude_quota_evidence_is_dependency_free_and_hub_only() {
-        assert_hub_only_evidence_leaf(fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE, &[]);
+    fn claude_quota_evidence_is_serde_json_only_and_hub_only() {
+        assert_hub_only_evidence_leaf(
+            fl_core::install::CLAUDE_QUOTA_EVIDENCE_PACKAGE,
+            &["serde_json"],
+        );
     }
 
     #[test]
@@ -6897,6 +6424,18 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_transcript_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
+    }
+
+    #[test]
+    fn grok_transcript_evidence_is_dependency_free_and_hub_only() {
+        assert_hub_only_evidence_leaf(fl_core::install::GROK_TRANSCRIPT_EVIDENCE_PACKAGE, &[]);
+    }
+
+    #[test]
     fn claude_transcript_evidence_is_serde_json_only_and_hub_only() {
         assert_hub_only_evidence_leaf(
             fl_core::install::CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE,
@@ -6905,10 +6444,17 @@ mod tests {
     }
 
     #[test]
-    fn codex_usage_evidence_is_serde_json_only_and_hub_only() {
+    fn codex_transcript_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::CODEX_TRANSCRIPT_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
+    }
+
+    #[test]
+    fn codex_usage_evidence_is_hub_only_and_allows_only_base64_and_serde_json() {
         assert_hub_only_evidence_leaf(
             fl_core::install::CODEX_USAGE_EVIDENCE_PACKAGE,
-            &["serde_json"],
+            &["base64", "serde_json"],
         );
     }
 
@@ -6921,11 +6467,10 @@ mod tests {
     }
 
     #[test]
-    fn muse_transcript_evidence_is_serde_json_only_and_hub_only() {
-        assert_hub_only_evidence_leaf(
-            fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
-            &["serde_json"],
-        );
+    fn muse_transcript_evidence_is_serde_json_only_and_shared_only_by_its_consumers() {
+        const PACKAGE: &str = fl_core::install::MUSE_TRANSCRIPT_EVIDENCE_PACKAGE;
+        assert_isolated_evidence_leaf(PACKAGE, &["serde_json"]);
+        assert_native_leaf_ingress(PACKAGE, &["fl-hub", "fl-wire"], "fl-cli");
     }
 
     fn assert_hub_only_evidence_leaf(package: &str, allowed_dependencies: &[&str]) {
@@ -7073,6 +6618,9 @@ inherited = { package = "ferrohost-adapter-antigravity", version = "1" }
                 r#"{clean}
 [dependencies]
 json_syntax = {{ package = "serde_json", version = "1" }}
+base64_codec = {{ package = "base64", version = "0.22" }}
+serde_syntax = {{ package = "serde", version = "1" }}
+contracts = {{ package = "ferrohost-contracts", version = "1" }}
 toml_syntax = {{ package = "toml", version = "1" }}
 
 [dev-dependencies]
@@ -7089,6 +6637,9 @@ inherited.workspace = true
         .unwrap();
         let expected = [
             "serde_json",
+            "base64",
+            "serde",
+            "ferrohost-contracts",
             "toml",
             package,
             "fl-mcp",
@@ -7198,6 +6749,68 @@ inherited.workspace = true
         }
         fs::write(&workspace_manifest, &allowed).unwrap();
         assert_eq!(forbidden(&model), expected_components);
+    }
+
+    #[test]
+    fn codex_rollout_records_preserve_ordered_turns_and_generic_fallback() {
+        let jsonl = r##"
+not json
+[]
+{"role":"user","content":"generic missing type"}
+{"type":42,"role":"user","content":"generic nonstring type"}
+{"type":"other","role":"user","content":"generic unknown type"}
+{"type":"session_meta","role":"user","content":"ignore metadata"}
+{"type":"turn_context","role":"user","content":"ignore context"}
+{"type":"event_msg","role":"user","content":"ignore event"}
+{"type":"response_item","role":"user","content":"ignore missing payload"}
+{"type":"response_item","payload":false,"role":"user","content":"ignore malformed payload"}
+{"type":"response_item","payload":{"type":"future"},"role":"user","content":"ignore unknown payload type"}
+{"type":"response_item","payload":{"type":"message"}}
+{"type":"response_item","payload":{"type":"reasoning","summary":["   ",{"text":false},25]}}
+{"type":"response_item","payload":{"type":"reasoning","summary":[" first ",{"text":"second"},{"text":"  "},null,"third"]}}
+{"type":"response_item","timestamp":"message-time","payload":{"type":"message","role":42,"content":[{"type":"output_text","text":"answer"}]}}
+{"type":"response_item","timestamp":"attached-time","payload":{"type":"function_call","name":"primary","tool_name":"shadowed","arguments":"{\"answer\":42}","input":false}}
+{"type":"response_item","timestamp":"standalone-time","payload":{"type":"custom_tool_call","tool_name":"custom","input":"raw input","args":false}}
+{"type":"response_item","payload":{"type":"function_call","function":{"name":"nested","arguments":"[1,2]"}}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"args","args":{"x":1}}}
+{"type":"response_item","payload":{"type":"function_call","name":"null-wins","arguments":null,"input":{"shadowed":true}}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":null,"tool_name":"suppressed"}}
+{"type":"response_item","payload":{"type":"function_call","name":"defaults"}}
+{"type":"response_item","payload":{"type":"function_call_output","output":"function result"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"thinking","text":"discard thinking"},{"type":"tool_use","name":"discard call"},{"type":"tool_result","content":[{"type":"text","text":"nested result"}]},"tail"]}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","output":{}}}
+{"type":"response_item","role":"user","content":"ignore tool output without output","payload":{"type":"function_call_output"}}
+{"type":"response_item","payload":{"type":"message","role":"developer","content":"instruction"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /project"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":"<user_shell_command>output</user_shell_command>"}}
+{"type":"response_item","created_at":"reasoning-time","timestamp":"shadowed-time","payload":{"type":"reasoning","summary":[{"text":"follow-up"}]}}
+{"type":"response_item","timestamp":"answer-time","payload":{"type":"message","role":"assistant","content":"merged"}}
+{"type":"response_item","payload":{"type":"reasoning","summary":[{"text":"standalone"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"thinking","thinking":"explicit"},{"type":"output_text","text":"separate"}]}}
+"##;
+        let turns = parse_jsonl_transcript(jsonl);
+        assert_eq!(
+            serde_json::to_value(turns).unwrap(),
+            serde_json::json!([
+                {"index":0,"role":"user","content":"generic missing type","tool_calls":[]},
+                {"index":1,"role":"user","content":"generic nonstring type","tool_calls":[]},
+                {"index":2,"role":"user","content":"generic unknown type","tool_calls":[]},
+                {"index":3,"role":"assistant","content":"answer","thinking":" first \nsecond\nthird","tool_calls":[{"name":"primary","arguments":{"answer":42}}],"created_at":"message-time"},
+                {"index":4,"role":"assistant","content":"","tool_calls":[{"name":"custom","arguments":"raw input"}],"created_at":"standalone-time"},
+                {"index":5,"role":"assistant","content":"","tool_calls":[{"name":"nested","arguments":[1,2]}]},
+                {"index":6,"role":"assistant","content":"","tool_calls":[{"name":"args","arguments":{"x":1}}]},
+                {"index":7,"role":"assistant","content":"","tool_calls":[{"name":"null-wins","arguments":null}]},
+                {"index":8,"role":"assistant","content":"","tool_calls":[{"name":"defaults","arguments":null}]},
+                {"index":9,"role":"tool","content":"function result","tool_calls":[]},
+                {"index":10,"role":"tool","content":"nested result\ntail","tool_calls":[]},
+                {"index":11,"role":"system","content":"instruction","tool_calls":[]},
+                {"index":12,"role":"system","content":"# AGENTS.md instructions for /project","tool_calls":[]},
+                {"index":13,"role":"tool","content":"<user_shell_command>output</user_shell_command>","tool_calls":[]},
+                {"index":14,"role":"assistant","content":"merged","thinking":"follow-up","tool_calls":[],"created_at":"reasoning-time"},
+                {"index":15,"role":"assistant","content":"","thinking":"standalone","tool_calls":[]},
+                {"index":16,"role":"assistant","content":"separate","thinking":"explicit","tool_calls":[]}
+            ])
+        );
     }
 
     #[test]
@@ -7994,25 +7607,25 @@ inherited.workspace = true
     }
 
     #[test]
-    fn strip_agy_user_request_wrapper_mirrors_the_ui_twin() {
+    fn normalize_agy_user_request_wrapper_mirrors_the_ui_twin() {
         let raw = "<USER_REQUEST>\nPlease continue\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-10-29T18:44:28Z.\n</ADDITIONAL_METADATA>";
-        assert_eq!(strip_agy_user_request_wrapper(raw), "Please continue");
+        assert_eq!(normalize_system_turn("user", raw).1, "Please continue");
 
         // Metadata first, mixed case tags, and blank-line runs collapse to one blank line.
         let raw = "<additional_metadata>\nx\n</additional_metadata>\n\n\n<User_Request>\n a\n\n\n\nb \n</User_Request>";
-        assert_eq!(strip_agy_user_request_wrapper(raw), "a\n\nb");
+        assert_eq!(normalize_system_turn("user", raw).1, "a\n\nb");
 
         let raw = "<EPHEMERAL_MESSAGE>\n[Notice] stopped\n</EPHEMERAL_MESSAGE>";
-        assert_eq!(strip_agy_user_request_wrapper(raw), "[Notice] stopped");
+        assert_eq!(normalize_system_turn("user", raw).1, "[Notice] stopped");
 
         // A tag that is not at the start is quoted text and stays intact.
         let quoted = "Here is a snippet:\n<USER_REQUEST>\nhello\n</USER_REQUEST>";
-        assert_eq!(strip_agy_user_request_wrapper(quoted), quoted);
-        assert_eq!(strip_agy_user_request_wrapper(""), "");
+        assert_eq!(normalize_system_turn("user", quoted).1, quoted);
+        assert_eq!(normalize_system_turn("user", "").1, "");
 
         // An unclosed tag is left alone rather than swallowing the rest.
         assert_eq!(
-            strip_agy_user_request_wrapper("<USER_REQUEST>\nno close"),
+            normalize_system_turn("user", "<USER_REQUEST>\nno close").1,
             "<USER_REQUEST>\nno close"
         );
     }
@@ -8093,13 +7706,12 @@ inherited.workspace = true
         let two = format!(
             "{GROK_SKILLS}\n<user_query>\nold\n</user_query>\n<user_query>\nnew\n</user_query>"
         );
-        assert_eq!(strip_grok_user_query_wrapper(&two), "new");
+        assert_eq!(grok_roles_and_content(&[&two])[0].1, "new");
 
         // A truncated block keeps the rest of the text.
         let cut = format!("{GROK_SKILLS}\n<user_query>\nhalf a prompt");
-        assert_eq!(strip_grok_user_query_wrapper(&cut), "half a prompt");
         assert_eq!(
-            strip_grok_user_query_wrapper("<user_query>\nhalf a prompt"),
+            grok_roles_and_content(&["<user_query>\nhalf a prompt"])[0].1,
             "half a prompt"
         );
         let turns = grok_roles_and_content(&[&cut]);
@@ -8111,7 +7723,7 @@ inherited.workspace = true
         // A mid-run notice before the query is dropped too.
         let notice =
             "The user sent a message while you were working:\n<user_query>\nAlso x\n</user_query>";
-        assert_eq!(strip_grok_user_query_wrapper(notice), "Also x");
+        assert_eq!(grok_roles_and_content(&[notice])[0].1, "Also x");
     }
 
     #[test]
@@ -8128,8 +7740,31 @@ inherited.workspace = true
                 vec![("user".to_string(), text.to_string())],
                 "{text}"
             );
-            assert_eq!(strip_grok_user_query_wrapper(text), text);
         }
+    }
+
+    #[test]
+    fn native_wrappers_preserve_notice_and_prompt_precedence_in_mixed_rows() {
+        let rows = [
+            grok_user_line("<rules><user_query><EPHEMERAL_MESSAGE>status</EPHEMERAL_MESSAGE></user_query>"),
+            grok_user_line("<EPHEMERAL_MESSAGE>[Operator Prompt via FerroDeck — from owner]\n\noperator wins</EPHEMERAL_MESSAGE>"),
+            serde_json::json!({"type":"user", "isCompactSummary":true, "content":"<USER_REQUEST>compacted</USER_REQUEST>"}).to_string(),
+            serde_json::json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text","text":"<rules>Codex payload</rules>"}]}}).to_string(),
+        ];
+        let turns = parse_jsonl_transcript(&rows.join("\n"));
+        let roles_and_content: Vec<_> = turns
+            .iter()
+            .map(|turn| (turn.role.as_str(), turn.content.as_str()))
+            .collect();
+        assert_eq!(
+            roles_and_content,
+            [
+                ("system", "status"),
+                ("user", "operator wins"),
+                ("system", "<USER_REQUEST>compacted</USER_REQUEST>"),
+                ("user", "<rules>Codex payload</rules>"),
+            ]
+        );
     }
 
     #[test]
@@ -8156,7 +7791,6 @@ inherited.workspace = true
 
         // A real request with trailing metadata + settings change renders just the request.
         let raw = format!("<USER_REQUEST>\nPlease continue\n</USER_REQUEST>\n{meta}\n{settings}");
-        assert_eq!(strip_agy_user_request_wrapper(&raw), "Please continue");
         let (role, content) = normalize_system_turn("user", &raw);
         assert_eq!(
             (role.as_str(), content.as_str()),
@@ -8165,7 +7799,7 @@ inherited.workspace = true
 
         // Case-insensitive, as the other wrappers are.
         let lower = "<user_request>\nhi\n</user_request>\n<user_settings_change>\nx\n</user_settings_change>";
-        assert_eq!(strip_agy_user_request_wrapper(lower), "hi");
+        assert_eq!(normalize_system_turn("user", lower).1, "hi");
 
         // Metadata plus settings change and nothing else: system, empty.
         let raw = format!("{meta}\n{settings}");
@@ -10041,7 +9675,7 @@ inherited.workspace = true
         fs::create_dir_all(&codex).unwrap();
         fs::write(
             codex.join("config.toml"),
-            "model = \"gpt-6.1-terra\"\nmodel_reasoning_effort = \"high\"\n",
+            "model = \" gpt-6.1-terra \"\nmodel_reasoning_effort = \" high \"\n",
         )
         .unwrap();
         fs::write(
@@ -11076,8 +10710,8 @@ inherited.workspace = true
             tmux_target: Some("Ada:grok".into()),
             tmux_pane: None,
         };
-        assert!(!crate::api::route_matches_session_id(&route, "grok-ada"));
-        assert!(!crate::api::route_matches_session_id(&route, ""));
+        assert!(!route.matches_session_id("grok-ada"));
+        assert!(!route.matches_session_id(""));
     }
 
     #[test]
@@ -12663,6 +12297,124 @@ inherited.workspace = true
 
     #[cfg(unix)]
     #[test]
+    fn codex_auth_reads_only_normalized_plan_evidence_from_the_id_token_payload() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+        use serde_json::json;
+
+        let home = TempDir::new().unwrap();
+        let codex = home.path().join(".codex");
+        fs::create_dir(&codex).unwrap();
+        let auth_path = codex.join("auth.json");
+        let claims = |plan: &str| json!({"https://api.openai.com/auth":{"chatgpt_plan_type":plan}});
+        let auth = |id_token: &str| {
+            json!({"tokens":{"id_token":id_token,"access_token":"unused-fixture"}}).to_string()
+        };
+        let token = |payload: &str| auth(&format!("header.{payload}.signature"));
+        let encoded_claims = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
+
+        let mut plan_json = claims("  T-1_A  ").to_string();
+        while plan_json.len() % 3 != 1 {
+            plan_json.push(' ');
+        }
+        let unpadded = URL_SAFE_NO_PAD.encode(&plan_json);
+        let padded = URL_SAFE.encode(&plan_json);
+        assert!(padded.ends_with("=="));
+        let max_plan = "x".repeat(64);
+        let oversize_plan = "x".repeat(65);
+        let cases = [
+            ("unpadded", token(&unpadded), Some("T-1_A")),
+            ("padded", token(&padded), Some("T-1_A")),
+            (
+                "outer empty segments",
+                auth(&format!(".{unpadded}.")),
+                Some("T-1_A"),
+            ),
+            (
+                "legacy spelling",
+                token(&encoded_claims(claims("\t PRO_LITE \n"))),
+                Some("pro"),
+            ),
+            (
+                "maximum length after trim",
+                token(&encoded_claims(claims(&format!(" {max_plan} ")))),
+                Some(max_plan.as_str()),
+            ),
+            (
+                "oversize plan",
+                token(&encoded_claims(claims(&oversize_plan))),
+                None,
+            ),
+            (
+                "internal space",
+                token(&encoded_claims(claims("pro plus"))),
+                None,
+            ),
+            (
+                "punctuation",
+                token(&encoded_claims(claims("pro.plus"))),
+                None,
+            ),
+            ("non-ASCII", token(&encoded_claims(claims("plús"))), None),
+            (
+                "empty after trim",
+                token(&encoded_claims(claims(" \t "))),
+                None,
+            ),
+            ("missing segments", auth(&unpadded), None),
+            (
+                "missing signature segment",
+                auth(&format!("header.{unpadded}")),
+                None,
+            ),
+            (
+                "extra segment",
+                auth(&format!("header.{unpadded}.signature.")),
+                None,
+            ),
+            ("empty payload", auth("header..signature"), None),
+            ("invalid encoding", token("!!!"), None),
+            (
+                "invalid payload JSON",
+                token(&URL_SAFE_NO_PAD.encode("not json")),
+                None,
+            ),
+            ("malformed auth JSON", "{".to_owned(), None),
+            (
+                "missing namespaced claim",
+                token(&encoded_claims(json!({"chatgpt_plan_type":"test"}))),
+                None,
+            ),
+            (
+                "wrong claim type",
+                token(&encoded_claims(
+                    json!({"https://api.openai.com/auth":{"chatgpt_plan_type":1}}),
+                )),
+                None,
+            ),
+            (
+                "wrong token type",
+                json!({"tokens":{"id_token":[unpadded]}}).to_string(),
+                None,
+            ),
+            (
+                "claim in access token",
+                json!({"tokens":{"access_token":format!("header.{unpadded}.signature")}})
+                    .to_string(),
+                None,
+            ),
+        ];
+
+        for (label, bytes, expected) in cases {
+            fs::write(&auth_path, bytes).unwrap();
+            let actual = codex_auth_plan(Some(home.path()));
+            assert_eq!(actual.as_deref(), expected, "{label}");
+            println!("{label}: {actual:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn codex_auth_override_directory_swap_never_reads_outside_home() {
         use base64::Engine as _;
         use std::os::unix::fs::symlink;
@@ -14118,6 +13870,43 @@ inherited.workspace = true
     }
 
     #[test]
+    fn transcript_candidate_lookup_preserves_precedence_and_lexical_paths() {
+        let home = TempDir::new().unwrap();
+        let intermediary = home.path().join("intermediary");
+        fs::create_dir(&intermediary).unwrap();
+        let spelled_home = intermediary.join("..");
+        let id = "session-42";
+        let candidates = [
+            ".gemini/antigravity-cli/brain/session-42/.system_generated/logs/transcript.jsonl",
+            ".local/share/muse/sessions/session-42/session.jsonl",
+            ".grok/sessions/session-42/chat_history.jsonl",
+            ".grok/sessions/session-42.jsonl",
+            ".grok/sessions/group/session-42/chat_history.jsonl",
+            ".claude/projects/session-42/chat_history.jsonl",
+            ".codex/sessions/session-42/session.jsonl",
+            ".local/share/muse/deep/rollout-session-42.jsonl",
+        ];
+        for candidate in candidates {
+            write_transcript(home.path(), candidate, b"{}\n");
+        }
+        write_transcript(
+            home.path(),
+            ".claude/cache/session-42/chat_history.jsonl",
+            b"{}\n",
+        );
+        for candidate in candidates {
+            let expected = spelled_home.join(candidate.split('/').collect::<PathBuf>());
+            assert_eq!(
+                find_transcript_file_in_home(&spelled_home, id),
+                Some(expected.display().to_string()),
+                "{candidate}",
+            );
+            fs::remove_file(expected).unwrap();
+        }
+        assert_eq!(find_transcript_file_in_home(&spelled_home, id), None);
+    }
+
+    #[test]
     fn utc_offset_with_multibyte_text_is_rejected_not_a_panic() {
         // `+1é1` is four bytes after the sign, so a byte split at 2 lands inside `é`.
         for raw in [
@@ -14448,38 +14237,44 @@ inherited.workspace = true
     fn agy_wrappers_handle_unclosed_nested_mixed_case_and_multibyte_text() {
         // Unclosed: left as it is.
         assert_eq!(
-            strip_agy_user_request_wrapper("<USER_REQUEST>no close"),
+            normalize_system_turn("user", "<USER_REQUEST>no close").1,
             "<USER_REQUEST>no close"
         );
         // Mixed case and multibyte text around the tags keep the byte offsets right.
         assert_eq!(
-            strip_agy_user_request_wrapper(
+            normalize_system_turn(
+                "user",
                 "<User_Request>\u{130}\u{e9}\u{1f600} hi</USER_REQUEST>"
-            ),
+            )
+            .1,
             "\u{130}\u{e9}\u{1f600} hi"
         );
         assert_eq!(
-            strip_agy_user_request_wrapper(
+            normalize_system_turn(
+                "user",
                 "<USER_REQUEST>a</USER_REQUEST>\u{e9}<ADDITIONAL_METADATA>m</ADDITIONAL_METADATA>"
-            ),
+            )
+            .1,
             "a\u{e9}"
         );
         // Nested same-name tags: non-greedy, so the first close ends the block.
         assert_eq!(
-            strip_agy_user_request_wrapper(
+            normalize_system_turn(
+                "user",
                 "<USER_REQUEST><USER_REQUEST>a</USER_REQUEST>b</USER_REQUEST>"
-            ),
+            )
+            .1,
             "<USER_REQUEST>ab</USER_REQUEST>"
         );
         // Text that only quotes a tag is untouched.
         assert_eq!(
-            strip_agy_user_request_wrapper("say <USER_REQUEST>x</USER_REQUEST>"),
+            normalize_system_turn("user", "say <USER_REQUEST>x</USER_REQUEST>").1,
             "say <USER_REQUEST>x</USER_REQUEST>"
         );
         // A long run of opens with no close must stay linear.
         let many = "<user_request>".repeat(100_000);
         let started = std::time::Instant::now();
-        assert_eq!(strip_agy_user_request_wrapper(&many), many);
+        assert_eq!(normalize_system_turn("user", &many).1, many);
         assert!(started.elapsed() < Duration::from_secs(5));
         // A closed ephemeral block is a system notice.
         let (role, content) = normalize_system_turn(
@@ -14839,6 +14634,49 @@ inherited.workspace = true
     }
 
     #[test]
+    fn codex_context_usage_keeps_legacy_path_and_row_selection() {
+        let home = TempDir::new().unwrap();
+        let raw = concat!(
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":8},"model_context_window":80}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":0},"total_token_usage":{"total_tokens":21},"model_context_window":210}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"token_\u0063ount","info":{"last_token_usage":{"total_tokens":31},"model_context_window":310}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":410}}}"#,
+        );
+
+        let substring_only = home.path().join("retained.codex-copy");
+        let outer_config = home.path().join(".codex");
+        let nearest_config = outer_config.join("archive/.codex");
+        for dir in [&substring_only, &nearest_config] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("observed.jsonl"), raw).unwrap();
+        }
+        fs::write(
+            outer_config.join("config.toml"),
+            "model_context_window = 900\n",
+        )
+        .unwrap();
+        fs::write(
+            nearest_config.join("config.toml"),
+            "model_context_window_shadow = 100\nmodel_context_window = 0\nmodel_context_window = legacy(5_00) # 9\n",
+        )
+        .unwrap();
+        for (dir, max_tokens) in [(substring_only, 210), (nearest_config, 500)] {
+            assert_eq!(
+                context_at(&dir.join("observed.jsonl")),
+                Some(SessionContextUsage {
+                    used_tokens: 21,
+                    max_tokens,
+                    source: ContextWindowSource::Reported,
+                    offered_windows: Vec::new(),
+                }),
+            );
+        }
+    }
+
+    #[test]
     fn codex_discovery_keeps_cache_order_and_uses_the_first_exact_window() {
         let home = TempDir::new().unwrap();
         let path = codex_rollout(
@@ -14876,6 +14714,32 @@ inherited.workspace = true
         cache["models"][1]["context_window"] = serde_json::json!(u64::MAX);
         fs::write(&cache_path, cache.to_string()).unwrap();
         assert_eq!(codex_catalog_window(&path, &raw), Some(u64::MAX));
+    }
+
+    #[test]
+    fn codex_catalog_window_uses_the_nearest_codex_directory() {
+        let home = TempDir::new().unwrap();
+        let outer = home.path().join(".codex");
+        let inner = outer.join("nested/.codex");
+        let rollouts = inner.join("sessions");
+        fs::create_dir_all(&rollouts).unwrap();
+        for (dir, window) in [(&outer, 100), (&inner, 200)] {
+            fs::write(dir.join("config.toml"), "model = \" model-a \"\n").unwrap();
+            fs::write(
+                dir.join("models_cache.json"),
+                serde_json::json!({"models": [{"slug": "model-a", "context_window": window}]})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        let path = rollouts.join("rollout.jsonl");
+        assert_eq!(codex_catalog_window(&path, ""), Some(200));
+
+        // An unusable inner default does not fall through to the outer config.
+        fs::write(inner.join("config.toml"), "model = 42\n").unwrap();
+        assert_eq!(codex_catalog_window(&path, ""), None);
+        let raw = r#"{"type":"turn_context","payload":{"model":"model-a"}}"#;
+        assert_eq!(codex_catalog_window(&path, raw), Some(200));
     }
 
     #[test]

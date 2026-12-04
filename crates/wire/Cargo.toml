@@ -12,19 +12,23 @@ wire-test-isolation = ["dep:tempfile", "fl-host-proto/hub-test-isolation", "fl-s
 tempfile = { workspace = true, optional = true }
 anyhow.workspace = true
 base64.workspace = true
+ferrohost-antigravity-connect-rpc = { path = "../../submodules/FerroHost/adapters/antigravity/connect-rpc" }
 ferrohost-antigravity-model-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/model-evidence" }
 ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/route-evidence" }
+ferrohost-antigravity-transcript-evidence = { path = "../../submodules/FerroHost/adapters/antigravity/transcript-evidence" }
 ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
 ferrohost-claude-terminal = { path = "../../submodules/FerroHost/adapters/claude/terminal" }
 ferrohost-codex-app-server-client = { path = "../../submodules/FerroHost/adapters/codex/app-server-client" }
 ferrohost-codex-route-evidence = { path = "../../submodules/FerroHost/adapters/codex/route-evidence" }
 ferrohost-codex-terminal = { path = "../../submodules/FerroHost/adapters/codex/terminal" }
+ferrohost-codex-transcript-evidence = { path = "../../submodules/FerroHost/adapters/codex/transcript-evidence" }
 ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
 ferrohost-grok-route-evidence = { path = "../../submodules/FerroHost/adapters/grok/route-evidence" }
 ferrohost-grok-terminal = { path = "../../submodules/FerroHost/adapters/grok/terminal" }
 ferrohost-lemonade-terminal = { path = "../../submodules/FerroHost/adapters/lemonade/terminal" }
 ferrohost-muse-route-evidence = { path = "../../submodules/FerroHost/adapters/muse/route-evidence" }
 ferrohost-muse-terminal = { path = "../../submodules/FerroHost/adapters/muse/terminal" }
+ferrohost-muse-transcript-evidence = { path = "../../submodules/FerroHost/adapters/muse/transcript-evidence" }
 ferrohost-ollama-terminal = { path = "../../submodules/FerroHost/adapters/ollama/terminal" }
 fl-core = { path = "../core" }
 fl-host-proto = { path = "../../submodules/FerroHost/proto" }
@@ -34,7 +38,7 @@ ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 socket2 = "0.6"
 thiserror.workspace = true

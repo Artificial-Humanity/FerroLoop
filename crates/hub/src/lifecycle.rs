@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_connect_rpc::control::delete_trajectory;
 use ferrohost_codex_config_syntax as codex_config;
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, AreaRecord, RegisterAgentArgs,
@@ -38,7 +39,7 @@ use fl_wire::identity::{
 use fl_wire::vendor_adapter::{StartupPromptRule, VendorCliAdapter};
 use serde::{Deserialize, Serialize};
 
-use crate::api::{reforge_role_label, route_matches_session_id, synthesize_decommission_prompt};
+use crate::api::{reforge_role_label, synthesize_decommission_prompt};
 
 pub(crate) mod blockers;
 mod exit_evidence;
@@ -6743,7 +6744,7 @@ fn route_in(
     routes
         .entries
         .values()
-        .find(|e| route_matches_session_id(&e.route, fallback_session_id))
+        .find(|e| e.route.matches_session_id(fallback_session_id))
         .map(|e| e.route.clone())
 }
 
@@ -6812,7 +6813,7 @@ fn route_serves_session(route: &VendorRoute, session_id: &str) -> bool {
         VendorRoute::Claude {
             session_id: own, ..
         } if own.trim().is_empty() => true,
-        _ => route_matches_session_id(route, session_id),
+        _ => route.matches_session_id(session_id),
     }
 }
 
@@ -7168,7 +7169,7 @@ fn remove_routes_locked(
             let by_key = personas.iter().any(|p| key.eq_ignore_ascii_case(p.trim()));
             let by_id = session_ids
                 .iter()
-                .any(|id| route_matches_session_id(&entry.route, id));
+                .any(|id| entry.route.matches_session_id(id));
             let drop_entry = by_key || by_id;
             if drop_entry {
                 dropped_personas.insert(key.to_ascii_lowercase());
@@ -8817,7 +8818,7 @@ fn purge_cross_vendor_routes<S: StateStore>(
             };
             let keep = table.entries.get(&key).is_some_and(|entry| {
                 matches!(entry.route, VendorRoute::Webhook { .. })
-                    || route_is_vendor(&entry.route, vendor)
+                    || entry.route.matches_hosted_vendor(vendor)
                     || running_vendor_owns_route(&records, persona, &entry.route)
             });
             if keep {
@@ -8838,7 +8839,7 @@ fn running_vendor_owns_route(
     persona: &str,
     route: &VendorRoute,
 ) -> bool {
-    let Some(route_vendor) = vendor_id_of_route(route) else {
+    let Some(route_vendor) = route.hosted_vendor_id() else {
         return false;
     };
     records.iter().any(|record| {
@@ -8846,30 +8847,6 @@ fn running_vendor_owns_route(
             && record.vendor == route_vendor
             && record.status.eq_ignore_ascii_case(STATUS_RUNNING)
     })
-}
-
-fn vendor_id_of_route(route: &VendorRoute) -> Option<&str> {
-    match route {
-        VendorRoute::Claude { .. } => Some("claude"),
-        VendorRoute::Agy { .. } => Some("antigravity"),
-        VendorRoute::Codex { .. } => Some("codex"),
-        VendorRoute::Muse { .. } => Some("muse"),
-        VendorRoute::Grok { .. } => Some("grok"),
-        VendorRoute::HostCli { vendor, .. } => Some(vendor.as_str()),
-        VendorRoute::Webhook { .. } => None,
-    }
-}
-
-fn route_is_vendor(route: &VendorRoute, vendor: &str) -> bool {
-    match (vendor, route) {
-        ("claude", VendorRoute::Claude { .. })
-        | ("antigravity", VendorRoute::Agy { .. })
-        | ("codex", VendorRoute::Codex { .. })
-        | ("muse", VendorRoute::Muse { .. })
-        | ("grok", VendorRoute::Grok { .. }) => true,
-        (v, VendorRoute::HostCli { vendor: rv, .. }) => rv.eq_ignore_ascii_case(v),
-        _ => false,
-    }
 }
 
 fn push_tombstone(ids: &mut Vec<String>, id: &str) {
@@ -8880,8 +8857,6 @@ fn push_tombstone(ids: &mut Vec<String>, id: &str) {
     ids.push(id.to_string());
 }
 
-const AGY_DELETE_CASCADE_PATH: &str =
-    "/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory";
 const AGY_DELETE_CASCADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const AGY_DELETE_CASCADE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -8901,8 +8876,7 @@ fn post_agy_delete_cascade_trajectory(
     )
 }
 
-/// Issue `POST /exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory` with
-/// `{"cascadeId": "<cascade_id>"}` against the Antigravity session's loopback language server.
+/// Admit the recorded language-server address before issuing the native deletion request.
 fn post_agy_delete_cascade_trajectory_with_timeout(
     ls_address: &str,
     csrf_token: Option<&str>,
@@ -8912,28 +8886,7 @@ fn post_agy_delete_cascade_trajectory_with_timeout(
     let Some(port) = fl_wire::identity::agy_ls_port(ls_address) else {
         return Err("non-loopback language-server address".to_string());
     };
-    let url = format!("http://127.0.0.1:{port}{AGY_DELETE_CASCADE_PATH}");
-    let body = serde_json::json!({ "cascadeId": cascade_id }).to_string();
-    let cfg = ureq::config::Config::builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = cfg.into();
-    let mut req = agent
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("Connect-Protocol-Version", "1");
-    if let Some(token) = csrf_token.map(str::trim).filter(|t| !t.is_empty()) {
-        req = req.header("x-codeium-csrf-token", token);
-    }
-    let resp = req.send(body.as_bytes()).map_err(|e| e.to_string())?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("HTTP {}", status.as_u16()));
-    }
-    Ok(())
+    delete_trajectory(port, csrf_token, cascade_id, timeout)
 }
 
 /// Best-effort `DeleteCascadeTrajectory` RPC for an Antigravity session during teardown, invoked
@@ -9092,7 +9045,7 @@ fn route_for_teardown(
     target: &SessionTarget,
 ) -> Option<VendorRoute> {
     if let Some(entry) = table.get(&record.persona)
-        && (record.vendor == "unknown" || route_is_vendor(&entry.route, &record.vendor))
+        && (record.vendor == "unknown" || entry.route.matches_hosted_vendor(&record.vendor))
     {
         return Some(entry.route.clone());
     }
@@ -9102,7 +9055,7 @@ fn route_for_teardown(
         .find(|entry| {
             [&record.session_id, &target.raw_id, &target.discovered_id]
                 .into_iter()
-                .any(|id| route_matches_session_id(&entry.route, id))
+                .any(|id| entry.route.matches_session_id(id))
         })
         .map(|entry| entry.route.clone())
 }
@@ -9118,7 +9071,7 @@ fn infer_vendor_from_routes(
         }
         let table = RouteTable::load(Some(&path));
         if let Some(route) = route_for_teardown(&table, record, target)
-            && let Some(vendor) = vendor_id_of_route(&route)
+            && let Some(vendor) = route.hosted_vendor_id()
         {
             return Some(vendor.to_string());
         }
@@ -9570,7 +9523,7 @@ fn vendor_route_live_for_record(
             && RouteTable::load(Some(&path))
                 .get(&record.persona)
                 .is_some_and(|entry| {
-                    route_is_vendor(&entry.route, &record.vendor)
+                    entry.route.matches_hosted_vendor(&record.vendor)
                         && fl_wire::identity::route_entry_proven_live(
                             entry,
                             record.pid,
@@ -12771,6 +12724,133 @@ mod tests {
     use fl_core::MemStore;
     use fl_core::at::At;
     use tempfile::TempDir;
+
+    #[test]
+    fn hosted_session_id_lookup_preserves_legacy_spellings_and_empty_routes() {
+        fn check(route: VendorRoute, cases: &[(&str, bool, bool)]) {
+            let mut routes = fl_wire::identity::RouteTable::default();
+            routes.upsert("saved-persona", route.clone(), At::from_unix_millis(1));
+            for &(query, matches, serves) in cases {
+                assert_eq!(
+                    route_in(&routes, None, query).as_ref(),
+                    matches.then_some(&route),
+                    "lookup of {query:?} on {route:?}",
+                );
+                assert_eq!(
+                    route_serves_session(&route, query),
+                    serves,
+                    "session guard for {query:?} on {route:?}",
+                );
+            }
+            assert_eq!(
+                route_in(&routes, Some("saved-persona"), "another-session"),
+                Some(route),
+            );
+        }
+
+        for (kind, field, prefix, empty_matches) in [
+            ("claude", "session_id", "claude-", true),
+            ("agy", "conversation_id", "agy-", true),
+            ("codex", "thread_id", "codex-", true),
+            ("muse", "session_id", "muse-", false),
+            ("grok", "session_id", "grok-", false),
+        ] {
+            let route = |id: &str| {
+                let mut payload = serde_json::json!({ "kind": kind });
+                payload[field] = id.into();
+                if kind == "claude" {
+                    payload["pid"] = 1.into();
+                    payload["socket_path"] = "/fixture.sock".into();
+                }
+                serde_json::from_value(payload).unwrap()
+            };
+            check(
+                route("Native"),
+                &[
+                    ("Native", true, true),
+                    (" \tNative \n", true, true),
+                    (&format!(" {prefix}Native "), true, true),
+                    (
+                        &format!("{}Native", prefix.to_ascii_uppercase()),
+                        false,
+                        false,
+                    ),
+                    (&format!("{kind}:Native"), false, false),
+                    ("antigravity-Native", false, false),
+                    ("native", false, false),
+                    ("", false, false),
+                    (prefix, false, false),
+                ],
+            );
+            check(
+                route(" Native"),
+                &[
+                    (" Native", false, false),
+                    (&format!("{prefix} Native"), true, true),
+                    (&format!("{prefix}Native"), false, false),
+                ],
+            );
+            check(
+                route(""),
+                &[
+                    ("", empty_matches, empty_matches),
+                    (" \t", empty_matches, empty_matches),
+                    (prefix, empty_matches, empty_matches),
+                    ("somewhere-else", false, kind == "claude"),
+                ],
+            );
+        }
+
+        let host_cli = |vendor: &str, session_id: &str| VendorRoute::HostCli {
+            vendor: vendor.into(),
+            session_id: session_id.into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        check(
+            host_cli("OpenAI", "Native"),
+            &[
+                ("Native", true, true),
+                (" OpenAI-Native ", true, true),
+                ("host_cli-Native", true, true),
+                ("openai-Native", false, false),
+                ("codex-Native", false, false),
+                ("HOST_CLI-Native", false, false),
+            ],
+        );
+        check(
+            host_cli("", "Native"),
+            &[
+                ("-Native", true, true),
+                ("host_cli-Native", true, true),
+                ("host-cli-Native", false, false),
+            ],
+        );
+        check(
+            host_cli("OpenAI", ""),
+            &[
+                ("", false, false),
+                ("OpenAI-", false, false),
+                ("host_cli-", false, false),
+            ],
+        );
+        check(
+            VendorRoute::Claude {
+                pid: 1,
+                session_id: " \t".into(),
+                socket_path: "/fixture.sock".into(),
+                key_path: None,
+            },
+            &[("claude-", false, true), ("somewhere-else", false, true)],
+        );
+        check(
+            VendorRoute::Webhook {
+                socket_path: "/fixture.sock".into(),
+            },
+            &[("", false, true), ("webhook-Native", false, true)],
+        );
+    }
 
     #[test]
     fn codex_config_home_uses_explicit_then_selected_home_and_resolves_relative_paths() {
@@ -16544,6 +16624,94 @@ mod tests {
     }
 
     #[test]
+    fn hosted_route_vendor_matching_keeps_nominal_and_raw_identity_distinct() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join(".cache/agent-bus/routes.json");
+        let host_cli = |vendor: &str| serde_json::json!({"kind": "host_cli", "vendor": vendor, "session_id": "native-ada"});
+        let cases = [
+            (
+                serde_json::json!({"kind": "agy", "conversation_id": "native-ada"}),
+                Some("antigravity"),
+                &["antigravity"][..],
+                &["ANTIGRAVITY", "agy", " antigravity"][..],
+            ),
+            (
+                serde_json::json!({"kind": "codex", "thread_id": "native-ada"}),
+                Some("codex"),
+                &["codex"][..],
+                &["CoDeX", " codex "][..],
+            ),
+            (
+                host_cli("AGY"),
+                Some("AGY"),
+                &["AGY", "agy"][..],
+                &["antigravity", " agy "][..],
+            ),
+            (
+                host_cli(" CoDeX "),
+                Some(" CoDeX "),
+                &[" CoDeX ", " codex "][..],
+                &["CoDeX", "codex"][..],
+            ),
+            (
+                host_cli("Véndor"),
+                Some("Véndor"),
+                &["Véndor", "véndor"][..],
+                &["VÉNDOR", "véndor "][..],
+            ),
+            (
+                host_cli("WEBHOOK"),
+                Some("WEBHOOK"),
+                &["WEBHOOK", "webhook"][..],
+                &[" webhook "][..],
+            ),
+            (
+                serde_json::json!({"kind": "webhook", "socket_path": home.path().join("unused.sock")}),
+                None,
+                &[][..],
+                &["WEBHOOK", "webhook"][..],
+            ),
+        ];
+        let target = SessionTarget {
+            raw_id: "legacy-ada".into(),
+            session_id: "legacy-ada".into(),
+            persona: "ada".into(),
+            discovered_id: "legacy-ada".into(),
+            hosted: None,
+        };
+        let unknown = hosted_record("unknown", "ada", STATUS_RUNNING, true);
+        for (fixture, raw_vendor, matching, rejected) in cases {
+            let route: VendorRoute = serde_json::from_value(fixture).unwrap();
+            let mut routes = RouteTable::default();
+            routes.upsert("ada", route.clone(), At::from_unix_millis(1));
+            routes.save(Some(&path)).unwrap();
+            assert_eq!(
+                infer_vendor_from_routes(Some(home.path()), &unknown, &target).as_deref(),
+                raw_vendor,
+                "{route:?}"
+            );
+
+            for (vendor, matches) in matching
+                .iter()
+                .map(|&vendor| (vendor, true))
+                .chain(rejected.iter().map(|&vendor| (vendor, false)))
+            {
+                let records = [hosted_record(vendor, "ada", STATUS_RUNNING, true)];
+                assert_eq!(
+                    route_for_teardown(&routes, &records[0], &target).as_ref(),
+                    matches.then_some(&route),
+                    "{route:?} for {vendor:?}"
+                );
+                assert_eq!(
+                    running_vendor_owns_route(&records, "Ada", &route),
+                    raw_vendor == Some(vendor),
+                    "{route:?} for {vendor:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn spin_up_drops_a_stale_other_vendor_route_and_keeps_a_webhook() {
         let store = MemStore::default();
         let home = TempDir::new().unwrap();
@@ -18890,6 +19058,98 @@ mod tests {
             parsed.get("cascadeId").and_then(|v| v.as_str()),
             Some("conv-ada-cascade-159")
         );
+    }
+
+    #[test]
+    fn agy_delete_cascade_rpc_preserves_status_and_optional_csrf() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+        redirect.set_nonblocking(true).unwrap();
+        let redirect_addr = redirect.local_addr().unwrap();
+        let cases = [
+            (
+                "202 Accepted",
+                Some("  fixture-token \t"),
+                Some("fixture-token"),
+                Ok(()),
+            ),
+            ("204 No Content", Some(" \t "), None, Ok(())),
+            ("307 Temporary Redirect", None, None, Err("HTTP 307")),
+            ("409 Conflict", None, None, Err("HTTP 409")),
+        ];
+
+        for (status, csrf, expected_csrf, expected_result) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            listener.set_nonblocking(true).unwrap();
+            let server = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "missing teardown request");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("failed to accept teardown request: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut request = BufReader::new(&mut stream);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line,
+                    "POST /exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory HTTP/1.1\r\n"
+                );
+                let mut headers = std::collections::BTreeMap::new();
+                loop {
+                    line.clear();
+                    assert_ne!(
+                        request.read_line(&mut line).unwrap(),
+                        0,
+                        "incomplete headers"
+                    );
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                assert_eq!(headers["content-type"], "application/json");
+                assert_eq!(headers["connect-protocol-version"], "1");
+                assert_eq!(
+                    headers.get("x-codeium-csrf-token").map(String::as_str),
+                    expected_csrf
+                );
+                let mut body = vec![0; headers["content-length"].parse().unwrap()];
+                request.read_exact(&mut body).unwrap();
+                assert_eq!(body, br#"{"cascadeId":"cascade-\"fixture\""}"#);
+
+                // A successful response does not require a readable body.
+                let body_length = if status.starts_with("202") { 10 } else { 0 };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {body_length}\r\nLocation: http://{redirect_addr}/other\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            });
+
+            let result = post_agy_delete_cascade_trajectory(&address, csrf, "cascade-\"fixture\"");
+            server.join().unwrap();
+            assert_eq!(result, expected_result.map_err(str::to_owned));
+            assert_eq!(
+                redirect.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "teardown must not follow redirects"
+            );
+        }
     }
 
     #[test]

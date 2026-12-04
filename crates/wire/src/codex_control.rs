@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ferrohost_codex_app_server_client as client;
+use ferrohost_codex_terminal::delivery::resolve_codex_control_socket;
 use serde::{Deserialize, Serialize};
 
 pub use client::{
@@ -20,9 +21,6 @@ pub(crate) const STEER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connect, handshake, `initialize`, and `thread/queue/list` budget per control socket session.
 pub const CODEX_QUEUE_INSPECT_TIMEOUT: Duration = Duration::from_millis(750);
 
-/// The control socket, relative to the Codex home directory.
-const SOCKET_REL: &str = "app-server-control/app-server-control.sock";
-
 /// Where `/compact` goes. `Ok(None)` means "use `codex queue`" (the `FL_WIRE_CODEX_BIN` test
 /// override is set and there is no control-socket override). Empty values count as unset,
 /// except `codex_bin`, which is "set" whenever present (as the queue path treats it).
@@ -32,32 +30,11 @@ pub(crate) fn resolve_control_socket(
     codex_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<Option<PathBuf>, String> {
-    fn non_empty(v: Option<&OsStr>) -> Option<&OsStr> {
-        v.filter(|s| !s.is_empty())
-    }
-    if let Some(sock) = non_empty(sock_override) {
-        return Ok(Some(PathBuf::from(sock)));
-    }
-    if codex_bin.is_some() {
+    let sock_override = sock_override.filter(|socket| !socket.is_empty());
+    if sock_override.is_none() && codex_bin.is_some() {
         return Ok(None);
     }
-    if let Some(dir) = non_empty(codex_home) {
-        let dir = Path::new(dir);
-        // A relative path would resolve against the daemon's working directory, not Codex's.
-        if !dir.is_absolute() {
-            return Err(format!(
-                "CODEX_HOME must be an absolute path, got `{}`",
-                dir.display()
-            ));
-        }
-        return Ok(Some(dir.join(SOCKET_REL)));
-    }
-    if let Some(dir) = non_empty(home) {
-        return Ok(Some(PathBuf::from(dir).join(".codex").join(SOCKET_REL)));
-    }
-    Err("cannot locate the Codex app-server control socket: \
-         set FL_WIRE_CODEX_CONTROL_SOCK, CODEX_HOME or HOME"
-        .to_string())
+    resolve_codex_control_socket(sock_override, codex_home, home).map(Some)
 }
 
 /// Display-only Codex queue visibility snapshot for one registered persona route.
@@ -180,6 +157,10 @@ mod tests {
             r(Some(&os("")), Some(&bin), Some(&ch), Some(&home)),
             Ok(None)
         );
+        assert_eq!(
+            r(Some(&os("")), Some(&os("")), Some(&os("relative")), None),
+            Ok(None)
+        );
         // 3: CODEX_HOME.
         assert_eq!(
             r(None, None, Some(&ch), Some(&home)),
@@ -194,20 +175,35 @@ mod tests {
         assert_eq!(r(None, None, None, Some(&home)), expected);
         assert_eq!(r(None, None, Some(&os("")), Some(&home)), expected);
         assert_eq!(r(Some(&os("")), None, None, Some(&home)), expected);
+        assert_eq!(
+            r(None, None, None, Some(&os("relative//../home")))
+                .unwrap()
+                .unwrap()
+                .into_os_string(),
+            os("relative//../home/.codex/app-server-control/app-server-control.sock")
+        );
         // A relative CODEX_HOME is refused, not resolved against the daemon's cwd.
-        let err = r(None, None, Some(&os("rel/codex")), Some(&home)).unwrap_err();
-        assert!(
-            err.contains("CODEX_HOME") && err.contains("absolute"),
-            "{err}"
+        assert_eq!(
+            r(None, None, Some(&os("rel/codex")), Some(&home)),
+            Err("CODEX_HOME must be an absolute path, got `rel/codex`".into())
         );
         // ... but an override still wins over it.
         assert_eq!(
             r(Some(&sock), None, Some(&os("rel")), Some(&home)),
             Ok(Some(PathBuf::from("/run/x.sock")))
         );
+        let raw_override = os(" unix://relative//x.sock ");
+        assert_eq!(
+            r(Some(&raw_override), Some(&os("")), Some(&os("rel")), None)
+                .unwrap()
+                .unwrap()
+                .into_os_string(),
+            raw_override
+        );
         // Nothing to go on.
-        assert!(r(None, None, None, None).unwrap_err().contains("HOME"));
-        assert!(r(None, None, Some(&os("")), Some(&os(""))).is_err());
+        let missing = Err("cannot locate the Codex app-server control socket: set FL_WIRE_CODEX_CONTROL_SOCK, CODEX_HOME or HOME".into());
+        assert_eq!(r(None, None, None, None), missing);
+        assert_eq!(r(None, None, Some(&os("")), Some(&os(""))), missing);
     }
 
     #[test]
@@ -219,11 +215,10 @@ mod tests {
             unregistered.contains("unregistered wire test socket"),
             "{unregistered}"
         );
-        // Retain registration for a closed fixture socket so the connection
-        // reaches the offline error path without contacting any live service.
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // Keep a registered socket of the wrong type so the stream connection
+        // fails before the handshake even if another test is spawning processes.
+        let _socket = std::os::unix::net::UnixDatagram::bind(&sock).unwrap();
         let _fixture = crate::test_isolation::register_unix_socket(&sock).unwrap();
-        drop(listener);
         let err = compact_thread(&sock, "t", SHORT).unwrap_err();
         assert!(
             err.contains("cannot connect") && err.contains("absent.sock"),

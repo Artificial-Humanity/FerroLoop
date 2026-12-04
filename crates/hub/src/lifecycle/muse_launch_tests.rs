@@ -1077,10 +1077,7 @@ fn a_muse_route_without_a_session_id_matches_no_session_id() {
         tmux_pane: None,
     };
     for raw in ["", " ", "muse-", "muse-ada", "muse:ada", "ada"] {
-        assert!(
-            !crate::api::route_matches_session_id(&route, raw),
-            "matched `{raw}`"
-        );
+        assert!(!route.matches_session_id(raw), "matched `{raw}`");
         assert!(!route_serves_session(&route, raw), "serves `{raw}`");
     }
     let with_id = VendorRoute::Muse {
@@ -1089,8 +1086,8 @@ fn a_muse_route_without_a_session_id_matches_no_session_id() {
         tmux_target: None,
         tmux_pane: None,
     };
-    assert!(crate::api::route_matches_session_id(&with_id, "abc"));
-    assert!(crate::api::route_matches_session_id(&with_id, "muse-abc"));
+    assert!(with_id.matches_session_id("abc"));
+    assert!(with_id.matches_session_id("muse-abc"));
 }
 
 #[test]
@@ -1102,10 +1099,7 @@ fn a_grok_route_without_a_session_id_matches_no_session_id() {
         tmux_pane: None,
     };
     for raw in ["", " ", "grok-", "grok-ada", "ada"] {
-        assert!(
-            !crate::api::route_matches_session_id(&route, raw),
-            "matched `{raw}`"
-        );
+        assert!(!route.matches_session_id(raw), "matched `{raw}`");
         assert!(!route_serves_session(&route, raw), "serves `{raw}`");
     }
     let with_id = VendorRoute::Grok {
@@ -1114,8 +1108,8 @@ fn a_grok_route_without_a_session_id_matches_no_session_id() {
         tmux_target: None,
         tmux_pane: None,
     };
-    assert!(crate::api::route_matches_session_id(&with_id, "abc"));
-    assert!(crate::api::route_matches_session_id(&with_id, "grok-abc"));
+    assert!(with_id.matches_session_id("abc"));
+    assert!(with_id.matches_session_id("grok-abc"));
 }
 
 // ------------------------------------------------------------------- end to end
@@ -1207,7 +1201,7 @@ fn a_spun_up_muse_resolves_to_its_tmux_window_before_it_has_a_transcript() {
         );
         // Nothing to refuse the delivery before it is tried, and no session id to match.
         assert_eq!(undeliverable(&route), None);
-        assert!(!crate::api::route_matches_session_id(&route, ""));
+        assert!(!route.matches_session_id(""));
     });
 }
 

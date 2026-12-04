@@ -24,8 +24,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use serde::{Deserialize, Serialize};
-
 pub use ferrohost_claude_session_maintenance::{
     MAX_CLAUDE_TAIL_REPAIR_SCAN_BYTES, MAX_CLAUDE_TRANSCRIPT_READ_BYTES, classify_claude_turn_role,
     claude_queued_prompt, estimate_claude_post_compaction_context, extract_claude_message_content,
@@ -49,10 +47,10 @@ pub use ferrohost_contracts::{
 // The Launch and Session contracts and their data types live in `ferrohost-contracts` too,
 // under the same names.
 pub use ferrohost_contracts::{
-    Adapter, AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, Launch,
-    LaunchPrerequisiteRefusal, LaunchSignInIssue, PostCompactionContext, Session, TeardownOutcome,
-    TeardownTarget, TerminalLaunch, TurnDeliveryOutcome, VendorAdapterError,
-    VendorDaemonLaunchEvidence, VendorLaunchPlan, VendorLaunchRequest,
+    Adapter, AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, ConfigEffectiveScope,
+    Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, PostCompactionContext, Session,
+    TeardownOutcome, TeardownTarget, TerminalLaunch, TurnDeliveryOutcome, VendorAdapterError,
+    VendorConfigSpec, VendorDaemonLaunchEvidence, VendorLaunchPlan, VendorLaunchRequest,
 };
 
 // The Catalog contract is new in phase 2 and keeps its `ferrohost-contracts` names. They are
@@ -65,26 +63,6 @@ pub use ferrohost_contracts::{
     MAX_SELECTABLE_WINDOWS, ModelContextLookup, ModelOption, PermissionModeOption,
     PermissionPreset, Provenance, VendorCatalog,
 };
-
-/// When a configuration change (such as model or thinking-effort level) takes effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigEffectiveScope {
-    Immediate,
-    NextTurn,
-    NextLaunch,
-    RestartRequired,
-    Unsupported,
-}
-
-/// Validated configuration specification for a vendor adapter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VendorConfigSpec {
-    pub normalized_model: Option<String>,
-    pub normalized_thinking_effort: Option<String>,
-    pub model_scope: ConfigEffectiveScope,
-    pub thinking_effort_scope: ConfigEffectiveScope,
-}
 
 /// Dependency-inverted port over `fl-host` session lifecycle and terminal I/O.
 ///
@@ -121,8 +99,9 @@ pub trait RuntimePort: fmt::Debug + Send + Sync {
 use std::fmt;
 
 /// The host launch tier: a vendor adapter that implements the [`Launch`] and [`Session`]
-/// contracts from `ferrohost-contracts`, plus the methods whose types stay in FerroLoop
-/// (`CodexHostAdapter`, `ClaudeHostAdapter`).
+/// contracts from `ferrohost-contracts`. This trait retains the [binary override][Self::binary_env_var]
+/// and [configuration validation][Self::validate_config] compatibility methods for
+/// `CodexHostAdapter` and `ClaudeHostAdapter`.
 ///
 /// The Hub calls the contract methods through this trait and falls back to the CLI tier
 /// (`fl_wire::vendor_adapter::VendorCliAdapter`) when no host adapter is registered or the host

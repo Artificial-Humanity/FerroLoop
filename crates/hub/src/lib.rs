@@ -68,6 +68,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use ferrohost_codex_route_evidence as codex_route;
 use fl_core::pr_policy::{DEFAULT_OWNER_LOGIN, ReviewerApps};
 use fl_core::store::StoreError;
 use fl_exec::stamp;
@@ -232,7 +233,7 @@ impl PromptQueueTarget {
             VendorRoute::Grok { .. } => "grok",
             _ => return false,
         };
-        adapter == self.adapter && api::route_matches_session_id(route, &self.session_id)
+        adapter == self.adapter && route.matches_session_id(&self.session_id)
     }
 }
 
@@ -1091,9 +1092,11 @@ impl HubState {
             session_key,
         );
         let intended_codex_thread_id = match &observed {
-            Some(session) if session.adapter == "codex" => Some(session.id.clone()),
+            Some(session) if session.adapter == codex_route::VENDOR_ID => Some(session.id.clone()),
             Some(_) => None,
-            None => session_key.strip_prefix("codex-").map(str::to_string),
+            None => session_key
+                .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+                .map(str::to_string),
         };
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
@@ -10084,6 +10087,63 @@ mod tests {
         let resp = handle_http_request(state, &req);
         assert_eq!(resp.status, 200, "{}", error_text(&resp));
         resp.json_value().unwrap()
+    }
+
+    #[test]
+    fn hosted_session_id_codex_fallback_preserves_queue_entry_point_trimming() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let routes = tmp.path().join(".cache/agent-bus/routes.json");
+        fl_wire::identity::RouteTable::default()
+            .save(Some(&routes))
+            .unwrap();
+
+        for (raw, path_segment, expected_queue, expected_http) in [
+            (
+                "codex-Native",
+                "codex-Native",
+                Some("Native"),
+                Some("Native"),
+            ),
+            ("codex-", "codex-", Some(""), Some("")),
+            (" codex-Native ", "%20codex-Native%20", None, Some("Native")),
+            (
+                "codex-Native ",
+                "codex-Native%20",
+                Some("Native "),
+                Some("Native"),
+            ),
+            ("Codex-Native", "Codex-Native", None, None),
+            ("codex:Native", "codex%3ANative", None, None),
+        ] {
+            let (queued, _) = state.enqueue_session_prompt(
+                raw,
+                None,
+                "fixture".into(),
+                "fixture".into(),
+                "owner".into(),
+                Vec::new(),
+            );
+            assert_eq!(
+                queued.intended_codex_thread_id.as_deref(),
+                expected_queue,
+                "{raw:?}"
+            );
+
+            state.mark_session_in_flight_from_turns(raw.trim(), &[]);
+            let response = post_prompt(
+                &state,
+                path_segment,
+                OWNER,
+                None,
+                &json!({"prompt": "fixture"}),
+            );
+            assert_eq!(
+                response["queued_prompt"]["intended_codex_thread_id"].as_str(),
+                expected_http,
+                "{path_segment:?}: {response}",
+            );
+        }
     }
 
     /// Scripted Codex control transport on a temporary Unix socket, with no vendor process.

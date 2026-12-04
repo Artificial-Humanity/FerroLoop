@@ -1223,6 +1223,7 @@ fn standalone_registration_refuses_a_partially_decodable_route_snapshot() {
     let damaged_snapshots: &[&[u8]] = &[
         br#"{"unrelated":{"vendor":"codex","thread_id":"saved"},"partial":null}"#,
         br#"{"entries":{},"unrelated":{"vendor":"codex","thread_id":"saved"}}"#,
+        br#"{"route_format":"ferrowire-route-envelope-v1","entries":{"unrelated":{"persona":"unrelated","updated_at":"2026-12-03T12:00:00.000Z","route":{"vendor":"codex","native_id":"saved","payload":{}}},"partial":null}}"#,
     ];
     let register = || {
         env.fl()
@@ -1416,6 +1417,108 @@ fn daemon_rebases_route_changes_after_other_process_publication() {
     assert!(after.get("stale").is_none());
     assert_eq!(after.get("separate"), before.get("separate"));
     assert!(after.get("online").is_some());
+    daemon.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_and_daemon_registrations_read_envelopes_and_write_legacy_routes() {
+    use fl_wire::daemon::{LocalClient, LocalRequest, LocalResponse};
+    use fl_wire::identity::{RouteTable, VendorRoute};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let env = TestEnv::new();
+    let mut envelope = json!({
+        "route_format": "ferrowire-route-envelope-v1",
+        "entries": {"unrelated": {
+            "persona": "unrelated",
+            "updated_at": "2026-12-03T12:00:00.000Z",
+            "identity_at": "2026-12-03T11:59:00.000Z",
+            "explicit": true,
+            "hosted_id": "codex:unrelated",
+            "hydration_generation": "fixture-generation",
+            "registered_hosted_native_id": "saved-thread",
+            "route": {
+                "vendor": "codex", "native_id": "saved-thread",
+                "payload": {"cwd": "../workspace/./unrelated"},
+            },
+        }},
+        "registration_diagnostics": [{
+            "at": "2026-12-03T12:00:01.000Z", "count": 2, "persona": "unrelated",
+            "outcome": "refused", "reason": "registration_contention",
+            "challenger_adapter": "claude", "replace": false,
+        }],
+    });
+    let mut expected_unrelated = envelope["entries"]["unrelated"].clone();
+    expected_unrelated["route"] = json!({
+        "kind": "codex", "thread_id": "saved-thread", "cwd": "../workspace/./unrelated",
+    });
+    let publish_envelope = |snapshot: &Value| {
+        let _writer = RouteTable::lock_registration_file(&env.routes_file).unwrap();
+        std::fs::write(&env.routes_file, serde_json::to_vec(snapshot).unwrap()).unwrap();
+    };
+    let read_legacy = || -> Value {
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(&env.routes_file).unwrap()).unwrap();
+        assert!(saved.get("route_format").is_none(), "{saved}");
+        assert_eq!(saved["entries"]["unrelated"], expected_unrelated);
+        saved
+    };
+    publish_envelope(&envelope);
+
+    let store = Arc::new(fl_store::open_store(&env.data_dir.join("fl/fl.redb")).unwrap());
+    let mut daemon = claude_hook_store_daemon(&env, &store);
+    let output = env
+        .fl()
+        .env("FL_WIRE_SOCKET", env.root.join("offline.sock"))
+        .env("CODEX_THREAD_ID", "separate-thread")
+        .args(["wire", "register", "separate", "--project", "ferroloop"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let after_cli = read_legacy();
+    assert_eq!(
+        after_cli["registration_diagnostics"],
+        envelope["registration_diagnostics"]
+    );
+    let separate = &after_cli["entries"]["separate"];
+    assert_eq!(separate["route"]["kind"], "codex");
+    assert_eq!(separate["route"]["thread_id"], "separate-thread");
+
+    // Simulate a newer writer publishing the CLI's registration as an envelope
+    // while the daemon still holds its startup snapshot.
+    envelope["entries"]["separate"] = separate.clone();
+    envelope["entries"]["separate"]["route"] = json!({
+        "vendor": "codex", "native_id": "separate-thread",
+        "payload": {"cwd": separate["route"]["cwd"]},
+    });
+    envelope["registration_diagnostics"][0]["count"] = json!(3);
+    publish_envelope(&envelope);
+    let online_socket = env.root.join("online.sock");
+    let mut client = LocalClient::connect(&env.sock_file, Duration::from_secs(3)).unwrap();
+    assert!(matches!(
+        client
+            .request(&LocalRequest::register(
+                "online",
+                VendorRoute::Webhook {
+                    socket_path: online_socket.clone(),
+                },
+                true,
+            ))
+            .unwrap(),
+        LocalResponse::RouteRegistered
+    ));
+    let after_daemon = read_legacy();
+    assert_eq!(after_daemon["entries"]["separate"], *separate);
+    assert_eq!(
+        after_daemon["entries"]["online"]["route"],
+        json!({"kind": "webhook", "socket_path": online_socket})
+    );
+    assert_eq!(
+        after_daemon["registration_diagnostics"],
+        envelope["registration_diagnostics"]
+    );
     daemon.stop();
 }
 
