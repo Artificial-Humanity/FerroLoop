@@ -3237,7 +3237,7 @@ impl RouteTable {
             let Some(record) = claude_route::read_session_record(&path) else {
                 continue;
             };
-            if claude_route::session_name_source(&record) == Some("derived")
+            if claude_route::session_name_is_derived(&record)
                 && let Some(derived_key) =
                     claude_route::session_name(&record).and_then(normalize_persona)
                 && self.entries.get(&derived_key).is_some_and(|entry| {
@@ -5592,13 +5592,13 @@ fn resolve_claude_session_persona(
     existing_entries: Option<&BTreeMap<String, RouteEntry>>,
     known_personas: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    let name_source = claude_route::session_name_source(record);
-    let derived_name = if name_source == Some("derived") {
+    let name_is_derived = claude_route::session_name_is_derived(record);
+    let derived_name = if name_is_derived {
         claude_route::session_name(record).and_then(normalize_persona)
     } else {
         None
     };
-    if name_source != Some("derived")
+    if !name_is_derived
         && let Some(name) = claude_route::session_name(record)
         && let Some(persona) = normalize_claude_session_name(name)
     {
@@ -5608,10 +5608,9 @@ fn resolve_claude_session_persona(
     // A derived name (`felix-ui-86`, from the worktree directory) names no persona. The tmux
     // session the agent runs in does when it is one: `"tmux": "Felix:@5.%5"` is
     // `<session>:<window>.<pane>`.
-    if name_source == Some("derived")
-        && let Some(persona) = claude_route::session_tmux(record)
-            .and_then(|tmux| tmux.split(':').next())
-            .and_then(normalize_claude_session_name)
+    if name_is_derived
+        && let Some(persona) =
+            claude_route::reported_tmux_session(record).and_then(normalize_claude_session_name)
         && known_personas(&persona)
     {
         return Some(persona);
@@ -6774,6 +6773,45 @@ mod tests {
         let raw = serde_json::json!({"entries":{"ada":{"persona":"ada","route":{"kind":"codex","thread_id":"old"},"updated_at":At::from_unix_millis(1)}}});
         let table: RouteTable = serde_json::from_value(raw).unwrap();
         assert!(!table.get("ada").unwrap().explicit);
+    }
+
+    #[test]
+    fn claude_session_name_source_and_tmux_evidence_preserve_persona_selection() {
+        let home = TempDir::new().unwrap();
+        let known = |name: &str| name == "riley";
+        let resolve = |source: Value, tmux: Value| {
+            let record = serde_json::json!({
+                "name": "Taylor",
+                "nameSource": source,
+                "tmux": tmux,
+            });
+            resolve_claude_session_persona(home.path(), &record, None, &known)
+        };
+        for source in [
+            Value::Null,
+            serde_json::json!(42),
+            serde_json::json!(""),
+            serde_json::json!("Derived"),
+            serde_json::json!("derived "),
+            serde_json::json!("other"),
+        ] {
+            assert_eq!(
+                resolve(source, serde_json::json!("Riley:@1.%2")).as_deref(),
+                Some("taylor")
+            );
+        }
+        for (tmux, expected) in [
+            (serde_json::json!("Riley:@1.%2:extra"), Some("riley")),
+            (serde_json::json!("Riley"), Some("riley")),
+            (serde_json::json!(":Riley"), None),
+            (serde_json::json!("Unknown:Riley"), None),
+            (Value::Null, None),
+        ] {
+            assert_eq!(
+                resolve(serde_json::json!("derived"), tmux).as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]
