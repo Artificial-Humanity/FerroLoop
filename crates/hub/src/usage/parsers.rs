@@ -1,5 +1,5 @@
 use ferrohost_antigravity_transcript_evidence::{
-    UsageKind, decode_usage as decode_antigravity_usage,
+    UsageKind, UsageReplayCursor, decode_usage as decode_antigravity_usage,
 };
 use ferrohost_claude_transcript_evidence::{AssistantUsage, decode_assistant_usage};
 use ferrohost_codex_usage_evidence::{
@@ -173,42 +173,14 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
                 }
             }
             let step = evidence.step_index;
-            let planner = matches!(evidence.kind, UsageKind::PlannerResponse(_));
-            let newer_than_planner = match (event_time, state.antigravity_last_planner_ms) {
-                (Some(current), Some(previous)) if current > previous => true,
-                (Some(current), Some(previous)) if current == previous => matches!(
-                    (step, state.antigravity_last_planner_step),
-                    (Some(current), Some(previous)) if current > previous
-                ),
-                _ => false,
+            let mut cursor = UsageReplayCursor {
+                last_step: &mut state.antigravity_last_step,
+                last_planner_ms: &mut state.antigravity_last_planner_ms,
+                last_planner_step: &mut state.antigravity_last_planner_step,
+                unsafe_replay: &mut state.antigravity_unsafe,
             };
-            if planner
-                && event_time.is_some()
-                && state.antigravity_last_planner_ms.is_some()
-                && !newer_than_planner
-            {
+            if !cursor.observe_step(&evidence, event_time) {
                 return ParseOutcome::Incomplete;
-            }
-            if state.antigravity_unsafe && newer_than_planner {
-                state.antigravity_unsafe = false;
-            }
-            if state.antigravity_unsafe {
-                match (step, state.antigravity_last_step) {
-                    (Some(step), Some(previous)) if step > previous => {
-                        state.antigravity_unsafe = false
-                    }
-                    _ => return ParseOutcome::Incomplete,
-                }
-            }
-            if let Some(step) = step {
-                if let Some(prev) = state.antigravity_last_step
-                    && (step < prev || (step <= 1 && step <= prev) || (planner && step == prev))
-                    && !newer_than_planner
-                {
-                    state.antigravity_unsafe = true;
-                    return ParseOutcome::Incomplete;
-                }
-                state.antigravity_last_step = Some(step);
             }
             let usage = match evidence.kind {
                 UsageKind::PlannerResponse(usage) => usage,
@@ -250,10 +222,7 @@ pub fn parse_line(vendor: UsageVendor, bytes: &[u8], state: &mut ParserState) ->
             if seen_before(&mut state.antigravity_seen, &digest) {
                 return ParseOutcome::Incomplete;
             }
-            if let Some(event_time) = event_time {
-                state.antigravity_last_planner_ms = Some(event_time);
-                state.antigravity_last_planner_step = step;
-            }
+            cursor.confirm_planner(step, event_time);
             ParseOutcome::Observation(bucket(model, hour, c, 0))
         }
         UsageVendor::Codex => {
@@ -572,6 +541,42 @@ mod tests {
         assert!(b.turns_unavailable);
         assert_eq!(b.hour_ms, Some(1794312000000));
     }
+    #[test]
+    fn antigravity_replay_recovers_before_charge_but_confirms_only_accepted_planners() {
+        let mut state = ParserState {
+            antigravity_last_step: Some(2),
+            antigravity_unsafe: true,
+            ..ParserState::default()
+        };
+        let parse = |state: &mut ParserState, step, seconds, input: Option<u64>| {
+            let row = serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": step,
+                "timestamp": 1_794_312_000_u64 + seconds,
+                "input_tokens": input,
+            });
+            parse_line(
+                UsageVendor::Antigravity,
+                &serde_json::to_vec(&row).unwrap(),
+                state,
+            )
+        };
+        observation(parse(&mut state, 3, 20_u64, Some(1)));
+        assert!(!state.antigravity_unsafe);
+        assert_eq!(parse(&mut state, 9, 19, Some(1)), ParseOutcome::Incomplete);
+        assert_eq!(state.antigravity_last_step, Some(3));
+        assert_eq!(parse(&mut state, 4, 21, None), ParseOutcome::Ignore);
+        assert_eq!(state.antigravity_last_step, Some(4));
+        assert_eq!(state.antigravity_last_planner_step, Some(3));
+
+        // Same tokens, step and hour as the first charge. Its newer timestamp
+        // allows the step to rewind, but the duplicate charge cannot confirm it.
+        assert_eq!(parse(&mut state, 3, 22, Some(1)), ParseOutcome::Incomplete);
+        assert_eq!(state.antigravity_last_step, Some(3));
+        assert_eq!(state.antigravity_last_planner_ms, Some(1_794_312_020_000));
+        observation(parse(&mut state, 2, 21, Some(2)));
+    }
+
     #[test]
     fn antigravity_usage_parity_preserves_outcomes_and_serialized_state() {
         use ParseOutcome::{Ignore, Incomplete, Malformed, Observation};
