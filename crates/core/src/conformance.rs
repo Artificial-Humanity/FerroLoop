@@ -5035,6 +5035,7 @@ fn tree_import_waits_for_origin_receipts<S: MessageStore + AgentRegistry>(s: &S)
     assert!(replay.is_clean());
     assert_eq!((replay.imported_messages, replay.imported_receipts), (0, 0));
     assert!(replay.tree[&message.id].receipts.is_empty());
+    assert!(replay.tree_receipt_appends.is_empty());
 
     let new_id = MessageId(seq_iri(903));
     let mut new_message = message;
@@ -5061,11 +5062,23 @@ fn tree_import_waits_for_origin_receipts<S: MessageStore + AgentRegistry>(s: &S)
     assert!(admitted.receipts.is_empty());
     assert!(s.list_wire_receipts(&new_id).unwrap().is_empty());
     let resolved = s
-        .import_wire_batch(&[], &[new_receipt, delivered.clone()])
+        .import_wire_batch(&[], &[new_receipt.clone(), delivered.clone()])
         .unwrap();
     let change = &resolved.tree[&new_id].receipts[&delivered.recipient_id];
     assert_eq!(change.previous, None);
     assert_eq!(change.committed, delivered);
+    assert_eq!(
+        resolved.tree_receipt_appends,
+        [new_receipt, delivered.clone()]
+    );
+    assert_eq!(
+        s.wire_receipts_after(1)
+            .unwrap()
+            .into_iter()
+            .map(|(_, receipt)| receipt)
+            .collect::<Vec<_>>(),
+        resolved.tree_receipt_appends
+    );
     assert_eq!(s.list_wire_receipts(&new_id).unwrap(), [delivered]);
 }
 

@@ -440,6 +440,8 @@ pub struct WireImportReport {
     pub rejected: Vec<WireImportRejection>,
     /// Canonical tree messages admitted or targeted by receipts in the write transaction.
     pub tree: BTreeMap<MessageId, TreeWireImport>,
+    /// Every appended tree receipt in journal order, including repeated changes to a key.
+    pub tree_receipt_appends: Vec<DeliveryReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -627,6 +629,7 @@ impl WireImportBatch {
         }
         self.report.imported_receipts += 1;
         if let Some(tree) = self.report.tree.get_mut(&incoming.message_id) {
+            self.report.tree_receipt_appends.push(merged.clone());
             match tree.receipts.entry(incoming.recipient_id.clone()) {
                 Entry::Occupied(mut entry) => entry.get_mut().committed = merged.clone(),
                 Entry::Vacant(entry) => {
