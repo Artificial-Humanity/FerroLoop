@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use ferrohost_antigravity_route_evidence::brain_root as antigravity_brain_root;
+use ferrohost_codex_route_evidence as codex_route;
 
 use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RoleError, RoleRecord};
 use fl_core::arch::{
@@ -6038,52 +6039,6 @@ fn queue_view_persona(raw: &str, resolved: Option<&str>) -> Option<String> {
         })
 }
 
-pub(crate) fn route_matches_session_id(
-    route: &fl_wire::identity::VendorRoute,
-    raw_id: &str,
-) -> bool {
-    let trimmed = raw_id.trim();
-    match route {
-        fl_wire::identity::VendorRoute::Claude { session_id, .. } => {
-            session_id == trimmed || trimmed.strip_prefix("claude-") == Some(session_id.as_str())
-        }
-        fl_wire::identity::VendorRoute::Agy {
-            conversation_id, ..
-        } => {
-            conversation_id == trimmed
-                || trimmed.strip_prefix("agy-") == Some(conversation_id.as_str())
-        }
-        fl_wire::identity::VendorRoute::Codex { thread_id, .. } => {
-            thread_id == trimmed || trimmed.strip_prefix("codex-") == Some(thread_id.as_str())
-        }
-        // A Muse route made from a live tmux window has an empty id until its first transcript;
-        // it matches no session id, not even an empty one.
-        fl_wire::identity::VendorRoute::Muse { session_id, .. } => {
-            !session_id.is_empty()
-                && (session_id == trimmed
-                    || trimmed.strip_prefix("muse-") == Some(session_id.as_str()))
-        }
-        // A Grok route made from a live tmux window has an empty id until its first transcript;
-        // it matches no session id, not even an empty one.
-        fl_wire::identity::VendorRoute::Grok { session_id, .. } => {
-            !session_id.is_empty()
-                && (session_id == trimmed
-                    || trimmed.strip_prefix("grok-") == Some(session_id.as_str()))
-        }
-        fl_wire::identity::VendorRoute::HostCli {
-            vendor, session_id, ..
-        } => {
-            !session_id.is_empty()
-                && (session_id == trimmed
-                    || trimmed
-                        .strip_prefix(&format!("{vendor}-"))
-                        .is_some_and(|rest| rest == session_id.as_str())
-                    || trimmed.strip_prefix("host_cli-") == Some(session_id.as_str()))
-        }
-        fl_wire::identity::VendorRoute::Webhook { .. } => false,
-    }
-}
-
 /// The route lookup for a session a request resolved: `canonical_id` is the id discovery gave
 /// the session (or the raw id when discovery found none), so a saved route that names another
 /// vendor session is stale and the host is scanned again.
@@ -6460,7 +6415,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
                     Some(intended) => !matches!(route,
                         fl_wire::identity::VendorRoute::Codex { thread_id, .. } if thread_id == intended),
                     None => matches!(route, fl_wire::identity::VendorRoute::Codex { .. })
-                        && !route_matches_session_id(route, session_id),
+                        && !route.matches_session_id(session_id),
                 };
             if codex_mismatch {
                 let error = CodexSteerError::Refused {
@@ -7673,9 +7628,12 @@ fn handle_post_session_prompt(
         .iter()
         .find(|session| session.id == canonical_session_id)
     {
-        Some(session) if session.adapter == "codex" => Some(session.id.clone()),
+        Some(session) if session.adapter == codex_route::VENDOR_ID => Some(session.id.clone()),
         Some(_) => None,
-        None => session_id.trim().strip_prefix("codex-").map(str::to_string),
+        None => session_id
+            .trim()
+            .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+            .map(str::to_string),
     };
     let mut files = TranscriptReads::default();
     // `send_now` dispatches busy or not, so it skips the transcript parse. The check's one side
@@ -8030,7 +7988,7 @@ fn handle_post_session_clear(
     let Some((canonical_id, persona, route)) = targets.iter().find(|(id, persona, route)| {
         id == requested
             || persona.eq_ignore_ascii_case(requested)
-            || route_matches_session_id(route, requested)
+            || route.matches_session_id(requested)
     }) else {
         log_session_clear(authority.actor_name(), Some(requested), "-", mode, "failed");
         return HttpResponse::json(

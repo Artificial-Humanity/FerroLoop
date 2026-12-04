@@ -1,0 +1,661 @@
+//! Reader for versioned route snapshots. The legacy writer remains the source of
+//! the serialized format during the reader compatibility release.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use ferrohost_contracts::RouteEnvelope;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+use serde_json::value::RawValue;
+
+use super::{
+    RouteEntry, RouteTable, VendorRoute, antigravity_route, claude_route, codex_route, grok_route,
+    muse_route, parse_legacy_route_item,
+};
+const FORMAT_KEY: &str = "route_format";
+const FORMAT_V1: &str = "ferrowire-route-envelope-v1";
+
+fn is_wrapped_entries(entries: &Value) -> bool {
+    // A flat legacy table can have a persona named entries. Use the existing
+    // typed and legacy row readers to avoid reserving that person's sibling alias.
+    entries.is_object()
+        && RouteEntry::deserialize(entries).is_err()
+        && parse_legacy_route_item(entries).is_none()
+}
+
+pub(crate) fn is_versioned_route_snapshot(value: &Value) -> bool {
+    value.get(FORMAT_KEY).is_some_and(|marker| {
+        !marker.is_object() || value.get("entries").is_some_and(is_wrapped_entries)
+    })
+}
+
+fn raw_wrapped_entries(entries: &RawValue) -> bool {
+    let raw = entries.get();
+    raw.starts_with('{')
+        && serde_json::from_str::<RouteEntry>(raw).is_err()
+        && serde_json::from_str::<Value>(raw)
+            .ok()
+            .is_none_or(|entries| is_wrapped_entries(&entries))
+}
+
+/// Probe only the top-level discriminator and entries shape. Borrow their raw
+/// JSON so a malformed version such as an out-of-range number is still reserved.
+/// The duplicate-checked reader remains responsible for validating the file.
+pub(super) fn has_format_marker(raw: &[u8]) -> bool {
+    #[derive(Default)]
+    struct Probe<'de> {
+        saw_marker: bool,
+        non_object_marker: bool,
+        entries: Option<&'de RawValue>,
+    }
+
+    impl<'de> Visitor<'de> for &mut Probe<'de> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a route snapshot object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    FORMAT_KEY => {
+                        self.saw_marker = true;
+                        let marker: &RawValue = map.next_value()?;
+                        if !marker.get().starts_with('{') {
+                            self.non_object_marker = true;
+                            break;
+                        }
+                    }
+                    "entries" => {
+                        let entries = map.next_value()?;
+                        // A later duplicate must not hide the earlier wrapper.
+                        if !self.entries.is_some_and(raw_wrapped_entries) {
+                            self.entries = Some(entries);
+                        }
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut probe = Probe::default();
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    let _ = de.deserialize_map(&mut probe);
+    probe.non_object_marker || (probe.saw_marker && probe.entries.is_some_and(raw_wrapped_entries))
+}
+
+/// Convert a duplicate-checked envelope snapshot to the existing typed route
+/// table. Reuse the checked legacy parser for the projected entry metadata so
+/// both representations apply the same alias, timestamp, and field rules.
+pub(crate) fn decode_versioned_route_snapshot(mut value: Value) -> Option<RouteTable> {
+    let object = value.as_object_mut()?;
+    if object.remove(FORMAT_KEY)?.as_str()? != FORMAT_V1 {
+        return None;
+    }
+    for entry in object.get_mut("entries")?.as_object_mut()?.values_mut() {
+        let route = entry.get_mut("route")?;
+        *route = serde_json::to_value(decode_route(std::mem::take(route))?).ok()?;
+    }
+    RouteTable::decode_wrapped_writer_table(&value)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostCliPayload {
+    vendor: String,
+    cwd: Option<PathBuf>,
+    tmux_target: Option<String>,
+    tmux_pane: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebhookPayload {
+    socket_path: PathBuf,
+}
+
+fn decode_route(value: Value) -> Option<VendorRoute> {
+    let fields = value.as_object()?;
+    if fields
+        .keys()
+        .any(|key| !matches!(key.as_str(), "vendor" | "native_id" | "payload"))
+    {
+        return None;
+    }
+    let has_native_id = fields.contains_key("native_id");
+    let RouteEnvelope {
+        vendor,
+        native_id,
+        payload,
+    } = RouteEnvelope::<Value>::deserialize(value).ok()?;
+    payload.as_object()?;
+
+    if vendor == "webhook" {
+        if has_native_id {
+            return None;
+        }
+        let WebhookPayload { socket_path } = WebhookPayload::deserialize(payload).ok()?;
+        return Some(VendorRoute::Webhook { socket_path });
+    }
+
+    // Every other current typed route carries a string ID. Preserve its exact
+    // bytes, including an explicit empty or whitespace-only provisional ID.
+    let native_id = native_id?;
+    Some(match vendor.as_str() {
+        claude_route::VENDOR_ID => {
+            let claude_route::PersistedRoutePayload {
+                pid,
+                socket_path,
+                key_path,
+            } = claude_route::PersistedRoutePayload::deserialize(payload).ok()?;
+            VendorRoute::Claude {
+                pid,
+                session_id: native_id,
+                socket_path,
+                key_path,
+            }
+        }
+        antigravity_route::VENDOR_ID => {
+            let antigravity_route::PersistedRoutePayload {
+                ls_pid,
+                ls_address,
+                csrf_token,
+                agentapi_exe,
+            } = antigravity_route::PersistedRoutePayload::deserialize(payload).ok()?;
+            VendorRoute::Agy {
+                conversation_id: native_id,
+                ls_pid,
+                ls_address,
+                csrf_token,
+                agentapi_exe,
+            }
+        }
+        codex_route::VENDOR_ID => {
+            let codex_route::PersistedRoutePayload { cwd } =
+                codex_route::PersistedRoutePayload::deserialize(payload).ok()?;
+            VendorRoute::Codex {
+                thread_id: native_id,
+                cwd,
+            }
+        }
+        grok_route::VENDOR_ID => {
+            let grok_route::PersistedRoutePayload {
+                cwd,
+                tmux_target,
+                tmux_pane,
+            } = grok_route::PersistedRoutePayload::deserialize(payload).ok()?;
+            VendorRoute::Grok {
+                session_id: native_id,
+                cwd,
+                tmux_target,
+                tmux_pane,
+            }
+        }
+        muse_route::VENDOR_ID => {
+            let muse_route::PersistedRoutePayload {
+                cwd,
+                tmux_target,
+                tmux_pane,
+            } = muse_route::PersistedRoutePayload::deserialize(payload).ok()?;
+            VendorRoute::Muse {
+                session_id: native_id,
+                cwd,
+                tmux_target,
+                tmux_pane,
+            }
+        }
+        "host_cli" => {
+            let HostCliPayload {
+                vendor,
+                cwd,
+                tmux_target,
+                tmux_pane,
+            } = HostCliPayload::deserialize(payload).ok()?;
+            VendorRoute::HostCli {
+                vendor,
+                session_id: native_id,
+                cwd,
+                tmux_target,
+                tmux_pane,
+            }
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, io};
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn disk_snapshot_entry(persona: &str, route: Value) -> Value {
+        serde_json::json!({
+            "persona": persona, "route": route, "updated_at": "2026-12-03T12:00:00.000Z",
+        })
+    }
+
+    fn envelope_disk_fixture() -> (Value, Value) {
+        let shapes = [
+            (
+                "ada",
+                serde_json::json!({
+                    "vendor":"claude", "native_id":" Native-id ", "payload":{
+                        "pid":4200042, "socket_path":"../run/./ada.sock", "key_path":"../keys/ada.key"
+                    },
+                }),
+                serde_json::json!({
+                    "kind":"claude", "session_id":" Native-id ", "pid":4200042,
+                    "socket_path":"../run/./ada.sock", "key_path":"../keys/ada.key",
+                }),
+            ),
+            (
+                "bea",
+                serde_json::json!({
+                    "vendor":"antigravity", "native_id":" Conversation ", "payload":{
+                        "ls_pid":42, "ls_address":" 127.0.0.1:5000 ", "csrf_token":" fixture token ",
+                        "agentapi_exe":"../bin/./agentapi",
+                    },
+                }),
+                serde_json::json!({
+                    "kind":"agy", "conversation_id":" Conversation ", "ls_pid":42,
+                    "ls_address":" 127.0.0.1:5000 ", "csrf_token":" fixture token ",
+                    "agentapi_exe":"../bin/./agentapi",
+                }),
+            ),
+            (
+                "cy",
+                serde_json::json!({
+                    "vendor":"codex", "native_id":" Thread-ID ", "payload":{"cwd":"../projects/./cy"},
+                }),
+                serde_json::json!({
+                    "kind":"codex", "thread_id":" Thread-ID ", "cwd":"../projects/./cy",
+                }),
+            ),
+            (
+                "dee",
+                serde_json::json!({
+                    "vendor":"muse", "native_id":" Muse-ID ", "payload":{
+                        "cwd":"../projects/./dee", "tmux_target":" tools:1 ", "tmux_pane":"%4",
+                    },
+                }),
+                serde_json::json!({
+                    "kind":"muse", "session_id":" Muse-ID ", "cwd":"../projects/./dee",
+                    "tmux_target":" tools:1 ", "tmux_pane":"%4",
+                }),
+            ),
+            (
+                "eve",
+                serde_json::json!({
+                    "vendor":"grok", "native_id":"", "payload":{
+                        "cwd":"../projects/./eve", "tmux_target":" tools:2 ", "tmux_pane":"%5",
+                    },
+                }),
+                serde_json::json!({
+                    "kind":"grok", "session_id":"", "cwd":"../projects/./eve",
+                    "tmux_target":" tools:2 ", "tmux_pane":"%5",
+                }),
+            ),
+            (
+                "flo",
+                serde_json::json!({
+                    "vendor":"host_cli", "native_id":" Hosted-ID ", "payload":{
+                        "vendor":" CoDeX ", "cwd":"../projects/./flo",
+                        "tmux_target":" tools:3 ", "tmux_pane":"%6",
+                    },
+                }),
+                serde_json::json!({
+                    "kind":"host_cli", "session_id":" Hosted-ID ", "vendor":" CoDeX ",
+                    "cwd":"../projects/./flo", "tmux_target":" tools:3 ", "tmux_pane":"%6",
+                }),
+            ),
+            (
+                "gia",
+                serde_json::json!({"vendor":"webhook", "payload":{"socket_path":"../run/./gia.sock"}}),
+                serde_json::json!({"kind":"webhook", "socket_path":"../run/./gia.sock"}),
+            ),
+        ];
+        let mut envelope = serde_json::Map::new();
+        let mut typed = serde_json::Map::new();
+        for (persona, next, old) in shapes {
+            envelope.insert(persona.to_owned(), disk_snapshot_entry(persona, next));
+            typed.insert(persona.to_owned(), disk_snapshot_entry(persona, old));
+        }
+        let metadata = serde_json::json!({
+            "identity_at":"2026-12-03T12:01:00.000Z", "explicit":true, "hosted_id":"claude:ada",
+            "hydration_generation":"generation-a", "registered_hosted_native_id":" Native-id ",
+            "pid_start_time":4280042,
+        });
+        for entries in [&mut envelope, &mut typed] {
+            entries
+                .get_mut("ada")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .extend(metadata.as_object().unwrap().clone());
+        }
+        let diagnostics = serde_json::json!([{
+            "at":"2026-12-03T12:02:00.000Z", "count":2, "persona":"ada", "outcome":"refused",
+            "reason":"registration_contention", "challenger_adapter":"claude", "replace":false,
+        }]);
+        (
+            serde_json::json!({
+                "route_format":"ferrowire-route-envelope-v1", "entries":envelope,
+                "registration_diagnostics":diagnostics,
+            }),
+            serde_json::json!({"entries":typed, "registration_diagnostics":diagnostics}),
+        )
+    }
+
+    #[test]
+    fn versioned_route_snapshot_loads_all_route_shapes_and_can_save_as_legacy() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let (mut next, typed) = envelope_disk_fixture();
+        let entries = next["entries"].as_object_mut().unwrap();
+        let ada = entries.remove("ada").unwrap();
+        entries.insert("AdA".into(), ada);
+        let bytes = serde_json::to_vec(&next).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let recovery = RouteTable::load(Some(&path));
+        let checked = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert_eq!(serde_json::to_value(recovery).unwrap(), typed);
+        assert_eq!(serde_json::to_value(&checked).unwrap(), typed);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            checked.get("flo").unwrap().route.canonical_vendor(),
+            "codex"
+        );
+        assert!(checked.get("flo").unwrap().route.codex_binding().is_none());
+        assert!(
+            checked
+                .get("eve")
+                .unwrap()
+                .route
+                .session_identity()
+                .is_none()
+        );
+
+        checked.save(Some(&path)).unwrap();
+        let saved = fs::read(&path).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), typed);
+        assert_eq!(
+            RouteTable::load_for_write(Some(&path)).unwrap().entries,
+            checked.entries
+        );
+    }
+
+    #[test]
+    fn legacy_route_snapshot_keeps_its_bytes_and_private_mode() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let legacy = r#"{
+  "entries": {
+    "route_format": {
+      "persona": "route_format",
+      "route": {
+        "kind": "codex",
+        "thread_id": " Raw-Thread ",
+        "cwd": "../projects/./one"
+      },
+      "updated_at": "2026-12-03T12:00:00.000Z"
+    }
+  }
+}"#;
+        fs::write(&path, legacy).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        let checked = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert_eq!(recovery.entries, checked.entries);
+        checked.save(Some(&path)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let legacy_json: Value = serde_json::from_str(legacy).unwrap();
+        for flat in [
+            legacy_json["entries"].clone(),
+            serde_json::json!({
+                "route_format": {
+                    "kind":"codex", "thread_id":" Raw-Thread ", "cwd":"../projects/./one",
+                    "updated_at":"2026-12-03T12:00:00.000Z",
+                }
+            }),
+        ] {
+            fs::write(&path, flat.to_string()).unwrap();
+            let recovered = RouteTable::load(Some(&path));
+            let loaded = RouteTable::load_for_write(Some(&path)).unwrap();
+            assert_eq!(recovered.entries, loaded.entries);
+            assert_eq!(
+                loaded.entries["route_format"].route,
+                checked.entries["route_format"].route
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_route_format_rejects_malformed_markers_for_recovery_and_writes() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("routes.json");
+        let fallback = tmp.path().join("legacy.json");
+        let (_, typed) = envelope_disk_fixture();
+        fs::write(&fallback, typed.to_string()).unwrap();
+
+        // Unreserved extension data remains ignorable by the legacy recovery reader.
+        let mut unmarked = typed.clone();
+        unmarked["extension"] = serde_json::json!({"future": true});
+        fs::write(&primary, unmarked.to_string()).unwrap();
+        assert_eq!(RouteTable::load(Some(&primary)).entries.len(), 7);
+
+        let entries = &typed["entries"];
+        for marker in ["{}", r#"{"looks":"like an extension"}"#, "1e10000"] {
+            for raw in [
+                format!(r#"{{"route_format":{marker},"entries":{entries}}}"#),
+                format!(r#"{{"entries":{entries},"route_format":{marker}}}"#),
+            ] {
+                fs::write(&primary, &raw).unwrap();
+                assert!(
+                    RouteTable::load(Some(&primary)).entries.is_empty(),
+                    "{marker}"
+                );
+                assert!(
+                    RouteTable::load_with_legacy(&primary, Some(&fallback))
+                        .entries
+                        .is_empty(),
+                    "{marker}"
+                );
+                assert_eq!(
+                    RouteTable::load_for_write(Some(&primary))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData,
+                    "{marker}"
+                );
+                assert_eq!(fs::read_to_string(&primary).unwrap(), raw);
+            }
+        }
+    }
+
+    #[test]
+    fn flat_route_format_and_entries_persona_rows_remain_readable() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let first = serde_json::json!({"kind":"codex", "thread_id":"First-Thread"});
+        let second = serde_json::json!({"kind":"codex", "thread_id":"Second-Thread"});
+        for (format_row, entries_row) in [
+            (
+                disk_snapshot_entry("route_format", first.clone()),
+                disk_snapshot_entry("entries", second.clone()),
+            ),
+            (first, second),
+        ] {
+            for raw in [
+                format!(r#"{{"route_format":{format_row},"entries":{entries_row}}}"#),
+                format!(r#"{{"entries":{entries_row},"route_format":{format_row}}}"#),
+            ] {
+                fs::write(&path, raw).unwrap();
+                let recovered = RouteTable::load(Some(&path));
+                let checked = RouteTable::load_for_write(Some(&path)).unwrap();
+                assert_eq!(recovered.entries, checked.entries);
+                for (alias, id) in [
+                    ("route_format", "First-Thread"),
+                    ("entries", "Second-Thread"),
+                ] {
+                    assert_eq!(
+                        recovered.entries[alias].route.session_identity(),
+                        Some(("codex", id))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn versioned_route_snapshot_refuses_partial_recovery_and_checked_replacement() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("routes.json");
+        let fallback = tmp.path().join("legacy.json");
+        let (next, typed) = envelope_disk_fixture();
+        fs::write(&fallback, typed.to_string()).unwrap();
+        assert_eq!(
+            RouteTable::load_with_legacy(&primary, Some(&fallback))
+                .entries
+                .len(),
+            7
+        );
+
+        let mut invalid = Vec::new();
+        for (pointer, value) in [
+            (
+                "/route_format",
+                serde_json::json!("ferrowire-route-envelope-v2"),
+            ),
+            ("/route_format", serde_json::json!(null)),
+            ("/entries/ada/persona", serde_json::json!("wrong")),
+            ("/entries/ada/updated_at", serde_json::json!("yesterday")),
+            ("/entries/ada/hydration_generation", serde_json::json!(42)),
+            ("/entries/bea/route/vendor", serde_json::json!("unknown")),
+            ("/entries/bea/route/vendor", serde_json::json!("agy")),
+            ("/entries/cy/route/vendor", serde_json::json!("Codex")),
+            ("/entries/ada/route/native_id", serde_json::json!(null)),
+            (
+                "/entries/ada/route/payload/pid",
+                serde_json::json!(u64::from(u32::MAX) + 1),
+            ),
+            (
+                "/entries/ada/route/payload",
+                serde_json::json!([42, "socket", null]),
+            ),
+            ("/entries/dee/route/payload/tmux_pane", serde_json::json!(7)),
+            ("/entries/cy/route", typed["entries"]["cy"]["route"].clone()),
+        ] {
+            let mut candidate = next.clone();
+            *candidate.pointer_mut(pointer).unwrap() = value;
+            invalid.push((pointer, candidate.to_string()));
+        }
+        let mut collision = next.clone();
+        collision["entries"]["ADA"] = next["entries"]["ada"].clone();
+        invalid.push(("alias collision", collision.to_string()));
+        for (scope, key) in [
+            ("", "extra"),
+            ("/entries/ada", "registration"),
+            ("/entries/ada/route", "kind"),
+            ("/entries/ada/route/payload", "hydration_generation"),
+            ("/entries/cy/route/payload", "thread_id"),
+            ("/entries/gia/route", "native_id"),
+        ] {
+            let mut candidate = next.clone();
+            candidate
+                .pointer_mut(scope)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert(key.to_owned(), serde_json::json!("shadow"));
+            invalid.push((key, candidate.to_string()));
+        }
+        let next_raw = next.to_string();
+        for (field, prior, duplicate) in [
+            (
+                "nested payload",
+                r#""pid":4200042"#,
+                r#""pid":7,"pid":4200042"#,
+            ),
+            (
+                "registration metadata",
+                r#""explicit":true"#,
+                r#""explicit":false,"explicit":true"#,
+            ),
+            (
+                "route envelope",
+                r#""vendor":"grok""#,
+                r#""vendor":"unknown","vendor":"grok""#,
+            ),
+        ] {
+            assert!(next_raw.contains(prior));
+            invalid.push((field, next_raw.replacen(prior, duplicate, 1)));
+        }
+        invalid.push((
+            "shadowed marker",
+            format!(r#"{{"route_format":"ferrowire-route-envelope-v1","route_format":{{}},"entries":{}}}"#,
+                typed["entries"]),
+        ));
+        invalid.push((
+            "reverse shadowed marker",
+            format!(r#"{{"route_format":{{}},"route_format":"ferrowire-route-envelope-v1","entries":{}}}"#,
+                typed["entries"]),
+        ));
+        invalid.push((
+            "truncated marked file",
+            r#"{"route_format":"ferrowire-route-envelope-v1","entries":"#.into(),
+        ));
+
+        for (case, raw) in invalid {
+            fs::write(&primary, &raw).unwrap();
+            assert!(
+                RouteTable::load(Some(&primary)).entries.is_empty(),
+                "{case}"
+            );
+            assert!(
+                RouteTable::load_with_legacy(&primary, Some(&fallback))
+                    .entries
+                    .is_empty(),
+                "{case}"
+            );
+            let err = RouteTable::load_for_write(Some(&primary)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{case}");
+            assert_eq!(fs::read_to_string(&primary).unwrap(), raw, "{case}");
+        }
+        let invalid_utf8 =
+            b"{\"route_format\":\"ferrowire-route-envelope-v1\",\"entries\":\"\xff\"}";
+        fs::write(&primary, invalid_utf8).unwrap();
+        assert!(
+            RouteTable::load_with_legacy(&primary, Some(&fallback))
+                .entries
+                .is_empty()
+        );
+        assert!(RouteTable::load_for_write(Some(&primary)).is_err());
+
+        fs::write(&primary, "unmarked invalid data").unwrap();
+        assert_eq!(
+            RouteTable::load_with_legacy(&primary, Some(&fallback))
+                .entries
+                .len(),
+            7
+        );
+    }
+}

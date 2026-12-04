@@ -532,6 +532,7 @@ name = "ferrohost-antigravity-connect-rpc"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -559,6 +560,17 @@ dependencies = [
 [[package]]
 name = "ferrohost-antigravity-route-evidence"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ferrohost-antigravity-transcript-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "ferrohost-claude-attempt"
@@ -585,11 +597,15 @@ dependencies = [
 [[package]]
 name = "ferrohost-claude-quota-evidence"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "ferrohost-claude-route-evidence"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 
@@ -682,6 +698,7 @@ dependencies = [
 name = "ferrohost-codex-route-evidence"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 
@@ -693,9 +710,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrohost-codex-transcript-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ferrohost-codex-usage-evidence"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "serde_json",
 ]
 
@@ -737,6 +762,7 @@ name = "ferrohost-grok-permission-syntax"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
+ "toml",
 ]
 
 [[package]]
@@ -749,6 +775,11 @@ dependencies = [
 [[package]]
 name = "ferrohost-grok-route-evidence"
 version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "ferrohost-grok-terminal"
@@ -756,6 +787,10 @@ version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
 ]
+
+[[package]]
+name = "ferrohost-grok-transcript-evidence"
+version = "0.1.0"
 
 [[package]]
 name = "ferrohost-lemonade-model-evidence"
@@ -805,6 +840,7 @@ name = "ferrohost-muse-permission-syntax"
 version = "0.1.0"
 dependencies = [
  "ferrohost-contracts",
+ "serde_json",
 ]
 
 [[package]]
@@ -817,6 +853,11 @@ dependencies = [
 [[package]]
 name = "ferrohost-muse-route-evidence"
 version = "0.1.0"
+dependencies = [
+ "ferrohost-contracts",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "ferrohost-muse-terminal"
@@ -876,6 +917,7 @@ dependencies = [
  "ferrohost-antigravity-route-evidence",
  "ferrohost-claude-route-evidence",
  "ferrohost-codex-route-evidence",
+ "ferrohost-grok-route-evidence",
  "fl-browse",
  "fl-core",
  "fl-exec",
@@ -1036,7 +1078,9 @@ dependencies = [
  "base64 0.22.1",
  "ferrohost-antigravity-connect-rpc",
  "ferrohost-antigravity-model-evidence",
+ "ferrohost-antigravity-permission-syntax",
  "ferrohost-antigravity-route-evidence",
+ "ferrohost-antigravity-transcript-evidence",
  "ferrohost-claude-model-evidence",
  "ferrohost-claude-quota-evidence",
  "ferrohost-claude-route-evidence",
@@ -1046,12 +1090,16 @@ dependencies = [
  "ferrohost-codex-config-syntax",
  "ferrohost-codex-model-evidence",
  "ferrohost-codex-route-evidence",
+ "ferrohost-codex-transcript-evidence",
  "ferrohost-codex-usage-evidence",
  "ferrohost-grok-model-evidence",
+ "ferrohost-grok-permission-syntax",
  "ferrohost-grok-quota-evidence",
  "ferrohost-grok-route-evidence",
+ "ferrohost-grok-transcript-evidence",
  "ferrohost-lemonade-model-evidence",
  "ferrohost-muse-model-evidence",
+ "ferrohost-muse-permission-syntax",
  "ferrohost-muse-quota-evidence",
  "ferrohost-muse-route-evidence",
  "ferrohost-muse-transcript-evidence",
@@ -1185,19 +1233,23 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ferrohost-antigravity-connect-rpc",
  "ferrohost-antigravity-model-evidence",
  "ferrohost-antigravity-route-evidence",
+ "ferrohost-antigravity-transcript-evidence",
  "ferrohost-claude-route-evidence",
  "ferrohost-claude-terminal",
  "ferrohost-codex-app-server-client",
  "ferrohost-codex-route-evidence",
  "ferrohost-codex-terminal",
+ "ferrohost-codex-transcript-evidence",
  "ferrohost-contracts",
  "ferrohost-grok-route-evidence",
  "ferrohost-grok-terminal",
  "ferrohost-lemonade-terminal",
  "ferrohost-muse-route-evidence",
  "ferrohost-muse-terminal",
+ "ferrohost-muse-transcript-evidence",
  "ferrohost-ollama-terminal",
  "fl-core",
  "fl-host-proto",

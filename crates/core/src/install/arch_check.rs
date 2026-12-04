@@ -31,16 +31,19 @@ pub const SHARED_COMPONENTS: &[&str] = &[
     ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT,
     "ferrohost_antigravity_permission_syntax",
     ANTIGRAVITY_ROUTE_EVIDENCE_COMPONENT,
+    ANTIGRAVITY_TRANSCRIPT_EVIDENCE_COMPONENT,
     CLAUDE_MODEL_EVIDENCE_COMPONENT,
     CLAUDE_QUOTA_EVIDENCE_COMPONENT,
     CLAUDE_ROUTE_EVIDENCE_COMPONENT,
     CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT,
     CODEX_MODEL_EVIDENCE_COMPONENT,
     CODEX_ROUTE_EVIDENCE_COMPONENT,
+    CODEX_TRANSCRIPT_EVIDENCE_COMPONENT,
     CODEX_USAGE_EVIDENCE_COMPONENT,
     GROK_MODEL_EVIDENCE_COMPONENT,
     GROK_QUOTA_EVIDENCE_COMPONENT,
     GROK_ROUTE_EVIDENCE_COMPONENT,
+    GROK_TRANSCRIPT_EVIDENCE_COMPONENT,
     MUSE_MODEL_EVIDENCE_COMPONENT,
     MUSE_QUOTA_EVIDENCE_COMPONENT,
     MUSE_ROUTE_EVIDENCE_COMPONENT,
@@ -102,7 +105,7 @@ pub const CONTRACTS_PACKAGE: &str = "ferrohost-contracts";
 const ANTIGRAVITY_CONNECT_RPC_COMPONENT: &str = "ferrohost_antigravity_connect_rpc";
 const ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_model_evidence";
 
-/// Workspace Cargo package name of the Antigravity language-server request leaf.
+/// Workspace package for Antigravity language-server requests and loopback transport.
 pub const ANTIGRAVITY_CONNECT_RPC_PACKAGE: &str = "ferrohost-antigravity-connect-rpc";
 
 /// Workspace package for native Antigravity model ID and observation decoding.
@@ -122,19 +125,27 @@ const ROUTE_EVIDENCE_COMPONENTS: &[&str] = &[
     MUSE_ROUTE_EVIDENCE_COMPONENT,
 ];
 
-/// Workspace Cargo package name of the dependency-free Antigravity hosted route evidence leaf.
+/// Workspace Cargo package name of the Antigravity hosted route evidence leaf.
 pub const ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-antigravity-route-evidence";
+
+const ANTIGRAVITY_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_antigravity_transcript_evidence";
+
+/// Workspace Cargo package name of the native Antigravity transcript envelope and rewind evidence leaf.
+pub const ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE: &str =
+    "ferrohost-antigravity-transcript-evidence";
 
 const CLAUDE_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-claude-route-evidence";
 const CODEX_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-codex-route-evidence";
+const GROK_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-grok-route-evidence";
+const MUSE_ROUTE_EVIDENCE_PACKAGE: &str = "ferrohost-muse-route-evidence";
 
 /// Workspace Cargo package names of the native route evidence leaves.
 pub const ROUTE_EVIDENCE_PACKAGES: &[&str] = &[
     ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE,
     CLAUDE_ROUTE_EVIDENCE_PACKAGE,
     CODEX_ROUTE_EVIDENCE_PACKAGE,
-    "ferrohost-grok-route-evidence",
-    "ferrohost-muse-route-evidence",
+    GROK_ROUTE_EVIDENCE_PACKAGE,
+    MUSE_ROUTE_EVIDENCE_PACKAGE,
 ];
 
 const CLAUDE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_claude_model_evidence";
@@ -144,7 +155,7 @@ pub const CLAUDE_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-claude-model-evidence
 
 const CLAUDE_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_claude_quota_evidence";
 
-/// Workspace Cargo package name of the Claude account quota request leaf.
+/// Workspace Cargo package name of the Claude account quota evidence leaf.
 pub const CLAUDE_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-claude-quota-evidence";
 
 const CLAUDE_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_claude_transcript_evidence";
@@ -156,6 +167,11 @@ const CODEX_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_codex_model_evidence";
 
 /// Workspace Cargo package name of the Codex rollout and model-cache evidence leaf.
 pub const CODEX_MODEL_EVIDENCE_PACKAGE: &str = "ferrohost-codex-model-evidence";
+
+const CODEX_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_codex_transcript_evidence";
+
+/// Workspace Cargo package name of the Codex rollout transcript evidence leaf.
+pub const CODEX_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-codex-transcript-evidence";
 
 const CODEX_USAGE_EVIDENCE_COMPONENT: &str = "ferrohost_codex_usage_evidence";
 
@@ -171,6 +187,11 @@ const GROK_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_grok_quota_evidence";
 
 /// Workspace Cargo package name of the Grok account quota observation leaf.
 pub const GROK_QUOTA_EVIDENCE_PACKAGE: &str = "ferrohost-grok-quota-evidence";
+
+const GROK_TRANSCRIPT_EVIDENCE_COMPONENT: &str = "ferrohost_grok_transcript_evidence";
+
+/// Workspace Cargo package name of the native Grok prompt envelope evidence leaf.
+pub const GROK_TRANSCRIPT_EVIDENCE_PACKAGE: &str = "ferrohost-grok-transcript-evidence";
 
 const MUSE_MODEL_EVIDENCE_COMPONENT: &str = "ferrohost_muse_model_evidence";
 const MUSE_QUOTA_EVIDENCE_COMPONENT: &str = "ferrohost_muse_quota_evidence";
@@ -193,8 +214,8 @@ pub const HUB_ONLY_EVIDENCE_PACKAGES: &[&str] = &[
     CODEX_USAGE_EVIDENCE_PACKAGE,
     GROK_MODEL_EVIDENCE_PACKAGE,
     GROK_QUOTA_EVIDENCE_PACKAGE,
+    GROK_TRANSCRIPT_EVIDENCE_PACKAGE,
     MUSE_QUOTA_EVIDENCE_PACKAGE,
-    MUSE_TRANSCRIPT_EVIDENCE_PACKAGE,
 ];
 
 const CLAUDE_SESSION_MAINTENANCE_COMPONENT: &str = "ferrohost_claude_session_maintenance";
@@ -268,11 +289,16 @@ pub fn check_permission_syntax_isolation(
         if !PERMISSION_SYNTAX_PACKAGES.contains(&from) || to == from || to == CONTRACTS_PACKAGE {
             continue;
         }
-        let renders_json_settings = matches!(
-            from,
-            "ferrohost-claude-settings-syntax" | "ferrohost-antigravity-permission-syntax"
+        let native_config_format = matches!(
+            (from, to),
+            (
+                "ferrohost-claude-settings-syntax"
+                    | "ferrohost-antigravity-permission-syntax"
+                    | "ferrohost-muse-permission-syntax",
+                "serde_json"
+            ) | ("ferrohost-grok-permission-syntax", "toml")
         );
-        if !(renders_json_settings && to == "serde_json") {
+        if !native_config_format {
             problems.push(format!(
                 "package `{from}` must not depend on `{to}` (in `{}`)",
                 dep.manifest_path
@@ -320,20 +346,29 @@ pub(crate) fn check_config_and_evidence_isolation(
         let to = dep.to_package.trim();
         let allowed = match from {
             CODEX_CONFIG_SYNTAX_PACKAGE => to == from || to == "toml",
-            ANTIGRAVITY_CONNECT_RPC_PACKAGE
-            | ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+            ANTIGRAVITY_CONNECT_RPC_PACKAGE => matches!(to, "" | "serde_json" | "ureq"),
+            ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+            | ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
             | CLAUDE_MODEL_EVIDENCE_PACKAGE
-            | CLAUDE_ROUTE_EVIDENCE_PACKAGE
+            | CLAUDE_QUOTA_EVIDENCE_PACKAGE
             | CLAUDE_TRANSCRIPT_EVIDENCE_PACKAGE
             | CODEX_MODEL_EVIDENCE_PACKAGE
-            | CODEX_ROUTE_EVIDENCE_PACKAGE
-            | CODEX_USAGE_EVIDENCE_PACKAGE
+            | CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
             | GROK_QUOTA_EVIDENCE_PACKAGE
             | MUSE_MODEL_EVIDENCE_PACKAGE
             | MUSE_QUOTA_EVIDENCE_PACKAGE
             | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty() || to == "serde_json",
+            ANTIGRAVITY_ROUTE_EVIDENCE_PACKAGE
+            | CLAUDE_ROUTE_EVIDENCE_PACKAGE
+            | CODEX_ROUTE_EVIDENCE_PACKAGE => {
+                matches!(to, "" | "serde" | "serde_json")
+            }
+            CODEX_USAGE_EVIDENCE_PACKAGE => matches!(to, "" | "base64" | "serde_json"),
+            GROK_ROUTE_EVIDENCE_PACKAGE | MUSE_ROUTE_EVIDENCE_PACKAGE => {
+                matches!(to, "" | CONTRACTS_PACKAGE | "serde" | "serde_json")
+            }
             GROK_MODEL_EVIDENCE_PACKAGE => matches!(to, "" | "serde_json" | "toml"),
-            CLAUDE_QUOTA_EVIDENCE_PACKAGE | CODEX_APP_SERVER_PROTOCOL_PACKAGE => to.is_empty(),
+            CODEX_APP_SERVER_PROTOCOL_PACKAGE | GROK_TRANSCRIPT_EVIDENCE_PACKAGE => to.is_empty(),
             CODEX_APP_SERVER_CLIENT_PACKAGE => matches!(
                 to,
                 "" | "base64"
@@ -347,6 +382,16 @@ pub(crate) fn check_config_and_evidence_isolation(
                     | "tempfile"
             ),
             _ if HUB_ONLY_EVIDENCE_PACKAGES.contains(&to) => from == "fl-hub",
+            _ if matches!(
+                to,
+                ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                    | ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
+                    | CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
+                    | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
+            ) =>
+            {
+                matches!(from, "fl-hub" | "fl-wire")
+            }
             _ if to == CODEX_APP_SERVER_CLIENT_PACKAGE => from == "fl-wire",
             _ if to == CODEX_APP_SERVER_PROTOCOL_PACKAGE => {
                 matches!(
@@ -378,12 +423,28 @@ pub(crate) fn check_config_and_evidence_isolation(
                 | CODEX_USAGE_EVIDENCE_COMPONENT
                 | GROK_MODEL_EVIDENCE_COMPONENT
                 | GROK_QUOTA_EVIDENCE_COMPONENT
+                | GROK_TRANSCRIPT_EVIDENCE_COMPONENT
                 | MUSE_QUOTA_EVIDENCE_COMPONENT
-                | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
         ) || package
             .is_some_and(|p| HUB_ONLY_EVIDENCE_PACKAGES.contains(&p))
         {
             Some(&["fl_hub"])
+        } else if matches!(
+            component.id.as_str(),
+            ANTIGRAVITY_CONNECT_RPC_COMPONENT
+                | ANTIGRAVITY_TRANSCRIPT_EVIDENCE_COMPONENT
+                | CODEX_TRANSCRIPT_EVIDENCE_COMPONENT
+                | MUSE_TRANSCRIPT_EVIDENCE_COMPONENT
+        ) || matches!(
+            package,
+            Some(
+                ANTIGRAVITY_CONNECT_RPC_PACKAGE
+                    | ANTIGRAVITY_TRANSCRIPT_EVIDENCE_PACKAGE
+                    | CODEX_TRANSCRIPT_EVIDENCE_PACKAGE
+                    | MUSE_TRANSCRIPT_EVIDENCE_PACKAGE
+            )
+        ) {
+            Some(&["fl_hub", "fl_wire"])
         } else if component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
             || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE)
         {
@@ -414,8 +475,7 @@ pub(crate) fn check_config_and_evidence_isolation(
         if permitted_incoming.is_some()
             || matches!(
                 component.id.as_str(),
-                ANTIGRAVITY_CONNECT_RPC_COMPONENT
-                    | ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT
+                ANTIGRAVITY_MODEL_EVIDENCE_COMPONENT
                     | CODEX_CONFIG_SYNTAX_COMPONENT
                     | LEMONADE_MODEL_EVIDENCE_COMPONENT
                     | MUSE_MODEL_EVIDENCE_COMPONENT
@@ -423,8 +483,7 @@ pub(crate) fn check_config_and_evidence_isolation(
             )
             || ROUTE_EVIDENCE_COMPONENTS.contains(&component.id.as_str())
             || package.is_some_and(|package| {
-                package == ANTIGRAVITY_CONNECT_RPC_PACKAGE
-                    || package == ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
+                package == ANTIGRAVITY_MODEL_EVIDENCE_PACKAGE
                     || package == CODEX_CONFIG_SYNTAX_PACKAGE
                     || package == MUSE_MODEL_EVIDENCE_PACKAGE
                     || ROUTE_EVIDENCE_PACKAGES.contains(&package)
@@ -433,9 +492,17 @@ pub(crate) fn check_config_and_evidence_isolation(
         {
             let permits_protocol = component.id == CODEX_APP_SERVER_CLIENT_COMPONENT
                 || package == Some(CODEX_APP_SERVER_CLIENT_PACKAGE);
+            let permits_contracts = matches!(
+                component.id.as_str(),
+                GROK_ROUTE_EVIDENCE_COMPONENT | MUSE_ROUTE_EVIDENCE_COMPONENT
+            ) || matches!(
+                package,
+                Some(GROK_ROUTE_EVIDENCE_PACKAGE | MUSE_ROUTE_EVIDENCE_PACKAGE)
+            );
             for edge in model.edges.iter().filter(|edge| {
                 edge.from == component.id
                     && !(permits_protocol && edge.to == CODEX_APP_SERVER_PROTOCOL_COMPONENT)
+                    && !(permits_contracts && edge.to == CONTRACTS_COMPONENT)
             }) {
                 problems.insert(format!(
                     "component `{}` must not depend on `{}`",
@@ -1229,6 +1296,102 @@ mod tests {
                 "package `ferrohost-contracts` must not depend on `ferrohost-adapters` (in `ferrohost/contracts/Cargo.toml`)".to_string(),
                 "package `ferrohost-contracts` must not depend on `fl-core` (in `ferrohost/contracts/Cargo.toml`)".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn permission_syntax_only_allows_each_native_config_format() {
+        for (vendor, allowed, disallowed) in [
+            ("grok", "toml", "serde_json"),
+            ("muse", "serde_json", "toml"),
+        ] {
+            let package = format!("ferrohost-{vendor}-permission-syntax");
+            let id = format!("ferrohost_{vendor}_permission_syntax");
+            let dep = |to: &str| PackageDep {
+                from_package: package.clone(),
+                to_package: to.into(),
+                manifest_path: "Cargo.toml".into(),
+            };
+            let mut model = good_model();
+            let mut leaf = component(&id);
+            leaf.package = Some(package.clone());
+            model.components.push(leaf);
+            model.edges.push(edge(&id, CONTRACTS_COMPONENT));
+            let mut deps = vec![dep(CONTRACTS_PACKAGE), dep(allowed)];
+            assert!(check_permission_syntax_isolation(&deps, &model).is_empty());
+
+            deps.push(dep(disallowed));
+            model.edges.push(edge(&id, "fl_core"));
+            assert_eq!(
+                check_permission_syntax_isolation(&deps, &model),
+                [
+                    format!("component `{id}` must not depend on `fl_core`"),
+                    format!(
+                        "package `{package}` must not depend on `{disallowed}` (in `Cargo.toml`)"
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn native_prompt_evidence_leaves_only_reach_contracts_and_serde() {
+        for (package, component) in [
+            (GROK_ROUTE_EVIDENCE_PACKAGE, GROK_ROUTE_EVIDENCE_COMPONENT),
+            (MUSE_ROUTE_EVIDENCE_PACKAGE, MUSE_ROUTE_EVIDENCE_COMPONENT),
+        ] {
+            let dep = |to: &str| PackageDep {
+                from_package: package.into(),
+                to_package: to.into(),
+                manifest_path: "Cargo.toml".into(),
+            };
+            let mut model = good_model();
+            model.edges.push(edge(component, CONTRACTS_COMPONENT));
+            let mut deps = [CONTRACTS_PACKAGE, "serde", "serde_json"].map(dep).to_vec();
+            assert!(check_config_and_evidence_isolation(&deps, &model).is_empty());
+
+            deps.push(dep("fl-wire"));
+            model.edges.push(edge(component, "fl_wire"));
+            assert_eq!(
+                check_config_and_evidence_isolation(&deps, &model),
+                [
+                    format!("component `{component}` must not depend on `fl_wire`"),
+                    format!("package `{package}` must not depend on `fl-wire` (in `Cargo.toml`)"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn claude_quota_evidence_uses_json_and_only_hub_ingress() {
+        let dep = |from: &str, to: &str| PackageDep {
+            from_package: from.into(),
+            to_package: to.into(),
+            manifest_path: "Cargo.toml".into(),
+        };
+        let package = CLAUDE_QUOTA_EVIDENCE_PACKAGE;
+        let component = CLAUDE_QUOTA_EVIDENCE_COMPONENT;
+        let mut model = good_model();
+        model.edges.push(edge("fl_hub", component));
+        let mut deps = vec![dep("fl-hub", package), dep(package, "serde_json")];
+        assert!(check_config_and_evidence_isolation(&deps, &model).is_empty());
+
+        deps.extend([
+            dep(package, "serde"),
+            dep(package, CONTRACTS_PACKAGE),
+            dep("fl-wire", package),
+        ]);
+        model.edges.push(edge("fl_wire", component));
+        assert_eq!(
+            check_config_and_evidence_isolation(&deps, &model),
+            [
+                format!("component `fl_wire` must not depend on `{component}`"),
+                format!(
+                    "package `{package}` must not depend on `{CONTRACTS_PACKAGE}` (in `Cargo.toml`)"
+                ),
+                format!("package `{package}` must not depend on `serde` (in `Cargo.toml`)"),
+                format!("package `fl-wire` must not depend on `{package}` (in `Cargo.toml`)"),
+            ],
         );
     }
 

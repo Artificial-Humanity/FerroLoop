@@ -161,9 +161,9 @@ paths = ["submodules/FerroHost/adapters/antigravity/attempt/**"]
 
 [[components]]
 id = "ferrohost_antigravity_connect_rpc"
-title = "Antigravity ConnectRPC Request Syntax"
+title = "Antigravity ConnectRPC"
 kind = "crate"
-description = "Renders native language-server requests for model discovery"
+description = "Renders native language-server requests and owns loopback HTTP framing"
 package = "ferrohost-antigravity-connect-rpc"
 paths = ["submodules/FerroHost/adapters/antigravity/connect-rpc/**"]
 
@@ -187,17 +187,25 @@ paths = ["submodules/FerroHost/adapters/antigravity/model-evidence/**"]
 id = "ferrohost_antigravity_permission_syntax"
 title = "Antigravity Permission Syntax"
 kind = "crate"
-description = "Renders exact command settings and declares native permission support"
+description = "Reads native permission settings, renders exact command settings and declares permission support"
 package = "ferrohost-antigravity-permission-syntax"
 paths = ["submodules/FerroHost/adapters/antigravity/permission-syntax/**"]
 
 [[components]]
 id = "ferrohost_antigravity_route_evidence"
-title = "Antigravity Hosted Route Evidence"
+title = "Antigravity Route Evidence"
 kind = "crate"
-description = "Lexical persona hints and transcript paths for hosted fallback and Usage discovery"
+description = "Native process route evidence, transcript paths, and hosted persona hints"
 package = "ferrohost-antigravity-route-evidence"
 paths = ["submodules/FerroHost/adapters/antigravity/route-evidence/**"]
+
+[[components]]
+id = "ferrohost_antigravity_transcript_evidence"
+title = "Antigravity Transcript Evidence"
+kind = "crate"
+description = "Native Antigravity display wrappers, notices, and step rewinds"
+package = "ferrohost-antigravity-transcript-evidence"
+paths = ["submodules/FerroHost/adapters/antigravity/transcript-evidence/**"]
 
 [[components]]
 id = "ferrohost_adapter_claude"
@@ -238,7 +246,7 @@ paths = ["submodules/FerroHost/adapters/claude/model-evidence/**"]
 id = "ferrohost_claude_quota_evidence"
 title = "Claude Quota Evidence"
 kind = "crate"
-description = "Account quota request metadata"
+description = "Native account quota request metadata and credential, plan, and usage document fields"
 package = "ferrohost-claude-quota-evidence"
 paths = ["submodules/FerroHost/adapters/claude/quota-evidence/**"]
 
@@ -246,7 +254,7 @@ paths = ["submodules/FerroHost/adapters/claude/quota-evidence/**"]
 id = "ferrohost_claude_route_evidence"
 title = "Claude Route Evidence"
 kind = "crate"
-description = "Lexical transcript paths and recorded pane syntax"
+description = "Lexical transcript paths, recorded pane syntax and native direct route evidence"
 package = "ferrohost-claude-route-evidence"
 paths = ["submodules/FerroHost/adapters/claude/route-evidence/**"]
 
@@ -367,10 +375,18 @@ package = "ferrohost-codex-terminal"
 paths = ["submodules/FerroHost/adapters/codex/terminal/**"]
 
 [[components]]
+id = "ferrohost_codex_transcript_evidence"
+title = "Codex Transcript Evidence"
+kind = "crate"
+description = "Decodes native Codex rollout envelopes and response item fields"
+package = "ferrohost-codex-transcript-evidence"
+paths = ["submodules/FerroHost/adapters/codex/transcript-evidence/**"]
+
+[[components]]
 id = "ferrohost_codex_usage_evidence"
 title = "Codex Usage Evidence"
 kind = "crate"
-description = "Decodes Codex session metadata, turn context, and token counter rows"
+description = "Decodes Codex session metadata, turn context, token counters, quota rows, and account plan claims"
 package = "ferrohost-codex-usage-evidence"
 paths = ["submodules/FerroHost/adapters/codex/usage-evidence/**"]
 
@@ -414,7 +430,7 @@ paths = ["submodules/FerroHost/adapters/grok/model-evidence/**"]
 id = "ferrohost_grok_permission_syntax"
 title = "Grok Permission Syntax"
 kind = "crate"
-description = "Renders Grok permission arguments and declares native permission support"
+description = "Reads the configured permission mode, renders Grok permission arguments and declares permission support"
 package = "ferrohost-grok-permission-syntax"
 paths = ["submodules/FerroHost/adapters/grok/permission-syntax/**"]
 
@@ -430,9 +446,17 @@ paths = ["submodules/FerroHost/adapters/grok/quota-evidence/**"]
 id = "ferrohost_grok_route_evidence"
 title = "Grok Route Evidence"
 kind = "crate"
-description = "Lexical transcript paths and candidate identity"
+description = "Native transcript paths, stored route and terminal prompt evidence"
 package = "ferrohost-grok-route-evidence"
 paths = ["submodules/FerroHost/adapters/grok/route-evidence/**"]
+
+[[components]]
+id = "ferrohost_grok_transcript_evidence"
+title = "Grok Transcript Evidence"
+kind = "crate"
+description = "Native Grok prompt envelopes and scaffolding"
+package = "ferrohost-grok-transcript-evidence"
+paths = ["submodules/FerroHost/adapters/grok/transcript-evidence/**"]
 
 [[components]]
 id = "ferrohost_grok_terminal"
@@ -517,7 +541,7 @@ paths = ["submodules/FerroHost/adapters/muse/model-evidence/**"]
 id = "ferrohost_muse_permission_syntax"
 title = "Muse Permission Syntax"
 kind = "crate"
-description = "Selects native approval, sandbox and profile forms and renders Muse permission arguments"
+description = "Reads the configured permission profile, selects native approval and sandbox forms, and renders Muse permission arguments"
 package = "ferrohost-muse-permission-syntax"
 paths = ["submodules/FerroHost/adapters/muse/permission-syntax/**"]
 
@@ -533,7 +557,7 @@ paths = ["submodules/FerroHost/adapters/muse/quota-evidence/**"]
 id = "ferrohost_muse_route_evidence"
 title = "Muse Route Evidence"
 kind = "crate"
-description = "Lexical transcript paths and candidate identity"
+description = "Lexical transcript paths and native terminal prompt planning"
 package = "ferrohost-muse-route-evidence"
 paths = ["submodules/FerroHost/adapters/muse/route-evidence/**"]
 
@@ -549,7 +573,7 @@ paths = ["submodules/FerroHost/adapters/muse/terminal/**"]
 id = "ferrohost_muse_transcript_evidence"
 title = "Muse Transcript Evidence"
 kind = "crate"
-description = "Decodes Muse session metadata and completed model usage rows"
+description = "Decodes Muse session, display, usage, and accepted user intent evidence"
 package = "ferrohost-muse-transcript-evidence"
 paths = ["submodules/FerroHost/adapters/muse/transcript-evidence/**"]
 
@@ -911,8 +935,18 @@ label = "decodes native Antigravity model observations"
 
 [[edges]]
 from = "fl_hub"
+to = "ferrohost_antigravity_permission_syntax"
+label = "reads the native tool permission from Antigravity settings"
+
+[[edges]]
+from = "fl_hub"
 to = "ferrohost_antigravity_route_evidence"
 label = "uses native Antigravity transcript discovery facts for Usage"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_antigravity_transcript_evidence"
+label = "interprets native Antigravity wrappers, notices, and transcript rewind evidence"
 
 [[edges]]
 from = "fl_hub"
@@ -922,7 +956,7 @@ label = "uses native Claude transcript and settings model and effort evidence"
 [[edges]]
 from = "fl_hub"
 to = "ferrohost_claude_quota_evidence"
-label = "uses native Claude account quota request metadata"
+label = "uses native Claude account quota request metadata and document evidence"
 
 [[edges]]
 from = "fl_hub"
@@ -951,13 +985,23 @@ label = "uses native Codex transcript discovery facts for Usage"
 
 [[edges]]
 from = "fl_hub"
+to = "ferrohost_codex_transcript_evidence"
+label = "interprets native Codex rollout transcript records"
+
+[[edges]]
+from = "fl_hub"
 to = "ferrohost_codex_usage_evidence"
-label = "uses native Codex transcript usage evidence"
+label = "uses native Codex usage and account plan evidence"
 
 [[edges]]
 from = "fl_hub"
 to = "ferrohost_grok_model_evidence"
 label = "uses native Grok session model, configuration and cache evidence"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_grok_permission_syntax"
+label = "reads the native permission mode from Grok configuration"
 
 [[edges]]
 from = "fl_hub"
@@ -971,8 +1015,18 @@ label = "uses native Grok transcript discovery facts for Usage"
 
 [[edges]]
 from = "fl_hub"
+to = "ferrohost_grok_transcript_evidence"
+label = "interprets native Grok prompt envelopes and scaffolding"
+
+[[edges]]
+from = "fl_hub"
 to = "ferrohost_muse_model_evidence"
 label = "uses native Muse session context limits"
+
+[[edges]]
+from = "fl_hub"
+to = "ferrohost_muse_permission_syntax"
+label = "reads the native default permission profile from Muse settings"
 
 [[edges]]
 from = "fl_hub"
@@ -987,7 +1041,7 @@ label = "uses native Muse transcript discovery facts for Usage"
 [[edges]]
 from = "fl_hub"
 to = "ferrohost_muse_transcript_evidence"
-label = "uses native Muse model and usage evidence"
+label = "uses native Muse display, model and usage evidence"
 
 [[edges]]
 from = "fl_wire"
@@ -996,28 +1050,48 @@ label = "uses native Antigravity model ID normalization"
 
 [[edges]]
 from = "fl_wire"
+to = "ferrohost_antigravity_connect_rpc"
+label = "sends native Antigravity language-server requests over loopback"
+
+[[edges]]
+from = "fl_wire"
 to = "ferrohost_antigravity_route_evidence"
-label = "reads native Antigravity hosted fallback route evidence"
+label = "parses native Antigravity process environments and reads hosted fallback route evidence"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_antigravity_transcript_evidence"
+label = "selects Antigravity transcript content after a native cascade reset"
 
 [[edges]]
 from = "fl_wire"
 to = "ferrohost_claude_route_evidence"
-label = "reads native Claude transcript and recorded pane evidence"
+label = "reads native Claude transcript, pane and direct route evidence"
 
 [[edges]]
 from = "fl_wire"
 to = "ferrohost_codex_route_evidence"
-label = "reads native Codex session environment names"
+label = "reads native Codex session environment names and direct route bindings"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_codex_transcript_evidence"
+label = "reads native Codex rollout evidence for persona identification"
 
 [[edges]]
 from = "fl_wire"
 to = "ferrohost_grok_route_evidence"
-label = "reads native Grok session environment names"
+label = "reads native Grok session IDs, summaries and route markers, and uses native terminal prompt plans"
 
 [[edges]]
 from = "fl_wire"
 to = "ferrohost_muse_route_evidence"
-label = "reads native Muse session environment names"
+label = "reads native session evidence and composes Muse terminal prompt planning"
+
+[[edges]]
+from = "fl_wire"
+to = "ferrohost_muse_transcript_evidence"
+label = "reads native Muse user intent evidence for identity and delivery confirmation"
 
 [[edges]]
 from = "fl_cli"
@@ -1027,12 +1101,17 @@ label = "reads the native Antigravity harness marker for Auth"
 [[edges]]
 from = "fl_cli"
 to = "ferrohost_claude_route_evidence"
-label = "reads the native Claude harness marker for Auth"
+label = "reads Claude hook payloads, harness markers and messaging socket PID evidence"
 
 [[edges]]
 from = "fl_cli"
 to = "ferrohost_codex_route_evidence"
 label = "reads the native Codex harness marker for Auth"
+
+[[edges]]
+from = "fl_cli"
+to = "ferrohost_grok_route_evidence"
+label = "reads the native Grok hook event marker"
 
 [[edges]]
 from = "fl_wire"
@@ -1250,6 +1329,11 @@ to = "ferrohost_contracts"
 label = "implements the TerminalLaunch and Screen contracts"
 
 [[edges]]
+from = "ferrohost_grok_route_evidence"
+to = "ferrohost_contracts"
+label = "implements native Wire terminal planning for adapter-owned route payloads"
+
+[[edges]]
 from = "ferrohost_adapter_local"
 to = "ferrohost_contracts"
 label = "implements the Catalog contract"
@@ -1363,6 +1447,11 @@ label = "reuses bounded readers for catalog and native version evidence"
 from = "ferrohost_adapter_muse"
 to = "ferrohost_muse_terminal"
 label = "re-exports the native terminal adapter, model IDs, and effort choices"
+
+[[edges]]
+from = "ferrohost_muse_route_evidence"
+to = "ferrohost_contracts"
+label = "implements native Wire terminal planning for adapter-owned route payloads"
 
 [[edges]]
 from = "ferrohost_muse_terminal"

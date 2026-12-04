@@ -10,9 +10,14 @@ use std::time::{Duration, Instant};
 use ferrohost_antigravity_route_evidence as antigravity_route;
 use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_claude_route_evidence::project_transcript_candidates;
-use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_claude_terminal::CLAUDE_BINARY;
+use ferrohost_codex_route_evidence::{self as codex_route, DirectRouteBinding};
+use ferrohost_codex_terminal::CODEX_BINARY;
+use ferrohost_codex_transcript_evidence::{IdentityInput, ResponseItem, is_tool_output_kind};
+use ferrohost_contracts::RouteEnvelope;
 use ferrohost_grok_route_evidence as grok_route;
 use ferrohost_muse_route_evidence as muse_route;
+use ferrohost_muse_transcript_evidence::is_accepted_user_intent;
 use fl_core::agent::{AgentRole, AgentStatus};
 use fl_core::at::At;
 use fl_core::state::validate_slug;
@@ -25,6 +30,8 @@ use crate::dispatch_diagnostics::{
     MAX_REGISTRATION_DIAGNOSTICS, RegistrationConflictReason, RegistrationDiagnosticOutcome,
     RouteAdapter, RouteRegistrationDiagnostic, sanitize_generation_token,
 };
+
+pub(crate) mod persisted;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -161,25 +168,142 @@ pub fn parse_hosted_identity(raw: &str) -> Result<(String, String), &'static str
 }
 
 impl VendorRoute {
+    pub(crate) fn claude_binding(&self) -> Option<claude_route::DirectRouteBinding<'_>> {
+        let Self::Claude {
+            pid,
+            session_id,
+            socket_path,
+            key_path,
+        } = self
+        else {
+            return None;
+        };
+        Some(claude_route::DirectRouteBinding::new(
+            *pid,
+            session_id,
+            socket_path,
+            key_path.as_deref(),
+        ))
+    }
+
+    pub(crate) fn codex_binding(&self) -> Option<DirectRouteBinding<'_>> {
+        let Self::Codex { thread_id, cwd } = self else {
+            return None;
+        };
+        Some(DirectRouteBinding::new(thread_id, cwd.as_deref()))
+    }
+
+    /// Adapt the old typed route without changing the route API or its persisted representation.
+    pub(crate) fn terminal_prompt_binding(&self) -> Option<(RouteEnvelope<Value>, Option<&Path>)> {
+        let (binding, cwd) = match self {
+            Self::Grok {
+                session_id,
+                cwd,
+                tmux_target,
+                tmux_pane,
+            } => (
+                grok_route::terminal_prompt_envelope(
+                    session_id,
+                    tmux_target.as_deref(),
+                    tmux_pane.as_deref(),
+                ),
+                cwd,
+            ),
+            Self::Muse {
+                session_id,
+                cwd,
+                tmux_target,
+                tmux_pane,
+            } => (
+                muse_route::terminal_prompt_envelope(
+                    session_id,
+                    tmux_target.as_deref(),
+                    tmux_pane.as_deref(),
+                ),
+                cwd,
+            ),
+            _ => return None,
+        };
+        Some((binding, cwd.as_deref()))
+    }
+
     pub fn canonical_vendor(&self) -> &str {
         match self {
-            Self::Claude { .. } => "claude",
-            Self::Agy { .. } => "antigravity",
-            Self::Codex { .. } => "codex",
-            Self::Muse { .. } => "muse",
-            Self::Grok { .. } => "grok",
             Self::HostCli { vendor, .. } => canonical_vendor_id(vendor),
-            Self::Webhook { .. } => "webhook",
+            _ => self.hosted_vendor_id().unwrap_or("webhook"),
+        }
+    }
+
+    /// Vendor identity recorded for hosted lifecycle decisions. Generic CLI routes retain their
+    /// original vendor spelling, including aliases and whitespace. Webhooks have no hosted vendor.
+    pub fn hosted_vendor_id(&self) -> Option<&str> {
+        match self {
+            Self::Claude { .. } => Some(claude_route::VENDOR_ID),
+            Self::Agy { .. } => Some(antigravity_route::VENDOR_ID),
+            Self::Codex { .. } => Some(codex_route::VENDOR_ID),
+            Self::Muse { .. } => Some(muse_route::VENDOR_ID),
+            Self::Grok { .. } => Some(grok_route::VENDOR_ID),
+            Self::HostCli { vendor, .. } => Some(vendor),
+            Self::Webhook { .. } => None,
+        }
+    }
+
+    /// Match a hosted record's vendor. Only generic CLI routes compare ASCII case-insensitively.
+    pub fn matches_hosted_vendor(&self, vendor: &str) -> bool {
+        match self {
+            Self::HostCli {
+                vendor: route_vendor,
+                ..
+            } => route_vendor.eq_ignore_ascii_case(vendor),
+            _ => self.hosted_vendor_id() == Some(vendor),
+        }
+    }
+
+    /// Match a requested session ID or its legacy prefixed form. Only the request is trimmed.
+    pub fn matches_session_id(&self, raw_id: &str) -> bool {
+        let requested = raw_id.trim();
+        let matches = |session_id: &str, legacy_prefix: &str| {
+            requested == session_id || requested.strip_prefix(legacy_prefix) == Some(session_id)
+        };
+        match self {
+            Self::Claude { session_id, .. } => {
+                matches(session_id, claude_route::LEGACY_SESSION_ID_PREFIX)
+            }
+            Self::Agy {
+                conversation_id, ..
+            } => matches(conversation_id, antigravity_route::LEGACY_SESSION_ID_PREFIX),
+            Self::Codex { thread_id, .. } => {
+                matches(thread_id, codex_route::LEGACY_SESSION_ID_PREFIX)
+            }
+            // Terminal discovery can find these routes before there is a transcript ID.
+            Self::Muse { session_id, .. } => {
+                !session_id.is_empty() && matches(session_id, muse_route::LEGACY_SESSION_ID_PREFIX)
+            }
+            Self::Grok { session_id, .. } => {
+                !session_id.is_empty() && matches(session_id, grok_route::LEGACY_SESSION_ID_PREFIX)
+            }
+            Self::HostCli {
+                vendor, session_id, ..
+            } => {
+                !session_id.is_empty()
+                    && (requested == session_id
+                        || requested.strip_prefix(&format!("{vendor}-"))
+                            == Some(session_id.as_str())
+                        || requested.strip_prefix("host_cli-") == Some(session_id.as_str()))
+            }
+            Self::Webhook { .. } => false,
         }
     }
 
     pub fn session_identity(&self) -> Option<(&'static str, &str)> {
         let (kind, raw_id) = match self {
-            Self::Claude { session_id, .. } => ("claude", session_id.as_str()),
+            Self::Claude { .. } => return self.claude_binding()?.session_identity(),
             Self::Agy {
                 conversation_id, ..
             } => ("agy", conversation_id.as_str()),
-            Self::Codex { thread_id, .. } => ("codex", thread_id.as_str()),
+            Self::Codex { thread_id, cwd } => {
+                return DirectRouteBinding::new(thread_id, cwd.as_deref()).session_identity();
+            }
             Self::Muse { session_id, .. } => ("muse", session_id.as_str()),
             Self::Grok { session_id, .. } => ("grok", session_id.as_str()),
             Self::HostCli { session_id, .. } => ("host_cli", session_id.as_str()),
@@ -191,7 +315,7 @@ impl VendorRoute {
 
     pub fn route_pid(&self) -> Option<u32> {
         match self {
-            Self::Claude { pid, .. } if *pid > 0 => Some(*pid),
+            Self::Claude { .. } => self.claude_binding()?.route_pid(),
             Self::Agy {
                 ls_pid: Some(pid), ..
             } if *pid > 0 => Some(*pid),
@@ -988,33 +1112,7 @@ pub fn resolve_agy_exe(
 /// Every dial goes to `127.0.0.1`, so only an address that names this machine is usable:
 /// an empty host, `127.0.0.1`, `localhost` or `[::1]`. Any other host is `None`, and the
 /// route's CSRF token never goes to whatever listens on that port locally.
-pub fn agy_ls_port(addr: &str) -> Option<u16> {
-    let addr = addr.trim();
-    if addr.is_empty() {
-        return None;
-    }
-    let (host, port_src) = if let Some(rest) = addr.strip_prefix('[') {
-        let (host, after) = rest.split_once(']')?;
-        (format!("[{host}]"), after.strip_prefix(':')?)
-    } else if let Some((host, port)) = addr.rsplit_once(':') {
-        (host.to_string(), port)
-    } else {
-        (String::new(), addr)
-    };
-    let host = host.trim().to_ascii_lowercase();
-    if !matches!(host.as_str(), "" | "127.0.0.1" | "localhost" | "[::1]") {
-        return None;
-    }
-    let digits: String = port_src
-        .trim()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse().ok()
-}
+pub use antigravity_route::loopback_ls_port as agy_ls_port;
 
 /// True when `addr`'s TCP port accepts a connection on `127.0.0.1` within 50ms.
 pub fn agy_ls_address_listening(addr: &str) -> bool {
@@ -1186,9 +1284,7 @@ pub fn route_entry_proven_live(
     }
 }
 
-/// True when `name` (either a bare binary name or a path) has a basename matching one of the
-/// vendor CLI executables (`claude`, `grok`, `muse`, `codex`, `agy`, `antigravity`,
-/// `muse-bin-*`, `grok-*`).
+/// True when `name` (either a bare binary name or a path) has a native vendor CLI basename.
 pub fn is_vendor_cli_binary_name(name: &str) -> bool {
     let trimmed = name.trim().trim_start_matches('-');
     let Some(base) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) else {
@@ -1196,9 +1292,10 @@ pub fn is_vendor_cli_binary_name(name: &str) -> bool {
     };
     matches!(
         base,
-        "claude" | "grok" | "muse" | "codex" | "agy" | "antigravity"
-    ) || base.starts_with("muse-bin-")
-        || base.starts_with("grok-")
+        CLAUDE_BINARY | grok_route::VENDOR_ID | muse_route::VENDOR_ID | CODEX_BINARY
+    ) || antigravity_route::is_cli_basename(base)
+        || muse_route::is_versioned_cli_basename(base)
+        || grok_route::is_cli_variant_basename(base)
 }
 
 /// Inspect parsed `/proc/{pid}/cmdline` tokens to determine whether the command is a vendor CLI.
@@ -1820,37 +1917,17 @@ fn note_agy_proc_env_with_pid(
     shared_ls_addr: &mut Option<String>,
     shared_exe: &mut Option<PathBuf>,
 ) {
-    let mut proc_csrf: Option<&str> = None;
-    let mut proc_ls_addr: Option<&str> = None;
-    let mut proc_exe: Option<&str> = None;
-    for kv in env_bytes.split(|&b| b == 0) {
-        let Ok(kv_str) = std::str::from_utf8(kv) else {
-            continue;
-        };
-        if proc_csrf.is_none()
-            && let Some(val) = kv_str.strip_prefix("ANTIGRAVITY_CSRF_TOKEN=")
-            && !val.trim().is_empty()
-        {
-            proc_csrf = Some(val);
-        } else if proc_ls_addr.is_none()
-            && let Some(val) = kv_str.strip_prefix("ANTIGRAVITY_LS_ADDRESS=")
-            && !val.trim().is_empty()
-            && agy_ls_address_listening(val)
-        {
-            proc_ls_addr = Some(val);
-        } else if proc_exe.is_none()
-            && let Some(val) = kv_str.strip_prefix("ANTIGRAVITY_AGENTAPI_EXE=")
-            && agy_exe_is_usable(Path::new(val))
-        {
-            proc_exe = Some(val);
-        }
-    }
+    let evidence = antigravity_route::process_route_evidence(
+        env_bytes,
+        agy_ls_address_listening,
+        agy_exe_is_usable,
+    );
     if shared_exe.is_none()
-        && let Some(exe) = proc_exe
+        && let Some(exe) = evidence.agentapi_exe
     {
-        *shared_exe = Some(PathBuf::from(exe));
+        *shared_exe = Some(exe.to_owned());
     }
-    if let Some(addr) = proc_ls_addr {
+    if let Some(addr) = evidence.ls_address {
         if let Some(existing_addr) = shared_ls_addr.as_deref() {
             if agy_ls_port(existing_addr).is_some()
                 && agy_ls_port(existing_addr) == agy_ls_port(addr)
@@ -1859,7 +1936,7 @@ fn note_agy_proc_env_with_pid(
                     *shared_ls_pid = proc_pid;
                 }
                 if shared_csrf.is_none()
-                    && let Some(csrf) = proc_csrf
+                    && let Some(csrf) = evidence.csrf_token
                 {
                     *shared_csrf = Some(csrf.to_string());
                 }
@@ -1868,7 +1945,7 @@ fn note_agy_proc_env_with_pid(
             *shared_ls_addr = Some(addr.to_string());
             *shared_ls_pid = proc_pid;
             if shared_csrf.is_none()
-                && let Some(csrf) = proc_csrf
+                && let Some(csrf) = evidence.csrf_token
             {
                 *shared_csrf = Some(csrf.to_string());
             }
@@ -1972,7 +2049,13 @@ impl RouteTable {
         let raw = fs::read(path).map_err(read_error)?;
         let table = crate::unique_json::from_slice(&raw)
             .ok()
-            .and_then(|value| Self::decode_writer_table(&value))
+            .and_then(|value| {
+                if persisted::is_versioned_route_snapshot(&value) {
+                    persisted::decode_versioned_route_snapshot(value)
+                } else {
+                    Self::decode_writer_table(&value)
+                }
+            })
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1987,17 +2070,8 @@ impl RouteTable {
 
     fn decode_writer_table(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
-        if let Ok(mut table) = Self::deserialize(value) {
-            if object
-                .keys()
-                .any(|key| !matches!(key.as_str(), "entries" | "registration_diagnostics"))
-            {
-                return None;
-            }
-            table.entries =
-                Self::checked_writer_entries(object.get("entries")?.as_object()?, table.entries)?;
-            table.sanitize_loaded_diagnostics();
-            return Some(table);
+        if let Ok(table) = Self::deserialize(value) {
+            return Self::check_wrapped_writer_table(object, table);
         }
         if let Ok(entries) = BTreeMap::<String, RouteEntry>::deserialize(value) {
             return Some(Self {
@@ -2018,6 +2092,27 @@ impl RouteTable {
             entries,
             ..Self::default()
         })
+    }
+
+    fn decode_wrapped_writer_table(value: &Value) -> Option<Self> {
+        let table = Self::deserialize(value).ok()?;
+        Self::check_wrapped_writer_table(value.as_object()?, table)
+    }
+
+    fn check_wrapped_writer_table(
+        source: &serde_json::Map<String, Value>,
+        mut table: Self,
+    ) -> Option<Self> {
+        if source
+            .keys()
+            .any(|key| !matches!(key.as_str(), "entries" | "registration_diagnostics"))
+        {
+            return None;
+        }
+        table.entries =
+            Self::checked_writer_entries(source.get("entries")?.as_object()?, table.entries)?;
+        table.sanitize_loaded_diagnostics();
+        Some(table)
     }
 
     fn checked_writer_entries(
@@ -2041,15 +2136,17 @@ impl RouteTable {
             .collect()
     }
 
-    /// The table in `primary`, falling back to `legacy` (`~/.cache/agent-bus/routes.json`) only
-    /// when `primary` does not exist or cannot be loaded (for example right after a reboot when
-    /// `/run/user/$UID/fl-wire-routes.json` is absent). Once `primary` exists, stale entries in
-    /// `legacy` are never merged on top of it.
+    /// Try a legacy fallback only if the primary is missing or fails ordinary legacy
+    /// recovery. A marked but invalid primary never supplies registration evidence
+    /// and never falls through to another file.
     fn load_with_legacy(primary: &Path, legacy: Option<&Path>) -> Self {
-        if let Some(table) = Self::load_file(primary) {
-            return table;
+        match Self::load_file(primary) {
+            Ok(Some(table)) => table,
+            Ok(None) => legacy
+                .and_then(|path| Self::load_file(path).ok().flatten())
+                .unwrap_or_default(),
+            Err(()) => Self::default(),
         }
-        legacy.and_then(Self::load_file).unwrap_or_default()
     }
 
     pub fn merge_newer(&mut self, other: Self) {
@@ -2296,14 +2393,28 @@ impl RouteTable {
         self.merge_newer(working);
     }
 
-    fn load_file(path: &Path) -> Option<Self> {
-        let raw = fs::read_to_string(path).ok()?;
-        if let Ok(mut table) = serde_json::from_str::<RouteTable>(&raw) {
+    fn load_file(path: &Path) -> Result<Option<Self>, ()> {
+        let Ok(raw) = fs::read(path) else {
+            return Ok(None);
+        };
+        if persisted::has_format_marker(&raw) {
+            let value = crate::unique_json::from_slice(&raw).map_err(|_| ())?;
+            return persisted::decode_versioned_route_snapshot(value)
+                .map(Some)
+                .ok_or(());
+        }
+        Ok(std::str::from_utf8(&raw)
+            .ok()
+            .and_then(Self::decode_legacy_route_file))
+    }
+
+    fn decode_legacy_route_file(raw: &str) -> Option<Self> {
+        if let Ok(mut table) = serde_json::from_str::<RouteTable>(raw) {
             table.sanitize_loaded_diagnostics();
             return Some(table);
         }
         // Also support flat map `{ "<persona>": RouteEntry }` or legacy agent-bus route map
-        if let Ok(entries) = serde_json::from_str::<BTreeMap<String, RouteEntry>>(&raw) {
+        if let Ok(entries) = serde_json::from_str::<BTreeMap<String, RouteEntry>>(raw) {
             return Some(RouteTable {
                 entries,
                 registration_diagnostics: Vec::new(),
@@ -2311,7 +2422,7 @@ impl RouteTable {
                 passive_agy_revalidation: BTreeMap::new(),
             });
         }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
             && let Some(obj) = val.as_object()
         {
             let entries: BTreeMap<_, _> = obj
@@ -3284,7 +3395,7 @@ impl RouteTable {
             let Ok(log_text) = fs::read_to_string(&log) else {
                 continue;
             };
-            for port in agy_live_http_ports(&log_text) {
+            for port in antigravity_route::live_http_ports(&log_text) {
                 let candidate = format!("127.0.0.1:{port}");
                 // Offline temp-home discovery does not probe listeners.
                 // Host discovery keeps scanning until a port accepts.
@@ -3397,7 +3508,7 @@ impl RouteTable {
         // Host `ANTIGRAVITY_AGENTAPI_EXE` is consulted only for live `/proc` discovery so a
         // temp-home unit test does not pick up the machine's binary.
         let env_exe = if check_proc {
-            std::env::var_os("ANTIGRAVITY_AGENTAPI_EXE").map(PathBuf::from)
+            std::env::var_os(antigravity_route::AGENTAPI_EXE_ENV).map(PathBuf::from)
         } else {
             None
         };
@@ -3772,7 +3883,7 @@ impl RouteTable {
     /// - A live window whose persona has no route at all gets a placeholder Muse route with an
     ///   empty session id and no cwd, so a prompt can reach Muse before its first transcript
     ///   exists. The route is only a tmux address: it never matches a session id, and a
-    ///   delivery on it fails unless the window is alive (see `deliver_to_muse_route`).
+    ///   delivery on it fails unless a terminal target is live.
     /// - A placeholder with no live window is dropped.
     fn attach_muse_tmux_windows(&mut self, windows: &[TmuxWindow], at: &At) {
         let mut shared: BTreeMap<String, String> = BTreeMap::new();
@@ -3840,33 +3951,21 @@ impl RouteTable {
     }
 
     fn discover_grok_routes(&mut self, home: &Path, check_proc: bool, at: &At) {
-        let grok_dir = home.join(".grok");
-        let sessions_dir = grok_dir.join("sessions");
+        let sessions_dir = grok_route::default_sessions_root(home);
 
         let mut active_sessions: BTreeMap<String, GrokActiveSession> = BTreeMap::new();
-        if let Ok(raw_active) = fs::read_to_string(grok_dir.join("active_sessions.json"))
-            && let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw_active)
+        if let Ok(raw_active) = fs::read_to_string(grok_route::active_sessions_path(home))
+            && let Ok(records) = grok_route::parse_active_sessions(&raw_active)
         {
-            for item in arr {
-                let Some(sid) = item
-                    .get("session_id")
-                    .or_else(|| item.get("sessionId"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
+            for record in records {
+                let Some(sid) = record.session_id() else {
                     continue;
                 };
-                let pid = item.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let pid = record.pid();
                 if check_proc && pid > 0 && !Path::new(&format!("/proc/{pid}")).exists() {
                     continue;
                 }
-                let cwd = item
-                    .get("cwd")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from);
+                let cwd = record.cwd().map(Path::to_path_buf);
                 let (env_persona, tmux_pane) = if check_proc && pid > 0 {
                     read_grok_proc_env(pid)
                 } else {
@@ -3888,7 +3987,7 @@ impl RouteTable {
             for entry in read_dir.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    if path.join("chat_history.jsonl").is_file()
+                    if grok_route::session_history_path(&path).is_file()
                         || path.join("summary.json").is_file()
                     {
                         nested_dirs.push(path);
@@ -3896,7 +3995,7 @@ impl RouteTable {
                         for sub_entry in sub_dir.flatten() {
                             let sub_path = sub_entry.path();
                             if sub_path.is_dir()
-                                && (sub_path.join("chat_history.jsonl").is_file()
+                                && (grok_route::session_history_path(&sub_path).is_file()
                                     || sub_path.join("summary.json").is_file())
                             {
                                 nested_dirs.push(sub_path);
@@ -3954,7 +4053,7 @@ impl RouteTable {
             if dir_sid.is_empty() {
                 continue;
             }
-            let chat_path = dir.join("chat_history.jsonl");
+            let chat_path = grok_route::session_history_path(&dir);
             let summary_path = dir.join("summary.json");
             if chat_path.is_file() && transcript_is_grok_build_subagent(&chat_path) {
                 continue;
@@ -4249,24 +4348,11 @@ fn read_grok_proc_env(pid: u32) -> (Option<String>, Option<String>) {
     (env_persona, tmux_pane)
 }
 
-/// True when a parsed Grok summary (or session metadata object) marks a headless `grok -p`
-/// one-shot. Grok writes `session_kind` at the top level of `summary.json` (interactive
-/// sessions omit it; sub-agents carry `"subagent"`); `/info/session_kind` is read as well.
-fn grok_value_is_headless(val: &serde_json::Value) -> bool {
-    ["/session_kind", "/info/session_kind", "/sessionKind"]
-        .iter()
-        .filter_map(|ptr| val.pointer(ptr).and_then(|v| v.as_str()))
-        .any(|kind| kind.trim().eq_ignore_ascii_case("headless"))
-}
-
 /// True when the Grok `summary.json` at `summary_path` says the session is headless
 /// (`grok -p`). A missing or unreadable file is not headless: the summary may not exist yet at
 /// `session_start`.
 pub fn grok_summary_is_headless(summary_path: &Path) -> bool {
-    fs::read_to_string(summary_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .is_some_and(|val| grok_value_is_headless(&val))
+    fs::read_to_string(summary_path).is_ok_and(|raw| grok_route::is_headless_record(&raw))
 }
 
 /// Most bytes read from a flat-layout Grok session file per discovery pass.
@@ -4286,9 +4372,7 @@ fn grok_flat_file_is_headless(path: &Path) -> bool {
     {
         return false;
     }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(head.trim())
-        && grok_value_is_headless(&val)
-    {
+    if grok_route::is_headless_record(head.trim()) {
         return true;
     }
     // A pretty-printed `.json` object spans many lines. The read is capped like the first line:
@@ -4298,9 +4382,7 @@ fn grok_flat_file_is_headless(path: &Path) -> bool {
             let mut raw = String::new();
             file.take(GROK_FLAT_FILE_READ_CAP)
                 .read_to_string(&mut raw)
-                .ok()
-                .and_then(|_| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                .is_some_and(|val| grok_value_is_headless(&val))
+                .is_ok_and(|_| grok_route::is_headless_record(&raw))
         })
 }
 
@@ -4344,52 +4426,19 @@ fn read_grok_summary_metadata(
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return (None, None, None, None);
     };
-    let sid = val
-        .pointer("/info/id")
-        .or_else(|| val.get("id"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let cwd = val
-        .pointer("/info/cwd")
-        .or_else(|| val.get("cwd"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let updated_ms = val
-        .get("updated_at")
-        .or_else(|| val.get("last_active_at"))
-        .or_else(|| val.get("created_at"))
-        .and_then(|v| v.as_str())
+    let metadata = grok_route::summary_metadata(&val);
+    let updated_ms = metadata
+        .updated_at
         .and_then(parse_flexible_at)
         .map(|a| a.unix_millis());
-
-    let mut persona = None;
-    for field in ["session_summary", "generated_title", "last_turn_summary"] {
-        if let Some(text) = val.get(field).and_then(|v| v.as_str()) {
-            let trimmed = text.trim();
-            let first_word: String = trimmed
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
-            let rest = trimmed[first_word.len()..].to_ascii_lowercase();
-            if first_word
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_uppercase())
-                && (rest.starts_with(" registers ")
-                    || rest.starts_with(" registered")
-                    || rest.starts_with(" online"))
-                && let Some(norm) = normalize_claude_session_name(&first_word)
-            {
-                persona = Some(norm);
-                break;
-            }
-        }
-    }
-    (sid, cwd, updated_ms, persona)
+    let persona =
+        grok_route::summary_persona_candidates(&val).find_map(normalize_claude_session_name);
+    (
+        metadata.session_id.map(ToOwned::to_owned),
+        metadata.cwd.map(PathBuf::from),
+        updated_ms,
+        persona,
+    )
 }
 
 fn collect_codex_rollout_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -4805,10 +4854,7 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
     // The old inline Claude credential is also accepted for migration only.
     // Wire reads that credential from its separate native key source.
     let (text, pid): (&[&str], bool) = match &route {
-        VendorRoute::Claude { .. } => (
-            &["session_id", "socket_path", "key_path", "cwd", "peer_token"],
-            true,
-        ),
+        VendorRoute::Claude { .. } => (claude_route::LEGACY_TEXT_FIELDS, true),
         VendorRoute::Agy { .. } => (
             &[
                 "conversation_id",
@@ -4819,19 +4865,7 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
             ],
             false,
         ),
-        VendorRoute::Codex { .. } => (
-            &[
-                "thread_id",
-                "session_id",
-                "cwd",
-                "codex_exe",
-                "transcript_path",
-                "tmux_pane",
-                "tmux_target",
-                "tmux_session",
-            ],
-            true,
-        ),
+        VendorRoute::Codex { .. } => (codex_route::LEGACY_TEXT_FIELDS, true),
         VendorRoute::Muse { .. } => (
             &[
                 "session_id",
@@ -4873,7 +4907,9 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
         "persona" => true,
         "kind" | "vendor" => value.is_string(),
         "updated_at" => value.as_str().is_some_and(is_legacy_route_timestamp),
-        "thread_name" if matches!(route, VendorRoute::Codex { .. }) => value.is_string(),
+        codex_route::LEGACY_THREAD_NAME_FIELD if matches!(route, VendorRoute::Codex { .. }) => {
+            value.is_string()
+        }
         "pid" if pid => valid_pid(value),
         "ls_pid" if matches!(route, VendorRoute::Agy { .. }) => valid_pid(value),
         field => text.contains(&field) && (value.is_string() || value.is_null()),
@@ -4881,16 +4917,16 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
         return None;
     }
 
-    let legacy_id_alias = match &route {
-        VendorRoute::Codex { .. } => Some("thread_id"),
+    let legacy_id_fields = match &route {
+        VendorRoute::Codex { .. } => Some(codex_route::LEGACY_ID_FIELDS),
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } | VendorRoute::HostCli { .. } => {
-            Some("sessionId")
+            Some(["sessionId", "session_id"])
         }
         _ => None,
     };
-    if let Some(other) = legacy_id_alias.and_then(|alias| fields.get(alias))
-        && let Some(session) = fields.get("session_id")
-        && other != session
+    if let Some([primary, alias]) = legacy_id_fields
+        && let (Some(primary), Some(alias)) = (fields.get(primary), fields.get(alias))
+        && primary != alias
     {
         return None;
     }
@@ -4920,22 +4956,12 @@ fn parse_legacy_route_item(item: &serde_json::Value) -> Option<VendorRoute> {
         .and_then(|v| v.as_str())?;
     match vendor {
         "claude" => {
-            let pid = item.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let session_id = item
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let socket_path = PathBuf::from(item.get("socket_path")?.as_str()?);
-            let key_path = item
-                .get("key_path")
-                .and_then(|v| v.as_str())
-                .map(PathBuf::from);
+            let binding = claude_route::DirectRouteBinding::from_legacy(item)?;
             Some(VendorRoute::Claude {
-                pid,
-                session_id,
-                socket_path,
-                key_path,
+                pid: binding.raw_pid(),
+                session_id: binding.raw_session_id().to_owned(),
+                socket_path: binding.socket_path().to_path_buf(),
+                key_path: binding.key_path().map(Path::to_path_buf),
             })
         }
         "agy" | "antigravity" => {
@@ -4965,13 +4991,11 @@ fn parse_legacy_route_item(item: &serde_json::Value) -> Option<VendorRoute> {
             })
         }
         "codex" => {
-            let thread_id = item
-                .get("thread_id")
-                .or_else(|| item.get("session_id"))?
-                .as_str()?
-                .to_string();
-            let cwd = item.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
-            Some(VendorRoute::Codex { thread_id, cwd })
+            let binding = DirectRouteBinding::from_legacy(item)?;
+            Some(VendorRoute::Codex {
+                thread_id: binding.raw_thread_id().to_owned(),
+                cwd: binding.cwd().map(Path::to_path_buf),
+            })
         }
         "muse" => {
             let session_id = item
@@ -5168,44 +5192,7 @@ fn transcript_is_grok_build_subagent(path: &Path) -> bool {
 
 /// The first `system` row of a Grok Build subagent session.
 fn first_system_message_is_grok_subagent(text: &str) -> bool {
-    for line in text.lines().take(200) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        let kind = val
-            .get("type")
-            .and_then(|v| v.as_str())
-            .or_else(|| val.get("role").and_then(|v| v.as_str()));
-        if !matches!(kind, Some("system" | "SYSTEM")) {
-            continue;
-        }
-        let content = row_text(&val).unwrap_or_default();
-        return content.contains("You are a Grok Build subagent");
-    }
-    false
-}
-
-/// The first row of an Antigravity subagent transcript (`invoke_subagent`).
-fn first_message_is_agy_subagent(text: &str) -> bool {
-    for line in text.lines().take(50) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            return false;
-        };
-        if val.get("type").and_then(|v| v.as_str()) == Some("SYSTEM_MESSAGE") {
-            let content = row_text(&val).unwrap_or_default();
-            return content.contains("<SYSTEM_MESSAGE>");
-        }
-        return false;
-    }
-    false
+    grok_route::first_system_message_is_subagent(text.lines().take(200), row_text)
 }
 
 fn row_text(val: &serde_json::Value) -> Option<String> {
@@ -5295,30 +5282,11 @@ fn tool_call_argument_text(val: &serde_json::Value) -> String {
     parts.join("\n")
 }
 
-fn response_item_tool_input_text(val: &serde_json::Value) -> String {
-    let mut parts = Vec::new();
-    if let Some(payload) = val.get("payload") {
-        for key in ["input", "arguments", "args", "command"] {
-            if let Some(arg) = payload.get(key) {
-                push_json_text(&mut parts, arg);
-            }
-        }
-    }
-    parts.join("\n")
-}
-
 fn is_tool_output_type(kind: Option<&str>) -> bool {
-    matches!(
-        kind,
-        Some(
-            "tool_result"
-                | "TOOL_RESULT"
-                | "custom_tool_call_output"
-                | "function_call_output"
-                | "GENERIC"
-                | "generic"
-        )
-    )
+    kind.is_some_and(|kind| {
+        matches!(kind, "tool_result" | "TOOL_RESULT" | "GENERIC" | "generic")
+            || is_tool_output_kind(kind)
+    })
 }
 
 /// Retain the bounded scan's rejection reason without reading the source a second time.
@@ -5437,10 +5405,9 @@ fn scan_muse_transcript_for_persona(path: &Path, max_lines: usize) -> Option<Str
     let hydration_lines: Vec<&str> = tail_text
         .lines()
         .filter(|line| {
-            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|val| {
-                val.get("payload_type").and_then(|v| v.as_str())
-                    == Some("runtime.user_intent.accepted")
-            })
+            serde_json::from_str::<Value>(line)
+                .as_ref()
+                .is_ok_and(is_accepted_user_intent)
         })
         .collect();
     if hydration_lines.is_empty() {
@@ -5450,7 +5417,9 @@ fn scan_muse_transcript_for_persona(path: &Path, max_lines: usize) -> Option<Str
 }
 
 fn scan_text_for_persona(text: &str, max_lines: usize) -> Option<String> {
-    if first_system_message_is_grok_subagent(text) || first_message_is_agy_subagent(text) {
+    if first_system_message_is_grok_subagent(text)
+        || antigravity_route::first_message_is_subagent(text.lines().take(50), row_text)
+    {
         return None;
     }
     let mut latest_field: Option<String> = None;
@@ -5460,9 +5429,7 @@ fn scan_text_for_persona(text: &str, max_lines: usize) -> Option<String> {
         if line.trim().is_empty() {
             continue;
         }
-        let candidate_text: String = if let Ok(val) =
-            serde_json::from_str::<serde_json::Value>(line)
-        {
+        let candidate_text = if let Ok(val) = serde_json::from_str::<Value>(line) {
             if val.get("isMeta").and_then(|v| v.as_bool()) == Some(true)
                 || val.get("isSidechain").and_then(|v| v.as_bool()) == Some(true)
                 || val.get("synthetic_reason").is_some()
@@ -5470,10 +5437,12 @@ fn scan_text_for_persona(text: &str, max_lines: usize) -> Option<String> {
                 continue;
             }
             let t = val.get("type").and_then(|v| v.as_str());
-            let pt = val.pointer("/payload/type").and_then(|v| v.as_str());
+            let response_item = ResponseItem::from_row(&val);
             // Tool output includes repository source and test fixtures that name
             // other personas. Reject the whole row before reading even identity fields.
-            if is_tool_output_type(t) || (t == Some("response_item") && is_tool_output_type(pt)) {
+            if is_tool_output_type(t)
+                || is_tool_output_type(response_item.as_ref().and_then(ResponseItem::kind))
+            {
                 continue;
             }
             for field in ["agentName", "customTitle", "persona"] {
@@ -5483,31 +5452,34 @@ fn scan_text_for_persona(text: &str, max_lines: usize) -> Option<String> {
                     latest_field = Some(norm);
                 }
             }
-            if t == Some("response_item") {
-                if matches!(pt, Some("custom_tool_call" | "function_call")) {
-                    let args = response_item_tool_input_text(&val);
-                    if args.is_empty() {
-                        continue;
+            if let Some(item) = response_item {
+                match item.identity_input() {
+                    Some(IdentityInput::ToolInput(fields)) => {
+                        let mut parts = Vec::new();
+                        for field in fields.into_iter().flatten() {
+                            push_json_text(&mut parts, field);
+                        }
+                        if parts.is_empty() {
+                            continue;
+                        }
+                        parts.join("\n")
                     }
-                    args
-                } else if pt == Some("message")
-                    && val.pointer("/payload/role").and_then(|v| v.as_str()) == Some("user")
-                    && let Some(c) = val
-                        .pointer("/payload/content")
-                        .and_then(extract_text_from_json_content)
-                {
-                    let trimmed_c = c.trim_start();
-                    if trimmed_c.starts_with("# AGENTS.md instructions for ")
-                        || trimmed_c.starts_with("<environment_context>")
-                        || trimmed_c.starts_with("<INSTRUCTIONS>")
-                        || trimmed_c.starts_with("<permissions instructions>")
-                        || trimmed_c.starts_with("<user_shell_command>")
-                    {
-                        continue;
+                    Some(IdentityInput::UserMessage(content)) => {
+                        let Some(c) = extract_text_from_json_content(content) else {
+                            continue;
+                        };
+                        let trimmed_c = c.trim_start();
+                        if trimmed_c.starts_with("# AGENTS.md instructions for ")
+                            || trimmed_c.starts_with("<environment_context>")
+                            || trimmed_c.starts_with("<INSTRUCTIONS>")
+                            || trimmed_c.starts_with("<permissions instructions>")
+                            || trimmed_c.starts_with("<user_shell_command>")
+                        {
+                            continue;
+                        }
+                        c
                     }
-                    c
-                } else {
-                    continue;
+                    None => continue,
                 }
             } else if matches!(
                 t,
@@ -5661,11 +5633,7 @@ fn capture_env_route_from(
     let tmux_pane = || get_str("TMUX_PANE").filter(|s| !s.trim().is_empty());
     if let Some(sock) = get_env(claude_route::MESSAGING_SOCKET_ENV) {
         let socket_path = PathBuf::from(sock);
-        let pid = socket_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or_else(std::process::id);
+        let pid = claude_route::messaging_socket_pid(&socket_path).unwrap_or_else(std::process::id);
         let home = get_env("HOME").map(PathBuf::from);
         let session_id = set(claude_route::SESSION_ID_ENV)
             .or_else(|| {
@@ -5894,25 +5862,20 @@ fn resolve_persona_traced(
     let inferred = |persona: String| (persona, PersonaSource::Inferred);
 
     if let Some(home) = get_env("HOME").map(PathBuf::from) {
-        if let Some(sock) = get_env(claude_route::MESSAGING_SOCKET_ENV) {
-            let sock_path = PathBuf::from(sock);
-            if let Some(pid) = sock_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.parse::<u32>().ok())
-                && let Some(norm) = resolve_claude_pid_persona(&home, pid, &|persona| {
-                    registry.is_some_and(|reg| {
-                        reg.list_agents(None, false).ok().is_some_and(|agents| {
-                            agents.iter().any(|a| {
-                                a.status == AgentStatus::Active
-                                    && a.name_key.eq_ignore_ascii_case(persona)
-                            })
+        if let Some(sock) = get_env(claude_route::MESSAGING_SOCKET_ENV)
+            && let Some(pid) = claude_route::messaging_socket_pid(Path::new(&sock))
+            && let Some(norm) = resolve_claude_pid_persona(&home, pid, &|persona| {
+                registry.is_some_and(|reg| {
+                    reg.list_agents(None, false).ok().is_some_and(|agents| {
+                        agents.iter().any(|a| {
+                            a.status == AgentStatus::Active
+                                && a.name_key.eq_ignore_ascii_case(persona)
                         })
                     })
                 })
-            {
-                return inferred(norm);
-            }
+            })
+        {
+            return inferred(norm);
         }
         if let Some(norm) = resolve_grok_pid_persona(&home, std::process::id()) {
             return inferred(norm);
@@ -5986,17 +5949,13 @@ const AGY_LOG_CANDIDATES: usize = 8;
 /// The agy logs to scan for a language-server port, best first: `cli.log` (a symlink to the
 /// newest log), then the newest `log/cli-*.log` files by modification time.
 fn agy_log_candidates(agy_dir: &Path) -> Vec<PathBuf> {
-    let mut logs = vec![agy_dir.join("cli.log")];
-    let mut dated: Vec<(u64, PathBuf)> = fs::read_dir(agy_dir.join("log"))
+    let mut logs = vec![agy_dir.join(antigravity_route::CURRENT_CLI_LOG)];
+    let mut dated: Vec<(u64, PathBuf)> = fs::read_dir(agy_dir.join(antigravity_route::CLI_LOG_DIR))
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("cli-") && name.ends_with(".log"))
-        })
+        .filter(|path| antigravity_route::is_timestamped_cli_log(path))
         .map(|path| (mtime_ms(&path), path))
         .collect();
     dated.sort_by(|a, b| b.cmp(a));
@@ -6009,31 +5968,6 @@ fn agy_log_candidates(agy_dir: &Path) -> Vec<PathBuf> {
             .take(AGY_LOG_CANDIDATES),
     );
     logs
-}
-
-/// The language-server HTTP ports a log names, newest first, that were not shut down: ports
-/// logged before the last `Language server shutting down` line belong to servers that exited,
-/// so a log that ends in a shutdown yields none. HTTPS (gRPC) listeners are not the endpoint.
-fn agy_live_http_ports(log_text: &str) -> Vec<String> {
-    const LISTENING: &str = "Language server listening on random port at ";
-    let mut ports = Vec::new();
-    for line in log_text.lines() {
-        if line.contains("Language server shutting down") {
-            ports.clear();
-        } else if !line.contains("for HTTPS")
-            && let Some(idx) = line.find(LISTENING)
-        {
-            let port: String = line[idx + LISTENING.len()..]
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if !port.is_empty() {
-                ports.push(port);
-            }
-        }
-    }
-    ports.reverse();
-    ports
 }
 
 /// The persona a Claude `sessions/<pid>.json` belongs to. `known_personas` says whether a name is
@@ -6132,35 +6066,22 @@ fn resolve_grok_pid_session(
     home: &Path,
     start_pid: u32,
 ) -> Option<(String, Option<PathBuf>, Option<String>)> {
-    let active_path = home.join(".grok").join("active_sessions.json");
-    let raw = fs::read_to_string(active_path).ok()?;
-    let arr = serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok()?;
+    let raw = fs::read_to_string(grok_route::active_sessions_path(home)).ok()?;
+    let records = grok_route::parse_active_sessions(&raw).ok()?;
     let mut pid = start_pid;
     for _ in 0..8 {
         if pid <= 1 {
             break;
         }
-        for item in &arr {
-            let item_pid = item.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            if item_pid == pid {
-                let sid = item
-                    .get("session_id")
-                    .or_else(|| item.get("sessionId"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?
-                    .to_string();
-                if grok_session_is_headless(home, &sid, None) {
+        for record in &records {
+            if record.pid() == pid {
+                let sid = record.session_id()?;
+                if grok_session_is_headless(home, sid, None) {
                     return None;
                 }
-                let cwd = item
-                    .get("cwd")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from);
+                let cwd = record.cwd().map(Path::to_path_buf);
                 let (_env_persona, tmux_pane) = read_grok_proc_env(pid);
-                return Some((sid, cwd, tmux_pane));
+                return Some((sid.to_string(), cwd, tmux_pane));
             }
         }
         pid = parent_pid_of(pid)?;
@@ -6186,7 +6107,7 @@ fn resolve_grok_pid_persona(home: &Path, start_pid: u32) -> Option<String> {
             nested.is_dir().then_some(nested)
         };
         if let Some(dir) = candidate_dir {
-            let chat_path = dir.join("chat_history.jsonl");
+            let chat_path = grok_route::session_history_path(&dir);
             if chat_path.is_file() && transcript_is_grok_build_subagent(&chat_path) {
                 return None;
             }
@@ -6298,6 +6219,25 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[test]
+    fn hosted_session_id_match_keeps_the_stored_id_verbatim() {
+        let route = VendorRoute::Codex {
+            thread_id: " Thread".into(),
+            cwd: None,
+        };
+        assert_eq!(route.session_identity(), Some(("codex", "Thread")));
+        assert!(!route.matches_session_id("Thread"));
+        assert!(!route.matches_session_id("codex-Thread"));
+        assert!(route.matches_session_id("  codex- Thread  "));
+
+        let empty = VendorRoute::Codex {
+            thread_id: String::new(),
+            cwd: None,
+        };
+        assert_eq!(empty.session_identity(), None);
+        assert!(empty.matches_session_id(" codex- "));
+    }
 
     #[test]
     #[should_panic(expected = "never the machine's real route table")]
@@ -6573,6 +6513,188 @@ mod tests {
     }
 
     #[test]
+    fn claude_binding_uses_the_nominal_route_and_preserves_raw_fields() {
+        let socket = Path::new("../run/./42.sock");
+        let key = Path::new("../keys/./42.key");
+        let route = VendorRoute::Claude {
+            pid: 42,
+            session_id: " session-42 ".into(),
+            socket_path: socket.into(),
+            key_path: Some(key.into()),
+        };
+        let binding = route.claude_binding().unwrap();
+        assert_eq!(binding.raw_session_id(), " session-42 ");
+        assert_eq!(binding.socket_path().as_os_str(), socket.as_os_str());
+        assert_eq!(binding.key_path().unwrap().as_os_str(), key.as_os_str());
+        assert_eq!(route.session_identity(), Some(("claude", "session-42")));
+        assert_eq!(route.route_pid(), Some(42));
+
+        let lookalike = VendorRoute::HostCli {
+            vendor: "claude".into(),
+            session_id: " session-42 ".into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        assert_eq!(lookalike.canonical_vendor(), route.canonical_vendor());
+        assert_eq!(
+            lookalike.session_identity(),
+            Some(("host_cli", "session-42"))
+        );
+        assert_eq!(lookalike.route_pid(), None);
+        assert!(lookalike.claude_binding().is_none());
+    }
+
+    #[test]
+    fn claude_flat_recovery_and_checked_writer_keep_legacy_and_tagged_shapes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let at = "2026-12-03T12:00:00.000Z";
+        // A positive PID above Linux's PID limit has no process record to restamp.
+        let pid = 4_200_042_u32;
+        let mut flat = serde_json::json!({
+            "ada": {
+                "vendor":"claude", "pid":pid, "session_id":" session-42 ",
+                "socket_path":"../run/./42.sock", "key_path":null, "cwd":null,
+                "peer_token":"discard this legacy credential", "updated_at":at,
+            },
+            "bea": {
+                "kind":"claude", "pid":null, "session_id":null,
+                "socket_path":"", "key_path":"../keys/./bea.key", "updated_at":at,
+            },
+        });
+        let expected = serde_json::json!({
+            "entries": {
+                "ada": {
+                    "persona":"ada", "updated_at":at,
+                    "route": {
+                        "kind":"claude", "pid":pid, "session_id":" session-42 ",
+                        "socket_path":"../run/./42.sock",
+                    },
+                },
+                "bea": {
+                    "persona":"bea", "updated_at":at,
+                    "route": {
+                        "kind":"claude", "pid":0, "session_id":"",
+                        "socket_path":"", "key_path":"../keys/./bea.key",
+                    },
+                },
+            },
+        });
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        let checked = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert_eq!(serde_json::to_value(recovery).unwrap(), expected);
+        assert_eq!(checked.get("bea").unwrap().route.route_pid(), None);
+        assert_eq!(checked.get("bea").unwrap().route.session_identity(), None);
+        checked.save(Some(&path)).unwrap();
+        let persisted = serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted, expected);
+        assert_eq!(
+            RouteTable::load_for_write(Some(&path)).unwrap().entries,
+            checked.entries,
+        );
+
+        flat["ada"]["pid"] = serde_json::json!(u64::from(u32::MAX) + 1 + u64::from(pid));
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        assert_eq!(serde_json::to_value(recovery).unwrap(), expected);
+        assert!(RouteTable::load_for_write(Some(&path)).is_err());
+
+        flat["ada"]["pid"] = serde_json::json!(pid);
+        flat["ada"]["socket_path"] = Value::Null;
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        assert!(recovery.get("ada").is_none());
+        assert!(recovery.get("bea").is_some());
+        assert!(RouteTable::load_for_write(Some(&path)).is_err());
+    }
+
+    #[test]
+    fn codex_binding_uses_the_nominal_route_and_preserves_raw_fields() {
+        let cwd = PathBuf::from("../work/./repo");
+        let route = VendorRoute::Codex {
+            thread_id: " thread-9 ".into(),
+            cwd: Some(cwd.clone()),
+        };
+        let binding = route.codex_binding().unwrap();
+        assert_eq!(binding.raw_thread_id(), " thread-9 ");
+        assert_eq!(binding.cwd().unwrap().as_os_str(), cwd.as_os_str());
+        assert_eq!(route.session_identity(), Some(("codex", "thread-9")));
+
+        let lookalike = VendorRoute::HostCli {
+            vendor: "codex".into(),
+            session_id: " thread-9 ".into(),
+            cwd: Some(cwd),
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        assert_eq!(lookalike.canonical_vendor(), route.canonical_vendor());
+        assert_eq!(lookalike.session_identity(), Some(("host_cli", "thread-9")));
+        assert!(lookalike.codex_binding().is_none());
+    }
+
+    #[test]
+    fn codex_flat_agent_bus_row_and_tagged_route_table_keep_their_disk_shapes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let at = "2026-12-03T12:00:00.000Z";
+        let mut flat = serde_json::json!({
+            "ada": {
+                "vendor": "codex",
+                "session_id": " thread-9 ",
+                "cwd": "../work/./repo",
+                "updated_at": at,
+                "thread_name": "human title",
+                "pid": null,
+                "transcript_path": null,
+            },
+            "bea": {"kind":"codex", "thread_id":"thread-10", "updated_at": at},
+        });
+        let expected = serde_json::json!({
+            "entries": {
+                "ada": {
+                    "persona": "ada",
+                    "route": {"kind":"codex", "thread_id":" thread-9 ", "cwd":"../work/./repo"},
+                    "updated_at": at,
+                },
+                "bea": {
+                    "persona": "bea",
+                    "route": {"kind":"codex", "thread_id":"thread-10"},
+                    "updated_at": at,
+                },
+            },
+        });
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        let checked = RouteTable::load_for_write(Some(&path)).unwrap();
+        assert_eq!(serde_json::to_value(recovery).unwrap(), expected);
+        checked.save(Some(&path)).unwrap();
+        let persisted = serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted, expected);
+        assert_eq!(
+            RouteTable::load_for_write(Some(&path)).unwrap().entries,
+            checked.entries
+        );
+
+        flat["ada"]["thread_id"] = serde_json::json!("different");
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        assert_eq!(
+            recovery.get("ada").unwrap().route.session_identity(),
+            Some(("codex", "different"))
+        );
+        assert!(RouteTable::load_for_write(Some(&path)).is_err());
+
+        flat["ada"]["thread_id"] = Value::Null;
+        fs::write(&path, flat.to_string()).unwrap();
+        let recovery = RouteTable::load(Some(&path));
+        assert!(recovery.get("ada").is_none());
+        assert!(recovery.get("bea").is_some());
+        assert!(RouteTable::load_for_write(Some(&path)).is_err());
+    }
+
+    #[test]
     fn legacy_routes_json_preserves_updated_at_and_newer_legacy_wins_over_older_primary() {
         let tmp = TempDir::new().unwrap();
         let legacy_path = tmp.path().join("legacy-routes.json");
@@ -6596,8 +6718,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut legacy_table =
-            RouteTable::load_file(&legacy_path).expect("should parse legacy routes");
+        let mut legacy_table = RouteTable::load(Some(&legacy_path));
         let ferris_legacy = legacy_table.get("ferris").unwrap();
         let ferris_legacy_at = At::parse("2026-10-27T16:00:00.000Z").unwrap();
         assert_eq!(ferris_legacy.updated_at, ferris_legacy_at);
@@ -7338,6 +7459,128 @@ mod tests {
     }
 
     #[test]
+    fn scan_preserves_codex_rollout_identity_evidence_order_and_trust() {
+        use serde_json::json;
+
+        let named = |content: &str| json!({"type": "user", "content": content});
+        let response = |payload: Value| json!({"type": "response_item", "payload": payload});
+        let scan = |rows: &[Value], limit| {
+            let text = rows.iter().map(Value::to_string).collect::<Vec<_>>();
+            scan_text_for_persona(&text.join("\n"), limit)
+        };
+
+        for kind in ["custom_tool_call", "function_call"] {
+            let keys = ["input", "arguments", "args", "command"];
+            let names = ["Fiona", "Feira", "Kayla", "Jarvis"];
+            for (position, name) in names.into_iter().enumerate() {
+                let expected = name.to_ascii_lowercase();
+                let mut payload = json!({"type": kind});
+                for (key, candidate) in keys.into_iter().zip(names).skip(position) {
+                    payload[key] =
+                        json!([false, {"nested": [null, format!("fl wire register {candidate}")]}]);
+                }
+                assert_eq!(
+                    scan(&[response(payload.clone())], 50).as_deref(),
+                    Some(expected.as_str()),
+                    "{kind} registration from {}",
+                    keys[position]
+                );
+                if position > 0 {
+                    for key in &keys[..position] {
+                        payload[*key] = json!([false, {"nested": [null, "pwd"]}]);
+                    }
+                    assert_eq!(
+                        scan(&[response(payload)], 50).as_deref(),
+                        Some(expected.as_str()),
+                        "{kind} registration from {} after non-registration fields",
+                        keys[position]
+                    );
+                }
+            }
+        }
+
+        let first = response(json!({
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "You are Fiona"}]
+        }));
+        for preamble in [
+            "# AGENTS.md instructions for fixture",
+            "<environment_context>",
+            "<INSTRUCTIONS>",
+            "<permissions instructions>",
+            "<user_shell_command>",
+        ] {
+            let row = response(json!({
+                "type": "message", "role": "user", "content": format!(" {preamble}\nfl wire register Kayla")
+            }));
+            assert_eq!(scan(&[first.clone(), row], 50).as_deref(), Some("fiona"));
+        }
+
+        for kind in [
+            "custom_tool_call_output",
+            "function_call_output",
+            "tool_result",
+            "TOOL_RESULT",
+            "GENERIC",
+            "generic",
+        ] {
+            let top =
+                json!({"type": kind, "agentName": "Kayla", "content": "fl wire register Kayla"});
+            let nested = json!({
+                "type": "response_item", "persona": "Kayla", "content": "fl wire register Kayla",
+                "payload": {"type": kind, "input": "fl wire register Kayla"}
+            });
+            assert_eq!(
+                scan(&[first.clone(), top, nested], 50).as_deref(),
+                Some("fiona")
+            );
+        }
+
+        for payload in [
+            json!(null),
+            json!(true),
+            json!({"type": 42, "role": "user", "content": "fl wire register Kayla"}),
+            json!({"type": "message", "role": "User", "content": "fl wire register Kayla"}),
+            json!({"type": "message", "role": true, "content": "fl wire register Kayla"}),
+            json!({"type": "message", "role": "user", "content": [null, 7]}),
+            json!({"type": "function_call", "input": [false, {"nested": null}], "function": {"arguments": "fl wire register Kayla"}}),
+        ] {
+            let mut row = response(payload);
+            row["content"] = json!("fl wire register Kayla");
+            assert_eq!(scan(&[first.clone(), row], 50).as_deref(), Some("fiona"));
+        }
+
+        let valid = response(json!({"type": "function_call", "command": "fl wire register Feira"}));
+        let ignored = json!({"type": "response_item", "agentName": "Jarvis"});
+        let synthetic =
+            json!({"type": "response_item", "synthetic_reason": null, "persona": "Kayla"});
+        assert_eq!(
+            scan(&[first.clone(), valid.clone()], 1).as_deref(),
+            Some("fiona")
+        );
+        assert_eq!(
+            scan(&[first.clone(), valid.clone()], 2).as_deref(),
+            Some("feira")
+        );
+        assert_eq!(
+            scan(&[first.clone(), valid, ignored, synthetic], 50).as_deref(),
+            Some("jarvis")
+        );
+
+        let generic = json!({"type": ["response_item"], "content": "fl wire register Kayla"});
+        let non_envelope = json!({
+            "content": "fl wire register Feira", "payload": {"type": "function_call_output"}
+        });
+        assert_eq!(
+            scan(&[first.clone(), generic], 50).as_deref(),
+            Some("kayla")
+        );
+        assert_eq!(
+            scan(&[first, non_envelope, named("You are Jarvis")], 50).as_deref(),
+            Some("feira")
+        );
+    }
+
+    #[test]
     fn scan_preserves_agy_bootstrap_and_command_input_despite_output_identity() {
         for legitimate in [
             serde_json::json!({
@@ -7641,6 +7884,47 @@ mod tests {
             Some(VendorRoute::Grok { session_id, .. }) => Some(session_id.clone()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn grok_active_sessions_keep_pid_and_discovery_selection_order() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let grok = home.join(".grok");
+        let sid = "sid-active-order";
+        write_grok_summary(&grok.join("sessions").join(sid), sid, serde_json::json!({}));
+        let active_file = grok.join("active_sessions.json");
+        let pid = std::process::id();
+        let wrapped_pid = u64::from(pid) + u64::from(u32::MAX) + 1;
+        let records = [
+            serde_json::json!({"pid": wrapped_pid, "session_id": null, "sessionId": sid}),
+            serde_json::json!({"pid": pid, "sessionId": format!(" {sid} "), "cwd": " first/./cwd "}),
+            serde_json::json!({"pid": pid, "session_id": sid, "cwd": " last//cwd/../target "}),
+            serde_json::json!({"pid": pid, "session_id": 42, "sessionId": sid, "cwd": "ignored"}),
+        ];
+        fs::write(&active_file, serde_json::to_vec(&records).unwrap()).unwrap();
+
+        assert!(resolve_grok_pid_session(home, pid).is_none());
+
+        let mut table = RouteTable::default();
+        let at = At::parse("2026-10-29T04:00:00.000Z").unwrap();
+        table.discover_grok_routes(home, false, &at);
+        let VendorRoute::Grok {
+            session_id, cwd, ..
+        } = &table.get("wendy").unwrap().route
+        else {
+            panic!("expected Grok route");
+        };
+        assert_eq!(session_id, sid);
+        assert_eq!(
+            cwd.as_deref().and_then(Path::to_str),
+            Some("last//cwd/../target")
+        );
+
+        fs::write(&active_file, serde_json::to_vec(&records[1..]).unwrap()).unwrap();
+        let (session_id, cwd, _) = resolve_grok_pid_session(home, pid).unwrap();
+        assert_eq!(session_id, sid);
+        assert_eq!(cwd.as_deref().and_then(Path::to_str), Some("first/./cwd"));
     }
 
     #[test]
@@ -8988,9 +9272,9 @@ mod tests {
                    Language server listening on random port at 2 for HTTP\n\
                    Language server listening on random port at 3 for HTTPS (gRPC)\n\
                    Language server listening on random port at 4 for HTTP\n";
-        assert_eq!(agy_live_http_ports(log), ["4", "2"]);
+        assert_eq!(antigravity_route::live_http_ports(log), ["4", "2"]);
         let shut = format!("{log}Language server shutting down\n");
-        assert!(agy_live_http_ports(&shut).is_empty());
+        assert!(antigravity_route::live_http_ports(&shut).is_empty());
     }
 
     fn env_of<'a>(
@@ -11075,6 +11359,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scan_transcript_for_persona(&transcript, 50), None);
+    }
+
+    #[test]
+    fn agy_subagent_marker_scan_uses_fifty_physical_lines() {
+        let marker = r#"{"type":"SYSTEM_MESSAGE","payload":{"body":[{"text":"before <SYSTEM_MESSAGE> after"}]}}"#;
+        let identity = r#"{"type":"USER_INPUT","content":"fl wire register Kayla"}"#;
+        let transcript =
+            |blank_lines: usize| format!("{}{marker}\n{identity}", " \n".repeat(blank_lines));
+        assert_eq!(scan_text_for_persona(&transcript(49), 52), None);
+        assert_eq!(
+            scan_text_for_persona(&transcript(50), 52).as_deref(),
+            Some("kayla"),
+        );
     }
 
     fn agy_registration_fixture(
@@ -14255,10 +14552,14 @@ mod tests {
             "claude",
             "-claude",
             "/usr/local/bin/claude",
+            " \t--/usr/local/bin/claude  ",
             "grok",
             "/home/user/.npm-global/bin/grok",
+            "grok-",
             "grok-cli",
             "muse",
+            "muse-bin-",
+            "muse-bin-20260",
             "/home/user/.local/bin/muse-bin-20260405",
             "codex",
             "agy",
@@ -14269,13 +14570,34 @@ mod tests {
                 "expected {name} to be recognized as vendor CLI"
             );
         }
-        for non_vendor in ["sh", "bash", "dash", "zsh", "fl", "sleep", "node", "cargo"] {
+        for non_vendor in [
+            "",
+            "/",
+            "claude-code",
+            "CODEX",
+            "/bin/codex.js",
+            "agy.123456",
+            "antigravity-helper",
+            "Grok-cli",
+            "grok_cli",
+            "muse-bin",
+            "muse-other",
+            "sh",
+            "bash",
+            "dash",
+            "zsh",
+            "fl",
+            "sleep",
+            "node",
+            "cargo",
+        ] {
             assert!(
                 !is_vendor_cli_binary_name(non_vendor),
                 "expected {non_vendor} not to be recognized as vendor CLI"
             );
         }
 
+        assert!(cmdline_tokens_is_vendor_cli(&[" -/opt/agy ", "--version"]));
         assert!(cmdline_tokens_is_vendor_cli(&[
             "node",
             "/home/user/.npm-global/bin/grok",
@@ -14490,6 +14812,22 @@ mod tests {
             &both_env,
         );
         assert_eq!(r, ("wendy".to_string(), PersonaSource::Explicit));
+    }
+
+    #[test]
+    fn muse_tail_identity_uses_the_decoded_event_kind_without_requiring_a_payload() {
+        let tmp = TempDir::new().unwrap();
+        let mut lines = vec![r#"{"payload_type":"runtime.session"}"#; 2];
+        lines.extend([
+            r#"{"payload_type":"\u0072untime.user_intent.accepted","persona":"Melisandre"}"#,
+            r#"{"payload_type":"runtime.tool.completed","persona":"Wrong"}"#,
+        ]);
+        let session = write_muse_transcript(tmp.path(), &lines.join("\n"));
+        assert_eq!(scan_transcript_for_persona(&session, 2), None);
+        assert_eq!(
+            scan_muse_transcript_for_persona(&session, 2).as_deref(),
+            Some("melisandre")
+        );
     }
 
     #[test]

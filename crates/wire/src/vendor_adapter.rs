@@ -41,8 +41,11 @@ use std::sync::{Arc, OnceLock};
 
 use ferrohost_claude_terminal::{ClaudeTerminalAdapter, ClaudeTerminalLaunch, build_terminal_args};
 use ferrohost_codex_terminal::CodexTerminalAdapter;
+use ferrohost_contracts::{ReadinessEvidence, TerminalPromptRoute};
+use ferrohost_grok_route_evidence::GrokTerminalPromptRoute;
 use ferrohost_grok_terminal::GrokTerminalAdapter;
 use ferrohost_lemonade_terminal::LemonadeTerminalAdapter;
+use ferrohost_muse_route_evidence::MuseTerminalPromptRoute;
 use ferrohost_muse_terminal::MuseTerminalAdapter;
 use ferrohost_ollama_terminal::OllamaTerminalAdapter;
 use fl_core::VendorAdapterError;
@@ -675,6 +678,10 @@ impl Screen for ClaudeCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         ClaudeTerminalAdapter.startup_prompt_rules()
     }
+
+    fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+        ClaudeTerminalAdapter.readiness_evidence(normalized_screen)
+    }
 }
 
 /// Wire compatibility facade over the native FerroHost Codex terminal adapter.
@@ -746,6 +753,10 @@ impl Session for CodexCliAdapter {}
 impl Screen for CodexCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         CodexTerminalAdapter.startup_prompt_rules()
+    }
+
+    fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+        CodexTerminalAdapter.readiness_evidence(normalized_screen)
     }
 }
 
@@ -917,6 +928,10 @@ impl Screen for GrokCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         GrokTerminalAdapter.startup_prompt_rules()
     }
+
+    fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+        GrokTerminalAdapter.readiness_evidence(normalized_screen)
+    }
 }
 
 /// Wire compatibility facade over the native FerroHost Muse terminal adapter.
@@ -992,6 +1007,10 @@ impl Session for MuseCliAdapter {}
 impl Screen for MuseCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         MuseTerminalAdapter.startup_prompt_rules()
+    }
+
+    fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+        MuseTerminalAdapter.readiness_evidence(normalized_screen)
     }
 }
 
@@ -1140,6 +1159,10 @@ impl Screen for TerminalCliAdapter {
     fn startup_prompt_rules(&self) -> &[StartupPromptRule] {
         self.terminal.startup_prompt_rules()
     }
+
+    fn readiness_evidence(&self, normalized_screen: &str) -> Option<ReadinessEvidence> {
+        self.terminal.readiness_evidence(normalized_screen)
+    }
 }
 
 impl VendorCliAdapter for TerminalCliAdapter {
@@ -1221,6 +1244,7 @@ impl VendorCliAdapter for TerminalCliAdapter {
 #[derive(Debug)]
 pub struct HostVendorAdapterRegistry {
     adapters: BTreeMap<String, Arc<dyn VendorCliAdapter>>,
+    terminal_prompt_routes: BTreeMap<String, Arc<dyn TerminalPromptRoute>>,
 }
 
 static VENDOR_CLI_ADAPTERS: OnceLock<HostVendorAdapterRegistry> = OnceLock::new();
@@ -1240,7 +1264,17 @@ impl Default for HostVendorAdapterRegistry {
         for adapter in builtins {
             map.insert(adapter.vendor_id().to_string(), adapter);
         }
-        Self { adapters: map }
+        let terminal_prompt_routes: [Arc<dyn TerminalPromptRoute>; 2] = [
+            Arc::new(GrokTerminalPromptRoute),
+            Arc::new(MuseTerminalPromptRoute),
+        ];
+        Self {
+            adapters: map,
+            terminal_prompt_routes: terminal_prompt_routes
+                .into_iter()
+                .map(|adapter| (adapter.vendor_id().to_owned(), adapter))
+                .collect(),
+        }
     }
 }
 
@@ -1277,6 +1311,47 @@ impl HostVendorAdapterRegistry {
         registry
     }
 
+    /// Add adapter-owned prompt plans alongside the existing CLI terminal composition.
+    pub fn with_terminal_prompt_routes(
+        mut self,
+        adapters: impl IntoIterator<Item = Arc<dyn TerminalPromptRoute>>,
+    ) -> Self {
+        for adapter in adapters {
+            let key = adapter.vendor_id().trim().to_ascii_lowercase();
+            self.terminal_prompt_routes.insert(key, adapter);
+        }
+        self
+    }
+
+    pub(crate) fn terminal_prompt_route(&self, vendor: &str) -> Option<&dyn TerminalPromptRoute> {
+        let key = vendor.trim().to_ascii_lowercase();
+        self.terminal_prompt_routes.get(&key).map(Arc::as_ref)
+    }
+
+    pub(crate) fn screen_readiness_evidence(
+        registry: Option<&Self>,
+        vendor: &str,
+        normalized_screen: &str,
+    ) -> Option<ReadinessEvidence> {
+        // A composed terminal can inherit Screen's default. Keep the original
+        // classifiers for these exact built-in IDs in that case.
+        const STOCK_SCREENS: [&dyn Screen; 4] = [
+            &ClaudeTerminalAdapter,
+            &CodexTerminalAdapter,
+            &GrokTerminalAdapter,
+            &MuseTerminalAdapter,
+        ];
+        registry
+            .and_then(|registry| registry.adapters.get(vendor))
+            .and_then(|adapter| adapter.readiness_evidence(normalized_screen))
+            .or_else(|| {
+                STOCK_SCREENS
+                    .into_iter()
+                    .find(|adapter| adapter.vendor_id() == vendor)?
+                    .readiness_evidence(normalized_screen)
+            })
+    }
+
     /// Use `registry` for global Wire and Hub CLI operations. Call before the first global
     /// lookup, list or binary probe. If there is already a global registry, return the proposed
     /// registry and keep using the original.
@@ -1286,6 +1361,11 @@ impl HostVendorAdapterRegistry {
 
     pub fn global() -> &'static Self {
         VENDOR_CLI_ADAPTERS.get_or_init(Self::default)
+    }
+
+    /// Read an existing registry without preventing later composition.
+    pub(crate) fn installed() -> Option<&'static Self> {
+        VENDOR_CLI_ADAPTERS.get()
     }
 
     pub fn lookup(&self, vendor: &str) -> Option<Arc<dyn VendorCliAdapter>> {

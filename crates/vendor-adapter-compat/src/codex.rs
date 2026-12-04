@@ -7,7 +7,7 @@ use std::time::Duration;
 use ferrohost_adapter_codex::{
     CODEX_BINARY, CODEX_BINARY_ENV_VAR, CodexVersionAdapter, archive_codex_target,
     preflight_hosted_codex_daemon, prepare_hosted_launch, probe_codex_launch_auth,
-    resolve_hosted_binary, resolve_hosted_control_socket, validate_hosted_config,
+    resolve_hosted_binary, resolve_hosted_control_socket, validate_hosted_config_spec,
 };
 pub use ferrohost_adapter_codex::{
     CODEX_CONTROL_SOCKET_REL, CODEX_RPC_TIMEOUT, archive_codex_thread, interrupt_codex_turn,
@@ -15,10 +15,10 @@ pub use ferrohost_adapter_codex::{
     submit_codex_turn,
 };
 use fl_core::vendor_adapter::{
-    Adapter, ConfigEffectiveScope, Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, Session,
-    TeardownOutcome, TeardownTarget, VendorAdapterError, VendorConfigSpec,
-    VendorDaemonLaunchEvidence, VendorDoctorContext, VendorHostAdapter, VendorLaunchPlan,
-    VendorLaunchRequest, VendorRuntimeFacts, VendorUpdateStatus,
+    Adapter, Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, Session, TeardownOutcome,
+    TeardownTarget, VendorAdapterError, VendorConfigSpec, VendorDaemonLaunchEvidence,
+    VendorDoctorContext, VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
+    VendorRuntimeFacts, VendorUpdateStatus,
 };
 
 #[derive(Debug, Clone)]
@@ -164,14 +164,7 @@ impl VendorHostAdapter for CodexHostAdapter {
         model: Option<&str>,
         thinking_effort: Option<&str>,
     ) -> Result<VendorConfigSpec, VendorAdapterError> {
-        let (normalized_model, normalized_thinking_effort) =
-            validate_hosted_config(model, thinking_effort)?;
-        Ok(VendorConfigSpec {
-            normalized_model,
-            normalized_thinking_effort,
-            model_scope: ConfigEffectiveScope::NextTurn,
-            thinking_effort_scope: ConfigEffectiveScope::NextTurn,
-        })
+        validate_hosted_config_spec(model, thinking_effort)
     }
 }
 
@@ -184,7 +177,7 @@ impl Session for CodexHostAdapter {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use fl_core::vendor_adapter::AdapterIdentityBinding;
+    use fl_core::vendor_adapter::{AdapterIdentityBinding, ConfigEffectiveScope};
     use std::os::unix::net::{UnixListener, UnixStream};
     use tempfile::TempDir;
 
