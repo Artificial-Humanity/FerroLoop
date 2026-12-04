@@ -11,7 +11,7 @@ use fl_core::ferrowire::{
 use fl_core::ids::{Kind, MessageId};
 use fl_core::iri::Iri;
 use fl_core::state::{StateError, validate_slug};
-use fl_core::store::{MessageStore, StoreError};
+use fl_core::store::{MessageStore, StoreError, WireReceiptSnapshotRow};
 use redb::{ReadableTable, TableDefinition, TableHandle};
 
 use crate::state::{AGENT_BY_NAME, AGENTS, AREAS};
@@ -60,6 +60,39 @@ pub(crate) fn append_wire_receipt_in(
 }
 
 impl RedbStore {
+    fn read_wire_receipt_rows<T>(
+        &self,
+        after_seq: u64,
+        mut read_row: impl FnMut(u64, DeliveryReceipt, &str) -> Result<T, StoreError>,
+    ) -> Result<Vec<T>, StoreError> {
+        let tx = self.db.begin_read().map_err(backend)?;
+        let log = match tx.open_table(WIRE_RCPT_LOG) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(backend(err)),
+        };
+        let messages = match tx.open_table(WIRE_MESSAGES) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(backend(err)),
+        };
+        let mut out = Vec::new();
+        for row in log
+            .range((
+                std::ops::Bound::Excluded(after_seq),
+                std::ops::Bound::Unbounded,
+            ))
+            .map_err(backend)?
+        {
+            let (sequence, value) = row.map_err(backend)?;
+            let receipt: DeliveryReceipt = serde_json::from_str(value.value()).map_err(decode)?;
+            if let Some(message) = messages.get(receipt.message_id.as_str()).map_err(backend)? {
+                out.push(read_row(sequence.value(), receipt, message.value())?);
+            }
+        }
+        Ok(out)
+    }
+
     fn wtx_has_table(tx: &redb::WriteTransaction, name: &str) -> Result<bool, StoreError> {
         Ok(tx.list_tables().map_err(backend)?.any(|h| h.name() == name))
     }
@@ -969,36 +1002,21 @@ impl MessageStore for RedbStore {
         &self,
         after_seq: u64,
     ) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError> {
-        let tx = self.db.begin_read().map_err(backend)?;
-        let log = match tx.open_table(WIRE_RCPT_LOG) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(backend(e)),
-        };
-        let messages = match tx.open_table(WIRE_MESSAGES) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(backend(e)),
-        };
-        let mut out = Vec::new();
-        for row in log
-            .range((
-                std::ops::Bound::Excluded(after_seq),
-                std::ops::Bound::Unbounded,
-            ))
-            .map_err(backend)?
-        {
-            let (k, v) = row.map_err(backend)?;
-            let rcpt: DeliveryReceipt = serde_json::from_str(v.value()).map_err(decode)?;
-            if messages
-                .get(rcpt.message_id.as_str())
-                .map_err(backend)?
-                .is_some()
-            {
-                out.push((k.value(), rcpt));
-            }
-        }
-        Ok(out)
+        self.read_wire_receipt_rows(after_seq, |sequence, receipt, _| Ok((sequence, receipt)))
+    }
+
+    fn wire_receipt_snapshot_after(
+        &self,
+        after_seq: u64,
+    ) -> Result<Vec<WireReceiptSnapshotRow>, StoreError> {
+        self.read_wire_receipt_rows(after_seq, |sequence, receipt, message| {
+            let message: WireMessage = serde_json::from_str(message).map_err(decode)?;
+            Ok(WireReceiptSnapshotRow {
+                sequence,
+                receipt,
+                is_tree: message.to.is_tree(),
+            })
+        })
     }
 
     fn import_wire_batch(

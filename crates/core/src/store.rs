@@ -1118,6 +1118,14 @@ pub trait StateStore {
     fn set_sync_cursor(&self, cursor: StateSyncCursor) -> Result<(), StoreError>;
 }
 
+/// A retained receipt event and the address classification of its attached message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireReceiptSnapshotRow {
+    pub sequence: u64,
+    pub receipt: DeliveryReceipt,
+    pub is_tree: bool,
+}
+
 /// Durable agent-to-agent and human-to-agent messaging store (FerroWire spec §1.4).
 pub trait MessageStore {
     /// Record a new message and create initial `Pending` receipts for all resolved recipients.
@@ -1176,6 +1184,38 @@ pub trait MessageStore {
         &self,
         after_seq: u64,
     ) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError>;
+
+    /// Export the retained suffix in sequence order with each attached message's
+    /// address classification. Concurrent stores must override the compatibility
+    /// implementation to read the receipt and message from a single snapshot.
+    fn wire_receipt_snapshot_after(
+        &self,
+        after_seq: u64,
+    ) -> Result<Vec<WireReceiptSnapshotRow>, StoreError> {
+        use std::collections::btree_map::Entry;
+
+        let mut tree_by_message = BTreeMap::new();
+        self.wire_receipts_after(after_seq)?
+            .into_iter()
+            .map(|(sequence, receipt)| {
+                let is_tree = match tree_by_message.entry(receipt.message_id.clone()) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let message =
+                            self.get_wire_message(&receipt.message_id)?.ok_or_else(|| {
+                                StoreError::MessageNotFound(receipt.message_id.clone())
+                            })?;
+                        *entry.insert(message.to.is_tree())
+                    }
+                };
+                Ok(WireReceiptSnapshotRow {
+                    sequence,
+                    receipt,
+                    is_tree,
+                })
+            })
+            .collect()
+    }
 
     /// Import messages and receipts from a remote peer or `fl/state` branch, enforcing
     /// byte-for-byte immutability on `WireMessage` and monotonic convergence on `DeliveryReceipt`.

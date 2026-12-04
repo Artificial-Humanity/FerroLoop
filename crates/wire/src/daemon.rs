@@ -32,7 +32,7 @@ use fl_core::ferrowire::{
 };
 use fl_core::ids::MessageId;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
-use fl_core::store::{AgentRegistry, MessageStore, StateStore};
+use fl_core::store::{AgentRegistry, MessageStore, StateStore, StoreError, WireReceiptSnapshotRow};
 use fl_store::AnyStore;
 use fl_store::registry_authority::{RegistryAuthorityGuard, RegistryAuthorityIdentity};
 use serde::{Deserialize, Serialize};
@@ -4476,45 +4476,33 @@ where
         }
     }
 
-    fn project_historical_tree_receipts(&self, receipts: &mut [DeliveryReceipt]) {
+    fn project_historical_tree_receipts(rows: &mut [WireReceiptSnapshotRow]) {
         // The sender's receipt cursor counts slots, even when several slots
         // describe the same key. Use only the final receipt in this snapshot
         // so a chunk boundary cannot expose an already resolved delivery.
         let replacements = {
             let mut last_by_key = BTreeMap::new();
-            let mut tree_by_message = BTreeMap::new();
             let mut replacements = Vec::new();
-            for (index, receipt) in receipts.iter().enumerate().rev() {
+            for (index, row) in rows.iter().enumerate().rev().filter(|(_, row)| row.is_tree) {
+                let receipt = &row.receipt;
                 let last = *last_by_key
                     .entry((&receipt.message_id, &receipt.recipient_id))
                     .or_insert(index);
-                if last == index || receipt == &receipts[last] {
-                    continue;
-                }
-                let is_tree = *tree_by_message
-                    .entry(&receipt.message_id)
-                    .or_insert_with(|| {
-                        self.store
-                            .get_wire_message(&receipt.message_id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|message| message.to.is_tree())
-                    });
-                if is_tree {
+                if last != index && receipt != &rows[last].receipt {
                     replacements.push((index, last));
                 }
             }
             replacements
         };
         for (index, last) in replacements {
-            receipts[index] = receipts[last].clone();
+            rows[index].receipt = rows[last].receipt.clone();
         }
     }
 
     fn register_peer_with_catchup(
         &self,
         hs: crate::peer::PeerHandshakeOutcome,
-    ) -> (u64, Vec<PeerFrame>, Receiver<PeerFrame>) {
+    ) -> Result<(u64, Vec<PeerFrame>, Receiver<PeerFrame>), StoreError> {
         let registry_events: Vec<RegistryEvent> = self
             .store
             .registry_events_after(hs.remote_last_agent_seq)
@@ -4531,24 +4519,24 @@ where
             .into_iter()
             .map(|(_, m)| m)
             .collect();
-        let mut receipts: Vec<DeliveryReceipt> = self
+        let mut receipt_snapshot = self
             .store
-            .wire_receipts_after(hs.remote_last_rcpt_seq)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(_, r)| r)
-            .collect();
-        self.project_historical_tree_receipts(&mut receipts);
+            .wire_receipt_snapshot_after(hs.remote_last_rcpt_seq)?;
 
         let (tx, rx) = mpsc::channel::<PeerFrame>();
         let peer_label = format!("{}@{}", hs.remote_node_id, hs.remote_host);
         let peer_id = self.register_peer(peer_label, tx);
         drop(order);
-        (
+        Self::project_historical_tree_receipts(&mut receipt_snapshot);
+        let receipts = receipt_snapshot
+            .into_iter()
+            .map(|row| row.receipt)
+            .collect();
+        Ok((
             peer_id,
             build_sync_batches(registry_events, messages, receipts),
             rx,
-        )
+        ))
     }
 
     fn handle_peer_connection(self: &Arc<Self>, mut ws: WsStream) -> Result<(), WsError> {
@@ -4565,7 +4553,9 @@ where
             },
         )?;
         ws.set_read_timeout(Some(Duration::from_millis(50)))?;
-        let (peer_id, catchup, rx) = self.register_peer_with_catchup(hs);
+        let (peer_id, catchup, rx) = self.register_peer_with_catchup(hs).map_err(|_| {
+            WsError::Io(io::Error::other("could not read the peer receipt snapshot"))
+        })?;
         let mut catchup = catchup.into_iter();
         let mut last_ping = Instant::now();
 
@@ -5955,6 +5945,7 @@ mod tests {
         writes: Mutex<VecDeque<Fault>>,
         before_receipt_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         after_message_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        fail_receipt_snapshot: AtomicBool,
         calls: Mutex<Vec<&'static str>>,
     }
 
@@ -6060,6 +6051,16 @@ mod tests {
             lock(&self.calls).push("receipts_after");
             self.inner.wire_receipts_after(seq)
         }
+        fn wire_receipt_snapshot_after(
+            &self,
+            seq: u64,
+        ) -> Result<Vec<WireReceiptSnapshotRow>, StoreError> {
+            lock(&self.calls).push("receipt_snapshot_after");
+            if self.fail_receipt_snapshot.load(Ordering::SeqCst) {
+                return Err(StoreError::Backend(SECRET_FAULT.into()));
+            }
+            self.inner.wire_receipt_snapshot_after(seq)
+        }
         fn import_wire_batch(
             &self,
             messages: &[WireMessage],
@@ -6122,6 +6123,7 @@ mod tests {
             writes: Mutex::new(VecDeque::new()),
             before_receipt_write: Mutex::new(None),
             after_message_snapshot: Mutex::new(None),
+            fail_receipt_snapshot: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
         });
         let inner = rig_inner(
@@ -11128,15 +11130,16 @@ mod tests {
         );
         // Take one live receipt, then reconnect without counting any of the rest.
         let live = rig.observed.try_recv().unwrap();
-        let (peer, catchup, _) =
-            rig.inner
-                .register_peer_with_catchup(crate::peer::PeerHandshakeOutcome {
-                    remote_node_id: "observer".into(),
-                    remote_host: "host".into(),
-                    remote_last_msg_seq: 2,
-                    remote_last_rcpt_seq: 2,
-                    remote_last_agent_seq: 0,
-                });
+        let (peer, catchup, _) = rig
+            .inner
+            .register_peer_with_catchup(crate::peer::PeerHandshakeOutcome {
+                remote_node_id: "observer".into(),
+                remote_host: "host".into(),
+                remote_last_msg_seq: 2,
+                remote_last_rcpt_seq: 2,
+                remote_last_agent_seq: 0,
+            })
+            .unwrap();
         assert_eq!(
             catchup,
             [PeerFrame::SyncBatch {
@@ -11463,16 +11466,16 @@ mod tests {
         };
         assert_eq!(raw_receipts(), journal);
 
-        let (peer, catchup, live) =
-            upstream
-                .inner
-                .register_peer_with_catchup(crate::peer::PeerHandshakeOutcome {
-                    remote_node_id: "downstream".into(),
-                    remote_host: "host".into(),
-                    remote_last_msg_seq: 2,
-                    remote_last_rcpt_seq: 1,
-                    remote_last_agent_seq: 0,
-                });
+        let (peer, catchup, live) = upstream
+            .inner
+            .register_peer_with_catchup(crate::peer::PeerHandshakeOutcome {
+                remote_node_id: "downstream".into(),
+                remote_host: "host".into(),
+                remote_last_msg_seq: 2,
+                remote_last_rcpt_seq: 1,
+                remote_last_agent_seq: 0,
+            })
+            .unwrap();
         let [first, second]: [PeerFrame; 2] = catchup.try_into().unwrap();
         let consume = |frame: PeerFrame| {
             downstream
@@ -11594,6 +11597,64 @@ mod tests {
     }
 
     #[test]
+    fn peer_catchup_projects_receipts_without_a_second_message_read() {
+        let (tmp, inner) = fault_rig();
+        let source = RedbStore::open(&tmp.path().join("origin.redb")).unwrap();
+        let (message, pending) = tree_delivery(&source, DeliveryStatus::Pending, 10);
+        let mut acked = pending.clone();
+        acked.status = DeliveryStatus::Acked;
+        acked.acked_at = Some(acked.updated_at.clone());
+        inner
+            .store
+            .inner
+            .import_wire_batch(&[message], &[pending.clone(), acked.clone()])
+            .unwrap();
+        assert_eq!(
+            inner.store.wire_receipts_after(0).unwrap(),
+            [(1, pending), (2, acked.clone())]
+        );
+        lock(&inner.store.gets).push_back(Fault::Error);
+
+        let (peer, catchup, _) = inner
+            .register_peer_with_catchup(crate::peer::PeerHandshakeOutcome {
+                remote_node_id: "joining".into(),
+                remote_host: "host".into(),
+                remote_last_msg_seq: 1,
+                remote_last_rcpt_seq: 0,
+                remote_last_agent_seq: 0,
+            })
+            .unwrap();
+        inner.unregister_peer(peer);
+        assert_eq!(
+            catchup,
+            [PeerFrame::SyncBatch {
+                registry_events: vec![],
+                messages: vec![],
+                receipts: vec![acked.clone(), acked],
+            }]
+        );
+        assert!(!lock(&inner.store.calls).contains(&"get"));
+    }
+
+    #[test]
+    fn failed_peer_receipt_snapshot_aborts_before_live_registration() {
+        let (_tmp, inner) = fault_rig();
+        inner
+            .store
+            .fail_receipt_snapshot
+            .store(true, Ordering::SeqCst);
+        let result = inner.register_peer_with_catchup(crate::peer::PeerHandshakeOutcome {
+            remote_node_id: "joining".into(),
+            remote_host: "host".into(),
+            remote_last_msg_seq: 0,
+            remote_last_rcpt_seq: 0,
+            remote_last_agent_seq: 0,
+        });
+        assert!(matches!(result, Err(StoreError::Backend(_))));
+        assert!(lock(&inner.peers).is_empty());
+    }
+
+    #[test]
     fn peer_catchup_registers_before_a_delivery_can_cross_its_wire_snapshots() {
         let (tmp, inner) = fault_rig();
         let source = RedbStore::open(&tmp.path().join("origin.redb")).unwrap();
@@ -11632,7 +11693,7 @@ mod tests {
             std::thread::spawn(move || inner.process_incoming_peer_frame(origin, publish))
         };
         resume_tx.send(()).unwrap();
-        let (peer, catchup, received) = catchup.join().unwrap();
+        let (peer, catchup, received) = catchup.join().unwrap().unwrap();
         delivery.join().unwrap();
         assert_eq!(
             catchup

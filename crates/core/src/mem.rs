@@ -29,8 +29,8 @@ use crate::state::{
 };
 use crate::store::{
     AgentRegistry, Catalog, Handles, Ledger, MessageStore, RegistryImportDeferrals,
-    RegistryImportReport, StateStore, StoreError, Tracker, WorkflowStore, check_state_revision_key,
-    check_state_revision_relocation_source,
+    RegistryImportReport, StateStore, StoreError, Tracker, WireReceiptSnapshotRow, WorkflowStore,
+    check_state_revision_key, check_state_revision_relocation_source,
 };
 use crate::workflow::{WorkflowDef, WorkflowRun, validate_workflow_def};
 use std::cell::RefCell;
@@ -2355,14 +2355,31 @@ impl MessageStore for MemStore {
         &self,
         after_seq: u64,
     ) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError> {
+        Ok(self
+            .wire_receipt_snapshot_after(after_seq)?
+            .into_iter()
+            .map(|row| (row.sequence, row.receipt))
+            .collect())
+    }
+
+    fn wire_receipt_snapshot_after(
+        &self,
+        after_seq: u64,
+    ) -> Result<Vec<WireReceiptSnapshotRow>, StoreError> {
         let s = self.inner.borrow();
         Ok(s.wire_rcpt_log
             .range((
                 std::ops::Bound::Excluded(after_seq),
                 std::ops::Bound::Unbounded,
             ))
-            .filter(|(_, rcpt)| s.wire_messages.contains_key(&rcpt.message_id))
-            .map(|(&seq, rcpt)| (seq, rcpt.clone()))
+            .filter_map(|(&sequence, receipt)| {
+                let message = s.wire_messages.get(&receipt.message_id)?;
+                Some(WireReceiptSnapshotRow {
+                    sequence,
+                    receipt: receipt.clone(),
+                    is_tree: message.to.is_tree(),
+                })
+            })
             .collect())
     }
 

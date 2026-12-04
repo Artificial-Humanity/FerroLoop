@@ -10,7 +10,7 @@ use fl_core::ferrowire::{
 };
 use fl_core::ids::Kind;
 use fl_core::iri::Iri;
-use fl_core::store::{AgentRegistry, MessageStore};
+use fl_core::store::{AgentRegistry, MessageStore, WireReceiptSnapshotRow};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::thread;
@@ -284,6 +284,92 @@ impl Served {
             thread::sleep(Duration::from_millis(2));
         }
     }
+}
+
+fn check_wire_receipt_snapshot(store: &impl MessageStore) {
+    let args = |at| SendWireArgs {
+        id: Some(fl_core::ids::MessageId(fl_core::ids::seq_iri(100 + at))),
+        sender_id: None,
+        sender_name: "jarvis".into(),
+        sender_host: None,
+        to: WireAddress::AgentName("recipient".into()),
+        kind: MessageKind::Mail,
+        urgency: MessageUrgency::Normal,
+        durable: false,
+        subject: "Catch-up".into(),
+        body: "Receipt history".into(),
+        reply_to: None,
+        thread_id: None,
+        deadline_at: None,
+        at: At::from_unix_millis(at),
+    };
+    let (legacy, legacy_receipts) = store.send_wire(args(1)).unwrap();
+    let legacy_pending = legacy_receipts.into_iter().next().unwrap();
+    let (mut tree, tree_receipts) = fl_core::MemStore::default().send_wire(args(2)).unwrap();
+    tree.to = WireAddress::parse("@tree:ops/tester").unwrap();
+    let tree_pending = tree_receipts.into_iter().next().unwrap();
+    let mut tree_acked = tree_pending.clone();
+    tree_acked.status = DeliveryStatus::Acked;
+    tree_acked.acked_at = Some(tree_acked.updated_at.clone());
+    assert!(
+        store
+            .import_wire_batch(&[tree], &[tree_pending.clone(), tree_acked.clone()])
+            .unwrap()
+            .is_clean()
+    );
+    let legacy_delivered = store
+        .update_wire_receipt(
+            &legacy.id,
+            &legacy_pending.recipient_name,
+            DeliveryStatus::Delivered,
+            false,
+            At::from_unix_millis(3),
+        )
+        .unwrap()
+        .unwrap();
+
+    let expected = [
+        (1, legacy_pending, false),
+        (2, tree_pending, true),
+        (3, tree_acked, true),
+        (4, legacy_delivered, false),
+    ]
+    .map(|(sequence, receipt, is_tree)| WireReceiptSnapshotRow {
+        sequence,
+        receipt,
+        is_tree,
+    });
+    assert_eq!(store.wire_receipt_snapshot_after(0).unwrap(), expected);
+    assert_eq!(store.wire_receipt_snapshot_after(2).unwrap(), expected[2..]);
+    assert_eq!(
+        store.wire_receipts_after(0).unwrap(),
+        expected.clone().map(|row| (row.sequence, row.receipt))
+    );
+    assert_eq!(store.prune_wire(At::from_unix_millis(4)).unwrap(), 1);
+    assert_eq!(
+        store.wire_receipt_snapshot_after(0).unwrap(),
+        [expected[0].clone(), expected[3].clone()]
+    );
+    assert!(
+        store
+            .wire_receipt_snapshot_after(u64::MAX)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn wire_receipt_snapshot_preserves_classification_and_sequences_across_stores() {
+    let tmp = tempfile::tempdir().unwrap();
+    check_wire_receipt_snapshot(&fl_core::MemStore::default());
+    check_wire_receipt_snapshot(
+        &crate::RedbStore::open(&tmp.path().join("snapshot.redb")).unwrap(),
+    );
+    check_wire_receipt_snapshot(&FerroStore::in_memory());
+    let served = serve(FerroStore::in_memory());
+    let remote = crate::AnyStore::from(served.client);
+    assert!(remote.is_remote());
+    check_wire_receipt_snapshot(&remote);
 }
 
 #[test]

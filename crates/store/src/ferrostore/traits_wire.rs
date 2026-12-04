@@ -18,7 +18,7 @@ use fl_core::ferrowire::{
 use fl_core::ids::{Kind, MessageId};
 use fl_core::iri::Iri;
 use fl_core::state::{StateError, validate_slug};
-use fl_core::store::{MessageStore, StoreError};
+use fl_core::store::{MessageStore, StoreError, WireReceiptSnapshotRow};
 
 fn index_message_id(txn: &mut super::Txn, id: &Iri) -> Result<(), StoreError> {
     if let Some(wire) = doc::get_json::<String>(txn, IDS, id.as_str())? {
@@ -542,16 +542,31 @@ impl MessageStore for FerroStore {
         &self,
         after_seq: u64,
     ) -> Result<Vec<(u64, DeliveryReceipt)>, StoreError> {
+        Ok(self
+            .wire_receipt_snapshot_after(after_seq)?
+            .into_iter()
+            .map(|row| (row.sequence, row.receipt))
+            .collect())
+    }
+
+    fn wire_receipt_snapshot_after(
+        &self,
+        after_seq: u64,
+    ) -> Result<Vec<WireReceiptSnapshotRow>, StoreError> {
         self.with_read(|txn| {
             let mut out = Vec::new();
-            for (seq, rcpt) in doc::scan_u64::<DeliveryReceipt>(txn, WIRE_RCPT_LOG)? {
-                if seq <= after_seq {
+            for (sequence, receipt) in doc::scan_u64::<DeliveryReceipt>(txn, WIRE_RCPT_LOG)? {
+                if sequence <= after_seq {
                     continue;
                 }
-                if doc::get_json::<WireMessage>(txn, WIRE_MESSAGES, rcpt.message_id.as_str())?
-                    .is_some()
+                if let Some(message) =
+                    doc::get_json::<WireMessage>(txn, WIRE_MESSAGES, receipt.message_id.as_str())?
                 {
-                    out.push((seq, rcpt));
+                    out.push(WireReceiptSnapshotRow {
+                        sequence,
+                        receipt,
+                        is_tree: message.to.is_tree(),
+                    });
                 }
             }
             Ok(out)
