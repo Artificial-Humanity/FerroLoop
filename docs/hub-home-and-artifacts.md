@@ -97,7 +97,7 @@ area with no path that names a set of agents.
 ] }
 ```
 
-Every field is always present. `slug` (also `id`) never changes. `name` is the full display
+Every field is present in the default response. `slug` (also `id`) never changes. `name` is the full display
 name. `parent` is the verified immediate parent's slug, and `ancestors` lists verified slugs
 from the root to that parent. Top-level projects and projects with an incomplete or invalid
 ancestor chain return `parent: null` and `ancestors: []`. `path` and `store_path` are `null` for a
@@ -108,6 +108,12 @@ area's name, ignoring case. `artifacts_dir`, `default_artifacts_dir` and `effect
 are the project's artifacts directories (below); a group has none, so they are `null`. The list is
 ordered by slug and holds the Hub's available projects (the default one is always present), every
 `[[project]]` block of the Hub's config, and every virtual group.
+
+Add `?include_ancestors=0` to either `GET /api/v1/projects` or `GET /api/v1/agents` to
+omit the per-row `ancestors` arrays from `projects` or `areas`, respectively. This view
+returns the verified immediate `parent` at any depth. Root projects and projects with a
+missing or cyclic parent chain return `parent: null`. The default projections retain
+their 32-link ancestry limit.
 
 `POST` and `PATCH` are **Owner only**: they write the Owner's config and may `git init` a path.
 Both return the project in the shape above: `201` for a new one, `200` when `POST` found it

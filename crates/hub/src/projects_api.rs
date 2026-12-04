@@ -1,9 +1,9 @@
 //! `GET /api/v1/projects`, `POST /api/v1/projects`, `PATCH /api/v1/projects/:slug` and
 //! `DELETE /api/v1/projects/:slug`.
 //!
-//! One shape describes a project everywhere (`ProjectSummary` in [`crate::project_list`], plus
-//! the artifacts-directory fields the Settings screen reads): the list, a creation and an
-//! update all return it. Creating and updating are Owner only: they write the Owner's config
+//! The default list, a creation and an update share one project shape (`ProjectSummary` in
+//! [`crate::project_list`], plus the artifacts-directory fields the Settings screen reads).
+//! Creating and updating are Owner only: they write the Owner's config
 //! and may run `git init` in a directory. The flows are the ones `fl project` runs
 //! ([`crate::project_init`], [`crate::project_list`]), in the Hub's home: the config is
 //! `<home>/.config/fl/config.toml`, a project's store is `<home>/.local/share/fl/<slug>.fls`,
@@ -20,11 +20,14 @@ use crate::project_delete::{
     DeleteActor, DeleteContext, DeleteError, DeleteRequest, delete_project_in,
     locate_workspace_roots,
 };
+use crate::project_hierarchy::HierarchyProjection;
 use crate::project_init::{
     Credential, InitError, InitPaths, InitPolicy, InitRequest, ProjectKind, VirtualRequest,
     canonical_root, create_virtual_with_policy, init_project_with_policy, user_config_path,
 };
-use crate::project_list::{ProjectSummary, UpdateRequest, list_projects, update_project};
+use crate::project_list::{
+    ProjectSummary, UpdateRequest, list_projects_with_projection, update_project,
+};
 use crate::{HubState, ProjectOpenError, artifact_dirs, records};
 
 fn error_response(status: u16, message: &str) -> HttpResponse {
@@ -106,11 +109,12 @@ fn list_with_held(
     paths: &InitPaths,
     hints: &[crate::project_list::StoreHint],
     ws: &fl_store::AnyStore,
+    projection: HierarchyProjection,
 ) -> Result<Vec<ProjectSummary>, InitError> {
     let held = ws
         .list_projects()
         .map_err(|e| InitError::Failed(format!("workspace store: {e}")))?;
-    list_projects(&paths.config_path, hints, &held, ws)
+    list_projects_with_projection(&paths.config_path, hints, &held, ws, projection)
 }
 
 fn summary_of(state: &HubState, paths: &InitPaths, slug: &str) -> Result<Value, HttpResponse> {
@@ -118,7 +122,8 @@ fn summary_of(state: &HubState, paths: &InitPaths, slug: &str) -> Result<Value, 
     let ws = state
         .open_store()
         .map_err(|_| error_response(503, "workspace store unavailable"))?;
-    let listed = list_with_held(paths, &hints, &ws).map_err(|e| init_error_response(&e))?;
+    let listed = list_with_held(paths, &hints, &ws, HierarchyProjection::Full)
+        .map_err(|e| init_error_response(&e))?;
     let settings = artifact_dirs::current_settings(state);
     listed
         .iter()
@@ -140,7 +145,7 @@ fn check_root(state: &HubState, path: &std::path::Path) -> Result<(), HttpRespon
 }
 
 /// `GET /api/v1/projects`: `{"projects": [ProjectSummary, ...]}`, by slug.
-pub(crate) fn handle_get_projects(state: &HubState) -> HttpResponse {
+pub(crate) fn handle_get_projects(state: &HubState, req: &HttpRequest) -> HttpResponse {
     let paths = match hub_paths(state) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -150,14 +155,23 @@ pub(crate) fn handle_get_projects(state: &HubState) -> HttpResponse {
         Ok(ws) => ws,
         Err(_) => return error_response(503, "workspace store unavailable"),
     };
-    let listed = match list_with_held(&paths, &hints, &ws) {
+    let projection = HierarchyProjection::from_request(req);
+    let listed = match list_with_held(&paths, &hints, &ws, projection) {
         Ok(l) => l,
         Err(e) => return init_error_response(&e),
     };
     let settings = artifact_dirs::current_settings(state);
     let projects: Vec<Value> = listed
         .iter()
-        .map(|p| summary_json(state, &settings, p))
+        .map(|p| {
+            let mut project = summary_json(state, &settings, p);
+            if projection == HierarchyProjection::ParentsOnly
+                && let Some(fields) = project.as_object_mut()
+            {
+                fields.remove("ancestors");
+            }
+            project
+        })
         .collect();
     HttpResponse::json(200, json!({ "projects": projects }))
 }

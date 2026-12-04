@@ -4471,6 +4471,108 @@ fn nested_readers_keep_legacy_and_malformed_areas_visible_as_roots() {
 }
 
 #[test]
+fn compact_project_and_roster_reads_project_verified_parents_at_any_depth() {
+    let hub = Hub::new();
+    // Sort the deepest area first so verification walks the whole chain before it can reuse
+    // a result from another row.
+    const MAX_FIXTURE_DEPTH: usize = 66;
+    let key = |depth| format!("tier-{:02}", MAX_FIXTURE_DEPTH - depth);
+    let created = hub.post(
+        OWNER,
+        &json!({"slug": key(MAX_FIXTURE_DEPTH), "name": "Directory child", "path": hub.work("checkout")}),
+    );
+    assert_eq!(created.status, 201, "{}", text_of(&created));
+    let ws = hub.workspace();
+    for i in 0..=MAX_FIXTURE_DEPTH {
+        let area_key = key(i);
+        let mut area =
+            ws.get_area(&area_key)
+                .unwrap()
+                .unwrap_or_else(|| fl_core::agent::AreaRecord {
+                    area_key: area_key.clone(),
+                    name: format!("Tier {i}"),
+                    path: None,
+                    parent: None,
+                    purpose: format!("Depth fixture {i}"),
+                    updated_at: fl_exec::stamp::now(),
+                    by: "tester".into(),
+                });
+        area.parent = (i > 0).then(|| key(i - 1));
+        ws.upsert_area(area).unwrap();
+    }
+    let invalid_links = [
+        ("broken", "missing"),
+        ("broken-child", "broken"),
+        ("cycle-one", "cycle-two"),
+        ("cycle-two", "cycle-one"),
+        ("cycle-child", "cycle-one"),
+    ];
+    for (slug, parent) in invalid_links {
+        ws.upsert_area(fl_core::agent::AreaRecord {
+            area_key: slug.into(),
+            name: slug.into(),
+            path: None,
+            parent: Some(parent.into()),
+            purpose: "Invalid chain fixture".into(),
+            updated_at: fl_exec::stamp::now(),
+            by: "tester".into(),
+        })
+        .unwrap();
+    }
+    drop(ws);
+
+    for (path, rows, slug_field) in [
+        ("/api/v1/projects", "projects", "slug"),
+        ("/api/v1/agents", "areas", "area_key"),
+    ] {
+        let read = |path: &str| {
+            let response = hub.get(path);
+            assert_eq!(response.status, 200, "{}", text_of(&response));
+            body_of(&response)
+        };
+        let mut expected = read(path);
+        let explicit_legacy = read(&format!("{path}?include_ancestors=1"));
+        assert_eq!(explicit_legacy, expected);
+        let legacy_rows = expected[rows].as_array_mut().unwrap();
+        for slug in (0..=MAX_FIXTURE_DEPTH)
+            .map(key)
+            .chain(invalid_links.map(|(slug, _)| slug.to_owned()))
+        {
+            assert!(
+                legacy_rows.iter().any(|row| row[slug_field] == slug),
+                "{path}: {slug}"
+            );
+        }
+        for row in legacy_rows {
+            let slug = row[slug_field].as_str().unwrap();
+            let depth = slug
+                .strip_prefix("tier-")
+                .map(|value| MAX_FIXTURE_DEPTH - value.parse::<usize>().unwrap());
+            let legacy_depth = depth.filter(|&i| i <= 32).unwrap_or(0);
+            assert_eq!(
+                row["ancestors"],
+                json!((0..legacy_depth).map(key).collect::<Vec<_>>())
+            );
+            assert_eq!(
+                row["parent"],
+                json!((legacy_depth > 0).then(|| key(legacy_depth - 1)))
+            );
+
+            row["parent"] = json!(depth.filter(|&i| i > 0).map(|i| key(i - 1)));
+            assert!(row.as_object_mut().unwrap().remove("ancestors").is_some());
+        }
+        let compact = read(&format!("{path}?include_ancestors=0"));
+        assert!(
+            compact[rows].as_array().unwrap()[0]
+                .get("ancestors")
+                .is_none(),
+            "{path}"
+        );
+        assert_eq!(compact, expected, "{path}");
+    }
+}
+
+#[test]
 fn legacy_project_retry_preserves_bound_flat_names_with_slashes() {
     let sb = Sandbox::new();
     for (slug, name) in [("old-empty", "Legacy//Child"), ("old-deep", "A/B/C/D/E")] {

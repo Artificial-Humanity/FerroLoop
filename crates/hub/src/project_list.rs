@@ -27,7 +27,7 @@ use fl_store::AnyStore;
 use serde::Serialize;
 use toml_edit::{DocumentMut, Item, Table, value};
 
-use crate::project_hierarchy::ancestors;
+use crate::project_hierarchy::{AreaHierarchy, HierarchyProjection};
 use crate::project_init::{
     ConfigEntry, Credential, InitError, InitPaths, ProjectKind, Tracker, canonical_root,
     check_project_tracker, check_store_dir_overlap, checked_display_name, checked_github,
@@ -173,9 +173,25 @@ pub fn list_projects<R: AgentRegistry + ?Sized>(
     held: &[Project],
     registry: &R,
 ) -> Result<Vec<ProjectSummary>, InitError> {
+    list_projects_with_projection(
+        config_path,
+        stores,
+        held,
+        registry,
+        HierarchyProjection::Full,
+    )
+}
+
+pub(crate) fn list_projects_with_projection<R: AgentRegistry + ?Sized>(
+    config_path: &Path,
+    stores: &[StoreHint],
+    held: &[Project],
+    registry: &R,
+    projection: HierarchyProjection,
+) -> Result<Vec<ProjectSummary>, InitError> {
     let doc = read_config(config_path)?;
     let entries = config_entries(&doc, config_path)?;
-    list_projects_from_entries(&entries, stores, held, registry)
+    list_projects_from_entries_with_projection(&entries, stores, held, registry, projection)
 }
 
 pub(crate) fn list_projects_from_entries<R: AgentRegistry + ?Sized>(
@@ -184,6 +200,22 @@ pub(crate) fn list_projects_from_entries<R: AgentRegistry + ?Sized>(
     held: &[Project],
     registry: &R,
 ) -> Result<Vec<ProjectSummary>, InitError> {
+    list_projects_from_entries_with_projection(
+        entries,
+        stores,
+        held,
+        registry,
+        HierarchyProjection::Full,
+    )
+}
+
+fn list_projects_from_entries_with_projection<R: AgentRegistry + ?Sized>(
+    entries: &[ConfigEntry],
+    stores: &[StoreHint],
+    held: &[Project],
+    registry: &R,
+    projection: HierarchyProjection,
+) -> Result<Vec<ProjectSummary>, InitError> {
     let st = |e: fl_core::store::StoreError| failed(format!("workspace store: {e}"));
     let areas: BTreeMap<String, AreaRecord> = registry
         .list_areas()
@@ -191,6 +223,7 @@ pub(crate) fn list_projects_from_entries<R: AgentRegistry + ?Sized>(
         .into_iter()
         .map(|a| (a.area_key.clone(), a))
         .collect();
+    let hierarchy = AreaHierarchy::new(&areas, projection);
     let agents = registry.list_agents(None, false).map_err(st)?;
     let count = |slug: &str| {
         let name = areas.get(slug).map(|a| a.name.as_str());
@@ -201,9 +234,9 @@ pub(crate) fn list_projects_from_entries<R: AgentRegistry + ?Sized>(
     };
     let make = |slug: &str, kind, path: Option<&str>, tracker, store: Option<String>| {
         let area = areas.get(slug);
-        let ancestors = area.and_then(|a| ancestors(&areas, a)).unwrap_or_default();
+        let (parent, ancestors) = area.map(|area| hierarchy.links(area)).unwrap_or_default();
         ProjectSummary {
-            parent: ancestors.last().cloned(),
+            parent,
             ancestors,
             slug: slug.to_string(),
             name: area.map_or_else(|| slug.to_string(), |a| a.name.clone()),

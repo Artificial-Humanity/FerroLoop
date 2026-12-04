@@ -601,7 +601,7 @@ fn route_http_request(state: &HubState, req: &HttpRequest) -> HttpResponse {
         ("POST", "/api/v1/settings/artifacts-dir") => {
             crate::artifact_dirs::handle_post_system_dir(state, &authority, req)
         }
-        ("GET", "/api/v1/projects") => crate::projects_api::handle_get_projects(state),
+        ("GET", "/api/v1/projects") => crate::projects_api::handle_get_projects(state, req),
         ("POST", "/api/v1/projects") => {
             crate::projects_api::handle_post_projects(state, &authority, req)
         }
@@ -1527,7 +1527,10 @@ fn handle_get_agents(state: &HubState, req: &HttpRequest) -> HttpResponse {
         200,
         json!({
             "agents": agents,
-            "areas": crate::project_hierarchy::roster_areas(areas),
+            "areas": crate::project_hierarchy::roster_areas(
+                areas,
+                crate::project_hierarchy::HierarchyProjection::from_request(req),
+            ),
             "routes": routes,
         }),
     )
