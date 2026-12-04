@@ -6,7 +6,7 @@ use std::path::Path;
 use super::FerroStore;
 use super::doc::{
     self, AGENT_BY_NAME, AGENT_EVENT_IDS, AGENT_EVENTS, AGENTS, AREAS, NEXT_AGENT_EVENT,
-    NEXT_STATE_REV, STATE_CONFLICTS, STATE_ENTRIES, STATE_KEYS, STATE_REVISION_IDS,
+    NEXT_STATE_REV, PROJECTS, STATE_CONFLICTS, STATE_ENTRIES, STATE_KEYS, STATE_REVISION_IDS,
     STATE_REVISIONS, STATE_SYNC_CURSORS,
 };
 use crate::director::{
@@ -428,7 +428,9 @@ impl FerroStore {
                     )
                 },
                 || doc::schema_version(txn),
-                apply.then_some(|| doc::scan_json(txn, AGENTS)),
+                apply.then_some(|| {
+                    Ok((doc::scan_json(txn, AGENTS)?, doc::scan_json(txn, PROJECTS)?))
+                }),
                 project_slugs,
             ) {
                 Ok(plan) => plan,

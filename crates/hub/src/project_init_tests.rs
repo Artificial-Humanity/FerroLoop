@@ -4133,10 +4133,27 @@ fn deletion_requires_exact_membership_for_effects_and_counts_unique_legacy_alias
 fn exact_project_bindings_without_area_rows_win_over_nested_display_names() {
     use fl_core::agent::{AgentRole, AgentStatus, RegistryEvent, RegistryEventKind};
 
-    for (source, deletion) in [
-        ("config", None),
-        ("store", Some(json!({ "decommission_agents": true }))),
-        ("catalog", Some(json!({ "reassign_to": "beta" }))),
+    for (source, listing_slug, deletion, rename_catalog) in [
+        ("config", "notes", None, false),
+        (
+            "store",
+            "notes",
+            Some(json!({ "decommission_agents": true })),
+            false,
+        ),
+        (
+            "store",
+            "Notes",
+            Some(json!({ "decommission_agents": true })),
+            false,
+        ),
+        (
+            "catalog",
+            "notes",
+            Some(json!({ "reassign_to": "beta" })),
+            false,
+        ),
+        ("catalog", "notes", None, true),
     ] {
         let hub = Hub::new();
         let resp = hub.post(OWNER, &json!({ "kind": "virtual", "name": "Beta" }));
@@ -4164,12 +4181,23 @@ fn exact_project_bindings_without_area_rows_win_over_nested_display_names() {
                 .unwrap();
             }
             "store" => {
-                fs::File::create(hub.data_file("notes.fls")).unwrap();
+                fs::File::create(hub.data_file(&format!("{listing_slug}.fls"))).unwrap();
             }
             "catalog" => {
-                hub.workspace()
+                let project = hub
+                    .workspace()
                     .add_project(hub.work("notes").to_str().unwrap())
                     .unwrap();
+                if rename_catalog {
+                    let physical = hub.state.config.store_path.with_extension("fls");
+                    let renamed = hub.work("renamed");
+                    crate::project_delete::hooks::before_unregister(move || {
+                        fl_store::open_store(&physical)
+                            .unwrap()
+                            .set_project_root(&project, renamed.to_str().unwrap())
+                            .unwrap();
+                    });
+                }
             }
             _ => unreachable!(),
         }
@@ -4188,18 +4216,30 @@ fn exact_project_bindings_without_area_rows_win_over_nested_display_names() {
                 }])
                 .unwrap();
         }
-        assert_eq!(hub.entry("notes")["active_agent_count"], 1, "{source}");
+        assert_eq!(hub.entry(listing_slug)["active_agent_count"], 1, "{source}");
         assert_eq!(hub.entry("beta-notes")["active_agent_count"], 0, "{source}");
 
+        let original = fs::read(hub.config()).unwrap();
         let resp = hub.delete(OWNER, "beta-notes", deletion.as_ref());
-        assert_eq!(resp.status, 200, "{source}: {}", text_of(&resp));
-        assert_eq!(body_of(&resp)["reassigned_agents"], 0, "{source}");
-        assert_eq!(body_of(&resp)["decommissioned_agents"], 0, "{source}");
+        if rename_catalog {
+            assert_eq!(resp.status, 409, "{source}: {}", text_of(&resp));
+            assert_eq!(body_of(&resp)["active_agents"], json!(["Ada"]));
+            assert_eq!(fs::read(hub.config()).unwrap(), original);
+            assert!(!crate::project_config_edit::is_pending(&hub.state.config.store_path).unwrap());
+        } else {
+            assert_eq!(resp.status, 200, "{source}: {}", text_of(&resp));
+            assert_eq!(body_of(&resp)["reassigned_agents"], 0, "{source}");
+            assert_eq!(body_of(&resp)["decommissioned_agents"], 0, "{source}");
+        }
         let store = hub.workspace();
         let ada = store.agent_by_name("ada").unwrap().unwrap();
         assert_eq!(ada.project, "notes", "{source}");
         assert_eq!(ada.status, AgentStatus::Active, "{source}");
-        assert!(store.get_area("beta-notes").unwrap().is_none(), "{source}");
+        assert_eq!(
+            store.get_area("beta-notes").unwrap().is_some(),
+            rename_catalog,
+            "{source}"
+        );
         assert!(store.get_area("notes").unwrap().is_none(), "{source}");
     }
 }

@@ -39,7 +39,7 @@ use crate::project_init::{
     default_purpose, failed, invalid, recover_project_configuration, same_root,
 };
 use crate::project_list::{
-    ProjectSummary, StoreHint, held_slug, known_project_slugs, list_projects_from_entries,
+    ProjectSummary, StoreHint, external_project_slugs, held_slug, list_projects_from_entries,
 };
 
 /// The extension of a FerroStore file.
@@ -856,11 +856,12 @@ where
         let config = ConfigSnapshot::read(&ctx.paths.config_path)?;
         let entries = config_entries(&config.document()?, &ctx.paths.config_path)?;
         let held = ws.list_projects().map_err(st)?;
-        let project_slugs = known_project_slugs(&entries, ctx.stores, &held);
+        let project_slugs = external_project_slugs(&entries, ctx.stores);
         let areas = ws.list_areas().map_err(st)?;
         let agents = ws.list_agents(None, false).map_err(st)?;
         ProjectAssignments::new(&areas)
             .with_project_slugs(&project_slugs)
+            .with_catalog_projects(&held)
             .for_project(&slug)
             .deletion_members(&agents)
             .map_err(DirectorEditError::from)
@@ -969,8 +970,10 @@ where
         .into());
     }
     let areas = ws.list_areas().map_err(st)?;
-    let project_slugs = known_project_slugs(&entries, ctx.stores, &held);
-    let assignments = ProjectAssignments::new(&areas).with_project_slugs(&project_slugs);
+    let project_slugs = external_project_slugs(&entries, ctx.stores);
+    let assignments = ProjectAssignments::new(&areas)
+        .with_project_slugs(&project_slugs)
+        .with_catalog_projects(&held);
     let membership = assignments.for_project(&slug);
     let everyone = ws.list_agents(None, false).map_err(st)?;
     let agents = membership

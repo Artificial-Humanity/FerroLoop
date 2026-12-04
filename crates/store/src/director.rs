@@ -290,6 +290,8 @@ pub(crate) struct ProjectAreaPlan {
     pub audits: Vec<AuthorityAudit>,
 }
 
+type ProjectMembershipRows = (Vec<AgentRecord>, Vec<fl_core::Project>);
+
 impl ProjectAreaEdit<'_> {
     pub(crate) fn actor(&self) -> (&At, &str) {
         match self {
@@ -303,7 +305,7 @@ impl ProjectAreaEdit<'_> {
         list_areas: impl FnOnce() -> Result<Vec<AreaRecord>, StoreError>,
         read_setting: impl FnOnce() -> Result<DirectorSetting, StoreError>,
         format_version: impl FnOnce() -> Result<Option<u64>, StoreError>,
-        final_agents: Option<impl FnOnce() -> Result<Vec<AgentRecord>, StoreError>>,
+        final_membership: Option<impl FnOnce() -> Result<ProjectMembershipRows, StoreError>>,
         project_slugs: &[String],
     ) -> Result<ProjectAreaPlan, DirectorEditError> {
         let mut areas: BTreeMap<_, _> = list_areas()?
@@ -395,10 +397,11 @@ impl ProjectAreaEdit<'_> {
                     }
                     plan.delete = Some(deleted);
                 }
-                if let Some(list_agents) = final_agents {
-                    let agents = list_agents()?;
-                    let assignments =
-                        ProjectAssignments::new(areas.values()).with_project_slugs(project_slugs);
+                if let Some(read_membership) = final_membership {
+                    let (agents, projects) = read_membership()?;
+                    let assignments = ProjectAssignments::new(areas.values())
+                        .with_project_slugs(project_slugs)
+                        .with_catalog_projects(&projects);
                     let mut active = assignments.for_project(key).deletion_members(&agents)?;
                     if !active.is_empty() {
                         active.sort_by(|a, b| a.name_key.cmp(&b.name_key));

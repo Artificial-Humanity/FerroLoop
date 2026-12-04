@@ -274,7 +274,7 @@ impl AgentRecord {
 pub struct ProjectAssignments<'a> {
     area_names: BTreeMap<&'a str, &'a str>,
     display_name_counts: BTreeMap<String, usize>,
-    project_slugs: BTreeSet<&'a str>,
+    project_slugs: BTreeSet<String>,
 }
 
 impl<'a> ProjectAssignments<'a> {
@@ -296,8 +296,18 @@ impl<'a> ProjectAssignments<'a> {
     }
 
     /// Include exact project bindings that need not have a registered area.
-    pub fn with_project_slugs(mut self, slugs: &'a [String]) -> Self {
-        self.project_slugs.extend(slugs.iter().map(String::as_str));
+    pub fn with_project_slugs(mut self, slugs: &[String]) -> Self {
+        self.project_slugs
+            .extend(slugs.iter().filter_map(|slug| validate_slug(slug).ok()));
+        self
+    }
+
+    pub fn with_catalog_projects(mut self, projects: &[crate::model::Project]) -> Self {
+        self.project_slugs.extend(
+            projects
+                .iter()
+                .filter_map(|project| crate::state::catalog_project_slug(&project.root)),
+        );
         self
     }
 

@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use fl_core::agent::{AgentRecord, AreaRecord, ProjectAssignments};
 use fl_core::ids::ProjectId;
 use fl_core::model::Project;
+pub(crate) use fl_core::state::catalog_project_slug as held_slug;
 use fl_core::state::validate_slug;
 use fl_core::store::{AgentRegistry, Catalog};
 use fl_store::AnyStore;
@@ -33,7 +34,7 @@ use crate::project_init::{
     check_project_tracker, check_store_dir_overlap, checked_display_name, checked_github,
     checked_purpose, config_entries, config_slug, conflict, default_purpose, failed, has_git,
     invalid, lock_project_configuration, project_name_changes, read_config, same_root,
-    slug_from_display, write_atomic,
+    write_atomic,
 };
 
 /// One project as the list shows it. It serializes with every field present; an absent value
@@ -65,25 +66,11 @@ pub struct ProjectSummary {
 /// the project is listed without one, as the Hub's default project).
 pub type StoreHint = (String, Option<PathBuf>);
 
-/// The slug the workspace store's project row gets in the list: its root's directory name in
-/// lowercase, or the slug made from it when that is not a slug.
-pub(crate) fn held_slug(root: &str) -> Option<String> {
-    let base = Path::new(root).file_name().and_then(|s| s.to_str())?;
-    Some(base.to_ascii_lowercase())
-        .filter(|s| validate_slug(s).is_ok())
-        .or_else(|| slug_from_display(base).ok())
-}
-
-pub(crate) fn known_project_slugs(
-    entries: &[ConfigEntry],
-    stores: &[StoreHint],
-    held: &[Project],
-) -> Vec<String> {
+pub(crate) fn external_project_slugs(entries: &[ConfigEntry], stores: &[StoreHint]) -> Vec<String> {
     entries
         .iter()
         .filter_map(|entry| entry.slug().filter(|slug| validate_slug(slug).is_ok()))
         .chain(stores.iter().map(|(slug, _)| slug.clone()))
-        .chain(held.iter().filter_map(|project| held_slug(&project.root)))
         .collect()
 }
 
@@ -238,8 +225,10 @@ fn list_projects_from_entries_with_projection<R: AgentRegistry + ?Sized>(
         .collect();
     let hierarchy = AreaHierarchy::new(&areas, projection);
     let agents = registry.list_agents(None, false).map_err(st)?;
-    let project_slugs = known_project_slugs(entries, stores, held);
-    let assignments = ProjectAssignments::new(areas.values()).with_project_slugs(&project_slugs);
+    let project_slugs = external_project_slugs(entries, stores);
+    let assignments = ProjectAssignments::new(areas.values())
+        .with_project_slugs(&project_slugs)
+        .with_catalog_projects(held);
     let count = |slug: &str| {
         let project = assignments.for_project(slug);
         agents

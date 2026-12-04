@@ -103,6 +103,35 @@ pub fn validate_slug(raw: &str) -> Result<String, StateError> {
     Ok(lower)
 }
 
+/// Derive a slug from a human-readable label, collapsing punctuation and spaces.
+pub fn slug_from_display(name: &str) -> Result<String, StateError> {
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c.to_ascii_lowercase());
+        } else if c == '-' || c.is_whitespace() || c.is_ascii_punctuation() {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else {
+            // Not ASCII: nothing to carry over.
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+    }
+    let derived = out.trim_matches('-').to_string();
+    validate_slug(&derived)
+}
+
+/// The slug for a project held in the workspace catalog, derived from its root directory.
+pub fn catalog_project_slug(root: &str) -> Option<String> {
+    let base = std::path::Path::new(root).file_name()?.to_str()?;
+    validate_slug(base)
+        .or_else(|_| slug_from_display(base))
+        .ok()
+}
+
 pub fn validate_summary(s: &str) -> Result<String, StateError> {
     if s.contains('\n') || s.contains('\r') {
         return Err(StateError::InvalidSummary);

@@ -31,8 +31,8 @@ use crate::director::{
 };
 use crate::{
     ALIASES, FORMAT_KEY, FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE,
-    HANDLE_OF, HANDLES, IDS, META, RedbStore, additive, backend, decode, index_new, json_at,
-    locate_in, mint, raise_format,
+    HANDLE_OF, HANDLES, IDS, META, PROJECTS, RedbStore, additive, backend, decode, index_new,
+    json_at, locate_in, mint, raise_format,
 };
 
 pub(crate) const STATE_ENTRIES: TableDefinition<&str, &str> = TableDefinition::new("state_entries");
@@ -658,7 +658,19 @@ impl RedbStore {
             || Self::list_areas_in(&tx),
             || director_setting_from_entry(self.authority_state_in(&tx, DIRECTOR_SETTING_SLUG)?),
             || Self::format_version_in(&tx),
-            apply.then_some(|| Self::list_project_agents_in(&tx)),
+            apply.then_some(|| {
+                let projects = tx
+                    .open_table(PROJECTS)
+                    .map_err(backend)?
+                    .iter()
+                    .map_err(backend)?
+                    .map(|row| {
+                        let (_, raw) = row.map_err(backend)?;
+                        serde_json::from_str(raw.value()).map_err(decode)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((Self::list_project_agents_in(&tx)?, projects))
+            }),
             project_slugs,
         )?;
         if !apply {

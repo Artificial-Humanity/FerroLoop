@@ -752,23 +752,7 @@ pub(crate) fn checked_slug(raw: &str) -> Result<String, InitError> {
 /// A slug derived from a display name: lowercased, every run of other characters one `-`, no
 /// `-` at either end. `My Project` is `my-project`; `Chosen_Name` is `chosen_name`.
 pub(crate) fn slug_from_display(name: &str) -> Result<String, InitError> {
-    let mut out = String::new();
-    for c in name.trim().chars() {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            out.push(c.to_ascii_lowercase());
-        } else if c == '-' || c.is_whitespace() || c.is_ascii_punctuation() {
-            if !out.ends_with('-') {
-                out.push('-');
-            }
-        } else {
-            // Not ASCII: nothing to carry over.
-            if !out.ends_with('-') {
-                out.push('-');
-            }
-        }
-    }
-    let derived = out.trim_matches('-').to_string();
-    validate_slug(&derived).map_err(|_| {
+    fl_core::state::slug_from_display(name).map_err(|_| {
         invalid(format!(
             "cannot derive a slug from the name `{name}`: a slug is 1 to 64 of lowercase \
              letters, digits, `-` and `_`, starting with a letter. Pass one as `slug`"

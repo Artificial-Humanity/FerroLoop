@@ -2,7 +2,7 @@ use std::sync::Barrier;
 
 use fl_core::authority::read_director_setting;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
-use fl_core::store::{AgentRegistry, StateStore};
+use fl_core::store::{AgentRegistry, Catalog, StateStore};
 use tempfile::TempDir;
 
 use super::*;
@@ -498,14 +498,14 @@ fn project_removal_refuses_agents_registered_after_its_preflight() {
 }
 
 #[test]
-fn project_removal_revalidates_legacy_alias_ambiguity_in_the_transaction() {
+fn project_removal_revalidates_legacy_aliases_and_exact_bindings_in_the_transaction() {
     use fl_core::agent::{AgentRole, RegisterAgentArgs, RegistryEvent, RegistryEventKind};
 
     for_each_engine(|store| {
         let at = At::from_unix_millis(10);
         seed_director_areas(store, &at, &["leaf", "other"]);
         let mut leaf = store.get_area("leaf").unwrap().unwrap();
-        leaf.name = "Shared Legacy Name".into();
+        leaf.name = "Notes".into();
         store.upsert_area(leaf.clone()).unwrap();
         let edit = ProjectAreaEdit::Delete {
             key: "leaf",
@@ -529,7 +529,7 @@ fn project_removal_revalidates_legacy_alias_ambiguity_in_the_transaction() {
                 by: "test".into(),
             })
             .unwrap();
-        agent.extra_areas = vec!["shared legacy name".into()];
+        agent.extra_areas = vec!["notes".into()];
         let mut other = store.get_area("other").unwrap().unwrap();
         other.name = leaf.name.clone();
         store.upsert_area(other).unwrap();
@@ -547,8 +547,31 @@ fn project_removal_revalidates_legacy_alias_ambiguity_in_the_transaction() {
             store.edit_project_areas(&edit),
             Err(DirectorEditError::ProjectAmbiguousAssignment(_))
         ));
-        assert_eq!(store.get_area("leaf").unwrap(), Some(leaf));
+        assert_eq!(store.get_area("leaf").unwrap().as_ref(), Some(&leaf));
         assert_eq!(store.registry_events_after(0).unwrap(), events);
+        assert!(store.get_area("notes").unwrap().is_none());
+        let held = store.add_project("/workspace/Notes").unwrap();
+        store.edit_project_areas(&edit).unwrap();
+        assert!(store.get_area("leaf").unwrap().is_none());
+
+        store.upsert_area(leaf.clone()).unwrap();
+        store.check_project_area_edit(&edit).unwrap();
+        store.set_project_root(&held, "/workspace/renamed").unwrap();
+        assert!(matches!(
+            store.edit_project_areas(&edit),
+            Err(DirectorEditError::ProjectAmbiguousAssignment(_))
+        ));
+        assert_eq!(store.get_area("leaf").unwrap().as_ref(), Some(&leaf));
+
+        let operation = store.prepare_project_area_operation().unwrap();
+        store
+            .edit_project_areas_with_bindings(&edit, Some(&operation), &["Notes".into()])
+            .unwrap();
+        assert!(store.get_area("leaf").unwrap().is_none());
+        assert_eq!(
+            store.agent_by_name("legacy").unwrap().unwrap().extra_areas,
+            ["notes"]
+        );
     });
 }
 
