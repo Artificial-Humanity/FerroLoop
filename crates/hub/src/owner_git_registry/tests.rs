@@ -152,11 +152,9 @@ fn exact_bootstrap_can_replay_parent_links_beyond_64_levels() {
     assert_eq!(tip_oid, bootstrap);
 
     let data = tempfile::tempdir().unwrap();
-    let store = fl_store::open_store_file(
-        &data.path().join("workspace.fls"),
-        fl_store::BackendKind::Ferro,
-    )
-    .unwrap();
+    let path = data.path().join("workspace.fls");
+    drop(fl_store::FerroStore::open(&path).unwrap());
+    let store = fl_store::open_store_file(&path, fl_store::BackendKind::Ferro).unwrap();
     assert_eq!(
         store
             .import_owner_git_registry(&fl_store::OwnerRegistryImport {
