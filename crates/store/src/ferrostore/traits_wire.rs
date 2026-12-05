@@ -355,6 +355,20 @@ impl MessageStore for FerroStore {
         self.send_wire_inner(args, true, true)
     }
 
+    fn mark_wire_awaiting_daemon(
+        &self,
+        message_id: &MessageId,
+        queued_at: At,
+    ) -> Result<(), StoreError> {
+        let id = message_id.as_str().to_owned();
+        self.with_write(|txn| {
+            if doc::get_json::<At>(txn, WIRE_AWAITING_DAEMON, &id)?.is_none() {
+                doc::put_json(txn, WIRE_AWAITING_DAEMON, &id, &queued_at)?;
+            }
+            Ok(())
+        })
+    }
+
     fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
         self.with_read(|txn| {
             let mut out = Vec::new();

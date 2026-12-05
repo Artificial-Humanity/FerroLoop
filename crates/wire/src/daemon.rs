@@ -1250,6 +1250,7 @@ struct RecipientDispatchQueue {
     in_flight: Option<MessageId>,
     overflowed: bool,
     waiting_for_route: bool,
+    waiting_for_hosted_registration: bool,
     waiting_for_capacity: bool,
     worker_active: bool,
     route_generation: u64,
@@ -1830,7 +1831,9 @@ where
         let latest = RouteTable::load_for_write(routes_path)?;
         let mut live = lock(&self.routes);
         let mut previous_disk = lock(&self.routes_disk);
-        live.apply_persisted_delta(&previous_disk, &latest);
+        live.apply_persisted_delta(&previous_disk, &latest, |name| {
+            (self.hosted_codex_lookup)(self.store.as_ref(), name)
+        });
         *previous_disk = latest;
         Ok((writer, live))
     }
@@ -1840,13 +1843,59 @@ where
     fn persist_route_change(&self, before: RouteTable, live: &mut RouteTable) -> io::Result<()> {
         let mut previous_disk = lock(&self.routes_disk);
         let mut disk = previous_disk.clone();
-        disk.apply_persisted_delta(&before, live);
+        disk.apply_persisted_delta(&before, live, |name| {
+            (self.hosted_codex_lookup)(self.store.as_ref(), name)
+        });
         if let Err(error) = disk.save(self.config.routes_path.as_deref()) {
             *live = before;
             return Err(error);
         }
         *previous_disk = disk;
         Ok(())
+    }
+
+    fn refresh_routes_and_wake_hosted(self: &Arc<Self>) -> io::Result<()> {
+        let mut first_holds = Vec::new();
+        {
+            let (_writer, routes) =
+                self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE)?;
+            let mut queues = lock(&self.dispatch_queues);
+            let ready: Vec<_> = queues
+                .iter()
+                .filter(|(_, queue)| queue.waiting_for_hosted_registration)
+                .filter_map(|(name, _)| {
+                    let entry = routes.get(name)?;
+                    let binding = (self.hosted_codex_lookup)(self.store.as_ref(), name).ok()?;
+                    binding
+                        .is_none_or(|binding| binding.allows_route(name, Some(entry)))
+                        .then(|| name.clone())
+                })
+                .collect();
+            for name in ready {
+                let evidence = hold_evidence(
+                    &name,
+                    None,
+                    SuppressionPhase::RetainedFence,
+                    FenceReason::WorkerSpawnFailure,
+                    &DispatchReport::default(),
+                );
+                self.wake_recipient_after_registration(
+                    &mut queues,
+                    &name,
+                    &evidence,
+                    &mut first_holds,
+                );
+            }
+        }
+        log_first_holds(first_holds);
+        Ok(())
+    }
+
+    fn codex_unowned(&self, name: &str) -> bool {
+        matches!(
+            (self.hosted_codex_lookup)(self.store.as_ref(), name),
+            Ok(None)
+        )
     }
 
     fn admit_direct_route(
@@ -2045,6 +2094,7 @@ where
         }
         queue.waiting_for_capacity = false;
         queue.waiting_for_route = false;
+        queue.waiting_for_hosted_registration = false;
         queue.composer_retry_at = None;
         queue.worker_active = true;
         if let Err(error) = self.spawn_recipient_worker(recipient.to_string()) {
@@ -2611,6 +2661,8 @@ where
                                 // messages beyond the bound stay exclusively in the inbox.
                                 queue.pending.push_front((message_id.clone(), enqueued_at));
                                 queue.waiting_for_route = true;
+                                queue.waiting_for_hosted_registration =
+                                    report.waiting_for_hosted_registration;
                                 queue.worker_active = false;
                                 parked_no_route = true;
                             } else {
@@ -4153,34 +4205,6 @@ where
                         None,
                     );
                 };
-                // The shared Codex app-server cannot corroborate the caller's
-                // native thread. Validate an explicit hosted claim against the
-                // active workspace launch and its native ID when Hub knows it.
-                if explicit
-                    && matches!(route, VendorRoute::Codex { .. })
-                    && (hosted_id.is_some() || hydration_generation.is_some())
-                    && !(self.hosted_codex_lookup)(self.store.as_ref(), &norm).is_ok_and(
-                        |binding| {
-                            binding.is_none_or(|binding| {
-                                hosted_session_verified
-                                    && binding.allows_registration(
-                                        &route,
-                                        hosted_id.as_deref(),
-                                        hydration_generation.as_deref(),
-                                    )
-                            })
-                        },
-                    )
-                {
-                    return (
-                        LocalResponse::Error {
-                            message: format!(
-                                "refused route registration for `{norm}`: hosted Codex launch does not match the current native binding"
-                            ),
-                        },
-                        None,
-                    );
-                }
                 // This is a property of the adapter, not a trustworthy client claim.
                 let unverified_process = unverified_process
                     || (explicit
@@ -4397,7 +4421,7 @@ where
                         }
                         let before = routes.clone();
                         if explicit {
-                            if let Err(refusal) = routes.register_route_checked(
+                            if let Err(refusal) = routes.register_workspace_hosted_route_checked(
                                 crate::identity::RegisterRouteCheckArgs {
                                     persona: norm.clone(),
                                     route,
@@ -4411,6 +4435,7 @@ where
                                     incumbent_dead_override: current_dead,
                                     at: now.clone(),
                                 },
+                                |name| (self.hosted_codex_lookup)(self.store.as_ref(), name),
                             ) {
                                 if let Err(error) = self.persist_route_change(before, &mut routes) {
                                     warn(&format!("cannot save route diagnostic: {error}"));
@@ -4509,7 +4534,7 @@ where
                 (LocalResponse::RegistrationDiagnosticRecorded, None)
             }
             LocalRequest::RefreshRoutes => {
-                let reply = match self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE) {
+                let reply = match self.refresh_routes_and_wake_hosted() {
                     Ok(_) => LocalResponse::RoutesRefreshed,
                     Err(error) => LocalResponse::Error {
                         message: error.to_string(),
@@ -4905,6 +4930,29 @@ where
         now: &At,
         first_holds: &mut Vec<FenceDiagnostic>,
     ) {
+        if message.to.is_direct()
+            && let [receipt] = receipts
+            && receipt.status == DeliveryStatus::Pending
+            && receipt.attempts == 0
+            && !self.codex_unowned(&receipt.recipient_name)
+        {
+            if let Err(error) = self
+                .store
+                .mark_wire_awaiting_daemon(&message.id, now.clone())
+            {
+                warn(&format!("could not queue imported hosted message: {error}"));
+                return;
+            }
+            lock(&self.awaiting_daemon_state).insert(
+                message.id.clone(),
+                AwaitingDaemonEntry {
+                    direct_singleton: true,
+                    queued_at: Some(now.clone()),
+                    notified: true,
+                    ..Default::default()
+                },
+            );
+        }
         if let Err(error) = self.schedule_dispatch(message, receipts, now.clone(), first_holds) {
             warn(&format!("peer message scheduling failed: {error}"));
         }
@@ -5749,6 +5797,12 @@ where
             {
                 if last_poll.elapsed() >= AWAITING_DAEMON_POLL_INTERVAL {
                     last_poll = Instant::now();
+                    let has_hosted_waiters = lock(&inner_poll.dispatch_queues)
+                        .values()
+                        .any(|queue| queue.waiting_for_hosted_registration);
+                    if has_hosted_waiters {
+                        let _ = inner_poll.refresh_routes_and_wake_hosted();
+                    }
                     inner_poll.drain_awaiting_daemon_messages(false);
                     let now = now_at();
                     inner_poll.poll_composer_occupied_holds(now.clone());
@@ -6225,6 +6279,14 @@ mod tests {
             lock(&self.calls).push("send");
             self.inner.send_wire_awaiting_daemon(args)
         }
+        fn mark_wire_awaiting_daemon(
+            &self,
+            message_id: &MessageId,
+            queued_at: At,
+        ) -> Result<(), StoreError> {
+            self.inner.mark_wire_awaiting_daemon(message_id, queued_at)
+        }
+
         fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
             let markers = self.inner.list_wire_awaiting_daemon();
             let after_snapshot = lock(&self.after_awaiting_snapshot).take();
@@ -10488,6 +10550,16 @@ mod tests {
         generation: &str,
         native_thread: Option<&str>,
     ) {
+        set_hosted_codex_status(store, persona, generation, native_thread, None);
+    }
+
+    fn set_hosted_codex_status(
+        store: &impl StateStore,
+        persona: &str,
+        generation: &str,
+        native_thread: Option<&str>,
+        stop_reason: Option<&str>,
+    ) {
         use fl_core::state::{MergeMode, RuntimeEntry, SensitivityPatch, UpsertStateArgs};
         store
             .upsert_state(UpsertStateArgs {
@@ -10500,7 +10572,9 @@ mod tests {
                         "vendor": "codex",
                         "role": "assistant",
                         "hosted": true,
-                        "status": "running",
+                        "status": if stop_reason.is_some() { "stopped" } else { "running" },
+                        "restart_policy": "on-failure",
+                        "stop_reason": stop_reason,
                         "hydration_status": "confirmed",
                         "hydration_generation": generation,
                         "vendor_session_id": native_thread,
@@ -10584,6 +10658,214 @@ mod tests {
         bind("replacement-thread", "gen-2");
         assert_eq!(with_transport(Ok(()), dispatch), 1);
         assert_eq!(receipt().status, DeliveryStatus::Acked);
+    }
+
+    #[test]
+    fn hosted_codex_route_ownership_covers_backoff_and_allows_deliberate_release() {
+        let rig = rig();
+        let inner = &rig.inner;
+        let persona = "resident";
+        let former = "former-native";
+        let native = "native-owner";
+        let generation = "019b5a11-bc52-7000-8000-000000000001";
+        let codex = |thread: &str| VendorRoute::Codex {
+            thread_id: thread.into(),
+            cwd: None,
+        };
+        let hosted_register = LocalRequest::RegisterRoute {
+            persona: persona.into(),
+            route: codex(native),
+            explicit: true,
+            replace: true,
+            hosted_id: Some(format!("codex:{persona}")),
+            hydration_generation: Some(generation.into()),
+            hosted_session_verified: true,
+            unverified_process: true,
+        };
+        let response = |request| inner.handle_local_request(request).0;
+        set_hosted_codex_assistant(inner.store.as_ref(), persona, generation, Some(former));
+        let mut former_registration = hosted_register.clone();
+        if let LocalRequest::RegisterRoute { route, .. } = &mut former_registration {
+            *route = codex(former);
+        }
+        assert!(matches!(
+            response(former_registration),
+            LocalResponse::RouteRegistered
+        ));
+        set_hosted_codex_assistant(inner.store.as_ref(), persona, generation, Some(native));
+        assert!(matches!(
+            response(hosted_register.clone()),
+            LocalResponse::RouteRegistered
+        ));
+        assert_eq!(
+            RouteTable::load(inner.config.routes_path.as_deref())
+                .get(persona)
+                .unwrap()
+                .route,
+            codex(native)
+        );
+        let replace = |name: &str, route: VendorRoute| LocalRequest::RegisterRoute {
+            persona: name.into(),
+            route,
+            explicit: true,
+            replace: true,
+            hosted_id: None,
+            hydration_generation: None,
+            hosted_session_verified: false,
+            unverified_process: false,
+        };
+        assert!(matches!(
+            response(replace(
+                persona,
+                VendorRoute::Webhook {
+                    socket_path: rig._tmp.path().join("other-vendor.sock")
+                }
+            )),
+            LocalResponse::Error { .. }
+        ));
+        assert!(matches!(
+            response(replace("other-persona", codex(native))),
+            LocalResponse::Error { .. }
+        ));
+        for reason in ["runtime_gone", "crash_loop", "prerequisite_unavailable"] {
+            set_hosted_codex_status(
+                inner.store.as_ref(),
+                persona,
+                generation,
+                Some(native),
+                Some(reason),
+            );
+            assert!(matches!(
+                response(hosted_register.clone()),
+                LocalResponse::Error { .. }
+            ));
+            assert!(
+                !hosted_codex_assistant_binding(inner.store.as_ref(), persona)
+                    .unwrap()
+                    .unwrap()
+                    .allows_route(persona, lock(&inner.routes).get(persona))
+            );
+        }
+        let external = codex("external-thread");
+        set_hosted_codex_status(
+            inner.store.as_ref(),
+            persona,
+            generation,
+            Some(native),
+            Some("clean_exit"),
+        );
+        assert!(matches!(
+            response(replace(persona, external.clone())),
+            LocalResponse::RouteRegistered
+        ));
+        let saved = RouteTable::load(inner.config.routes_path.as_deref());
+        let entry = saved.get(persona).unwrap();
+        assert_eq!(entry.route, external);
+        assert_eq!(entry.registered_hosted_launch(persona), None);
+        assert!(saved.get("other-persona").is_none());
+    }
+
+    #[test]
+    fn hosted_codex_peer_admission_marks_only_new_unattempted_direct_mail() {
+        let rig = rig();
+        let inner = &rig.inner;
+        set_hosted_codex_assistant(
+            inner.store.as_ref(),
+            "resident",
+            "gen-2",
+            Some("replacement"),
+        );
+        let mut args = mail("resident", "new peer mail");
+        args.at = now_at();
+        let (message, receipts) = rig.source.send_wire(args.clone()).unwrap();
+        let publish = PeerFrame::Publish {
+            message: message.clone(),
+            receipts,
+        };
+        inner
+            .process_incoming_peer_frame(rig.sender, publish.clone())
+            .unwrap();
+        assert_eq!(
+            inner.store.list_wire_awaiting_daemon().unwrap()[0].0,
+            message.id
+        );
+        let receipt = inner
+            .store
+            .list_wire_receipts(&message.id)
+            .unwrap()
+            .remove(0);
+        assert_eq!(receipt.status, DeliveryStatus::Pending);
+        assert_eq!(receipt.attempts, 0);
+        inner.store.clear_wire_awaiting_daemon(&message.id).unwrap();
+        inner
+            .process_incoming_peer_frame(rig.sender, publish)
+            .unwrap();
+        assert!(inner.store.list_wire_awaiting_daemon().unwrap().is_empty());
+        let (attempted, receipts) = rig.source.send_wire(args).unwrap();
+        let receipts = receipts
+            .into_iter()
+            .map(|receipt| DeliveryReceipt {
+                attempts: 1,
+                ..receipt
+            })
+            .collect();
+        inner
+            .process_incoming_peer_frame(
+                rig.sender,
+                PeerFrame::Publish {
+                    message: attempted,
+                    receipts,
+                },
+            )
+            .unwrap();
+        assert!(inner.store.list_wire_awaiting_daemon().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hosted_codex_inline_hold_marks_a_previously_accepted_message() {
+        let rig = rig();
+        let inner = &rig.inner;
+        let persona = "resident";
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit_with_meta(
+            persona,
+            VendorRoute::codex("old-thread".to_owned(), None),
+            now_at(),
+            Some(format!("codex:{persona}")),
+            Some("gen-1".into()),
+            true,
+        );
+        set_hosted_codex_assistant(inner.store.as_ref(), persona, "gen-1", Some("old-thread"));
+        assert!(
+            hosted_codex_assistant_binding(inner.store.as_ref(), persona)
+                .unwrap()
+                .unwrap()
+                .allows_route(persona, routes.get(persona))
+        );
+        let (message, _) = inner
+            .store
+            .send_wire(mail(persona, "inline during rotation"))
+            .unwrap();
+        set_hosted_codex_assistant(inner.store.as_ref(), persona, "gen-2", Some("replacement"));
+        crate::dispatcher::dispatch_message_for_workspace_store(
+            inner.store.as_ref(),
+            &mut routes,
+            Some(rig._tmp.path()),
+            &message,
+            now_at(),
+        )
+        .unwrap();
+        assert_eq!(
+            inner.store.list_wire_awaiting_daemon().unwrap()[0].0,
+            message.id
+        );
+        let receipt = inner
+            .store
+            .list_wire_receipts(&message.id)
+            .unwrap()
+            .remove(0);
+        assert_eq!(receipt.status, DeliveryStatus::Pending);
+        assert_eq!(receipt.attempts, 0);
     }
 
     #[test]
@@ -10702,14 +10984,17 @@ mod tests {
         )
         .unwrap();
         let _second = spawn_daemon(Arc::clone(&store), cfg.clone()).unwrap();
-        let wait_for = |condition: &dyn Fn() -> bool| {
+        let wait_for = |stage: &str, condition: &dyn Fn() -> bool| {
             let until = Instant::now() + Duration::from_secs(5);
             while !condition() {
-                assert!(Instant::now() < until, "hosted recovery fixture timed out");
+                assert!(
+                    Instant::now() < until,
+                    "hosted recovery fixture timed out: {stage}"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        wait_for(&|| {
+        wait_for("passive discovery", &|| {
             RouteTable::load(cfg.routes_path.as_deref())
                 .get(recipient)
                 .is_some_and(|entry| entry.route.session_identity() == Some(("codex", replacement)))
@@ -10732,11 +11017,39 @@ mod tests {
         };
         let mismatch = request(register("former-thread")).unwrap_err();
         assert!(mismatch.contains("does not match the current native binding"));
-        assert!(matches!(
-            request(register(replacement)),
-            Ok(LocalResponse::RouteRegistered)
-        ));
-        wait_for(&|| deliveries.exists());
+        // A standalone register can publish while the restarted daemon is
+        // already waiting. The native thread does not change from discovery.
+        let path = cfg.routes_path.as_deref().unwrap();
+        {
+            let _writer = RouteTable::lock_registration_file(path).unwrap();
+            let mut table = RouteTable::load_for_write(Some(path)).unwrap();
+            let before = table.get(recipient).unwrap();
+            assert_eq!(
+                before.route.session_identity(),
+                Some(("codex", replacement))
+            );
+            assert_eq!(before.registered_hosted_launch(recipient), None);
+            table
+                .register_workspace_hosted_route_checked(
+                    crate::identity::RegisterRouteCheckArgs {
+                        persona: recipient.into(),
+                        route: codex(replacement),
+                        explicit: true,
+                        replace: true,
+                        hosted_id: Some(format!("codex:{recipient}")),
+                        hydration_generation: Some(generation.into()),
+                        hosted_session_verified: true,
+                        unverified_process: true,
+                        allow_host_probes: false,
+                        incumbent_dead_override: None,
+                        at: now_at(),
+                    },
+                    |name| hosted_codex_assistant_binding(store.as_ref(), name),
+                )
+                .unwrap();
+            table.save(Some(path)).unwrap();
+        }
+        wait_for("exact disk registration wake", &|| deliveries.exists());
         // Claim before transport, while the vendor is still unable to
         // acknowledge the oldest message. It cannot be replayed after a crash.
         assert_pending(&held);
@@ -10750,10 +11063,11 @@ mod tests {
             vec![held_later.clone()]
         );
         fs::write(release, "ready").unwrap();
-        wait_for(&|| {
-            [&held, &held_later]
-                .iter()
-                .all(|id| store.list_wire_receipts(id).unwrap()[0].status == DeliveryStatus::Acked)
+        wait_for("both replacement deliveries", &|| {
+            [&held, &held_later].iter().all(|id| {
+                let receipts = store.list_wire_receipts(id).unwrap();
+                receipts[0].status == DeliveryStatus::Delivered && receipts[0].attempts == 1
+            })
         });
         assert_eq!(
             fs::read_to_string(deliveries).unwrap(),
@@ -15317,20 +15631,30 @@ mod tests {
         let contention_calls_hook = Arc::clone(&contention_calls);
         *lock(&rig.inner.registration_probe_hook) = Some(Box::new(move |routes| {
             let n = contention_calls_hook.fetch_add(1, Ordering::SeqCst) + 1;
-            routes.upsert_explicit_with_meta(
-                "feira",
-                VendorRoute::Agy {
-                    conversation_id: format!("conv-concurrent-{n}"),
-                    ls_pid: Some(std::process::id()),
-                    ls_address: None,
-                    csrf_token: None,
-                    agentapi_exe: None,
-                },
-                At::from_unix_millis(1000 + n as u64),
-                Some("antigravity:feira".into()),
-                Some(format!("gen-concurrent-{n}")),
-                false,
-            );
+            routes
+                .register_workspace_hosted_route_checked(
+                    crate::identity::RegisterRouteCheckArgs {
+                        persona: "feira".into(),
+                        route: VendorRoute::Agy {
+                            conversation_id: format!("conv-concurrent-{n}"),
+                            ls_pid: Some(std::process::id()),
+                            ls_address: None,
+                            csrf_token: None,
+                            agentapi_exe: None,
+                        },
+                        at: At::from_unix_millis(1000 + n as u64),
+                        explicit: true,
+                        replace: true,
+                        hosted_id: None,
+                        hydration_generation: None,
+                        hosted_session_verified: false,
+                        unverified_process: false,
+                        allow_host_probes: false,
+                        incumbent_dead_override: Some(false),
+                    },
+                    |_| Ok(None),
+                )
+                .unwrap();
         }));
 
         let started = Instant::now();

@@ -1273,6 +1273,14 @@ pub trait MessageStore {
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
 
+    /// Queue an already-stored message for daemon delivery. The caller must know
+    /// that no delivery was attempted and serialize admission with its workers.
+    fn mark_wire_awaiting_daemon(
+        &self,
+        message_id: &MessageId,
+        queued_at: At,
+    ) -> Result<(), StoreError>;
+
     /// Return `(message_id, queued_at)` markers for work awaiting daemon delivery,
     /// ordered by `MessageId`.
     fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError>;

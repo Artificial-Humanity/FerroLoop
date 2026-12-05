@@ -1018,32 +1018,23 @@ fn record_caller_route_with_provenance_meta(
         )? {
             return Ok(());
         }
-        if explicit
-            && matches!(route, VendorRoute::Codex { .. })
-            && (meta.hosted_id.is_some() || meta.hydration_generation.is_some())
-            && let Some(binding) = hosted_codex_assistant_binding(registry, persona)
-                .map_err(|error| error.to_string())?
-            && !(meta.hosted_session_verified
-                && binding.allows_registration(&route, meta.hosted_id, meta.hydration_generation))
-        {
-            return Err(format!(
-                "refused route registration for `{persona}`: hosted Codex launch does not match the current native binding"
-            ));
-        }
         if explicit {
-            if let Err(refusal) = table.register_route_checked(RegisterRouteCheckArgs {
-                persona: persona.to_string(),
-                route,
-                explicit: true,
-                replace: meta.replace,
-                hosted_id: meta.hosted_id.map(str::to_string),
-                hydration_generation: meta.hydration_generation.map(str::to_string),
-                hosted_session_verified: meta.hosted_session_verified,
-                unverified_process: meta.unverified_process,
-                allow_host_probes: cli_host_probes_allowed(),
-                incumbent_dead_override,
-                at: now_at(),
-            }) {
+            if let Err(refusal) = table.register_workspace_hosted_route_checked(
+                RegisterRouteCheckArgs {
+                    persona: persona.to_string(),
+                    route,
+                    explicit: true,
+                    replace: meta.replace,
+                    hosted_id: meta.hosted_id.map(str::to_string),
+                    hydration_generation: meta.hydration_generation.map(str::to_string),
+                    hosted_session_verified: meta.hosted_session_verified,
+                    unverified_process: meta.unverified_process,
+                    allow_host_probes: cli_host_probes_allowed(),
+                    incumbent_dead_override,
+                    at: now_at(),
+                },
+                |name| hosted_codex_assistant_binding(registry, name),
+            ) {
                 let _ = table.save(Some(&rpath));
                 return Err(refusal.message);
             }
@@ -1449,7 +1440,14 @@ pub fn execute_send_with_options(
             .map_err(|e| e.to_string());
     }
     let (msg, receipts) = store.send_wire(args).map_err(|e| e.to_string())?;
-    let _ = dispatch_message_for_workspace_store(&store, &mut routes, None, &msg, now_at());
+    dispatch_message_for_workspace_store(&store, &mut routes, None, &msg, now_at()).map_err(
+        |error| {
+            format!(
+                "message {} was stored but could not be queued: {error}",
+                msg.id
+            )
+        },
+    )?;
     let latest_receipts = store.list_wire_receipts(&msg.id).unwrap_or(receipts);
     Ok((msg, latest_receipts))
 }

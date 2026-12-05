@@ -1483,6 +1483,7 @@ delegate! {
         fn import_wire_batch(&self, messages: &[WireMessage], receipts: &[DeliveryReceipt]) -> Result<WireImportReport, StoreError>;
         fn prune_wire(&self, before: At) -> Result<usize, StoreError>;
         fn send_wire_awaiting_daemon(&self, args: SendWireArgs) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+        fn mark_wire_awaiting_daemon(&self, message_id: &MessageId, queued_at: At) -> Result<(), StoreError>;
         fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError>;
         fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError>;
     }

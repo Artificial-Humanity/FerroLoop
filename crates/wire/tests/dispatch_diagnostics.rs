@@ -303,6 +303,14 @@ impl MessageStore for FaultStore {
         lock(&self.calls).push("send");
         self.inner.send_wire_awaiting_daemon(args)
     }
+    fn mark_wire_awaiting_daemon(
+        &self,
+        _message_id: &MessageId,
+        _queued_at: At,
+    ) -> Result<(), StoreError> {
+        unreachable!("diagnostic receipt test never queues a message")
+    }
+
     fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
         self.inner.list_wire_awaiting_daemon()
     }

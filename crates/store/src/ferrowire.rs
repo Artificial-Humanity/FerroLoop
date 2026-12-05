@@ -679,6 +679,24 @@ impl MessageStore for RedbStore {
         self.send_wire_inner(args, true, true)
     }
 
+    fn mark_wire_awaiting_daemon(
+        &self,
+        message_id: &MessageId,
+        queued_at: At,
+    ) -> Result<(), StoreError> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        {
+            let mut markers = tx.open_table(WIRE_AWAITING_DAEMON).map_err(backend)?;
+            if markers.get(message_id.as_str()).map_err(backend)?.is_none() {
+                let at = serde_json::to_string(&queued_at).map_err(backend)?;
+                markers
+                    .insert(message_id.as_str(), at.as_str())
+                    .map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)
+    }
+
     fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
         let tx = self.db.begin_read().map_err(backend)?;
         let table = match tx.open_table(WIRE_AWAITING_DAEMON) {

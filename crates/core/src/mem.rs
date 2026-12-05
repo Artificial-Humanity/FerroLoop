@@ -2192,6 +2192,18 @@ impl MessageStore for MemStore {
         self.send_wire_inner(args, true, true)
     }
 
+    fn mark_wire_awaiting_daemon(
+        &self,
+        message_id: &MessageId,
+        queued_at: At,
+    ) -> Result<(), StoreError> {
+        let mut s = self.inner.borrow_mut();
+        s.wire_awaiting_daemon
+            .entry(message_id.clone())
+            .or_insert(queued_at);
+        Ok(())
+    }
+
     fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
         let s = self.inner.borrow();
         Ok(s.wire_awaiting_daemon

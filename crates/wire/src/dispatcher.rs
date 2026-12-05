@@ -7325,15 +7325,16 @@ pub fn dispatch_message_for_workspace_store<S: MessageStore + StateStore>(
     home_override: Option<&Path>,
     msg: &WireMessage,
     now: At,
-) -> Vec<DeliveryReceipt> {
-    dispatch_message_selected_with_status(
+) -> Result<(), StoreError> {
+    let mut report = DispatchReport::default();
+    let (_, attempted) = dispatch_message_selected_with_status(
         store,
         routes,
         home_override,
         msg,
-        now,
+        now.clone(),
         None,
-        &mut DispatchReport::default(),
+        &mut report,
         None,
         None,
         Some(&|recipient, entry| {
@@ -7342,8 +7343,11 @@ pub fn dispatch_message_for_workspace_store<S: MessageStore + StateStore>(
             })
         }),
         dispatch_to_route_for_recipient_with_push_error,
-    )
-    .0
+    );
+    if report.waiting_for_hosted_registration && attempted == Some(false) {
+        store.mark_wire_awaiting_daemon(&msg.id, now)?;
+    }
+    Ok(())
 }
 
 /// Dispatch only one recipient; the daemon schedules each recipient independently.
@@ -8578,6 +8582,14 @@ mod tests {
             self.calls.borrow_mut().push("send_awaiting_daemon");
             self.inner.send_wire_awaiting_daemon(args)
         }
+        fn mark_wire_awaiting_daemon(
+            &self,
+            _message_id: &MessageId,
+            _queued_at: At,
+        ) -> Result<(), StoreError> {
+            unreachable!("dispatcher receipt test never queues a message")
+        }
+
         fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
             self.inner.list_wire_awaiting_daemon()
         }
