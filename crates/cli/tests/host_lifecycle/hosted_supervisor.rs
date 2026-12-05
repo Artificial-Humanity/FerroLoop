@@ -61,11 +61,20 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     .unwrap();
     let socket = config.join(fl_vendor_adapters::codex::CODEX_CONTROL_SOCKET_REL);
     let unrelated_host = Fixture::new();
-    let admitted_socket = f.endpoint.socket_path().to_path_buf();
-    let replacement_socket = unrelated_host.endpoint.socket_path().to_path_buf();
+    let admitted_endpoint = f.endpoint.clone();
+    let replacement_endpoint = unrelated_host.endpoint.clone();
     let app_server = mock_codex_app_server(&socket, &THREADS, move |thread| {
         if thread == THREADS[3] {
-            std::fs::rename(&replacement_socket, &admitted_socket).unwrap();
+            std::fs::rename(
+                replacement_endpoint.token_path(),
+                admitted_endpoint.token_path(),
+            )
+            .unwrap();
+            std::fs::rename(
+                replacement_endpoint.socket_path(),
+                admitted_endpoint.socket_path(),
+            )
+            .unwrap();
         }
     });
     let command = || {
