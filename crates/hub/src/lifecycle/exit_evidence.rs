@@ -389,14 +389,46 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
     admission: NativeSpawnAdmission,
 ) -> Result<bool, LifecycleError> {
     let (session, window) = runtime_names(&record.vendor, &record.persona);
-    let launched = env.runtime.spawn_with_admission(
-        &session,
-        &window,
-        record.cwd.as_deref(),
-        launch,
-        &record.session_id,
-        admission,
-    );
+    let launched = if record.supervisor_transfer {
+        if admission != NativeSpawnAdmission::NativeVacant {
+            return Ok(false);
+        }
+        let transfer = state
+            .transfer
+            .as_mut()
+            .filter(|t| t.matches(record))
+            .ok_or_else(|| {
+                LifecycleError::Conflict("missing supervisor allocation at spawn".into())
+            })?;
+        let host = transfer
+            .admitted_host()
+            .ok_or_else(supervisor_host_unavailable)?;
+        match env.runtime.spawn_on_supervisor_host(
+            host,
+            &session,
+            &window,
+            record.cwd.as_deref(),
+            launch,
+            &record.session_id,
+        ) {
+            Some(launch) => launch,
+            None => {
+                // The connection did not identify the admitted Host. No stream was created.
+                transfer.spawn_not_sent();
+                save_hosted_respawn_state(store, &record.session_id, state, by)?;
+                return Ok(false);
+            }
+        }
+    } else {
+        env.runtime.spawn_with_admission(
+            &session,
+            &window,
+            record.cwd.as_deref(),
+            launch,
+            &record.session_id,
+            admission,
+        )
+    };
     let (spawned, stream, leader_pid) = launched;
     if spawned {
         let leader = leader_pid.and_then(launch_versions::ProcessIdentity::capture);

@@ -619,6 +619,22 @@ pub trait SessionRuntime: std::fmt::Debug {
         Ok(NativeSpawnAdmission::RuntimeDefault)
     }
 
+    /// Admit native supervisor provisioning only for an identified, writable, vacant Host.
+    fn preflight_supervisor_spawn(
+        &self,
+        target: &str,
+    ) -> Result<Option<fl_host_proto::HostInstance>, LifecycleError> {
+        match self.preflight_implicit_spawn(target)? {
+            NativeSpawnAdmission::RuntimeDefault => Ok(None),
+            NativeSpawnAdmission::NativeVacant if self.supports_writable_owner() => self
+                .native_host_instance()
+                .map(Some)
+                .ok_or_else(supervisor_host_unavailable),
+            NativeSpawnAdmission::NativeOccupied => Err(supervisor_slot_occupied()),
+            _ => Err(supervisor_host_unavailable()),
+        }
+    }
+
     /// Check stop authority before lifecycle cleanup. `recorded` means the durable record
     /// proves this lifecycle started the exact unit; adoption requires live ownership proof.
     fn preflight_stop(
@@ -691,6 +707,19 @@ pub trait SessionRuntime: std::fmt::Debug {
                 (false, None, None)
             }
         }
+    }
+
+    /// Use the admitted Host on the spawn connection. None proves no spawn was sent.
+    fn spawn_on_supervisor_host(
+        &self,
+        _host: &fl_host_proto::HostInstance,
+        _session: &str,
+        _window: &str,
+        _cwd: Option<&str>,
+        _launch: Option<&LaunchSpec>,
+        _hosted_id: &str,
+    ) -> Option<(bool, Option<fl_host_proto::StreamId>, Option<u32>)> {
+        None
     }
 
     fn rollback_host_spawn(&self, _stream: &fl_host_proto::StreamId, unit: &str, hosted_id: &str) {
@@ -1353,6 +1382,23 @@ fn codex_supervisor(vendor: &str, role: &str) -> bool {
         && agent_role_from_label(role).has_review_authority()
 }
 
+fn supervisor_host_unavailable() -> LifecycleError {
+    LifecycleError::PrerequisiteUnavailable {
+        code: "supervisor_launch_unavailable".into(),
+        detail: "cannot identify a writable native Host for supervisor allocation".into(),
+    }
+}
+
+fn supervisor_slot_occupied() -> LifecycleError {
+    LifecycleError::Conflict("native supervisor slot is already occupied".into())
+}
+
+struct AllocatedSupervisorThread {
+    id: String,
+    host: fl_host_proto::HostInstance,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn provision_supervisor_thread(
     env: &LifecycleEnv<'_>,
     config: Option<&CheckedVendorConfig>,
@@ -1361,28 +1407,11 @@ fn provision_supervisor_thread(
     persona: &str,
     settings: (Option<&str>, Option<&str>),
     options: &VendorLaunchOptions,
-) -> Result<(NativeSpawnAdmission, Option<String>), LifecycleError> {
-    let admission = env.runtime.preflight_implicit_spawn(target)?;
-    // Custom runtimes and the legacy launch tier cannot produce a native supervisor binding.
-    match admission {
-        NativeSpawnAdmission::RuntimeDefault => return Ok((admission, None)),
-        NativeSpawnAdmission::NativeOccupied => {
-            return Err(LifecycleError::Conflict(
-                "native supervisor slot is already occupied".into(),
-            ));
-        }
-        NativeSpawnAdmission::LegacyTmux => {
-            return Err(LifecycleError::Conflict(
-                "supervisor thread transfer requires a native FerroHost slot".into(),
-            ));
-        }
-        NativeSpawnAdmission::NativeVacant => {}
-    }
-    if !env.runtime.supports_writable_owner() {
-        return Err(LifecycleError::Conflict(
-            "native Host cannot verify a writable supervisor stream".into(),
-        ));
-    }
+    previous: Option<&SupervisorTransfer>,
+) -> Result<Option<AllocatedSupervisorThread>, LifecycleError> {
+    let Some(host) = env.runtime.preflight_supervisor_spawn(target)? else {
+        return Ok(None);
+    };
     if !options.remote_control {
         return Err(LifecycleError::Invalid(
             "hosted Codex supervisors require the managed remote app server".into(),
@@ -1405,6 +1434,9 @@ fn provision_supervisor_thread(
     let adapter = env
         .host_vendor_adapter(fl_core::permissions::Vendor::Codex.as_str())
         .ok_or_else(unavailable)?;
+    if let Some(previous) = previous {
+        previous.release_unbound_thread(env, &format!("codex:{persona}"))?;
+    }
     let thread = adapter
         .provision_hosted_thread(endpoint, cwd, persona, settings.0, settings.1)
         .map_err(|err| LifecycleError::PrerequisiteUnavailable {
@@ -1414,7 +1446,7 @@ fn provision_supervisor_thread(
     if daemon.current_endpoint().is_none() || uuid::Uuid::parse_str(&thread).is_err() {
         return Err(unavailable());
     }
-    Ok((admission, Some(thread)))
+    Ok(Some(AllocatedSupervisorThread { id: thread, host }))
 }
 
 fn bounded_prerequisite_detail(detail: &str) -> String {
@@ -2393,14 +2425,16 @@ fn connect_host_client() -> Option<fl_host_proto::BlockingHostClient> {
     fl_host_proto::BlockingHostClient::connect(&endpoint).ok()
 }
 
-fn native_host_instance(
+fn native_host_capabilities(
     client: &mut fl_host_proto::BlockingHostClient,
-) -> Option<fl_host_proto::HostInstance> {
+) -> Option<(fl_host_proto::HostInstance, u64)> {
     match client
         .extension_request(fl_host_proto::ExtensionRequest::Capabilities)
         .ok()?
     {
-        fl_host_proto::ExtensionResponse::Capabilities { host, .. } => Some(host),
+        fl_host_proto::ExtensionResponse::Capabilities { host, features, .. } => {
+            Some((host, features))
+        }
         _ => None,
     }
 }
@@ -2539,6 +2573,70 @@ fn kill_host_unit(unit: &str, hosted_id: &str, owner_mode: bool) -> bool {
     all_ok
 }
 
+fn spawn_host_session(
+    client: &mut fl_host_proto::BlockingHostClient,
+    session: &str,
+    window: &str,
+    cwd: Option<&str>,
+    launch: Option<&LaunchSpec>,
+    hosted_id: &str,
+) -> (bool, Option<fl_host_proto::StreamId>, Option<u32>) {
+    let session = session.trim();
+    let window = window.trim();
+    if session.is_empty()
+        || (session == MUSE_SESSION && (window.is_empty() || hosted_id.trim().is_empty()))
+    {
+        return (false, None, None);
+    }
+    // Ownership must be verifiable before a child is created: an older host cannot
+    // satisfy the survival check or safely clean up the newly launched runtime.
+    if hosted_id.is_empty()
+        || hosted_id.len() > fl_host_proto::MAX_HOSTED_OWNER_BYTES
+        || !client.supports_session_owner().unwrap_or(false)
+    {
+        return (false, None, None);
+    }
+    let Ok(sessions) = client.list_sessions() else {
+        return (false, None, None);
+    };
+    let raw_id = if window.is_empty() {
+        session.to_string()
+    } else {
+        format!("{session}.{window}")
+    };
+    let Ok(session_id) = fl_host_proto::SessionId::new(&raw_id) else {
+        return (false, None, None);
+    };
+    if !host_spawn_slot_is_free(&sessions, &session_id) {
+        return (false, None, None);
+    }
+    let argv = match launch {
+        Some(spec) if !spec.argv.is_empty() => spec.argv.clone(),
+        _ => vec!["/bin/sh".to_string()],
+    };
+    let cwd_path = cwd
+        .filter(|d| Path::new(d).is_dir())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+    let (env, env_allow) = build_host_spawn_env(launch, hosted_id);
+    let use_pty_mode = cfg!(unix)
+        && std::env::var_os("FL_HOST_DISABLE_PTY_MODE")
+            .is_none_or(|v| v != "1" && !v.eq_ignore_ascii_case("true"));
+    let spec = fl_host_proto::SpawnSpec {
+        session: session_id,
+        kind: fl_host_proto::SpawnKind::Pipe,
+        argv,
+        cwd: cwd_path,
+        env,
+        env_allow,
+    };
+    if let Ok((id, child)) = client.spawn_terminal_session(spec, use_pty_mode) {
+        (true, Some(id), running_leader_pid(child))
+    } else {
+        (false, None, None)
+    }
+}
+
 impl SessionRuntime for HostRuntime {
     fn preflight_spawn(&self, hosted_id: &str) -> Result<(), LifecycleError> {
         if use_legacy_tmux_fallback() {
@@ -2584,6 +2682,29 @@ impl SessionRuntime for HostRuntime {
         } else {
             NativeSpawnAdmission::NativeOccupied
         })
+    }
+
+    fn preflight_supervisor_spawn(
+        &self,
+        target: &str,
+    ) -> Result<Option<fl_host_proto::HostInstance>, LifecycleError> {
+        let id = fl_wire::vendor_adapter::unit_to_host_session_id(target)
+            .ok_or_else(|| LifecycleError::Invalid(format!("invalid host session `{target}`")))?;
+        let mut client = connect_host_client().ok_or_else(supervisor_host_unavailable)?;
+        let (host, features) =
+            native_host_capabilities(&mut client).ok_or_else(supervisor_host_unavailable)?;
+        let required =
+            fl_host_proto::SESSION_OWNER_FEATURE | fl_host_proto::WRITABLE_SESSION_OWNER_FEATURE;
+        if features & required != required {
+            return Err(supervisor_host_unavailable());
+        }
+        let sessions = client
+            .list_sessions()
+            .map_err(|_| supervisor_host_unavailable())?;
+        if !host_spawn_slot_is_free(&sessions, &id) {
+            return Err(supervisor_slot_occupied());
+        }
+        Ok(Some(host))
     }
 
     fn preflight_stop(
@@ -2700,63 +2821,34 @@ impl SessionRuntime for HostRuntime {
         if admission == NativeSpawnAdmission::LegacyTmux {
             return (false, None, None);
         }
-        let session = session.trim();
-        let window = window.trim();
-        if session.is_empty()
-            || (session == MUSE_SESSION && (window.is_empty() || hosted_id.trim().is_empty()))
-        {
-            return (false, None, None);
-        }
         let Some(mut client) = connect_host_client() else {
             return (false, None, None);
         };
-        // Ownership must be verifiable before a child is created: an older host cannot
-        // satisfy the survival check or safely clean up the newly launched runtime.
-        if hosted_id.is_empty()
-            || hosted_id.len() > fl_host_proto::MAX_HOSTED_OWNER_BYTES
-            || !client.supports_session_owner().unwrap_or(false)
-        {
-            return (false, None, None);
+        spawn_host_session(&mut client, session, window, cwd, launch, hosted_id)
+    }
+
+    fn spawn_on_supervisor_host(
+        &self,
+        host: &fl_host_proto::HostInstance,
+        session: &str,
+        window: &str,
+        cwd: Option<&str>,
+        launch: Option<&LaunchSpec>,
+        hosted_id: &str,
+    ) -> Option<(bool, Option<fl_host_proto::StreamId>, Option<u32>)> {
+        let mut client = connect_host_client()?;
+        let (current, _) = native_host_capabilities(&mut client)?;
+        if &current != host {
+            return None;
         }
-        let Ok(sessions) = client.list_sessions() else {
-            return (false, None, None);
-        };
-        let raw_id = if window.is_empty() {
-            session.to_string()
-        } else {
-            format!("{session}.{window}")
-        };
-        let Ok(session_id) = fl_host_proto::SessionId::new(&raw_id) else {
-            return (false, None, None);
-        };
-        if !host_spawn_slot_is_free(&sessions, &session_id) {
-            return (false, None, None);
-        }
-        let argv = match launch {
-            Some(spec) if !spec.argv.is_empty() => spec.argv.clone(),
-            _ => vec!["/bin/sh".to_string()],
-        };
-        let cwd_path = cwd
-            .filter(|d| Path::new(d).is_dir())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-        let (env, env_allow) = build_host_spawn_env(launch, hosted_id);
-        let use_pty_mode = cfg!(unix)
-            && std::env::var_os("FL_HOST_DISABLE_PTY_MODE")
-                .is_none_or(|v| v != "1" && !v.eq_ignore_ascii_case("true"));
-        let spec = fl_host_proto::SpawnSpec {
-            session: session_id,
-            kind: fl_host_proto::SpawnKind::Pipe,
-            argv,
-            cwd: cwd_path,
-            env,
-            env_allow,
-        };
-        if let Ok((id, child)) = client.spawn_terminal_session(spec, use_pty_mode) {
-            (true, Some(id), running_leader_pid(child))
-        } else {
-            (false, None, None)
-        }
+        Some(spawn_host_session(
+            &mut client,
+            session,
+            window,
+            cwd,
+            launch,
+            hosted_id,
+        ))
     }
 
     fn rollback_host_spawn(&self, stream: &fl_host_proto::StreamId, _unit: &str, hosted_id: &str) {
@@ -2771,7 +2863,7 @@ impl SessionRuntime for HostRuntime {
     }
 
     fn native_host_instance(&self) -> Option<fl_host_proto::HostInstance> {
-        native_host_instance(&mut connect_host_client()?)
+        native_host_capabilities(&mut connect_host_client()?).map(|(host, _)| host)
     }
 
     fn stop_transfer_stream(
@@ -2794,7 +2886,11 @@ impl SessionRuntime for HostRuntime {
             .map(|stream| &stream.host)
             .or(instance)
             .ok_or_else(pending)?;
-        if native_host_instance(&mut client).as_ref() != Some(expected_host) {
+        if native_host_capabilities(&mut client)
+            .map(|(host, _)| host)
+            .as_ref()
+            != Some(expected_host)
+        {
             return Err(pending());
         }
         let sessions = client.list_sessions().map_err(|_| pending())?;
@@ -7942,6 +8038,7 @@ where
     }
     let mut is_claude_resume = false;
     let mut admission = NativeSpawnAdmission::RuntimeDefault;
+    let mut allocated_supervisor = None;
     let (mut vendor_session_id, mut launch) = match resume_decision.take() {
         Some(ClaudeResumeDecision::ResumeExisting {
             vendor_session_id: sid,
@@ -7993,14 +8090,14 @@ where
                 } else {
                     launch_options_for(env, &v.vendor, &v.permission)?
                 };
-                let mut fresh_thread = None;
+
                 if will_spawn
                     && codex_supervisor(&v.vendor, &v.role)
                     && origin != SpinUpOrigin::Remodel
                 {
                     check_registration(store, &v, OwnAgent::AsIs, policy)?;
                     let target = tmux_target.as_deref().expect("hosted vendor has a target");
-                    (admission, fresh_thread) = provision_supervisor_thread(
+                    allocated_supervisor = provision_supervisor_thread(
                         env,
                         config_home.as_ref(),
                         target,
@@ -8008,8 +8105,14 @@ where
                         &v.persona,
                         (v.model.as_deref(), v.thinking_level.as_deref()),
                         &options,
+                        previous.as_ref().and_then(|r| {
+                            respawn_state
+                                .transfer
+                                .as_ref()
+                                .filter(|t| !is_decommissioned(r) && t.matches(r))
+                        }),
                     )?;
-                    if fresh_thread.is_none()
+                    if allocated_supervisor.is_none()
                         && incumbent
                             .as_ref()
                             .is_some_and(|a| a.status == AgentStatus::Active)
@@ -8018,7 +8121,10 @@ where
                             "supervisor transfer requires verified native provisioning".into(),
                         ));
                     }
-                    sid = fresh_thread.clone();
+                    if let Some(thread) = &allocated_supervisor {
+                        sid = Some(thread.id.clone());
+                        admission = NativeSpawnAdmission::NativeVacant;
+                    }
                 } else if !will_spawn && codex_supervisor(&v.vendor, &v.role) {
                     sid = previous.as_ref().and_then(|r| r.vendor_session_id.clone());
                     admission = NativeSpawnAdmission::NativeOccupied;
@@ -8034,10 +8140,13 @@ where
                     v.cwd.as_deref(),
                     sid.as_deref(),
                     Some(&hydration_generation),
-                    fresh_thread.as_deref(),
+                    allocated_supervisor
+                        .as_ref()
+                        .map(|thread| thread.id.as_str()),
                 )?;
                 if let Some(mut prepared) = prepared {
-                    if origin != SpinUpOrigin::Remodel
+                    if admission == NativeSpawnAdmission::RuntimeDefault
+                        && origin != SpinUpOrigin::Remodel
                         && let Some(adapter) = prepared.implicit_binary
                         && let Some(target) = tmux_target.as_deref()
                     {
@@ -8087,16 +8196,13 @@ where
     };
 
     let now = now_ms();
-    let scoped_transfer =
-        native_supervisor && (admission == NativeSpawnAdmission::NativeVacant || !will_spawn);
-    if scoped_transfer && will_spawn {
+    let scoped_transfer = native_supervisor && (allocated_supervisor.is_some() || !will_spawn);
+    if let Some(thread) = allocated_supervisor {
         respawn_state.transfer = Some(SupervisorTransfer::capture(
             env,
             &v.persona,
             &hydration_generation,
-            vendor_session_id.as_deref().ok_or_else(|| {
-                LifecycleError::Conflict("native supervisor thread missing".into())
-            })?,
+            thread,
             config_home.as_ref(),
             incumbent.as_ref(),
             assigned.id,
@@ -8487,6 +8593,14 @@ where
     }
     if scoped_transfer && will_spawn && !spawned {
         record.status = STATUS_STOPPED.into();
+        if !raw_spawned {
+            let detail = "native supervisor launch did not acquire its reserved Host slot";
+            save_unavailable_prerequisite(store, &mut record, &mut respawn_state, by, now, detail)?;
+            return Err(LifecycleError::PrerequisiteUnavailable {
+                code: "supervisor_launch_unavailable".into(),
+                detail: detail.into(),
+            });
+        }
         record.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
         persist_hosted_session(store, &record, by)?;
         return Err(LifecycleError::Conflict(
@@ -26410,6 +26524,66 @@ mod tests {
         assert_eq!(state.next_allowed_at_ms, Some(61_000));
         assert!(!respawn_due(&state, 60_999));
         assert!(respawn_due(&state, 61_000));
+    }
+
+    #[test]
+    fn unidentified_supervisor_host_refuses_before_provisioning_or_registration() {
+        #[derive(Debug)]
+        struct UnidentifiedHost;
+        impl SessionRuntime for UnidentifiedHost {
+            fn preflight_implicit_spawn(
+                &self,
+                _: &str,
+            ) -> Result<NativeSpawnAdmission, LifecycleError> {
+                Ok(NativeSpawnAdmission::NativeVacant)
+            }
+            fn supports_writable_owner(&self) -> bool {
+                true
+            }
+            fn spawn(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&LaunchSpec>,
+                _: &str,
+            ) -> bool {
+                panic!("unidentified Host received a spawn")
+            }
+            fn exists(&self, _: &str) -> bool {
+                false
+            }
+            fn owns(&self, _: &str, _: &str) -> bool {
+                false
+            }
+            fn kill(&self, _: &str, _: &str) -> bool {
+                panic!("unexpected kill")
+            }
+        }
+
+        let home = TempDir::new().unwrap();
+        let _trusted = trusted_codex_home(home.path(), home.path());
+        let store = MemStore::default();
+        let env = LifecycleEnv {
+            runtime: &UnidentifiedHost,
+            spawn_runtime: true,
+            ..env(&home)
+        };
+        let mut request = req("ada", "lead", "codex");
+        request.cwd = Some(home.path().display().to_string());
+        TEST_LAUNCH_PREREQUISITE.with(|slot| *slot.borrow_mut() = Some(Ok(())));
+        // No daemon evidence is available to provision a thread. Identity must fail first.
+        let result = spin_up(&store, &env, &request, "owner", Caller::Owner);
+        assert!(
+            matches!(result, Err(LifecycleError::PrerequisiteUnavailable { ref code, .. }) if code == "supervisor_launch_unavailable"),
+            "{result:?}"
+        );
+        assert!(store.agent_by_name("ada").unwrap().is_none());
+        assert!(
+            get_hosted_session_by_id(&store, "codex:ada")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

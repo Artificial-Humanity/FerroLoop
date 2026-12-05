@@ -24,10 +24,11 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     use fl_hub::lifecycle::HydrationStatus;
     use std::path::Path;
 
-    const THREADS: [&str; 3] = [
+    const THREADS: [&str; 4] = [
         "01955f90-04c5-7a13-8bc2-a117218804a1",
         "01955f90-04c5-7a13-8bc2-a117218804a2",
         "01955f90-04c5-7a13-8bc2-a117218804a3",
+        "01955f90-04c5-7a13-8bc2-a117218804a4",
     ];
     let host = std::env::var_os("FL_FIXTURE_BASELINE_HOST").map(std::path::PathBuf::from);
     let f = Fixture::with_host(
@@ -59,7 +60,14 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     )
     .unwrap();
     let socket = config.join(fl_vendor_adapters::codex::CODEX_CONTROL_SOCKET_REL);
-    let app_server = mock_codex_app_server(&socket, &THREADS);
+    let unrelated_host = Fixture::new();
+    let admitted_socket = f.endpoint.socket_path().to_path_buf();
+    let replacement_socket = unrelated_host.endpoint.socket_path().to_path_buf();
+    let app_server = mock_codex_app_server(&socket, &THREADS, move |thread| {
+        if thread == THREADS[3] {
+            std::fs::rename(&replacement_socket, &admitted_socket).unwrap();
+        }
+    });
     let command = || {
         let mut cmd = f.command();
         cmd.env("FL_WIRE_CODEX_BIN", &bin)
@@ -481,7 +489,6 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         );
     }
     assert!(f.running("Ada.codex"));
-    let unrelated_host = Fixture::new();
     let mut wrong_host = command();
     wrong_host.env("FL_HOST_SOCK", unrelated_host.endpoint.socket_path());
     f.owner_lifecycle(
@@ -552,7 +559,7 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         "teardown must leave the replacement epoch running"
     );
     stop_current();
-    let retry = f.owner_spin_up_with_status(command(), request, 200, Some("ada"));
+    let retry = f.owner_spin_up_with_status(command(), request.clone(), 200, Some("ada"));
     let generation = retry["hydration_generation"].as_str().unwrap();
     assert_ne!(generation, previous_generation);
     let receipt = run(command()
@@ -590,11 +597,56 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         fl_wire::identity::RouteTable::load(Some(&routes)).get("ada"),
         initial.get("ada")
     );
+    // Switch between two private Hosts after the thread is allocated and before spawn.
+    let refused = f.owner_spin_up_with_status(command(), request, 409, Some("ada"));
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("reserved Host slot"),
+        "{refused}"
+    );
+    assert!(
+        f.rpc().list_sessions().unwrap().is_empty(),
+        "replacement Host received a spawn"
+    );
+    {
+        use fl_core::AgentRegistry;
+        let db = fl_store::open_store(&root.join("fl.fls")).unwrap();
+        let record = fl_hub::lifecycle::find_hosted_session(&db, &["codex:ada"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.vendor_session_id.as_deref(), Some(THREADS[3]));
+        assert!(!record.runtime_spawned);
+        assert_eq!(
+            record.stop_reason.as_deref(),
+            Some(fl_hub::lifecycle::STOP_REASON_PREREQUISITE_UNAVAILABLE)
+        );
+        let state = fl_hub::lifecycle::load_hosted_respawn_state(&db, "codex:ada").unwrap();
+        assert!(state.respawn_timestamps_ms.is_empty() && state.next_allowed_at_ms.is_some());
+        assert_eq!(
+            db.agent_by_name("ada").unwrap().unwrap().status,
+            fl_core::agent::AgentStatus::Active
+        );
+    }
+    let result = f.owner_lifecycle(
+        command(),
+        "/api/v1/sessions/codex%3Aada/decommission",
+        serde_json::json!({"mode":"teardown"}),
+        200,
+        Some("ada"),
+    );
+    assert_eq!(result["unregistered"], false);
+    assert_eq!(
+        fl_wire::identity::RouteTable::load(Some(&routes)).get("ada"),
+        initial.get("ada")
+    );
     assert_eq!(
         app_server.finish(),
         [
             serde_json::json!({"threadId":THREADS[1]}),
-            serde_json::json!({"threadId":THREADS[2]})
+            serde_json::json!({"threadId":THREADS[2]}),
+            serde_json::json!({"threadId":THREADS[3]})
         ]
     );
 }
@@ -632,6 +684,7 @@ impl MockCodexAppServer {
 fn mock_codex_app_server(
     socket: &std::path::Path,
     threads: &'static [&'static str],
+    on_provision: impl Fn(&str) + Send + 'static,
 ) -> MockCodexAppServer {
     use base64::Engine;
     use std::collections::BTreeMap;
@@ -741,6 +794,7 @@ fn mock_codex_app_server(
                         assert!(started);
                         assert_eq!(request["params"]["threadId"], *pending.peek().unwrap());
                         assert_eq!(request["params"]["name"], "ada");
+                        on_provision(pending.peek().unwrap());
                         serde_json::json!({})
                     }
                     "thread/read" => {

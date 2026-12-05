@@ -34,7 +34,7 @@ impl SupervisorTransfer {
         env: &LifecycleEnv<'_>,
         persona: &str,
         generation: &str,
-        thread: &str,
+        thread: AllocatedSupervisorThread,
         config: Option<&CheckedVendorConfig>,
         incumbent: Option<&AgentRecord>,
         assignment: fl_core::AgentId,
@@ -66,7 +66,7 @@ impl SupervisorTransfer {
         }
         Ok(Self {
             generation: generation.into(),
-            thread: thread.into(),
+            thread: thread.id,
             daemon,
             incumbent: match previous {
                 Some(old) => old.incumbent.clone(),
@@ -77,11 +77,7 @@ impl SupervisorTransfer {
             prior_routes,
             assignment,
             stream: None,
-            host_instance: Some(env.runtime.native_host_instance().ok_or_else(|| {
-                LifecycleError::Conflict(
-                    "cannot identify native Host for supervisor allocation".into(),
-                )
-            })?),
+            host_instance: Some(thread.host),
             cleanup: CleanupProgress::Pending,
         })
     }
@@ -89,6 +85,51 @@ impl SupervisorTransfer {
     pub(super) fn matches(&self, record: &HostedSessionRecord) -> bool {
         record.hydration_generation.as_deref() == Some(self.generation.as_str())
             && record.vendor_session_id.as_deref() == Some(self.thread.as_str())
+    }
+
+    pub(super) fn admitted_host(&self) -> Option<&fl_host_proto::HostInstance> {
+        self.host_instance.as_ref()
+    }
+
+    pub(super) fn spawn_not_sent(&mut self) {
+        self.cleanup = CleanupProgress::RuntimeStopped;
+    }
+
+    /// An interrupted or refused spawn still owns its provisioned thread. Finish that
+    /// allocation before another launch can replace the only durable reference to it.
+    pub(super) fn release_unbound_thread(
+        &self,
+        env: &LifecycleEnv<'_>,
+        hosted_id: &str,
+    ) -> Result<(), LifecycleError> {
+        if self.stream.is_none() && self.cleanup != CleanupProgress::ThreadArchived {
+            if self.cleanup == CleanupProgress::Pending {
+                env.runtime
+                    .stop_transfer_stream(self.host_instance.as_ref(), None, hosted_id)?;
+            }
+            self.archive_thread(env)?;
+        }
+        Ok(())
+    }
+
+    fn archive_thread(&self, env: &LifecycleEnv<'_>) -> Result<(), LifecycleError> {
+        let endpoint = self.daemon.current_endpoint().ok_or_else(|| LifecycleError::Conflict(
+                "cannot archive the allocated supervisor thread: its daemon instance is unavailable".into(),
+            ))?;
+        let adapter =
+            env.host_vendor_adapter(fl_core::permissions::Vendor::Codex.as_str())
+                .ok_or_else(|| {
+                    LifecycleError::Conflict(
+                "cannot archive the allocated supervisor thread: native adapter unavailable".into(),
+            )
+                })?;
+        if let fl_core::vendor_adapter::TeardownOutcome::Unsupported { reason } = adapter
+            .archive_provisioned_thread(endpoint, &self.thread)
+            .map_err(|err| LifecycleError::Conflict(err.to_string()))?
+        {
+            return Err(LifecycleError::Conflict(reason));
+        }
+        Ok(())
     }
 
     fn owns_route(&self, record: &HostedSessionRecord, entry: &RouteEntry) -> bool {
@@ -110,7 +151,7 @@ pub(super) fn prepare_restart<S: AgentRegistry>(
 ) -> Result<(NativeSpawnAdmission, Option<LaunchSpec>), LifecycleError> {
     let options = launch_options_for(env, &record.vendor, &record.launch_permission())?;
     let target = hosted_tmux_target(&record.vendor, &record.persona);
-    let (admission, thread) = provision_supervisor_thread(
+    let thread = provision_supervisor_thread(
         env,
         config,
         &target,
@@ -118,12 +159,14 @@ pub(super) fn prepare_restart<S: AgentRegistry>(
         &record.persona,
         (record.model.as_deref(), record.thinking_level.as_deref()),
         &options,
+        state.transfer.as_ref().filter(|t| t.matches(record)),
     )?;
     if record.supervisor_transfer && thread.is_none() {
         return Err(LifecycleError::Conflict(
             "supervisor transfer requires verified native provisioning".into(),
         ));
     }
+    let thread_id = thread.as_ref().map(|t| t.id.as_str());
     let launch = prepare_vendor_launch_spec(
         env,
         &record.vendor,
@@ -133,16 +176,16 @@ pub(super) fn prepare_restart<S: AgentRegistry>(
         || Ok(options),
         prompt,
         record.cwd.as_deref(),
-        thread.as_deref(),
+        thread_id,
         Some(generation),
-        thread.as_deref(),
+        thread_id,
     )?
     .map(|prepared| prepared.spec);
-    if let Some(thread) = thread.as_deref() {
+    let admission = if let Some(thread) = thread {
         let assigned = store
             .agent_by_name(&record.persona)?
             .ok_or_else(|| LifecycleError::Conflict("missing supervisor assignment".into()))?;
-        state.transfer = Some(SupervisorTransfer::capture(
+        let transfer = SupervisorTransfer::capture(
             env,
             &record.persona,
             generation,
@@ -151,10 +194,15 @@ pub(super) fn prepare_restart<S: AgentRegistry>(
             Some(&assigned),
             assigned.id.clone(),
             state.transfer.as_ref(),
-        )?);
+        )?;
+        record.vendor_session_id = Some(transfer.thread.clone());
+        state.transfer = Some(transfer);
         record.supervisor_transfer = true;
-    }
-    record.vendor_session_id = thread;
+        NativeSpawnAdmission::NativeVacant
+    } else {
+        record.vendor_session_id = None;
+        NativeSpawnAdmission::RuntimeDefault
+    };
     Ok((admission, launch))
 }
 
@@ -360,21 +408,7 @@ pub(super) fn teardown<S: AgentRegistry + StateStore>(
         }
         runtime_stopped = transfer.stream.is_some();
         if transfer.cleanup != CleanupProgress::ThreadArchived {
-            let endpoint = transfer.daemon.current_endpoint().ok_or_else(|| LifecycleError::Conflict(
-                "cannot archive the allocated supervisor thread: its daemon instance is unavailable".into(),
-            ))?;
-            let adapter = env.host_vendor_adapter(&record.vendor).ok_or_else(|| {
-                LifecycleError::Conflict(
-                    "cannot archive the allocated supervisor thread: native adapter unavailable"
-                        .into(),
-                )
-            })?;
-            if let fl_core::vendor_adapter::TeardownOutcome::Unsupported { reason } = adapter
-                .archive_provisioned_thread(endpoint, &transfer.thread)
-                .map_err(|err| LifecycleError::Conflict(err.to_string()))?
-            {
-                return Err(LifecycleError::Conflict(reason));
-            }
+            transfer.archive_thread(env)?;
             transfer.cleanup = CleanupProgress::ThreadArchived;
             state.transfer = Some(transfer.clone());
             save_hosted_respawn_state(store, &record.session_id, &state, by)?;
