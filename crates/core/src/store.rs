@@ -7,8 +7,8 @@ use crate::escalation::EscalationFault;
 use crate::fault::LedgerFault;
 use crate::ferrowire::{
     DeliveryReceipt, DeliveryStatus, SendWireArgs, ThreadId, WireDeliveryAdmission,
-    WireDeliveryClaim, WireDeliveryRuntime, WireFilter, WireImportReport, WireInboxItem,
-    WireMessage,
+    WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime, WireFilter, WireImportReport,
+    WireInboxItem, WireMessage,
 };
 use crate::finding::Finding;
 use crate::ids::{
@@ -1347,11 +1347,25 @@ pub trait MessageStore {
     /// Take the delivery marker only if the runtime head still agrees with route admission.
     fn claim_wire_delivery_if_runtime(
         &self,
+        receipt: &DeliveryReceipt,
+        runtime: Option<&WireDeliveryRuntime>,
+    ) -> Result<WireDeliveryClaim, StoreError> {
+        self.claim_wire_delivery_with_guard(
+            receipt,
+            runtime,
+            WireDeliveryClaimGuard::AwaitingDaemon,
+        )
+    }
+
+    /// Atomically validate the receipt, provenance, and runtime head before transport.
+    fn claim_wire_delivery_with_guard(
+        &self,
         _receipt: &DeliveryReceipt,
         _runtime: Option<&WireDeliveryRuntime>,
+        _guard: WireDeliveryClaimGuard,
     ) -> Result<WireDeliveryClaim, StoreError> {
         Err(StoreError::Backend(
-            "atomic hosted delivery claim is unsupported".into(),
+            "atomic direct delivery claim is unsupported".into(),
         ))
     }
 

@@ -451,6 +451,7 @@ pub struct WireDeliveryAdmission {
 }
 
 /// The workspace runtime revision observed during a direct route check.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireDeliveryRuntime {
     pub slug: String,
     pub head_revision: Option<RevisionId>,
@@ -461,6 +462,16 @@ pub enum WireDeliveryClaim {
     Claimed,
     Lost,
     RuntimeChanged,
+}
+
+/// The provenance authorizing a process to claim a direct delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireDeliveryClaimGuard {
+    AwaitingDaemon,
+    /// A transaction-new legacy peer envelope with its exact offered receipt
+    /// and a runtime revision observed before scheduling. This path must not
+    /// consume a daemon marker or create a recoverable hosted admission.
+    LegacyPeerExternal,
 }
 
 /// Receipt key eligible for a newly imported direct message. A name-addressed

@@ -4,10 +4,10 @@ use fl_core::agent::{AgentRecord, AgentStatus, AreaRecord};
 use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
-    WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryRuntime, WireFilter, WireImportBatch,
-    WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage, check_group_address,
-    check_local_wire_address, resolve_recipients, validate_sender_name, validate_subject,
-    validate_wire_body, wire_import_hosted_recipient,
+    WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
+    WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem,
+    WireMessage, check_group_address, check_local_wire_address, resolve_recipients,
+    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
 };
 use fl_core::ids::{Kind, MessageId};
 use fl_core::iri::Iri;
@@ -900,11 +900,13 @@ impl MessageStore for RedbStore {
         Ok(guarded)
     }
 
-    fn claim_wire_delivery_if_runtime(
+    fn claim_wire_delivery_with_guard(
         &self,
         receipt: &DeliveryReceipt,
         runtime: Option<&WireDeliveryRuntime>,
+        guard: WireDeliveryClaimGuard,
     ) -> Result<WireDeliveryClaim, StoreError> {
+        let legacy_external = guard == WireDeliveryClaimGuard::LegacyPeerExternal;
         let tx = self.db.begin_write().map_err(backend)?;
         if !receipt.is_unattempted() || !Self::wtx_has_table(&tx, WIRE_INBOX.name())? {
             return Ok(WireDeliveryClaim::Lost);
@@ -921,6 +923,7 @@ impl MessageStore for RedbStore {
             if current.recipient_id != receipt.recipient_id
                 || current.recipient_name != receipt.recipient_name
                 || !current.is_unattempted()
+                || (legacy_external && &current != receipt)
             {
                 return Ok(WireDeliveryClaim::Lost);
             }
@@ -947,6 +950,19 @@ impl MessageStore for RedbStore {
                 guarded = true;
             }
         }
+        if legacy_external
+            && (runtime.is_none()
+                || guarded
+                || (Self::wtx_has_table(&tx, WIRE_AWAITING_DAEMON.name())?
+                    && tx
+                        .open_table(WIRE_AWAITING_DAEMON)
+                        .map_err(backend)?
+                        .get(receipt.message_id.as_str())
+                        .map_err(backend)?
+                        .is_some()))
+        {
+            return Ok(WireDeliveryClaim::Lost);
+        }
         if let Some(runtime) = runtime {
             let head = if Self::wtx_has_table(&tx, STATE_KEYS.name())? {
                 self.authority_state_in(&tx, &runtime.slug)?
@@ -958,13 +974,14 @@ impl MessageStore for RedbStore {
                 return Ok(WireDeliveryClaim::RuntimeChanged);
             }
         }
-        if guarded {
+        if guarded || legacy_external {
             tx.open_table(WIRE_CLAIMED_HOSTED)
                 .map_err(backend)?
                 .insert(receipt.message_id.as_str(), ())
                 .map_err(backend)?;
         }
-        let found = Self::remove_wire_delivery_markers(&tx, &receipt.message_id)?;
+        let found =
+            legacy_external || Self::remove_wire_delivery_markers(&tx, &receipt.message_id)?;
         tx.commit().map_err(backend)?;
         Ok(if found {
             WireDeliveryClaim::Claimed

@@ -7,10 +7,10 @@ use crate::authority::{DIRECTOR_SETTING_SLUG, director_setting_from_entry};
 use crate::escalation::{EscalationFault, Escalations, Mark, Tombstone, escalate_command};
 use crate::ferrowire::{
     DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
-    WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryRuntime, WireFilter, WireImportBatch,
-    WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage, check_group_address,
-    check_local_wire_address, resolve_recipients, validate_sender_name, validate_subject,
-    validate_wire_body, wire_import_hosted_recipient,
+    WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
+    WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem,
+    WireMessage, check_group_address, check_local_wire_address, resolve_recipients,
+    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
 };
 use crate::finding::{Finding, FindingState};
 use crate::ids::{
@@ -2303,11 +2303,13 @@ impl MessageStore for MemStore {
             .collect())
     }
 
-    fn claim_wire_delivery_if_runtime(
+    fn claim_wire_delivery_with_guard(
         &self,
         receipt: &DeliveryReceipt,
         runtime: Option<&WireDeliveryRuntime>,
+        guard: WireDeliveryClaimGuard,
     ) -> Result<WireDeliveryClaim, StoreError> {
+        let legacy_external = guard == WireDeliveryClaimGuard::LegacyPeerExternal;
         let mut s = self.inner.borrow_mut();
         let key = (receipt.recipient_id.clone(), receipt.message_id.clone());
         if !receipt.is_unattempted()
@@ -2315,7 +2317,15 @@ impl MessageStore for MemStore {
                 current.recipient_id == receipt.recipient_id
                     && current.recipient_name == receipt.recipient_name
                     && current.is_unattempted()
+                    && (!legacy_external || current == receipt)
             })
+        {
+            return Ok(WireDeliveryClaim::Lost);
+        }
+        if legacy_external
+            && (runtime.is_none()
+                || s.wire_awaiting_daemon.contains_key(&receipt.message_id)
+                || s.wire_awaiting_hosted.contains_key(&receipt.message_id))
         {
             return Ok(WireDeliveryClaim::Lost);
         }
@@ -2335,6 +2345,10 @@ impl MessageStore for MemStore {
             if s.state_at_key(key).map(|entry| entry.head_revision) != runtime.head_revision {
                 return Ok(WireDeliveryClaim::RuntimeChanged);
             }
+        }
+        if legacy_external {
+            s.wire_claimed_hosted.insert(receipt.message_id.clone());
+            return Ok(WireDeliveryClaim::Claimed);
         }
         let hosted = s.wire_awaiting_hosted.remove(&receipt.message_id).is_some();
         if hosted {

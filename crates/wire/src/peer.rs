@@ -47,10 +47,10 @@ pub enum PeerFrame {
         registry_events: Vec<RegistryEvent>,
         messages: Vec<WireMessage>,
         receipts: Vec<DeliveryReceipt>,
-        /// Current proof accompanying direct envelopes in this batch. Only
-        /// `receipts` contributes to the receipt journal cursor.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        direct_delivery_proofs: Vec<DeliveryReceipt>,
+        /// Current proofs for direct envelopes in this batch. Upgraded peers send
+        /// this field even when empty. Only `receipts` advances the journal cursor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_delivery_proofs: Option<Vec<DeliveryReceipt>>,
     },
     Publish {
         message: WireMessage,
@@ -382,7 +382,7 @@ mod tests {
             registry_events: vec![],
             messages: vec![message.clone()],
             receipts: vec![],
-            direct_delivery_proofs: vec![],
+            direct_delivery_proofs: None,
         };
         assert_eq!(
             serde_json::from_value::<PeerFrame>(legacy_json.clone()).unwrap(),
@@ -390,11 +390,28 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(default_frame).unwrap(), legacy_json);
 
+        let explicit_empty = PeerFrame::SyncBatch {
+            registry_events: vec![],
+            messages: vec![message.clone()],
+            receipts: vec![],
+            direct_delivery_proofs: Some(vec![]),
+        };
+        let empty_json = serde_json::to_value(&explicit_empty).unwrap();
+        assert_eq!(empty_json["direct_delivery_proofs"], serde_json::json!([]));
+        assert_eq!(
+            serde_json::from_value::<PeerFrame>(empty_json.clone()).unwrap(),
+            explicit_empty
+        );
+        assert_eq!(
+            serde_json::from_value::<LegacyDeliveryFrame>(empty_json).unwrap(),
+            legacy
+        );
+
         let proved_frame = PeerFrame::SyncBatch {
             registry_events: vec![],
             messages: vec![message],
             receipts: vec![],
-            direct_delivery_proofs: vec![receipt],
+            direct_delivery_proofs: Some(vec![receipt]),
         };
         let proved_json = serde_json::to_value(&proved_frame).unwrap();
         assert_eq!(

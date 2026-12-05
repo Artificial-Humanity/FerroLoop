@@ -5725,7 +5725,7 @@ fn claim_only_unattempted_direct_wire_with_exact_runtime_and_recipient<
 ) {
     use crate::ferrowire::{
         DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress, WireDeliveryClaim,
-        WireDeliveryRuntime,
+        WireDeliveryClaimGuard, WireDeliveryRuntime,
     };
     use crate::state::{
         MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, StateScope, UpsertStateArgs,
@@ -5826,9 +5826,47 @@ fn claim_only_unattempted_direct_wire_with_exact_runtime_and_recipient<
     assert!(replay.hosted_delivery.is_empty());
     assert!(s.list_wire_delivery_admissions().unwrap().is_empty());
 
+    let (legacy, legacy_receipts) = source.send_wire(direct("Legacy peer")).unwrap();
+    let report = s
+        .import_wire_batch(std::slice::from_ref(&legacy), &legacy_receipts)
+        .unwrap();
+    assert!(report.new_legacy.contains(&legacy.id));
+    let offered = &legacy_receipts[0];
+    let claim_legacy = |candidate, runtime| {
+        s.claim_wire_delivery_with_guard(
+            candidate,
+            Some(runtime),
+            WireDeliveryClaimGuard::LegacyPeerExternal,
+        )
+        .unwrap()
+    };
+    let stale_runtime = WireDeliveryRuntime {
+        slug: runtime.slug.clone(),
+        head_revision: None,
+    };
+    assert_eq!(
+        claim_legacy(offered, &stale_runtime),
+        WireDeliveryClaim::RuntimeChanged
+    );
+    let mut changed = offered.clone();
+    changed.updated_at = At::from_unix_millis(20);
+    assert_eq!(claim_legacy(&changed, &runtime), WireDeliveryClaim::Lost);
+    assert_eq!(claim_legacy(offered, &runtime), WireDeliveryClaim::Claimed);
+    assert_eq!(claim_legacy(offered, &runtime), WireDeliveryClaim::Lost);
+    assert!(s.list_wire_delivery_admissions().unwrap().is_empty());
+    assert!(
+        s.wire_unattempted_delivery_proofs(&[&legacy.id])
+            .unwrap()
+            .is_empty()
+    );
+
     let (pending, pending_receipts) = s
         .send_wire_recover_hosted(direct("Racing receipt"), at.clone())
         .unwrap();
+    assert_eq!(
+        claim_legacy(&pending_receipts[0], &runtime),
+        WireDeliveryClaim::Lost
+    );
     s.update_wire_receipt(&pending.id, "ferris", DeliveryStatus::Acked, false, at)
         .unwrap();
     assert!(!s.claim_wire_delivery(&pending_receipts[0]).unwrap());

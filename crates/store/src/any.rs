@@ -31,7 +31,9 @@ use crate::director::{
 use crate::manifest::{Manifest, ManifestError};
 use crate::{FerroStore, ImportReport, RedbStore, backend};
 use fl_core::agent::AgentRegistrationPolicy;
-use fl_core::ferrowire::{WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryRuntime};
+use fl_core::ferrowire::{
+    WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
+};
 use fl_core::store::WireReceiptSnapshot;
 use fl_core::{
     AgentId, AgentRecord, AgentRegistry, AreaRecord, At, Attempt, Bindings, CachedSegment, Catalog,
@@ -1487,7 +1489,7 @@ delegate! {
         fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError>;
         fn wire_unattempted_delivery_proofs(&self, messages: &[&MessageId]) -> Result<Vec<DeliveryReceipt>, StoreError>;
         fn wire_guarded_delivery_messages(&self, messages: &[&MessageId]) -> Result<std::collections::BTreeSet<MessageId>, StoreError>;
-        fn claim_wire_delivery_if_runtime(&self, receipt: &DeliveryReceipt, runtime: Option<&WireDeliveryRuntime>) -> Result<WireDeliveryClaim, StoreError>;
+        fn claim_wire_delivery_with_guard(&self, receipt: &DeliveryReceipt, runtime: Option<&WireDeliveryRuntime>, guard: WireDeliveryClaimGuard) -> Result<WireDeliveryClaim, StoreError>;
         fn prune_wire(&self, before: At) -> Result<usize, StoreError>;
         fn send_wire_awaiting_daemon(&self, args: SendWireArgs) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
         fn mark_wire_awaiting_daemon(&self, message_id: &MessageId, queued_at: At) -> Result<(), StoreError>;

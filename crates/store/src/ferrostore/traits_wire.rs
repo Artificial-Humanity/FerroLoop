@@ -12,10 +12,10 @@ use fl_core::agent::{AgentRecord, AgentStatus, AreaRecord};
 use fl_core::at::At;
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
-    WireAddress, WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryRuntime, WireFilter,
-    WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage,
-    check_group_address, check_local_wire_address, resolve_recipients, validate_sender_name,
-    validate_subject, validate_wire_body, wire_import_hosted_recipient,
+    WireAddress, WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard,
+    WireDeliveryRuntime, WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport,
+    WireInboxItem, WireMessage, check_group_address, check_local_wire_address, resolve_recipients,
+    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
 };
 use fl_core::ids::{Kind, MessageId};
 use fl_core::iri::Iri;
@@ -490,11 +490,13 @@ impl MessageStore for FerroStore {
         })
     }
 
-    fn claim_wire_delivery_if_runtime(
+    fn claim_wire_delivery_with_guard(
         &self,
         receipt: &DeliveryReceipt,
         runtime: Option<&WireDeliveryRuntime>,
+        guard: WireDeliveryClaimGuard,
     ) -> Result<WireDeliveryClaim, StoreError> {
+        let legacy_external = guard == WireDeliveryClaimGuard::LegacyPeerExternal;
         self.with_write(|txn| {
             let key = doc::pair(receipt.recipient_id.as_str(), receipt.message_id.as_str());
             if !receipt.is_unattempted()
@@ -503,6 +505,7 @@ impl MessageStore for FerroStore {
                         current.recipient_id == receipt.recipient_id
                             && current.recipient_name == receipt.recipient_name
                             && current.is_unattempted()
+                            && (!legacy_external || &current == receipt)
                     },
                 )
             {
@@ -510,6 +513,13 @@ impl MessageStore for FerroStore {
             }
             let id = receipt.message_id.as_str();
             let hosted = doc::get_json::<HostedDeliveryAdmission>(txn, WIRE_AWAITING_HOSTED, id)?;
+            if legacy_external
+                && (runtime.is_none()
+                    || hosted.is_some()
+                    || txn.get(WIRE_AWAITING_DAEMON, id).is_some())
+            {
+                return Ok(WireDeliveryClaim::Lost);
+            }
             if hosted.as_ref().is_some_and(|proof| !proof.matches(receipt))
                 || txn.get(WIRE_CLAIMED_HOSTED, id).is_some()
             {
@@ -523,14 +533,16 @@ impl MessageStore for FerroStore {
                     return Ok(WireDeliveryClaim::RuntimeChanged);
                 }
             }
-            if hosted.is_some() {
+            if hosted.is_some() || legacy_external {
                 doc::put_unit(txn, WIRE_CLAIMED_HOSTED, id);
             }
-            Ok(if remove_wire_delivery_markers(txn, id) {
-                WireDeliveryClaim::Claimed
-            } else {
-                WireDeliveryClaim::Lost
-            })
+            Ok(
+                if legacy_external || remove_wire_delivery_markers(txn, id) {
+                    WireDeliveryClaim::Claimed
+                } else {
+                    WireDeliveryClaim::Lost
+                },
+            )
         })
     }
 

@@ -13,7 +13,7 @@
 //! tracked-queue and overflow-fence metadata bounds are exhausted, new recipients remain pending
 //! too; already-tracked recipients continue to use their own queues.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -28,8 +28,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RegistryEvent};
 use fl_core::at::At;
 use fl_core::ferrowire::{
-    DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireDeliveryRuntime, WireFilter,
-    WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage,
+    DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireAddress, WireDeliveryClaim,
+    WireDeliveryClaimGuard, WireDeliveryRuntime, WireFilter, WireImportRejectReason,
+    WireImportReport, WireInboxItem, WireMessage, resolve_recipients, wire_import_hosted_recipient,
 };
 use fl_core::ids::MessageId;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
@@ -1017,7 +1018,7 @@ fn build_sync_batches(
             registry_events: Vec::new(),
             messages: Vec::new(),
             receipts: Vec::new(),
-            direct_delivery_proofs: Vec::new(),
+            direct_delivery_proofs: Some(Vec::new()),
         }];
     }
     let byte_limit = MAX_SYNC_BATCH_BYTES.min(MAX_FRAME_PAYLOAD.saturating_sub(64 * 1024));
@@ -1045,7 +1046,7 @@ fn build_sync_batches(
                 registry_events: std::mem::take(cur_events),
                 messages: std::mem::take(cur_msgs),
                 receipts: std::mem::take(cur_rcpts),
-                direct_delivery_proofs: std::mem::take(cur_proofs),
+                direct_delivery_proofs: Some(std::mem::take(cur_proofs)),
             });
             *cur_bytes = 64;
             *cur_items = 0;
@@ -1283,16 +1284,24 @@ impl FenceRecoveryRun {
 
 const TIMED_FENCE_REDELIVERY_NOTICE: &str = "Note: this is a redelivery after timed fence recovery; an earlier delivery attempt was unconfirmed and may already have been received.";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DirectDispatch {
     Existing,
+    LegacyPeerExternal(Arc<LegacyPeerDelivery>),
     FirstClaim { require_hosted: bool },
     Claimed,
     ExternalFenceReplay,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct LegacyPeerDelivery {
+    receipt: DeliveryReceipt,
+    runtime: WireDeliveryRuntime,
+}
+
 struct DirectDispatchAttempt {
-    authorization: Cell<DirectDispatch>,
+    authorization: RefCell<DirectDispatch>,
+    legacy_claimed: Cell<bool>,
     skipped: Cell<bool>,
     hosted_retry_blocked: Cell<bool>,
 }
@@ -1300,7 +1309,8 @@ struct DirectDispatchAttempt {
 impl DirectDispatchAttempt {
     fn new(authorization: DirectDispatch) -> Self {
         Self {
-            authorization: Cell::new(authorization),
+            authorization: RefCell::new(authorization),
+            legacy_claimed: Cell::new(false),
             skipped: Cell::new(false),
             hosted_retry_blocked: Cell::new(false),
         }
@@ -1810,8 +1820,10 @@ where
                         return Err(FenceRecoveryOutcome::RouteChanged);
                     }
                     if matches!(
-                        direct.authorization.get(),
-                        DirectDispatch::FirstClaim { .. } | DirectDispatch::ExternalFenceReplay
+                        &*direct.authorization.borrow(),
+                        DirectDispatch::FirstClaim { .. }
+                            | DirectDispatch::ExternalFenceReplay
+                            | DirectDispatch::LegacyPeerExternal(_)
                     ) {
                         return match self.admit_direct_route(&receipt, Some(entry), direct, false) {
                             DirectAdmission::Permit => Ok(true),
@@ -2032,7 +2044,36 @@ where
     ) -> DirectAdmission {
         let recipient = &receipt.recipient_name;
         let lookup = || (self.hosted_codex_delivery_lookup)(self.store.as_ref(), recipient);
-        let authorization = direct.authorization.get();
+        let authorization = direct.authorization.borrow().clone();
+        if let DirectDispatch::LegacyPeerExternal(legacy) = &authorization {
+            let current = matches!(
+                lookup(),
+                Ok((None, Some(runtime))) if runtime == legacy.runtime
+            );
+            let permit = receipt == &legacy.receipt
+                && current
+                && !may_have_sent_keys
+                && (entry.is_none() || direct.legacy_claimed.get() || {
+                    let _order = lock(&self.enqueue_gate);
+                    match self.store.claim_wire_delivery_with_guard(
+                        receipt,
+                        Some(&legacy.runtime),
+                        WireDeliveryClaimGuard::LegacyPeerExternal,
+                    ) {
+                        Ok(WireDeliveryClaim::Claimed) => {
+                            direct.legacy_claimed.set(true);
+                            true
+                        }
+                        _ => false,
+                    }
+                });
+            return if permit {
+                DirectAdmission::Permit
+            } else {
+                direct.skipped.set(true);
+                DirectAdmission::Skip
+            };
+        }
         if authorization == DirectDispatch::ExternalFenceReplay {
             return if matches!(lookup(), Ok((None, _))) {
                 DirectAdmission::Permit
@@ -2056,7 +2097,7 @@ where
                 .unwrap_or(DirectAdmission::Wait);
             match result {
                 DirectAdmission::Permit => {
-                    direct.authorization.set(DirectDispatch::Claimed);
+                    direct.authorization.replace(DirectDispatch::Claimed);
                     if let Some(local) =
                         lock(&self.awaiting_daemon_state).get_mut(&receipt.message_id)
                     {
@@ -2648,7 +2689,7 @@ where
             };
             let message_id = delivery.message_id.clone();
             let enqueued_at = delivery.enqueued_at.clone();
-            let direct = DirectDispatchAttempt::new(delivery.direct);
+            let direct = DirectDispatchAttempt::new(delivery.direct.clone());
             let mut report = DispatchReport::default();
             let mut failed_recovery = None;
             let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2727,7 +2768,7 @@ where
                     (DispatchOutcome::Unconfirmed, None)
                 }
             };
-            delivery.direct = direct.authorization.get();
+            delivery.direct = direct.authorization.into_inner();
             if recovery.is_some() && matches!(outcome, DispatchOutcome::NoRoute) {
                 outcome = DispatchOutcome::Unconfirmed;
                 failed_recovery = Some(FenceRecoveryOutcome::RouteChanged);
@@ -2894,6 +2935,7 @@ where
                 let retryable = replay_stop.is_none()
                     // A timed replay must respect the refused uncertain hosted retry.
                     && !direct.hosted_retry_blocked.get()
+                    && !matches!(delivery.direct, DirectDispatch::LegacyPeerExternal(_))
                     && !prefix_overflowed
                     && (exhausted_busy_route.is_some() || transport_fence_can_recover(&evidence));
                 // The normal drain may have switched routes after the timed submit.
@@ -5242,6 +5284,47 @@ where
             .import_wire_batch_with_delivery(messages, &combined, Some(now.clone()), &proved)
     }
 
+    fn legacy_peer_external_delivery(
+        &self,
+        message: &WireMessage,
+        committed: &[DeliveryReceipt],
+        offered: &[DeliveryReceipt],
+    ) -> Option<LegacyPeerDelivery> {
+        let [receipt] = committed else {
+            return None;
+        };
+        let mut offered = offered.iter().filter(|row| row.message_id == message.id);
+        if offered.next() != Some(receipt) || offered.next().is_some() || !receipt.is_unattempted()
+        {
+            return None;
+        }
+        let agents = self.store.list_agents(None, true).ok()?;
+        let resolved = resolve_recipients(
+            &message.to,
+            message.sender_id.as_ref(),
+            &message.sender_name,
+            &agents,
+            &[],
+        );
+        let [(recipient, name)] = resolved.as_slice() else {
+            return None;
+        };
+        // A legacy receipt cannot supply a persona for an unknown registry ID.
+        if matches!(&message.to, WireAddress::AgentId(id) if id.as_str() == name) {
+            return None;
+        }
+        wire_import_hosted_recipient(message, recipient, name, committed, &agents)?;
+        let (None, Some(runtime)) =
+            (self.hosted_codex_delivery_lookup)(self.store.as_ref(), name).ok()?
+        else {
+            return None;
+        };
+        Some(LegacyPeerDelivery {
+            receipt: receipt.clone(),
+            runtime,
+        })
+    }
+
     fn schedule_imported_delivery(
         self: &Arc<Self>,
         message: &WireMessage,
@@ -5249,11 +5332,26 @@ where
         now: &At,
         first_holds: &mut Vec<FenceDiagnostic>,
         admitted: bool,
+        legacy_receipts: Option<&[DeliveryReceipt]>,
     ) {
         if message.to.is_direct() {
-            // A direct import can carry historical or contradictory receipts.
-            // Only the new, canonical and unattempted acceptance can auto-deliver.
             if !admitted {
+                // Only a new old-format envelope paired with its own canonical receipt
+                // can request external delivery. No startup marker survives this path.
+                if let Some(legacy) = legacy_receipts.and_then(|offered| {
+                    self.legacy_peer_external_delivery(message, receipts, offered)
+                }) && let Err(error) = self.schedule_delivery(
+                    message,
+                    receipts,
+                    QueuedDelivery {
+                        message_id: message.id.clone(),
+                        enqueued_at: now.clone(),
+                        direct: DirectDispatch::LegacyPeerExternal(Arc::new(legacy)),
+                    },
+                    first_holds,
+                ) {
+                    warn(&format!("peer message scheduling failed: {error}"));
+                }
                 return;
             }
             lock(&self.awaiting_daemon_state).insert(
@@ -5367,6 +5465,7 @@ where
                 now,
                 first_holds,
                 false,
+                None,
             );
         }
     }
@@ -5398,7 +5497,7 @@ where
                 let imported = self.import_peer_deliveries(
                     &messages,
                     &receipts,
-                    &direct_delivery_proofs,
+                    direct_delivery_proofs.as_deref().unwrap_or_default(),
                     &now,
                 );
                 self.warn_on_import(from_peer_id, "SyncBatch", &imported);
@@ -5436,6 +5535,8 @@ where
                                 &now,
                                 &mut first_holds,
                                 report.hosted_delivery.contains(&message.id),
+                                (direct_delivery_proofs.is_none() && !report.rejects(&message.id))
+                                    .then_some(&receipts),
                             );
                         } else {
                             deferred_legacy.push((message, committed));
@@ -5451,6 +5552,8 @@ where
                         &now,
                         &mut first_holds,
                         report.hosted_delivery.contains(&message.id),
+                        (direct_delivery_proofs.is_none() && !report.rejects(&message.id))
+                            .then_some(&receipts),
                     );
                 }
                 self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
@@ -5538,21 +5641,24 @@ where
                         if report.new_legacy.contains(&message.id)
                             && !report.rejects_message(&message.id)
                         {
-                            let committed = self
-                                .store
-                                .list_wire_receipts(&message.id)
-                                .unwrap_or(receipts);
+                            let committed = self.store.list_wire_receipts(&message.id);
+                            let legacy = (committed.is_ok()
+                                && direct_delivery_proof.is_none()
+                                && !report.rejects(&message.id))
+                            .then_some(receipts.as_slice());
+                            let committed = committed.as_deref().unwrap_or(&receipts);
                             self.announce_imported_legacy_message(
                                 from_peer_id,
                                 &message,
-                                &committed,
+                                committed,
                             );
                             self.schedule_imported_delivery(
                                 &message,
-                                &committed,
+                                committed,
                                 &now,
                                 &mut first_holds,
                                 report.hosted_delivery.contains(&message.id),
+                                legacy,
                             );
                         } else {
                             for receipt in &receipts {
@@ -6676,12 +6782,14 @@ mod tests {
         ) -> Result<Vec<DeliveryReceipt>, StoreError> {
             self.inner.wire_unattempted_delivery_proofs(messages)
         }
-        fn claim_wire_delivery_if_runtime(
+        fn claim_wire_delivery_with_guard(
             &self,
             receipt: &DeliveryReceipt,
             runtime: Option<&WireDeliveryRuntime>,
-        ) -> Result<fl_core::ferrowire::WireDeliveryClaim, StoreError> {
-            self.inner.claim_wire_delivery_if_runtime(receipt, runtime)
+            guard: WireDeliveryClaimGuard,
+        ) -> Result<WireDeliveryClaim, StoreError> {
+            self.inner
+                .claim_wire_delivery_with_guard(receipt, runtime, guard)
         }
         fn mark_wire_awaiting_daemon(
             &self,
@@ -8040,7 +8148,7 @@ mod tests {
             )
             .filter(|job| &job.message_id == id)
         {
-            job.direct = attempt.authorization.get();
+            job.direct = attempt.authorization.borrow().clone();
             updated_queue = true;
         }
         assert!(updated_queue);
@@ -11468,6 +11576,189 @@ mod tests {
         assert_eq!(receipt.attempts, 0);
     }
 
+    fn legacy_direct_frame(
+        catch_up: bool,
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+    ) -> serde_json::Value {
+        if catch_up {
+            serde_json::json!({
+                "type": "sync_batch",
+                "registry_events": [],
+                "messages": [message],
+                "receipts": receipts,
+            })
+        } else {
+            serde_json::json!({
+                "type": "publish",
+                "message": message,
+                "receipts": receipts,
+            })
+        }
+    }
+
+    #[test]
+    fn legacy_peer_external_publish_and_catchup_dispatch_once() {
+        for catch_up in [false, true] {
+            let rig = rig();
+            let inner = &rig.inner;
+            let persona = "external";
+            let socket = rig._tmp.path().join("legacy-external.sock");
+            let transport = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+            transport.set_nonblocking(true).unwrap();
+            assert!(matches!(
+                inner
+                    .handle_local_request(LocalRequest::register(
+                        persona,
+                        VendorRoute::Webhook {
+                            socket_path: socket
+                        },
+                        true,
+                    ))
+                    .0,
+                LocalResponse::RouteRegistered
+            ));
+
+            let incoming = |json: serde_json::Value| {
+                inner
+                    .process_incoming_peer_frame(
+                        rig.sender,
+                        serde_json::from_slice(&serde_json::to_vec(&json).unwrap()).unwrap(),
+                    )
+                    .unwrap()
+            };
+            let (message, receipts) = rig
+                .source
+                .send_wire(mail(persona, "Compatible message"))
+                .unwrap();
+            let frame = legacy_direct_frame(catch_up, &message, &receipts);
+            incoming(frame.clone());
+            incoming(frame.clone());
+            wait_on_recovery(|| Arc::strong_count(inner) == 1);
+            incoming(frame);
+            wait_on_recovery(|| Arc::strong_count(inner) == 1);
+            let (stream, _) = transport.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WireMessage>(&line).unwrap().id,
+                message.id
+            );
+            let [receipt] = &inner.store.list_wire_receipts(&message.id).unwrap()[..] else {
+                panic!("external mail should keep one receipt");
+            };
+            assert_eq!(
+                (receipt.status, receipt.attempts),
+                (DeliveryStatus::Acked, 1)
+            );
+
+            let (ambiguous, receipts) = rig
+                .source
+                .send_wire(mail(persona, "Ambiguous message"))
+                .unwrap();
+            let mut modern = legacy_direct_frame(catch_up, &ambiguous, &receipts);
+            if catch_up {
+                modern["direct_delivery_proofs"] = serde_json::json!([]);
+            } else {
+                modern["direct_delivery_proof"] =
+                    serde_json::to_value(DirectDeliveryProof::Ambiguous).unwrap();
+            }
+            incoming(modern);
+            assert!(inner.store.list_wire_receipts(&ambiguous.id).unwrap()[0].is_unattempted());
+
+            let (split, receipts) = rig
+                .source
+                .send_wire(mail(persona, "Incomplete legacy batch"))
+                .unwrap();
+            incoming(legacy_direct_frame(catch_up, &split, &[]));
+            if catch_up {
+                incoming(serde_json::json!({
+                    "type": "sync_batch",
+                    "registry_events": [],
+                    "messages": [],
+                    "receipts": receipts,
+                }));
+            }
+            assert!(inner.store.list_wire_receipts(&split.id).unwrap()[0].is_unattempted());
+
+            let (claimed, receipts) = inner
+                .store
+                .send_wire_recover_hosted(mail(persona, "Transport previously claimed"), now_at())
+                .unwrap();
+            assert!(inner.store.claim_wire_delivery(&receipts[0]).unwrap());
+            incoming(legacy_direct_frame(catch_up, &claimed, &receipts));
+            wait_on_recovery(|| Arc::strong_count(inner) == 1);
+            assert!(inner.store.list_wire_receipts(&claimed.id).unwrap()[0].is_unattempted());
+            assert!(
+                inner
+                    .store
+                    .list_wire_delivery_admissions()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                transport.accept().err().unwrap().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_peer_external_delivery_stops_when_hosted_assignment_begins() {
+        for catch_up in [false, true] {
+            let rig = rig();
+            let inner = &rig.inner;
+            let persona = "external";
+            let socket = rig._tmp.path().join("stale-external.sock");
+            let transport = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+            transport.set_nonblocking(true).unwrap();
+            assert!(matches!(
+                inner
+                    .handle_local_request(LocalRequest::register(
+                        persona,
+                        VendorRoute::Webhook {
+                            socket_path: socket
+                        },
+                        true,
+                    ))
+                    .0,
+                LocalResponse::RouteRegistered
+            ));
+            let store = Arc::clone(&inner.store);
+            *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+                set_hosted_codex_assistant(store.as_ref(), persona, "gen-2", Some("replacement"));
+            }));
+            let (message, receipts) = rig
+                .source
+                .send_wire(mail(persona, "Ownership changed"))
+                .unwrap();
+            let json = legacy_direct_frame(catch_up, &message, &receipts);
+            for _ in 0..2 {
+                inner
+                    .process_incoming_peer_frame(
+                        rig.sender,
+                        serde_json::from_slice(&serde_json::to_vec(&json).unwrap()).unwrap(),
+                    )
+                    .unwrap();
+            }
+            wait_on_recovery(|| Arc::strong_count(inner) == 1);
+            assert!(lock(&inner.before_direct_route_admission).is_none());
+            assert!(inner.store.list_wire_receipts(&message.id).unwrap()[0].is_unattempted());
+            inner.drain_awaiting_daemon_messages(true);
+            assert!(
+                inner
+                    .store
+                    .list_wire_delivery_admissions()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                transport.accept().err().unwrap().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
     #[test]
     fn admitted_peer_name_uses_known_external_route_with_fallback_receipt() {
         let rig = rig();
@@ -11986,7 +12277,7 @@ mod tests {
             &envelope_frame,
             PeerFrame::SyncBatch { messages, receipts, direct_delivery_proofs, .. }
                 if messages.len() == MAX_SYNC_BATCH_ITEMS && receipts.is_empty()
-                    && direct_delivery_proofs == &fresh_receipts
+                    && direct_delivery_proofs.as_ref() == Some(&fresh_receipts)
         ));
         inner
             .process_incoming_peer_frame(rig.sender, envelope_frame)
@@ -12208,7 +12499,7 @@ mod tests {
         let sync = PeerFrame::SyncBatch {
             registry_events: vec![],
             messages: vec![sync_msg.clone()],
-            direct_delivery_proofs: sync_receipts.clone(),
+            direct_delivery_proofs: Some(sync_receipts.clone()),
             receipts: sync_receipts,
         };
         let ambiguous = {
@@ -13231,7 +13522,7 @@ mod tests {
                     registry_events: vec![],
                     messages: vec![good_a.clone(), tampered, invalid.clone(), good_b.clone()],
                     receipts: vec![],
-                    direct_delivery_proofs: Vec::new(),
+                    direct_delivery_proofs: Some(Vec::new()),
                 },
             )
             .unwrap();
@@ -13277,7 +13568,7 @@ mod tests {
                     registry_events: vec![],
                     messages: vec![a.clone(), b.clone()],
                     receipts: vec![],
-                    direct_delivery_proofs: Vec::new(),
+                    direct_delivery_proofs: Some(Vec::new()),
                 },
             )
             .unwrap();
@@ -13365,7 +13656,7 @@ mod tests {
             registry_events: vec![],
             messages: vec![original.clone(), original.clone(), tampered],
             receipts: vec![receipt.clone()],
-            direct_delivery_proofs: Vec::new(),
+            direct_delivery_proofs: Some(Vec::new()),
         });
         assert_eq!(
             rig.observed.try_iter().collect::<Vec<_>>(),
@@ -13428,7 +13719,7 @@ mod tests {
             registry_events: vec![],
             messages: vec![new.clone(), new.clone()],
             receipts: vec![late.clone(), initial.clone(), initial.clone()],
-            direct_delivery_proofs: Vec::new(),
+            direct_delivery_proofs: Some(Vec::new()),
         });
         assert_eq!(
             rig.observed.try_iter().collect::<Vec<_>>(),
@@ -13470,7 +13761,7 @@ mod tests {
             registry_events: vec![],
             messages: vec![],
             receipts: vec![expired, acked.clone(), late.clone(), acked.clone()],
-            direct_delivery_proofs: Vec::new(),
+            direct_delivery_proofs: Some(Vec::new()),
         });
         assert_eq!(
             rig.observed.try_iter().collect::<Vec<_>>(),
@@ -13530,7 +13821,7 @@ mod tests {
                     registry_events: vec![],
                     messages: vec![new.clone()],
                     receipts: vec![unchanged, first.clone(), advanced.clone()],
-                    direct_delivery_proofs: Vec::new(),
+                    direct_delivery_proofs: Some(Vec::new()),
                 },
             )
             .unwrap();
@@ -13564,7 +13855,7 @@ mod tests {
                 registry_events: vec![],
                 messages: vec![],
                 receipts: vec![advanced.clone()],
-                direct_delivery_proofs: Vec::new(),
+                direct_delivery_proofs: Some(Vec::new()),
             }]
         );
         rig.inner.unregister_peer(peer);
@@ -13705,7 +13996,7 @@ mod tests {
             registry_events: vec![],
             messages: vec![legacy.clone(), tree.clone()],
             receipts: [legacy_receipts.clone(), vec![receipt.clone()]].concat(),
-            direct_delivery_proofs: legacy_receipts.clone(),
+            direct_delivery_proofs: Some(legacy_receipts.clone()),
         };
         assert_eq!(
             peer_frames_before_dispatch(&rig, batch, 3),
@@ -13773,7 +14064,7 @@ mod tests {
                     registry_events: vec![],
                     messages: vec![legacy.clone(), tree.clone()],
                     receipts: vec![receipt.clone(), legacy_receipt.clone()],
-                    direct_delivery_proofs: Vec::new(),
+                    direct_delivery_proofs: Some(Vec::new()),
                 },
             )
             .unwrap();
@@ -13868,7 +14159,7 @@ mod tests {
                     registry_events: vec![],
                     messages: vec![tree],
                     receipts: vec![acked.clone(), receipt.clone()],
-                    direct_delivery_proofs: Vec::new(),
+                    direct_delivery_proofs: Some(Vec::new()),
                 },
             )
             .unwrap();
@@ -13928,7 +14219,7 @@ mod tests {
             registry_events: vec![],
             messages: vec![message.clone()],
             receipts: vec![receipt.clone()],
-            direct_delivery_proofs: Vec::new(),
+            direct_delivery_proofs: Some(Vec::new()),
         };
         for link in [first_link, second_link] {
             downstream
@@ -14072,7 +14363,7 @@ mod tests {
             registry_events: vec![],
             messages: vec![message.clone()],
             receipts: vec![receipt.clone()],
-            direct_delivery_proofs: Vec::new(),
+            direct_delivery_proofs: Some(Vec::new()),
         };
         inner
             .store
@@ -14175,7 +14466,7 @@ mod tests {
             registry_events: vec![],
             messages: vec![],
             receipts: incoming,
-            direct_delivery_proofs: Vec::new(),
+            direct_delivery_proofs: Some(Vec::new()),
         };
         assert!(serde_json::to_vec(&input).unwrap().len() < 4096);
         upstream
@@ -14369,7 +14660,7 @@ mod tests {
                     registry_events: vec![],
                     messages: vec![],
                     receipts: expected.to_vec(),
-                    direct_delivery_proofs: Vec::new(),
+                    direct_delivery_proofs: Some(Vec::new()),
                 }
             );
         }
@@ -14497,7 +14788,7 @@ mod tests {
                 registry_events: vec![],
                 messages: vec![],
                 receipts: vec![acked.clone(), acked],
-                direct_delivery_proofs: Vec::new(),
+                direct_delivery_proofs: Some(Vec::new()),
             }]
         );
         assert!(!lock(&inner.store.calls).contains(&"get"));
@@ -14579,7 +14870,7 @@ mod tests {
                     registry_events: vec![],
                     messages: vec![],
                     receipts: vec![],
-                    direct_delivery_proofs: Vec::new(),
+                    direct_delivery_proofs: Some(Vec::new()),
                 },
                 PeerFrame::Publish {
                     message,
