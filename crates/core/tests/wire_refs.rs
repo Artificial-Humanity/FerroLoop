@@ -430,6 +430,7 @@ fn pr_policy_wire_types_round_trip_cleanly() {
                 project: "ferroloop".into(),
             },
         },
+        PolicyRefusal::AuthenticatedDirectorCallerRequired,
         PolicyRefusal::MissingValidApproval {
             head_sha: "abc1234".into(),
         },
