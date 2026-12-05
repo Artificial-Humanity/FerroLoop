@@ -31,10 +31,10 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         "01955f90-04c5-7a13-8bc2-a117218804a4",
     ];
     let host = std::env::var_os("FL_FIXTURE_BASELINE_HOST").map(std::path::PathBuf::from);
-    let f = Fixture::with_host(
+    let f = std::sync::Arc::new(Fixture::with_host(
         host.as_deref()
             .unwrap_or(Path::new(env!("CARGO_BIN_EXE_fl"))),
-    );
+    ));
     let root = f.root.path();
     std::fs::create_dir(root.join(".git")).unwrap();
     let config = root.join("codex-home");
@@ -60,21 +60,24 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     )
     .unwrap();
     let socket = config.join(fl_vendor_adapters::codex::CODEX_CONTROL_SOCKET_REL);
-    let unrelated_host = Fixture::new();
-    let admitted_endpoint = f.endpoint.clone();
-    let replacement_endpoint = unrelated_host.endpoint.clone();
+    let host_instance = |f: &Fixture| {
+        let response = f
+            .rpc()
+            .extension_request(fl_host_proto::ExtensionRequest::Capabilities)
+            .unwrap();
+        let fl_host_proto::ExtensionResponse::Capabilities { host, .. } = response else {
+            panic!("private Host did not report its instance")
+        };
+        host
+    };
+    let admitted_instance = host_instance(&f);
+    let private_host = std::sync::Arc::downgrade(&f);
     let app_server = mock_codex_app_server(&socket, &THREADS, move |thread| {
         if thread == THREADS[3] {
-            std::fs::rename(
-                replacement_endpoint.token_path(),
-                admitted_endpoint.token_path(),
-            )
-            .unwrap();
-            std::fs::rename(
-                replacement_endpoint.socket_path(),
-                admitted_endpoint.socket_path(),
-            )
-            .unwrap();
+            private_host
+                .upgrade()
+                .unwrap()
+                .replace_daemon(Path::new(env!("CARGO_BIN_EXE_fl")));
         }
     });
     let command = || {
@@ -498,6 +501,7 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         );
     }
     assert!(f.running("Ada.codex"));
+    let unrelated_host = Fixture::new();
     let mut wrong_host = command();
     wrong_host.env("FL_HOST_SOCK", unrelated_host.endpoint.socket_path());
     f.owner_lifecycle(
@@ -606,7 +610,7 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         fl_wire::identity::RouteTable::load(Some(&routes)).get("ada"),
         initial.get("ada")
     );
-    // Switch between two private Hosts after the thread is allocated and before spawn.
+    // Restart the private Host after the thread is allocated and before spawn.
     let refused = f.owner_spin_up_with_status(command(), request, 409, Some("ada"));
     assert!(
         refused["error"]
@@ -615,6 +619,7 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
             .contains("reserved Host slot"),
         "{refused}"
     );
+    assert_ne!(admitted_instance, host_instance(&f));
     assert!(
         f.rpc().list_sessions().unwrap().is_empty(),
         "replacement Host received a spawn"
