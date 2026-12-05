@@ -190,13 +190,22 @@ pub fn open_store_with(path: &Path, options: &StoreOptions) -> Result<AnyStore, 
 
 /// Open a bound store file directly, without auto-migration or a server lookup.
 pub fn open_store_file(path: &Path, kind: BackendKind) -> Result<AnyStore, StoreError> {
-    open_store_file_with_redb_retries(path, kind, StoreOptions::default().retries)
+    open_store_file_with_redb_retries(path, kind, StoreOptions::default().retries, false)
+}
+
+/// Open the exact registry for a repository binding edit without initialising a bare redb file.
+pub fn open_store_for_repository_binding(
+    path: &Path,
+    kind: BackendKind,
+) -> Result<AnyStore, StoreError> {
+    open_store_file_with_redb_retries(path, kind, StoreOptions::default().retries, true)
 }
 
 fn open_store_file_with_redb_retries(
     path: &Path,
     kind: BackendKind,
     redb_retries: u32,
+    require_redb_schema: bool,
 ) -> Result<AnyStore, StoreError> {
     if !path.is_file() {
         return Err(backend("the bound store file is unavailable"));
@@ -205,7 +214,11 @@ fn open_store_file_with_redb_retries(
         .map_err(|error| backend(error.to_string()))?;
     match kind {
         BackendKind::Redb => Ok(AnyStore {
-            backend: Backend::Redb(RedbStore::open_existing_with_retries(path, redb_retries)?),
+            backend: Backend::Redb(if require_redb_schema {
+                RedbStore::open_initialised_with_retries(path, redb_retries)?
+            } else {
+                RedbStore::open_existing_with_retries(path, redb_retries)?
+            }),
             label: path.display().to_string(),
             file: Some(path.to_owned()),
         }),
@@ -1017,7 +1030,7 @@ impl AnyStore {
                 file: Some(path.to_owned()),
             });
         }
-        open_store_file_with_redb_retries(path, kind, redb_retries)
+        open_store_file_with_redb_retries(path, kind, redb_retries, false)
     }
 
     pub fn kind(&self) -> BackendKind {

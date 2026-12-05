@@ -4,18 +4,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
 use crate::agent::AreaRecord;
+use crate::iri::Iri;
 use crate::state::{StateEntry, validate_slug};
 use crate::store::StoreError;
+use serde::{Deserialize, Serialize};
 
 use super::{parent_chain, runtime_value};
 
 pub const MAX_TRIAL_BINDINGS: usize = 256;
 pub const REPOSITORY_BINDINGS_SLUG: &str = "fl-authority-pr-repository-bindings";
 const MAX_REPOSITORY_BINDINGS: usize = 256;
+const AREA_EVENT_PREFIX: &str = "registry-event:";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,8 +68,7 @@ pub struct RepositoryKey {
 pub struct RepositoryBinding {
     pub repository: RepositoryKey,
     pub area: String,
-    // Registry areas have reusable slugs, not immutable IDs. An edit or
-    // replacement of the registered row needs a fresh verified binding.
+    // Earlier claims contain an unprefixed row digest and require a fresh verification.
     area_revision: String,
 }
 
@@ -104,12 +103,13 @@ impl RepositoryBindings {
     pub fn set(
         &mut self,
         repository: RepositoryKey,
-        area: &AreaRecord,
+        area: &str,
+        area_event: &Iri,
     ) -> Result<(Option<RepositoryBinding>, RepositoryBinding), TooManyRepositoryBindings> {
         let binding = RepositoryBinding {
             repository,
-            area: area.area_key.clone(),
-            area_revision: area_revision(area),
+            area: area.to_owned(),
+            area_revision: format!("{AREA_EVENT_PREFIX}{area_event}"),
         };
         let before = match self
             .0
@@ -138,6 +138,7 @@ impl RepositoryBindings {
         &self,
         repository: &RepositoryKey,
         areas: Vec<AreaRecord>,
+        area_events: &BTreeMap<String, Iri>,
     ) -> Result<PreviewScope<'_>, UnresolvedScope> {
         let mut claims = self.0.iter().filter(|row| &row.repository == repository);
         let claim = claims.next().ok_or(UnresolvedScope::NoBinding)?;
@@ -152,7 +153,9 @@ impl RepositoryBindings {
         if area.is_virtual() {
             return Err(UnresolvedScope::VirtualArea);
         }
-        if claim.area_revision != area_revision(area) {
+        if area_events.get(&claim.area).is_none_or(|id| {
+            claim.area_revision.strip_prefix(AREA_EVENT_PREFIX) != Some(id.as_str())
+        }) {
             return Err(UnresolvedScope::StaleArea);
         }
         preview_scope(&claim.area, areas)
@@ -167,11 +170,6 @@ impl RepositoryBinding {
     fn key(&self) -> (&RepositoryKey, &str) {
         (&self.repository, &self.area)
     }
-}
-
-fn area_revision(area: &AreaRecord) -> String {
-    let encoded = serde_json::to_vec(area).expect("validated area records serialize");
-    format!("{:x}", Sha256::digest(encoded))
 }
 
 impl TrialBindings {
@@ -263,28 +261,90 @@ mod tests {
         let other_id = repository("https://api.github.com", 11);
         let one = area("one", Some("/one"), None);
         let two = area("two", Some("/two"), None);
+        let one_event = crate::ids::seq_iri(1);
+        let two_event = crate::ids::seq_iri(2);
+        let area_events = BTreeMap::from([
+            ("one".into(), one_event.clone()),
+            ("two".into(), two_event.clone()),
+        ]);
         let mut bindings = RepositoryBindings::default();
-        bindings.set(enterprise.clone(), &two).unwrap();
-        bindings.set(public.clone(), &one).unwrap();
+        bindings.set(enterprise.clone(), "two", &two_event).unwrap();
+        bindings.set(public.clone(), "one", &one_event).unwrap();
         let areas = vec![one.clone(), two.clone()];
-        assert_eq!(bindings.scope(&public, areas.clone()).unwrap().area, "one");
         assert_eq!(
-            bindings.scope(&enterprise, areas.clone()).unwrap().area,
+            bindings
+                .scope(&public, areas.clone(), &area_events)
+                .unwrap()
+                .area,
+            "one"
+        );
+        assert_eq!(
+            bindings
+                .scope(&enterprise, areas.clone(), &area_events)
+                .unwrap()
+                .area,
             "two"
         );
         assert_eq!(
-            bindings.scope(&other_id, areas.clone()),
+            bindings.scope(&other_id, areas.clone(), &area_events),
             Err(UnresolvedScope::NoBinding)
         );
 
-        bindings.set(public.clone(), &two).unwrap();
+        bindings.set(public.clone(), "two", &two_event).unwrap();
         assert_eq!(
-            bindings.scope(&public, vec![one.clone()]),
+            bindings.scope(&public, vec![one.clone()], &area_events),
             Err(UnresolvedScope::SharedRepository)
         );
         assert!(bindings.remove(&public, "two").is_some());
-        assert_eq!(bindings.scope(&public, vec![one]).unwrap().area, "one");
-        assert_eq!(bindings.scope(&enterprise, vec![two]).unwrap().area, "two");
+        assert_eq!(
+            bindings
+                .scope(&public, vec![one], &area_events)
+                .unwrap()
+                .area,
+            "one"
+        );
+        assert_eq!(
+            bindings
+                .scope(&enterprise, vec![two], &area_events)
+                .unwrap()
+                .area,
+            "two"
+        );
+    }
+
+    #[test]
+    fn row_digest_claims_remain_listable_and_require_fresh_verification() {
+        let repository = repository("https://api.github.com", 10);
+        let record = area("target", Some("/target"), None);
+        let event = crate::ids::seq_iri(1);
+        let area_events = BTreeMap::from([("target".into(), event.clone())]);
+        let mut bindings: RepositoryBindings = serde_json::from_value(serde_json::json!([{
+            "repository": repository,
+            "area": "target",
+            "area_revision": "12cc5ee0ffac1533feb9618f773d6d00c83811adcc5c813427ce1846d1ddaae8"
+        }]))
+        .unwrap();
+        assert_eq!(
+            bindings.scope(&repository, vec![record.clone()], &area_events),
+            Err(UnresolvedScope::StaleArea)
+        );
+        assert_eq!(
+            serde_json::to_value(&bindings).unwrap()[0]["area"],
+            "target"
+        );
+        assert!(bindings.remove(&repository, "target").is_some());
+        bindings.set(repository.clone(), "target", &event).unwrap();
+        assert_eq!(
+            bindings.scope(&repository, vec![record.clone()], &BTreeMap::new()),
+            Err(UnresolvedScope::StaleArea)
+        );
+        assert_eq!(
+            bindings
+                .scope(&repository, vec![record], &area_events)
+                .unwrap()
+                .area,
+            "target"
+        );
     }
 
     #[test]

@@ -23,17 +23,15 @@
 use std::num::NonZeroU64;
 
 use fl_core::AreaRecord;
-use fl_core::authority::pr_target::{
-    REPOSITORY_BINDINGS_SLUG, RepositoryBindings, RepositoryKey, TrialBinding, TrialBindings,
-    preview_scope,
-};
-use fl_core::state::{StateConcern, StateScope, validate_slug};
-use fl_core::store::{AgentRegistry, StateStore, StoreError};
+use fl_core::authority::pr_target::{RepositoryKey, TrialBinding, TrialBindings, preview_scope};
+use fl_core::state::validate_slug;
+use fl_core::store::{AgentRegistry, StoreError};
 use fl_exec::stamp;
 use fl_github::pr::get_pr_base_repository;
-use fl_store::director::DirectorEdit;
+use fl_store::director::{DirectorEdit, RepositoryBindingSnapshot};
 use fl_store::{
-    BackendKind, FerroStore, RedbStore, choose_backend, open_store_file, physical_path,
+    BackendKind, FerroStore, RedbStore, choose_backend, open_store_for_repository_binding,
+    physical_path,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -114,7 +112,7 @@ fn owner_request(
     match (path, req.method.as_str()) {
         (PREVIEW, _) => preview_request(state, req),
         (BINDINGS, "GET") => match read_workspace_bindings(state) {
-            Ok((bindings, _)) => HttpResponse::json(200, json!({ "bindings": bindings })),
+            Ok(snapshot) => HttpResponse::json(200, json!({ "bindings": snapshot.bindings })),
             Err(_) => registry_unavailable(),
         },
         (BINDINGS, "POST") => bind_request(state, authority, req),
@@ -154,12 +152,16 @@ fn preview_request(state: &HubState, req: &HttpRequest) -> HttpResponse {
         };
         ("owner_trial", resolution_json(scope))
     } else {
-        let Ok((bindings, areas)) = read_workspace_bindings(state) else {
+        let Ok(snapshot) = read_workspace_bindings(state) else {
             return registry_unavailable();
         };
         (
             "owner_staged",
-            resolution_json(bindings.scope(&repository, areas)),
+            resolution_json(snapshot.bindings.scope(
+                &repository,
+                snapshot.areas,
+                &snapshot.area_events,
+            )),
         )
     };
     HttpResponse::json(
@@ -314,7 +316,7 @@ fn edit_binding(state: &HubState, authority: &HubAuthority, edit: DirectorEdit) 
     let Ok((path, backend)) = workspace_registry(state) else {
         return registry_unavailable();
     };
-    let Ok(store) = open_store_file(&path, backend) else {
+    let Ok(store) = open_store_for_repository_binding(&path, backend) else {
         return registry_unavailable();
     };
     match store.edit_director(&edit, stamp::now(), authority.actor_name()) {
@@ -387,22 +389,12 @@ fn read_workspace_areas(state: &HubState) -> Result<Vec<AreaRecord>, StoreError>
     }
 }
 
-fn read_workspace_bindings(
-    state: &HubState,
-) -> Result<(RepositoryBindings, Vec<AreaRecord>), StoreError> {
+fn read_workspace_bindings(state: &HubState) -> Result<RepositoryBindingSnapshot, StoreError> {
     let _guard = state.store_lock.lock().unwrap_or_else(|e| e.into_inner());
     let (path, backend) = workspace_registry(state)?;
     match backend {
         BackendKind::Ferro => FerroStore::read_repository_binding_snapshot(&path),
-        BackendKind::Redb => {
-            let store = RedbStore::open_read_only(&path, 20)?;
-            let bindings = RepositoryBindings::from_entry(store.get_state_by_key(
-                &StateScope::Workspace,
-                StateConcern::Runtime,
-                REPOSITORY_BINDINGS_SLUG,
-            )?)?;
-            Ok((bindings, store.list_areas()?))
-        }
+        BackendKind::Redb => RedbStore::read_repository_binding_snapshot(&path, 20),
     }
 }
 
@@ -420,6 +412,8 @@ mod tests {
     use crate::HubServerConfig;
     use crate::github_pr::HubGithub;
     use fl_core::at::At;
+    use fl_core::state::{StateConcern, StateScope};
+    use fl_core::store::StateStore;
     use fl_github::fake::{FakeGithub, FakePull};
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -689,6 +683,84 @@ mod tests {
             fixture.staged_preview().json_value().unwrap()["resolution"]["status"],
             "matched"
         );
+    }
+
+    #[test]
+    fn repository_binding_tracks_effective_area_events_on_both_backends() {
+        use fl_core::agent::{RegistryEvent, RegistryEventKind};
+
+        for backend in [BackendKind::Ferro, BackendKind::Redb] {
+            let fixture = Fixture::new(backend);
+            fixture.seed_areas();
+            let bind =
+                || fixture.binding_request("POST", OWNER, fixture.binding_payload("target", 1));
+            let resolution =
+                || fixture.staged_preview().json_value().unwrap()["resolution"].clone();
+            assert_eq!(bind().status, 200);
+            assert_eq!(resolution()["status"], "matched");
+
+            let (record, seen) = {
+                let store = fixture.state.open_store().unwrap();
+                let record = store.get_area("target").unwrap().unwrap();
+                let (_, seen) = store.registry_events_after(0).unwrap().pop().unwrap();
+                assert_eq!(seen.kind, RegistryEventKind::AreaUpsert(record.clone()));
+                (record, seen)
+            };
+            {
+                let store = fixture.state.open_store().unwrap();
+                // Replaying an event already present is not an effective area mutation.
+                store.import_registry_events(&[seen]).unwrap();
+            }
+            assert_eq!(resolution()["status"], "matched");
+
+            let stale = json!({"status": "unresolved", "reason": "stale_area"});
+            let imported = RegistryEvent {
+                event_id: fl_core::ids::seq_iri(1),
+                at: At::from_unix_millis(0),
+                by: record.by.clone(),
+                kind: RegistryEventKind::AreaUpsert(record.clone()),
+            };
+            {
+                let store = fixture.state.open_store().unwrap();
+                // The imported event is older by ID and timestamp, but effective in append order.
+                store.import_registry_events(&[imported]).unwrap();
+                assert_eq!(store.get_area("target").unwrap().as_ref(), Some(&record));
+            }
+            assert_eq!(resolution(), stale);
+            assert_eq!(bind().status, 200);
+
+            {
+                let store = fixture.state.open_store().unwrap();
+                assert!(
+                    store
+                        .delete_area("target", At::from_unix_millis(20), "owner")
+                        .unwrap()
+                );
+                store.upsert_area(record.clone()).unwrap();
+                assert_eq!(store.get_area("target").unwrap().as_ref(), Some(&record));
+            }
+            assert_eq!(resolution(), stale);
+            assert_eq!(bind().status, 200);
+            assert_eq!(resolution()["status"], "matched");
+        }
+    }
+
+    #[test]
+    fn repository_binding_does_not_initialise_bare_redb() {
+        use redb::ReadableDatabase;
+
+        let fixture = Fixture::new(BackendKind::Redb);
+        let path = &fixture.state.config.store_path;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        drop(redb::Database::create(path).unwrap());
+        let before = fs::read(path).unwrap();
+
+        let bind = fixture.binding_request("POST", OWNER, fixture.binding_payload("target", 1));
+        assert_eq!(bind.status, 503, "{bind:?}");
+        assert_eq!(fs::read(path).unwrap(), before);
+        let database = redb::ReadOnlyDatabase::open(path).unwrap();
+        let tx = database.begin_read().unwrap();
+        assert!(tx.list_tables().unwrap().next().is_none());
     }
 
     #[test]

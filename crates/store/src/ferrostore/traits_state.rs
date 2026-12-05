@@ -12,6 +12,7 @@ use super::doc::{
 use crate::director::{
     DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG,
     ProjectAreaBindings, ProjectAreaEdit, ProjectAreaOperation, ProjectAreaResolution,
+    RepositoryBindingSnapshot, effective_area_events,
 };
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
@@ -42,6 +43,14 @@ fn append_registry_event(txn: &mut super::Txn, ev: &RegistryEvent) -> Result<u64
     doc::put_json(txn, AGENT_EVENTS, &doc::key_u64(seq), ev)?;
     doc::put_json(txn, AGENT_EVENT_IDS, ev.event_id.as_str(), &seq)?;
     Ok(seq)
+}
+
+fn area_events_in(
+    txn: &super::Txn,
+    areas: &[AreaRecord],
+) -> Result<BTreeMap<String, Iri>, StoreError> {
+    let events = doc::scan_u64::<RegistryEvent>(txn, AGENT_EVENTS)?;
+    effective_area_events(areas, events.into_iter().rev().map(|(_, event)| Ok(event)))
 }
 
 fn append_state_revision(txn: &mut super::Txn, rev: &StateRevision) -> Result<u64, StoreError> {
@@ -358,10 +367,10 @@ fn delete_area_in(txn: &mut super::Txn, key: &str, at: At, by: &str) -> Result<b
 }
 
 impl FerroStore {
-    /// Read staged repository bindings and areas from one published, read-only snapshot.
+    /// Read staged bindings and their registry history from one published snapshot.
     pub fn read_repository_binding_snapshot(
         path: &std::path::Path,
-    ) -> Result<(RepositoryBindings, Vec<AreaRecord>), StoreError> {
+    ) -> Result<RepositoryBindingSnapshot, StoreError> {
         Self::read_existing_snapshot(path, |txn, label| {
             let key = state_key(
                 &StateScope::Workspace,
@@ -369,7 +378,13 @@ impl FerroStore {
                 REPOSITORY_BINDINGS_SLUG,
             )?;
             let bindings = RepositoryBindings::from_entry(state_by_key(txn, label, &key)?)?;
-            Ok((bindings, doc::scan_json(txn, AREAS)?))
+            let areas = doc::scan_json(txn, AREAS)?;
+            let area_events = area_events_in(txn, &areas)?;
+            Ok(RepositoryBindingSnapshot {
+                bindings,
+                areas,
+                area_events,
+            })
         })
     }
 
@@ -381,12 +396,12 @@ impl FerroStore {
     ) -> Result<(DirectorChange, String), DirectorEditError> {
         self.with_write(|txn| {
             let plan = match edit.plan(
-                at,
-                by,
+                (at, by),
                 |slug| self.authority_state_in(txn, slug),
                 |key| doc::get_json(txn, AREAS, key),
                 || doc::scan_json(txn, AREAS),
                 || doc::schema_version(txn),
+                |area| Ok(area_events_in(txn, std::slice::from_ref(area))?.remove(&area.area_key)),
             ) {
                 Ok(plan) => plan,
                 // Domain validation rejected the edit before staging any writes.

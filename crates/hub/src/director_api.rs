@@ -141,6 +141,7 @@ pub(crate) fn edit_error(e: &DirectorEditError) -> HttpResponse {
         DirectorEditError::ActivationUnavailable
         | DirectorEditError::WorkspaceHasParent(_)
         | DirectorEditError::ProjectChanged(_)
+        | DirectorEditError::UnverifiedRepositoryArea(_)
         | DirectorEditError::ProjectWorkspace(_)
         | DirectorEditError::ProjectAmbiguousAssignment(_)
         | DirectorEditError::TooManyRepositoryBindings(_)

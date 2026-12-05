@@ -1183,6 +1183,7 @@ dependencies = [
  "flate2",
  "globset",
  "libc",
+ "redb",
  "ring",
  "serde",
  "serde_json",
