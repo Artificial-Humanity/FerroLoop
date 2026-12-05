@@ -71,4 +71,5 @@ fl-host-proto = { path = "../../submodules/FerroHost/proto", features = ["hub-te
 # Real catalogs and host adapters for verifying the compiled launch plans in tests (#667).
 fl-vendor-adapter-compat = { path = "../vendor-adapter-compat" }
 fl-github = { path = "../github", features = ["fake"] }
+redb.workspace = true
 tempfile.workspace = true

@@ -345,6 +345,11 @@ pub fn parse_http_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, St
 
 /// Handle an incoming HTTP/1.1 request against [`HubState`] (spec §2.3, §3).
 pub fn handle_http_request(state: &HubState, req: &HttpRequest) -> HttpResponse {
+    // The Owner's advisory POST authenticates without opening the store and leaves
+    // mutation-driven caches intact even when the request is refused.
+    if let Some(resp) = crate::director_pr_target_api::route(state, req) {
+        return resp;
+    }
     let resp = route_http_request(state, req);
     if req.method != "GET" && req.method != "HEAD" {
         // A request that may have written the store: the next discovery or watch read takes a

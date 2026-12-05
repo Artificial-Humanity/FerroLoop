@@ -134,14 +134,17 @@ fn present_or_null<'de, D: serde::Deserializer<'de>>(
 
 pub(crate) fn edit_error(e: &DirectorEditError) -> HttpResponse {
     match e {
-        DirectorEditError::InvalidSetting(_) | DirectorEditError::UnknownWorkspace(_) => {
-            error(400, e.to_string())
-        }
+        DirectorEditError::InvalidSetting(_)
+        | DirectorEditError::UnknownWorkspace(_)
+        | DirectorEditError::InvalidRepositoryArea(_) => error(400, e.to_string()),
+        DirectorEditError::UnknownRepositoryBinding => error(404, e.to_string()),
         DirectorEditError::ActivationUnavailable
         | DirectorEditError::WorkspaceHasParent(_)
         | DirectorEditError::ProjectChanged(_)
+        | DirectorEditError::UnverifiedRepositoryArea(_)
         | DirectorEditError::ProjectWorkspace(_)
         | DirectorEditError::ProjectAmbiguousAssignment(_)
+        | DirectorEditError::TooManyRepositoryBindings(_)
         | DirectorEditError::ProjectHasChild { .. } => error(409, e.to_string()),
         DirectorEditError::ParentLink(link) => {
             let status = match link {
@@ -218,6 +221,14 @@ fn apply_edit(state: &HubState, authority: &HubAuthority, edit: DirectorEdit) ->
         Err(e) => return edit_error(&e),
     };
     drop(store);
+    edit_response(state, change, audit)
+}
+
+pub(crate) fn edit_response(
+    state: &HubState,
+    change: DirectorChange,
+    audit: String,
+) -> HttpResponse {
     let (event, body) = match change {
         DirectorChange::Setting(setting) => (
             "director_model.setting_changed",
@@ -227,6 +238,16 @@ fn apply_edit(state: &HubState, authority: &HubAuthority, edit: DirectorEdit) ->
             "area.parent_changed",
             json!({ "area": area, "audit": audit }),
         ),
+        DirectorChange::RepositoryBinding {
+            repository,
+            area,
+            bound,
+        } => {
+            return HttpResponse::json(
+                200,
+                json!({ "repository": repository, "area": area, "bound": bound, "audit": audit }),
+            );
+        }
     };
     state.broadcast("projects", event, body.clone());
     HttpResponse::json(200, body)
