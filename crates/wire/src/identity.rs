@@ -531,7 +531,8 @@ impl HostedCodexAssistantBinding {
             && generation.is_some()
             && generation == self.generation.as_deref()
             && route.session_identity().is_some_and(|(vendor, thread)| {
-                vendor == "codex" && self.native_thread.as_deref().is_none_or(|id| id == thread)
+                vendor == codex_route::VENDOR_ID
+                    && self.native_thread.as_deref().is_none_or(|id| id == thread)
             })
     }
 }
@@ -567,11 +568,11 @@ pub fn hosted_codex_assistant_binding<S: StateStore>(
         || value["session_id"]
             .as_str()
             .and_then(|raw| parse_hosted_identity(raw).ok())
-            .is_none_or(|(vendor, owner)| vendor != "codex" || owner != persona)
+            .is_none_or(|(vendor, owner)| vendor != codex_route::VENDOR_ID || owner != persona)
         || value["persona"]
             .as_str()
             .is_none_or(|name| !name.eq_ignore_ascii_case(&persona))
-        || value["vendor"].as_str().map(canonical_vendor_id) != Some("codex")
+        || value["vendor"].as_str().map(canonical_vendor_id) != Some(codex_route::VENDOR_ID)
     {
         return Ok(None);
     }

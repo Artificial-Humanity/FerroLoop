@@ -2510,10 +2510,10 @@ fn vendor_hook_response(
             Ok(Some(binding)) => {
                 let routes = RouteTable::load(Some(&resolve_routes_path_for(&hook_env)));
                 let entry = routes.get(&persona);
-                if !binding.allows_route(&persona, entry)
-                    || entry.and_then(|entry| entry.route.session_identity())
-                        != Some(("codex", session_id.as_str()))
-                {
+                let thread = entry
+                    .and_then(|entry| entry.route.codex_binding())
+                    .and_then(|route| route.normalized_thread_id());
+                if !binding.allows_route(&persona, entry) || thread != Some(session_id.as_str()) {
                     return Ok(json!({}));
                 }
             }
@@ -5219,23 +5219,25 @@ pub(crate) mod tests {
             );
         }
 
-        // A foreign inherited hosted identity causes the guard to discard the supplied
-        // generation. The registration itself may succeed, but it must not report full
-        // hydration success or write an acknowledgement for this attempt.
-        assert_eq!(
-            execute_register_with_hydration_env(
-                &env,
-                "Feira".into(),
-                "ferroloop".into(),
-                "assistant".into(),
-                None,
-                true,
-                Some(&g1),
-                Some("claude:someone-else"),
-            )
-            .unwrap(),
-            3
+        // A foreign inherited hosted identity cannot publish a route or acknowledge this launch.
+        let binding_refusal = (
+            1,
+            "route registration failed: refused route registration for `feira`: hosted Codex launch does not match the current native binding".to_owned(),
         );
+        let route_before_foreign = rig.route_of("feira");
+        let err = execute_register_with_hydration_env(
+            &env,
+            "Feira".into(),
+            "ferroloop".into(),
+            "assistant".into(),
+            None,
+            true,
+            Some(&g1),
+            Some("claude:someone-else"),
+        )
+        .unwrap_err();
+        assert_eq!(err, binding_refusal);
+        assert_eq!(rig.route_of("feira"), route_before_foreign);
         {
             use fl_core::StateStore;
             let store = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
@@ -5336,21 +5338,20 @@ pub(crate) mod tests {
             );
         }
 
-        // Registration without AGENT_HYDRATION_GENERATION is not subject to generation fencing.
-        assert_eq!(
-            execute_register_with_hydration_env(
-                &env,
-                "Feira".into(),
-                "ferroloop".into(),
-                "assistant".into(),
-                None,
-                true,
-                None,
-                None,
-            )
-            .unwrap(),
-            0
-        );
+        // Removing the stale generation still cannot rebind an active hosted persona.
+        let err = execute_register_with_hydration_env(
+            &env,
+            "Feira".into(),
+            "ferroloop".into(),
+            "assistant".into(),
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, binding_refusal);
+        assert_eq!(rig.route_of("feira"), Some(route_entry.route.clone()));
 
         // I1: Inherited token for `feira` (via AGENT_PERSONA=feira or FL_HOSTED_ID=claude:feira)
         // must not fence or write a receipt when registering a different persona `Kacey`, even
@@ -7303,7 +7304,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn claude_resume_same_session_id_and_codex_same_vendor_refresh_succeed_over_live_explicit_incumbent()
+    fn claude_resume_same_session_id_and_external_codex_refresh_succeed_over_live_explicit_incumbent()
      {
         let rig = HookRig::new(Some("feira"));
         let env = StateEnv {
@@ -7354,19 +7355,16 @@ pub(crate) mod tests {
                 if pid == new_pid && session_id == "019d0000-0000-7000-8000-000000000123"
         ));
 
-        // 2. Codex session re-registering over a live explicit `VendorRoute::Codex` incumbent
-        // (via both hook and `fl wire register`) succeeds cleanly!
+        // 2. An external Codex session can refresh an explicit route through the hook
+        // and `fl wire register`.
         let mut codex_table = RouteTable::default();
-        codex_table.upsert_explicit_with_meta(
+        codex_table.upsert_explicit(
             "feira",
             VendorRoute::Codex {
                 thread_id: "thread-codex-1".into(),
                 cwd: Some(rig.dir.path().to_path_buf()),
             },
             now_at(),
-            Some("codex:feira".into()),
-            Some("gen-1".into()),
-            false,
         );
         codex_table.save(Some(&rig.routes_path())).unwrap();
 

@@ -2617,7 +2617,7 @@ const AGENT_REGISTRY_CASES: usize = 14;
 /// How many cases [`state_store`] runs. Update deliberately — see [`run_suite`].
 const STATE_STORE_CASES: usize = 11;
 /// How many cases [`message_store`] runs. Update deliberately — see [`run_suite`].
-const MESSAGE_STORE_CASES: usize = 12;
+const MESSAGE_STORE_CASES: usize = 13;
 /// How many cases [`workflow_store`] runs. Update deliberately — see [`run_suite`].
 const WORKFLOW_STORE_CASES: usize = 3;
 
@@ -2676,6 +2676,7 @@ pub fn message_store<S: MessageStore + AgentRegistry + Catalog + Handles, G>(
         offline_agent_id_collision_alias_preserves_wire_inbox_and_ack::<S>,
         prune_wire_removes_only_acked_or_expired_transient_messages_before_cutoff::<S>,
         send_wire_once_is_atomic_and_deduplicates_until_retention::<S>,
+        mark_existing_wire_message_for_daemon_delivery::<S>,
     ];
     run_suite("message-store", MESSAGE_STORE_CASES, cases, make);
 }
@@ -5662,6 +5663,46 @@ fn send_wire_once_is_atomic_and_deduplicates_until_retention<S: MessageStore + A
         1
     );
     assert!(s.send_wire_once_awaiting_daemon(args).unwrap().is_some());
+}
+
+fn mark_existing_wire_message_for_daemon_delivery<S: MessageStore>(s: &S) {
+    use crate::ferrowire::{
+        DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
+    };
+
+    let (message, receipts) = s
+        .send_wire(SendWireArgs {
+            id: None,
+            sender_id: None,
+            sender_name: "jarvis".into(),
+            sender_host: None,
+            to: WireAddress::AgentName("ferris".into()),
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: true,
+            subject: "Pending".into(),
+            body: "Awaiting a hosted route".into(),
+            reply_to: None,
+            thread_id: None,
+            deadline_at: None,
+            at: At::from_unix_millis(10),
+        })
+        .unwrap();
+    let id = message.id;
+    assert_eq!(receipts[0].status, DeliveryStatus::Pending);
+    assert_eq!(receipts[0].attempts, 0);
+    assert!(s.list_wire_awaiting_daemon().unwrap().is_empty());
+    let queued_at = At::from_unix_millis(11);
+    s.mark_wire_awaiting_daemon(&id, queued_at.clone()).unwrap();
+    s.mark_wire_awaiting_daemon(&id, At::from_unix_millis(12))
+        .unwrap();
+    assert_eq!(
+        s.list_wire_awaiting_daemon().unwrap(),
+        vec![(id.clone(), queued_at)]
+    );
+    assert_eq!(s.list_wire_receipts(&id).unwrap(), receipts);
+    s.clear_wire_awaiting_daemon(&id).unwrap();
+    assert!(s.list_wire_awaiting_daemon().unwrap().is_empty());
 }
 
 fn prune_wire_removes_only_acked_or_expired_transient_messages_before_cutoff<S: MessageStore>(
