@@ -34,9 +34,10 @@ use crate::state::{
 use crate::store::{StateStore, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// The most parent links an ancestry walk follows before it reports [`AreaTreeError::TooDeep`].
+/// The most parent links the legacy [`parent_chain`] follows before it reports
+/// [`AreaTreeError::TooDeep`].
 pub const MAX_AREA_DEPTH: usize = 32;
 
 /// The label of the Workspace level when no Workspace area is configured.
@@ -59,13 +60,31 @@ pub fn parent_chain(
     areas: &BTreeMap<String, AreaRecord>,
     area: &AreaRecord,
 ) -> Result<Vec<String>, AreaTreeError> {
-    let mut chain: Vec<String> = Vec::new();
+    walk_parent_chain(areas, area, Some(MAX_AREA_DEPTH))
+        .map(|chain| chain.into_iter().map(str::to_owned).collect())
+}
+
+/// Verify and return the full chain of stored parent keys, nearest first.
+pub fn complete_parent_chain<'a>(
+    areas: &'a BTreeMap<String, AreaRecord>,
+    area: &'a AreaRecord,
+) -> Result<Vec<&'a str>, AreaTreeError> {
+    walk_parent_chain(areas, area, None)
+}
+
+fn walk_parent_chain<'a>(
+    areas: &'a BTreeMap<String, AreaRecord>,
+    area: &'a AreaRecord,
+    max_links: Option<usize>,
+) -> Result<Vec<&'a str>, AreaTreeError> {
+    let mut chain = Vec::new();
+    let mut seen = BTreeSet::new();
     let mut current = area;
     while let Some(parent) = current.parent.as_deref() {
-        if parent == area.area_key || chain.iter().any(|seen| seen == parent) {
+        if parent == area.area_key || !seen.insert(parent) {
             return Err(AreaTreeError::Cycle(parent.to_string()));
         }
-        if chain.len() >= MAX_AREA_DEPTH {
+        if max_links.is_some_and(|limit| chain.len() >= limit) {
             return Err(AreaTreeError::TooDeep(area.area_key.clone()));
         }
         let Some(next) = areas.get(parent) else {
@@ -74,7 +93,7 @@ pub fn parent_chain(
                 parent: parent.to_string(),
             });
         };
-        chain.push(parent.to_string());
+        chain.push(parent);
         current = next;
     }
     Ok(chain)
@@ -122,24 +141,13 @@ pub fn relink_area(
         return Err(ParentLinkError::UnknownParent(parent));
     }
     updated.parent = Some(parent.clone());
-    let mut after = areas.clone();
-    after.insert(key.clone(), updated.clone());
-    match parent_chain(&after, &updated) {
+    // Walk from the proposed record. Revisiting the edited key is a cycle,
+    // so the walk never depends on its old parent. Any other chain that
+    // reaches the edited area gains this verified suffix; the rest are unchanged.
+    match complete_parent_chain(areas, &updated) {
         Ok(_) => {}
         Err(AreaTreeError::Cycle(_)) => return Err(ParentLinkError::Cycle { area: key, parent }),
         Err(source) => {
-            return Err(ParentLinkError::Broken {
-                area: key,
-                parent,
-                source,
-            });
-        }
-    }
-    for (other, record) in &after {
-        if other != &key
-            && parent_chain(areas, &areas[other]).is_ok()
-            && let Err(source) = parent_chain(&after, record)
-        {
             return Err(ParentLinkError::Broken {
                 area: key,
                 parent,
@@ -594,6 +602,33 @@ mod tests {
     }
 
     #[test]
+    fn parent_chain_preserves_diagnostic_precedence_at_the_depth_limit() {
+        let start = format!("n{MAX_AREA_DEPTH}");
+        let mut rows = vec![area("n0", Some(&start))];
+        for i in 1..=MAX_AREA_DEPTH {
+            rows.push(area(&format!("n{i}"), Some(&format!("n{}", i - 1))));
+        }
+        let mut areas = map(&rows);
+        assert_eq!(
+            parent_chain(&areas, &areas[&start]),
+            Err(AreaTreeError::Cycle(start.clone()))
+        );
+
+        areas.get_mut("n0").unwrap().parent = Some("missing".into());
+        assert_eq!(
+            parent_chain(&areas, &areas[&start]),
+            Err(AreaTreeError::TooDeep(start.clone()))
+        );
+        assert_eq!(
+            complete_parent_chain(&areas, &areas[&start]),
+            Err(AreaTreeError::UnknownParent {
+                area: "n0".into(),
+                parent: "missing".into(),
+            })
+        );
+    }
+
+    #[test]
     fn relink_refuses_cycles_unknown_areas_and_self_and_clears() {
         let areas = map(&[area("a", None), area("b", Some("a")), area("c", Some("b"))]);
         assert_eq!(
@@ -626,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn relink_refuses_a_link_that_makes_a_subtree_too_deep() {
+    fn relink_accepts_a_link_that_moves_a_deep_subtree() {
         let mut list = vec![area("n0", None)];
         for i in 1..MAX_AREA_DEPTH {
             list.push(area(&format!("n{i}"), Some(&format!("n{}", i - 1))));
@@ -638,18 +673,21 @@ mod tests {
             Ok(ref rec) if rec.parent.as_deref() == Some("top")
         ));
         list.push(area("top2", None));
-        let deeper = {
-            let mut m = map(&list);
-            m.insert("top".into(), area("top", Some("top2")));
-            m
-        };
-        assert!(matches!(
-            relink_area(&deeper, "n0", Some("top")),
-            Err(ParentLinkError::Broken {
-                source: AreaTreeError::TooDeep(_),
-                ..
-            })
-        ));
+        let mut deeper = map(&list);
+        deeper.insert("top".into(), area("top", Some("top2")));
+        deeper.insert(
+            "n0".into(),
+            relink_area(&deeper, "n0", Some("top")).unwrap(),
+        );
+        let leaf = &deeper[&format!("n{}", MAX_AREA_DEPTH - 1)];
+        assert_eq!(
+            complete_parent_chain(&deeper, leaf).unwrap().len(),
+            MAX_AREA_DEPTH + 1
+        );
+        assert_eq!(
+            parent_chain(&deeper, leaf),
+            Err(AreaTreeError::TooDeep(leaf.area_key.clone()))
+        );
     }
 
     #[test]
@@ -676,13 +714,13 @@ mod tests {
                 ..
             })
         ));
-        assert!(matches!(
-            relink_area(&areas, "edited", Some(&format!("n{MAX_AREA_DEPTH}"))),
-            Err(ParentLinkError::Broken {
-                source: AreaTreeError::TooDeep(_),
-                ..
-            })
-        ));
+        let deep_parent = format!("n{MAX_AREA_DEPTH}");
+        assert_eq!(
+            relink_area(&areas, "edited", Some(&deep_parent))
+                .unwrap()
+                .parent,
+            Some(deep_parent)
+        );
         assert_eq!(relink_area(&areas, "edited", None).unwrap().parent, None);
         assert_eq!(
             relink_area(&areas, "edited", Some("root"))

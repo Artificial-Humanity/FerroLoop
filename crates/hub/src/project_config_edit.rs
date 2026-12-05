@@ -464,11 +464,12 @@ pub(crate) fn apply(
     store: &AnyStore,
     edit: &ProjectAreaEdit<'_>,
     mutation: Option<ConfigMutation>,
+    bindings: fl_store::director::ProjectAreaBindings<'_>,
     check: impl Fn(&DocumentMut) -> Result<(), InitError>,
 ) -> Result<Result<(), DirectorEditError>, InitError> {
     let Some(mutation) = mutation else {
         check(&snapshot.current_document()?)?;
-        return Ok(store.edit_project_areas(edit));
+        return Ok(store.edit_project_areas_with_bindings(edit, None, bindings));
     };
     let slug: &str = match edit {
         ProjectAreaEdit::Publish { area, .. } => &area.area_key,
@@ -485,7 +486,7 @@ pub(crate) fn apply(
     if change.reconcile(config, Some(&check))?.is_none() {
         // The current config already reflects the intended result. The registry can proceed
         // without having a config operation to recover.
-        return Ok(store.edit_project_areas(edit));
+        return Ok(store.edit_project_areas_with_bindings(edit, None, bindings));
     }
     let journal = journal_path(store_path);
     crate::project_delete::fault_write_config()?;
@@ -506,7 +507,7 @@ pub(crate) fn apply(
         intent.finish(&journal, ProjectAreaResolution::Cancelled)?;
         return Err(err);
     }
-    let result = store.edit_project_areas_with_receipt(edit, &intent.operation);
+    let result = store.edit_project_areas_with_bindings(edit, Some(&intent.operation), bindings);
     #[cfg(test)]
     let result = if result.is_ok() && {
         use crate::project_delete::hooks::{Fault, fails};

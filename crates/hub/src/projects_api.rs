@@ -1,9 +1,9 @@
 //! `GET /api/v1/projects`, `POST /api/v1/projects`, `PATCH /api/v1/projects/:slug` and
 //! `DELETE /api/v1/projects/:slug`.
 //!
-//! One shape describes a project everywhere (`ProjectSummary` in [`crate::project_list`], plus
-//! the artifacts-directory fields the Settings screen reads): the list, a creation and an
-//! update all return it. Creating and updating are Owner only: they write the Owner's config
+//! The default list, a creation and an update share one project shape (`ProjectSummary` in
+//! [`crate::project_list`], plus the artifacts-directory fields the Settings screen reads).
+//! Creating and updating are Owner only: they write the Owner's config
 //! and may run `git init` in a directory. The flows are the ones `fl project` runs
 //! ([`crate::project_init`], [`crate::project_list`]), in the Hub's home: the config is
 //! `<home>/.config/fl/config.toml`, a project's store is `<home>/.local/share/fl/<slug>.fls`,
@@ -20,11 +20,15 @@ use crate::project_delete::{
     DeleteActor, DeleteContext, DeleteError, DeleteRequest, delete_project_in,
     locate_workspace_roots,
 };
+use crate::project_hierarchy::HierarchyProjection;
 use crate::project_init::{
     Credential, InitError, InitPaths, InitPolicy, InitRequest, ProjectKind, VirtualRequest,
-    canonical_root, create_virtual_with_policy, init_project_with_policy, user_config_path,
+    canonical_root, checked_slug, create_virtual_with_policy, init_project_with_policy,
+    user_config_path,
 };
-use crate::project_list::{ProjectSummary, UpdateRequest, list_projects, update_project};
+use crate::project_list::{
+    ProjectSummary, UpdateRequest, list_projects_with_projection, update_project,
+};
 use crate::{HubState, ProjectOpenError, artifact_dirs, records};
 
 fn error_response(status: u16, message: &str) -> HttpResponse {
@@ -85,6 +89,7 @@ fn summary_json(
     state: &HubState,
     settings: &crate::settings::Settings,
     p: &ProjectSummary,
+    projection: HierarchyProjection,
 ) -> Value {
     let mut out = serde_json::to_value(p).unwrap_or(Value::Null);
     let legacy = match p.kind {
@@ -98,6 +103,9 @@ fn summary_json(
     };
     if let (Some(out), Some(legacy)) = (out.as_object_mut(), legacy.as_object()) {
         out.extend(legacy.clone());
+        if projection == HierarchyProjection::ParentsOnly {
+            out.remove("ancestors");
+        }
     }
     out
 }
@@ -106,24 +114,38 @@ fn list_with_held(
     paths: &InitPaths,
     hints: &[crate::project_list::StoreHint],
     ws: &fl_store::AnyStore,
+    projection: HierarchyProjection,
 ) -> Result<Vec<ProjectSummary>, InitError> {
     let held = ws
         .list_projects()
         .map_err(|e| InitError::Failed(format!("workspace store: {e}")))?;
-    list_projects(&paths.config_path, hints, &held, ws)
+    list_projects_with_projection(
+        Some(&paths.store_dir),
+        &paths.config_path,
+        hints,
+        &held,
+        ws,
+        projection,
+    )
 }
 
-fn summary_of(state: &HubState, paths: &InitPaths, slug: &str) -> Result<Value, HttpResponse> {
+fn summary_of(
+    state: &HubState,
+    paths: &InitPaths,
+    slug: &str,
+    projection: HierarchyProjection,
+) -> Result<Value, HttpResponse> {
     let hints = records::project_store_hints(state, hub_home_dir(state).as_deref());
     let ws = state
         .open_store()
         .map_err(|_| error_response(503, "workspace store unavailable"))?;
-    let listed = list_with_held(paths, &hints, &ws).map_err(|e| init_error_response(&e))?;
+    let listed =
+        list_with_held(paths, &hints, &ws, projection).map_err(|e| init_error_response(&e))?;
     let settings = artifact_dirs::current_settings(state);
     listed
         .iter()
         .find(|p| p.slug == slug)
-        .map(|p| summary_json(state, &settings, p))
+        .map(|p| summary_json(state, &settings, p, projection))
         .ok_or_else(|| error_response(500, "the project vanished while it was reported"))
 }
 
@@ -140,7 +162,7 @@ fn check_root(state: &HubState, path: &std::path::Path) -> Result<(), HttpRespon
 }
 
 /// `GET /api/v1/projects`: `{"projects": [ProjectSummary, ...]}`, by slug.
-pub(crate) fn handle_get_projects(state: &HubState) -> HttpResponse {
+pub(crate) fn handle_get_projects(state: &HubState, req: &HttpRequest) -> HttpResponse {
     let paths = match hub_paths(state) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -150,14 +172,15 @@ pub(crate) fn handle_get_projects(state: &HubState) -> HttpResponse {
         Ok(ws) => ws,
         Err(_) => return error_response(503, "workspace store unavailable"),
     };
-    let listed = match list_with_held(&paths, &hints, &ws) {
+    let projection = HierarchyProjection::from_request(req);
+    let listed = match list_with_held(&paths, &hints, &ws, projection) {
         Ok(l) => l,
         Err(e) => return init_error_response(&e),
     };
     let settings = artifact_dirs::current_settings(state);
     let projects: Vec<Value> = listed
         .iter()
-        .map(|p| summary_json(state, &settings, p))
+        .map(|p| summary_json(state, &settings, p, projection))
         .collect();
     HttpResponse::json(200, json!({ "projects": projects }))
 }
@@ -168,6 +191,9 @@ struct CreateProjectBody {
     name: Option<String>,
     slug: Option<String>,
     kind: Option<String>,
+    /// Select a registered parent by slug. `name` is then a single leaf label.
+    #[serde(default, deserialize_with = "deserialize_parent")]
+    parent: Option<String>,
     #[serde(default)]
     create_parent: bool,
     /// Consent to raise the workspace store format if this creates its first parent link.
@@ -186,6 +212,10 @@ struct CreateProjectBody {
     virtual_group: Option<bool>,
 }
 
+fn deserialize_parent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(d).map(Some)
+}
+
 /// A string field where an empty one means absent.
 fn present(s: Option<String>) -> Option<String> {
     s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -194,6 +224,7 @@ fn present(s: Option<String>) -> Option<String> {
 /// `POST /api/v1/projects`. Owner only. Creates a directory-backed project (`kind` "project",
 /// the default: `path` required, `git_init` default false) or a virtual group (`kind`
 /// "virtual", or `virtual: true`: `path`, `git_init`, `github` and `credential` are ignored).
+/// An explicit `parent` requests create-or-retry and returns a compact summary.
 /// `201` with the summary for a new one, `200` when it was already there.
 pub(crate) fn handle_post_projects(
     state: &HubState,
@@ -225,6 +256,18 @@ pub(crate) fn handle_post_projects(
         Err(resp) => return resp,
     };
     let name = present(body.name);
+    let parent = match body.parent.as_deref().map(checked_slug).transpose() {
+        Ok(parent) => parent,
+        Err(e) => return error_response(400, &format!("parent: {e}")),
+    };
+    if parent.is_some() {
+        if name.as_deref().is_none_or(|name| name.contains('/')) {
+            return error_response(400, "`parent` requires a single leaf `name` without '/'");
+        }
+        if body.create_parent {
+            return error_response(400, "`create_parent` cannot be true with `parent`");
+        }
+    }
     let slug = present(body.slug);
     let purpose = present(body.purpose);
     let by = authority.actor_name().to_string();
@@ -232,6 +275,7 @@ pub(crate) fn handle_post_projects(
     let policy = InitPolicy {
         create_only: body.create_only,
         owner_raise_format: Some(body.raise_format),
+        parent: parent.as_deref(),
     };
     let outcome = match kind {
         ProjectKind::Virtual => {
@@ -280,7 +324,12 @@ pub(crate) fn handle_post_projects(
         Ok(o) => o,
         Err(e) => return init_error_response(&e),
     };
-    match summary_of(state, &paths, &outcome.slug) {
+    let projection = if parent.is_some() {
+        HierarchyProjection::ParentsOnly
+    } else {
+        HierarchyProjection::Full
+    };
+    match summary_of(state, &paths, &outcome.slug, projection) {
         Ok(summary) => {
             state.broadcast("projects", "project.created", summary.clone());
             HttpResponse::json(if outcome.registered { 201 } else { 200 }, summary)
@@ -358,7 +407,7 @@ pub(crate) fn handle_patch_project(
     if let Err(e) = updated {
         return init_error_response(&e);
     }
-    match summary_of(state, &paths, &slug) {
+    match summary_of(state, &paths, &slug, HierarchyProjection::Full) {
         Ok(summary) => {
             state.broadcast("projects", "project.updated", summary.clone());
             HttpResponse::json(200, summary)

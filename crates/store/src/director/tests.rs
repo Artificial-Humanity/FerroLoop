@@ -2,7 +2,7 @@ use std::sync::Barrier;
 
 use fl_core::authority::read_director_setting;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
-use fl_core::store::{AgentRegistry, StateStore};
+use fl_core::store::{AgentRegistry, Catalog, StateStore};
 use tempfile::TempDir;
 
 use super::*;
@@ -53,6 +53,7 @@ fn registry_import_tree_rejects_dangling_links_and_cycles() {
     );
     assert_registry_import_tree_error(
         vec![
+            registry_import_area("z", Some("missing")),
             registry_import_area("a", Some("b")),
             registry_import_area("b", Some("a")),
         ],
@@ -62,26 +63,16 @@ fn registry_import_tree_rejects_dangling_links_and_cycles() {
 }
 
 #[test]
-fn registry_import_tree_enforces_the_parent_depth_limit() {
-    use fl_core::authority::MAX_AREA_DEPTH;
-
+fn registry_import_tree_reuses_a_verified_deep_suffix() {
     let setting = DirectorSetting::default();
-    let mut areas: Vec<_> = (0..=MAX_AREA_DEPTH)
+    let mut areas: Vec<_> = (0..=70)
         .map(|index| {
-            let parent = index.checked_sub(1).map(|parent| format!("area-{parent}"));
-            registry_import_area(&format!("area-{index}"), parent.as_deref())
+            let parent = (index < 70).then(|| format!("area-{:02}", index + 1));
+            registry_import_area(&format!("area-{index:02}"), parent.as_deref())
         })
         .collect();
-    validate_registry_import_tree(areas.clone(), &setting).unwrap();
-    areas.push(registry_import_area(
-        "too-deep",
-        Some(&format!("area-{MAX_AREA_DEPTH}")),
-    ));
-    assert_registry_import_tree_error(
-        areas,
-        &setting,
-        "registry import exceeds the area parent depth limit",
-    );
+    areas.push(registry_import_area("branch", Some("area-01")));
+    validate_registry_import_tree(areas, &setting).unwrap();
 }
 
 #[test]
@@ -341,6 +332,162 @@ fn director_owner_edits_use_remote_ferrostore_transactions() {
 }
 
 #[test]
+fn project_catalog_removals_commit_with_the_area_and_receipt_on_both_engines() {
+    use fl_core::store::Tracker;
+
+    for_each_engine(|store| {
+        let at = At::from_unix_millis(20);
+        seed_director_areas(store, &at, &["leaf"]);
+        let area = store.get_area("leaf").unwrap().unwrap();
+        let first = store.add_project("/workspace/leaf").unwrap();
+        let second = store.add_project("/sibling/leaf").unwrap();
+        let catalog = store.list_projects().unwrap();
+        let edit = ProjectAreaEdit::Delete {
+            key: "leaf",
+            before: Some(&area),
+            owner: true,
+            at: &at,
+            by: "owner",
+        };
+        let operation = store.prepare_project_area_operation().unwrap();
+        let bindings = ProjectAreaBindings {
+            catalog: Some(&catalog),
+            ..Default::default()
+        };
+        store.set_project_root(&second, "/sibling/other").unwrap();
+        assert!(matches!(
+            store.edit_project_areas_with_bindings(&edit, Some(&operation), bindings),
+            Err(DirectorEditError::ProjectChanged(_))
+        ));
+        assert_eq!(store.get_area("leaf").unwrap().as_ref(), Some(&area));
+        let current = store.get_project(&first).unwrap().unwrap();
+        let selection = std::slice::from_ref(&current);
+        let bindings = ProjectAreaBindings {
+            catalog: Some(selection),
+            ..Default::default()
+        };
+        store
+            .edit_project_areas_with_bindings(&edit, Some(&operation), bindings)
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_project_area_operation(&operation, at.clone())
+                .unwrap(),
+            ProjectAreaResolution::Committed
+        );
+        assert!(store.get_area("leaf").unwrap().is_none());
+        assert!(store.get_project(&first).unwrap().is_none());
+        assert_eq!(
+            store.get_project(&second).unwrap().unwrap().root,
+            "/sibling/other"
+        );
+
+        // Data added after preflight cancels all rows and the area in that transaction.
+        seed_director_areas(store, &at, &["busy"]);
+        let area = store.get_area("busy").unwrap().unwrap();
+        let one = store.add_project("/one/busy").unwrap();
+        let two = store.add_project("/two/busy").unwrap();
+        let catalog = [
+            store.get_project(&one).unwrap().unwrap(),
+            store.get_project(&two).unwrap().unwrap(),
+        ];
+        let edit = ProjectAreaEdit::Delete {
+            key: "busy",
+            before: Some(&area),
+            owner: true,
+            at: &at,
+            by: "owner",
+        };
+        store.check_project_area_edit(&edit).unwrap();
+        store.add_record(&two, "retained").unwrap();
+        let operation = store.prepare_project_area_operation().unwrap();
+        let bindings = ProjectAreaBindings {
+            catalog: Some(&catalog),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .edit_project_areas_with_bindings(&edit, Some(&operation), bindings)
+                .unwrap_err()
+                .to_string()
+                .contains("records")
+        );
+        assert_eq!(
+            store
+                .resolve_project_area_operation(&operation, at)
+                .unwrap(),
+            ProjectAreaResolution::Cancelled
+        );
+        assert_eq!(store.get_area("busy").unwrap().as_ref(), Some(&area));
+        assert!(store.get_project(&one).unwrap().is_some());
+        assert!(store.get_project(&two).unwrap().is_some());
+    });
+}
+
+#[test]
+fn director_edits_can_relink_a_subtree_beyond_64_links_on_both_engines() {
+    for_each_engine(|store| {
+        let at = At::from_unix_millis(10);
+        seed_director_areas(store, &at, &["root", "moved", "new-child"]);
+        let descendants = (1..=65)
+            .map(|depth| {
+                let name = format!("descendant-{depth:02}");
+                let parent = if depth == 1 {
+                    "moved".to_owned()
+                } else {
+                    format!("descendant-{:02}", depth - 1)
+                };
+                registry_import_area(&name, Some(&parent))
+            })
+            .collect::<Vec<_>>();
+        let (leaf, ancestors) = descendants.split_last().unwrap();
+        store
+            .edit_project_areas(&ProjectAreaEdit::Publish {
+                area: leaf,
+                before: None,
+                ancestors,
+                owner_raise_format: Some(true),
+            })
+            .unwrap();
+
+        let (change, audit) = store
+            .edit_director(&parent_edit("moved", "root"), at.clone(), "owner")
+            .unwrap();
+        let DirectorChange::Parent(moved) = change else {
+            panic!("expected parent link change");
+        };
+        assert_eq!(moved.parent.as_deref(), Some("root"));
+        assert_eq!(authority_audit(store, &audit).after, "root");
+        store
+            .edit_director(
+                &parent_edit("new-child", &leaf.area_key),
+                at.clone(),
+                "owner",
+            )
+            .unwrap();
+
+        let rows = store.list_areas().unwrap();
+        let areas: BTreeMap<_, _> = rows
+            .into_iter()
+            .map(|area| (area.area_key.clone(), area))
+            .collect();
+        let chain = fl_core::authority::complete_parent_chain(&areas, &areas["new-child"]).unwrap();
+        assert_eq!(chain.len(), 67);
+        assert_eq!(chain.first().copied(), Some(leaf.area_key.as_str()));
+        assert_eq!(chain.last().copied(), Some("root"));
+        let events = store.registry_events_after(0).unwrap();
+        let revisions = store.state_revisions_after(0).unwrap();
+        assert!(matches!(
+            store.edit_director(&parent_edit("root", &leaf.area_key), at, "owner"),
+            Err(DirectorEditError::ParentLink(ParentLinkError::Cycle { .. }))
+        ));
+        assert_eq!(store.get_area("root").unwrap().unwrap().parent, None);
+        assert_eq!(store.registry_events_after(0).unwrap(), events);
+        assert_eq!(store.state_revisions_after(0).unwrap(), revisions);
+    });
+}
+
+#[test]
 fn project_link_plan_rolls_back_ancestors_events_and_format_when_any_audit_fails() {
     for_each_engine(|store| {
         let at = At::from_unix_millis(10);
@@ -440,6 +587,91 @@ fn project_removal_refuses_agents_registered_after_its_preflight() {
         ));
         assert_eq!(store.get_area("leaf").unwrap(), Some(leaf));
         assert_eq!(store.registry_events_after(0).unwrap(), events);
+    });
+}
+
+#[test]
+fn project_removal_revalidates_legacy_aliases_and_exact_bindings_in_the_transaction() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs, RegistryEvent, RegistryEventKind};
+
+    for_each_engine(|store| {
+        let at = At::from_unix_millis(10);
+        seed_director_areas(store, &at, &["leaf", "other"]);
+        let mut leaf = store.get_area("leaf").unwrap().unwrap();
+        leaf.name = "Notes".into();
+        store.upsert_area(leaf.clone()).unwrap();
+        let edit = ProjectAreaEdit::Delete {
+            key: "leaf",
+            before: Some(&leaf),
+            owner: true,
+            at: &at,
+            by: "owner",
+        };
+        store.check_project_area_edit(&edit).unwrap();
+
+        let mut agent = store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Legacy".into(),
+                email: None,
+                project: "other".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: false,
+                replace: false,
+                at: at.clone(),
+                by: "test".into(),
+            })
+            .unwrap();
+        agent.extra_areas = vec!["notes".into()];
+        let mut other = store.get_area("other").unwrap().unwrap();
+        other.name = leaf.name.clone();
+        store.upsert_area(other).unwrap();
+        store
+            .import_registry_events(&[RegistryEvent {
+                event_id: fl_core::ids::seq_iri(1),
+                at: at.clone(),
+                by: "legacy-fixture".into(),
+                kind: RegistryEventKind::AgentUpsert(agent),
+            }])
+            .unwrap();
+
+        let events = store.registry_events_after(0).unwrap();
+        assert!(matches!(
+            store.edit_project_areas(&edit),
+            Err(DirectorEditError::ProjectAmbiguousAssignment(_))
+        ));
+        assert_eq!(store.get_area("leaf").unwrap().as_ref(), Some(&leaf));
+        assert_eq!(store.registry_events_after(0).unwrap(), events);
+        assert!(store.get_area("notes").unwrap().is_none());
+        let held = store.add_project("/workspace/Notes").unwrap();
+        store.edit_project_areas(&edit).unwrap();
+        assert!(store.get_area("leaf").unwrap().is_none());
+
+        store.upsert_area(leaf.clone()).unwrap();
+        store.check_project_area_edit(&edit).unwrap();
+        store.set_project_root(&held, "/workspace/renamed").unwrap();
+        assert!(matches!(
+            store.edit_project_areas(&edit),
+            Err(DirectorEditError::ProjectAmbiguousAssignment(_))
+        ));
+        assert_eq!(store.get_area("leaf").unwrap().as_ref(), Some(&leaf));
+
+        let operation = store.prepare_project_area_operation().unwrap();
+        store
+            .edit_project_areas_with_bindings(
+                &edit,
+                Some(&operation),
+                ProjectAreaBindings {
+                    slugs: &["Notes".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(store.get_area("leaf").unwrap().is_none());
+        assert_eq!(
+            store.agent_by_name("legacy").unwrap().unwrap().extra_areas,
+            ["notes"]
+        );
     });
 }
 

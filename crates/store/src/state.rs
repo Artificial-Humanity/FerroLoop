@@ -26,13 +26,13 @@ use fl_core::store::{
 use redb::{ReadableTable, TableDefinition};
 
 use crate::director::{
-    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit,
-    ProjectAreaOperation, ProjectAreaResolution,
+    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG,
+    ProjectAreaBindings, ProjectAreaEdit, ProjectAreaOperation, ProjectAreaResolution,
 };
 use crate::{
     ALIASES, FORMAT_KEY, FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE,
-    HANDLE_OF, HANDLES, IDS, META, RedbStore, additive, backend, decode, index_new, json_at,
-    locate_in, mint, raise_format,
+    HANDLE_OF, HANDLES, IDS, META, PROJECTS, RedbStore, additive, backend, decode, index_new,
+    json_at, locate_in, mint, raise_format,
 };
 
 pub(crate) const STATE_ENTRIES: TableDefinition<&str, &str> = TableDefinition::new("state_entries");
@@ -646,6 +646,7 @@ impl RedbStore {
         edit: &ProjectAreaEdit<'_>,
         apply: bool,
         operation: Option<&ProjectAreaOperation>,
+        bindings: ProjectAreaBindings<'_>,
     ) -> Result<(), DirectorEditError> {
         let tx = self.db.begin_write().map_err(backend)?;
         if let Some(operation) = operation
@@ -657,10 +658,32 @@ impl RedbStore {
             || Self::list_areas_in(&tx),
             || director_setting_from_entry(self.authority_state_in(&tx, DIRECTOR_SETTING_SLUG)?),
             || Self::format_version_in(&tx),
-            apply.then_some(|| Self::list_project_agents_in(&tx)),
+            apply.then_some(|| {
+                let projects = tx
+                    .open_table(PROJECTS)
+                    .map_err(backend)?
+                    .iter()
+                    .map_err(backend)?
+                    .map(|row| {
+                        let (_, raw) = row.map_err(backend)?;
+                        serde_json::from_str(raw.value()).map_err(decode)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((Self::list_project_agents_in(&tx)?, projects))
+            }),
+            bindings,
         )?;
         if !apply {
             return Ok(());
+        }
+        for id in &plan.remove_projects {
+            // The write transaction excludes competing writers, so the committed read
+            // views used by this check stay current through the catalog removal.
+            fl_core::store::check_project_removable(self, id)?;
+            tx.open_table(PROJECTS)
+                .map_err(backend)?
+                .remove(id.iri().as_str())
+                .map_err(backend)?;
         }
         for area in &plan.upserts {
             self.upsert_area_in(&tx, area)?;
@@ -1182,6 +1205,14 @@ impl AgentRegistry for RedbStore {
         &self,
         events: &[RegistryEvent],
     ) -> Result<RegistryImportReport, StoreError> {
+        let _guard = if crate::registry_authority::imports_agent_assignment(events) {
+            crate::registry_authority::RegistryAuthorityGuard::for_import(
+                self.registry_path.clone(),
+                crate::BackendKind::Redb,
+            )?
+        } else {
+            None
+        };
         self.import_registry_events_in_transaction(
             events,
             crate::owner_registry::RegistryImportMode::Ordinary,

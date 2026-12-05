@@ -6,12 +6,12 @@ use std::path::Path;
 use super::FerroStore;
 use super::doc::{
     self, AGENT_BY_NAME, AGENT_EVENT_IDS, AGENT_EVENTS, AGENTS, AREAS, NEXT_AGENT_EVENT,
-    NEXT_STATE_REV, STATE_CONFLICTS, STATE_ENTRIES, STATE_KEYS, STATE_REVISION_IDS,
+    NEXT_STATE_REV, PROJECTS, STATE_CONFLICTS, STATE_ENTRIES, STATE_KEYS, STATE_REVISION_IDS,
     STATE_REVISIONS, STATE_SYNC_CURSORS,
 };
 use crate::director::{
-    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG, ProjectAreaEdit,
-    ProjectAreaOperation, ProjectAreaResolution,
+    DirectorChange, DirectorEdit, DirectorEditError, PROJECT_AREA_RECEIPT_SLUG,
+    ProjectAreaBindings, ProjectAreaEdit, ProjectAreaOperation, ProjectAreaResolution,
 };
 use crate::{FORMAT_WITH_AREA_DELETE, FORMAT_WITH_AREA_PARENT, FORMAT_WITH_STATE, decode, mint};
 use fl_core::agent::{
@@ -411,6 +411,7 @@ impl FerroStore {
         edit: &ProjectAreaEdit<'_>,
         apply: bool,
         operation: Option<&ProjectAreaOperation>,
+        bindings: ProjectAreaBindings<'_>,
     ) -> Result<(), DirectorEditError> {
         self.with_write(|txn| {
             if let Some(operation) = operation
@@ -427,7 +428,10 @@ impl FerroStore {
                     )
                 },
                 || doc::schema_version(txn),
-                apply.then_some(|| doc::scan_json(txn, AGENTS)),
+                apply.then_some(|| {
+                    Ok((doc::scan_json(txn, AGENTS)?, doc::scan_json(txn, PROJECTS)?))
+                }),
+                bindings,
             ) {
                 Ok(plan) => plan,
                 Err(DirectorEditError::Store(error)) => return Err(error),
@@ -435,6 +439,9 @@ impl FerroStore {
             };
             if !apply {
                 return Ok(Ok(()));
+            }
+            for id in &plan.remove_projects {
+                super::traits_catalog::remove_project_in(txn, id)?;
             }
             for area in &plan.upserts {
                 upsert_area_in(txn, area)?;
@@ -844,7 +851,34 @@ impl FerroStore {
             FORMAT_CONSENT_REQUIRED, RegistryImportMode, RegistryReplayOrder,
         };
 
+        // Unix owner clients can bind the verified local file. Other remote clients
+        // take the fence on the server at the optimistic commit, without trusting a path
+        // on the client. A memory store can never back a file-fenced lifecycle.
+        let needs_guard = matches!(mode, RegistryImportMode::Ordinary)
+            && crate::registry_authority::imports_agent_assignment(events);
+        let mut guard_on_server = false;
+        let path = if needs_guard {
+            match &self.inner {
+                super::Inner::Remote(remote) if remote.local_owner_unix => {
+                    remote.optional_registry_path()?
+                }
+                super::Inner::Remote(_) => {
+                    guard_on_server = true;
+                    None
+                }
+                _ => self.bound_disk_path().map(Path::to_path_buf),
+            }
+        } else {
+            None
+        };
+        let _guard = crate::registry_authority::RegistryAuthorityGuard::for_import(
+            path,
+            crate::BackendKind::Ferro,
+        )?;
         self.with_write(|txn| {
+            if guard_on_server {
+                txn.commit_mode = super::CommitMode::RegistryImport;
+            }
             let allow_authority = mode.allows_authority();
             let owner = mode.owner();
             let legacy = matches!(mode, RegistryImportMode::Trusted);
