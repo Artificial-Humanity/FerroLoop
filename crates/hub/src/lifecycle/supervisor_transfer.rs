@@ -9,10 +9,23 @@ pub struct SupervisorTransfer {
     pub(super) daemon: launch_versions::DaemonEvidence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) stream: Option<fl_host_proto::StreamId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_instance: Option<fl_host_proto::HostInstance>,
+    #[serde(default)]
+    cleanup: CleanupProgress,
     incumbent: Option<fl_core::AgentId>,
     pub(super) assignment: fl_core::AgentId,
     // Keep the pre-transfer destination in the sensitive recovery row.
     prior_routes: BTreeMap<PathBuf, RouteEntry>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CleanupProgress {
+    #[default]
+    Pending,
+    RuntimeStopped,
+    ThreadArchived,
 }
 
 impl SupervisorTransfer {
@@ -64,6 +77,12 @@ impl SupervisorTransfer {
             prior_routes,
             assignment,
             stream: None,
+            host_instance: Some(env.runtime.native_host_instance().ok_or_else(|| {
+                LifecycleError::Conflict(
+                    "cannot identify native Host for supervisor allocation".into(),
+                )
+            })?),
+            cleanup: CleanupProgress::Pending,
         })
     }
 
@@ -72,67 +91,183 @@ impl SupervisorTransfer {
             && record.vendor_session_id.as_deref() == Some(self.thread.as_str())
     }
 
-    /// Apply the change only to the explicitly registered thread and generation. Refresh the local
-    /// daemon under its own route writer lock after changing the file.
-    pub(super) fn release_routes(
-        &self,
-        env: &LifecycleEnv<'_>,
-        record: &HostedSessionRecord,
-        agent: Option<&AgentRecord>,
-    ) -> Result<bool, LifecycleError> {
-        let retain_incumbent = self
-            .incumbent
-            .as_ref()
-            .is_some_and(|id| agent.is_some_and(|a| a.id == *id));
-        let pending = record.hydration_status != HydrationStatus::Confirmed;
-        let mut owns_route = false;
-        let mut external_route = false;
-        for path in route_table_paths(env.home_override) {
-            if !path.is_file() {
-                continue;
-            }
-            let _lock = RouteTable::lock_registration_file(&path)
-                .map_err(|e| LifecycleError::Store(e.to_string()))?;
-            let mut table = RouteTable::load_for_write(Some(&path))
-                .map_err(|e| LifecycleError::Store(e.to_string()))?;
-            let Some(entry) = table.get(&record.persona) else {
-                continue;
-            };
-            if entry.route.session_identity()
-                != Some((record.vendor.as_str(), self.thread.as_str()))
-                || entry.registered_hosted_launch(&record.persona)
-                    != Some((&record.session_id, self.generation.as_str()))
-            {
-                external_route = true;
-                continue;
-            }
-            owns_route = true;
-            if let Some(prior) = self
-                .prior_routes
-                .get(&path)
-                .filter(|_| pending && retain_incumbent)
-            {
-                table.entries.insert(record.persona.clone(), prior.clone());
-            } else {
-                table.entries.remove(&record.persona);
-            }
-            table
-                .save(Some(&path))
-                .map_err(|e| LifecycleError::Store(e.to_string()))?;
-        }
-        if env.home_override.is_none() {
-            let socket = fl_wire::daemon::resolve_socket_path(None, None, None);
-            if let Ok(mut client) = fl_wire::daemon::LocalClient::connect(
-                &socket,
-                fl_wire::daemon::DEFAULT_LOCAL_RPC_TIMEOUT,
-            ) {
-                client
-                    .request(&fl_wire::daemon::LocalRequest::RefreshRoutes)
-                    .map_err(LifecycleError::Store)?;
-            }
-        }
-        Ok(external_route || (retain_incumbent && (pending || !owns_route)))
+    fn owns_route(&self, record: &HostedSessionRecord, entry: &RouteEntry) -> bool {
+        entry.route.session_identity() == Some((record.vendor.as_str(), self.thread.as_str()))
+            && entry.registered_hosted_launch(&record.persona)
+                == Some((&record.session_id, self.generation.as_str()))
     }
+}
+
+/// Prepare all restart prerequisites before spending crash budget or replacing the prior binding.
+pub(super) fn prepare_restart<S: AgentRegistry>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    record: &mut HostedSessionRecord,
+    state: &mut HostedRespawnState,
+    config: Option<&CheckedVendorConfig>,
+    generation: &str,
+    prompt: &str,
+) -> Result<(NativeSpawnAdmission, Option<LaunchSpec>), LifecycleError> {
+    let options = launch_options_for(env, &record.vendor, &record.launch_permission())?;
+    let target = hosted_tmux_target(&record.vendor, &record.persona);
+    let (admission, thread) = provision_supervisor_thread(
+        env,
+        config,
+        &target,
+        record.cwd.as_deref(),
+        &record.persona,
+        (record.model.as_deref(), record.thinking_level.as_deref()),
+        &options,
+    )?;
+    if record.supervisor_transfer && thread.is_none() {
+        return Err(LifecycleError::Conflict(
+            "supervisor transfer requires verified native provisioning".into(),
+        ));
+    }
+    let launch = prepare_vendor_launch_spec(
+        env,
+        &record.vendor,
+        &record.persona,
+        record.model.as_deref(),
+        record.thinking_level.as_deref(),
+        || Ok(options),
+        prompt,
+        record.cwd.as_deref(),
+        thread.as_deref(),
+        Some(generation),
+        thread.as_deref(),
+    )?
+    .map(|prepared| prepared.spec);
+    if let Some(thread) = thread.as_deref() {
+        let assigned = store
+            .agent_by_name(&record.persona)?
+            .ok_or_else(|| LifecycleError::Conflict("missing supervisor assignment".into()))?;
+        state.transfer = Some(SupervisorTransfer::capture(
+            env,
+            &record.persona,
+            generation,
+            thread,
+            config,
+            Some(&assigned),
+            assigned.id.clone(),
+            state.transfer.as_ref(),
+        )?);
+        record.supervisor_transfer = true;
+    }
+    record.vendor_session_id = thread;
+    Ok((admission, launch))
+}
+
+type LockedRoutes = Vec<(std::fs::File, PathBuf, RouteTable)>;
+
+fn locked_routes(env: &LifecycleEnv<'_>) -> Result<LockedRoutes, LifecycleError> {
+    // Default and legacy paths can coincide. Keep every writer locked through the
+    // assignment decision and file updates so a replacement cannot be retired in between.
+    route_table_paths(env.home_override)
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|path| {
+            let lock = RouteTable::lock_registration_file(&path)
+                .map_err(|err| LifecycleError::Store(err.to_string()))?;
+            let routes = RouteTable::load_for_write(Some(&path))
+                .map_err(|err| LifecycleError::Store(err.to_string()))?;
+            Ok((lock, path, routes))
+        })
+        .collect()
+}
+
+fn retirement<'a, S: StateStore>(
+    store: &S,
+    record: &HostedSessionRecord,
+    transfer: &SupervisorTransfer,
+    routes: &LockedRoutes,
+    agent: Option<&'a AgentRecord>,
+) -> Result<Option<&'a AgentRecord>, LifecycleError> {
+    let matching = agent.filter(|a| {
+        a.status == AgentStatus::Active
+            && a.id == transfer.assignment
+            && a.role == agent_role_from_label(&record.role)
+            && a.project.eq_ignore_ascii_case(&record.project)
+    });
+    let pending_incumbent = record.hydration_status != HydrationStatus::Confirmed
+        && matching.is_some_and(|a| Some(&a.id) == transfer.incumbent.as_ref());
+    let external_route = routes.iter().any(|(_, _, table)| {
+        table
+            .get(&record.persona)
+            .is_some_and(|entry| !transfer.owns_route(record, entry))
+    });
+    if matching.is_none() || pending_incumbent || external_route {
+        return Ok(None);
+    }
+    let sibling = list_hosted_sessions(store)?.iter().any(|r| {
+        r.session_id != record.session_id
+            && r.persona.eq_ignore_ascii_case(&record.persona)
+            && r.status.eq_ignore_ascii_case(STATUS_RUNNING)
+    });
+    Ok(if sibling { None } else { matching })
+}
+
+fn allocation<'a>(
+    record: &HostedSessionRecord,
+    state: &'a HostedRespawnState,
+) -> Result<&'a SupervisorTransfer, LifecycleError> {
+    // An earlier prepare cleared the generation but retained the allocation's native thread.
+    let previously_prepared = record.supervisor_transfer
+        && record.status == STATUS_DECOMMISSIONING
+        && record.decommission_prepared_at_ms.is_some()
+        && record.hydration_generation.is_none();
+    state
+        .transfer
+        .as_ref()
+        .filter(|t| {
+            t.matches(record)
+                || (previously_prepared
+                    && record.vendor_session_id.as_deref() == Some(t.thread.as_str()))
+        })
+        .ok_or_else(|| {
+            LifecycleError::Conflict(
+                "supervisor transfer cleanup requires its matching allocation record".into(),
+            )
+        })
+}
+
+pub(super) fn authorize<S: AgentRegistry + StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    record: &HostedSessionRecord,
+    caller: Caller,
+) -> Result<(), LifecycleError> {
+    if !is_decommissioned(record) {
+        let state = load_hosted_respawn_state(store, &record.session_id)?;
+        let transfer = allocation(record, &state)?;
+        let routes = locked_routes(env)?;
+        let agent = store.agent_by_name(&record.persona)?;
+        if let Some(active) = retirement(store, record, transfer, &routes, agent.as_ref())? {
+            caller.registry_policy().check_retirement(active)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_handshake<S: StateStore>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    record: &HostedSessionRecord,
+    by: &str,
+    prompt: &str,
+) -> Result<bool, LifecycleError> {
+    let state = load_hosted_respawn_state(store, &record.session_id)?;
+    let transfer = allocation(record, &state)?;
+    let route = route_table_paths(env.home_override)
+        .into_iter()
+        .next()
+        .and_then(|path| RouteTable::load(Some(&path)).get(&record.persona).cloned())
+        .filter(|entry| transfer.owns_route(record, entry));
+    Ok(route.is_some_and(|entry| {
+        push_operator_prompt_with_intent(&entry.route, by, prompt, OperatorPromptIntent::Ordinary)
+            .is_ok()
+    }))
 }
 
 pub(super) fn reusable(
@@ -140,16 +275,45 @@ pub(super) fn reusable(
     state: &HostedRespawnState,
     record: &HostedSessionRecord,
 ) -> bool {
+    let Ok(transfer) = allocation(record, state) else {
+        return false;
+    };
     state
         .exit_evidence
         .startup(record)
         .is_some_and(|(stream, binding)| {
-            record.vendor_session_id.as_deref() == Some(binding.thread.as_str())
+            transfer.stream.as_ref() == Some(stream)
+                && transfer.thread == binding.thread
+                && transfer.daemon == binding.daemon
+                && transfer.assignment == binding.agent_id
                 && env
                     .runtime
                     .owns_writable_host_stream(stream, &record.session_id)
                 && binding.daemon.current_endpoint().is_some()
         })
+}
+
+fn refresh_routes(env: &LifecycleEnv<'_>) -> Result<(), LifecycleError> {
+    if env.home_override.is_none() {
+        use fl_wire::daemon::{
+            DEFAULT_LOCAL_RPC_TIMEOUT, LocalClient, LocalRequest, LocalResponse,
+        };
+        let socket = fl_wire::daemon::resolve_socket_path(None, None, None);
+        if let Ok(mut client) = LocalClient::connect(&socket, DEFAULT_LOCAL_RPC_TIMEOUT) {
+            match client
+                .request(&LocalRequest::RefreshRoutes)
+                .map_err(LifecycleError::Store)?
+            {
+                LocalResponse::RoutesRefreshed => (),
+                other => {
+                    return Err(LifecycleError::Store(format!(
+                        "Wire route refresh failed: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn teardown<S: AgentRegistry + StateStore>(
@@ -161,29 +325,41 @@ pub(super) fn teardown<S: AgentRegistry + StateStore>(
     mut cleanup: impl FnMut(TeardownQueueCleanup<'_>),
 ) -> Result<DecommissionResponse, LifecycleError> {
     let agent = store.agent_by_name(&record.persona)?;
-    let policy = caller.registry_policy();
-    if let Some(active) = agent.as_ref().filter(|a| a.status == AgentStatus::Active) {
-        policy.check_retirement(active)?;
-    }
     let mut runtime_stopped = false;
     let mut unregistered = agent
         .as_ref()
         .is_none_or(|a| a.status != AgentStatus::Active);
     if !is_decommissioned(&record) {
-        let state = load_hosted_respawn_state(store, &record.session_id)?;
-        let transfer = state.transfer.as_ref().filter(|t| t.matches(&record));
-        let mut tombstones = Vec::new();
-        if transfer.is_none() && record.runtime_spawned {
-            return Err(LifecycleError::Conflict(
-                "supervisor transfer cleanup requires its allocation record; ownership cannot be verified".into()
-            ));
+        let mut state = load_hosted_respawn_state(store, &record.session_id)?;
+        let mut transfer = allocation(&record, &state)?.clone();
+        let routes = locked_routes(env)?;
+        let policy = caller.registry_policy();
+        let to_retire = retirement(store, &record, &transfer, &routes, agent.as_ref())?;
+        if let Some(active) = to_retire {
+            policy.check_retirement(active)?;
         }
-        if let Some(transfer) = transfer {
-            let other_seat = list_hosted_sessions(store)?.iter().any(|r| {
-                r.session_id != record.session_id
-                    && r.persona.eq_ignore_ascii_case(&record.persona)
-                    && is_live_hosted(r)
-            });
+        if record.status != STATUS_DECOMMISSIONING {
+            record.status = STATUS_DECOMMISSIONING.into();
+            record.updated_at_ms = now_ms();
+            persist_hosted_session(store, &record, by)?;
+        }
+        if transfer.cleanup == CleanupProgress::Pending {
+            if !env.spawn_runtime {
+                return Err(LifecycleError::Conflict(
+                    "supervisor cleanup requires native Host inventory".into(),
+                ));
+            }
+            env.runtime.stop_transfer_stream(
+                transfer.host_instance.as_ref(),
+                transfer.stream.as_ref(),
+                &record.session_id,
+            )?;
+            transfer.cleanup = CleanupProgress::RuntimeStopped;
+            state.transfer = Some(transfer.clone());
+            save_hosted_respawn_state(store, &record.session_id, &state, by)?;
+        }
+        runtime_stopped = transfer.stream.is_some();
+        if transfer.cleanup != CleanupProgress::ThreadArchived {
             let endpoint = transfer.daemon.current_endpoint().ok_or_else(|| LifecycleError::Conflict(
                 "cannot archive the allocated supervisor thread: its daemon instance is unavailable".into(),
             ))?;
@@ -193,41 +369,47 @@ pub(super) fn teardown<S: AgentRegistry + StateStore>(
                         .into(),
                 )
             })?;
-            adapter
+            if let fl_core::vendor_adapter::TeardownOutcome::Unsupported { reason } = adapter
                 .archive_provisioned_thread(endpoint, &transfer.thread)
-                .map_err(|err| LifecycleError::Conflict(err.to_string()))?;
-            let keep_agent = transfer.release_routes(env, &record, agent.as_ref())?;
-            if let Some(stream) = transfer.stream.as_ref()
-                && env.spawn_runtime
-                && env.runtime.owns_host_stream(stream, &record.session_id)
+                .map_err(|err| LifecycleError::Conflict(err.to_string()))?
             {
-                let target = hosted_tmux_target(&record.vendor, &record.persona);
-                env.runtime.rollback_host_spawn(
-                    stream,
-                    env.runtime.unit(&target),
-                    &record.session_id,
-                );
-                runtime_stopped = !env
-                    .runtime
-                    .owns_writable_host_stream(stream, &record.session_id);
+                return Err(LifecycleError::Conflict(reason));
             }
-            push_tombstone(&mut tombstones, &transfer.thread);
-            cleanup(TeardownQueueCleanup::Key(&transfer.thread));
-            if !keep_agent
-                && !other_seat
-                && let Some(active) = agent.as_ref().filter(|a| {
-                    a.status == AgentStatus::Active
-                        && a.id == transfer.assignment
-                        && a.role == agent_role_from_label(&record.role)
-                        && a.project.eq_ignore_ascii_case(&record.project)
-                })
+            transfer.cleanup = CleanupProgress::ThreadArchived;
+            state.transfer = Some(transfer.clone());
+            save_hosted_respawn_state(store, &record.session_id, &state, by)?;
+        }
+        // Complete retirement before removing its route evidence. Both operations are
+        // repeatable, and a replacement assignment or route is rechecked on every retry.
+        if let Some(active) = to_retire {
+            store.retire_agent_with_policy(&active.id, stamp::now(), by, policy)?;
+            unregistered = true;
+        }
+        let restore = record.hydration_status != HydrationStatus::Confirmed
+            && agent.as_ref().is_some_and(|a| {
+                a.status == AgentStatus::Active
+                    && Some(&a.id) == transfer.incumbent.as_ref()
+                    && a.role == agent_role_from_label(&record.role)
+                    && a.project.eq_ignore_ascii_case(&record.project)
+            });
+        for (_lock, path, mut table) in routes {
+            if table
+                .get(&record.persona)
+                .is_some_and(|entry| transfer.owns_route(&record, entry))
             {
-                store.retire_agent_with_policy(&active.id, stamp::now(), by, policy)?;
-                unregistered = true;
+                if let Some(prior) = transfer.prior_routes.get(&path).filter(|_| restore) {
+                    table.entries.insert(record.persona.clone(), prior.clone());
+                } else {
+                    table.entries.remove(&record.persona);
+                }
+                table
+                    .save(Some(&path))
+                    .map_err(|err| LifecycleError::Store(err.to_string()))?;
             }
         }
-        record.vendor_session_id = tombstones.first().cloned();
-        record.tombstone_ids = tombstones;
+        refresh_routes(env)?;
+        cleanup(TeardownQueueCleanup::Key(&transfer.thread));
+        record.tombstone_ids = vec![transfer.thread];
         record.hydration_generation = None;
         record.runtime_spawned = false;
         record.status = STATUS_DECOMMISSIONED.into();

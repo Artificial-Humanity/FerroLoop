@@ -111,7 +111,26 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         "thinking_level":"high",
         "cwd": root
     });
-    let mut launch = f.owner_spin_up(command(), request.clone());
+    let mut launch = f.owner_spin_up_with_status(command(), request.clone(), 200, Some("ada"));
+    let mut non_hosted = request.clone();
+    non_hosted["hosted"] = false.into();
+    f.owner_spin_up_with_status(command(), non_hosted, 409, Some("ada"));
+    {
+        let db = fl_store::open_store(&root.join("fl.fls")).unwrap();
+        let pending = fl_hub::lifecycle::find_hosted_session(&db, &["codex:ada"])
+            .unwrap()
+            .unwrap();
+        assert!(pending.supervisor_transfer && pending.hosted);
+        assert_eq!(pending.hydration_status, HydrationStatus::Unconfirmed);
+        assert_eq!(
+            pending.hydration_generation.as_deref(),
+            launch["hydration_generation"].as_str()
+        );
+        assert_eq!(
+            fl_wire::identity::RouteTable::load(Some(&routes)).get("ada"),
+            initial.get("ada")
+        );
+    }
     let mut previous_generation = String::new();
     for (index, thread) in THREADS[..2].iter().enumerate() {
         let generation = launch["hydration_generation"].as_str().unwrap();
@@ -353,7 +372,41 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         );
         drop(store);
         if index == 0 {
-            let reused = f.owner_spin_up(command(), request.clone());
+            // The preceding release kept the exact launch proof without a teardown allocation.
+            // Trying to reuse it must leave the original record and its legacy teardown intact.
+            let (current_state, legacy_record) = {
+                let db = fl_store::open_store(&root.join("fl.fls")).unwrap();
+                let current =
+                    fl_hub::lifecycle::load_hosted_respawn_state(&db, "codex:ada").unwrap();
+                let mut old = current.clone();
+                old.transfer = None;
+                fl_hub::lifecycle::save_hosted_respawn_state(&db, "codex:ada", &old, "fixture")
+                    .unwrap();
+                let mut legacy = session.clone();
+                legacy.supervisor_transfer = false;
+                fl_hub::lifecycle::persist_hosted_session(&db, &legacy, "fixture").unwrap();
+                (current, legacy)
+            };
+            f.owner_spin_up_with_status(command(), request.clone(), 409, Some("ada"));
+            {
+                let db = fl_store::open_store(&root.join("fl.fls")).unwrap();
+                let saved = fl_hub::lifecycle::find_hosted_session(&db, &["codex:ada"])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(saved).unwrap(),
+                    serde_json::to_value(legacy_record).unwrap()
+                );
+                fl_hub::lifecycle::persist_hosted_session(&db, &session, "fixture").unwrap();
+                fl_hub::lifecycle::save_hosted_respawn_state(
+                    &db,
+                    "codex:ada",
+                    &current_state,
+                    "fixture",
+                )
+                .unwrap();
+            }
+            let reused = f.owner_spin_up_with_status(command(), request.clone(), 200, Some("ada"));
             assert_eq!(reused["hydration_generation"], generation);
             assert_eq!(reused["hydration_status"], "confirmed");
             assert_eq!(reused["runtime_spawned"], false);
@@ -386,13 +439,94 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     }
     // Model rollback while the external conversation is still the installed route.
     initial.save(Some(&routes)).unwrap();
+    let prepared = f.owner_lifecycle(
+        command(),
+        "/api/v1/sessions/codex%3Aada/decommission",
+        serde_json::json!({"mode":"prepare"}),
+        200,
+        Some("ada"),
+    );
+    assert_eq!(prepared["handshake_dispatched"], false);
+    let mut offline = command();
+    offline.env("FL_HOST_SOCK", root.join("offline.sock"));
+    let refused = f.owner_lifecycle(
+        offline,
+        "/api/v1/sessions/codex%3Aada/decommission",
+        serde_json::json!({"mode":"teardown"}),
+        409,
+        Some("ada"),
+    );
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("verify cleanup"),
+        "{refused}"
+    );
+    {
+        let db = fl_store::open_store(&root.join("fl.fls")).unwrap();
+        let pending = fl_hub::lifecycle::find_hosted_session(&db, &["codex:ada"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.status, "decommissioning");
+        assert_eq!(
+            pending.hydration_generation.as_deref(),
+            Some(previous_generation.as_str())
+        );
+        assert!(
+            fl_hub::lifecycle::load_hosted_respawn_state(&db, "codex:ada")
+                .unwrap()
+                .transfer
+                .is_some()
+        );
+    }
+    assert!(f.running("Ada.codex"));
+    let unrelated_host = Fixture::new();
+    let mut wrong_host = command();
+    wrong_host.env("FL_HOST_SOCK", unrelated_host.endpoint.socket_path());
+    f.owner_lifecycle(
+        wrong_host,
+        "/api/v1/sessions/codex%3Aada/decommission",
+        serde_json::json!({"mode":"teardown"}),
+        409,
+        Some("ada"),
+    );
+    assert!(f.running("Ada.codex"));
+    let stop_current = || {
+        let mut host = f.rpc();
+        let stream = host
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| matches!(s.state, ChildState::Running(_)))
+            .unwrap()
+            .stream;
+        let grant = host.claim_controller(stream.clone()).unwrap();
+        host.kill_session(stream.clone(), grant.lease).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while host
+            .list_sessions()
+            .unwrap()
+            .iter()
+            .any(|s| s.stream == stream && !matches!(s.state, ChildState::CleanupComplete(_)))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "private Host cleanup did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    stop_current();
+    // Even the same logical owner on the original Host can have a newer epoch.
+    f.raw_spawn("Ada.codex", Some("codex:ada"));
     for _ in 0..2 {
         let response = f.owner_lifecycle(
             command(),
             "/api/v1/sessions/codex%3Aada/decommission",
             serde_json::json!({"mode":"teardown"}),
             200,
-            None,
+            Some("ada"),
         );
         assert_eq!(response["status"], "decommissioned");
         assert_eq!(response["unregistered"], false);
@@ -413,7 +547,12 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     );
     // The same external seat can retry. A pending replacement restores its parked route,
     // even when ordinary recovery has already cleared its transient launch evidence.
-    let retry = f.owner_spin_up(command(), request);
+    assert!(
+        f.running("Ada.codex"),
+        "teardown must leave the replacement epoch running"
+    );
+    stop_current();
+    let retry = f.owner_spin_up_with_status(command(), request, 200, Some("ada"));
     let generation = retry["hydration_generation"].as_str().unwrap();
     assert_ne!(generation, previous_generation);
     let receipt = run(command()
@@ -444,7 +583,7 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         "/api/v1/sessions/codex%3Aada/decommission",
         serde_json::json!({"mode":"teardown"}),
         200,
-        None,
+        Some("ada"),
     );
     assert_eq!(result["unregistered"], false);
     assert_eq!(

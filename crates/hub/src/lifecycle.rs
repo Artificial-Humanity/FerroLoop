@@ -697,6 +697,23 @@ pub trait SessionRuntime: std::fmt::Debug {
         let _ = self.kill(unit, hosted_id);
     }
 
+    /// Identify the Host before a native launch has acquired a stream.
+    fn native_host_instance(&self) -> Option<fl_host_proto::HostInstance> {
+        None
+    }
+
+    /// Finish cleanup only after native inventory proves the allocated epoch is gone.
+    fn stop_transfer_stream(
+        &self,
+        _instance: Option<&fl_host_proto::HostInstance>,
+        _stream: Option<&fl_host_proto::StreamId>,
+        _hosted_id: &str,
+    ) -> Result<(), LifecycleError> {
+        Err(LifecycleError::Conflict(
+            "native Host inventory is unavailable".into(),
+        ))
+    }
+
     /// Whether a previously bound epoch is still the live runtime owned by this record.
     fn owns_host_stream(&self, _stream: &fl_host_proto::StreamId, _hosted_id: &str) -> bool {
         false
@@ -2376,6 +2393,18 @@ fn connect_host_client() -> Option<fl_host_proto::BlockingHostClient> {
     fl_host_proto::BlockingHostClient::connect(&endpoint).ok()
 }
 
+fn native_host_instance(
+    client: &mut fl_host_proto::BlockingHostClient,
+) -> Option<fl_host_proto::HostInstance> {
+    match client
+        .extension_request(fl_host_proto::ExtensionRequest::Capabilities)
+        .ok()?
+    {
+        fl_host_proto::ExtensionResponse::Capabilities { host, .. } => Some(host),
+        _ => None,
+    }
+}
+
 fn query_host_exit(
     stream: &fl_host_proto::StreamId,
     hosted_id: &str,
@@ -2739,6 +2768,79 @@ impl SessionRuntime for HostRuntime {
         {
             let _ = client.kill_session(stream.clone(), grant.lease);
         }
+    }
+
+    fn native_host_instance(&self) -> Option<fl_host_proto::HostInstance> {
+        native_host_instance(&mut connect_host_client()?)
+    }
+
+    fn stop_transfer_stream(
+        &self,
+        instance: Option<&fl_host_proto::HostInstance>,
+        stream: Option<&fl_host_proto::StreamId>,
+        hosted_id: &str,
+    ) -> Result<(), LifecycleError> {
+        use fl_host_proto::ChildState;
+        let pending = || {
+            LifecycleError::Conflict(format!(
+                "cannot verify cleanup of the allocated native Host stream for `{hosted_id}`; retry teardown"
+            ))
+        };
+        let mut client = connect_host_client().ok_or_else(pending)?;
+        let (vendor, persona) = hosted_id.split_once(':').ok_or_else(pending)?;
+        let target = hosted_tmux_target(vendor, persona);
+        let slot = exact_host_unit(&target, hosted_id).ok_or_else(pending)?;
+        let expected_host = stream
+            .map(|stream| &stream.host)
+            .or(instance)
+            .ok_or_else(pending)?;
+        if native_host_instance(&mut client).as_ref() != Some(expected_host) {
+            return Err(pending());
+        }
+        let sessions = client.list_sessions().map_err(|_| pending())?;
+        let Some(stream) = stream else {
+            // A crash between spawn and the binding write leaves no epoch to claim.
+            return if host_spawn_slot_is_free(&sessions, &slot) {
+                Ok(())
+            } else {
+                Err(pending())
+            };
+        };
+        if stream.session != slot {
+            return Err(pending());
+        }
+        let Some(summary) = sessions.iter().find(|s| s.stream == *stream) else {
+            return Ok(());
+        };
+        match summary.state {
+            ChildState::CleanupComplete(_) => return Ok(()),
+            ChildState::Running(_) => {
+                if !client
+                    .check_session_owner(stream.clone(), hosted_id)
+                    .map_err(|_| pending())?
+                {
+                    return Err(pending());
+                }
+                let grant = client
+                    .claim_controller(stream.clone())
+                    .map_err(|_| pending())?;
+                client
+                    .kill_session(stream.clone(), grant.lease)
+                    .map_err(|_| pending())?;
+            }
+            ChildState::LeaderExited(_) => (),
+        }
+        for _ in 0..50 {
+            let sessions = client.list_sessions().map_err(|_| pending())?;
+            if !sessions
+                .iter()
+                .any(|s| s.stream == *stream && !matches!(s.state, ChildState::CleanupComplete(_)))
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(pending())
     }
 
     fn owns_host_stream(&self, stream: &fl_host_proto::StreamId, hosted_id: &str) -> bool {
@@ -7705,7 +7807,20 @@ where
     }
     let mut respawn_state = HostedRespawnState::default();
     if let Some(record) = &previous {
-        respawn_state = load_hosted_respawn_state_policy(store, &record.session_id, true)?;
+        let active_transfer = record.supervisor_transfer && !is_decommissioned(record);
+        if active_transfer
+            && (record.status == STATUS_DECOMMISSIONING
+                || !v.hosted
+                || !env.spawn_runtime
+                || origin == SpinUpOrigin::Remodel
+                || !codex_supervisor(&v.vendor, &v.role))
+        {
+            return Err(LifecycleError::Conflict(
+                "complete the existing hosted supervisor transfer teardown before changing launch mode".into(),
+            ));
+        }
+        respawn_state =
+            load_hosted_respawn_state_policy(store, &record.session_id, !active_transfer)?;
     }
     let config_home = prepare_vendor_launch(env, &v.vendor, v.hosted, &mut v.cwd)?;
     let auth_target = launch_auth_target(env, &v.vendor, config_home.as_deref(), v.cwd.as_deref());
@@ -8751,7 +8866,11 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
         &reforge_role_label(&agent_role_from_label(&role)),
     );
     let handshake_dispatched =
-        deliver_prompt(env, &target.persona, &target.session_id, by, &prompt).dispatched;
+        if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
+            supervisor_transfer::prepare_handshake(store, env, record, by, &prompt)?
+        } else {
+            deliver_prompt(env, &target.persona, &target.session_id, by, &prompt).dispatched
+        };
 
     let now = now_ms();
     let mut record = record_for_target(store, target)?;
@@ -8762,7 +8881,9 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
         record.vendor = vendor;
     }
     record.status = STATUS_DECOMMISSIONING.to_string();
-    record.hydration_generation = None;
+    if !record.supervisor_transfer {
+        record.hydration_generation = None;
+    }
     record.decommission_prepared_at_ms = Some(now);
     record.updated_at_ms = now;
     persist_hosted_session(store, &record, by)?;
@@ -9713,6 +9834,9 @@ pub(crate) fn authorize_teardown<S: AgentRegistry + StateStore>(
     caller: Caller,
 ) -> Result<(), LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
+    if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
+        return supervisor_transfer::authorize(store, env, record, caller);
+    }
     let policy = caller.registry_policy();
     if matches!(policy, AgentRegistrationPolicy::MemberOnly)
         && let Some(agent) = store.agent_by_name(&target.persona)?
@@ -10347,6 +10471,11 @@ where
             )));
         }
     }
+    if record.supervisor_transfer && record.status == STATUS_DECOMMISSIONING {
+        return Err(LifecycleError::Conflict(
+            "supervisor teardown is pending".into(),
+        ));
+    }
     if is_decommissioned(&record) {
         // Its agent is retired; restarting would mark it running with no agent behind it.
         return Err(decommissioned_conflict(&record.session_id));
@@ -10372,6 +10501,16 @@ where
     let automatic = by == AUTO_RESPAWN_ACTOR;
     let now = current_respawn_clock_ms();
     let mut respawn_state = load_hosted_respawn_state(store, &record.session_id)?;
+    if record.supervisor_transfer && !env.spawn_runtime {
+        let detail = "hosted supervisor restart requires native Host inventory";
+        if automatic {
+            save_unavailable_prerequisite(store, &mut record, &mut respawn_state, by, now, detail)?;
+        }
+        return Err(LifecycleError::PrerequisiteUnavailable {
+            code: "supervisor_launch_unavailable".into(),
+            detail: detail.into(),
+        });
+    }
     if automatic {
         if store
             .agent_by_name(&record.persona)?
@@ -10626,13 +10765,20 @@ where
 
     let mut is_claude_resume = false;
     let previous_hydration = (record.hydration_dispatched, record.hydration_status);
-    if native_supervisor
-        && !will_spawn
-        && !supervisor_transfer::reusable(env, &respawn_state, &record)
-    {
-        return Err(LifecycleError::Conflict(
-            "occupied supervisor slot has no current native launch binding".into(),
-        ));
+    if native_supervisor && !will_spawn {
+        if automatic {
+            let detail = "native supervisor recovery is waiting for the occupied Host slot";
+            save_unavailable_prerequisite(store, &mut record, &mut respawn_state, by, now, detail)?;
+            return Err(LifecycleError::PrerequisiteUnavailable {
+                code: "supervisor_launch_unavailable".into(),
+                detail: detail.into(),
+            });
+        }
+        if !supervisor_transfer::reusable(env, &respawn_state, &record) {
+            return Err(LifecycleError::Conflict(
+                "occupied supervisor slot has no current native launch binding".into(),
+            ));
+        }
     }
     let mut restart_admission = NativeSpawnAdmission::RuntimeDefault;
     let mut launch = match resume_decision.take() {
@@ -10677,6 +10823,47 @@ where
                 Some(&hydration_generation),
             )?
         }
+        None if native_supervisor && will_spawn => {
+            let prepared = supervisor_transfer::prepare_restart(
+                store,
+                env,
+                &mut record,
+                &mut respawn_state,
+                config_home.as_ref(),
+                &hydration_generation,
+                &guidance.text,
+            );
+            match prepared {
+                Ok((admission, spec)) => {
+                    restart_admission = admission;
+                    spec
+                }
+                Err(err)
+                    if retry_prerequisite
+                        && matches!(
+                            &err,
+                            LifecycleError::Conflict(_)
+                                | LifecycleError::Invalid(_)
+                                | LifecycleError::PrerequisiteUnavailable { .. }
+                        ) =>
+                {
+                    let detail = bounded_prerequisite_detail(&err.to_string());
+                    save_unavailable_prerequisite(
+                        store,
+                        &mut record,
+                        &mut respawn_state,
+                        by,
+                        now,
+                        &detail,
+                    )?;
+                    return Err(LifecycleError::PrerequisiteUnavailable {
+                        code: "supervisor_launch_unavailable".into(),
+                        detail,
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
         None => {
             if record.vendor == "claude"
                 && record
@@ -10692,63 +10879,7 @@ where
                 && env.spawn_runtime
             {
                 let options = launch_options_for(env, &record.vendor, &record.launch_permission())?;
-                let mut fresh_thread = None;
-                if will_spawn && codex_supervisor(&record.vendor, &record.role) {
-                    let target = hosted_tmux_target(&record.vendor, &record.persona);
-                    let provisioned = provision_supervisor_thread(
-                        env,
-                        config_home.as_ref(),
-                        &target,
-                        record.cwd.as_deref(),
-                        &record.persona,
-                        (record.model.as_deref(), record.thinking_level.as_deref()),
-                        &options,
-                    );
-                    let provisioned = provisioned.and_then(|allocation| {
-                        if record.supervisor_transfer && allocation.1.is_none() {
-                            return Err(LifecycleError::Conflict(
-                                "supervisor transfer requires verified native provisioning".into(),
-                            ));
-                        }
-                        Ok(allocation)
-                    });
-                    (restart_admission, fresh_thread) = match provisioned {
-                        Ok(result) => result,
-                        Err(err) if retry_prerequisite => {
-                            let detail = bounded_prerequisite_detail(&err.to_string());
-                            save_unavailable_prerequisite(
-                                store,
-                                &mut record,
-                                &mut respawn_state,
-                                by,
-                                now,
-                                &detail,
-                            )?;
-                            return Err(LifecycleError::PrerequisiteUnavailable {
-                                code: "supervisor_launch_unavailable".into(),
-                                detail,
-                            });
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    if let Some(thread) = fresh_thread.as_deref() {
-                        let assigned = store.agent_by_name(&record.persona)?.ok_or_else(|| {
-                            LifecycleError::Conflict("missing supervisor assignment".into())
-                        })?;
-                        respawn_state.transfer = Some(SupervisorTransfer::capture(
-                            env,
-                            &record.persona,
-                            &hydration_generation,
-                            thread,
-                            config_home.as_ref(),
-                            Some(&assigned),
-                            assigned.id.clone(),
-                            respawn_state.transfer.as_ref(),
-                        )?);
-                        record.supervisor_transfer = true;
-                    }
-                    record.vendor_session_id = fresh_thread.clone();
-                } else if codex_supervisor(&record.vendor, &record.role) {
+                if codex_supervisor(&record.vendor, &record.role) {
                     restart_admission = NativeSpawnAdmission::NativeOccupied;
                 }
                 prepare_vendor_launch_spec(
@@ -10762,7 +10893,7 @@ where
                     record.cwd.as_deref(),
                     record.vendor_session_id.as_deref(),
                     Some(&hydration_generation),
-                    fresh_thread.as_deref(),
+                    None,
                 )?
                 .map(|prepared| prepared.spec)
             } else {
@@ -18013,6 +18144,64 @@ mod tests {
             store.agent_by_name("jarvis").unwrap().unwrap().status,
             AgentStatus::Retired
         );
+    }
+
+    #[test]
+    fn confirmed_supervisor_cleanup_after_route_removal_rechecks_retirement_and_siblings() {
+        for has_sibling in [false, true] {
+            let store = MemStore::default();
+            let home = TempDir::new().unwrap();
+            let env = env(&home);
+            let mut record = hosted_record("codex", "ada", STATUS_DECOMMISSIONING, true);
+            record.role = "lead".into();
+            record.supervisor_transfer = true;
+            record.hydration_status = HydrationStatus::Confirmed;
+            let generation = next_hydration_generation();
+            record.hydration_generation = Some(generation.clone());
+            record.vendor_session_id = Some("allocated".into());
+            persist_hosted_session(&store, &record, "fixture").unwrap();
+            register(&store, "ada", "FerroLoop", AgentRole::Lead);
+            let incumbent = store.agent_by_name("ada").unwrap().unwrap();
+            // Simulate an interruption after archive and route removal, before retirement.
+            // The native daemon is now offline. A retry uses the durable archive receipt.
+            let allocation = serde_json::from_value(serde_json::json!({
+                "generation": generation, "thread": "allocated", "assignment": incumbent.id,
+                "incumbent": incumbent.id, "prior_routes": {}, "cleanup": "thread_archived",
+                "daemon": {"endpoint": {"socket":home.path().join("offline"), "config_home":home.path()}, "peer":null}
+            })).unwrap();
+            let state = HostedRespawnState {
+                transfer: Some(allocation),
+                ..Default::default()
+            };
+            save_hosted_respawn_state(&store, &record.session_id, &state, "fixture").unwrap();
+            let target = SessionTarget::resolve(&store, &record.session_id, None).unwrap();
+            let denied =
+                teardown_session(&store, &env, &target, "peer", Caller::Peer, |_| panic!())
+                    .unwrap_err();
+            assert_eq!(denied.status(), 403);
+            assert_eq!(store.agent_by_name("ada").unwrap().unwrap(), incumbent);
+            assert_eq!(
+                load_hosted_respawn_state(&store, &record.session_id).unwrap(),
+                state
+            );
+            if has_sibling {
+                let sibling = hosted_record("grok", "ada", STATUS_RUNNING, true);
+                persist_hosted_session(&store, &sibling, "fixture").unwrap();
+            }
+            let caller = if has_sibling {
+                Caller::Peer
+            } else {
+                Caller::Owner
+            };
+            let result =
+                teardown_session(&store, &env, &target, "fixture", caller, |_| {}).unwrap();
+            assert_eq!(result.unregistered, !has_sibling);
+            let current = store.agent_by_name("ada").unwrap().unwrap();
+            assert_eq!(current.status == AgentStatus::Active, has_sibling);
+            let repeat =
+                teardown_session(&store, &env, &target, "owner", Caller::Owner, |_| {}).unwrap();
+            assert_eq!(repeat.unregistered, !has_sibling);
+        }
     }
 
     #[test]
@@ -26262,6 +26451,54 @@ mod tests {
                 .unwrap()
                 .contains("native provisioning")
         );
+    }
+
+    #[test]
+    fn occupied_supervisor_recovery_records_deferral_without_reserving_a_launch() {
+        let home = TempDir::new().unwrap();
+        let _trusted = trusted_codex_home(home.path(), home.path());
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+        let mut record = hosted_record("codex", "blocked", STATUS_STOPPED, true);
+        record.hydration_generation = Some(next_hydration_generation());
+        record.role = "lead".into();
+        record.supervisor_transfer = true;
+        record.cwd = Some(home.path().display().to_string());
+        record.stop_reason = Some(STOP_REASON_CRASH_LOOP.into());
+        persist_hosted_session(&store, &record, "owner").unwrap();
+        fake.live.borrow_mut().insert("Blocked".into());
+        let state = HostedRespawnState {
+            recovery_started_at_ms: Some(1),
+            recovery_attempts: 2,
+            ..Default::default()
+        };
+        save_hosted_respawn_state(&store, &record.session_id, &state, "fixture").unwrap();
+        TEST_LAUNCH_PREREQUISITE.with(|slot| *slot.borrow_mut() = Some(Ok(())));
+        TEST_RESPAWN_NOW_MS.with(|clock| clock.set(Some(1_000)));
+        let result = restart_hosted_session(&store, &env, &record.session_id, AUTO_RESPAWN_ACTOR);
+        TEST_RESPAWN_NOW_MS.with(|clock| clock.set(None));
+        assert!(matches!(
+            result,
+            Err(LifecycleError::PrerequisiteUnavailable { .. })
+        ));
+        let current = get_hosted_session_by_id(&store, &record.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current.stop_reason.as_deref(),
+            Some(STOP_REASON_PREREQUISITE_UNAVAILABLE)
+        );
+        assert!(
+            current
+                .launch_prerequisite_detail
+                .unwrap()
+                .contains("occupied")
+        );
+        let deferred = load_hosted_respawn_state(&store, &record.session_id).unwrap();
+        assert_eq!(deferred.recovery_attempts, 2);
+        assert_eq!(deferred.next_allowed_at_ms, Some(61_000));
+        assert!(fake.launches.borrow().is_empty());
     }
 
     #[test]
