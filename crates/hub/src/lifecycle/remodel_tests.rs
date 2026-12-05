@@ -1746,6 +1746,13 @@ impl fl_core::store::MessageStore for FaultyStore {
     > {
         self.inner.send_wire_awaiting_daemon(args)
     }
+    fn mark_wire_awaiting_daemon(
+        &self,
+        id: &fl_core::ids::MessageId,
+        queued_at: fl_core::At,
+    ) -> Result<(), StoreError> {
+        self.inner.mark_wire_awaiting_daemon(id, queued_at)
+    }
     fn list_wire_awaiting_daemon(
         &self,
     ) -> Result<Vec<(fl_core::ids::MessageId, fl_core::At)>, StoreError> {

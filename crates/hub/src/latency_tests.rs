@@ -2350,6 +2350,61 @@ mod route_lookup {
     }
 
     #[test]
+    fn hub_save_route_scan_keeps_external_registration_after_hosted_codex_release() {
+        for (restamp, prior_alias) in [(false, false), (true, true)] {
+            let home = TempDir::new().unwrap();
+            let path = routes_file(home.path());
+            let hosted = VendorRoute::codex("hosted-thread".into(), None);
+            let external = VendorRoute::codex("external-thread".into(), None);
+            let mut base = RouteTable::default();
+            base.upsert_explicit_with_meta(
+                "ada",
+                hosted,
+                At::from_unix_millis(10),
+                Some("codex:ada".into()),
+                Some("01900000-0000-7000-8000-000000000001".into()),
+                false,
+            );
+            assert!(
+                base.get("ada")
+                    .unwrap()
+                    .registered_hosted_launch("ada")
+                    .is_some()
+            );
+            if prior_alias {
+                base.upsert_explicit(
+                    "stale-alias",
+                    VendorRoute::codex("independent-thread".into(), None),
+                    At::from_unix_millis(10),
+                );
+            }
+            base.save(Some(&path)).unwrap();
+
+            let mut scanned = base.clone();
+            if restamp {
+                scanned.entries.get_mut("ada").unwrap().updated_at = At::from_unix_millis(30);
+            }
+            scanned.upsert("stale-alias", external.clone(), At::from_unix_millis(30));
+            let alias = scanned.get("stale-alias").unwrap();
+            assert_eq!(alias.route, external);
+            assert_eq!(alias.explicit, prior_alias);
+            scanned.upsert("found", agy("conv-found"), At::from_unix_millis(30));
+
+            // The current writer released the hosted route and registered the external chat.
+            let mut live = base.clone();
+            live.entries.remove("ada");
+            live.upsert_explicit("ada", external, At::from_unix_millis(20));
+            live.save(Some(&path)).unwrap();
+
+            crate::discovery::save_route_scan(Some(home.path()), &base, &scanned, Instant::now());
+            let saved = RouteTable::load(Some(&path));
+            assert_eq!(saved.get("ada"), live.get("ada"));
+            assert_eq!(saved.get("stale-alias"), live.get("stale-alias"));
+            assert_eq!(saved.get("found"), scanned.get("found"));
+        }
+    }
+
+    #[test]
     fn a_route_a_teardown_removed_during_the_scan_stays_removed() {
         let home = TempDir::new().unwrap();
         let path = routes_file(home.path());

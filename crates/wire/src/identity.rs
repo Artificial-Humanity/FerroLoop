@@ -2553,13 +2553,50 @@ impl RouteTable {
     /// `base` and went through `discover_routes`, which both adds routes and prunes dead ones.
     /// A route that `base` held but `working` dropped is removed here too, unless the live table
     /// changed it meanwhile (a concurrent `RegisterRoute`), in which case the live entry wins.
-    /// Everything else merges as in [`RouteTable::merge_newer`].
-    pub fn merge_dispatch_result(&mut self, base: &Self, working: Self) {
+    /// A concurrent change involving an exact hosted Codex registration also wins over
+    /// scanned candidates for that persona or either session. Other routes merge as in
+    /// [`RouteTable::merge_newer`].
+    pub fn merge_dispatch_result(&mut self, base: &Self, mut working: Self) {
         self.last_discovery = self.last_discovery.max(working.last_discovery);
-        for (key, base_entry) in &base.entries {
-            if !working.entries.contains_key(key) && self.entries.get(key) == Some(base_entry) {
-                self.entries.remove(key);
+        // Determine actual scan prunes before suppressing any stale candidates.
+        let pruned: Vec<_> = base
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                !working.entries.contains_key(*key) && self.entries.get(*key) == Some(*entry)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        let mut protected_personas = BTreeSet::new();
+        let mut protected_sessions = BTreeSet::new();
+        for key in base.entries.keys().chain(self.entries.keys()) {
+            let before = base.entries.get(key);
+            let after = self.entries.get(key);
+            let entries = [before, after];
+            if !same_opt_registration_identity(before, after)
+                && entries
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.registered_codex_generation().is_some())
+            {
+                protected_personas.insert(key);
+                protected_sessions.extend(
+                    entries
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|entry| entry.route.session_identity()),
+                );
             }
+        }
+        working.entries.retain(|key, entry| {
+            !protected_personas.contains(key)
+                && !entry
+                    .route
+                    .session_identity()
+                    .is_some_and(|identity| protected_sessions.contains(&identity))
+        });
+        for key in pruned {
+            self.entries.remove(key);
         }
         self.merge_newer(working);
     }
