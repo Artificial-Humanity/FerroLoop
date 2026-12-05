@@ -606,7 +606,7 @@ impl RedbStore {
         let plan = edit.plan(
             at,
             by,
-            || director_setting_from_entry(self.authority_state_in(&tx, DIRECTOR_SETTING_SLUG)?),
+            |slug| self.authority_state_in(&tx, slug),
             |key| {
                 let areas = tx.open_table(AREAS).map_err(backend)?;
                 let raw = areas.get(key).map_err(backend)?;
@@ -617,28 +617,19 @@ impl RedbStore {
             || Self::format_version_in(&tx),
         )?;
 
-        let change = match plan.change {
-            DirectorChange::Setting(setting) => {
-                self.upsert_state_in(
-                    &tx,
-                    authority_runtime_args(
-                        DIRECTOR_SETTING_SLUG.to_owned(),
-                        plan.audit.after.clone(),
-                        at.clone(),
-                        by,
-                    ),
-                    None,
-                )?;
-                DirectorChange::Setting(setting)
-            }
-            DirectorChange::Parent(area) => {
-                self.upsert_area_in(&tx, &area)?;
-                DirectorChange::Parent(area)
-            }
-        };
+        if let Some((slug, value)) = plan.state_write {
+            self.upsert_state_in(
+                &tx,
+                authority_runtime_args(slug.to_owned(), value, at.clone(), by),
+                None,
+            )?;
+        }
+        if let DirectorChange::Parent(area) = &plan.change {
+            self.upsert_area_in(&tx, area)?;
+        }
         let slug = self.append_authority_audit_in(&tx, &plan.audit, at.clone())?;
         tx.commit().map_err(backend)?;
-        Ok((change, slug))
+        Ok((plan.change, slug))
     }
 
     pub(crate) fn edit_project_areas(

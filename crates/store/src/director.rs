@@ -4,10 +4,14 @@ use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 use fl_core::agent::{AgentRecord, AmbiguousProjectAssignment, AreaRecord, ProjectAssignments};
 use fl_core::at::At;
-use fl_core::authority::{
-    AuthorityAudit, DirectorSetting, ParentLinkError, authority_runtime_args, relink_area,
+use fl_core::authority::pr_target::{
+    REPOSITORY_BINDINGS_SLUG, RepositoryBindings, RepositoryKey, TooManyRepositoryBindings,
 };
-use fl_core::state::{StateEntry, StatePayload, UpsertStateArgs};
+use fl_core::authority::{
+    AuthorityAudit, DIRECTOR_SETTING_SLUG, DirectorSetting, ParentLinkError,
+    authority_runtime_args, director_setting_from_entry, relink_area,
+};
+use fl_core::state::{StateEntry, StatePayload, UpsertStateArgs, validate_slug};
 use fl_core::store::StoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -24,6 +28,14 @@ pub enum DirectorEdit {
         parent: Option<String>,
         raise_format: bool,
     },
+    BindRepository {
+        repository: RepositoryKey,
+        area: String,
+    },
+    RevokeRepository {
+        repository: RepositoryKey,
+        area: String,
+    },
 }
 
 /// The saved setting or area after the change and audit both commit.
@@ -31,6 +43,11 @@ pub enum DirectorEdit {
 pub enum DirectorChange {
     Setting(DirectorSetting),
     Parent(AreaRecord),
+    RepositoryBinding {
+        repository: RepositoryKey,
+        area: String,
+        bound: bool,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -63,6 +80,12 @@ pub enum DirectorEditError {
     ProjectAmbiguousAssignment(#[from] AmbiguousProjectAssignment),
     #[error("a parent link requires format consent")]
     FormatConsent(Option<u64>),
+    #[error("repository bindings require a registered, non-virtual area: `{0}`")]
+    InvalidRepositoryArea(String),
+    #[error("no such repository and area binding")]
+    UnknownRepositoryBinding,
+    #[error(transparent)]
+    TooManyRepositoryBindings(#[from] TooManyRepositoryBindings),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -70,6 +93,7 @@ pub enum DirectorEditError {
 pub(crate) struct DirectorPlan {
     pub change: DirectorChange,
     pub audit: AuthorityAudit,
+    pub state_write: Option<(&'static str, Value)>,
 }
 
 impl DirectorEdit {
@@ -77,15 +101,17 @@ impl DirectorEdit {
         &self,
         at: &At,
         by: &str,
-        read_setting: impl FnOnce() -> Result<DirectorSetting, StoreError>,
+        read_runtime: impl FnOnce(&str) -> Result<Option<StateEntry>, StoreError>,
         read_area: impl FnOnce(&str) -> Result<Option<AreaRecord>, StoreError>,
         list_areas: impl FnOnce() -> Result<Vec<AreaRecord>, StoreError>,
         format_version: impl FnOnce() -> Result<Option<u64>, StoreError>,
     ) -> Result<DirectorPlan, DirectorEditError> {
-        let (change, kind, area, before, after) = match self {
+        let (change, kind, area, before, after, state_write) = match self {
             Self::Setting(patch) => {
                 // The Owner can repair a stored setting that no longer reads.
-                let before = read_setting().ok();
+                let before = read_runtime(DIRECTOR_SETTING_SLUG)
+                    .and_then(director_setting_from_entry)
+                    .ok();
                 let mut value = encode(before.clone().unwrap_or_default())?;
                 value
                     .as_object_mut()
@@ -113,7 +139,8 @@ impl DirectorEdit {
                     "director_setting",
                     None,
                     encode(before)?,
-                    after,
+                    after.clone(),
+                    Some((DIRECTOR_SETTING_SLUG, after)),
                 )
             }
             Self::Parent {
@@ -127,7 +154,9 @@ impl DirectorEdit {
                     .collect();
                 let mut record = relink_area(&areas, area, parent.as_deref())?;
                 if record.parent.is_some() {
-                    if read_setting()?.workspace_node.as_deref() == Some(&record.area_key) {
+                    let setting =
+                        director_setting_from_entry(read_runtime(DIRECTOR_SETTING_SLUG)?)?;
+                    if setting.workspace_node.as_deref() == Some(&record.area_key) {
                         return Err(DirectorEditError::WorkspaceHasParent(record.area_key));
                     }
                     require_format_consent(*raise_format, format_version)?;
@@ -150,6 +179,39 @@ impl DirectorEdit {
                     Some(key),
                     before,
                     after,
+                    None,
+                )
+            }
+            Self::BindRepository { repository, area }
+            | Self::RevokeRepository { repository, area } => {
+                let key = validate_slug(area)
+                    .map_err(|_| DirectorEditError::InvalidRepositoryArea(area.clone()))?;
+                let mut bindings =
+                    RepositoryBindings::from_entry(read_runtime(REPOSITORY_BINDINGS_SLUG)?)?;
+                let bound = matches!(self, Self::BindRepository { .. });
+                let (before, after) = if bound {
+                    let record = read_area(&key)?
+                        .filter(|record| record.area_key == key && !record.is_virtual())
+                        .ok_or_else(|| DirectorEditError::InvalidRepositoryArea(key.clone()))?;
+                    let (before, after) = bindings.set(repository.clone(), &record)?;
+                    (encode(before)?, encode(after)?)
+                } else {
+                    let before = bindings
+                        .remove(repository, &key)
+                        .ok_or(DirectorEditError::UnknownRepositoryBinding)?;
+                    (encode(before)?, Value::Null)
+                };
+                (
+                    DirectorChange::RepositoryBinding {
+                        repository: repository.clone(),
+                        area: key.clone(),
+                        bound,
+                    },
+                    "director_repository_binding",
+                    Some(key),
+                    before,
+                    after,
+                    Some((REPOSITORY_BINDINGS_SLUG, encode(bindings)?)),
                 )
             }
         };
@@ -163,6 +225,7 @@ impl DirectorEdit {
                 before,
                 after,
             },
+            state_write,
         })
     }
 }

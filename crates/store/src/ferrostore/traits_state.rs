@@ -19,6 +19,7 @@ use fl_core::agent::{
     RegistryEvent, RegistryEventKind, validate_agent_identity,
 };
 use fl_core::at::At;
+use fl_core::authority::pr_target::{REPOSITORY_BINDINGS_SLUG, RepositoryBindings};
 use fl_core::authority::{
     AuthorityAudit, DIRECTOR_SETTING_SLUG, authority_audit_args, authority_runtime_args,
     director_setting_from_entry,
@@ -357,6 +358,21 @@ fn delete_area_in(txn: &mut super::Txn, key: &str, at: At, by: &str) -> Result<b
 }
 
 impl FerroStore {
+    /// Read staged repository bindings and areas from one published, read-only snapshot.
+    pub fn read_repository_binding_snapshot(
+        path: &std::path::Path,
+    ) -> Result<(RepositoryBindings, Vec<AreaRecord>), StoreError> {
+        Self::read_existing_snapshot(path, |txn, label| {
+            let key = state_key(
+                &StateScope::Workspace,
+                StateConcern::Runtime,
+                REPOSITORY_BINDINGS_SLUG,
+            )?;
+            let bindings = RepositoryBindings::from_entry(state_by_key(txn, label, &key)?)?;
+            Ok((bindings, doc::scan_json(txn, AREAS)?))
+        })
+    }
+
     pub(crate) fn edit_director(
         &self,
         edit: &DirectorEdit,
@@ -367,11 +383,7 @@ impl FerroStore {
             let plan = match edit.plan(
                 at,
                 by,
-                || {
-                    director_setting_from_entry(
-                        self.authority_state_in(txn, DIRECTOR_SETTING_SLUG)?,
-                    )
-                },
+                |slug| self.authority_state_in(txn, slug),
                 |key| doc::get_json(txn, AREAS, key),
                 || doc::scan_json(txn, AREAS),
                 || doc::schema_version(txn),
@@ -382,27 +394,18 @@ impl FerroStore {
                 Err(error) => return Ok(Err(error)),
             };
 
-            let change = match plan.change {
-                DirectorChange::Setting(setting) => {
-                    self.upsert_state_in(
-                        txn,
-                        &authority_runtime_args(
-                            DIRECTOR_SETTING_SLUG.to_owned(),
-                            plan.audit.after.clone(),
-                            at.clone(),
-                            by,
-                        ),
-                        None,
-                    )?;
-                    DirectorChange::Setting(setting)
-                }
-                DirectorChange::Parent(area) => {
-                    upsert_area_in(txn, &area)?;
-                    DirectorChange::Parent(area)
-                }
-            };
+            if let Some((slug, value)) = plan.state_write {
+                self.upsert_state_in(
+                    txn,
+                    &authority_runtime_args(slug.to_owned(), value, at.clone(), by),
+                    None,
+                )?;
+            }
+            if let DirectorChange::Parent(area) = &plan.change {
+                upsert_area_in(txn, area)?;
+            }
             let slug = self.append_authority_audit_in(txn, &plan.audit, at.clone())?;
-            Ok(Ok((change, slug)))
+            Ok(Ok((plan.change, slug)))
         })?
     }
 

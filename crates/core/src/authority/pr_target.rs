@@ -1,17 +1,21 @@
-//! Hypothetical whole-repository bindings for the Owner's advisory scope preview.
+//! Trial and staged whole-repository bindings for the Owner's advisory scope preview.
 //! These results are never used for review or merge authorization.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::agent::AreaRecord;
-use crate::state::validate_slug;
+use crate::state::{StateEntry, validate_slug};
+use crate::store::StoreError;
 
-use super::parent_chain;
+use super::{parent_chain, runtime_value};
 
 pub const MAX_TRIAL_BINDINGS: usize = 256;
+pub const REPOSITORY_BINDINGS_SLUG: &str = "fl-authority-pr-repository-bindings";
+const MAX_REPOSITORY_BINDINGS: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,12 +45,133 @@ pub enum UnresolvedScope {
     UnknownArea,
     VirtualArea,
     BrokenAncestry,
+    StaleArea,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct PreviewScope<'a> {
     pub area: &'a str,
     pub stored_parents: Vec<String>,
+}
+
+/// The canonical configured API origin and verified positive base repository ID.
+/// The repository locator is intentionally absent from the key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryKey {
+    pub github_api_origin: String,
+    pub repository_id: NonZeroU64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryBinding {
+    pub repository: RepositoryKey,
+    pub area: String,
+    // Registry areas have reusable slugs, not immutable IDs. An edit or
+    // replacement of the registered row needs a fresh verified binding.
+    area_revision: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RepositoryBindings(Vec<RepositoryBinding>);
+
+impl RepositoryBindings {
+    /// Decode the reserved local state. Lack of a row means no staged bindings.
+    pub fn from_entry(entry: Option<StateEntry>) -> Result<Self, StoreError> {
+        let Some(value) = runtime_value(entry, REPOSITORY_BINDINGS_SLUG)? else {
+            return Ok(Self::default());
+        };
+        let bindings: Self = serde_json::from_value(value).map_err(|error| {
+            StoreError::InvalidState(format!("invalid Director repository bindings: {error}"))
+        })?;
+        // Reject duplicate or unordered rows rather than letting lookup select one.
+        if bindings.0.len() > MAX_REPOSITORY_BINDINGS
+            || bindings
+                .0
+                .windows(2)
+                .any(|pair| pair[0].key() >= pair[1].key())
+        {
+            return Err(StoreError::InvalidState(
+                "invalid Director repository binding order or count".into(),
+            ));
+        }
+        Ok(bindings)
+    }
+
+    /// Add or refresh only this repository and area pair. Other claims survive.
+    pub fn set(
+        &mut self,
+        repository: RepositoryKey,
+        area: &AreaRecord,
+    ) -> Result<(Option<RepositoryBinding>, RepositoryBinding), TooManyRepositoryBindings> {
+        let binding = RepositoryBinding {
+            repository,
+            area: area.area_key.clone(),
+            area_revision: area_revision(area),
+        };
+        let before = match self
+            .0
+            .binary_search_by_key(&binding.key(), RepositoryBinding::key)
+        {
+            Ok(index) => Some(std::mem::replace(&mut self.0[index], binding.clone())),
+            Err(index) if self.0.len() < MAX_REPOSITORY_BINDINGS => {
+                self.0.insert(index, binding.clone());
+                None
+            }
+            Err(_) => return Err(TooManyRepositoryBindings),
+        };
+        Ok((before, binding))
+    }
+
+    pub fn remove(&mut self, repository: &RepositoryKey, area: &str) -> Option<RepositoryBinding> {
+        let index = self
+            .0
+            .binary_search_by_key(&(repository, area), RepositoryBinding::key)
+            .ok()?;
+        Some(self.0.remove(index))
+    }
+
+    /// Use one registry snapshot for the binding, registered row and parent chain.
+    pub fn scope(
+        &self,
+        repository: &RepositoryKey,
+        areas: Vec<AreaRecord>,
+    ) -> Result<PreviewScope<'_>, UnresolvedScope> {
+        let mut claims = self.0.iter().filter(|row| &row.repository == repository);
+        let claim = claims.next().ok_or(UnresolvedScope::NoBinding)?;
+        // Even a stale competing claim requires explicit Owner resolution.
+        if claims.next().is_some() {
+            return Err(UnresolvedScope::SharedRepository);
+        }
+        let area = areas
+            .iter()
+            .find(|area| area.area_key == claim.area)
+            .ok_or(UnresolvedScope::UnknownArea)?;
+        if area.is_virtual() {
+            return Err(UnresolvedScope::VirtualArea);
+        }
+        if claim.area_revision != area_revision(area) {
+            return Err(UnresolvedScope::StaleArea);
+        }
+        preview_scope(&claim.area, areas)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("at most {MAX_REPOSITORY_BINDINGS} repository and area claims may be staged")]
+pub struct TooManyRepositoryBindings;
+
+impl RepositoryBinding {
+    fn key(&self) -> (&RepositoryKey, &str) {
+        (&self.repository, &self.area)
+    }
+}
+
+fn area_revision(area: &AreaRecord) -> String {
+    let encoded = serde_json::to_vec(area).expect("validated area records serialize");
+    format!("{:x}", Sha256::digest(encoded))
 }
 
 impl TrialBindings {
@@ -122,6 +247,44 @@ mod tests {
             updated_at: At::from_unix_millis(1),
             by: "owner".into(),
         }
+    }
+
+    fn repository(origin: &str, id: u64) -> RepositoryKey {
+        RepositoryKey {
+            github_api_origin: origin.to_owned(),
+            repository_id: id.try_into().unwrap(),
+        }
+    }
+
+    #[test]
+    fn staged_repository_scope_uses_both_key_parts_and_keeps_stale_competitors() {
+        let public = repository("https://api.github.com", 10);
+        let enterprise = repository("https://git.example.com", 10);
+        let other_id = repository("https://api.github.com", 11);
+        let one = area("one", Some("/one"), None);
+        let two = area("two", Some("/two"), None);
+        let mut bindings = RepositoryBindings::default();
+        bindings.set(enterprise.clone(), &two).unwrap();
+        bindings.set(public.clone(), &one).unwrap();
+        let areas = vec![one.clone(), two.clone()];
+        assert_eq!(bindings.scope(&public, areas.clone()).unwrap().area, "one");
+        assert_eq!(
+            bindings.scope(&enterprise, areas.clone()).unwrap().area,
+            "two"
+        );
+        assert_eq!(
+            bindings.scope(&other_id, areas.clone()),
+            Err(UnresolvedScope::NoBinding)
+        );
+
+        bindings.set(public.clone(), &two).unwrap();
+        assert_eq!(
+            bindings.scope(&public, vec![one.clone()]),
+            Err(UnresolvedScope::SharedRepository)
+        );
+        assert!(bindings.remove(&public, "two").is_some());
+        assert_eq!(bindings.scope(&public, vec![one]).unwrap().area, "one");
+        assert_eq!(bindings.scope(&enterprise, vec![two]).unwrap().area, "two");
     }
 
     #[test]
