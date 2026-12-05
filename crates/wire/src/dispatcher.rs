@@ -57,7 +57,7 @@ use sha2::{Digest, Sha256};
 use fl_core::at::At;
 use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireMessage};
 use fl_core::ids::MessageId;
-use fl_core::store::{MessageStore, StoreError};
+use fl_core::store::{MessageStore, StateStore, StoreError};
 use fl_core::telemetry::AdapterKind;
 
 use crate::dispatch_diagnostics::{
@@ -7290,6 +7290,8 @@ fn dispatch_to_route_for_recipient_with_push_error(
 pub(crate) type DispatchReceiptWriter<'a> = dyn Fn(&MessageId, &str, DeliveryStatus, bool, At) -> Result<Option<DeliveryReceipt>, StoreError>
     + 'a;
 
+pub(crate) type DirectRouteAdmission<'a> = dyn Fn(&str, Option<&RouteEntry>) -> bool + 'a;
+
 /// Attempt push delivery for all pending recipients of `msg` on this host,
 /// updating `store` receipts (`Acked` on verified push, `Pending` with `attempts + 1` on failure)
 /// and returning any modified `DeliveryReceipt`s.
@@ -7310,6 +7312,35 @@ pub fn dispatch_message_for_store<S: MessageStore>(
         &mut DispatchReport::default(),
         None,
         None,
+        None,
+        dispatch_to_route_for_recipient_with_push_error,
+    )
+    .0
+}
+
+/// Dispatch inline against the workspace's current hosted Codex bindings.
+pub fn dispatch_message_for_workspace_store<S: MessageStore + StateStore>(
+    store: &S,
+    routes: &mut RouteTable,
+    home_override: Option<&Path>,
+    msg: &WireMessage,
+    now: At,
+) -> Vec<DeliveryReceipt> {
+    dispatch_message_selected_with_status(
+        store,
+        routes,
+        home_override,
+        msg,
+        now,
+        None,
+        &mut DispatchReport::default(),
+        None,
+        None,
+        Some(&|recipient, entry| {
+            crate::identity::hosted_codex_assistant_binding(store, recipient).is_ok_and(|binding| {
+                binding.is_none_or(|binding| binding.allows_route(recipient, entry))
+            })
+        }),
         dispatch_to_route_for_recipient_with_push_error,
     )
     .0
@@ -7334,6 +7365,7 @@ pub(crate) fn dispatch_message_for_recipient<S: MessageStore>(
         recipient,
         &mut DispatchReport::default(),
         None,
+        None,
     )
 }
 
@@ -7348,6 +7380,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
     recipient: &str,
     report: &mut DispatchReport,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
+    admit_direct: Option<&DirectRouteAdmission<'_>>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
         store,
@@ -7359,6 +7392,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
         report,
         None,
         write_receipt,
+        admit_direct,
         dispatch_to_route_for_recipient_with_push_error,
     )
 }
@@ -7393,6 +7427,7 @@ pub(crate) fn dispatch_message_for_recipient_on_recovery_target<S: MessageStore>
             refusal: &mut refusal,
         }),
         Some(write_receipt),
+        None,
         dispatch_to_route_for_recipient_with_push_error,
     );
     match refusal {
@@ -7414,9 +7449,10 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
     recipient: &str,
     report: &mut DispatchReport,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
-    dispatch: impl FnMut(&VendorRoute, &WireMessage) -> Result<(), String>,
+    admit_direct: Option<&DirectRouteAdmission<'_>>,
+    mut dispatch: impl FnMut(&VendorRoute, &WireMessage) -> Result<(), String>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
-    dispatch_message_selected(
+    dispatch_message_selected_with_status(
         store,
         routes,
         home,
@@ -7424,8 +7460,14 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
         now,
         Some(recipient),
         report,
+        None,
         write_receipt,
-        dispatch,
+        admit_direct,
+        |route, _recipient, msg| {
+            dispatch(route, msg)
+                .map(|()| DeliveryStatus::Acked)
+                .map_err(PushError::Failed)
+        },
     )
 }
 
@@ -7452,6 +7494,7 @@ fn dispatch_message_selected<S: MessageStore>(
         report,
         None,
         write_receipt,
+        None,
         |route, _recipient, msg| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
@@ -7479,6 +7522,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     report: &mut DispatchReport,
     mut recovery: Option<FixedRecoveryDispatch<'_>>,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
+    admit_direct: Option<&DirectRouteAdmission<'_>>,
     mut dispatch: impl FnMut(
         &VendorRoute,
         Option<&str>,
@@ -7529,6 +7573,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         routes.discover_routes(home_override, now.clone());
     }
     let allow_probes = crate::identity::host_probes_allowed(home_override);
+    let admit_direct = admit_direct.filter(|_| msg.to.is_direct());
     let mut updated = Vec::new();
     let mut attempted = false;
     for rcpt in receipts {
@@ -7540,6 +7585,10 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         } else {
             routes.get(&rcpt.recipient_name)
         };
+        if admit_direct.is_some_and(|admit| !admit(&rcpt.recipient_name, entry)) {
+            report.waiting_for_hosted_registration = true;
+            continue;
+        }
         let Some(entry) = entry.cloned() else {
             continue;
         };
@@ -7601,6 +7650,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 if recovery.is_none()
                     && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
+                    && admit_direct.is_none_or(|admit| admit(&rcpt.recipient_name, Some(&fresh)))
                 {
                     let slot = report.record_call_started(&fresh);
                     pushed = dispatch(&fresh.route, Some(rcpt.recipient_name.as_str()), msg);
@@ -8613,6 +8663,7 @@ mod tests {
                 "diagnostic-recipient",
                 &mut report,
                 None,
+                None,
             );
             assert_eq!(attempted, Some(true));
             assert_eq!(updated.len(), 1);
@@ -8659,6 +8710,7 @@ mod tests {
             At::from_unix_millis(20),
             "diagnostic-recipient",
             &mut report,
+            None,
             None,
         );
         assert_eq!(result, (vec![], None));
@@ -12754,6 +12806,54 @@ mod tests {
             .0
     }
 
+    #[test]
+    fn hosted_codex_retry_rechecks_admission_after_discovery() {
+        let store = MemStore::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join(".codex");
+        fs::create_dir(&codex_home).unwrap();
+        let msg = mail_to(&store, "resident");
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "resident",
+            VendorRoute::codex("old-thread".to_owned(), None),
+            At::from_unix_millis(1),
+        );
+        let mut report = DispatchReport::default();
+        let mut calls = 0;
+        let (updated, attempted) = dispatch_message_for_recipient_with_test_dispatch(
+            &store,
+            &mut routes,
+            Some(tmp.path()),
+            &msg,
+            At::from_unix_millis(20),
+            "resident",
+            &mut report,
+            None,
+            Some(&|_, entry| {
+                entry.and_then(|entry| entry.route.session_identity())
+                    == Some(("codex", "old-thread"))
+            }),
+            |_, _| {
+                calls += 1;
+                fs::write(
+                    codex_home.join("session_index.jsonl"),
+                    r#"{"id":"discovered-thread","persona":"resident"}"#,
+                )
+                .unwrap();
+                Err("fixture transport failed".into())
+            },
+        );
+        assert_eq!(
+            routes.get("resident").unwrap().route.session_identity(),
+            Some(("codex", "discovered-thread"))
+        );
+        assert_eq!(attempted, Some(true));
+        assert_eq!(calls, 1);
+        assert_eq!(updated[0].status, DeliveryStatus::Pending);
+        assert_eq!(updated[0].attempts, 1);
+    }
+
     /// A webhook socket for a dispatch. The caller keeps the listener open until the dispatch
     /// returns, so every push connects, then reads them with [`pushed_lines`]. A helper thread
     /// that accepted one push and then closed the listener refused any later push, and that
@@ -14829,6 +14929,7 @@ exit 1"#,
                 At::from_unix_millis(200),
                 "fiona",
                 &mut report,
+                None,
                 None,
             );
             server.join().unwrap();
@@ -18272,6 +18373,7 @@ exit 1"#,
                 "quarantine",
                 &mut report,
                 None,
+                None,
             );
             assert_eq!(attempted, Some(true), "{label}");
             assert_eq!(updated.len(), 1, "{label}");
@@ -20638,6 +20740,7 @@ exit 1"#,
                 At::from_unix_millis(200),
                 "melisandre",
                 &mut report,
+                None,
                 None,
             );
             assert_eq!(attempted, Some(true), "{label}");
@@ -23912,6 +24015,7 @@ exit 1"#,
             "kacey",
             &mut report,
             None,
+            None,
             |_, _| Err(composer_occupied_by_non_wire_input_error()),
         );
         assert_eq!(attempted, Some(true));
@@ -23936,6 +24040,7 @@ exit 1"#,
             At::from_unix_millis(40),
             "kacey",
             &mut post_report,
+            None,
             None,
             |_, _| Err(composer_occupied_after_paste_error()),
         );
@@ -24000,6 +24105,7 @@ exit 1"#,
             At::from_unix_millis(30),
             "kacey",
             &mut report,
+            None,
             None,
             |_, _| {
                 let n = calls.get() + 1;

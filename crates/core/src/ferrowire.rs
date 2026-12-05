@@ -78,6 +78,10 @@ pub enum WireAddress {
 pub const COUNCIL_AREA: &str = "council";
 
 impl WireAddress {
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::AgentName(_) | Self::AgentId(_))
+    }
+
     pub fn is_tree(&self) -> bool {
         matches!(self, Self::Tree { .. })
     }

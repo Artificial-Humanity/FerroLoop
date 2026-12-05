@@ -38,13 +38,13 @@ use fl_wire::dispatch_diagnostics::{
     RegistrationConflictReason, RegistrationDiagnosticOutcome, RouteAdapter,
     RouteRegistrationDiagnostic, sanitize_generation_token,
 };
-use fl_wire::dispatcher::dispatch_message_for_store;
+use fl_wire::dispatcher::dispatch_message_for_workspace_store;
 use fl_wire::hosted_socket_hook::HostedClaudeHook;
 use fl_wire::identity::{
     PersonaSource, RegisterRouteCheckArgs, RouteEntry, RouteTable, VendorRoute,
     canonical_vendor_id, capture_current_env_route, grok_session_is_headless, host_probes_allowed,
-    parse_hosted_identity, resolve_claude_key_path, resolve_persona_with_source,
-    scan_transcript_for_persona,
+    hosted_codex_assistant_binding, parse_hosted_identity, resolve_claude_key_path,
+    resolve_persona_with_source, scan_transcript_for_persona,
 };
 use serde_json::{Value, json};
 
@@ -1018,6 +1018,18 @@ fn record_caller_route_with_provenance_meta(
         )? {
             return Ok(());
         }
+        if explicit
+            && matches!(route, VendorRoute::Codex { .. })
+            && (meta.hosted_id.is_some() || meta.hydration_generation.is_some())
+            && let Some(binding) = hosted_codex_assistant_binding(registry, persona)
+                .map_err(|error| error.to_string())?
+            && !(meta.hosted_session_verified
+                && binding.allows_registration(&route, meta.hosted_id, meta.hydration_generation))
+        {
+            return Err(format!(
+                "refused route registration for `{persona}`: hosted Codex launch does not match the current native binding"
+            ));
+        }
         if explicit {
             if let Err(refusal) = table.register_route_checked(RegisterRouteCheckArgs {
                 persona: persona.to_string(),
@@ -1417,10 +1429,27 @@ pub fn execute_send_with_options(
         return Ok((msg, receipts));
     }
     let store = env.open_for_scope(Some(&StateScope::Workspace))?;
-    let (msg, receipts) = store.send_wire(args).map_err(|e| e.to_string())?;
     let rpath = resolve_routes_path_for(env);
     let mut routes = RouteTable::load(Some(&rpath));
-    let _ = dispatch_message_for_store(&store, &mut routes, None, &msg, now_at());
+    let direct_recipient = match &args.to {
+        WireAddress::AgentName(name) => fl_wire::identity::normalize_persona(name),
+        WireAddress::AgentId(id) => store
+            .get_agent(id)
+            .map_err(|e| e.to_string())?
+            .map(|agent| agent.name_key),
+        _ => None,
+    };
+    if let Some(recipient) = direct_recipient
+        && hosted_codex_assistant_binding(&store, &recipient)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|binding| !binding.allows_route(&recipient, routes.get(&recipient)))
+    {
+        return store
+            .send_wire_awaiting_daemon(args)
+            .map_err(|e| e.to_string());
+    }
+    let (msg, receipts) = store.send_wire(args).map_err(|e| e.to_string())?;
+    let _ = dispatch_message_for_workspace_store(&store, &mut routes, None, &msg, now_at());
     let latest_receipts = store.list_wire_receipts(&msg.id).unwrap_or(receipts);
     Ok((msg, latest_receipts))
 }
@@ -2472,6 +2501,26 @@ fn vendor_hook_response(
         )
     {
         return Ok(json!({}));
+    }
+
+    if is_codex {
+        let Some(store) = store_opt.as_ref() else {
+            return Ok(json!({}));
+        };
+        match hosted_codex_assistant_binding(store, &persona) {
+            Ok(None) => {}
+            Ok(Some(binding)) => {
+                let routes = RouteTable::load(Some(&resolve_routes_path_for(&hook_env)));
+                let entry = routes.get(&persona);
+                if !binding.allows_route(&persona, entry)
+                    || entry.and_then(|entry| entry.route.session_identity())
+                        != Some(("codex", session_id.as_str()))
+                {
+                    return Ok(json!({}));
+                }
+            }
+            Err(_) => return Ok(json!({})),
+        }
     }
 
     let items = execute_read(

@@ -444,6 +444,7 @@ pub struct FenceDiagnostic {
 /// arbitrary errors, panic payloads or message contents.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DispatchReport {
+    pub(crate) waiting_for_hosted_registration: bool,
     pub(crate) failure_stages: Vec<FailureStage>,
     pub(crate) omitted_failure_stages: u64,
     pub(crate) omitted_failure_stages_saturated: bool,

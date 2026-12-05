@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RegistryEvent};
 use fl_core::at::At;
 use fl_core::ferrowire::{
-    DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireFilter,
+    DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireAddress, WireFilter,
     WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage,
 };
 use fl_core::ids::MessageId;
@@ -53,7 +53,10 @@ use crate::dispatcher::{
     dispatch_message_for_recipient_with_report, probe_retained_fence_readiness,
 };
 use crate::hosted_socket_hook::HostedClaudeHook;
-use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona};
+use crate::identity::{
+    HostedCodexAssistantBinding, RouteEntry, RouteTable, VendorRoute,
+    hosted_codex_assistant_binding, normalize_persona,
+};
 use crate::peer::{PeerFrame, handshake_peer_with_cursors};
 use crate::ws::{MAX_FRAME_PAYLOAD, WsError, WsOpcode, WsStream};
 
@@ -484,6 +487,7 @@ fn recovery_host_session<S: StateStore>(
         startup_confirmed: value["hydration_status"].as_str() == Some("confirmed"),
     }))
 }
+type HostedCodexLookup<S> = fn(&S, &str) -> Result<Option<HostedCodexAssistantBinding>, StoreError>;
 type HostedLookup<S> = fn(&S, &str, &str, Option<&str>, Option<&str>) -> Option<HostedReference>;
 
 fn hosted_reference<S: StateStore>(
@@ -1443,6 +1447,8 @@ fn recognised_payload_suffix(payload: Option<&'static str>) -> String {
 
 #[derive(Default)]
 struct AwaitingDaemonEntry {
+    direct_singleton: bool,
+    transport_started: bool,
     queued_at: Option<At>,
     notified: bool,
     waiting_for_route: bool,
@@ -1462,6 +1468,7 @@ struct DaemonInner<S> {
     store: Arc<S>,
     workspace_registry: Option<Arc<AnyStore>>,
     hosted_lookup: HostedLookup<S>,
+    hosted_codex_lookup: HostedCodexLookup<S>,
     attach_recovery_excerpts: fn(&S, &WireFilter, &mut [WireInboxItem]),
     recovery_host_lookup: RecoveryHostLookup<S>,
     fence_recovery_policy: FenceRecoveryPolicy,
@@ -1484,6 +1491,7 @@ struct DaemonInner<S> {
     dispatch_diagnostics: Mutex<DiagnosticsState>,
     pending_by_recipient: Mutex<BTreeMap<String, BTreeMap<MessageId, At>>>,
     awaiting_daemon_state: Mutex<BTreeMap<MessageId, AwaitingDaemonEntry>>,
+    awaiting_daemon_drain: Mutex<()>,
     // Daemon-lifetime only: in-memory reprobe state, lost on restart (which re-arms the
     // budget). An exhausted entry is reset only by a new message, a read/ack, or restart.
     composer_occupied_reprobes: Mutex<BTreeMap<String, ComposerOccupiedReprobeEntry>>,
@@ -1841,6 +1849,40 @@ where
         Ok(())
     }
 
+    fn admit_direct_route(
+        &self,
+        message: &MessageId,
+        recipient: &str,
+        entry: Option<&RouteEntry>,
+    ) -> bool {
+        let needs_claim = entry.is_some()
+            && lock(&self.awaiting_daemon_state)
+                .get(message)
+                .is_some_and(|local| local.direct_singleton && !local.transport_started);
+        let _order = needs_claim.then(|| lock(&self.enqueue_gate));
+        let binding = (self.hosted_codex_lookup)(self.store.as_ref(), recipient);
+        if !binding.is_ok_and(|binding| {
+            binding.is_none_or(|binding| binding.allows_route(recipient, entry))
+        }) {
+            return false;
+        }
+        if needs_claim {
+            // Consume a direct message's durable queue marker before vendor I/O.
+            // Pending receipts without this marker can be ambiguous after a crash.
+            let mut awaiting = lock(&self.awaiting_daemon_state);
+            if let Some(local) = awaiting.get_mut(message)
+                && local.direct_singleton
+                && !local.transport_started
+            {
+                if self.store.clear_wire_awaiting_daemon(message).is_err() {
+                    return false;
+                }
+                local.transport_started = true;
+            }
+        }
+        true
+    }
+
     fn dispatch_and_refresh_route(
         self: &Arc<Self>,
         msg: &WireMessage,
@@ -1865,6 +1907,7 @@ where
             Some(&|id, recipient, status, increment, at| {
                 self.commit_worker_receipt(id, recipient, status, increment, at)
             }),
+            Some(&|recipient, entry| self.admit_direct_route(&msg.id, recipient, entry)),
         );
         // Discovery inside the dispatch also learns replaced sessions and prunes dead routes;
         // carry both back, and persist them so a restart starts from the refreshed table.
@@ -2560,7 +2603,10 @@ where
                     }
                     DispatchOutcome::NoRoute => {
                         if queue.route_generation == route_generation {
-                            if queue.overflowed || queue.released_route.is_some() {
+                            if report.waiting_for_hosted_registration
+                                || queue.overflowed
+                                || queue.released_route.is_some()
+                            {
                                 // The accepted prefix must remain ordered and wakeable; only
                                 // messages beyond the bound stay exclusively in the inbox.
                                 queue.pending.push_front((message_id.clone(), enqueued_at));
@@ -3905,8 +3951,40 @@ where
                 if args.sender_host.is_none() {
                     args.sender_host = Some(self.config.host.clone());
                 }
-                match self.store.send_wire(args) {
+                let direct_recipient = match &args.to {
+                    WireAddress::AgentName(name) => normalize_persona(name),
+                    WireAddress::AgentId(id) => self
+                        .store
+                        .get_agent(id)
+                        .ok()
+                        .flatten()
+                        .map(|agent| agent.name_key),
+                    _ => None,
+                };
+                let queue_durably = direct_recipient.is_some_and(|recipient| {
+                    !matches!(
+                        (self.hosted_codex_lookup)(self.store.as_ref(), &recipient),
+                        Ok(None)
+                    )
+                });
+                let stored = if queue_durably {
+                    self.store.send_wire_awaiting_daemon(args)
+                } else {
+                    self.store.send_wire(args)
+                };
+                match stored {
                     Ok((msg, receipts)) => {
+                        if queue_durably && receipts.len() == 1 {
+                            lock(&self.awaiting_daemon_state).insert(
+                                msg.id.clone(),
+                                AwaitingDaemonEntry {
+                                    direct_singleton: true,
+                                    notified: true,
+                                    queued_at: Some(msg.created_at.clone()),
+                                    ..Default::default()
+                                },
+                            );
+                        }
                         for rcpt in &receipts {
                             self.reset_composer_occupied_reprobe(&rcpt.recipient_name, &now);
                         }
@@ -4075,6 +4153,34 @@ where
                         None,
                     );
                 };
+                // The shared Codex app-server cannot corroborate the caller's
+                // native thread. Validate an explicit hosted claim against the
+                // active workspace launch and its native ID when Hub knows it.
+                if explicit
+                    && matches!(route, VendorRoute::Codex { .. })
+                    && (hosted_id.is_some() || hydration_generation.is_some())
+                    && !(self.hosted_codex_lookup)(self.store.as_ref(), &norm).is_ok_and(
+                        |binding| {
+                            binding.is_none_or(|binding| {
+                                hosted_session_verified
+                                    && binding.allows_registration(
+                                        &route,
+                                        hosted_id.as_deref(),
+                                        hydration_generation.as_deref(),
+                                    )
+                            })
+                        },
+                    )
+                {
+                    return (
+                        LocalResponse::Error {
+                            message: format!(
+                                "refused route registration for `{norm}`: hosted Codex launch does not match the current native binding"
+                            ),
+                        },
+                        None,
+                    );
+                }
                 // This is a property of the adapter, not a trustworthy client claim.
                 let unverified_process = unverified_process
                     || (explicit
@@ -5157,11 +5263,15 @@ where
     }
 
     fn drain_awaiting_daemon_messages(self: &Arc<Self>, recheck_unrouted: bool) {
+        let _drain = lock(&self.awaiting_daemon_drain);
+        // A claim completed before this fresh Store read cannot appear in it.
+        // Keep claims made during the read visible to this drain, and preserve
+        // sends that install their durable marker after the read begins.
+        lock(&self.awaiting_daemon_state).retain(|_, entry| !entry.transport_started);
         let Ok(awaiting) = self.store.list_wire_awaiting_daemon() else {
             return;
         };
         if awaiting.is_empty() {
-            lock(&self.awaiting_daemon_state).clear();
             return;
         }
         let now = now_at();
@@ -5205,6 +5315,7 @@ where
             let Ok(receipts) = self.store.list_wire_receipts(mid) else {
                 continue;
             };
+            let direct_singleton = msg.to.is_direct() && receipts.len() == 1;
             let pending_receipts: Vec<DeliveryReceipt> = receipts
                 .into_iter()
                 .filter(|r| r.status == DeliveryStatus::Pending && r.attempts == 0)
@@ -5220,9 +5331,12 @@ where
                 let _order = lock(&self.enqueue_gate);
                 let routed_keys: BTreeSet<String> =
                     lock(&self.routes).entries.keys().cloned().collect();
-                self.admit_pending_receipts(&msg, &pending_receipts);
                 let mut state = lock(&self.awaiting_daemon_state);
                 let entry = state.entry(mid.clone()).or_default();
+                if entry.transport_started {
+                    continue;
+                }
+                entry.direct_singleton = direct_singleton;
                 entry.queued_at.get_or_insert_with(|| queued_at.clone());
                 let should_notify = !entry.notified;
                 entry.notified = true;
@@ -5249,6 +5363,7 @@ where
                 }
                 entry.unscheduled_recipients = unscheduled;
                 drop(state);
+                self.admit_pending_receipts(&msg, &pending_receipts);
 
                 if should_notify {
                     self.notify_subscribers_message(&msg, &pending_receipts);
@@ -5305,7 +5420,9 @@ where
                     }
                 }
 
-                all_routed && schedule_ok
+                // The worker claims a direct marker immediately before
+                // transport. Until then this singleton can resume after restart.
+                all_routed && schedule_ok && !direct_singleton
             };
 
             log_first_holds(first_holds);
@@ -5552,6 +5669,7 @@ where
         store,
         workspace_registry,
         hosted_lookup: hosted_reference::<S>,
+        hosted_codex_lookup: hosted_codex_assistant_binding::<S>,
         attach_recovery_excerpts: crate::hosted_recovery_notice::attach_to_local_inbox,
         recovery_host_lookup: recovery_host_session::<S>,
         fence_recovery_policy: FenceRecoveryPolicy::from_env(),
@@ -5571,6 +5689,7 @@ where
         fence_routes: Mutex::new(BTreeMap::new()),
         pending_by_recipient: Mutex::new(initial_pending),
         awaiting_daemon_state: Mutex::new(BTreeMap::new()),
+        awaiting_daemon_drain: Mutex::new(()),
         composer_occupied_reprobes: Mutex::new(BTreeMap::new()),
         #[cfg(test)]
         composer_probe_hook: Mutex::new(None),
@@ -5974,6 +6093,7 @@ mod tests {
             store,
             workspace_registry: None,
             hosted_lookup,
+            hosted_codex_lookup: |_, _| Ok(None),
             attach_recovery_excerpts,
             recovery_host_lookup: |_, _, _| Ok(None),
             fence_recovery_policy: FenceRecoveryPolicy::default(),
@@ -6002,6 +6122,7 @@ mod tests {
             fence_routes: Mutex::new(BTreeMap::new()),
             pending_by_recipient: Mutex::new(BTreeMap::new()),
             awaiting_daemon_state: Mutex::new(BTreeMap::new()),
+            awaiting_daemon_drain: Mutex::new(()),
             composer_occupied_reprobes: Mutex::new(BTreeMap::new()),
             composer_probe_hook: Mutex::new(None),
             no_route_hook: Mutex::new(None),
@@ -6023,12 +6144,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = Arc::new(RedbStore::open(&tmp.path().join("dest.redb")).unwrap());
         let source = RedbStore::open(&tmp.path().join("src.redb")).unwrap();
-        let inner = rig_inner(
+        let mut inner = rig_inner(
             &tmp,
             store,
             hosted_reference::<RedbStore>,
             crate::hosted_recovery_notice::attach_to_local_inbox,
         );
+        Arc::get_mut(&mut inner).unwrap().hosted_codex_lookup = hosted_codex_assistant_binding;
         let (tx, _unused) = mpsc::channel();
         let sender = inner.register_peer("peer-a".into(), tx, 0);
         let (tx, observed) = mpsc::channel();
@@ -6076,6 +6198,7 @@ mod tests {
         writes: Mutex<VecDeque<Fault>>,
         after_receipt_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         after_message_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        after_awaiting_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         fail_receipt_snapshot: AtomicBool,
         fail_next_wire_import: AtomicBool,
         calls: Mutex<Vec<&'static str>>,
@@ -6103,7 +6226,12 @@ mod tests {
             self.inner.send_wire_awaiting_daemon(args)
         }
         fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
-            self.inner.list_wire_awaiting_daemon()
+            let markers = self.inner.list_wire_awaiting_daemon();
+            let after_snapshot = lock(&self.after_awaiting_snapshot).take();
+            if let Some(after_snapshot) = after_snapshot {
+                after_snapshot();
+            }
+            markers
         }
         fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError> {
             self.inner.clear_wire_awaiting_daemon(message_id)
@@ -6256,6 +6384,7 @@ mod tests {
             writes: Mutex::new(VecDeque::new()),
             after_receipt_write: Mutex::new(None),
             after_message_snapshot: Mutex::new(None),
+            after_awaiting_snapshot: Mutex::new(None),
             fail_receipt_snapshot: AtomicBool::new(false),
             fail_next_wire_import: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
@@ -6310,6 +6439,7 @@ mod tests {
         recipient: &str,
         report: &mut DispatchReport,
         write_receipt: Option<&crate::dispatcher::DispatchReceiptWriter<'_>>,
+        admit_direct: Option<&crate::dispatcher::DirectRouteAdmission<'_>>,
     ) -> (Vec<DeliveryReceipt>, Option<bool>) {
         if TRANSPORT_RESULT.with(|cell| cell.borrow().is_some()) {
             crate::dispatcher::dispatch_message_for_recipient_with_test_dispatch(
@@ -6321,6 +6451,7 @@ mod tests {
                 recipient,
                 report,
                 write_receipt,
+                admit_direct,
                 |_, _| {
                     TRANSPORT_CALLS.with(|n| n.set(n.get() + 1));
                     TRANSPORT_PANIC.with(|flag| {
@@ -6341,6 +6472,7 @@ mod tests {
                 recipient,
                 report,
                 write_receipt,
+                admit_direct,
             )
         }
     }
@@ -10348,6 +10480,287 @@ mod tests {
             store.get_wire_message(&pending.id).unwrap().unwrap().id,
             pending.id
         );
+    }
+
+    fn set_hosted_codex_assistant(
+        store: &impl StateStore,
+        persona: &str,
+        generation: &str,
+        native_thread: Option<&str>,
+    ) {
+        use fl_core::state::{MergeMode, RuntimeEntry, SensitivityPatch, UpsertStateArgs};
+        store
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: format!("hosted-session-codex-{persona}"),
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: serde_json::json!({
+                        "session_id": format!("codex:{persona}"),
+                        "persona": persona,
+                        "vendor": "codex",
+                        "role": "assistant",
+                        "hosted": true,
+                        "status": "running",
+                        "hydration_status": "confirmed",
+                        "hydration_generation": generation,
+                        "vendor_session_id": native_thread,
+                    }),
+                    merge_mode: MergeMode::LastWriter,
+                }),
+                at: now_at(),
+                sensitivity: SensitivityPatch::Inherit,
+                by: "test".into(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn hosted_codex_dispatch_waits_for_exact_generation_and_native_thread() {
+        let rig = rig();
+        let inner = &rig.inner;
+        let codex = |thread: &str| VendorRoute::Codex {
+            thread_id: thread.into(),
+            cwd: None,
+        };
+        let bind = |thread, generation: &str| {
+            lock(&inner.routes).upsert_explicit_with_meta(
+                "slow",
+                codex(thread),
+                now_at(),
+                Some("codex:slow".into()),
+                Some(generation.into()),
+                true,
+            );
+        };
+        bind("previous-thread", "gen-1");
+        set_hosted_codex_assistant(
+            inner.store.as_ref(),
+            "slow",
+            "gen-2",
+            Some("replacement-thread"),
+        );
+        let (msg, _) = inner
+            .store
+            .send_wire(mail("slow", "during recovery"))
+            .unwrap();
+        let dispatch = || {
+            let mut report = DispatchReport::default();
+            let (_outcome, _) = inner
+                .dispatch_and_propagate(&msg, "slow", now_at(), None, &mut report)
+                .unwrap();
+            TRANSPORT_CALLS.with(std::cell::Cell::get)
+        };
+        assert_eq!(
+            with_transport(Ok(()), dispatch),
+            0,
+            "stale generation dispatched"
+        );
+        let receipt = || inner.store.list_wire_receipts(&msg.id).unwrap().remove(0);
+        assert_eq!(receipt().status, DeliveryStatus::Pending);
+        assert_eq!(receipt().attempts, 0);
+
+        // A route bearing the current generation but lacking exact native proof
+        // was the persisted state observed during recovery.
+        {
+            let mut routes = lock(&inner.routes);
+            let entry = routes.entries.get_mut("slow").unwrap();
+            entry.hydration_generation = Some("gen-2".into());
+            entry.registered_hosted_native_id = None;
+        }
+        assert_eq!(
+            with_transport(Ok(()), dispatch),
+            0,
+            "unbound route dispatched"
+        );
+        bind("different-thread", "gen-2");
+        assert_eq!(
+            with_transport(Ok(()), dispatch),
+            0,
+            "wrong native thread dispatched"
+        );
+        assert_eq!(receipt().attempts, 0);
+
+        lock(&inner.routes).entries.remove("slow");
+        bind("replacement-thread", "gen-2");
+        assert_eq!(with_transport(Ok(()), dispatch), 1);
+        assert_eq!(receipt().status, DeliveryStatus::Acked);
+    }
+
+    #[test]
+    fn hosted_codex_empty_restart_snapshot_keeps_new_durable_admission() {
+        let (_tmp, mut inner) = fault_rig();
+        Arc::get_mut(&mut inner).unwrap().hosted_codex_lookup =
+            |store, recipient| hosted_codex_assistant_binding(&store.inner, recipient);
+        set_hosted_codex_assistant(&inner.store.inner, "held", "gen-2", Some("replacement"));
+        let (snapshot_read, reading) = mpsc::channel();
+        let (resume, resuming) = mpsc::channel();
+        *lock(&inner.store.after_awaiting_snapshot) = Some(Box::new(move || {
+            snapshot_read.send(()).unwrap();
+            resuming.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        std::thread::scope(|scope| {
+            let drain = scope.spawn(|| inner.drain_awaiting_daemon_messages(false));
+            reading.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut args = mail("held", "new during empty snapshot");
+            args.at = now_at();
+            let (response, _) = inner.handle_local_request(LocalRequest::Send { args });
+            let LocalResponse::Sent { message, .. } = response else {
+                panic!("send did not succeed")
+            };
+            resume.send(()).unwrap();
+            drain.join().unwrap();
+            assert!(lock(&inner.awaiting_daemon_state).contains_key(&message.id));
+        });
+    }
+
+    #[test]
+    fn hosted_codex_waiters_survive_a_restart_and_late_discovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::dispatcher::CODEX_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let executable = tmp.path().join("codex.sh");
+        let deliveries = tmp.path().join("deliveries");
+        let release = tmp.path().join("release");
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf '%s\n' \"$3\" >> '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\n",
+                deliveries.display(), release.display(),
+            ),
+        ).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let _executable_fixture = crate::test_isolation::register_executable(&executable).unwrap();
+        struct RestoreCodexBin(Option<std::ffi::OsString>);
+        impl Drop for RestoreCodexBin {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(value) => std::env::set_var("FL_WIRE_CODEX_BIN", value),
+                        None => std::env::remove_var("FL_WIRE_CODEX_BIN"),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreCodexBin(std::env::var_os("FL_WIRE_CODEX_BIN"));
+        unsafe { std::env::set_var("FL_WIRE_CODEX_BIN", &executable) };
+
+        let store = Arc::new(RedbStore::open(&tmp.path().join("recovery.redb")).unwrap());
+        let cfg = test_config(tmp.path(), "hosted-recovery");
+        let recipient = "resident";
+        let generation = "019b5a11-bc52-7000-8000-000000000002";
+        let replacement = "replacement-thread";
+        let codex = |thread: &str| VendorRoute::Codex {
+            thread_id: thread.into(),
+            cwd: None,
+        };
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(recipient, codex("former-thread"), At::from_unix_millis(1));
+        // Reproduce the old persisted shape with no exact native registration.
+        let old = routes.entries.get_mut(recipient).unwrap();
+        old.hosted_id = Some("codex:resident".into());
+        old.hydration_generation = Some(generation.into());
+        routes.save(cfg.routes_path.as_deref()).unwrap();
+        set_hosted_codex_assistant(store.as_ref(), recipient, generation, Some(replacement));
+        let (ambiguous, _) = store.send_wire(mail(recipient, "already pending")).unwrap();
+
+        let mut first = spawn_daemon(Arc::clone(&store), cfg.clone()).unwrap();
+        let request = |request| {
+            LocalClient::connect(&cfg.socket_path, Duration::from_secs(3))
+                .unwrap()
+                .request(&request)
+        };
+        let send = |subject| {
+            let mut args = mail(recipient, subject);
+            args.at = now_at();
+            let Ok(LocalResponse::Sent { message, .. }) = request(LocalRequest::Send { args })
+            else {
+                panic!("send did not succeed")
+            };
+            message.id
+        };
+        let held = send("held across restart");
+        let assert_pending = |id| {
+            let receipt = store.list_wire_receipts(id).unwrap().remove(0);
+            assert_eq!(receipt.status, DeliveryStatus::Pending);
+            assert_eq!(receipt.attempts, 0);
+        };
+        assert_pending(&held);
+        assert_eq!(store.list_wire_awaiting_daemon().unwrap()[0].0, held);
+        assert!(!deliveries.exists());
+        first.stop();
+
+        // On restart, late file discovery can find the right thread without
+        // proving that it has registered the active launch.
+        let codex_home = tmp.path().join(".codex");
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::write(
+            codex_home.join("session_index.jsonl"),
+            serde_json::json!({"id": replacement, "persona": recipient}).to_string(),
+        )
+        .unwrap();
+        let _second = spawn_daemon(Arc::clone(&store), cfg.clone()).unwrap();
+        let wait_for = |condition: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !condition() {
+                assert!(Instant::now() < until, "hosted recovery fixture timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(&|| {
+            RouteTable::load(cfg.routes_path.as_deref())
+                .get(recipient)
+                .is_some_and(|entry| entry.route.session_identity() == Some(("codex", replacement)))
+        });
+        let held_later = send("held after discovery");
+        assert_pending(&held);
+        assert_pending(&held_later);
+        assert!(!deliveries.exists());
+        assert_eq!(store.list_wire_awaiting_daemon().unwrap().len(), 2);
+
+        let register = |thread| LocalRequest::RegisterRoute {
+            persona: recipient.into(),
+            route: codex(thread),
+            explicit: true,
+            replace: true,
+            hosted_id: Some("codex:resident".into()),
+            hydration_generation: Some(generation.into()),
+            hosted_session_verified: true,
+            unverified_process: true,
+        };
+        let mismatch = request(register("former-thread")).unwrap_err();
+        assert!(mismatch.contains("does not match the current native binding"));
+        assert!(matches!(
+            request(register(replacement)),
+            Ok(LocalResponse::RouteRegistered)
+        ));
+        wait_for(&|| deliveries.exists());
+        // Claim before transport, while the vendor is still unable to
+        // acknowledge the oldest message. It cannot be replayed after a crash.
+        assert_pending(&held);
+        assert_eq!(
+            store
+                .list_wire_awaiting_daemon()
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![held_later.clone()]
+        );
+        fs::write(release, "ready").unwrap();
+        wait_for(&|| {
+            [&held, &held_later]
+                .iter()
+                .all(|id| store.list_wire_receipts(id).unwrap()[0].status == DeliveryStatus::Acked)
+        });
+        assert_eq!(
+            fs::read_to_string(deliveries).unwrap(),
+            format!("{replacement}\n{replacement}\n")
+        );
+        assert!(store.list_wire_awaiting_daemon().unwrap().is_empty());
+        assert_pending(&ambiguous.id);
     }
 
     #[test]
@@ -14880,13 +15293,13 @@ mod tests {
         let (resp_restamp, _) = rig.inner.handle_local_request(LocalRequest::RegisterRoute {
             persona: "feira".into(),
             route: VendorRoute::Codex {
-                thread_id: "thread-inc-restamp-ok".into(),
+                thread_id: "thread-inc-0".into(),
                 cwd: None,
             },
             explicit: true,
             replace: false,
-            hosted_id: Some("codex:feira".into()),
-            hydration_generation: Some("gen-1".into()),
+            hosted_id: None,
+            hydration_generation: None,
             hosted_session_verified: false,
             unverified_process: false,
         });

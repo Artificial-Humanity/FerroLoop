@@ -1273,11 +1273,12 @@ pub trait MessageStore {
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
 
-    /// Return `(message_id, queued_at)` markers for messages queued by a client while the
-    /// daemon socket was unreachable, ordered by `MessageId`.
+    /// Return `(message_id, queued_at)` markers for work awaiting daemon delivery,
+    /// ordered by `MessageId`.
     fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError>;
 
-    /// Clear the awaiting-daemon marker for `message_id` after the daemon has scheduled it.
+    /// Clear the awaiting-daemon marker for `message_id` once the daemon takes responsibility
+    /// for delivery.
     fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError>;
 }
 
