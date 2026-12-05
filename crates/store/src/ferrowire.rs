@@ -906,7 +906,7 @@ impl MessageStore for RedbStore {
         runtime: Option<&WireDeliveryRuntime>,
         guard: WireDeliveryClaimGuard,
     ) -> Result<WireDeliveryClaim, StoreError> {
-        let legacy_external = guard == WireDeliveryClaimGuard::LegacyPeerExternal;
+        let legacy_claim = guard.legacy_external_claim();
         let tx = self.db.begin_write().map_err(backend)?;
         if !receipt.is_unattempted() || !Self::wtx_has_table(&tx, WIRE_INBOX.name())? {
             return Ok(WireDeliveryClaim::Lost);
@@ -923,19 +923,19 @@ impl MessageStore for RedbStore {
             if current.recipient_id != receipt.recipient_id
                 || current.recipient_name != receipt.recipient_name
                 || !current.is_unattempted()
-                || (legacy_external && &current != receipt)
+                || (legacy_claim.is_some() && &current != receipt)
             {
                 return Ok(WireDeliveryClaim::Lost);
             }
         }
-        if Self::wtx_has_table(&tx, WIRE_CLAIMED_HOSTED.name())?
+        let claimed = Self::wtx_has_table(&tx, WIRE_CLAIMED_HOSTED.name())?
             && tx
                 .open_table(WIRE_CLAIMED_HOSTED)
                 .map_err(backend)?
                 .get(receipt.message_id.as_str())
                 .map_err(backend)?
-                .is_some()
-        {
+                .is_some();
+        if claimed != legacy_claim.unwrap_or(false) {
             return Ok(WireDeliveryClaim::Lost);
         }
         let mut guarded = false;
@@ -950,7 +950,7 @@ impl MessageStore for RedbStore {
                 guarded = true;
             }
         }
-        if legacy_external
+        if legacy_claim.is_some()
             && (runtime.is_none()
                 || guarded
                 || (Self::wtx_has_table(&tx, WIRE_AWAITING_DAEMON.name())?
@@ -974,14 +974,14 @@ impl MessageStore for RedbStore {
                 return Ok(WireDeliveryClaim::RuntimeChanged);
             }
         }
-        if guarded || legacy_external {
+        if guarded || legacy_claim == Some(false) {
             tx.open_table(WIRE_CLAIMED_HOSTED)
                 .map_err(backend)?
                 .insert(receipt.message_id.as_str(), ())
                 .map_err(backend)?;
         }
         let found =
-            legacy_external || Self::remove_wire_delivery_markers(&tx, &receipt.message_id)?;
+            legacy_claim.is_some() || Self::remove_wire_delivery_markers(&tx, &receipt.message_id)?;
         tx.commit().map_err(backend)?;
         Ok(if found {
             WireDeliveryClaim::Claimed

@@ -7793,7 +7793,10 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             increment_attempts,
             now.clone(),
         ) {
-            Ok(Some(new_rcpt)) => updated.push(new_rcpt),
+            Ok(Some(new_rcpt)) => {
+                report.composer_held_without_keys |= !increment_attempts;
+                updated.push(new_rcpt);
+            }
             Ok(None) => report.record_failure(FailureStage::ReceiptWriteMissing),
             Err(_) => report.record_failure(FailureStage::ReceiptWriteError),
         }

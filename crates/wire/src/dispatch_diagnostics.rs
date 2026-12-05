@@ -456,6 +456,8 @@ pub(crate) struct DispatchReport {
     pub(crate) recognised_composer_payload: Option<&'static str>,
     /// A dispatch reported known session activity and sent no keys in that call.
     pub(crate) composer_busy: bool,
+    /// The receipt write succeeded after a composer hold with no possible key submission.
+    pub(crate) composer_held_without_keys: bool,
 }
 
 impl DispatchReport {

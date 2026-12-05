@@ -471,7 +471,20 @@ pub enum WireDeliveryClaimGuard {
     /// A transaction-new legacy peer envelope with its exact offered receipt
     /// and a runtime revision observed before scheduling. This path must not
     /// consume a daemon marker or create a recoverable hosted admission.
-    LegacyPeerExternal,
+    LegacyPeerExternal {
+        claimed: bool,
+    },
+}
+
+impl WireDeliveryClaimGuard {
+    /// Expected tombstone state for a legacy external delivery. An existing
+    /// claim can be used only with the live worker's transport knowledge.
+    pub fn legacy_external_claim(self) -> Option<bool> {
+        match self {
+            Self::AwaitingDaemon => None,
+            Self::LegacyPeerExternal { claimed } => Some(claimed),
+        }
+    }
 }
 
 /// Receipt key eligible for a newly imported direct message. A name-addressed

@@ -5832,11 +5832,11 @@ fn claim_only_unattempted_direct_wire_with_exact_runtime_and_recipient<
         .unwrap();
     assert!(report.new_legacy.contains(&legacy.id));
     let offered = &legacy_receipts[0];
-    let claim_legacy = |candidate, runtime| {
+    let claim_legacy = |candidate, runtime, claimed| {
         s.claim_wire_delivery_with_guard(
             candidate,
             Some(runtime),
-            WireDeliveryClaimGuard::LegacyPeerExternal,
+            WireDeliveryClaimGuard::LegacyPeerExternal { claimed },
         )
         .unwrap()
     };
@@ -5845,14 +5845,49 @@ fn claim_only_unattempted_direct_wire_with_exact_runtime_and_recipient<
         head_revision: None,
     };
     assert_eq!(
-        claim_legacy(offered, &stale_runtime),
+        claim_legacy(offered, &stale_runtime, false),
         WireDeliveryClaim::RuntimeChanged
     );
     let mut changed = offered.clone();
     changed.updated_at = At::from_unix_millis(20);
-    assert_eq!(claim_legacy(&changed, &runtime), WireDeliveryClaim::Lost);
-    assert_eq!(claim_legacy(offered, &runtime), WireDeliveryClaim::Claimed);
-    assert_eq!(claim_legacy(offered, &runtime), WireDeliveryClaim::Lost);
+    assert_eq!(
+        claim_legacy(&changed, &runtime, false),
+        WireDeliveryClaim::Lost
+    );
+    assert_eq!(
+        claim_legacy(offered, &runtime, true),
+        WireDeliveryClaim::Lost
+    );
+    assert_eq!(
+        claim_legacy(offered, &runtime, false),
+        WireDeliveryClaim::Claimed
+    );
+    assert_eq!(
+        claim_legacy(offered, &runtime, false),
+        WireDeliveryClaim::Lost
+    );
+    let current = s
+        .update_wire_receipt(
+            &legacy.id,
+            "ferris",
+            DeliveryStatus::Pending,
+            false,
+            changed.updated_at.clone(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim_legacy(offered, &runtime, true),
+        WireDeliveryClaim::Lost
+    );
+    assert_eq!(
+        claim_legacy(&current, &stale_runtime, true),
+        WireDeliveryClaim::RuntimeChanged
+    );
+    assert_eq!(
+        claim_legacy(&current, &runtime, true),
+        WireDeliveryClaim::Claimed
+    );
     assert!(s.list_wire_delivery_admissions().unwrap().is_empty());
     assert!(
         s.wire_unattempted_delivery_proofs(&[&legacy.id])
@@ -5864,7 +5899,7 @@ fn claim_only_unattempted_direct_wire_with_exact_runtime_and_recipient<
         .send_wire_recover_hosted(direct("Racing receipt"), at.clone())
         .unwrap();
     assert_eq!(
-        claim_legacy(&pending_receipts[0], &runtime),
+        claim_legacy(&pending_receipts[0], &runtime, false),
         WireDeliveryClaim::Lost
     );
     s.update_wire_receipt(&pending.id, "ferris", DeliveryStatus::Acked, false, at)

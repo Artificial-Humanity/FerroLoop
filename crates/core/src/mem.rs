@@ -2309,7 +2309,7 @@ impl MessageStore for MemStore {
         runtime: Option<&WireDeliveryRuntime>,
         guard: WireDeliveryClaimGuard,
     ) -> Result<WireDeliveryClaim, StoreError> {
-        let legacy_external = guard == WireDeliveryClaimGuard::LegacyPeerExternal;
+        let legacy_claim = guard.legacy_external_claim();
         let mut s = self.inner.borrow_mut();
         let key = (receipt.recipient_id.clone(), receipt.message_id.clone());
         if !receipt.is_unattempted()
@@ -2317,19 +2317,19 @@ impl MessageStore for MemStore {
                 current.recipient_id == receipt.recipient_id
                     && current.recipient_name == receipt.recipient_name
                     && current.is_unattempted()
-                    && (!legacy_external || current == receipt)
+                    && (legacy_claim.is_none() || current == receipt)
             })
         {
             return Ok(WireDeliveryClaim::Lost);
         }
-        if legacy_external
+        if legacy_claim.is_some()
             && (runtime.is_none()
                 || s.wire_awaiting_daemon.contains_key(&receipt.message_id)
                 || s.wire_awaiting_hosted.contains_key(&receipt.message_id))
         {
             return Ok(WireDeliveryClaim::Lost);
         }
-        if s.wire_claimed_hosted.contains(&receipt.message_id)
+        if s.wire_claimed_hosted.contains(&receipt.message_id) != legacy_claim.unwrap_or(false)
             || s.wire_awaiting_hosted
                 .get(&receipt.message_id)
                 .is_some_and(|proof| !proof.matches(receipt))
@@ -2346,8 +2346,10 @@ impl MessageStore for MemStore {
                 return Ok(WireDeliveryClaim::RuntimeChanged);
             }
         }
-        if legacy_external {
-            s.wire_claimed_hosted.insert(receipt.message_id.clone());
+        if let Some(claimed) = legacy_claim {
+            if !claimed {
+                s.wire_claimed_hosted.insert(receipt.message_id.clone());
+            }
             return Ok(WireDeliveryClaim::Claimed);
         }
         let hosted = s.wire_awaiting_hosted.remove(&receipt.message_id).is_some();
