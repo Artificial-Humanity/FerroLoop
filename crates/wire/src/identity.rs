@@ -7,24 +7,33 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ferrohost_antigravity_route_evidence as antigravity_route;
+pub use ferrohost_antigravity_route_evidence::agentapi::{agy_exe_is_usable, resolve_agy_exe};
+use ferrohost_antigravity_route_evidence::{
+    self as antigravity_route, cli_log_candidates as agy_log_candidates,
+};
+use ferrohost_antigravity_transcript_evidence::{IdentityRecordKind, identity_record_kind};
 use ferrohost_claude_route_evidence as claude_route;
 use ferrohost_claude_route_evidence::project_transcript_candidates;
-use ferrohost_claude_terminal::CLAUDE_BINARY;
-use ferrohost_codex_route_evidence::{self as codex_route, DirectRouteBinding};
+pub use ferrohost_claude_route_evidence::resolve_claude_key_path;
+use ferrohost_claude_terminal::{CLAUDE_BINARY, session_id_candidates_from_cmdline};
+use ferrohost_claude_transcript_evidence as claude_transcript;
+use ferrohost_codex_route_evidence::{
+    self as codex_route, DirectRouteBinding, rollout_files as codex_rollout_files,
+};
 use ferrohost_codex_terminal::CODEX_BINARY;
-use ferrohost_codex_transcript_evidence::{IdentityInput, ResponseItem, is_tool_output_kind};
+use ferrohost_codex_transcript_evidence::{ResponseItem, is_tool_output_kind};
 use ferrohost_contracts::RouteEnvelope;
 use ferrohost_grok_route_evidence as grok_route;
-use ferrohost_muse_route_evidence as muse_route;
-use ferrohost_muse_transcript_evidence::is_accepted_user_intent;
+use ferrohost_lemonade_terminal as lemonade_terminal;
+use ferrohost_muse_route_evidence::{self as muse_route, transcripts as muse_transcripts};
+use ferrohost_muse_transcript_evidence::{identity_model_messages_text, is_accepted_user_intent};
+use ferrohost_ollama_terminal as ollama_terminal;
 use fl_core::agent::{AgentRole, AgentStatus};
 use fl_core::at::At;
 use fl_core::state::validate_slug;
 use fl_core::store::AgentRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::dispatch_diagnostics::{
     MAX_REGISTRATION_DIAGNOSTICS, RegistrationConflictReason, RegistrationDiagnosticOutcome,
@@ -93,20 +102,22 @@ pub enum VendorRoute {
 
 pub fn canonical_vendor_id(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("agy") || trimmed.eq_ignore_ascii_case("antigravity") {
-        "antigravity"
-    } else if trimmed.eq_ignore_ascii_case("claude") {
-        "claude"
-    } else if trimmed.eq_ignore_ascii_case("codex") {
-        "codex"
-    } else if trimmed.eq_ignore_ascii_case("muse") {
-        "muse"
-    } else if trimmed.eq_ignore_ascii_case("grok") {
-        "grok"
-    } else if trimmed.eq_ignore_ascii_case("lemonade") {
-        "lemonade"
-    } else if trimmed.eq_ignore_ascii_case("ollama") {
-        "ollama"
+    if trimmed.eq_ignore_ascii_case(antigravity_route::LEGACY_ROUTE_ID)
+        || trimmed.eq_ignore_ascii_case(antigravity_route::VENDOR_ID)
+    {
+        antigravity_route::VENDOR_ID
+    } else if trimmed.eq_ignore_ascii_case(claude_route::VENDOR_ID) {
+        claude_route::VENDOR_ID
+    } else if trimmed.eq_ignore_ascii_case(codex_route::VENDOR_ID) {
+        codex_route::VENDOR_ID
+    } else if trimmed.eq_ignore_ascii_case(muse_route::VENDOR_ID) {
+        muse_route::VENDOR_ID
+    } else if trimmed.eq_ignore_ascii_case(grok_route::VENDOR_ID) {
+        grok_route::VENDOR_ID
+    } else if trimmed.eq_ignore_ascii_case(lemonade_terminal::ENGINE) {
+        lemonade_terminal::ENGINE
+    } else if trimmed.eq_ignore_ascii_case(ollama_terminal::ENGINE) {
+        ollama_terminal::ENGINE
     } else if trimmed.eq_ignore_ascii_case("host_cli") {
         "host_cli"
     } else if trimmed.eq_ignore_ascii_case("webhook") {
@@ -149,13 +160,13 @@ pub fn parse_hosted_identity(raw: &str) -> Result<(String, String), &'static str
         if second_raw.contains('.') {
             return Err("malformed hosted identity");
         }
-        if first_raw.trim().eq_ignore_ascii_case("muse") {
+        if first_raw.trim().eq_ignore_ascii_case(muse_route::VENDOR_ID) {
             let persona =
                 normalize_persona(second_raw).ok_or("invalid persona in hosted identity")?;
-            if persona == "muse" {
+            if persona == muse_route::VENDOR_ID {
                 return Err("invalid Muse persona in hosted identity");
             }
-            return Ok(("muse".to_string(), persona));
+            return Ok((muse_route::VENDOR_ID.to_string(), persona));
         }
         let vendor_lower = second_raw.trim().to_ascii_lowercase();
         if vendor_lower.is_empty() || !is_known_hosted_vendor(&vendor_lower) {
@@ -168,6 +179,11 @@ pub fn parse_hosted_identity(raw: &str) -> Result<(String, String), &'static str
 }
 
 impl VendorRoute {
+    /// Construct a native Codex route with the original thread ID and working directory.
+    pub fn codex(thread_id: String, cwd: Option<PathBuf>) -> Self {
+        Self::Codex { thread_id, cwd }
+    }
+
     pub(crate) fn claude_binding(&self) -> Option<claude_route::DirectRouteBinding<'_>> {
         let Self::Claude {
             pid,
@@ -186,7 +202,8 @@ impl VendorRoute {
         ))
     }
 
-    pub(crate) fn codex_binding(&self) -> Option<DirectRouteBinding<'_>> {
+    /// Borrow native Codex route fields without normalizing the stored ID or path.
+    pub fn codex_binding(&self) -> Option<DirectRouteBinding<'_>> {
         let Self::Codex { thread_id, cwd } = self else {
             return None;
         };
@@ -272,9 +289,12 @@ impl VendorRoute {
             Self::Agy {
                 conversation_id, ..
             } => matches(conversation_id, antigravity_route::LEGACY_SESSION_ID_PREFIX),
-            Self::Codex { thread_id, .. } => {
-                matches(thread_id, codex_route::LEGACY_SESSION_ID_PREFIX)
-            }
+            Self::Codex { .. } => self.codex_binding().is_some_and(|binding| {
+                matches(
+                    binding.raw_thread_id(),
+                    codex_route::LEGACY_SESSION_ID_PREFIX,
+                )
+            }),
             // Terminal discovery can find these routes before there is a transcript ID.
             Self::Muse { session_id, .. } => {
                 !session_id.is_empty() && matches(session_id, muse_route::LEGACY_SESSION_ID_PREFIX)
@@ -300,12 +320,10 @@ impl VendorRoute {
             Self::Claude { .. } => return self.claude_binding()?.session_identity(),
             Self::Agy {
                 conversation_id, ..
-            } => ("agy", conversation_id.as_str()),
-            Self::Codex { thread_id, cwd } => {
-                return DirectRouteBinding::new(thread_id, cwd.as_deref()).session_identity();
-            }
-            Self::Muse { session_id, .. } => ("muse", session_id.as_str()),
-            Self::Grok { session_id, .. } => ("grok", session_id.as_str()),
+            } => (antigravity_route::LEGACY_ROUTE_ID, conversation_id.as_str()),
+            Self::Codex { .. } => return self.codex_binding()?.session_identity(),
+            Self::Muse { session_id, .. } => (muse_route::VENDOR_ID, session_id.as_str()),
+            Self::Grok { session_id, .. } => (grok_route::VENDOR_ID, session_id.as_str()),
             Self::HostCli { session_id, .. } => ("host_cli", session_id.as_str()),
             Self::Webhook { .. } => return None,
         };
@@ -325,6 +343,7 @@ impl VendorRoute {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RouteEntryInput<VendorRoute>")]
 pub struct RouteEntry {
     pub persona: String,
     pub route: VendorRoute,
@@ -344,6 +363,50 @@ pub struct RouteEntry {
     pub registered_hosted_native_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_start_time: Option<u64>,
+}
+
+/// Both disk formats and the local protocol share row metadata. Only the
+/// versioned disk reader supplies a different decoder for the route field.
+#[derive(Deserialize)]
+#[serde(rename = "RouteEntry")]
+struct RouteEntryInput<R> {
+    persona: String,
+    route: R,
+    updated_at: At,
+    #[serde(default)]
+    identity_at: Option<At>,
+    #[serde(default)]
+    explicit: bool,
+    #[serde(default)]
+    hosted_id: Option<String>,
+    #[serde(default)]
+    hydration_generation: Option<String>,
+    #[serde(default)]
+    registered_hosted_native_id: Option<String>,
+    #[serde(default)]
+    pid_start_time: Option<u64>,
+}
+
+impl<R> RouteEntryInput<R> {
+    fn into_entry(self, decode_route: impl FnOnce(R) -> VendorRoute) -> RouteEntry {
+        RouteEntry {
+            persona: self.persona,
+            route: decode_route(self.route),
+            updated_at: self.updated_at,
+            identity_at: self.identity_at,
+            explicit: self.explicit,
+            hosted_id: self.hosted_id,
+            hydration_generation: self.hydration_generation,
+            registered_hosted_native_id: self.registered_hosted_native_id,
+            pid_start_time: self.pid_start_time,
+        }
+    }
+}
+
+impl From<RouteEntryInput<VendorRoute>> for RouteEntry {
+    fn from(input: RouteEntryInput<VendorRoute>) -> Self {
+        input.into_entry(std::convert::identity)
+    }
 }
 
 impl RouteEntry {
@@ -513,29 +576,25 @@ pub(crate) fn validate_typed_route_entries(
     Ok(())
 }
 
-fn writer_entry_fields_known(source: &Value, route: &VendorRoute) -> bool {
-    let Some(entry) = source.as_object() else {
-        return false;
-    };
-    let Some(route_object) = entry.get("route").and_then(Value::as_object) else {
+fn legacy_writer_route_fields_known(source: &Value, route: &VendorRoute) -> bool {
+    let Some(route_object) = source.as_object() else {
         return false;
     };
     let route_fields: &[&str] = match route {
-        VendorRoute::Claude { .. } => &["pid", "session_id", "socket_path", "key_path"],
-        VendorRoute::Agy { .. } => &[
-            "conversation_id",
-            "ls_pid",
-            "ls_address",
-            "csrf_token",
-            "agentapi_exe",
-        ],
-        VendorRoute::Codex { .. } => &["thread_id", "cwd"],
-        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => {
-            &["session_id", "cwd", "tmux_target", "tmux_pane"]
-        }
+        VendorRoute::Claude { .. } => claude_route::LEGACY_TYPED_FIELDS,
+        VendorRoute::Agy { .. } => antigravity_route::LEGACY_TYPED_FIELDS,
+        VendorRoute::Codex { .. } => codex_route::LEGACY_TYPED_FIELDS,
+        VendorRoute::Muse { .. } => muse_route::LEGACY_TYPED_FIELDS,
+        VendorRoute::Grok { .. } => grok_route::LEGACY_TYPED_FIELDS,
         VendorRoute::HostCli { .. } => &["vendor", "session_id", "cwd", "tmux_target", "tmux_pane"],
         VendorRoute::Webhook { .. } => &["socket_path"],
     };
+    route_object
+        .keys()
+        .all(|key| key == "kind" || route_fields.contains(&key.as_str()))
+}
+
+fn writer_entry_fields_known(entry: &serde_json::Map<String, Value>) -> bool {
     entry.keys().all(|key| {
         matches!(
             key.as_str(),
@@ -549,9 +608,7 @@ fn writer_entry_fields_known(source: &Value, route: &VendorRoute) -> bool {
                 | "registered_hosted_native_id"
                 | "pid_start_time"
         )
-    }) && route_object
-        .keys()
-        .all(|key| key == "kind" || route_fields.contains(&key.as_str()))
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -734,20 +791,27 @@ pub fn sync_retired_personas_in_tombstones(
 
 /// Vendors whose `vendor:persona` slug is a hosted session name, not a native id.
 const PERSONA_DERIVED_VENDORS: [&str; 9] = [
-    "claude",
-    "antigravity",
-    "agy",
-    "codex",
-    "muse",
-    "grok",
-    "lemonade",
-    "ollama",
+    claude_route::VENDOR_ID,
+    antigravity_route::VENDOR_ID,
+    antigravity_route::LEGACY_ROUTE_ID,
+    codex_route::VENDOR_ID,
+    muse_route::VENDOR_ID,
+    grok_route::VENDOR_ID,
+    lemonade_terminal::ENGINE,
+    ollama_terminal::ENGINE,
     "host_cli",
 ];
 
 /// Discovery placeholders `{prefix}-{persona}` when a route has no native id yet.
 const PERSONA_DERIVED_PREFIXES: [&str; 8] = [
-    "grok", "muse", "webhook", "agy", "codex", "lemonade", "ollama", "host_cli",
+    grok_route::VENDOR_ID,
+    muse_route::VENDOR_ID,
+    "webhook",
+    antigravity_route::LEGACY_ROUTE_ID,
+    codex_route::VENDOR_ID,
+    lemonade_terminal::ENGINE,
+    ollama_terminal::ENGINE,
+    "host_cli",
 ];
 
 /// `true` for a hosted slug (`claude:ada`, `agy:ada`, `Ada.claude`, `muse.ada`) or a discovery
@@ -765,7 +829,7 @@ pub fn is_persona_derived_id(id: &str) -> bool {
     if let Some((first, second)) = id.split_once('.') {
         let first_lower = first.to_ascii_lowercase();
         let second_lower = second.to_ascii_lowercase();
-        if first_lower == "muse" && validate_slug(&second_lower).is_ok() {
+        if first_lower == muse_route::VENDOR_ID && validate_slug(&second_lower).is_ok() {
             return true;
         }
         if PERSONA_DERIVED_VENDORS.contains(&second_lower.as_str())
@@ -1072,39 +1136,6 @@ fn preserve_muse_tmux_fields(target_route: &mut VendorRoute, fallback_route: &Ve
         }
         _ => {}
     }
-}
-
-/// An Antigravity binary is usable when it is a real file and not an
-/// `agy.<timestamp>.old` leftover from an in-place auto-update.
-pub fn agy_exe_is_usable(path: &Path) -> bool {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    !name.ends_with(".old") && path.is_file()
-}
-
-/// Pick an Antigravity `agentapi` binary.
-///
-/// `configured` (the route) wins when it is usable. Then `env_exe`
-/// (`ANTIGRAVITY_AGENTAPI_EXE`) when that path is usable. Then
-/// `$HOME/.local/bin/agy` when that file exists. Otherwise the bare `agy`
-/// command name, which the caller resolves through `PATH`.
-pub fn resolve_agy_exe(
-    configured: Option<&Path>,
-    env_exe: Option<&Path>,
-    home: Option<&Path>,
-) -> PathBuf {
-    if let Some(path) = configured.filter(|path| agy_exe_is_usable(path)) {
-        return path.to_path_buf();
-    }
-    if let Some(path) = env_exe.filter(|path| agy_exe_is_usable(path)) {
-        return path.to_path_buf();
-    }
-    if let Some(home) = home {
-        let local = home.join(".local").join("bin").join("agy");
-        if local.is_file() {
-            return local;
-        }
-    }
-    PathBuf::from("agy")
 }
 
 /// Port of a language-server address (`host:port`, `[v6]:port`, or a bare port).
@@ -1838,7 +1869,8 @@ pub fn incumbent_conflict_reason(
     let inc_generation = sanitize_generation_token(incumbent.hydration_generation.as_deref());
     let new_generation = sanitize_generation_token(challenger_generation);
 
-    let is_codex_same_vendor = inc_vendor == "codex" && chal_vendor == "codex";
+    let is_codex_same_vendor =
+        inc_vendor == codex_route::VENDOR_ID && chal_vendor == codex_route::VENDOR_ID;
     let is_same_native_session =
         incumbent
             .route
@@ -2071,11 +2103,19 @@ impl RouteTable {
     fn decode_writer_table(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
         if let Ok(table) = Self::deserialize(value) {
-            return Self::check_wrapped_writer_table(object, table);
+            return Self::check_wrapped_writer_table(
+                object,
+                table,
+                legacy_writer_route_fields_known,
+            );
         }
         if let Ok(entries) = BTreeMap::<String, RouteEntry>::deserialize(value) {
             return Some(Self {
-                entries: Self::checked_writer_entries(object, entries)?,
+                entries: Self::checked_writer_entries(
+                    object,
+                    entries,
+                    legacy_writer_route_fields_known,
+                )?,
                 ..Self::default()
             });
         }
@@ -2094,14 +2134,10 @@ impl RouteTable {
         })
     }
 
-    fn decode_wrapped_writer_table(value: &Value) -> Option<Self> {
-        let table = Self::deserialize(value).ok()?;
-        Self::check_wrapped_writer_table(value.as_object()?, table)
-    }
-
     fn check_wrapped_writer_table(
         source: &serde_json::Map<String, Value>,
         mut table: Self,
+        route_fields_known: impl Fn(&Value, &VendorRoute) -> bool,
     ) -> Option<Self> {
         if source
             .keys()
@@ -2109,8 +2145,11 @@ impl RouteTable {
         {
             return None;
         }
-        table.entries =
-            Self::checked_writer_entries(source.get("entries")?.as_object()?, table.entries)?;
+        table.entries = Self::checked_writer_entries(
+            source.get("entries")?.as_object()?,
+            table.entries,
+            route_fields_known,
+        )?;
         table.sanitize_loaded_diagnostics();
         Some(table)
     }
@@ -2118,16 +2157,19 @@ impl RouteTable {
     fn checked_writer_entries(
         source: &serde_json::Map<String, Value>,
         entries: BTreeMap<String, RouteEntry>,
+        route_fields_known: impl Fn(&Value, &VendorRoute) -> bool,
     ) -> Option<BTreeMap<String, RouteEntry>> {
         validate_typed_route_entries(source).ok()?;
         entries
             .into_iter()
             .map(|(key, entry)| {
                 let alias = normalize_persona(&key)?;
+                let raw = source.get(&key)?.as_object()?;
                 // Canonical keys let later upserts find a mixed-case legacy row.
                 // A different persona would make the row claim two identities.
                 if normalize_persona(&entry.persona)? != alias
-                    || !writer_entry_fields_known(source.get(&key)?, &entry.route)
+                    || !writer_entry_fields_known(raw)
+                    || !route_fields_known(raw.get("route")?, &entry.route)
                 {
                     return None;
                 }
@@ -3195,7 +3237,7 @@ impl RouteTable {
             let Some(record) = claude_route::read_session_record(&path) else {
                 continue;
             };
-            if claude_route::session_name_source(&record) == Some("derived")
+            if claude_route::session_name_is_derived(&record)
                 && let Some(derived_key) =
                     claude_route::session_name(&record).and_then(normalize_persona)
                 && self.entries.get(&derived_key).is_some_and(|entry| {
@@ -3230,31 +3272,25 @@ impl RouteTable {
     }
 
     fn revalidate_passive_agy_entries(&mut self, home: &Path) -> Vec<(u64, String, String)> {
-        let brain_dir = home.join(".gemini").join("antigravity-cli").join("brain");
         // Revalidate passive identity claims before endpoint repair or any early return.
         // A cached conversation ID is not evidence by itself: its bounded transcript head
         // must still identify that persona, with a known nonzero source timestamp.
         let mut candidates: Vec<(u64, String, String)> = Vec::new();
         let mut rejected_sources = BTreeMap::new();
         let mut absent_reason = "source missing";
-        match fs::read_dir(&brain_dir) {
-            Ok(read_dir) => {
-                for entry in read_dir {
-                    let Ok(entry) = entry else {
+        match antigravity_route::passive_brain_candidates(home) {
+            Ok(entries) => {
+                for entry in entries {
+                    let Ok(candidate) = entry else {
                         absent_reason = "conversation directory unreadable";
                         continue;
                     };
-                    let conv_dir = entry.path();
-                    let Some(conv_id) = conv_dir.file_name().and_then(|s| s.to_str()) else {
-                        continue;
-                    };
-                    let transcript = conv_dir.join(".system_generated/logs/transcript.jsonl");
-                    match passive_agy_source(&transcript) {
+                    match passive_agy_source(&candidate.transcript_path) {
                         Ok((file_ms, persona)) => {
-                            candidates.push((file_ms, conv_id.to_owned(), persona))
+                            candidates.push((file_ms, candidate.conversation_id, persona))
                         }
                         Err(reason) => {
-                            rejected_sources.insert(conv_id.to_owned(), reason);
+                            rejected_sources.insert(candidate.conversation_id, reason);
                         }
                     }
                 }
@@ -3358,8 +3394,8 @@ impl RouteTable {
         at: &At,
         mut candidates: Vec<(u64, String, String)>,
     ) {
-        let agy_dir = home.join(".gemini").join("antigravity-cli");
-        let brain_dir = agy_dir.join("brain");
+        let agy_dir = antigravity_route::cli_root(home);
+        let brain_dir = antigravity_route::brain_root_from_cli(&agy_dir);
         if !brain_dir.is_dir() {
             // No transcript to scan. Still replace a missing or `.old` exe with
             // `$HOME/.local/bin/agy` when that file exists, otherwise `agy`.
@@ -3392,10 +3428,10 @@ impl RouteTable {
         // serve` daemon keeps writing to the log it opened. A log whose last listener was shut
         // down names no port, so the scan falls through to the logs next to it.
         'logs: for log in agy_log_candidates(&agy_dir) {
-            let Ok(log_text) = fs::read_to_string(&log) else {
+            let Ok(ports) = antigravity_route::read_cli_log_ports(&log) else {
                 continue;
             };
-            for port in antigravity_route::live_http_ports(&log_text) {
+            for port in ports {
                 let candidate = format!("127.0.0.1:{port}");
                 // Offline temp-home discovery does not probe listeners.
                 // Host discovery keeps scanning until a port accepts.
@@ -3665,12 +3701,7 @@ impl RouteTable {
     }
 
     fn discover_codex_routes(&mut self, home: &Path, at: &At) {
-        let mut rollout_files = Vec::new();
-        collect_codex_rollout_files(
-            &codex_route::route_transcript_root(home),
-            0,
-            &mut rollout_files,
-        );
+        let rollout_files = codex_rollout_files(home);
         // Index `updated_at` and the index file mtime move when the index is rewritten.
         // The rollout file mtime is the session age the later pass also uses.
         let mut rollout_mtime_by_thread: BTreeMap<String, u64> = BTreeMap::new();
@@ -3693,13 +3724,9 @@ impl RouteTable {
                 .or_insert(file_ms);
         }
 
-        let index_path = codex_route::session_index_path(home);
-        if let Ok(text) = fs::read_to_string(&index_path) {
-            let index_ms = mtime_ms(&index_path);
-            for line in text.lines() {
-                let Some(record) = codex_route::session_index_route_record(line) else {
-                    continue;
-                };
+        if let Some(index) = codex_route::read_session_index(home) {
+            let index_ms = mtime_ms(index.path());
+            for record in index.records() {
                 let Some(persona) = normalize_persona(&record.persona) else {
                     continue;
                 };
@@ -3732,10 +3759,7 @@ impl RouteTable {
                     .unwrap_or(index_ms);
                 self.upsert_discovered(
                     &persona,
-                    VendorRoute::Codex {
-                        thread_id: record.thread_id,
-                        cwd: record.cwd,
-                    },
+                    VendorRoute::codex(record.thread_id, record.cwd),
                     updated_ms,
                     at,
                 );
@@ -3760,28 +3784,12 @@ impl RouteTable {
         }
         candidates.sort_by_key(|c| c.0);
         for (updated_ms, persona, thread_id, cwd) in candidates {
-            self.upsert_discovered(
-                &persona,
-                VendorRoute::Codex { thread_id, cwd },
-                updated_ms,
-                at,
-            );
+            self.upsert_discovered(&persona, VendorRoute::codex(thread_id, cwd), updated_ms, at);
         }
     }
 
     fn discover_muse_routes(&mut self, home: &Path, has_home_override: bool, at: &At) {
-        let mut dirs = vec![
-            home.join(".local")
-                .join("share")
-                .join("muse")
-                .join("sessions"),
-        ];
-        if !has_home_override && let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            let xdg_dir = PathBuf::from(xdg).join("muse").join("sessions");
-            if !dirs.contains(&xdg_dir) {
-                dirs.push(xdg_dir);
-            }
-        }
+        let dirs = muse_session_roots(home, !has_home_override);
         self.discover_muse_routes_in(&dirs, None, at);
     }
 
@@ -3813,8 +3821,8 @@ impl RouteTable {
                 };
                 let (session_id, cwd) = match &transcript.dir_session_id {
                     // The session directory's name is the id; a row's own `id` is not.
-                    Some(id) => (id.clone(), extract_session_id_and_cwd(path, id).1),
-                    None => extract_session_id_and_cwd(path, &transcript.stem),
+                    Some(id) => (id.clone(), read_muse_transcript_route_metadata(path, id).1),
+                    None => read_muse_transcript_route_metadata(path, &transcript.stem),
                 };
                 let (existing_target, existing_pane) = match self.entries.get(&persona) {
                     Some(RouteEntry {
@@ -3891,16 +3899,16 @@ impl RouteTable {
         let mut live_targets: BTreeSet<String> = BTreeSet::new();
         for (session, window) in windows {
             live_targets.insert(format!("{session}:{window}"));
-            // The shared session's windows are named by persona; any other session names the
-            // persona and holds a window called `muse`.
-            let (persona, found) = if session == "muse" {
-                (normalize_claude_session_name(window), &mut shared)
-            } else if window == "muse" {
-                (normalize_claude_session_name(session), &mut per_persona)
-            } else {
-                continue;
+            let (name, found) = match muse_route::tmux_persona_candidate(session, window) {
+                Some(muse_route::TmuxPersonaCandidate::Shared(name)) => (name, &mut shared),
+                Some(muse_route::TmuxPersonaCandidate::PerPersona(name)) => {
+                    (name, &mut per_persona)
+                }
+                None => continue,
             };
-            let Some(persona) = persona.filter(|p| p != "muse") else {
+            let Some(persona) =
+                normalize_claude_session_name(name).filter(|p| p != muse_route::VENDOR_ID)
+            else {
                 continue;
             };
             found
@@ -3954,9 +3962,7 @@ impl RouteTable {
         let sessions_dir = grok_route::default_sessions_root(home);
 
         let mut active_sessions: BTreeMap<String, GrokActiveSession> = BTreeMap::new();
-        if let Ok(raw_active) = fs::read_to_string(grok_route::active_sessions_path(home))
-            && let Ok(records) = grok_route::parse_active_sessions(&raw_active)
-        {
+        if let Some(records) = grok_route::read_active_sessions(home) {
             for record in records {
                 let Some(sid) = record.session_id() else {
                     continue;
@@ -3983,78 +3989,57 @@ impl RouteTable {
         }
 
         let mut nested_dirs: Vec<PathBuf> = Vec::new();
-        if let Ok(read_dir) = fs::read_dir(&sessions_dir) {
-            for entry in read_dir.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    if grok_route::session_history_path(&path).is_file()
-                        || path.join("summary.json").is_file()
-                    {
-                        nested_dirs.push(path);
-                    } else if let Ok(sub_dir) = fs::read_dir(&path) {
-                        for sub_entry in sub_dir.flatten() {
-                            let sub_path = sub_entry.path();
-                            if sub_path.is_dir()
-                                && (grok_route::session_history_path(&sub_path).is_file()
-                                    || sub_path.join("summary.json").is_file())
-                            {
-                                nested_dirs.push(sub_path);
-                            }
-                        }
-                    }
+        for candidate in grok_route::route_candidates(&sessions_dir) {
+            let (path, stem) = match candidate {
+                grok_route::RouteCandidate::FlatTranscript { path, stem } => (path, stem),
+                grok_route::RouteCandidate::SessionDirectory(dir) => {
+                    nested_dirs.push(dir);
                     continue;
                 }
-                let ext = path.extension().and_then(|s| s.to_str());
-                if !matches!(ext, Some("json") | Some("jsonl")) {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if transcript_is_grok_build_subagent(&path) || grok_flat_file_is_headless(&path) {
-                    continue;
-                }
-                let Some(persona) = scan_transcript_for_persona(&path, 50) else {
-                    continue;
-                };
-                let (session_id, cwd) = extract_session_id_and_cwd(&path, stem);
-                let (existing_target, existing_pane) = match self.entries.get(&persona) {
-                    Some(RouteEntry {
-                        route:
-                            VendorRoute::Grok {
-                                tmux_target,
-                                tmux_pane,
-                                ..
-                            },
-                        ..
-                    }) => (tmux_target.clone(), tmux_pane.clone()),
-                    _ => (None, None),
-                };
-                self.upsert_discovered(
-                    &persona,
-                    VendorRoute::Grok {
-                        session_id,
-                        cwd,
-                        tmux_target: existing_target,
-                        tmux_pane: existing_pane,
-                    },
-                    mtime_ms(&path),
-                    at,
-                );
+            };
+            if transcript_is_grok_build_subagent(&path) || grok_route::flat_file_is_headless(&path)
+            {
+                continue;
             }
+            let Some(persona) = scan_transcript_for_persona(&path, 50) else {
+                continue;
+            };
+            let head = read_head_lines(&path, LEGACY_ROUTE_METADATA_HEAD_LINES);
+            let (session_id, cwd) =
+                grok_route::transcript_route_metadata(head.as_deref().unwrap_or_default(), &stem);
+            let (existing_target, existing_pane) = match self.entries.get(&persona) {
+                Some(RouteEntry {
+                    route:
+                        VendorRoute::Grok {
+                            tmux_target,
+                            tmux_pane,
+                            ..
+                        },
+                    ..
+                }) => (tmux_target.clone(), tmux_pane.clone()),
+                _ => (None, None),
+            };
+            self.upsert_discovered(
+                &persona,
+                VendorRoute::Grok {
+                    session_id,
+                    cwd,
+                    tmux_target: existing_target,
+                    tmux_pane: existing_pane,
+                },
+                mtime_ms(&path),
+                at,
+            );
         }
 
         let mut candidates: Vec<GrokCandidate> = Vec::new();
 
         for dir in nested_dirs {
-            let Some(dir_sid) = dir.file_name().and_then(|s| s.to_str()).map(str::trim) else {
+            let Some(dir_sid) = grok_route::route_directory_id(&dir) else {
                 continue;
             };
-            if dir_sid.is_empty() {
-                continue;
-            }
             let chat_path = grok_route::session_history_path(&dir);
-            let summary_path = dir.join("summary.json");
+            let summary_path = grok_route::session_summary_path(&dir);
             if chat_path.is_file() && transcript_is_grok_build_subagent(&chat_path) {
                 continue;
             }
@@ -4148,11 +4133,7 @@ impl RouteTable {
                 if let VendorRoute::Grok { tmux_target, .. } = &mut entry.route
                     && tmux_target.is_none()
                 {
-                    let mut cap = persona.clone();
-                    if let Some(first) = cap.get_mut(0..1) {
-                        first.make_ascii_uppercase();
-                    }
-                    *tmux_target = Some(format!("{cap}:grok"));
+                    *tmux_target = Some(grok_route::default_tmux_target(persona));
                 }
             }
         }
@@ -4160,13 +4141,12 @@ impl RouteTable {
 
     fn attach_grok_tmux_placeholders(&mut self, windows: &[TmuxWindow], at: &At) {
         for (session, window) in windows {
-            if window != "grok" {
-                continue;
-            }
-            let Some(persona) = normalize_claude_session_name(session) else {
+            let Some(persona) = grok_route::tmux_persona_candidate(session, window)
+                .and_then(normalize_claude_session_name)
+            else {
                 continue;
             };
-            if persona == "grok" || self.entries.contains_key(&persona) {
+            if persona == grok_route::VENDOR_ID || self.entries.contains_key(&persona) {
                 continue;
             }
             self.upsert_passive_without_identity(
@@ -4174,7 +4154,7 @@ impl RouteTable {
                 VendorRoute::Grok {
                     session_id: String::new(),
                     cwd: None,
-                    tmux_target: Some(format!("{session}:grok")),
+                    tmux_target: Some(format!("{session}:{window}")),
                     tmux_pane: None,
                 },
                 at.clone(),
@@ -4204,7 +4184,7 @@ impl RouteTable {
             let (persona, vendor) = if session.eq_ignore_ascii_case("muse") {
                 (
                     normalize_persona(window).filter(|p| p != "muse"),
-                    "muse".to_string(),
+                    muse_route::VENDOR_ID.to_string(),
                 )
             } else {
                 (
@@ -4226,7 +4206,7 @@ impl RouteTable {
                             tmux_pane,
                             ..
                         },
-                        "muse",
+                        muse_route::VENDOR_ID,
                     )
                     | (
                         VendorRoute::Grok {
@@ -4234,7 +4214,7 @@ impl RouteTable {
                             tmux_pane,
                             ..
                         },
-                        "grok",
+                        grok_route::VENDOR_ID,
                     ) => {
                         if tmux_target.is_none() {
                             *tmux_target = Some(target);
@@ -4243,10 +4223,10 @@ impl RouteTable {
                             *tmux_pane = Some(pane);
                         }
                     }
-                    (VendorRoute::Agy { ls_pid, .. }, "antigravity" | "agy")
-                        if ls_pid
-                            .is_none_or(|pid| !Path::new(&format!("/proc/{pid}")).exists()) =>
-                    {
+                    (
+                        VendorRoute::Agy { ls_pid, .. },
+                        antigravity_route::VENDOR_ID | antigravity_route::LEGACY_ROUTE_ID,
+                    ) if ls_pid.is_none_or(|pid| !Path::new(&format!("/proc/{pid}")).exists()) => {
                         *ls_pid = Some(rec.pid);
                     }
                     _ => {}
@@ -4254,35 +4234,34 @@ impl RouteTable {
                 continue;
             }
             let route = match vendor.as_str() {
-                "muse" => VendorRoute::Muse {
+                muse_route::VENDOR_ID => VendorRoute::Muse {
                     session_id: String::new(),
                     cwd: None,
                     tmux_target: Some(target),
                     tmux_pane: Some(pane),
                 },
-                "grok" => VendorRoute::Grok {
+                grok_route::VENDOR_ID => VendorRoute::Grok {
                     session_id: String::new(),
                     cwd: None,
                     tmux_target: Some(target),
                     tmux_pane: Some(pane),
                 },
-                "antigravity" | "agy" => VendorRoute::Agy {
-                    conversation_id: pane,
-                    ls_pid: Some(rec.pid),
-                    ls_address: None,
-                    csrf_token: None,
-                    agentapi_exe: None,
-                },
-                "claude" => VendorRoute::Claude {
+                antigravity_route::VENDOR_ID | antigravity_route::LEGACY_ROUTE_ID => {
+                    VendorRoute::Agy {
+                        conversation_id: pane,
+                        ls_pid: Some(rec.pid),
+                        ls_address: None,
+                        csrf_token: None,
+                        agentapi_exe: None,
+                    }
+                }
+                claude_route::VENDOR_ID => VendorRoute::Claude {
                     pid: rec.pid,
                     session_id: pane,
                     socket_path: PathBuf::new(),
                     key_path: None,
                 },
-                "codex" => VendorRoute::Codex {
-                    thread_id: pane,
-                    cwd: None,
-                },
+                codex_route::VENDOR_ID => VendorRoute::codex(pane, None),
                 _ => VendorRoute::HostCli {
                     vendor,
                     session_id: pane.clone(),
@@ -4352,38 +4331,7 @@ fn read_grok_proc_env(pid: u32) -> (Option<String>, Option<String>) {
 /// (`grok -p`). A missing or unreadable file is not headless: the summary may not exist yet at
 /// `session_start`.
 pub fn grok_summary_is_headless(summary_path: &Path) -> bool {
-    fs::read_to_string(summary_path).is_ok_and(|raw| grok_route::is_headless_record(&raw))
-}
-
-/// Most bytes read from a flat-layout Grok session file per discovery pass.
-const GROK_FLAT_FILE_READ_CAP: u64 = 1 << 20;
-
-/// Flat-layout session file (`sessions/<id>.json` or `.jsonl`): the object itself, or the first
-/// line of a JSONL file, carries the metadata.
-fn grok_flat_file_is_headless(path: &Path) -> bool {
-    use std::io::{BufRead, BufReader, Read};
-    let Ok(file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut head = String::new();
-    if BufReader::new(file.take(GROK_FLAT_FILE_READ_CAP))
-        .read_line(&mut head)
-        .is_err()
-    {
-        return false;
-    }
-    if grok_route::is_headless_record(head.trim()) {
-        return true;
-    }
-    // A pretty-printed `.json` object spans many lines. The read is capped like the first line:
-    // a larger file is cut mid-object, fails to parse and counts as not headless.
-    path.extension().and_then(|e| e.to_str()) == Some("json")
-        && fs::File::open(path).is_ok_and(|file| {
-            let mut raw = String::new();
-            file.take(GROK_FLAT_FILE_READ_CAP)
-                .read_to_string(&mut raw)
-                .is_ok_and(|_| grok_route::is_headless_record(&raw))
-        })
+    grok_route::summary_is_headless(summary_path)
 }
 
 /// True when the Grok session `session_id` is headless. The summary is looked up next to
@@ -4394,36 +4342,14 @@ pub fn grok_session_is_headless(
     session_id: &str,
     transcript_path: Option<&Path>,
 ) -> bool {
-    if let Some(dir) = transcript_path.and_then(Path::parent)
-        && grok_summary_is_headless(&dir.join("summary.json"))
-    {
-        return true;
-    }
-    let sid = session_id.trim();
-    // Reject ids that could climb out of the sessions tree.
-    if sid.is_empty() || sid.contains(['/', '\\']) || sid == "." || sid == ".." {
-        return false;
-    }
-    let sessions_dir = home.join(".grok").join("sessions");
-    if grok_summary_is_headless(&sessions_dir.join(sid).join("summary.json")) {
-        return true;
-    }
-    let Ok(read_dir) = fs::read_dir(&sessions_dir) else {
-        return false;
-    };
-    read_dir.flatten().any(|entry| {
-        let path = entry.path();
-        path.is_dir() && grok_summary_is_headless(&path.join(sid).join("summary.json"))
-    })
+    let sessions_dir = grok_route::default_sessions_root(home);
+    grok_route::session_is_headless(&sessions_dir, session_id, transcript_path)
 }
 
 fn read_grok_summary_metadata(
     summary_path: &Path,
 ) -> (Option<String>, Option<PathBuf>, Option<u64>, Option<String>) {
-    let Ok(raw) = fs::read_to_string(summary_path) else {
-        return (None, None, None, None);
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Some(val) = grok_route::read_session_summary(summary_path) else {
         return (None, None, None, None);
     };
     let metadata = grok_route::summary_metadata(&val);
@@ -4439,23 +4365,6 @@ fn read_grok_summary_metadata(
         updated_ms,
         persona,
     )
-}
-
-fn collect_codex_rollout_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 4 || !dir.is_dir() {
-        return;
-    }
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in read_dir.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_codex_rollout_files(&p, depth + 1, out);
-        } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-            out.push(p);
-        }
-    }
 }
 
 fn extract_codex_rollout_meta(path: &Path) -> (String, Option<PathBuf>) {
@@ -4563,19 +4472,14 @@ fn parse_tmux_windows(text: &str) -> Vec<TmuxWindow> {
         .collect()
 }
 
-/// A Muse transcript file found under a `sessions` directory.
-struct MuseTranscript {
-    path: PathBuf,
-    /// File stem (the session id of the flat `<id>.jsonl` form).
-    stem: String,
-    /// The session directory's name, for the nested `.../<id>/session.jsonl` form.
-    dir_session_id: Option<String>,
+fn muse_session_roots(home: &Path, allow_xdg: bool) -> Vec<PathBuf> {
+    let xdg = if allow_xdg {
+        std::env::var_os("XDG_DATA_HOME")
+    } else {
+        None
+    };
+    muse_route::route_session_roots(home, xdg.as_deref().map(Path::new))
 }
-
-/// The most transcript files one Muse scan reads, and the deepest a file may lie below `sessions`
-/// (`YYYY/MM/DD/<id>/session.jsonl` is 5).
-const MUSE_MAX_TRANSCRIPTS: usize = 2000;
-const MUSE_MAX_DEPTH: usize = 5;
 
 /// Locate the transcript file on disk for a Muse session by explicit `session_id` or `persona`.
 ///
@@ -4587,34 +4491,19 @@ pub(crate) fn find_muse_transcript_path(
     session_id: Option<&str>,
     persona: Option<&str>,
 ) -> Option<PathBuf> {
-    let mut dirs = vec![
-        home.join(".local")
-            .join("share")
-            .join("muse")
-            .join("sessions"),
-    ];
-    if std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == home)
-        && let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-    {
-        let xdg_dir = PathBuf::from(xdg).join("muse").join("sessions");
-        if !dirs.contains(&xdg_dir) {
-            dirs.push(xdg_dir);
-        }
-    }
-    let mut transcripts: Vec<MuseTranscript> =
-        dirs.iter().flat_map(|dir| muse_transcripts(dir)).collect();
+    let dirs = muse_session_roots(
+        home,
+        std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == home),
+    );
+    let mut transcripts: Vec<_> = dirs.iter().flat_map(|dir| muse_transcripts(dir)).collect();
     if transcripts.is_empty() {
         return None;
     }
-    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return transcripts
-            .iter()
-            .find(|t| {
-                t.dir_session_id.as_deref() == Some(sid)
-                    || t.stem == sid
-                    || extract_session_id_and_cwd(&t.path, &t.stem).0 == sid
-            })
-            .map(|t| t.path.clone());
+    if let Some(sid) = session_id.and_then(muse_route::transcript_lookup_id) {
+        return muse_route::find_transcript_by_session_id(&transcripts, sid, |path, stem| {
+            read_muse_transcript_route_metadata(path, stem).0
+        })
+        .map(Path::to_path_buf);
     }
     if let Some(norm_persona) = persona.and_then(normalize_persona) {
         transcripts.sort_by_key(|t| std::cmp::Reverse(mtime_ms(&t.path)));
@@ -4643,149 +4532,25 @@ pub(crate) fn find_muse_transcript_path(
 /// disk; returns `None` otherwise. When `session.jsonl` exists inside the matched session
 /// directory, its path is returned so callers can also populate `transcript_path`.
 pub fn resolve_muse_session_from_fs(home: &Path, session_id: &str) -> Option<PathBuf> {
-    let sid = session_id.trim();
-    if sid.is_empty() || sid.contains('/') || sid.contains('\\') || sid.starts_with('.') {
-        return None;
-    }
+    let sid = muse_route::filesystem_lookup_id(session_id)?;
     if let Some(transcript) = find_muse_transcript_path(home, Some(sid), None) {
         return Some(transcript);
     }
-    let mut dirs = vec![
-        home.join(".local")
-            .join("share")
-            .join("muse")
-            .join("sessions"),
-    ];
-    if std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == home)
-        && let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-    {
-        let xdg_dir = PathBuf::from(xdg).join("muse").join("sessions");
-        if !dirs.contains(&xdg_dir) {
-            dirs.push(xdg_dir);
-        }
-    }
-    for root in dirs {
-        let mut stack = vec![(root, 0usize)];
-        while let Some((dir, depth)) = stack.pop() {
-            let Ok(read_dir) = fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut entries: Vec<_> = read_dir.flatten().collect();
-            entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
-            let mut subdirs = Vec::new();
-            for entry in entries {
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                if !kind.is_dir() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') || name.to_ascii_lowercase().contains("subagent") {
-                    continue;
-                }
-                let path = entry.path();
-                if name == sid {
-                    let candidate = path.join("session.jsonl");
-                    return Some(if candidate.is_file() { candidate } else { path });
-                }
-                if depth + 1 < MUSE_MAX_DEPTH {
-                    subdirs.push((path, depth + 1));
-                }
-            }
-            stack.extend(subdirs.into_iter().rev());
-        }
-    }
-    None
+    let dirs = muse_session_roots(
+        home,
+        std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == home),
+    );
+    muse_route::resolve_session_directory(&dirs, sid)
 }
 
-/// Muse transcripts under `sessions_dir`, newest names first: the flat `<id>.jsonl` form and the
-/// nested `YYYY/MM/DD/<id>/session.jsonl` form. Symlinks are not followed, dot-directories
-/// (`.msp-view-*`) and anything below a `subagent` directory are skipped, and the scan is bounded
-/// by [`MUSE_MAX_DEPTH`] and [`MUSE_MAX_TRANSCRIPTS`].
-fn muse_transcripts(sessions_dir: &Path) -> Vec<MuseTranscript> {
-    let mut found = Vec::new();
-    let mut stack = vec![(sessions_dir.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(read_dir) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut entries: Vec<_> = read_dir.flatten().collect();
-        entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
-        let mut subdirs = Vec::new();
-        for entry in entries {
-            // `file_type` does not follow a symlink: a link is neither a file nor a directory.
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().to_string();
-            let path = entry.path();
-            if kind.is_dir() {
-                if depth + 1 < MUSE_MAX_DEPTH
-                    && !name.starts_with('.')
-                    && !name.to_ascii_lowercase().contains("subagent")
-                {
-                    subdirs.push((path, depth + 1));
-                }
-            } else if kind.is_file() {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let transcript = if depth == 0 {
-                    (path.extension().and_then(|s| s.to_str()) == Some("jsonl") && !stem.is_empty())
-                        .then_some(None)
-                } else {
-                    (name == "session.jsonl")
-                        .then(|| dir.file_name().and_then(|n| n.to_str()))
-                        .flatten()
-                        .filter(|id| !id.is_empty())
-                        .map(|id| Some(id.to_string()))
-                };
-                if let Some(dir_session_id) = transcript {
-                    found.push(MuseTranscript {
-                        path,
-                        stem,
-                        dir_session_id,
-                    });
-                    if found.len() >= MUSE_MAX_TRANSCRIPTS {
-                        return found;
-                    }
-                }
-            }
-        }
-        // Largest name last, so the stack pops it first.
-        stack.extend(subdirs.into_iter().rev());
-    }
-    found
-}
+const LEGACY_ROUTE_METADATA_HEAD_LINES: usize = 20;
 
-fn extract_session_id_and_cwd(path: &Path, fallback_stem: &str) -> (String, Option<PathBuf>) {
-    let mut session_id = fallback_stem.to_string();
-    let mut cwd = None;
-    if let Some(text) = read_head_lines(path, 20) {
-        for line in text.lines().take(20) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-                if let Some(sid) = val
-                    .get("session_id")
-                    .or_else(|| val.get("sessionId"))
-                    .or_else(|| val.get("id"))
-                    .and_then(|v| v.as_str())
-                    && !sid.is_empty()
-                {
-                    session_id = sid.to_string();
-                }
-                if cwd.is_none()
-                    && let Some(dir) = val.get("cwd").and_then(|v| v.as_str())
-                    && !dir.is_empty()
-                {
-                    cwd = Some(PathBuf::from(dir));
-                }
-            }
-        }
-    }
-    (session_id, cwd)
+fn read_muse_transcript_route_metadata(
+    path: &Path,
+    fallback_stem: &str,
+) -> (String, Option<PathBuf>) {
+    let head = read_head_lines(path, LEGACY_ROUTE_METADATA_HEAD_LINES);
+    muse_route::transcript_route_metadata(head.as_deref().unwrap_or_default(), fallback_stem)
 }
 
 fn parse_flexible_at(raw: &str) -> Option<At> {
@@ -4853,53 +4618,40 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
     // emitted observation hints which carry no registration authority.
     // The old inline Claude credential is also accepted for migration only.
     // Wire reads that credential from its separate native key source.
-    let (text, pid): (&[&str], bool) = match &route {
-        VendorRoute::Claude { .. } => (claude_route::LEGACY_TEXT_FIELDS, true),
-        VendorRoute::Agy { .. } => (
-            &[
-                "conversation_id",
-                "ls_address",
-                "csrf_token",
-                "agentapi_exe",
-                "cwd",
-            ],
-            false,
-        ),
-        VendorRoute::Codex { .. } => (codex_route::LEGACY_TEXT_FIELDS, true),
-        VendorRoute::Muse { .. } => (
-            &[
-                "session_id",
-                "sessionId",
-                "cwd",
-                "tmux_target",
-                "tmux_pane",
-                "muse_exe",
-                "transcript_path",
-                "tmux_session",
-                "tmux_window",
-                "socket_path",
-            ],
-            true,
-        ),
-        VendorRoute::Grok { .. } => (
-            &[
-                "session_id",
-                "sessionId",
-                "cwd",
-                "tmux_target",
-                "tmux_pane",
-                "grok_exe",
-                "transcript_path",
-                "tmux_session",
-            ],
-            true,
-        ),
-        VendorRoute::HostCli { .. } => (
-            &["session_id", "sessionId", "cwd", "tmux_target", "tmux_pane"],
-            false,
-        ),
-        VendorRoute::Webhook { .. } => (&["socket_path"], false),
-    };
+    let (text, pid_field, legacy_id_fields): (&[&str], Option<&str>, Option<[&str; 2]>) =
+        match &route {
+            VendorRoute::Claude { .. } => (
+                claude_route::LEGACY_TEXT_FIELDS,
+                Some(claude_route::LEGACY_PID_FIELD),
+                None,
+            ),
+            VendorRoute::Agy { .. } => (
+                antigravity_route::LEGACY_TEXT_FIELDS,
+                Some(antigravity_route::LEGACY_PID_FIELD),
+                None,
+            ),
+            VendorRoute::Codex { .. } => (
+                codex_route::LEGACY_TEXT_FIELDS,
+                Some(codex_route::LEGACY_PID_FIELD),
+                Some(codex_route::LEGACY_ID_FIELDS),
+            ),
+            VendorRoute::Muse { .. } => (
+                muse_route::LEGACY_TEXT_FIELDS,
+                Some(muse_route::LEGACY_PID_FIELD),
+                Some(muse_route::LEGACY_ID_FIELDS),
+            ),
+            VendorRoute::Grok { .. } => (
+                grok_route::LEGACY_TEXT_FIELDS,
+                Some(grok_route::LEGACY_PID_FIELD),
+                Some(grok_route::LEGACY_ID_FIELDS),
+            ),
+            VendorRoute::HostCli { .. } => (
+                &["session_id", "sessionId", "cwd", "tmux_target", "tmux_pane"],
+                None,
+                Some(["sessionId", "session_id"]),
+            ),
+            VendorRoute::Webhook { .. } => (&["socket_path"], None, None),
+        };
     let valid_pid = |value: &Value| {
         value.is_null() || value.as_u64().is_some_and(|pid| u32::try_from(pid).is_ok())
     };
@@ -4910,20 +4662,12 @@ fn checked_legacy_route_item(alias: &str, item: &Value) -> Option<(String, Vendo
         codex_route::LEGACY_THREAD_NAME_FIELD if matches!(route, VendorRoute::Codex { .. }) => {
             value.is_string()
         }
-        "pid" if pid => valid_pid(value),
-        "ls_pid" if matches!(route, VendorRoute::Agy { .. }) => valid_pid(value),
+        field if Some(field) == pid_field => valid_pid(value),
         field => text.contains(&field) && (value.is_string() || value.is_null()),
     }) {
         return None;
     }
 
-    let legacy_id_fields = match &route {
-        VendorRoute::Codex { .. } => Some(codex_route::LEGACY_ID_FIELDS),
-        VendorRoute::Muse { .. } | VendorRoute::Grok { .. } | VendorRoute::HostCli { .. } => {
-            Some(["sessionId", "session_id"])
-        }
-        _ => None,
-    };
     if let Some([primary, alias]) = legacy_id_fields
         && let (Some(primary), Some(alias)) = (fields.get(primary), fields.get(alias))
         && primary != alias
@@ -4955,7 +4699,7 @@ fn parse_legacy_route_item(item: &serde_json::Value) -> Option<VendorRoute> {
         .or_else(|| item.get("kind"))
         .and_then(|v| v.as_str())?;
     match vendor {
-        "claude" => {
+        claude_route::VENDOR_ID => {
             let binding = claude_route::DirectRouteBinding::from_legacy(item)?;
             Some(VendorRoute::Claude {
                 pid: binding.raw_pid(),
@@ -4964,92 +4708,64 @@ fn parse_legacy_route_item(item: &serde_json::Value) -> Option<VendorRoute> {
                 key_path: binding.key_path().map(Path::to_path_buf),
             })
         }
-        "agy" | "antigravity" => {
-            let conversation_id = item.get("conversation_id")?.as_str()?.to_string();
-            let ls_pid = item
-                .get("ls_pid")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as u32);
-            let ls_address = item
-                .get("ls_address")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned);
-            let csrf_token = item
-                .get("csrf_token")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned);
-            let agentapi_exe = item
-                .get("agentapi_exe")
-                .and_then(|v| v.as_str())
-                .map(PathBuf::from);
-            Some(VendorRoute::Agy {
+        antigravity_route::LEGACY_ROUTE_ID | antigravity_route::VENDOR_ID => {
+            let (
                 conversation_id,
+                antigravity_route::PersistedRoutePayload {
+                    ls_pid,
+                    ls_address,
+                    csrf_token,
+                    agentapi_exe,
+                },
+            ) = antigravity_route::PersistedRoutePayload::from_legacy(item)?;
+            Some(VendorRoute::Agy {
+                conversation_id: conversation_id.to_owned(),
                 ls_pid,
                 ls_address,
                 csrf_token,
                 agentapi_exe,
             })
         }
-        "codex" => {
+        codex_route::VENDOR_ID => {
             let binding = DirectRouteBinding::from_legacy(item)?;
-            Some(VendorRoute::Codex {
-                thread_id: binding.raw_thread_id().to_owned(),
-                cwd: binding.cwd().map(Path::to_path_buf),
-            })
+            Some(VendorRoute::codex(
+                binding.raw_thread_id().to_owned(),
+                binding.cwd().map(Path::to_path_buf),
+            ))
         }
-        "muse" => {
-            let session_id = item
-                .get("session_id")
-                .or_else(|| item.get("sessionId"))?
-                .as_str()?
-                .to_string();
-            let cwd = item.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
-            let tmux_target = item
-                .get("tmux_target")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let tmux_pane = item
-                .get("tmux_pane")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+        muse_route::VENDOR_ID => {
+            let (
+                session_id,
+                muse_route::PersistedRoutePayload {
+                    cwd,
+                    tmux_target,
+                    tmux_pane,
+                },
+            ) = muse_route::PersistedRoutePayload::from_legacy(item)?;
             Some(VendorRoute::Muse {
-                session_id,
+                session_id: session_id.to_owned(),
                 cwd,
                 tmux_target,
                 tmux_pane,
             })
         }
-        "grok" => {
-            let session_id = item
-                .get("session_id")
-                .or_else(|| item.get("sessionId"))?
-                .as_str()?
-                .to_string();
-            let cwd = item.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
-            let tmux_target = item
-                .get("tmux_target")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let tmux_pane = item
-                .get("tmux_pane")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+        grok_route::VENDOR_ID => {
+            let (
+                session_id,
+                grok_route::PersistedRoutePayload {
+                    cwd,
+                    tmux_target,
+                    tmux_pane,
+                },
+            ) = grok_route::PersistedRoutePayload::from_legacy(item)?;
             Some(VendorRoute::Grok {
-                session_id,
+                session_id: session_id.to_owned(),
                 cwd,
                 tmux_target,
                 tmux_pane,
             })
         }
-        "host_cli" | "lemonade" | "ollama" => {
+        "host_cli" | lemonade_terminal::ENGINE | ollama_terminal::ENGINE => {
             let vendor = item
                 .get("vendor")
                 .and_then(|v| v.as_str())
@@ -5089,42 +4805,6 @@ fn parse_legacy_route_item(item: &serde_json::Value) -> Option<VendorRoute> {
         }
         _ => None,
     }
-}
-
-pub fn resolve_claude_key_path(
-    sessions_dir: &Path,
-    pid: u32,
-    socket_path: &Path,
-) -> Option<PathBuf> {
-    let canonical = fs::canonicalize(socket_path).unwrap_or_else(|_| socket_path.to_path_buf());
-    let mut hasher = Sha256::new();
-    hasher.update(canonical.to_string_lossy().as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    let exact = sessions_dir.join(format!("{pid}.{hex}.key"));
-    if exact.exists() {
-        return Some(exact);
-    }
-    // Fallback: any `<pid>.*.key` in `sessions_dir`
-    // `read_dir` order is unspecified; take the lexicographically first match so the same
-    // directory always resolves to the same key file.
-    let prefix = format!("{pid}.");
-    let mut matches: Vec<PathBuf> = fs::read_dir(sessions_dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".key"))
-        })
-        .collect();
-    matches.sort();
-    matches.into_iter().next()
 }
 
 pub fn normalize_persona(raw: &str) -> Option<String> {
@@ -5210,29 +4890,9 @@ fn row_text(val: &serde_json::Value) -> Option<String> {
             val.pointer("/payload/body")
                 .and_then(extract_text_from_json_content)
         })
-        .or_else(|| {
-            val.pointer("/payload/model_messages")
-                .and_then(muse_user_messages_text)
-        })
+        .or_else(|| identity_model_messages_text(val, extract_text_from_json_content))
         .or_else(|| val.get("text").and_then(extract_text_from_json_content))
         .or_else(|| val.get("output").and_then(extract_text_from_json_content))
-}
-
-/// The text of the user-side messages in a Muse `runtime.user_intent.accepted` row's
-/// `payload.model_messages` (a message with no `role` counts as the user's). A Muse session
-/// records the prompt it was started with in this row.
-fn muse_user_messages_text(messages: &serde_json::Value) -> Option<String> {
-    let parts: Vec<String> = messages
-        .as_array()?
-        .iter()
-        .filter(|m| {
-            m.get("role")
-                .and_then(|r| r.as_str())
-                .is_none_or(|r| r.eq_ignore_ascii_case("user"))
-        })
-        .filter_map(|m| m.get("content").and_then(extract_text_from_json_content))
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 fn push_json_text(parts: &mut Vec<String>, val: &serde_json::Value) {
@@ -5284,7 +4944,8 @@ fn tool_call_argument_text(val: &serde_json::Value) -> String {
 
 fn is_tool_output_type(kind: Option<&str>) -> bool {
     kind.is_some_and(|kind| {
-        matches!(kind, "tool_result" | "TOOL_RESULT" | "GENERIC" | "generic")
+        kind == "tool_result"
+            || identity_record_kind(kind) == Some(IdentityRecordKind::ToolOutput)
             || is_tool_output_kind(kind)
     })
 }
@@ -5430,9 +5091,9 @@ fn scan_text_for_persona(text: &str, max_lines: usize) -> Option<String> {
             continue;
         }
         let candidate_text = if let Ok(val) = serde_json::from_str::<Value>(line) {
-            if val.get("isMeta").and_then(|v| v.as_bool()) == Some(true)
-                || val.get("isSidechain").and_then(|v| v.as_bool()) == Some(true)
-                || val.get("synthetic_reason").is_some()
+            if claude_transcript::is_meta(&val)
+                || claude_transcript::is_sidechain(&val)
+                || claude_transcript::display::has_synthetic_reason(&val)
             {
                 continue;
             }
@@ -5445,46 +5106,24 @@ fn scan_text_for_persona(text: &str, max_lines: usize) -> Option<String> {
             {
                 continue;
             }
-            for field in ["agentName", "customTitle", "persona"] {
-                if let Some(s) = val.get(field).and_then(|v| v.as_str())
-                    && let Some(norm) = normalize_claude_session_name(s)
-                {
+            for name in claude_transcript::recorded_agent_names(&val)
+                .into_iter()
+                .chain([val.get("persona").and_then(Value::as_str)])
+                .flatten()
+            {
+                if let Some(norm) = normalize_claude_session_name(name) {
                     latest_field = Some(norm);
                 }
             }
             if let Some(item) = response_item {
-                match item.identity_input() {
-                    Some(IdentityInput::ToolInput(fields)) => {
-                        let mut parts = Vec::new();
-                        for field in fields.into_iter().flatten() {
-                            push_json_text(&mut parts, field);
-                        }
-                        if parts.is_empty() {
-                            continue;
-                        }
-                        parts.join("\n")
-                    }
-                    Some(IdentityInput::UserMessage(content)) => {
-                        let Some(c) = extract_text_from_json_content(content) else {
-                            continue;
-                        };
-                        let trimmed_c = c.trim_start();
-                        if trimmed_c.starts_with("# AGENTS.md instructions for ")
-                            || trimmed_c.starts_with("<environment_context>")
-                            || trimmed_c.starts_with("<INSTRUCTIONS>")
-                            || trimmed_c.starts_with("<permissions instructions>")
-                            || trimmed_c.starts_with("<user_shell_command>")
-                        {
-                            continue;
-                        }
-                        c
-                    }
-                    None => continue,
-                }
-            } else if matches!(
-                t,
-                Some("assistant" | "PLANNER_RESPONSE" | "planner_response")
-            ) {
+                let Some(text) = item.identity_text(extract_text_from_json_content, push_json_text)
+                else {
+                    continue;
+                };
+                text
+            } else if t == Some("assistant")
+                || t.and_then(identity_record_kind) == Some(IdentityRecordKind::PlannerResponse)
+            {
                 let mut parts = Vec::new();
                 if let Some(s) = row_text(&val) {
                     parts.push(s);
@@ -5498,7 +5137,9 @@ fn scan_text_for_persona(text: &str, max_lines: usize) -> Option<String> {
                 }
                 parts.join("\n")
             } else {
-                if !matches!(t, None | Some("USER_INPUT" | "user" | "human")) {
+                if !matches!(t, None | Some("user" | "human"))
+                    && t.and_then(identity_record_kind) != Some(IdentityRecordKind::UserInput)
+                {
                     continue;
                 }
                 let Some(s) = row_text(&val) else {
@@ -5661,10 +5302,7 @@ fn capture_env_route_from(
         });
     }
     if let Some(thread_id) = set(codex_route::THREAD_ID_ENV) {
-        return Some(VendorRoute::Codex {
-            thread_id,
-            cwd: std::env::current_dir().ok(),
-        });
+        return Some(VendorRoute::codex(thread_id, std::env::current_dir().ok()));
     }
     if let Some(session_id) = set(muse_route::SESSION_ID_ENV) {
         return Some(VendorRoute::Muse {
@@ -5884,14 +5522,17 @@ fn resolve_persona_traced(
 
     let routes = load_routes();
     for (env_var, kind) in [
-        (claude_route::SESSION_ID_ENV, "claude"),
-        (codex_route::THREAD_ID_ENV, "codex"),
-        (muse_route::SESSION_ID_ENV, "muse"),
-        (grok_route::SESSION_ID_ENV, "grok"),
+        (claude_route::SESSION_ID_ENV, claude_route::VENDOR_ID),
+        (codex_route::THREAD_ID_ENV, codex_route::VENDOR_ID),
+        (muse_route::SESSION_ID_ENV, muse_route::VENDOR_ID),
+        (grok_route::SESSION_ID_ENV, grok_route::VENDOR_ID),
         // Last: every subshell of an Antigravity session inherits this id, so an explicit
         // CLAUDE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID or GROK_SESSION_ID takes
         // precedence over it (same rule as `capture_env_route_from`).
-        (antigravity_route::CONVERSATION_ID_ENV, "agy"),
+        (
+            antigravity_route::CONVERSATION_ID_ENV,
+            antigravity_route::LEGACY_ROUTE_ID,
+        ),
     ] {
         if let Some(sid) = get_str(env_var)
             && !sid.trim().is_empty()
@@ -5943,33 +5584,6 @@ fn restamp_if_newer(stamp: &mut At, at: &At) {
     }
 }
 
-/// How many `log/cli-*.log` files [`agy_log_candidates`] offers besides `cli.log`.
-const AGY_LOG_CANDIDATES: usize = 8;
-
-/// The agy logs to scan for a language-server port, best first: `cli.log` (a symlink to the
-/// newest log), then the newest `log/cli-*.log` files by modification time.
-fn agy_log_candidates(agy_dir: &Path) -> Vec<PathBuf> {
-    let mut logs = vec![agy_dir.join(antigravity_route::CURRENT_CLI_LOG)];
-    let mut dated: Vec<(u64, PathBuf)> = fs::read_dir(agy_dir.join(antigravity_route::CLI_LOG_DIR))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| antigravity_route::is_timestamped_cli_log(path))
-        .map(|path| (mtime_ms(&path), path))
-        .collect();
-    dated.sort_by(|a, b| b.cmp(a));
-    let head = fs::canonicalize(&logs[0]).ok();
-    logs.extend(
-        dated
-            .into_iter()
-            .map(|(_, path)| path)
-            .filter(|path| head.is_none() || fs::canonicalize(path).ok() != head)
-            .take(AGY_LOG_CANDIDATES),
-    );
-    logs
-}
-
 /// The persona a Claude `sessions/<pid>.json` belongs to. `known_personas` says whether a name is
 /// a persona the caller already knows (a route-table key, a registered agent).
 fn resolve_claude_session_persona(
@@ -5978,13 +5592,13 @@ fn resolve_claude_session_persona(
     existing_entries: Option<&BTreeMap<String, RouteEntry>>,
     known_personas: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    let name_source = claude_route::session_name_source(record);
-    let derived_name = if name_source == Some("derived") {
+    let name_is_derived = claude_route::session_name_is_derived(record);
+    let derived_name = if name_is_derived {
         claude_route::session_name(record).and_then(normalize_persona)
     } else {
         None
     };
-    if name_source != Some("derived")
+    if !name_is_derived
         && let Some(name) = claude_route::session_name(record)
         && let Some(persona) = normalize_claude_session_name(name)
     {
@@ -5994,10 +5608,9 @@ fn resolve_claude_session_persona(
     // A derived name (`felix-ui-86`, from the worktree directory) names no persona. The tmux
     // session the agent runs in does when it is one: `"tmux": "Felix:@5.%5"` is
     // `<session>:<window>.<pane>`.
-    if name_source == Some("derived")
-        && let Some(persona) = claude_route::session_tmux(record)
-            .and_then(|tmux| tmux.split(':').next())
-            .and_then(normalize_claude_session_name)
+    if name_is_derived
+        && let Some(persona) =
+            claude_route::reported_tmux_session(record).and_then(normalize_claude_session_name)
         && known_personas(&persona)
     {
         return Some(persona);
@@ -6041,33 +5654,29 @@ fn resolve_claude_pid_persona(
         {
             return Some(norm);
         }
-        if let Ok(cmdline_bytes) = fs::read(format!("/proc/{pid}/cmdline")) {
-            let args: Vec<&str> = cmdline_bytes
-                .split(|&b| b == 0)
-                .filter_map(|s| std::str::from_utf8(s).ok())
-                .collect();
-            for win in args.windows(2) {
-                if (win[0] == "--session-id" || win[0] == "--resume")
-                    && !win[1].is_empty()
-                    && let Some(norm) = project_transcript_candidates(home, win[1])
-                        .filter(|candidate| candidate.exists())
-                        .find_map(|candidate| scan_transcript_for_persona(&candidate, 50))
-                {
-                    return Some(norm);
-                }
-            }
+        if let Ok(cmdline_bytes) = fs::read(format!("/proc/{pid}/cmdline"))
+            && let Some(norm) = resolve_claude_cmdline_persona(home, &cmdline_bytes)
+        {
+            return Some(norm);
         }
         pid = parent_pid_of(pid)?;
     }
     None
 }
 
+fn resolve_claude_cmdline_persona(home: &Path, cmdline_bytes: &[u8]) -> Option<String> {
+    session_id_candidates_from_cmdline(cmdline_bytes).find_map(|session_id| {
+        project_transcript_candidates(home, session_id)
+            .filter(|candidate| candidate.exists())
+            .find_map(|candidate| scan_transcript_for_persona(&candidate, 50))
+    })
+}
+
 fn resolve_grok_pid_session(
     home: &Path,
     start_pid: u32,
 ) -> Option<(String, Option<PathBuf>, Option<String>)> {
-    let raw = fs::read_to_string(grok_route::active_sessions_path(home)).ok()?;
-    let records = grok_route::parse_active_sessions(&raw).ok()?;
+    let records = grok_route::read_active_sessions(home)?;
     let mut pid = start_pid;
     for _ in 0..8 {
         if pid <= 1 {
@@ -6091,39 +5700,24 @@ fn resolve_grok_pid_session(
 
 fn resolve_grok_pid_persona(home: &Path, start_pid: u32) -> Option<String> {
     let (sid, _cwd, _pane) = resolve_grok_pid_session(home, start_pid)?;
-    let sessions_dir = home.join(".grok").join("sessions");
-    let Ok(read_dir) = fs::read_dir(&sessions_dir) else {
-        return None;
-    };
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
+    let sessions_dir = grok_route::default_sessions_root(home);
+    for dir in grok_route::session_directories(&sessions_dir, &sid) {
+        let chat_path = grok_route::session_history_path(&dir);
+        let summary_path = grok_route::session_summary_path(&dir);
+        if chat_path.is_file() && transcript_is_grok_build_subagent(&chat_path) {
+            return None;
         }
-        let candidate_dir = if path.file_name().and_then(|s| s.to_str()) == Some(sid.as_str()) {
-            Some(path)
-        } else {
-            let nested = path.join(&sid);
-            nested.is_dir().then_some(nested)
-        };
-        if let Some(dir) = candidate_dir {
-            let chat_path = grok_route::session_history_path(&dir);
-            if chat_path.is_file() && transcript_is_grok_build_subagent(&chat_path) {
-                return None;
-            }
-            if grok_summary_is_headless(&dir.join("summary.json")) {
-                return None;
-            }
-            if chat_path.is_file()
-                && let Some(norm) = scan_transcript_for_persona(&chat_path, 120)
-            {
-                return Some(norm);
-            }
-            let summary_path = dir.join("summary.json");
-            let (_s, _c, _u, summary_persona) = read_grok_summary_metadata(&summary_path);
-            if summary_persona.is_some() {
-                return summary_persona;
-            }
+        if grok_summary_is_headless(&summary_path) {
+            return None;
+        }
+        if chat_path.is_file()
+            && let Some(norm) = scan_transcript_for_persona(&chat_path, 120)
+        {
+            return Some(norm);
+        }
+        let (_s, _c, _u, summary_persona) = read_grok_summary_metadata(&summary_path);
+        if summary_persona.is_some() {
+            return summary_persona;
         }
     }
     None
@@ -6219,6 +5813,31 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[test]
+    fn claude_cmdline_uses_the_first_selector_with_transcript_persona_evidence() {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().join(".claude/projects/project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("without-persona.jsonl"), "{}\n").unwrap();
+        for (file, persona) in [("matched session", "Wendy"), ("later", "Felix")] {
+            let row = serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": format!("You are {persona} and you are an assistant on the Website project."),
+                },
+            });
+            fs::write(project.join(format!("{file}.jsonl")), format!("{row}\n")).unwrap();
+        }
+
+        let cmdline =
+            b"claude\0--session-id\0missing\0--resume\0without-persona\0--session-id\0\xff\0matched session\0--resume\0later";
+        assert_eq!(
+            resolve_claude_cmdline_persona(tmp.path(), cmdline).as_deref(),
+            Some("wendy")
+        );
+    }
 
     #[test]
     fn hosted_session_id_match_keeps_the_stored_id_verbatim() {
@@ -6617,6 +6236,10 @@ mod tests {
             thread_id: " thread-9 ".into(),
             cwd: Some(cwd.clone()),
         };
+        assert_eq!(
+            route,
+            VendorRoute::codex(" thread-9 ".into(), Some(cwd.clone()))
+        );
         let binding = route.codex_binding().unwrap();
         assert_eq!(binding.raw_thread_id(), " thread-9 ");
         assert_eq!(binding.cwd().unwrap().as_os_str(), cwd.as_os_str());
@@ -6910,6 +6533,98 @@ mod tests {
     }
 
     #[test]
+    fn legacy_flat_native_routes_preserve_fields_and_reject_ambiguous_writes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let valid = serde_json::json!({
+            "ada": {
+                "vendor": "agy", "conversation_id": " live-id ", "ls_pid": 0,
+                "ls_address": " localhost:8080 ", "csrf_token": " fixture token ",
+                "agentapi_exe": "../bin/./agentapi", "cwd": "unused",
+            },
+            "bea": {
+                "vendor": "grok", "session_id": " grok-id ", "sessionId": " grok-id ",
+                "cwd": "../work/./grok", "tmux_target": " bea:grok ", "tmux_pane": "\t%1 ",
+                "pid": 0, "grok_exe": "unused", "transcript_path": null, "tmux_session": "unused",
+            },
+            "cy": {
+                "vendor": "muse", "sessionId": " muse-id ", "cwd": "../work/./muse",
+                "tmux_target": " muse:cy ", "tmux_pane": " \t ", "pid": 0,
+                "muse_exe": "unused", "transcript_path": null, "tmux_session": "unused",
+                "tmux_window": null, "socket_path": null,
+            },
+        });
+        let expected = serde_json::json!({
+            "ada": {
+                "kind": "agy", "conversation_id": " live-id ", "ls_pid": 0,
+                "ls_address": " localhost:8080 ", "csrf_token": " fixture token ",
+                "agentapi_exe": "../bin/./agentapi",
+            },
+            "bea": {
+                "kind": "grok", "session_id": " grok-id ", "cwd": "../work/./grok",
+                "tmux_target": "bea:grok", "tmux_pane": "%1",
+            },
+            "cy": {
+                "kind": "muse", "session_id": " muse-id ", "cwd": "../work/./muse",
+                "tmux_target": "muse:cy",
+            },
+        });
+        let bytes = valid.to_string();
+        fs::write(&path, &bytes).unwrap();
+        let recovered = RouteTable::decode_legacy_route_file(&bytes).unwrap();
+        let checked = RouteTable::read_writer_file(&path)
+            .unwrap()
+            .expect("the fixture wrote the route file");
+        assert_eq!(recovered.entries, checked.entries);
+        for (persona, route) in expected.as_object().unwrap() {
+            assert_eq!(
+                serde_json::to_value(&checked.get(persona).unwrap().route).unwrap(),
+                *route
+            );
+        }
+
+        for (persona, field, value, survives_recovery) in [
+            (
+                "ada",
+                "ls_pid",
+                serde_json::json!(u64::from(u32::MAX) + 1),
+                true,
+            ),
+            (
+                "bea",
+                "sessionId",
+                serde_json::json!("conflicting alias"),
+                true,
+            ),
+            ("bea", "session_id", Value::Null, false),
+            ("cy", "session_id", serde_json::json!(42), false),
+            (
+                "cy",
+                "pid",
+                serde_json::json!(u64::from(u32::MAX) + 1),
+                true,
+            ),
+        ] {
+            let mut malformed = valid.clone();
+            malformed[persona][field] = value;
+            let bytes = malformed.to_string();
+            let recovered = RouteTable::decode_legacy_route_file(&bytes).unwrap();
+            if survives_recovery {
+                let route = &recovered.get(persona).unwrap().route;
+                assert_eq!(serde_json::to_value(route).unwrap(), expected[persona]);
+            } else {
+                assert!(recovered.get(persona).is_none());
+            }
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                RouteTable::read_writer_file(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn writer_snapshot_refuses_unsupported_formats_and_ambiguous_typed_rows() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("routes.json");
@@ -7058,6 +6773,45 @@ mod tests {
         let raw = serde_json::json!({"entries":{"ada":{"persona":"ada","route":{"kind":"codex","thread_id":"old"},"updated_at":At::from_unix_millis(1)}}});
         let table: RouteTable = serde_json::from_value(raw).unwrap();
         assert!(!table.get("ada").unwrap().explicit);
+    }
+
+    #[test]
+    fn claude_session_name_source_and_tmux_evidence_preserve_persona_selection() {
+        let home = TempDir::new().unwrap();
+        let known = |name: &str| name == "riley";
+        let resolve = |source: Value, tmux: Value| {
+            let record = serde_json::json!({
+                "name": "Taylor",
+                "nameSource": source,
+                "tmux": tmux,
+            });
+            resolve_claude_session_persona(home.path(), &record, None, &known)
+        };
+        for source in [
+            Value::Null,
+            serde_json::json!(42),
+            serde_json::json!(""),
+            serde_json::json!("Derived"),
+            serde_json::json!("derived "),
+            serde_json::json!("other"),
+        ] {
+            assert_eq!(
+                resolve(source, serde_json::json!("Riley:@1.%2")).as_deref(),
+                Some("taylor")
+            );
+        }
+        for (tmux, expected) in [
+            (serde_json::json!("Riley:@1.%2:extra"), Some("riley")),
+            (serde_json::json!("Riley"), Some("riley")),
+            (serde_json::json!(":Riley"), None),
+            (serde_json::json!("Unknown:Riley"), None),
+            (Value::Null, None),
+        ] {
+            assert_eq!(
+                resolve(serde_json::json!("derived"), tmux).as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -7419,6 +7173,63 @@ mod tests {
     }
 
     #[test]
+    fn mixed_identity_model_messages_keep_content_precedence_and_legacy_roles() {
+        use serde_json::json;
+
+        for (row, expected) in [
+            (
+                json!({"content":"", "message":{"content":"message"}, "payload":{
+                    "content":"payload", "body":"body", "model_messages":[{"content":"model"}]
+                }, "text":"text", "output":"output"}),
+                "",
+            ),
+            (
+                json!({"message":{"content":"message"}, "payload":{
+                    "content":"payload", "body":"body", "model_messages":[{"content":"model"}]
+                }}),
+                "message",
+            ),
+            (
+                json!({"payload":{"content":"payload", "body":"body",
+                    "model_messages":[{"content":"model"}]}}),
+                "payload",
+            ),
+            (
+                json!({"payload":{"body":"body", "model_messages":[{"content":"model"}]},
+                    "text":"text", "output":"output"}),
+                "body",
+            ),
+            (
+                json!({"payload_type":"other.native.event", "payload":{"model_messages":[
+                    {"role":"USER", "content":["one", {"type":"input_text", "content":"two"},
+                        {"type":"text", "text":"three"}, {"kind":"image", "text":"four"},
+                        {"type":"text", "text":false, "content":"masked"},
+                        {"type":"image", "text":"ignored block"}]},
+                    {"role":"assistant", "content":"ignored role"},
+                    {"role":"", "content":"ignored empty role"},
+                    {"content":"five"}, {"role":4, "content":"six"}
+                ]}, "text":"text", "output":"output"}),
+                "one\ntwo\nthree\nfour\nfive\nsix",
+            ),
+            (
+                json!({"payload":{"model_messages":[{"content":""}]}, "text":"text"}),
+                "",
+            ),
+            (
+                json!({"payload":{"model_messages":[{"role":"assistant", "content":"ignored"},
+                    {"content":[]}]}, "text":"text", "output":"output"}),
+                "text",
+            ),
+            (
+                json!({"payload":{"model_messages":{"content":"not an array"}}, "output":"output"}),
+                "output",
+            ),
+        ] {
+            assert_eq!(row_text(&row).as_deref(), Some(expected), "{row}");
+        }
+    }
+
+    #[test]
     fn scan_rejects_generic_output_identity_text() {
         for kind in ["GENERIC", "generic"] {
             for content in [
@@ -7515,6 +7326,15 @@ mod tests {
             assert_eq!(scan(&[first.clone(), row], 50).as_deref(), Some("fiona"));
         }
 
+        for content in [
+            "\t<instructions>\nfl wire register Kayla",
+            "quoted <INSTRUCTIONS>\nfl wire register Kayla",
+            "# AGENTS.md instructions for\nfl wire register Kayla",
+        ] {
+            let row = response(json!({"type": "message", "role": "user", "content": content}));
+            assert_eq!(scan(&[first.clone(), row], 50).as_deref(), Some("kayla"));
+        }
+
         for kind in [
             "custom_tool_call_output",
             "function_call_output",
@@ -7550,6 +7370,7 @@ mod tests {
         }
 
         let valid = response(json!({"type": "function_call", "command": "fl wire register Feira"}));
+        let missing_payload = json!({"type": "response_item", "content": "fl wire register Kayla"});
         let ignored = json!({"type": "response_item", "agentName": "Jarvis"});
         let synthetic =
             json!({"type": "response_item", "synthetic_reason": null, "persona": "Kayla"});
@@ -7560,6 +7381,10 @@ mod tests {
         assert_eq!(
             scan(&[first.clone(), valid.clone()], 2).as_deref(),
             Some("feira")
+        );
+        assert_eq!(
+            scan(&[first.clone(), missing_payload], 50).as_deref(),
+            Some("fiona")
         );
         assert_eq!(
             scan(&[first.clone(), valid, ignored, synthetic], 50).as_deref(),
@@ -7887,6 +7712,159 @@ mod tests {
     }
 
     #[test]
+    fn grok_discovery_keeps_the_native_directory_and_flat_candidate_order() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let root = home.join(".grok").join("sessions");
+        let write_summary = |relative_path: &str, id: &str, persona: &str| {
+            write_grok_summary(
+                &root.join(relative_path),
+                id,
+                serde_json::json!({"session_summary": format!("{persona} registers as lead")}),
+            );
+        };
+        write_summary("top", "top-summary", "Wendy");
+        write_summary("top/shadowed", "shadowed", "Wesley");
+        write_summary("project/nested", "nested", "Katie");
+        write_summary("project/container/deeper", "deeper", "Kate");
+        write_summary("corrupt/shadowed", "also-shadowed", "Kacey");
+        fs::write(root.join("corrupt/summary.json"), "invalid json").unwrap();
+        fs::write(
+            root.join("flat.jsonl"),
+            "{\"sessionId\":\"flat-session\",\"agentName\":\"Gideon\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("project/ignored.jsonl"),
+            "{\"sessionId\":\"nested-file\",\"agentName\":\"Hector\"}\n",
+        )
+        .unwrap();
+
+        let at = At::parse("2026-10-29T04:00:00.000Z").unwrap();
+        let mut table = RouteTable::default();
+        table.discover_grok_routes(home, false, &at);
+        for (persona, session) in [
+            ("wendy", Some("top-summary")),
+            ("katie", Some("nested")),
+            ("gideon", Some("flat-session")),
+            ("wesley", None),
+            ("kate", None),
+            ("kacey", None),
+            ("hector", None),
+        ] {
+            assert_eq!(grok_route_session(&table, persona).as_deref(), session);
+        }
+    }
+
+    #[test]
+    fn grok_native_candidates_follow_the_observed_read_dir_order() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        for name in ["one.jsonl", "two.json", "ignored.txt"] {
+            fs::write(root.join(name), "").unwrap();
+        }
+        for relative_path in [
+            "project/first",
+            "project/second",
+            "session",
+            "session/shadowed",
+        ] {
+            write_grok_summary(&root.join(relative_path), "sid", serde_json::json!({}));
+        }
+
+        let mut expected = Vec::new();
+        for entry in fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            match entry.file_name().to_str().unwrap() {
+                "one.jsonl" => expected.push((entry.path(), Some("one".to_string()))),
+                "two.json" => expected.push((entry.path(), Some("two".to_string()))),
+                "session" => expected.push((entry.path(), None)),
+                "project" => expected.extend(
+                    fs::read_dir(entry.path())
+                        .unwrap()
+                        .map(|child| (child.unwrap().path(), None)),
+                ),
+                "ignored.txt" => {}
+                name => panic!("unexpected fixture entry {name}"),
+            }
+        }
+        let actual: Vec<_> = grok_route::route_candidates(root)
+            .map(|candidate| match candidate {
+                grok_route::RouteCandidate::FlatTranscript { path, stem } => (path, Some(stem)),
+                grok_route::RouteCandidate::SessionDirectory(dir) => (dir, None),
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn grok_exact_session_lookup_checks_nested_directories_after_empty_top_level() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let root = home.join(".grok").join("sessions");
+        let sid = "exact-session";
+        let top = root.join(sid);
+        let nested = root.join("project").join(sid);
+        fs::create_dir_all(&top).unwrap();
+        write_grok_summary(&nested, sid, serde_json::json!({}));
+        fs::write(
+            home.join(".grok").join("active_sessions.json"),
+            serde_json::json!([{"session_id": sid, "pid": std::process::id()}]).to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_grok_pid_persona(home, std::process::id()).as_deref(),
+            Some("wendy")
+        );
+        write_grok_summary(&top, sid, serde_json::json!({"session_kind": "headless"}));
+        assert!(resolve_grok_pid_persona(home, std::process::id()).is_none());
+        let transcript = top.join("chat_history.jsonl");
+        assert!(grok_session_is_headless(
+            home,
+            "../ignored",
+            Some(&transcript)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_route_discovery_follows_session_directory_and_file_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let root = home.join(".grok").join("sessions");
+        let outside = home.join("elsewhere");
+        fs::create_dir_all(root.join("project/linked-summary")).unwrap();
+        write_grok_summary(&outside, "summary-id", serde_json::json!({}));
+        symlink(&outside, root.join("linked-directory")).unwrap();
+        write_grok_summary(
+            &outside.join("nested"),
+            "linked-summary-id",
+            serde_json::json!({"session_summary": "Katie registers as lead"}),
+        );
+        symlink(
+            outside.join("nested/summary.json"),
+            root.join("project/linked-summary/summary.json"),
+        )
+        .unwrap();
+        symlink(outside.join("missing"), root.join("dangling.jsonl")).unwrap();
+
+        let at = At::parse("2026-10-29T04:00:00.000Z").unwrap();
+        let mut table = RouteTable::default();
+        table.discover_grok_routes(home, false, &at);
+        assert_eq!(
+            grok_route_session(&table, "wendy").as_deref(),
+            Some("summary-id")
+        );
+        assert_eq!(
+            grok_route_session(&table, "katie").as_deref(),
+            Some("linked-summary-id")
+        );
+    }
+
+    #[test]
     fn grok_active_sessions_keep_pid_and_discovery_selection_order() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
@@ -8117,16 +8095,16 @@ mod tests {
             "{\n  \"id\": \"s\",\n  \"session_kind\": \"headless\"\n}\n",
         )
         .unwrap();
-        assert!(grok_flat_file_is_headless(&small));
+        assert!(grok_route::flat_file_is_headless(&small));
         // `session_kind` sits past the cap, so it is never seen.
         let big = tmp.path().join("big.json");
-        let filler = "x".repeat((GROK_FLAT_FILE_READ_CAP as usize) + 1024);
+        let filler = "x".repeat((1 << 20) + 1024);
         fs::write(
             &big,
             format!("{{\n  \"pad\": \"{filler}\",\n  \"session_kind\": \"headless\"\n}}\n"),
         )
         .unwrap();
-        assert!(!grok_flat_file_is_headless(&big));
+        assert!(!grok_route::flat_file_is_headless(&big));
     }
 
     #[test]
@@ -8516,6 +8494,69 @@ mod tests {
         assert!(!agy_exe_is_usable(&old));
         assert!(!agy_exe_is_usable(&missing));
         assert!(agy_exe_is_usable(&good));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_agy_exe_preserves_precedence_and_native_paths() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join(".");
+        let bin = home.join(".local").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+
+        let configured = bin.join("configured.OLD");
+        fs::write(&configured, b"").unwrap();
+        fs::set_permissions(&configured, fs::Permissions::from_mode(0o644)).unwrap();
+        let env_exe = bin.join("env-agy");
+        fs::write(&env_exe, b"").unwrap();
+        let old = bin.join("retired.old");
+        symlink(&configured, &old).unwrap();
+        let dangling = bin.join("dangling");
+        symlink(bin.join("missing"), &dangling).unwrap();
+        let local = bin.join("agy");
+        symlink(&old, &local).unwrap();
+
+        for (configured, env_exe, expected) in [
+            (
+                Some(configured.as_path()),
+                Some(env_exe.as_path()),
+                configured.as_path(),
+            ),
+            (
+                Some(old.as_path()),
+                Some(env_exe.as_path()),
+                env_exe.as_path(),
+            ),
+            (
+                Some(bin.as_path()),
+                Some(dangling.as_path()),
+                local.as_path(),
+            ),
+        ] {
+            assert_eq!(
+                resolve_agy_exe(configured, env_exe, Some(&home)).as_os_str(),
+                expected.as_os_str()
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let non_utf8 = bin.join(OsStr::from_bytes(b"env-\xff.old"));
+            fs::write(&non_utf8, b"").unwrap();
+            assert_eq!(
+                resolve_agy_exe(Some(&old), Some(&non_utf8), Some(&home)).as_os_str(),
+                non_utf8.as_os_str()
+            );
+        }
+
+        fs::remove_file(&local).unwrap();
+        fs::create_dir(&local).unwrap();
+        assert_eq!(resolve_agy_exe(None, None, Some(&home)), Path::new("agy"));
     }
 
     #[test]
@@ -9265,6 +9306,118 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn agy_log_candidates_keep_raw_order_and_cap_after_current_log_dedup() {
+        use std::os::unix::fs::symlink;
+        use std::time::UNIX_EPOCH;
+
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("side")).unwrap();
+        let agy_dir = tmp.path().join("side/../antigravity-cli");
+        let log_dir = agy_dir.join("log");
+        fs::create_dir_all(&log_dir).unwrap();
+
+        let create_log = |name: &str, millis| {
+            let path = log_dir.join(name);
+            fs::write(&path, "").unwrap();
+            set_mtime(&path, millis);
+            path
+        };
+        let current_target = create_log("cli-current.log", 5_000);
+        let fresh = create_log("cli-fresh.log", 4_000);
+        create_log("cli-old.log", 1_000);
+        create_log("cli-.log", 0);
+        create_log("cli-invalid.LOG", 9_000);
+        create_log("cli-extra.log.old", 9_000);
+        create_log("other.log", 9_000);
+        for (name, modified) in [
+            ("cli-a.log", UNIX_EPOCH + Duration::from_nanos(900)),
+            ("cli-z.log", UNIX_EPOCH + Duration::from_nanos(100)),
+            ("cli-negative.log", UNIX_EPOCH - Duration::from_millis(1)),
+        ] {
+            fs::File::create(log_dir.join(name))
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+        let current = agy_dir.join("cli.log");
+        symlink(&current_target, &current).unwrap();
+        symlink(&current_target, log_dir.join("cli-current-alias.log")).unwrap();
+        fs::hard_link(&current_target, log_dir.join("cli-hardlink.log")).unwrap();
+        symlink(&fresh, log_dir.join("cli-peer.log")).unwrap();
+        symlink(agy_dir.join("absent"), log_dir.join("cli-dangling.log")).unwrap();
+
+        let expected = |rotated: &[&str]| {
+            std::iter::once(current.clone())
+                .chain(rotated.iter().map(|name| log_dir.join(name)))
+                .map(PathBuf::into_os_string)
+                .collect::<Vec<_>>()
+        };
+        let observed = || {
+            agy_log_candidates(&agy_dir)
+                .into_iter()
+                .map(PathBuf::into_os_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            observed(),
+            expected(&[
+                "cli-hardlink.log",
+                "cli-peer.log",
+                "cli-fresh.log",
+                "cli-old.log",
+                "cli-z.log",
+                "cli-negative.log",
+                "cli-dangling.log",
+                "cli-a.log",
+            ]),
+        );
+
+        fs::remove_file(&current).unwrap();
+        assert_eq!(
+            observed(),
+            expected(&[
+                "cli-hardlink.log",
+                "cli-current.log",
+                "cli-current-alias.log",
+                "cli-peer.log",
+                "cli-fresh.log",
+                "cli-old.log",
+                "cli-z.log",
+                "cli-negative.log",
+            ]),
+        );
+    }
+
+    #[test]
+    fn agy_discovery_skips_invalid_utf8_before_using_a_rotated_cli_log() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        agy_registration_fixture(home, "conv-kayla", "Kayla", 1);
+        let agy_dir = home.join(".gemini").join("antigravity-cli");
+        let log_dir = agy_dir.join("log");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(
+            agy_dir.join("cli.log"),
+            b"Language server listening on random port at 44888 for HTTP\n\xff\n",
+        )
+        .unwrap();
+        fs::write(
+            log_dir.join("cli-previous.log"),
+            "Language server listening on random port at 44999 for HTTPS (gRPC)\n\
+             Language server listening on random port at 44998 for HTTP\n",
+        )
+        .unwrap();
+
+        let mut table = RouteTable::default();
+        table.discover_agy_routes(home, false, &At::from_unix_millis(10));
+        assert_eq!(
+            agy_ls_address_of(&table, "kayla").as_deref(),
+            Some("127.0.0.1:44998"),
+        );
+    }
+
     #[test]
     fn agy_live_http_ports_ends_at_the_last_shutdown() {
         let log = "Language server listening on random port at 1 for HTTP\n\
@@ -9875,6 +10028,27 @@ mod tests {
     }
 
     #[test]
+    fn claude_key_lookup_prefers_canonical_then_lexical_socket_hashes_to_pid_fallback() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("12.!.key"), "{}").unwrap();
+        let socket = tmp.path().join("./12.sock");
+        fs::write(&socket, "").unwrap();
+        let canonical = fs::canonicalize(&socket).unwrap();
+        let missing = tmp.path().join("absent/../missing.sock");
+        assert!(fs::canonicalize(&missing).is_err());
+
+        for (path, hash_input) in [(&socket, &canonical), (&missing, &missing)] {
+            let digest = Sha256::digest(hash_input.to_string_lossy().as_bytes());
+            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            let exact = tmp.path().join(format!("12.{hex}.key"));
+            fs::write(&exact, "{}").unwrap();
+            assert_eq!(resolve_claude_key_path(tmp.path(), 12, path), Some(exact));
+        }
+    }
+
+    #[test]
     fn normalize_claude_session_name_rejects_the_artificial_humanity_prefix() {
         assert_eq!(
             normalize_claude_session_name(" Felicia "),
@@ -10057,6 +10231,68 @@ mod tests {
     }
 
     #[test]
+    fn legacy_flat_routes_use_bounded_lexical_session_metadata() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let muse_dir = muse_sessions_dir(home);
+        let grok_dir = home.join(".grok/sessions");
+        fs::create_dir_all(&muse_dir).unwrap();
+        fs::create_dir_all(&grok_dir).unwrap();
+
+        let fixture = |identity: &str, twentieth_row: &str| {
+            let mut rows = identity.as_bytes().to_vec();
+            rows.extend_from_slice(b"\n{\"session_id\":\"earlier\",\"cwd\":\" ./work//\xff \"}\n");
+            rows.extend_from_slice(
+                b"{\"sessionId\":\"last-valid-id\",\"id\":\"secondary\",\"cwd\":\"/later\"}\n",
+            );
+            rows.extend_from_slice(&b"not json\n".repeat(16));
+            rows.extend_from_slice(twentieth_row.as_bytes());
+            rows.extend_from_slice(b"\n{\"session_id\":\"past-window\",\"cwd\":\"/line-21\"}\n");
+            rows
+        };
+        let muse_path = muse_dir.join("muse-flat.jsonl");
+        let muse_rows = muse_transcript_rows(&muse_hydration_prompt("Kacey"));
+        fs::write(
+            &muse_path,
+            fixture(
+                muse_rows.lines().next().unwrap(),
+                r#"{"session_id":false,"sessionId":"same-row-alias"}"#,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            grok_dir.join("grok-flat.jsonl"),
+            fixture(
+                r#"{"agentName":"Gideon"}"#,
+                r#"{"session_id":"line-20","cwd":"/line-20"}"#,
+            ),
+        )
+        .unwrap();
+
+        let mut table = RouteTable::default();
+        table.discover_routes(Some(home), At::from_unix_millis(5));
+        let (session_id, _, cwd) = muse_parts(&muse_route_of(&table, "kacey").unwrap());
+        assert_eq!(session_id, "last-valid-id");
+        assert_eq!(cwd.unwrap().as_os_str(), " ./work//\u{fffd} ");
+        let VendorRoute::Grok {
+            session_id, cwd, ..
+        } = &table.get("gideon").unwrap().route
+        else {
+            panic!("expected a Grok route")
+        };
+        assert_eq!(session_id, "line-20");
+        assert_eq!(cwd.as_ref().unwrap().as_os_str(), " ./work//\u{fffd} ");
+
+        assert_eq!(
+            find_muse_transcript_path(home, Some("last-valid-id"), None),
+            Some(muse_path)
+        );
+        for id in ["earlier", "secondary", "same-row-alias", "past-window"] {
+            assert_eq!(find_muse_transcript_path(home, Some(id), None), None);
+        }
+    }
+
+    #[test]
     fn a_nested_muse_session_id_is_the_directory_not_a_row_id() {
         let tmp = TempDir::new().unwrap();
         let rows = format!(
@@ -10138,6 +10374,47 @@ mod tests {
             found
                 .iter()
                 .all(|t| t.dir_session_id.as_deref() != Some("id-00004"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn muse_transcript_scan_keeps_raw_paths_and_flat_first_order() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("sessions");
+        fs::create_dir(&root).unwrap();
+        let flat_newer = root.join("z-flat.jsonl");
+        let flat_older = root.join("a-flat.jsonl");
+        for path in [
+            flat_newer.clone(),
+            flat_older.clone(),
+            root.join(OsStr::from_bytes(b"rejected-\xff.jsonl")),
+            root.join("rejected.JSONL"),
+        ] {
+            fs::write(path, "{}").unwrap();
+        }
+        let nested_newer = write_muse_transcript(&root.join("z/child"), "{}");
+        let raw_parent = root.join(OsStr::from_bytes(b"middle-\xff"));
+        write_muse_transcript(&raw_parent, "{}");
+        let raw_path = write_muse_transcript(&raw_parent.join("child "), "{}");
+        let nested_older = write_muse_transcript(&root.join("a/last"), "{}");
+
+        let found: Vec<_> = muse_transcripts(&root)
+            .into_iter()
+            .map(|entry| (entry.path, entry.stem, entry.dir_session_id))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (flat_newer, "z-flat".into(), None),
+                (flat_older, "a-flat".into(), None),
+                (nested_newer, "session".into(), Some("child".into())),
+                (raw_path, "session".into(), Some("child ".into())),
+                (nested_older, "session".into(), Some("last".into())),
+            ]
         );
     }
 
@@ -10597,6 +10874,115 @@ mod tests {
         table.attach_muse_tmux_windows(&windows(&[("muse", "mira")]), &at);
         assert!(table.get("kacey").is_none(), "{:?}", table.entries);
         assert!(table.get("mira").is_some());
+    }
+
+    #[test]
+    fn muse_tmux_names_keep_exact_targets_and_first_alias_in_each_form() {
+        let at = At::from_unix_millis(5);
+        let mut table = RouteTable::default();
+        table.upsert(
+            "retained",
+            muse_route_with("retained-session", Some("muse:muse")),
+            at.clone(),
+        );
+        table.upsert(
+            "stale",
+            muse_route_with("stale-session", Some("Muse:muse")),
+            at.clone(),
+        );
+        table.attach_muse_tmux_windows(
+            &windows(&[
+                ("MIXED", "muse"),
+                ("muse", "  MiXeD  "),
+                ("muse", "mixed"),
+                ("CI-Alias", "muse"),
+                ("ci-alias", "muse"),
+                ("Muse", "upper-session"),
+                ("upper-window", "Muse"),
+                ("muse-copy", "near-session"),
+                ("near-window", "muse-copy"),
+                ("muse", "muse"),
+                ("muse", " MUSE "),
+                (" Muse ", "muse"),
+                ("muse", "ArtIFICIAL-Humanity-one"),
+                ("Artificial-Humanity-two", "muse"),
+            ]),
+            &at,
+        );
+        let actual: Vec<_> = table
+            .entries
+            .keys()
+            .map(|persona| {
+                let route = muse_route_of(&table, persona).unwrap();
+                (persona.as_str(), muse_parts(&route).1)
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("ci-alias", Some("CI-Alias:muse".into())),
+                ("mixed", Some("muse:  MiXeD  ".into())),
+                ("retained", Some("muse:muse".into())),
+                ("stale", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn grok_tmux_names_keep_raw_target_spelling_and_existing_personas() {
+        let at = At::from_unix_millis(5);
+        let mut table = RouteTable::default();
+        let retained = muse_route_with("s", Some("Kept:muse"));
+        table.upsert("kept", retained.clone(), at.clone());
+        table.attach_grok_tmux_placeholders(
+            &windows(&[
+                ("  MiXeD  ", "grok"),
+                ("mixed", "grok"),
+                ("Kept", "grok"),
+                (" gRoK ", "grok"),
+                ("case", "Grok"),
+                ("space", "grok "),
+                ("near", "grok-copy"),
+                ("Artificial-Humanity-near", "grok"),
+                ("Bad Name", "grok"),
+            ]),
+            &at,
+        );
+        assert_eq!(
+            table.entries.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["kept", "mixed"]
+        );
+        assert_eq!(table.get("kept").unwrap().route, retained);
+        assert_eq!(
+            table.get("mixed").unwrap().route,
+            VendorRoute::Grok {
+                session_id: String::new(),
+                cwd: None,
+                tmux_target: Some("  MiXeD  :grok".into()),
+                tmux_pane: None,
+            }
+        );
+
+        let home = TempDir::new().unwrap();
+        let without_target = VendorRoute::Grok {
+            session_id: "session".into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        table.upsert("felicia", without_target.clone(), at.clone());
+        table.discover_grok_routes(home.path(), false, &at);
+        assert_eq!(table.get("felicia").unwrap().route, without_target);
+
+        table.discover_grok_routes(home.path(), true, &at);
+        assert!(matches!(
+            &table.get("felicia").unwrap().route,
+            VendorRoute::Grok { tmux_target, .. } if tmux_target.as_deref() == Some("Felicia:grok")
+        ));
+        assert!(matches!(
+            &table.get("mixed").unwrap().route,
+            VendorRoute::Grok { tmux_target, .. } if tmux_target.as_deref() == Some("  MiXeD  :grok")
+        ));
     }
 
     #[test]
@@ -11164,6 +11550,139 @@ mod tests {
     }
 
     #[test]
+    fn scan_text_for_persona_keeps_native_flags_and_generic_field_precedence() {
+        let scan = |rows: &[Value]| {
+            let text = rows
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            scan_text_for_persona(&text, 50)
+        };
+        let accepted = serde_json::json!({
+            "agentName": "FromName", "customTitle": "FromTitle", "persona": "FromPersona",
+            "isMeta": "true", "isSidechain": false
+        });
+        let rejected = [
+            serde_json::json!({"persona": "WrongMeta", "isMeta": true}),
+            serde_json::json!({"persona": "WrongSidechain", "isSidechain": true}),
+            serde_json::json!({"persona": "WrongSynthetic", "synthetic_reason": null}),
+            serde_json::json!({"persona": "WrongTool", "type": "generic"}),
+            serde_json::json!({"persona": "WrongNestedTool", "type": "response_item",
+                "payload": {"type": "TOOL_RESULT"}}),
+        ];
+        let rows = [std::slice::from_ref(&accepted), &rejected].concat();
+        assert_eq!(scan(&rows).as_deref(), Some("frompersona"));
+        assert_eq!(
+            scan(&[serde_json::json!({
+                "agentName": "FromName", "customTitle": "FromTitle", "persona": "!!!"
+            })])
+            .as_deref(),
+            Some("fromtitle")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_rollout_files_preserve_physical_order_and_candidates() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        assert!(codex_rollout_files(home).is_empty());
+
+        let root = home.join(".codex").join("sessions");
+        let branch = root.join("inside");
+        let level_four = branch.join("level2/level3/level4");
+        fs::create_dir_all(level_four.join("level5")).unwrap();
+        let deepest = level_four.join("boundary.jsonl");
+        fs::write(&deepest, "{}").unwrap();
+        fs::write(level_four.join("level5/ignored.jsonl"), "{}").unwrap();
+
+        let flat = root.join("arbitrary.jsonl");
+        fs::write(&flat, "{}").unwrap();
+        fs::write(root.join("ignored.JSONL"), "{}").unwrap();
+        let outside = home.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("linked.jsonl"), "{}").unwrap();
+        let linked_dir = root.join("linked-dir.jsonl");
+        symlink(&outside, &linked_dir).unwrap();
+        let linked_file = root.join("linked-file.jsonl");
+        symlink(&flat, &linked_file).unwrap();
+        let dangling = root.join("dangling.jsonl");
+        symlink(home.join("absent"), &dangling).unwrap();
+        let socket = root.join("socket.jsonl");
+        let _socket = UnixListener::bind(&socket).unwrap();
+
+        let mut expected = Vec::new();
+        for entry in fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            if path == branch {
+                expected.push(deepest.clone());
+            } else if path == linked_dir {
+                expected.push(linked_dir.join("linked.jsonl"));
+            } else if [&flat, &linked_file, &dangling, &socket].contains(&&path) {
+                expected.push(path);
+            }
+        }
+
+        assert_eq!(expected.len(), 6);
+        assert_eq!(codex_rollout_files(home), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_codex_routes_skips_invalid_index_and_keeps_tie_order() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        codex_rollout_fixture(home, "rollout-thread", "Freya", 2_000);
+        let index = home.join(".codex").join("session_index.jsonl");
+        let first_row = r#"{"id":"first","agentName":"Fiona","cwd":" ./raw "}"#;
+        let scan = || {
+            let mut table = RouteTable::default();
+            table.discover_codex_routes(home, &At::from_unix_millis(9_000));
+            assert!(matches!(
+                table.get("freya").map(|entry| &entry.route),
+                Some(VendorRoute::Codex { thread_id, .. }) if thread_id == "rollout-thread"
+            ));
+            table
+        };
+
+        assert!(scan().get("fiona").is_none());
+        fs::create_dir(&index).unwrap();
+        assert!(scan().get("fiona").is_none());
+        fs::remove_dir(&index).unwrap();
+        let mut invalid = first_row.as_bytes().to_vec();
+        invalid.extend_from_slice(b"\n\xff\n");
+        fs::write(&index, invalid).unwrap();
+        assert!(scan().get("fiona").is_none());
+        fs::remove_file(&index).unwrap();
+
+        let source = home.join("index-target");
+        fs::write(
+            &source,
+            format!("{first_row}\nnot-json\n{{\"id\":\"second\",\"agentName\":\"Fiona\"}}\n"),
+        )
+        .unwrap();
+        set_mtime(&source, 3_000);
+        symlink(&source, &index).unwrap();
+
+        let table = scan();
+        let first = table.get("fiona").unwrap();
+        assert_eq!(
+            first.route,
+            VendorRoute::Codex {
+                thread_id: "first".into(),
+                cwd: Some(PathBuf::from(" ./raw ")),
+            }
+        );
+        assert_eq!(first.updated_at.unix_millis(), 3_000);
+    }
+
+    #[test]
     fn discover_codex_routes_ignores_thread_name_and_title_in_session_index() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
@@ -11397,6 +11916,90 @@ mod tests {
 
     thread_local! {
         pub(super) static AGY_REJECTION_DIAGNOSTICS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passive_agy_brain_preserves_candidate_order_and_source_reasons() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let brain = home.join(".gemini").join("antigravity-cli").join("brain");
+        let scan_rejected_claim = |conversation_id: &str| {
+            let mut table = RouteTable::default();
+            table.upsert(
+                "fiona",
+                agy_route(conversation_id),
+                At::from_unix_millis(100),
+            );
+            AGY_REJECTION_DIAGNOSTICS.with(|lines| lines.borrow_mut().clear());
+            let candidates = table.revalidate_passive_agy_entries(home);
+            assert!(table.get("fiona").is_none());
+            let errors =
+                AGY_REJECTION_DIAGNOSTICS.with(|lines| std::mem::take(&mut *lines.borrow_mut()));
+            assert_eq!(errors.len(), 1);
+            let fields: serde_json::Value = serde_json::from_str(
+                errors[0]
+                    .strip_prefix("fl-wire: rejected passive Antigravity claim ")
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(fields["conversation_id"], conversation_id);
+            (candidates, fields["reason"].as_str().unwrap().to_owned())
+        };
+
+        let (candidates, reason) = scan_rejected_claim("absent");
+        assert!(candidates.is_empty());
+        assert_eq!(reason, "source missing");
+
+        fs::create_dir_all(brain.parent().unwrap()).unwrap();
+        fs::write(&brain, "").unwrap();
+        let (candidates, reason) = scan_rejected_claim("absent");
+        assert!(candidates.is_empty());
+        assert_eq!(reason, "source directory unreadable");
+
+        fs::remove_file(&brain).unwrap();
+        fs::create_dir_all(brain.join("no-transcript")).unwrap();
+        fs::write(brain.join("file-shadow"), "").unwrap();
+
+        let raw_id = " .raw id ";
+        let raw = agy_registration_fixture(home, raw_id, "Kayla", 10);
+        let outside_home = home.join("outside");
+        agy_registration_fixture(&outside_home, "linked-target", "Kacey", 20);
+        symlink(
+            outside_home.join(".gemini/antigravity-cli/brain/linked-target"),
+            brain.join("linked"),
+        )
+        .unwrap();
+
+        let non_utf8 = brain
+            .join(OsStr::from_bytes(b"non-utf8-\xff"))
+            .join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(non_utf8.parent().unwrap()).unwrap();
+        fs::copy(raw, non_utf8).unwrap();
+
+        let expected: Vec<_> = fs::read_dir(&brain)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name();
+                match name.to_str()? {
+                    id if id == raw_id => Some((10, id.to_owned(), "kayla".to_owned())),
+                    "linked" => Some((20, "linked".to_owned(), "kacey".to_owned())),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(expected.len(), 2);
+
+        let (candidates, reason) = scan_rejected_claim("no-transcript");
+        assert_eq!(reason, "source missing");
+        assert_eq!(candidates, expected);
+        let (candidates, reason) = scan_rejected_claim("file-shadow");
+        assert_eq!(reason, "source unreadable");
+        assert_eq!(candidates, expected);
     }
 
     #[test]
@@ -14921,6 +15524,54 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn muse_session_resolution_keeps_transcript_precedence_and_fallback_order() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let root = muse_sessions_dir(home);
+        let immediate = root.join("target");
+        let newest = root.join("z/target");
+        let older = root.join("a/target");
+        for path in [&immediate, &newest, &older] {
+            fs::create_dir_all(path).unwrap();
+        }
+        assert_eq!(
+            resolve_muse_session_from_fs(home, "  target "),
+            Some(immediate.clone())
+        );
+
+        let regular_transcript = write_muse_transcript(&older, "{}");
+        assert_eq!(
+            resolve_muse_session_from_fs(home, "target"),
+            Some(regular_transcript.clone())
+        );
+        fs::remove_file(regular_transcript).unwrap();
+
+        let outside = tmp.path().join("outside.jsonl");
+        fs::write(&outside, "{}").unwrap();
+        let linked_transcript = immediate.join("session.jsonl");
+        symlink(outside, &linked_transcript).unwrap();
+        assert_eq!(
+            resolve_muse_session_from_fs(home, "target"),
+            Some(linked_transcript.clone())
+        );
+        fs::remove_file(linked_transcript).unwrap();
+        fs::remove_dir(immediate).unwrap();
+        assert_eq!(resolve_muse_session_from_fs(home, "target"), Some(newest));
+
+        let raw_dir = root.join(OsStr::from_bytes(b"raw-\xff"));
+        fs::create_dir(&raw_dir).unwrap();
+        assert_eq!(
+            resolve_muse_session_from_fs(home, "raw-\u{fffd}"),
+            Some(raw_dir)
+        );
+    }
+
     #[test]
     fn resolve_muse_session_from_fs_matches_session_dir_and_transcript_only() {
         let tmp = TempDir::new().unwrap();
@@ -14950,5 +15601,35 @@ mod tests {
         assert_eq!(resolve_muse_session_from_fs(home, claude_sid), None);
         assert_eq!(resolve_muse_session_from_fs(home, ""), None);
         assert_eq!(resolve_muse_session_from_fs(home, "../escape"), None);
+    }
+
+    #[test]
+    fn muse_explicit_transcript_lookup_preserves_candidate_order_and_path_admission() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let root = muse_sessions_dir(home);
+        fs::create_dir_all(&root).unwrap();
+        let row_match = root.join("z-row.jsonl");
+        let stem_match = root.join("target.jsonl");
+        fs::write(&row_match, r#"{"sessionId":"target"}"#).unwrap();
+        fs::write(&stem_match, "{}").unwrap();
+
+        assert_eq!(
+            find_muse_transcript_path(home, Some("  target  "), None),
+            Some(row_match.clone())
+        );
+        assert_eq!(
+            resolve_muse_session_from_fs(home, "  target  "),
+            Some(row_match.clone())
+        );
+
+        for id in [".hidden", "relative/id", r"relative\id"] {
+            fs::write(&row_match, serde_json::json!({"sessionId": id}).to_string()).unwrap();
+            assert_eq!(
+                find_muse_transcript_path(home, Some(id), None),
+                Some(row_match.clone())
+            );
+            assert_eq!(resolve_muse_session_from_fs(home, id), None);
+        }
     }
 }

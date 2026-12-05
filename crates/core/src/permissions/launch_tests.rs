@@ -817,6 +817,28 @@ fn codex_remote_network_receipt_does_not_claim_the_server_applies_it() {
     assert_eq!(local.note, "sandbox network on");
 }
 
+#[test]
+fn codex_scoped_allow_keeps_the_broad_network_grant() {
+    let mut policy = PermissionPolicy::new(Posture::AcceptEdits, SandboxChoice::VendorDefault)
+        .rule(Capability::NetworkWeb, Effect::Allow, None)
+        .rule(
+            Capability::NetworkWeb,
+            Effect::Allow,
+            Some(Pattern::Domain {
+                domain: "example.com".into(),
+            }),
+        );
+    policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+    let permission = LaunchPermission::Policy(policy);
+    for facts in [pty(), pty().with_remote_app_server(true)] {
+        let launch = compile_launch(Vendor::Codex, &facts, &permission).unwrap();
+        assert_eq!(count(launch.args(), "--search"), 1);
+        let config = overrides(launch.args());
+        assert!(config.contains(&"sandbox_workspace_write.network_access=true"));
+        assert!(config.iter().all(|arg| !arg.starts_with("web_search=")));
+    }
+}
+
 /// #697: on a hosted Codex launch in the workspace-write sandbox the shared app-server sets the
 /// extra writable roots, which FerroLoop does not know. The canonical external-write default is
 /// then not enforced: its receipt line is `Unsupported` with the hosted note, and the plan lists
@@ -1125,15 +1147,6 @@ fn launch_permission_helpers() {
     assert_eq!(moved.sandbox, original.sandbox);
 }
 
-#[test]
-fn toml_strings_are_escaped() {
-    let s = "a\"b\\c\nd\u{7f}";
-    let spelled = toml_string(s);
-    assert_eq!(spelled, r#""a\"b\\c\u000Ad\u007F""#);
-    let back: toml::Table = toml::from_str(&format!("v = {spelled}")).unwrap();
-    assert_eq!(back["v"].as_str(), Some(s));
-}
-
 /// A key segment Codex would split, or a value with no `-c` spelling, is refused, typed.
 #[test]
 fn codex_config_without_override_form_is_refused() {
@@ -1298,6 +1311,26 @@ fn codex_override_clash_with_long_form_is_refused() {
 #[test]
 fn codex_override_clash_with_spaced_key_is_refused() {
     assert_override_clash_refused(["-c", " web_search = \"live\""]);
+}
+
+#[test]
+fn codex_checks_all_override_syntax_before_admitting_any_key() {
+    let malformed = codex_plan_with_config("[mcp_servers.files]\nenabled = false\nz = [\n");
+    assert!(matches!(
+        per_session(malformed, &pty()),
+        Err(CompileRefusal::InternalInvariant(message))
+            if message.starts_with("the compiled Codex config is not TOML: ")
+    ));
+
+    let unrepresentable = codex_plan_with_config("[mcp_servers.files]\nenabled = false\nz = 1.5\n");
+    assert!(matches!(
+        per_session(unrepresentable, &pty()),
+        Err(CompileRefusal::NoPerSessionForm {
+            vendor: Vendor::Codex,
+            target: ConfigTarget::CodexConfig,
+            reason,
+        }) if reason == "a float value has no `-c` spelling here"
+    ));
 }
 
 /// A datetime value has no `-c` spelling: the conversion refuses it, typed, also in an array.

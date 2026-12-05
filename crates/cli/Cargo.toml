@@ -14,6 +14,7 @@ ferrohost-antigravity-route-evidence = { path = "../../submodules/FerroHost/adap
 ferrohost-claude-route-evidence = { path = "../../submodules/FerroHost/adapters/claude/route-evidence" }
 ferrohost-codex-route-evidence = { path = "../../submodules/FerroHost/adapters/codex/route-evidence" }
 ferrohost-grok-route-evidence = { path = "../../submodules/FerroHost/adapters/grok/route-evidence" }
+ferrohost-muse-route-evidence = { path = "../../submodules/FerroHost/adapters/muse/route-evidence" }
 fl-core = { path = "../core", features = ["counted-tokens"] }
 fl-store = { path = "../store", features = ["cli"] }
 fl-exec = { path = "../exec" }

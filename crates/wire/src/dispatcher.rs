@@ -16,22 +16,40 @@ use ferrohost_antigravity_route_evidence::agentapi::{
 };
 use ferrohost_antigravity_route_evidence::{
     AGENTAPI_EXE_ENV, CSRF_TOKEN_ENV, LS_ADDRESS_ENV, VENDOR_ID as AGY_VENDOR_ID,
-    compact_transcript_path, full_transcript_path, host_fallback_persona_hint,
-    host_fallback_transcript_path,
+    compact_transcript_path, control as agy_control_evidence, full_transcript_path,
+    host_fallback_persona_hint, host_fallback_transcript_path,
+    validate_conversation_id as validate_agy_conversation_id,
 };
-use ferrohost_antigravity_transcript_evidence::reset_transcript_content;
+use ferrohost_antigravity_terminal::AntigravityTerminalAdapter;
+use ferrohost_antigravity_transcript_evidence::rewind_transcript_files;
+pub(crate) use ferrohost_claude_route_evidence::qualified_host_target as claude_host_target;
 use ferrohost_claude_route_evidence::{
-    self as claude_route, project_transcript_candidates, session_ids_for_reported_tmux_pane,
+    self as claude_route, SessionActivity as ClaudeSessionActivity, project_transcript_candidates,
+    session_ids_for_reported_tmux_pane,
 };
-use ferrohost_claude_terminal::{ClaudeTerminalAdapter, PartialPasteMarker};
-use ferrohost_codex_route_evidence::DirectRouteBinding;
+use ferrohost_claude_terminal::{
+    ClaudeTerminalAdapter, PartialPasteMarker, is_valid_transcript_uuid,
+};
+use ferrohost_codex_route_evidence::{DirectRouteBinding, VENDOR_ID as CODEX_VENDOR_ID};
 use ferrohost_codex_terminal::{
-    CODEX_BINARY_ENV_VAR, delivery as codex_delivery, screen as codex_screen,
+    CODEX_BINARY_ENV_VAR, CodexTerminalAdapter, delivery as codex_delivery,
+    screen::{self as codex_screen, ComposerState as CodexComposerState},
 };
 use ferrohost_contracts::{
-    HeadlessWireDialect, ReadinessEvidence, RouteEnvelope, ScreenActivityEvidence,
-    ScreenBlockerEvidence, TerminalPromptFallback, TerminalPromptHeadlessOutput,
-    TerminalPromptMode, TerminalPromptSubmission, is_horizontal_rule_line, strip_dialog_box_prefix,
+    ComposerGeometry, HeadlessWireDialect, ReadinessEvidence, RouteEnvelope,
+    ScreenActivityEvidence, ScreenBlockerEvidence, TerminalPromptFallback,
+    TerminalPromptHeadlessOutput, TerminalPromptMode, TerminalPromptSubmission,
+    ansi_stream_styles_ghost_text, cursor_at_ruled_prompt_start, is_horizontal_rule_line,
+    normalize_terminal_screen, strip_dialog_box_prefix,
+};
+use ferrohost_grok_route_evidence as grok_route;
+use ferrohost_grok_terminal as grok_terminal;
+use ferrohost_muse_route_evidence::{
+    self as muse_route, TranscriptTargetPersonaHint, VENDOR_ID as MUSE_VENDOR_ID,
+    transcript_target_persona_hint,
+};
+use ferrohost_muse_terminal::{
+    CompactPasteMarker, MuseTerminalAdapter, strip_compact_paste_marker,
 };
 use ferrohost_muse_transcript_evidence::accepted_user_intent_texts as muse_accepted_user_intent_texts;
 use sha2::{Digest, Sha256};
@@ -45,10 +63,7 @@ use fl_core::telemetry::AdapterKind;
 use crate::dispatch_diagnostics::{
     DispatchCallOutcome, DispatchReport, FailureStage, FenceRecoveryOutcome,
 };
-use crate::identity::{
-    RouteEntry, RouteTable, VendorRoute, normalize_persona, resolve_agy_exe,
-    resolve_claude_key_path,
-};
+use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona, resolve_agy_exe};
 
 use crate::vendor_adapter::HostVendorAdapterRegistry;
 
@@ -215,12 +230,10 @@ pub fn dispatch_to_route_for_recipient_with_status(
             )
             .map(|()| DeliveryStatus::Acked)
         }
-        VendorRoute::Codex { thread_id, cwd } => {
+        VendorRoute::Codex { .. } => {
+            let binding = route.codex_binding().expect("matched the Codex variant");
             let formatted = format_push_message(msg);
-            dispatch_codex_wire_message(
-                DirectRouteBinding::new(thread_id, cwd.as_deref()),
-                &formatted,
-            )
+            dispatch_codex_wire_message(binding, &formatted)
         }
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => deliver_legacy_terminal_prompt(
             route,
@@ -261,12 +274,8 @@ fn dispatch_codex_wire_message(
     binding: DirectRouteBinding<'_>,
     formatted: &str,
 ) -> Result<DeliveryStatus, String> {
-    let sock = crate::codex_control::resolve_control_socket(
-        std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-        std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
-        std::env::var_os("CODEX_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )?;
+    let sock = crate::codex_control::resolve_control_socket_for_home(None)
+        .map_err(|err| err.to_string())?;
     if let Some(sock) = sock {
         match crate::codex_control::steer_active_turn(
             &sock,
@@ -405,14 +414,9 @@ pub fn push_operator_prompt_with_intent(
     intent: OperatorPromptIntent,
 ) -> Result<OperatorPromptOutcome, OperatorPromptError> {
     if matches!(route, VendorRoute::Codex { .. }) {
-        if body.trim().eq_ignore_ascii_case("/compact") {
-            let socket = crate::codex_control::resolve_control_socket(
-                std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-                std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
-                std::env::var_os("CODEX_HOME").as_deref(),
-                std::env::var_os("HOME").as_deref(),
-            )
-            .map_err(|e| OperatorPromptError::Push(PushError::Failed(e)))?;
+        if codex_delivery::is_compact_command(body) {
+            let socket = crate::codex_control::resolve_control_socket_for_home(None)
+                .map_err(|err| OperatorPromptError::Push(PushError::Failed(err.to_string())))?;
             push_operator_prompt_to_route(route, sender_name, body)
                 .map_err(OperatorPromptError::Push)?;
             return Ok(if socket.is_some() {
@@ -563,22 +567,33 @@ fn push_claude_socket(
     let peer_token = claude_route::peer_token(&key_json)
         .ok_or_else(|| format!("missing `peerToken` in {}", kpath.display()))?;
 
+    send_claude_socket_prompt(
+        socket_path,
+        peer_token,
+        &msg.sender_name,
+        &format_push_message(msg),
+    )
+}
+
+fn send_claude_socket_prompt(
+    socket_path: &Path,
+    token: &str,
+    sender_name: &str,
+    body: &str,
+) -> Result<(), String> {
     #[cfg(feature = "wire-test-isolation")]
     crate::test_isolation::ensure_socket(socket_path).map_err(|e| e.to_string())?;
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
-        format!(
-            "failed to connect to claude socket {}: {e}",
-            socket_path.display()
-        )
-    })?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-    let payload =
-        claude_route::peer_prompt_payload(peer_token, &msg.sender_name, &format_push_message(msg));
-    stream
-        .write_all(payload.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("failed to write to claude socket: {e}"))
+    claude_route::send_peer_prompt(socket_path, token, sender_name, body).map_err(|error| {
+        match error {
+            claude_route::PeerSocketError::Connect(e) => format!(
+                "failed to connect to claude socket {}: {e}",
+                socket_path.display()
+            ),
+            claude_route::PeerSocketError::Write(e) => {
+                format!("failed to write to claude socket: {e}")
+            }
+        }
+    })
 }
 
 /// The `<pid>.json` session record Claude Code keeps next to the session key files, parsed.
@@ -590,13 +605,6 @@ fn read_claude_session_record(pid: u32, key_path: Option<&Path>) -> Option<serde
             std::env::var_os("HOME").map(|home| claude_route::sessions_root(Path::new(&home)))
         })?;
     claude_route::read_pid_session_record(&dir, pid)
-}
-
-fn claude_record_status(record: Option<&serde_json::Value>) -> Option<&str> {
-    record
-        .and_then(claude_route::session_status)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
 }
 
 fn claude_record_session_id(record: Option<&serde_json::Value>) -> Option<String> {
@@ -614,24 +622,19 @@ fn claude_record_matches_native_session(
     claude_record_session_id(record).map(|id| id == native)
 }
 
-/// `true` when the session record says Claude is waiting for input. An absent or unreadable
-/// record, or any other status, is "not idle": pasting into a busy turn would interleave the
-/// message with whatever is being typed or run.
-fn claude_session_idle(record: Option<&serde_json::Value>) -> bool {
-    claude_record_status(record).is_some_and(|s| s.eq_ignore_ascii_case("idle"))
-}
-
 /// Deliverable statuses (#545): `idle`, and `shell` (main turn idle with only background
 /// shells running). `busy` is not deliverable from the record alone: it covers both a busy
 /// main turn and a main turn waiting only on a background agent, and the record carries no
 /// field that separates them. Any absent or other status is not deliverable.
 fn claude_session_deliverable(record: Option<&serde_json::Value>) -> bool {
-    claude_session_idle(record)
-        || claude_record_status(record).is_some_and(|s| s.eq_ignore_ascii_case("shell"))
+    matches!(
+        record.and_then(claude_route::session_activity),
+        Some(ClaudeSessionActivity::Idle | ClaudeSessionActivity::Shell)
+    )
 }
 
 fn claude_session_busy(record: Option<&serde_json::Value>) -> bool {
-    claude_record_status(record).is_some_and(|s| s.eq_ignore_ascii_case("busy"))
+    record.and_then(claude_route::session_activity) == Some(ClaudeSessionActivity::Busy)
 }
 
 /// Where a Claude background-wait proof captures its screen from: a `%<n>` tmux
@@ -677,11 +680,7 @@ fn claude_target_proves_background_wait(target: &str, record: Option<&serde_json
             }
             resolve_live_host_session_with_mode(&host)
                 .filter(|(_, stream, _)| {
-                    stream
-                        .session
-                        .as_str()
-                        .rsplit_once('.')
-                        .is_some_and(|(_, vendor)| vendor.eq_ignore_ascii_case("claude"))
+                    claude_route::has_hosted_session_suffix(stream.session.as_str())
                 })
                 .and_then(|(mut client, stream, _)| {
                     capture_host_rendered_screen(&mut client, &stream)
@@ -713,7 +712,8 @@ fn screen_proves_claude_background_wait(screen: &str) -> bool {
 }
 
 fn line_contains_paste_placeholder(line: &str) -> bool {
-    line.contains("[Pasted Content") || ClaudeTerminalAdapter::contains_paste_marker(line)
+    MuseTerminalAdapter::contains_paste_marker(line)
+        || ClaudeTerminalAdapter::contains_paste_marker(line)
 }
 
 /// Line count a Claude `[Pasted text #N +M lines]` placeholder reports for a payload:
@@ -1170,23 +1170,19 @@ pub fn steer_codex_active_turn(
             message: "active-turn steering requires a Codex route".into(),
         });
     };
-    let sock = crate::codex_control::resolve_control_socket(
-        std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-        std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
-        std::env::var_os("CODEX_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
-    .map_err(|message| CodexSteerError::Refused {
-        stage: CodexSteerStage::Connect,
-        reason: CodexSteerRefusalReason::Transport,
-        message,
-    })?
-    .ok_or_else(|| CodexSteerError::Refused {
-        stage: CodexSteerStage::Connect,
-        reason: CodexSteerRefusalReason::Unsupported,
-        message: "active-turn steering requires a Codex control socket; queue fallback is disabled"
-            .into(),
-    })?;
+    let sock = crate::codex_control::resolve_control_socket_for_home(None)
+        .map_err(|err| CodexSteerError::Refused {
+            stage: CodexSteerStage::Connect,
+            reason: CodexSteerRefusalReason::Transport,
+            message: err.to_string(),
+        })?
+        .ok_or_else(|| CodexSteerError::Refused {
+            stage: CodexSteerStage::Connect,
+            reason: CodexSteerRefusalReason::Unsupported,
+            message:
+                "active-turn steering requires a Codex control socket; queue fallback is disabled"
+                    .into(),
+        })?;
     crate::codex_control::steer_active_turn(
         &sock,
         binding.raw_thread_id(),
@@ -1197,23 +1193,16 @@ pub fn steer_codex_active_turn(
 
 fn deliver_to_codex_route(binding: DirectRouteBinding<'_>, text: &str) -> Result<(), String> {
     let thread_id = binding.raw_thread_id();
-    if ["/new", "/clear"]
-        .iter()
-        .any(|slash| text.trim().eq_ignore_ascii_case(slash))
-    {
+    if codex_delivery::is_session_reset_command(text) {
         return Err(SessionResetRefusal::for_vendor("codex").to_string());
     }
 
     // `codex queue --message` bypasses the TUI slash-command parser and would send the literal
     // text as a chat turn, so `/compact` goes through the app-server RPC instead. A failure is
     // returned as is: falling back to `codex queue` would be the bug.
-    if text.trim().eq_ignore_ascii_case("/compact")
-        && let Some(sock) = crate::codex_control::resolve_control_socket(
-            std::env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
-            std::env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
-            std::env::var_os("CODEX_HOME").as_deref(),
-            std::env::var_os("HOME").as_deref(),
-        )?
+    if codex_delivery::is_compact_command(text)
+        && let Some(sock) = crate::codex_control::resolve_control_socket_for_home(None)
+            .map_err(|err| err.to_string())?
     {
         return crate::codex_control::compact_thread(
             &sock,
@@ -1654,99 +1643,35 @@ fn reset_agy_cascade_in_place(
     ls_address: &Option<String>,
     csrf_token: &Option<String>,
 ) -> Result<bool, String> {
-    let listening = agy_listening_address(ls_address);
-    let csrf = agy_csrf_token(csrf_token);
-    if let (Some(addr), Some(csrf)) = (&listening, csrf.as_deref()) {
-        if csrf.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
-            return Err("antigravity reset csrf token is not a single header value".into());
-        }
-        let port = crate::identity::agy_ls_port(addr)
-            .ok_or_else(|| format!("antigravity reset could not parse a port from {addr}"))?;
-        validate_agy_conversation_id(conversation_id)?;
-        agy_control::revert_to_start(
-            port,
-            csrf,
-            conversation_id,
-            parse_default_plan_model,
-            check_agy_rpc_target,
-        )?;
-        truncate_agy_transcripts(conversation_id)?;
-        return Ok(true);
-    }
-    if std::env::var_os("FL_WIRE_AGY_BIN").is_some() {
+    let env_address = std::env::var(LS_ADDRESS_ENV).ok();
+    let listening = agy_control_evidence::listening_address(
+        ls_address.as_deref(),
+        env_address.as_deref(),
+        crate::identity::agy_ls_address_listening,
+    );
+    let csrf = agy_control_evidence::csrf_token(csrf_token.as_deref(), || {
+        std::env::var(CSRF_TOKEN_ENV).ok()
+    });
+    if (listening.is_none() || csrf.is_none()) && std::env::var_os("FL_WIRE_AGY_BIN").is_some() {
         return Ok(false);
     }
-    if listening.is_none() {
-        return Err(agy_address_error(ls_address));
-    }
-    Err("antigravity reset needs a csrf token (route csrf_token or ANTIGRAVITY_CSRF_TOKEN)".into())
+    let address = listening.ok_or_else(|| agy_reset_address_error(ls_address.as_deref()))?;
+    let (port, csrf) = agy_control_evidence::checked_endpoint(address, csrf.as_deref(), "reset")?;
+    validate_agy_conversation_id(conversation_id)?;
+    agy_control::revert_to_start(
+        port,
+        csrf,
+        conversation_id,
+        parse_default_plan_model,
+        check_agy_rpc_target,
+    )?;
+    truncate_agy_transcripts(conversation_id)?;
+    Ok(true)
 }
 
-fn agy_listening_address(route_address: &Option<String>) -> Option<String> {
-    agy_address_candidates(route_address)
-        .into_iter()
-        .find(|addr| crate::identity::agy_ls_address_listening(addr))
-}
-
-fn agy_nonempty_address(route_address: &Option<String>) -> Option<String> {
-    agy_address_candidates(route_address).into_iter().next()
-}
-
-fn agy_address_candidates(route_address: &Option<String>) -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Some(addr) = route_address
-        .as_deref()
-        .map(str::trim)
-        .filter(|addr| !addr.is_empty())
-    {
-        candidates.push(addr.to_string());
-    }
-    if let Ok(addr) = std::env::var("ANTIGRAVITY_LS_ADDRESS") {
-        let addr = addr.trim();
-        if !addr.is_empty() && !candidates.iter().any(|seen| seen == addr) {
-            candidates.push(addr.to_string());
-        }
-    }
-    candidates
-}
-
-fn agy_address_error(route_address: &Option<String>) -> String {
-    match agy_nonempty_address(route_address) {
-        Some(addr) if crate::identity::agy_ls_port(&addr).is_none() => {
-            format!("antigravity reset could not parse a port from {addr}")
-        }
-        Some(addr) => format!(
-            "antigravity reset needs a listening language-server address; {addr} is not accepting connections on 127.0.0.1"
-        ),
-        None => "antigravity reset needs a listening language-server address (route ls_address or ANTIGRAVITY_LS_ADDRESS)".into(),
-    }
-}
-
-fn agy_csrf_token(route_csrf: &Option<String>) -> Option<String> {
-    route_csrf
-        .as_deref()
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var("ANTIGRAVITY_CSRF_TOKEN")
-                .ok()
-                .map(|token| token.trim().to_string())
-                .filter(|token| !token.is_empty())
-        })
-}
-
-fn validate_agy_conversation_id(conversation_id: &str) -> Result<(), String> {
-    if conversation_id.is_empty()
-        || conversation_id.contains(['/', '\\', '\0'])
-        || conversation_id.contains("..")
-        || conversation_id.trim() == "."
-    {
-        return Err(format!(
-            "antigravity conversation id `{conversation_id}` is not a single directory name"
-        ));
-    }
-    Ok(())
+fn agy_reset_address_error(route_address: Option<&str>) -> String {
+    let env_address = std::env::var(LS_ADDRESS_ENV).ok();
+    agy_control_evidence::reset_address_error(route_address, env_address.as_deref())
 }
 
 /// POST a JSON body to the Antigravity language server on `127.0.0.1:port` and return
@@ -1812,19 +1737,7 @@ fn truncate_agy_transcripts(conversation_id: &str) -> Result<(), String> {
     };
     let compact = compact_transcript_path(Path::new(&home), conversation_id);
     let full = full_transcript_path(&compact);
-    for path in [compact, full] {
-        if path.is_file() {
-            truncate_agy_transcript_file(&path)?;
-        }
-    }
-    Ok(())
-}
-
-fn truncate_agy_transcript_file(path: &Path) -> Result<(), String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    fs::write(path, reset_transcript_content(&raw))
-        .map_err(|err| format!("failed to truncate {}: {err}", path.display()))
+    rewind_transcript_files(&compact, &full)
 }
 
 /// Reset a supported live vendor session, then deliver the hydration prompt for Reforge.
@@ -2013,23 +1926,23 @@ pub fn plan_interrupt(
     route: &VendorRoute,
     tmux_fallback: Option<&str>,
 ) -> Result<InterruptPlan, String> {
-    let own: [&Option<String>; 2] = match route {
+    let own = match route {
         VendorRoute::Grok {
+            tmux_target,
+            tmux_pane,
+            ..
+        } => grok_route::ordered_terminal_targets(tmux_target.as_deref(), tmux_pane.as_deref()),
+        VendorRoute::HostCli {
             tmux_pane,
             tmux_target,
             ..
-        }
-        | VendorRoute::HostCli {
-            tmux_pane,
-            tmux_target,
-            ..
-        } => [tmux_pane, tmux_target],
+        } => [tmux_pane.as_deref(), tmux_target.as_deref()],
         VendorRoute::Muse {
             tmux_target,
             tmux_pane,
             ..
-        } => [tmux_target, tmux_pane],
-        VendorRoute::Claude { .. } | VendorRoute::Codex { .. } => [&None, &None],
+        } => muse_route::ordered_terminal_targets(tmux_target.as_deref(), tmux_pane.as_deref()),
+        VendorRoute::Claude { .. } | VendorRoute::Codex { .. } => [None, None],
         VendorRoute::Agy {
             conversation_id,
             ls_address,
@@ -2048,11 +1961,7 @@ pub fn plan_interrupt(
         }
     };
     let mut targets: Vec<String> = Vec::new();
-    for raw in own
-        .into_iter()
-        .map(|slot| slot.as_deref())
-        .chain(std::iter::once(tmux_fallback))
-    {
+    for raw in own.into_iter().chain(std::iter::once(tmux_fallback)) {
         let Some(target) = raw.map(str::trim).filter(|t| !t.is_empty()) else {
             continue;
         };
@@ -2124,7 +2033,12 @@ pub fn run_interrupt(plan: &InterruptPlan) -> Result<(), String> {
             ls_address,
             csrf_token,
         } => {
-            let Some(addr) = agy_listening_address(ls_address) else {
+            let env_address = std::env::var(LS_ADDRESS_ENV).ok();
+            let Some(address) = agy_control_evidence::listening_address(
+                ls_address.as_deref(),
+                env_address.as_deref(),
+                crate::identity::agy_ls_address_listening,
+            ) else {
                 if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
                     && let Some((mut client, stream)) = resolve_live_host_session(conversation_id)
                 {
@@ -2136,19 +2050,16 @@ pub fn run_interrupt(plan: &InterruptPlan) -> Result<(), String> {
                         .map_err(|e| format!("fl-host signal_session Interrupt failed: {e}"))?;
                     return Ok(());
                 }
-                return Err(agy_address_error(ls_address).replace("reset", "interrupt"));
+                return Err(
+                    agy_reset_address_error(ls_address.as_deref()).replace("reset", "interrupt")
+                );
             };
-            let csrf = agy_csrf_token(csrf_token).ok_or_else(|| {
-                "antigravity interrupt needs a csrf token (route csrf_token or ANTIGRAVITY_CSRF_TOKEN)"
-                    .to_string()
-            })?;
-            if csrf.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
-                return Err("antigravity interrupt csrf token is not a single header value".into());
-            }
-            let port = crate::identity::agy_ls_port(&addr).ok_or_else(|| {
-                format!("antigravity interrupt could not parse a port from {addr}")
-            })?;
-            agy_control::cancel_invocation(port, &csrf, conversation_id, check_agy_rpc_target)
+            let csrf = agy_control_evidence::csrf_token(csrf_token.as_deref(), || {
+                std::env::var(CSRF_TOKEN_ENV).ok()
+            });
+            let (port, csrf) =
+                agy_control_evidence::checked_endpoint(address, csrf.as_deref(), "interrupt")?;
+            agy_control::cancel_invocation(port, csrf, conversation_id, check_agy_rpc_target)
         }
     }
 }
@@ -2787,26 +2698,12 @@ fn strip_compact_placeholder_prefix(rem: &str) -> Option<CompactPlaceholderPrefi
     if let Some((lines, rest)) = ClaudeTerminalAdapter::strip_compact_paste_marker(rem) {
         return Some(CompactPlaceholderPrefix::ClaudeLines { lines, rest });
     }
-    let after_open = rem.strip_prefix("[PastedContent")?;
-    if let Some(rest) = after_open.strip_prefix(']') {
-        return Some(CompactPlaceholderPrefix::Bare { rest });
+    match strip_compact_paste_marker(rem)? {
+        CompactPasteMarker::Bare { rest } => Some(CompactPlaceholderPrefix::Bare { rest }),
+        CompactPasteMarker::Counted { chars, rest } => {
+            Some(CompactPlaceholderPrefix::Chars { len: chars, rest })
+        }
     }
-    let digit_bytes = after_open
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if digit_bytes == 0 {
-        return None;
-    }
-    let n = after_open[..digit_bytes].parse::<usize>().ok()?;
-    if n == 0 {
-        return None;
-    }
-    let after_digits = &after_open[digit_bytes..];
-    let rest = after_digits
-        .strip_prefix("chars]")
-        .or_else(|| after_digits.strip_prefix("char]"))?;
-    Some(CompactPlaceholderPrefix::Chars { len: n, rest })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3146,29 +3043,36 @@ enum ComposerStyle {
 }
 
 impl ComposerStyle {
-    fn for_vendor(vendor: &str) -> Self {
-        match crate::identity::canonical_vendor_id(vendor) {
-            "claude" | "muse" | "antigravity" => Self::Ruled,
-            "codex" => Self::CodexPrompt,
-            _ => Self::Ruleless,
-        }
+    /// Stock terminal geometry is independent of the registered readiness observers.
+    fn declared_for_vendor(vendor: &str) -> Option<Self> {
+        let geometry = match crate::identity::canonical_vendor_id(vendor) {
+            claude_route::VENDOR_ID => ClaudeTerminalAdapter::COMPOSER_GEOMETRY,
+            MUSE_VENDOR_ID => MuseTerminalAdapter::COMPOSER_GEOMETRY,
+            AGY_VENDOR_ID => AntigravityTerminalAdapter::COMPOSER_GEOMETRY,
+            CODEX_VENDOR_ID => CodexTerminalAdapter::COMPOSER_GEOMETRY,
+            _ => return None,
+        };
+        Some(match geometry {
+            ComposerGeometry::RuleDelimited => Self::Ruled,
+            ComposerGeometry::PromptBeforeFooter => Self::CodexPrompt,
+        })
     }
+
+    fn for_vendor(vendor: &str) -> Self {
+        Self::declared_for_vendor(vendor).unwrap_or(Self::Ruleless)
+    }
+
     fn for_route(route: &VendorRoute) -> Self {
         Self::for_vendor(route.canonical_vendor())
     }
+
     /// Derive from an `fl-host` session id (`Ada.claude`, `muse.ada`, `Fiona.codex`,
     /// `Feira.antigravity`); unknown ids keep the old (ruleless) behaviour.
     fn for_host_session(session_id: &str) -> Self {
-        for token in session_id.split(['.', ':']) {
-            let v = crate::identity::canonical_vendor_id(token);
-            if matches!(v, "claude" | "muse" | "antigravity") {
-                return Self::Ruled;
-            }
-            if v == "codex" {
-                return Self::CodexPrompt;
-            }
-        }
-        Self::Ruleless
+        session_id
+            .split(['.', ':'])
+            .find_map(Self::declared_for_vendor)
+            .unwrap_or(Self::Ruleless)
     }
 }
 
@@ -3640,25 +3544,13 @@ impl RenderedCursorScreen {
         if !line_starts_with_prompt(line) {
             return None;
         }
-        let leading_ws = line.chars().take_while(|c| c.is_whitespace()).count();
-        if usize::from(cs.col) > leading_ws + 2 {
-            return None;
-        }
-        if cs
-            .dims
-            .is_some_and(|(_, cols)| cols > 0 && line.chars().count() >= usize::from(cols))
-        {
-            return None;
-        }
-        let prompt_idx = top_rule + 1 + rel_idx;
-        let lines_below = lines.len().saturating_sub(1 + prompt_idx);
-        let exact_row = usize::from(cs.row) == prompt_idx;
-        let soft_wrapped_scrollback_row = composer_lines.len() == rel_idx + 1
-            && cs.dims.is_some_and(|(rows, _)| {
-                usize::from(cs.row) >= prompt_idx
-                    && usize::from(cs.row).saturating_add(lines_below) < usize::from(rows)
-            });
-        if !exact_row && !soft_wrapped_scrollback_row {
+        if !cursor_at_ruled_prompt_start(
+            &lines,
+            top_rule + 1 + rel_idx,
+            composer_lines.len() == rel_idx + 1,
+            (cs.row, cs.col),
+            cs.dims,
+        ) {
             return None;
         }
         let ghost_text = strip_composer_prompt_prefix(line).trim();
@@ -5434,23 +5326,13 @@ fn unlisted_muse_prompt_start_candidate(
         return None;
     }
     let cs = cursor?;
-    let leading_ws = line.chars().take_while(|c| c.is_whitespace()).count();
-    if usize::from(cs.col) > leading_ws + 2
-        || !cs
-            .dims
-            .is_none_or(|(_, cols)| cols == 0 || line.chars().count() < usize::from(cols))
-    {
-        return None;
-    }
-    let prompt_idx = top_rule + 1 + rel_idx;
-    let lines_below = lines.len().saturating_sub(1 + prompt_idx);
-    let exact_row = usize::from(cs.row) == prompt_idx;
-    let soft_wrapped = composer_lines.len() == rel_idx + 1
-        && cs.dims.is_some_and(|(rows, _)| {
-            usize::from(cs.row) >= prompt_idx
-                && usize::from(cs.row).saturating_add(lines_below) < usize::from(rows)
-        });
-    if !exact_row && !soft_wrapped {
+    if !cursor_at_ruled_prompt_start(
+        &lines,
+        top_rule + 1 + rel_idx,
+        composer_lines.len() == rel_idx + 1,
+        (cs.row, cs.col),
+        cs.dims,
+    ) {
         return None;
     }
     let ghost_text = strip_composer_prompt_prefix(line).trim();
@@ -5513,151 +5395,6 @@ fn log_codex_unlocatable(screen: &str) {
     eprintln!("fl-wire: warning: {line}");
 }
 
-/// `true` when `raw_ansi` applies ANSI dim/faint/gray SGR styling (`\x1b[2m`, `\x1b[90m`,
-/// `\x1b[38;5;240..255m`, or muted `\x1b[38;2;...m`) to `ghost_text` at its last occurrence.
-fn ansi_stream_styles_ghost_text(raw_ansi: &str, ghost_text: &str) -> bool {
-    let prefix: Vec<char> = ghost_text.trim().chars().take(24).collect();
-    if prefix.is_empty() || !raw_ansi.contains('\x1b') {
-        return false;
-    }
-    let mut plain: Vec<char> = Vec::with_capacity(raw_ansi.len());
-    let mut styled: Vec<bool> = Vec::with_capacity(raw_ansi.len());
-    let mut dim = false;
-    let mut gray_fg = false;
-    let mut chars = raw_ansi.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            if ch == '\r' {
-                if chars.peek() != Some(&'\n') {
-                    plain.push('\n');
-                    styled.push(false);
-                }
-            } else {
-                plain.push(ch);
-                styled.push(dim || gray_fg);
-            }
-            continue;
-        }
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                let mut params = String::new();
-                while let Some(&c) = chars.peek() {
-                    if ('\x30'..='\x3f').contains(&c) {
-                        params.push(c);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let mut inter = String::new();
-                while let Some(&c) = chars.peek() {
-                    if ('\x20'..='\x2f').contains(&c) {
-                        inter.push(c);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let final_ch = chars.next();
-                if inter.is_empty() {
-                    match final_ch {
-                        Some('m') => {
-                            if params.is_empty() {
-                                dim = false;
-                                gray_fg = false;
-                            } else {
-                                let nums: Vec<u16> = params
-                                    .split(';')
-                                    .map(|p| p.parse::<u16>().unwrap_or(0))
-                                    .collect();
-                                let mut i = 0;
-                                while i < nums.len() {
-                                    match nums[i] {
-                                        0 => {
-                                            dim = false;
-                                            gray_fg = false;
-                                        }
-                                        1 | 22 => dim = false,
-                                        2 => dim = true,
-                                        39 => gray_fg = false,
-                                        90 => gray_fg = true,
-                                        30..=37 | 91..=97 => gray_fg = false,
-                                        38 => match nums.get(i + 1).copied() {
-                                            Some(5) => {
-                                                if let Some(&idx) = nums.get(i + 2) {
-                                                    gray_fg = (240..=255).contains(&idx)
-                                                        || (24..=25).contains(&idx);
-                                                    i += 2;
-                                                } else {
-                                                    gray_fg = true;
-                                                    i += 1;
-                                                }
-                                            }
-                                            Some(2) => {
-                                                if let (Some(&r), Some(&g), Some(&b)) = (
-                                                    nums.get(i + 2),
-                                                    nums.get(i + 3),
-                                                    nums.get(i + 4),
-                                                ) {
-                                                    gray_fg = r <= 200 && g <= 200 && b <= 200;
-                                                    i += 4;
-                                                } else {
-                                                    gray_fg = true;
-                                                    i = nums.len();
-                                                }
-                                            }
-                                            _ => {}
-                                        },
-                                        _ => {}
-                                    }
-                                    i += 1;
-                                }
-                            }
-                        }
-                        Some('C') => {
-                            let n = params.parse::<usize>().unwrap_or(1).clamp(1, 16);
-                            for _ in 0..n {
-                                plain.push(' ');
-                                styled.push(false);
-                            }
-                        }
-                        Some('E') => {
-                            plain.push('\n');
-                            styled.push(false);
-                        }
-                        Some('H' | 'f') => {
-                            plain.push('\n');
-                            styled.push(false);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                while let Some(c) = chars.next() {
-                    if c == '\x07' {
-                        break;
-                    }
-                    if c == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            Some(c) if ('@'..='_').contains(&c) => {
-                chars.next();
-            }
-            _ => {}
-        }
-    }
-    plain
-        .windows(prefix.len())
-        .rposition(|win| win == prefix.as_slice())
-        .is_some_and(|idx| styled[idx])
-}
-
 /// `true` when the rendered composer region currently holds unsubmitted user input or a
 /// `[Pasted Content` placeholder, ignoring ghost prompt suggestions ONLY when the cursor sits
 /// immediately after the prompt prefix AND the text is ghost-styled (`\x1b[2m` / gray SGR) or a
@@ -5673,24 +5410,10 @@ fn composer_region_located(screen: &str) -> bool {
     composer_region_lines(&lines).is_some()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CodexComposerState {
-    Empty,
-    Occupied,
-    Unlocatable,
-}
-
 fn codex_composer_state(screen: &str) -> CodexComposerState {
     let cleaned = normalize_terminal_screen(screen);
     let lines: Vec<&str> = cleaned.lines().collect();
-    let Some(composer) = codex_screen::composer_range(&lines) else {
-        return CodexComposerState::Unlocatable;
-    };
-    if codex_screen::composer_is_empty(&lines[composer]) {
-        CodexComposerState::Empty
-    } else {
-        CodexComposerState::Occupied
-    }
+    codex_screen::composer_state(&lines)
 }
 
 fn composer_located_for_style(screen: &str, style: ComposerStyle) -> bool {
@@ -5743,29 +5466,21 @@ fn composer_has_unsubmitted_content_for_route(
     }
     if let [(rel_idx, line)] = non_empty.as_slice()
         && line_starts_with_prompt(line)
+        && let Some(cs) = cursor
+        && cursor_at_ruled_prompt_start(
+            &lines,
+            top_rule + 1 + rel_idx,
+            composer_lines.len() == rel_idx + 1,
+            (cs.row, cs.col),
+            cs.dims,
+        )
     {
-        let leading_ws = line.chars().take_while(|c| c.is_whitespace()).count();
-        if let Some(cs) = cursor
-            && usize::from(cs.col) <= leading_ws + 2
-            && cs
-                .dims
-                .is_none_or(|(_, cols)| cols == 0 || line.chars().count() < usize::from(cols))
+        let ghost_text = strip_composer_prompt_prefix(line).trim();
+        if cs.ghost_styled
+            || is_known_static_ghost_placeholder_for_route(ghost_text, is_muse_route)
+            || ansi_stream_styles_ghost_text(screen, ghost_text)
         {
-            let prompt_idx = top_rule + 1 + rel_idx;
-            let lines_below = lines.len().saturating_sub(1 + prompt_idx);
-            let exact_row = usize::from(cs.row) == prompt_idx;
-            let soft_wrapped_scrollback_row = composer_lines.len() == rel_idx + 1
-                && cs.dims.is_some_and(|(rows, _)| {
-                    usize::from(cs.row) >= prompt_idx
-                        && usize::from(cs.row).saturating_add(lines_below) < usize::from(rows)
-                });
-            let ghost_text = strip_composer_prompt_prefix(line).trim();
-            let proven_ghost = cs.ghost_styled
-                || is_known_static_ghost_placeholder_for_route(ghost_text, is_muse_route)
-                || ansi_stream_styles_ghost_text(screen, ghost_text);
-            if (exact_row || soft_wrapped_scrollback_row) && proven_ghost {
-                return false;
-            }
+            return false;
         }
     }
     true
@@ -5838,86 +5553,6 @@ fn composer_visibly_submitted_with_cursor_and_raw(
         .all(|probe| scrollback.contains(probe.as_str()))
 }
 
-/// Normalize ANSI escape sequences in `screen` so both `CaptureRendered` and raw `CaptureOutput`
-/// streams produce comparable line structure.
-fn normalize_terminal_screen(screen: &str) -> String {
-    let mut out = String::with_capacity(screen.len());
-    let mut chars = screen.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            if ch == '\r' {
-                if chars.peek() != Some(&'\n') {
-                    out.push('\n');
-                }
-            } else {
-                out.push(ch);
-            }
-            continue;
-        }
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                let mut params = String::new();
-                while let Some(&c) = chars.peek() {
-                    if ('\x30'..='\x3f').contains(&c) {
-                        params.push(c);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let mut inter = String::new();
-                while let Some(&c) = chars.peek() {
-                    if ('\x20'..='\x2f').contains(&c) {
-                        inter.push(c);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let final_ch = chars.next();
-                if inter.is_empty() {
-                    match final_ch {
-                        Some('E') => out.push('\n'),
-                        Some('H' | 'f') => {
-                            let moves_to_col_one = match params.split_once(';') {
-                                Some((row, "" | "1")) => {
-                                    !row.is_empty() && row.bytes().all(|b| b.is_ascii_digit())
-                                }
-                                None => {
-                                    !params.is_empty() && params.bytes().all(|b| b.is_ascii_digit())
-                                }
-                                _ => false,
-                            };
-                            if moves_to_col_one {
-                                out.push('\n');
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                while let Some(c) = chars.next() {
-                    if c == '\x07' {
-                        break;
-                    }
-                    if c == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            Some(c) if ('@'..='_').contains(&c) => {
-                chars.next();
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
 fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -5974,7 +5609,7 @@ fn composer_region_lines<'a>(lines: &'a [&'a str]) -> Option<(&'a [&'a str], usi
             (l.starts_with("  ") && !line_starts_with_prompt(l))
                 || l.starts_with("[fl-wire ")
                 || l.starts_with("[Operator Prompt via FerroDeck")
-                || l.starts_with("[Pasted Content")
+                || MuseTerminalAdapter::starts_with_paste_marker(l)
                 || ClaudeTerminalAdapter::starts_with_paste_marker(l)
         })
         && !lines_have_dialog_or_menu_markers(after);
@@ -6091,15 +5726,6 @@ fn read_file_tail_string(path: &Path, min_start: u64) -> Option<String> {
         .read_to_end(&mut buf)
         .ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
-}
-
-fn is_valid_uuid_str(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 36
-        && b.iter().enumerate().all(|(idx, &ch)| match idx {
-            8 | 13 | 18 | 23 => ch == b'-',
-            _ => ch.is_ascii_hexdigit(),
-        })
 }
 
 fn header_line_carries_wire_id(line: &str, wire_id: &str) -> bool {
@@ -6257,23 +5883,13 @@ fn resolve_claude_transcript_for_target(
 
     let mut candidate_sid = explicit_session_id
         .map(str::trim)
-        .filter(|s| is_valid_uuid_str(s))
+        .filter(|s| is_valid_transcript_uuid(s))
         .map(str::to_string)
-        .or_else(|| is_valid_uuid_str(cleaned_trimmed).then(|| cleaned_trimmed.to_string()));
+        .or_else(|| is_valid_transcript_uuid(cleaned_trimmed).then(|| cleaned_trimmed.to_string()));
 
     if candidate_sid.is_none() {
-        let explicit_claude_persona =
-            if let Some((first, second)) = cleaned_trimmed.split_once(['.', ':']) {
-                if first.eq_ignore_ascii_case("claude") {
-                    normalize_persona(second)
-                } else if second.eq_ignore_ascii_case("claude") {
-                    normalize_persona(first)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+        let explicit_claude_persona = claude_route::transcript_target_persona_hint(cleaned_trimmed)
+            .and_then(normalize_persona);
         #[cfg(not(test))]
         let route_path = Some(crate::identity::resolve_routes_path(
             None,
@@ -6288,7 +5904,7 @@ fn resolve_claude_transcript_for_target(
             let table = RouteTable::load(Some(&path));
             if let Some(entry) = table.get(p)
                 && let VendorRoute::Claude { session_id, .. } = &entry.route
-                && is_valid_uuid_str(session_id.trim())
+                && is_valid_transcript_uuid(session_id.trim())
             {
                 candidate_sid = Some(session_id.trim().to_string());
             }
@@ -6297,7 +5913,7 @@ fn resolve_claude_transcript_for_target(
 
     if candidate_sid.is_none() && cleaned_trimmed.starts_with('%') {
         candidate_sid = session_ids_for_reported_tmux_pane(&home, cleaned_trimmed)
-            .find(|sid| is_valid_uuid_str(sid));
+            .find(|sid| is_valid_transcript_uuid(sid));
     }
 
     let sid = candidate_sid?;
@@ -6314,17 +5930,11 @@ fn resolve_muse_transcript_for_target(
     }
     let cleaned = target.replace('=', "");
     let cleaned_trimmed = cleaned.trim();
-    let explicit_muse_persona =
-        if let Some((first, second)) = cleaned_trimmed.split_once(['.', ':']) {
-            if first.eq_ignore_ascii_case("muse") {
-                normalize_persona(second)
-            } else if second.eq_ignore_ascii_case("muse") {
-                normalize_persona(first)
-            } else {
-                None
-            }
-        } else {
-            None
+    let (explicit_muse_persona, bare_persona_hint) =
+        match transcript_target_persona_hint(cleaned_trimmed) {
+            Some(TranscriptTargetPersonaHint::Qualified(hint)) => (normalize_persona(hint), None),
+            Some(TranscriptTargetPersonaHint::Bare(hint)) if is_muse_route => (None, Some(hint)),
+            _ => (None, None),
         };
     let session_id_arg = explicit_session_id
         .map(str::trim)
@@ -6335,10 +5945,9 @@ fn resolve_muse_transcript_for_target(
     }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let persona = explicit_muse_persona.or_else(|| {
-        (is_muse_route && !cleaned_trimmed.contains(['.', ':']))
-            .then(|| normalize_persona(cleaned_trimmed))
-            .flatten()
-            .filter(|p| p != "muse")
+        bare_persona_hint
+            .and_then(normalize_persona)
+            .filter(|p| p != MUSE_VENDOR_ID)
     });
     let mut session_id = session_id_arg;
     if session_id.is_none() {
@@ -6503,25 +6112,8 @@ fn read_claude_key(
     socket_path: &Path,
     key_path: Option<&Path>,
 ) -> Result<(PathBuf, serde_json::Value), String> {
-    let resolved_key = key_path
-        .filter(|p| p.is_file())
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            std::env::var_os("HOME").map(PathBuf::from).and_then(|h| {
-                resolve_claude_key_path(&claude_route::sessions_root(&h), pid, socket_path)
-            })
-        });
-    let Some(kpath) = resolved_key else {
-        return Err(format!(
-            "missing claude session key file for pid {pid} ({})",
-            socket_path.display()
-        ));
-    };
-    let key_raw = fs::read_to_string(&kpath)
-        .map_err(|e| format!("failed to read {}: {e}", kpath.display()))?;
-    let key_json: serde_json::Value = serde_json::from_str(&key_raw)
-        .map_err(|e| format!("invalid JSON in {}: {e}", kpath.display()))?;
-    Ok((kpath, key_json))
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    claude_route::read_claude_key(pid, socket_path, key_path, home.as_deref())
 }
 
 /// The pane from [`claude_live_pane`], or `None` for any other vendor, a stopped process, or a
@@ -6701,24 +6293,52 @@ impl RecoveryTarget {
         let delivery = deliver_via_tmux_paste_with_resolved_host(
             target.as_str(),
             &sanitize_for_paste(&format_push_message(message)),
-            TmuxPasteOptions {
-                bracketed: !matches!(vendor, "muse" | "grok"),
-                verify_submission: true,
-                session_id: route.session_identity().map(|(_, id)| id),
-                is_muse_route: vendor == "muse",
-                is_claude_route: vendor == "claude",
-                composer_style: ComposerStyle::for_route(route),
-            },
+            retained_fence_paste_options(route),
             Some((client, stream, true)),
             None,
             Some(&guard),
         );
         guard.finish(delivery)?;
-        Ok(if vendor == "codex" {
+        Ok(if vendor == CODEX_VENDOR_ID {
             DeliveryStatus::Delivered
         } else {
             DeliveryStatus::Acked
         })
+    }
+}
+
+fn retained_fence_terminal_input(vendor: &str) -> (bool, &'static [&'static str]) {
+    match vendor {
+        claude_route::VENDOR_ID => (
+            ClaudeTerminalAdapter::COMPOSER_PASTE_BRACKETED,
+            ClaudeTerminalAdapter::EMPTY_COMPOSER_ROWS,
+        ),
+        CODEX_VENDOR_ID => (
+            CodexTerminalAdapter::COMPOSER_PASTE_BRACKETED,
+            codex_screen::EMPTY_COMPOSER_ROWS,
+        ),
+        MUSE_VENDOR_ID => (
+            MuseTerminalAdapter::COMPOSER_PASTE_BRACKETED,
+            MuseTerminalAdapter::EMPTY_COMPOSER_ROWS,
+        ),
+        grok_route::VENDOR_ID => (
+            grok_terminal::GrokTerminalAdapter::COMPOSER_PASTE_BRACKETED,
+            grok_terminal::GrokTerminalAdapter::EMPTY_COMPOSER_ROWS,
+        ),
+        _ => (true, &["❯ "]),
+    }
+}
+
+fn retained_fence_paste_options(route: &VendorRoute) -> TmuxPasteOptions<'_> {
+    let vendor = route.canonical_vendor();
+    let (bracketed, _) = retained_fence_terminal_input(vendor);
+    TmuxPasteOptions {
+        bracketed,
+        verify_submission: true,
+        session_id: route.session_identity().map(|(_, id)| id),
+        is_muse_route: vendor == MUSE_VENDOR_ID,
+        is_claude_route: vendor == claude_route::VENDOR_ID,
+        composer_style: ComposerStyle::for_route(route),
     }
 }
 
@@ -6838,22 +6458,11 @@ fn retained_fence_screen_readiness(
     retained_fence_screen_gate(route, contents)?;
     let vendor = route.canonical_vendor();
     let ready = if vendor == "grok" && !composer_region_located(contents) {
-        // Grok also uses an unframed > prompt. Its cursor must be at an
-        // empty trailing prompt. Blank captures alone never prove readiness.
         let cleaned = normalize_terminal_screen(contents);
-        cleaned
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| !line.trim().is_empty())
-            .last()
-            .is_some_and(|(row, line)| {
-                let prompt_col = line.chars().take_while(|c| c.is_whitespace()).count() + 1;
-                line.trim() == ">"
-                    && cursor.is_some_and(|cursor| {
-                        usize::from(cursor.row) == row
-                            && (prompt_col..=prompt_col + 1).contains(&usize::from(cursor.col))
-                    })
-            })
+        grok_terminal::ruleless_composer_is_empty(
+            &cleaned,
+            cursor.map(|cursor| (cursor.row, cursor.col)),
+        )
     } else {
         let style = if vendor == "grok" {
             ComposerStyle::Ruled
@@ -6972,44 +6581,45 @@ fn retained_fence_submit_proven(
     payload: &str,
 ) -> Result<(), FenceRecoveryOutcome> {
     let contents = &screen.contents;
-    let cleaned = normalize_terminal_screen(contents);
+    if let Some(masked) =
+        screen_with_verified_recovery_paste_masked(route.canonical_vendor(), contents, payload)
+    {
+        return retained_fence_screen_gate(route, &masked);
+    }
+    retained_fence_screen_readiness(route, contents, screen.cursor_state())?;
+    Err(FenceRecoveryOutcome::Inconclusive)
+}
+
+fn screen_with_verified_recovery_paste_masked(
+    vendor: &str,
+    screen: &str,
+    payload: &str,
+) -> Option<String> {
+    let cleaned = normalize_terminal_screen(screen);
     let mut lines: Vec<&str> = cleaned.lines().collect();
-    let vendor = route.canonical_vendor();
     let ruled_range = || {
         let (composer, top) = composer_region_lines(&lines)?;
         Some(top + 1..top + 1 + composer.len())
     };
     let composer = match vendor {
-        "codex" => codex_screen::composer_range(&lines),
-        "grok" => ruled_range().or_else(|| {
-            // A wrapped Wire header can extend beyond the generic ruleless tail.
-            lines
-                .iter()
-                .rposition(|line| line.trim_start().starts_with("> "))
-                .map(|prompt| prompt..lines.len())
-        }),
+        CODEX_VENDOR_ID => codex_screen::composer_range(&lines),
+        grok_route::VENDOR_ID => {
+            ruled_range().or_else(|| grok_terminal::ruleless_composer_range(&lines))
+        }
         _ => ruled_range(),
-    };
+    }?;
     let delivery = UnconfirmedWireDelivery::from_payload(payload);
-    if let Some(composer) = composer
-        && let Some((compact, _)) =
-            build_compact_from_composer_slice(&lines[composer.clone()], false)
-        && match_delivery_prefix(&compact, &delivery, false)
-            .iter()
-            .any(|prefix| prefix.rest.is_empty())
+    let (compact, _) = build_compact_from_composer_slice(&lines[composer.clone()], false)?;
+    if !match_delivery_prefix(&compact, &delivery, false)
+        .iter()
+        .any(|prefix| prefix.rest.is_empty())
     {
-        // The visible composer exactly matches this Wire paste. Inspect the
-        // surrounding UI with an empty prompt so mail text cannot mimic it.
-        let empty_composer: &[&str] = match vendor {
-            "codex" => &[codex_screen::EMPTY_COMPOSER_PROMPT_ROW, ""], // Keep the footer separator.
-            "grok" => &["> "],
-            _ => &["❯ "],
-        };
-        lines.splice(composer, empty_composer.iter().copied());
-        return retained_fence_screen_gate(route, &lines.join("\n"));
+        return None;
     }
-    retained_fence_screen_readiness(route, contents, screen.cursor_state())?;
-    Err(FenceRecoveryOutcome::Inconclusive)
+    // Inspect the surrounding UI with an empty prompt so mail text cannot mimic it.
+    let (_, empty_composer) = retained_fence_terminal_input(vendor);
+    lines.splice(composer, empty_composer.iter().copied());
+    Some(lines.join("\n"))
 }
 
 /// Passively inspect `route`'s terminal composer without sending any keys.
@@ -7141,28 +6751,6 @@ fn claude_pid_may_be_alive(pid: u32) -> bool {
     }
 }
 
-/// A host lookup for Claude must be vendor-qualified. A bare persona otherwise also
-/// matches the same persona's Codex or other vendor session.
-pub(crate) fn claude_host_target(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let raw = raw.strip_prefix("claude:").unwrap_or(raw);
-    let persona = if let Some((persona, vendor)) = raw.rsplit_once('.') {
-        if !vendor.eq_ignore_ascii_case("claude") {
-            return None;
-        }
-        persona
-    } else {
-        raw
-    };
-    if persona.is_empty() || persona.contains(':') || persona.contains('.') {
-        return None;
-    }
-    Some(format!("claude:{persona}"))
-}
-
 /// Deliver a Claude slash command to its terminal only. Never fall back to the peer socket.
 pub fn deliver_to_live_claude_pane(route: &VendorRoute, text: &str) -> Result<(), String> {
     let Some(binding) = route.claude_binding() else {
@@ -7235,13 +6823,16 @@ pub fn dispatch_claude_peer_prompt(
         .ok_or_else(|| "Claude peer token unavailable".to_string())?;
     #[cfg(feature = "wire-test-isolation")]
     crate::test_isolation::ensure_socket(socket_path).map_err(|e| e.to_string())?;
-    let mut stream = UnixStream::connect(socket_path)
-        .map_err(|e| format!("failed to connect to Claude peer socket: {e}"))?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    stream
-        .write_all(claude_route::peer_prompt_payload(token, sender_name, body).as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("failed to write to Claude peer socket: {e}"))
+    claude_route::send_peer_prompt(socket_path, token, sender_name, body).map_err(|error| {
+        match error {
+            claude_route::PeerSocketError::Connect(e) => {
+                format!("failed to connect to Claude peer socket: {e}")
+            }
+            claude_route::PeerSocketError::Write(e) => {
+                format!("failed to write to Claude peer socket: {e}")
+            }
+        }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7348,7 +6939,7 @@ fn read_bound_claude_record(
             "Claude conversation changed; re-register and resubmit",
         ));
     }
-    claude_record_status(Some(&record)).ok_or_else(unavailable)?;
+    claude_route::session_activity(&record).ok_or_else(unavailable)?;
     Ok(record)
 }
 
@@ -7626,22 +7217,7 @@ pub fn dispatch_operator_prompt_to_route(
             let peer_token = claude_route::peer_token(&key_json)
                 .ok_or_else(|| format!("missing `peerToken` in {}", kpath.display()))?;
 
-            #[cfg(feature = "wire-test-isolation")]
-            crate::test_isolation::ensure_socket(socket_path).map_err(|e| e.to_string())?;
-            let mut stream = UnixStream::connect(socket_path).map_err(|e| {
-                format!(
-                    "failed to connect to claude socket {}: {e}",
-                    socket_path.display()
-                )
-            })?;
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-            let payload = claude_route::peer_prompt_payload(peer_token, sender_name, body);
-            stream
-                .write_all(payload.as_bytes())
-                .and_then(|()| stream.flush())
-                .map_err(|e| format!("failed to write to claude socket: {e}"))?;
-            Ok(())
+            send_claude_socket_prompt(socket_path, peer_token, sender_name, body)
         }
         VendorRoute::Agy {
             conversation_id,
@@ -7671,8 +7247,9 @@ pub fn dispatch_operator_prompt_to_route(
                 &delivered_body,
             )
         }
-        VendorRoute::Codex { thread_id, cwd } => {
-            deliver_to_codex_route(DirectRouteBinding::new(thread_id, cwd.as_deref()), body)
+        VendorRoute::Codex { .. } => {
+            let binding = route.codex_binding().expect("matched the Codex variant");
+            deliver_to_codex_route(binding, body)
         }
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => {
             deliver_legacy_terminal_prompt(route, TerminalPromptMode::Prompt, body)
@@ -9460,9 +9037,67 @@ mod tests {
     }
 
     #[test]
-    fn validate_agy_conversation_id_rejects_dot_and_nul() {
-        assert!(validate_agy_conversation_id(".").is_err());
-        assert!(validate_agy_conversation_id("a\0b").is_err());
+    fn agy_transcript_rewind_skips_nonfiles_and_stops_at_the_first_file_error() {
+        use std::os::unix::fs::symlink;
+
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _agy_lock = AGY_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let home = TempDir::new().unwrap();
+        let _home_env = EnvGuard::set("HOME", home.path());
+        let logs = home
+            .path()
+            .join(".gemini/antigravity-cli/brain/conv-fixture/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let compact = logs.join("transcript.jsonl");
+        let full = logs.join("transcript_full.jsonl");
+        let raw = b" {\"step_index\":0}\t\r\n{\"step_index\":1}\r\n";
+        let retained = b" {\"step_index\":0}\t\n";
+        let invalid_utf8 = b"\xff";
+
+        fs::write(&full, raw).unwrap();
+        truncate_agy_transcripts("conv-fixture").unwrap();
+        assert!(!compact.exists());
+        assert_eq!(fs::read(&full).unwrap(), retained);
+
+        fs::create_dir(&compact).unwrap();
+        fs::remove_file(&full).unwrap();
+        let missing = home.path().join("missing-target");
+        symlink(&missing, &full).unwrap();
+        truncate_agy_transcripts("conv-fixture").unwrap();
+        assert!(compact.is_dir());
+        assert_eq!(fs::read_link(&full).unwrap(), missing);
+        assert!(!missing.exists());
+
+        fs::remove_dir(&compact).unwrap();
+        fs::remove_file(&full).unwrap();
+        let referent = home.path().join("transcript-target");
+        fs::write(&referent, raw).unwrap();
+        symlink(&referent, &compact).unwrap();
+        fs::write(&full, invalid_utf8).unwrap();
+        let error = truncate_agy_transcripts("conv-fixture").unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "failed to read {}: stream did not contain valid UTF-8",
+                full.display()
+            )
+        );
+        assert_eq!(fs::read_link(&compact).unwrap(), referent);
+        assert_eq!(fs::read(&referent).unwrap(), retained);
+        assert_eq!(fs::read(&full).unwrap(), invalid_utf8);
+
+        fs::write(&referent, invalid_utf8).unwrap();
+        fs::write(&full, raw).unwrap();
+        let error = truncate_agy_transcripts("conv-fixture").unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "failed to read {}: stream did not contain valid UTF-8",
+                compact.display()
+            )
+        );
+        assert_eq!(fs::read(&referent).unwrap(), invalid_utf8);
+        assert_eq!(fs::read(&full).unwrap(), raw);
     }
 
     #[test]
@@ -10664,6 +10299,58 @@ mod tests {
     }
 
     #[test]
+    fn claude_socket_callers_keep_their_connect_diagnostics() {
+        let tmp = TempDir::new().unwrap();
+        let socket_path = tmp.path().join("closed.sock");
+        let key_path = tmp.path().join("0.key");
+        fs::write(&key_path, r#"{"peerToken":"fixture-token"}"#).unwrap();
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let fixture = crate::test_isolation::register_unix_socket(&socket_path).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+
+            // A concurrent fork can hold the listener open until exec.
+            // SAFETY: listener owns the descriptor throughout this call.
+            let result = unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        }
+        drop(listener);
+        let refused = UnixStream::connect(&socket_path).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+
+        let route = VendorRoute::Claude {
+            pid: 0,
+            session_id: "synthetic-session".into(),
+            socket_path: socket_path.clone(),
+            key_path: Some(key_path.clone()),
+        };
+        let message = claude_fallback_msg(&MemStore::default(), "synthetic");
+        let expected = format!(
+            "failed to connect to claude socket {}: {refused}",
+            socket_path.display()
+        );
+        assert_eq!(
+            push_claude_socket(0, &socket_path, Some(&key_path), &message).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            dispatch_operator_prompt_to_route(&route, "peer", "hello").unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            dispatch_claude_peer_prompt(&route, "peer", "hello").unwrap_err(),
+            format!("failed to connect to Claude peer socket: {refused}")
+        );
+
+        drop(fixture);
+        assert_eq!(
+            dispatch_claude_peer_prompt(&route, "peer", "hello").unwrap_err(),
+            "unregistered wire test socket"
+        );
+    }
+
+    #[test]
     fn claude_owner_prompt_with_live_tmux_pane_is_pasted_not_sent_to_the_peer_socket() {
         let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let tmp = TempDir::new().unwrap();
@@ -11145,11 +10832,11 @@ mod tests {
         let muse = VendorRoute::Muse {
             session_id: "ms".into(),
             cwd: None,
-            tmux_target: Some("muse:felicia".into()),
+            tmux_target: Some(" muse:felicia ".into()),
             tmux_pane: Some("muse:felicia".into()),
         };
         assert_eq!(
-            plan_interrupt(&muse, None).unwrap(),
+            plan_interrupt(&muse, Some("muse:felicia")).unwrap(),
             InterruptPlan::TmuxKey {
                 targets: vec!["muse:felicia".into()],
                 key: "Escape",
@@ -11192,6 +10879,50 @@ mod tests {
         assert_eq!(
             plan_interrupt(&agy, None).unwrap().method(),
             INTERRUPT_METHOD_AGY
+        );
+    }
+
+    #[test]
+    fn plan_interrupt_keeps_native_muse_and_host_cli_target_order_distinct() {
+        let muse = VendorRoute::Muse {
+            session_id: "ms".into(),
+            cwd: None,
+            tmux_target: Some(" named:window ".into()),
+            tmux_pane: Some(" %9 ".into()),
+        };
+        assert_eq!(
+            plan_interrupt(&muse, Some(" fallback:window ")).unwrap(),
+            InterruptPlan::TmuxKey {
+                targets: vec!["named:window".into(), "%9".into(), "fallback:window".into()],
+                key: "Escape",
+            }
+        );
+        let host_cli = VendorRoute::HostCli {
+            vendor: "muse".into(),
+            session_id: "hs".into(),
+            cwd: None,
+            tmux_target: Some(" named:window ".into()),
+            tmux_pane: Some(" %9 ".into()),
+        };
+        assert_eq!(
+            plan_interrupt(&host_cli, Some(" \t ")).unwrap(),
+            InterruptPlan::TmuxKey {
+                targets: vec!["%9".into(), "named:window".into()],
+                key: "Escape",
+            }
+        );
+        let muse_with_blank_target = VendorRoute::Muse {
+            session_id: "ms".into(),
+            cwd: None,
+            tmux_target: Some(" \t ".into()),
+            tmux_pane: Some(" %9 ".into()),
+        };
+        assert_eq!(
+            plan_interrupt(&muse_with_blank_target, Some(" fallback:window ")).unwrap(),
+            InterruptPlan::TmuxKey {
+                targets: vec!["%9".into(), "fallback:window".into()],
+                key: "Escape",
+            }
         );
     }
 
@@ -11722,7 +11453,7 @@ mod tests {
             push_operator_prompt_with_intent(
                 &codex_route(" thread-9 "),
                 "owner",
-                " /Compact\n",
+                "\u{2003}/CoMpAcT\u{a0}\n",
                 OperatorPromptIntent::OwnerSendNow
             )
             .expect("compact succeeds over the control socket"),
@@ -11778,8 +11509,15 @@ mod tests {
         );
 
         let route = codex_route(" thread-9 ");
-        dispatch_operator_prompt_to_route(&route, "owner", "hello there").unwrap();
-        dispatch_operator_prompt_to_route(&route, "owner", "/compact now").unwrap();
+        for prompt in [
+            "hello there",
+            "/compact now",
+            "prefix /compact",
+            "/new thread",
+            "/clearance",
+        ] {
+            dispatch_operator_prompt_to_route(&route, "owner", prompt).unwrap();
+        }
         let log = fs::read_to_string(&out).unwrap();
         assert_eq!(
             log.lines().collect::<Vec<_>>(),
@@ -11788,13 +11526,58 @@ mod tests {
                 "--thread",
                 " thread-9 ",
                 "--message",
-                "hello there", //
+                "hello there",
                 "queue",
                 "--thread",
                 " thread-9 ",
                 "--message",
                 "/compact now",
+                "queue",
+                "--thread",
+                " thread-9 ",
+                "--message",
+                "prefix /compact",
+                "queue",
+                "--thread",
+                " thread-9 ",
+                "--message",
+                "/new thread",
+                "queue",
+                "--thread",
+                " thread-9 ",
+                "--message",
+                "/clearance",
             ]
+        );
+    }
+
+    #[test]
+    fn codex_reset_commands_refuse_before_any_backend() {
+        let _lock = CODEX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (bin, out) = fake_codex_queue_bin(tmp.path());
+        let socket = tmp.path().join("codex.sock");
+        let listener = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _bin = EnvGuard::set("FL_WIRE_CODEX_BIN", &bin);
+        let _socket = EnvGuard::set("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+        let route = codex_route("thread-9");
+        let refusal = concat!(
+            r#"{"code":"reset_unsupported","vendor":"codex","reason":"identity_unconfirmable","alternative":"remodel_same_vendor","error":"#,
+            r#""Clear/Reforge is unavailable for codex: the native session identity cannot be confirmed. Use remodel with the same vendor to start a fresh session."}"#,
+        );
+
+        for prompt in ["/clear", "\u{a0}/ClEaR\u{2003}", "/new", " \t/NeW\n"] {
+            assert_eq!(
+                dispatch_operator_prompt_to_route(&route, "owner", prompt).unwrap_err(),
+                refusal,
+                "{prompt:?}"
+            );
+        }
+        assert!(!out.exists(), "the vendor queue must remain untouched");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
     }
 
@@ -12004,6 +11787,54 @@ mod tests {
     }
 
     #[test]
+    fn agy_control_rejects_invalid_live_csrf_without_a_fallback() {
+        use std::net::TcpListener;
+
+        let _agy_lock = AGY_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _ls_env = EnvGuard::remove("ANTIGRAVITY_LS_ADDRESS");
+        let _csrf_env = EnvGuard::remove("ANTIGRAVITY_CSRF_TOKEN");
+        let _mock = EnvGuard::set("FL_WIRE_AGY_BIN", Path::new(""));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _listener_fixture = crate::test_isolation::register_tcp_listener(&listener).unwrap();
+        let address = Some(format!("  {}  ", listener.local_addr().unwrap()));
+        let bad_token = Some("csrf\u{2003}token".into());
+
+        assert!(!reset_agy_cascade_in_place("conv-test", &address, &None).unwrap());
+        assert_eq!(
+            reset_agy_cascade_in_place("invalid/id", &address, &bad_token).unwrap_err(),
+            "antigravity reset csrf token is not a single header value"
+        );
+        let interrupt = InterruptPlan::AgyCancel {
+            conversation_id: "conv-test".into(),
+            ls_address: address,
+            csrf_token: bad_token,
+        };
+        assert_eq!(
+            run_interrupt(&interrupt).unwrap_err(),
+            "antigravity interrupt csrf token is not a single header value"
+        );
+    }
+
+    #[test]
+    fn agy_interrupt_preserves_the_unavailable_address_diagnostic() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _agy_lock = AGY_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _ls_env = EnvGuard::remove("ANTIGRAVITY_LS_ADDRESS");
+        let _tmux_mock = EnvGuard::set("FL_WIRE_TMUX_BIN", Path::new(""));
+        let interrupt = InterruptPlan::AgyCancel {
+            conversation_id: "conv-test".into(),
+            ls_address: Some("reset.invalid:456".into()),
+            csrf_token: None,
+        };
+
+        assert_eq!(
+            run_interrupt(&interrupt).unwrap_err(),
+            "antigravity interrupt could not parse a port from interrupt.invalid:456"
+        );
+    }
+
+    #[test]
     fn clear_or_reforge_agy_reverts_cascade_and_truncates_transcripts() {
         use std::io::{BufRead, Read, Write};
         use std::net::TcpListener;
@@ -12183,6 +12014,21 @@ mod tests {
         };
 
         status_tx.send((200, "{}".into())).unwrap();
+        let compact_before = fs::read(&transcript).unwrap();
+        let full_before = fs::read(&full).unwrap();
+        assert_eq!(
+            reset_agy_cascade_in_place(
+                ".",
+                &Some(format!("127.0.0.1:{port}")),
+                &Some("csrf-test".into()),
+            )
+            .unwrap_err(),
+            "antigravity conversation id `.` is not a single directory name"
+        );
+        assert!(req_rx.try_recv().is_err());
+        assert_eq!(fs::read(&transcript).unwrap(), compact_before);
+        assert_eq!(fs::read(&full).unwrap(), full_before);
+
         clear_or_reforge_session(&route, SessionResetMode::Clear, "owner", None).unwrap();
         let captured = req_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(captured.starts_with(
@@ -14688,6 +14534,43 @@ exit 1"#,
     }
 
     #[test]
+    fn read_claude_key_preserves_selected_file_error_without_trying_other_keys() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let sessions = claude_route::sessions_root(home);
+        fs::create_dir_all(&sessions).unwrap();
+        let socket = home.join("missing.sock");
+        let usable = sessions.join("42.aaa.key");
+        fs::write(&usable, "{}").unwrap();
+
+        let explicit = home.join("explicit.key");
+        fs::write(&explicit, "invalid").unwrap();
+        let invalid =
+            claude_route::read_claude_key(42, &socket, Some(&explicit), Some(home)).unwrap_err();
+        assert!(invalid.starts_with(&format!("invalid JSON in {}: ", explicit.display())));
+
+        fs::remove_file(&explicit).unwrap();
+        fs::create_dir(&explicit).unwrap();
+        let (resolved, _) =
+            claude_route::read_claude_key(42, &socket, Some(&explicit), Some(home)).unwrap();
+        assert_eq!(resolved, usable);
+
+        let digest = Sha256::digest(socket.to_string_lossy().as_bytes());
+        let exact = sessions.join(format!("42.{digest:x}.key"));
+        fs::create_dir(&exact).unwrap();
+        let unreadable = claude_route::read_claude_key(42, &socket, None, Some(home)).unwrap_err();
+        assert!(unreadable.starts_with(&format!("failed to read {}: ", exact.display())));
+
+        assert_eq!(
+            claude_route::read_claude_key(42, &socket, None, None).unwrap_err(),
+            format!(
+                "missing claude session key file for pid 42 ({})",
+                socket.display()
+            )
+        );
+    }
+
+    #[test]
     fn claude_session_record_uses_key_parent_even_when_key_is_missing() {
         let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new().unwrap();
@@ -15677,6 +15560,51 @@ exit 1"#,
         assert_eq!(
             crate::identity::find_muse_transcript_path(&home, Some("session-fay"), Some("fay")),
             Some(transcript_path)
+        );
+    }
+
+    #[test]
+    fn muse_transcript_target_keeps_qualified_and_nominal_bare_names_distinct() {
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let _home = EnvGuard::set("HOME", tmp.path());
+        let _xdg_data_home = EnvGuard::remove("XDG_DATA_HOME");
+        let _no_disable = EnvGuard::remove("FL_WIRE_DISABLE_HOST_DISCOVERY");
+        let _routes = EnvGuard::remove("FL_WIRE_ROUTES");
+        let sessions = tmp.path().join(".local/share/muse/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let fay = sessions.join("fay.jsonl");
+        let muse = sessions.join("muse.jsonl");
+        fs::write(&fay, "{\"session_id\":\"fay\"}\n").unwrap();
+        fs::write(&muse, "{\"session_id\":\"muse\"}\n").unwrap();
+
+        for (target, nominal_muse, expected) in [
+            ("  =MuSe:= F=AY=  ", false, Some(&fay)),
+            ("=Fay =.MuSe=", false, Some(&fay)),
+            ("=Fay=", true, Some(&fay)),
+            ("=Fay=", false, None),
+            ("Muse:mUsE", false, Some(&muse)),
+            ("=mUsE=", true, None),
+            ("Muse .Fay", true, None),
+            ("Fay. Muse", true, None),
+            ("Fay.muse:other", true, None),
+            ("Muse:", true, None),
+            (".Muse", true, None),
+            (" = ", true, None),
+        ] {
+            assert_eq!(
+                resolve_muse_transcript_for_target(target, None, nominal_muse).as_ref(),
+                expected,
+                "target {target:?}, nominal Muse: {nominal_muse}"
+            );
+        }
+        assert_eq!(
+            resolve_muse_transcript_for_target("unrelated.other", Some(" fay "), false),
+            Some(fay)
+        );
+        assert_eq!(
+            resolve_muse_transcript_for_target("Muse:fay", Some("missing"), false),
+            None
         );
     }
 
@@ -18809,7 +18737,12 @@ exit 1"#,
                 Some(&second)
             );
         }
-        for target in ["Claude:RiLey", "riley.Claude"] {
+        for target in [
+            "Claude:RiLey",
+            "riley.Claude",
+            "  =ClAuDe:=RiLey=  ",
+            "=riley.=Claude=",
+        ] {
             assert_eq!(
                 resolve_claude_transcript_for_target(target, None).as_ref(),
                 Some(&second)
@@ -22056,6 +21989,52 @@ exit 1"#,
     }
 
     #[test]
+    fn composer_style_uses_stock_geometry_and_legacy_host_token_order() {
+        use ComposerStyle::{CodexPrompt, Ruled, Ruleless};
+
+        for (vendor, expected) in [
+            ("CLAUDE", Ruled),
+            (" MuSe ", Ruled),
+            ("Antigravity", Ruled),
+            (" AgY ", Ruled),
+            (" CoDeX ", CodexPrompt),
+            ("gRoK", Ruleless),
+            (" ", Ruleless),
+            ("nova", Ruleless),
+            ("claude-wrapper", Ruleless),
+            ("Fiona.codex", Ruleless),
+        ] {
+            assert_eq!(ComposerStyle::for_vendor(vendor), expected, "{vendor:?}");
+            let route = VendorRoute::HostCli {
+                vendor: vendor.into(),
+                session_id: "fixture.codex".into(),
+                cwd: None,
+                tmux_target: None,
+                tmux_pane: None,
+            };
+            assert_eq!(ComposerStyle::for_route(&route), expected, "{vendor:?}");
+        }
+
+        for (id, expected) in [
+            ("Fiona.codex", CodexPrompt),
+            ("Ada.claude", Ruled),
+            ("muse.ada", Ruled),
+            (" host : AGY : CoDeX ", Ruled),
+            (" GROK .nova: CoDeX .ada", CodexPrompt),
+            ("grok:unknown:. MuSe ", Ruled),
+            (" CoDeX : CLauDe ", CodexPrompt),
+            ("Antigravity.codex", Ruled),
+            ("grok.codex:muse", CodexPrompt),
+            ("claude-wrapper.codex", CodexPrompt),
+            ("grok:unknown", Ruleless),
+            ("unknown-session", Ruleless),
+            (" : . ", Ruleless),
+        ] {
+            assert_eq!(ComposerStyle::for_host_session(id), expected, "{id:?}");
+        }
+    }
+
+    #[test]
     fn nb1_ruleless_vendors_proceed_and_ruled_vendors_fail_closed() {
         let codex_idle = "› Ask Codex to do anything\n\n  GPT-6.1-Sol medium · ~/x\n  ← for agents · ? for shortcuts";
         // Idle Codex: pre-paste proceeds (ruleless), through the verified-delivery path
@@ -22879,28 +22858,69 @@ exit 1"#,
 
     #[test]
     fn retained_fence_recovery_only_submits_the_visible_wire_paste() {
-        let codex = VendorRoute::Codex {
-            thread_id: "thread".into(),
-            cwd: None,
-        };
         let footer = "  GPT-6.1-Sol medium · ~/project\n  ← for agents · ? for shortcuts";
+        let rule = "────────────────────";
         let screen = |contents: String| RenderedCursorScreen {
             contents,
             cursor: None,
             dims: None,
             ghost_styled: false,
         };
-        let payload = "one line of payload\nsecond line of payload";
-        assert_eq!(
-            retained_fence_submit_proven(
-                &codex,
-                &screen(format!(
-                    "› one line of payload\n  second line of payload\n\n{footer}"
-                )),
-                payload,
+        let host_route = |vendor: &str| VendorRoute::HostCli {
+            vendor: vendor.into(),
+            session_id: "retained-input".into(),
+            cwd: None,
+            tmux_target: None,
+            tmux_pane: None,
+        };
+        let payload = "one line of payload\nSign in to continue";
+        let ruled = format!("{rule}\n❯ {payload}\n{rule}");
+        for (vendor, contents, masked) in [
+            (
+                " CoDeX ",
+                format!("› one line of payload\n  Sign in to continue\n\n{footer}"),
+                format!("› \n\n{footer}"),
             ),
-            Ok(())
-        );
+            (" ClAuDe ", ruled.clone(), format!("{rule}\n❯ \n{rule}")),
+            (" mUsE ", ruled.clone(), format!("{rule}\n❯ \n{rule}")),
+            (
+                " GrOk ",
+                format!("Grok 4\n> {payload}"),
+                "Grok 4\n> ".into(),
+            ),
+            ("grok", ruled.clone(), format!("{rule}\n> \n{rule}")),
+        ] {
+            let route = host_route(vendor);
+            assert_eq!(
+                screen_with_verified_recovery_paste_masked(
+                    route.canonical_vendor(),
+                    &contents,
+                    payload,
+                ),
+                Some(masked),
+                "{vendor}"
+            );
+            assert_eq!(
+                retained_fence_submit_proven(&route, &screen(contents.clone()), payload),
+                Ok(()),
+                "{vendor}"
+            );
+            let edited = contents.replace("one line", "changed line");
+            assert_eq!(
+                screen_with_verified_recovery_paste_masked(
+                    route.canonical_vendor(),
+                    &edited,
+                    payload,
+                ),
+                None,
+                "{vendor}"
+            );
+            assert!(
+                retained_fence_submit_proven(&route, &screen(edited), payload).is_err(),
+                "{vendor}"
+            );
+        }
+        let codex = host_route("codex");
         for contents in [
             format!("› one line of payload\n  second line with an edit\n\n{footer}"),
             format!("› [Pasted Content]\n\n{footer}"),
@@ -22960,16 +22980,21 @@ exit 1"#,
             WriteError,
             CodexIncidentMail,
             GrokIncidentMail,
+            ClaudeIncidentMail,
+            MuseIncidentMail,
         }
         use Scenario::*;
 
         impl Scenario {
             fn payload(self) -> &'static str {
-                if self == GrokIncidentMail {
-                    "Observed on Grok:\nSign in to continue"
-                } else {
-                    "[fl-wire mail/normal] from test (id: urn:uuid:recovery-fixture)\n\
-                     Observed on Codex:\nWelcome to Codex\nSign in with ChatGPT"
+                match self {
+                    GrokIncidentMail => "Observed on Grok:\nSign in to continue",
+                    ClaudeIncidentMail => "Observed on Claude:\nSign in to continue",
+                    MuseIncidentMail => "Observed on Muse:\nSign in to continue",
+                    _ => {
+                        "[fl-wire mail/normal] from test (id: urn:uuid:recovery-fixture)\n\
+                         Observed on Codex:\nWelcome to Codex\nSign in with ChatGPT"
+                    }
                 }
             }
         }
@@ -22987,6 +23012,7 @@ exit 1"#,
         let counts = Arc::new(Mutex::new((0, Vec::<Vec<u8>>::new())));
         let server_counts = Arc::clone(&counts);
         let footer = "  GPT-6.1-Sol medium · ~/project\n  ← for agents · ? for shortcuts";
+        let rule = "────────────────────";
         let busy_preview = "• Working (4s · esc to interrupt)\n\n  Queued follow-up inputs\n  ↳ later\n    shift+← edit last queued message";
         // Codex 0.172.0 indents rejected-steer preview continuations by four spaces.
         let rejected_steer_preview = "• Working (4s · esc to interrupt)\n\n\
@@ -23009,6 +23035,8 @@ exit 1"#,
             WriteError,
             CodexIncidentMail,
             GrokIncidentMail,
+            ClaudeIncidentMail,
+            MuseIncidentMail,
         ];
 
         let server = std::thread::spawn(move || {
@@ -23048,6 +23076,12 @@ exit 1"#,
                                         format!("Grok 4\n> {}", scenario.payload())
                                     }
                                     (GrokIncidentMail, _, _) => "Grok 4\n> ".to_string(),
+                                    (ClaudeIncidentMail | MuseIncidentMail, _, 1) => {
+                                        format!("{rule}\n❯ {}\n{rule}", scenario.payload())
+                                    }
+                                    (ClaudeIncidentMail | MuseIncidentMail, _, _) => {
+                                        format!("{rule}\n❯ \n{rule}")
+                                    }
                                     (SignIn, 2, _) => {
                                         "Welcome to Codex\n  › 1. Sign in with ChatGPT".into()
                                     }
@@ -23101,7 +23135,10 @@ exit 1"#,
                                         schema: 1,
                                         stream,
                                         contents,
-                                        cursor_row: if scenario == GrokIncidentMail {
+                                        cursor_row: if matches!(
+                                            scenario,
+                                            GrokIncidentMail | ClaudeIncidentMail | MuseIncidentMail
+                                        ) {
                                             1
                                         } else {
                                             0
@@ -23135,11 +23172,8 @@ exit 1"#,
         });
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        let route = VendorRoute::Codex {
-            thread_id: "thread".into(),
-            cwd: None,
-        };
-        let grok_route = VendorRoute::Grok {
+        let host_route = |vendor: &str| VendorRoute::HostCli {
+            vendor: vendor.into(),
             session_id: "session".into(),
             cwd: None,
             tmux_target: None,
@@ -23147,13 +23181,13 @@ exit 1"#,
         };
         for scenario in scenarios {
             *counts.lock().unwrap() = (0, Vec::new());
-            let route = if scenario == GrokIncidentMail {
-                &grok_route
-            } else {
-                &route
-            };
+            let route = host_route(match scenario {
+                GrokIncidentMail => " GrOk ",
+                ClaudeIncidentMail => " ClAuDe ",
+                MuseIncidentMail => " MuSe ",
+                _ => " CoDeX ",
+            });
             let payload = scenario.payload();
-            let bracketed = scenario != GrokIncidentMail;
             let validate = || {
                 // A replacement/ACK occurs during the preceding rendered capture,
                 // after any earlier validation could have authorized the old route.
@@ -23165,19 +23199,12 @@ exit 1"#,
                     _ => Ok(true),
                 }
             };
-            let guard = RecoveryPasteGuard::new(route, &validate);
+            let guard = RecoveryPasteGuard::new(&route, &validate);
             let client = BlockingHostClient::connect(&endpoint).unwrap();
             let delivery = deliver_via_tmux_paste_with_resolved_host(
                 stream.session.as_str(),
                 payload,
-                TmuxPasteOptions {
-                    bracketed,
-                    verify_submission: true,
-                    session_id: None,
-                    is_muse_route: false,
-                    is_claude_route: false,
-                    composer_style: ComposerStyle::for_route(route),
-                },
+                retained_fence_paste_options(&route),
                 Some((client, stream.clone(), true)),
                 None,
                 Some(&guard),
@@ -23198,7 +23225,9 @@ exit 1"#,
                 | RejectedSteerBeforeEnter
                 | AckedBeforeEnter
                 | WriteError => (None, 1),
-                CodexIncidentMail | GrokIncidentMail => (None, 2),
+                CodexIncidentMail | GrokIncidentMail | ClaudeIncidentMail | MuseIncidentMail => {
+                    (None, 2)
+                }
             };
             match (scenario, outcome) {
                 (_, Err(RecoveryPasteError::Refused(actual))) => assert_eq!(Some(actual), reason),
@@ -23215,15 +23244,18 @@ exit 1"#,
                     assert_eq!(guard.permission.get(), Err(FenceRecoveryOutcome::SeatBusy));
                 }
                 (ReplacedBeforeEnter | WriteError, Err(RecoveryPasteError::Uncertain(_)))
-                | (CodexIncidentMail | GrokIncidentMail, Ok(())) => {}
+                | (
+                    CodexIncidentMail | GrokIncidentMail | ClaudeIncidentMail | MuseIncidentMail,
+                    Ok(()),
+                ) => {}
                 (_, unexpected) => panic!("{scenario:?}: unexpected result {unexpected:?}"),
             }
             assert_eq!(observed.1.len(), expected_writes, "{scenario:?}");
             if expected_writes > 0 {
-                let expected_payload = if bracketed {
-                    format!("\x1b[200~{payload}\x1b[201~").into_bytes()
-                } else {
+                let expected_payload = if matches!(scenario, GrokIncidentMail | MuseIncidentMail) {
                     payload.as_bytes().to_vec()
+                } else {
+                    format!("\x1b[200~{payload}\x1b[201~").into_bytes()
                 };
                 assert_eq!(observed.1[0], expected_payload);
             }
@@ -23692,6 +23724,107 @@ exit 1"#,
     }
 
     #[test]
+    fn ruled_prompt_start_geometry_agrees_across_ghost_probe_muse_warning_and_occupancy() {
+        // The prompt has four Unicode scalar values; its indented prefix ends at column 3.
+        let framed = |composer: &str| format!("history\n────────\n{composer}\n────────\nfooter");
+        let prompt = "　❯ é";
+        let one_row = framed(prompt);
+        let trailing_blank = framed(&format!("{prompt}\n "));
+        let leading_blank = framed(&format!(" \n{prompt}"));
+        let malformed = format!("history\n────────\n{prompt}");
+        let cases = [
+            // name, screen, cursor, dimensions, geometry, region located
+            ("exact", &one_row, Some((2, 3)), None, true, true),
+            ("past prefix", &one_row, Some((2, 4)), None, false, true),
+            ("absent cursor", &one_row, None, None, false, true),
+            ("above", &one_row, Some((1, 3)), Some((8, 5)), false, true),
+            ("off row", &one_row, Some((3, 3)), None, false, true),
+            (
+                "width boundary",
+                &one_row,
+                Some((2, 3)),
+                Some((8, 4)),
+                false,
+                true,
+            ),
+            (
+                "zero width",
+                &one_row,
+                Some((2, 3)),
+                Some((0, 0)),
+                true,
+                true,
+            ),
+            (
+                "soft wrap",
+                &one_row,
+                Some((3, 3)),
+                Some((6, 5)),
+                true,
+                true,
+            ),
+            (
+                "footer below viewport",
+                &one_row,
+                Some((3, 3)),
+                Some((5, 5)),
+                false,
+                true,
+            ),
+            (
+                "following blank",
+                &trailing_blank,
+                Some((3, 3)),
+                Some((8, 5)),
+                false,
+                true,
+            ),
+            (
+                "preceding blank",
+                &leading_blank,
+                Some((4, 3)),
+                Some((7, 5)),
+                true,
+                true,
+            ),
+            (
+                "missing rule",
+                &malformed,
+                Some((2, 3)),
+                Some((8, 5)),
+                false,
+                false,
+            ),
+        ];
+        for (name, screen, cursor, dims, aligned, located) in cases {
+            for ghost_styled in [false, true] {
+                let rendered = RenderedCursorScreen {
+                    contents: screen.clone(),
+                    cursor,
+                    dims,
+                    ghost_styled,
+                };
+                let state = rendered.cursor_state();
+                assert_eq!(
+                    rendered.prompt_start_ghost_candidate().as_deref(),
+                    aligned.then_some("é"),
+                    "{name}"
+                );
+                assert_eq!(
+                    unlisted_muse_prompt_start_candidate(screen, state).as_deref(),
+                    (aligned && !ghost_styled).then_some("é"),
+                    "{name}"
+                );
+                assert_eq!(
+                    composer_has_unsubmitted_content_for_route(screen, state, true),
+                    located && !(aligned && ghost_styled),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unlisted_muse_prompt_start_candidate_is_held_and_logged_redacted() {
         let rule = "─".repeat(40);
         let candidate = "Totally unlisted draft text xyz";
@@ -24095,6 +24228,53 @@ exit 1"#,
     }
 
     #[test]
+    fn claude_bound_record_accepts_unknown_activity_but_delivery_holds() {
+        let tmp = TempDir::new().unwrap();
+        let pid = 42;
+        let key_path = tmp.path().join("peer.key");
+        let record_path = tmp.path().join(format!("{pid}.json"));
+        let native = "session";
+        let cases = [
+            (Some(serde_json::json!(" \tIdLe\n")), true, true, false),
+            (Some(serde_json::json!(" sHeLL ")), true, true, false),
+            (Some(serde_json::json!(" bUSy ")), true, false, true),
+            (Some(serde_json::json!("  running  ")), true, false, false),
+            (Some(serde_json::json!("\u{0130}DLE")), true, false, false),
+            (Some(serde_json::json!(" idle now ")), true, false, false),
+            (Some(serde_json::json!(" \u{2003}\t")), false, false, false),
+            (Some(serde_json::json!(42)), false, false, false),
+            (Some(serde_json::Value::Null), false, false, false),
+            (None, false, false, false),
+        ];
+
+        for (status, available, deliverable, busy) in cases {
+            let mut record = serde_json::json!({"sessionId": native});
+            if let Some(status) = status {
+                record["status"] = status;
+            }
+            fs::write(&record_path, record.to_string()).unwrap();
+            match read_bound_claude_record(pid, Some(&key_path), native) {
+                Ok(bound) => {
+                    assert!(available, "{record}");
+                    assert_eq!(bound, record);
+                }
+                Err(BoundClaudeCheckError::Unavailable(reason)) => {
+                    assert!(!available, "{record}");
+                    assert_eq!(
+                        reason,
+                        "Claude process session record is unavailable; re-register and resubmit"
+                    );
+                }
+                Err(BoundClaudeCheckError::Refused(reason)) => {
+                    panic!("matching session refused: {reason} ({record})");
+                }
+            }
+            assert_eq!(claude_session_deliverable(Some(&record)), deliverable);
+            assert_eq!(claude_session_busy(Some(&record)), busy);
+        }
+    }
+
+    #[test]
     fn claude_status_classification_and_reforge_settle_identity_545_544() {
         let rec = |status: &str| serde_json::json!({"status": status, "sessionId": "sess-1"});
         assert!(claude_session_deliverable(Some(&rec("idle"))));
@@ -24104,8 +24284,6 @@ exit 1"#,
         assert!(!claude_session_deliverable(Some(&rec("running"))));
         assert!(!claude_session_deliverable(None));
         assert!(!claude_session_deliverable(Some(&serde_json::json!({}))));
-        assert!(claude_session_idle(Some(&rec("idle"))));
-        assert!(!claude_session_idle(Some(&rec("shell"))));
         // Reforge settle: only a changed native session id confirms the reset.
         assert!(claude_reforge_settled(
             "sess-1",

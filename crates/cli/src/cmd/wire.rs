@@ -12,7 +12,9 @@ use ferrohost_claude_route_evidence::{
     hook::{self as claude_hook, HookEvent},
     messaging_socket_pid, sessions_root,
 };
-use ferrohost_grok_route_evidence::HOOK_EVENT_ENV as GROK_HOOK_EVENT_ENV;
+use ferrohost_codex_route_evidence as codex_route;
+use ferrohost_grok_route_evidence as grok_route;
+use ferrohost_muse_route_evidence as muse_route;
 use fl_core::agent::{
     AgentRecord, AgentRegistrationPolicy, AgentRole, AgentStatus, RegisterAgentArgs, reports_to,
     validate_agent_identity,
@@ -1098,38 +1100,12 @@ fn lock_standalone_route_registration(
     ))
 }
 
-/// Remove just this persona from the external Muse restore list, preserving other entries.
+/// Remove the persona from the external Muse restore list for the current home.
 fn prune_muse_roster(persona: &str) -> std::io::Result<()> {
-    use std::io::Write;
     let Some(home) = std::env::var_os("HOME") else {
         return Ok(());
     };
-    let path = PathBuf::from(home).join(".config/muse/active-sessions.json");
-    let raw = match std::fs::read(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let mut value: Value = serde_json::from_slice(&raw).map_err(std::io::Error::other)?;
-    let object = value.as_object_mut().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Muse roster must be a JSON object",
-        )
-    })?;
-    let before = object.len();
-    object.retain(|name, _| !name.eq_ignore_ascii_case(persona.trim()));
-    if object.len() == before {
-        return Ok(());
-    }
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().expect("roster has parent"))?;
-    if let Ok(metadata) = std::fs::metadata(&path) {
-        temp.as_file().set_permissions(metadata.permissions())?;
-    }
-    serde_json::to_writer_pretty(&mut temp, &value).map_err(std::io::Error::other)?;
-    writeln!(temp)?;
-    temp.persist(&path).map_err(|error| error.error)?;
-    Ok(())
+    fl_vendor_adapters::prune_muse_restore_roster(Path::new(&home), persona)
 }
 
 pub(crate) fn remove_caller_route(env: &StateEnv<'_>, persona: &str) -> Result<(), String> {
@@ -2192,11 +2168,13 @@ fn vendor_hook_response(
     if claude_hook::stop_hook_active(&payload) {
         return Ok(json!({}));
     }
-    let env_grok_event = std::env::var(GROK_HOOK_EVENT_ENV).ok();
+    let env_grok_event = std::env::var(grok_route::HOOK_EVENT_ENV).ok();
+    let grok_event = grok_route::hook_event_field(&payload);
+    let muse_event = muse_route::hook_event_field(&payload);
     let event = HookEvent::from_name(
         claude_hook::event_field(&payload)
-            .or_else(|| payload.get("hookEventName"))
-            .or_else(|| payload.get("event"))
+            .or(grok_event)
+            .or(muse_event)
             .and_then(Value::as_str)
             .or(env_grok_event.as_deref()),
     );
@@ -2205,8 +2183,8 @@ fn vendor_hook_response(
         .map(PathBuf::from)
         .unwrap_or_else(|| env.cwd.to_path_buf());
     let session_id = claude_hook::session_field(&payload)
-        .or_else(|| payload.get("sessionId"))
-        .or_else(|| payload.get("thread_id"))
+        .or_else(|| grok_route::hook_session_field(&payload))
+        .or_else(|| codex_route::hook_session_field(&payload))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
@@ -2225,11 +2203,12 @@ fn vendor_hook_response(
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let is_grok = vendor_str == Some("grok")
-        || tp_str.contains(".grok")
-        || std::env::var_os(GROK_HOOK_EVENT_ENV).is_some()
-        || payload.get("hookEventName").is_some();
-    let is_codex = vendor_str == Some("codex") || tp_str.contains(".codex");
+    let is_grok = vendor_str == Some(grok_route::VENDOR_ID)
+        || grok_route::hook_transcript_path_matches(&tp_str)
+        || std::env::var_os(grok_route::HOOK_EVENT_ENV).is_some()
+        || grok_event.is_some();
+    let is_codex = vendor_str == Some(codex_route::VENDOR_ID)
+        || codex_route::hook_transcript_path_matches(&tp_str);
     // Muse's `.claude-plugin` (`agent-bus-claude-hook`) invokes `fl wire hook claude` with a
     // Claude-shaped payload (`hook_event_name`, `session_id`, `cwd`) and no `vendor`, `event`, or
     // `transcript_path`. That subcommand sets `explicit_vendor=Some("claude")`, so the FS match
@@ -2254,10 +2233,9 @@ fn vendor_hook_response(
     {
         transcript_path = Some(path.clone());
     }
-    let is_muse = vendor_str == Some("muse")
-        || tp_str.contains(".muse")
-        || tp_str.contains("/muse/")
-        || payload.get("event").is_some()
+    let is_muse = vendor_str == Some(muse_route::VENDOR_ID)
+        || muse_route::hook_transcript_path_matches(&tp_str)
+        || muse_event.is_some()
         || muse_fs_match.is_some();
 
     // `grok -p` is a one-shot command, not an agent. It fires the same hooks as an interactive
@@ -2271,11 +2249,11 @@ fn vendor_hook_response(
     }
 
     let hook_vendor = if is_muse {
-        "muse"
+        muse_route::VENDOR_ID
     } else if is_grok {
-        "grok"
+        grok_route::VENDOR_ID
     } else if is_codex {
-        "codex"
+        codex_route::VENDOR_ID
     } else {
         vendor_str.unwrap_or("claude")
     };
@@ -2297,10 +2275,10 @@ fn vendor_hook_response(
                 .entries
                 .values()
                 .find(|entry| {
-                    matches!(
-                        &entry.route,
-                        VendorRoute::Codex { thread_id, .. } if thread_id == &session_id
-                    )
+                    entry
+                        .route
+                        .codex_binding()
+                        .is_some_and(|binding| binding.raw_thread_id() == session_id.as_str())
                 })
         {
             (entry.persona.clone(), PersonaSource::Transcript)
@@ -2361,23 +2339,19 @@ fn vendor_hook_response(
                 .filter(|s| !s.trim().is_empty()),
         })
     } else if is_grok && !session_id.is_empty() {
-        let mut cap = persona.clone();
-        if let Some(first) = cap.get_mut(0..1) {
-            first.make_ascii_uppercase();
-        }
         Some(VendorRoute::Grok {
             session_id: session_id.clone(),
             cwd: Some(hook_cwd.clone()),
-            tmux_target: Some(format!("{cap}:grok")),
+            tmux_target: Some(grok_route::default_tmux_target(&persona)),
             tmux_pane: std::env::var("TMUX_PANE")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
         })
     } else if is_codex && !session_id.is_empty() {
-        Some(VendorRoute::Codex {
-            thread_id: session_id.clone(),
-            cwd: Some(hook_cwd.clone()),
-        })
+        Some(VendorRoute::codex(
+            session_id.clone(),
+            Some(hook_cwd.clone()),
+        ))
     } else if !is_muse
         && !is_grok
         && !is_codex
@@ -2853,10 +2827,10 @@ fn hosted_supervisor_route(
         return None;
     }
     match captured {
-        VendorRoute::Codex { .. } => Some(VendorRoute::Codex {
-            thread_id: native_id.to_string(),
-            cwd: assignment.cwd.clone(),
-        }),
+        VendorRoute::Codex { .. } => Some(VendorRoute::codex(
+            native_id.to_string(),
+            assignment.cwd.clone(),
+        )),
         _ => incumbent.filter(|route| *route == captured).cloned(),
     }
 }
@@ -4294,6 +4268,41 @@ pub(crate) mod tests {
         assert_eq!(rig.route_of("jarvis"), Some(agy_route("conv-1")));
     }
 
+    #[test]
+    fn mixed_hook_payload_keeps_grok_and_codex_guards_when_muse_wins() {
+        let rig = HookRig::new(Some("jarvis"));
+        rig.grok_summary("headless", json!({"session_kind": "headless"}));
+        let headless = rig.run(
+            "claude",
+            json!({"hookEventName": null, "event": false, "sessionId": "headless", "thread_id": "other"}),
+        );
+        assert_eq!(headless, json!({}));
+        assert!(rig.route_of("jarvis").is_none());
+
+        let transcript = rig.dir.path().join("rollout.codex-copy.jsonl");
+        let mixed = json!({
+            "hookEventName": null,
+            "event": false,
+            "sessionId": "interactive",
+            "thread_id": "other",
+            "transcript_path": transcript,
+        });
+        assert_eq!(rig.run("claude", mixed.clone()), json!({}));
+        assert!(rig.route_of("jarvis").is_none());
+
+        std::fs::write(
+            &transcript,
+            r#"{"type":"user","content":"agent-msg register Freya"}"#,
+        )
+        .unwrap();
+        rig.run("claude", mixed);
+        assert!(rig.route_of("jarvis").is_none());
+        assert!(matches!(
+            rig.route_of("freya"),
+            Some(VendorRoute::Muse { session_id, .. }) if session_id == "interactive"
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_utf8_grok_event_signal_does_not_supply_an_event_name() {
@@ -4472,7 +4481,8 @@ pub(crate) mod tests {
         rig.run("grok", grok_hook_payload("sid-new"));
         assert!(matches!(
             rig.route_of("jarvis"),
-            Some(VendorRoute::Grok { session_id, .. }) if session_id == "sid-new"
+            Some(VendorRoute::Grok { session_id, tmux_target, .. })
+                if session_id == "sid-new" && tmux_target.as_deref() == Some("Jarvis:grok")
         ));
     }
 

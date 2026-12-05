@@ -2,6 +2,8 @@
 
 use super::facts::{ChangeField, Surface, Transport, Vendor, VendorFacts};
 use super::policy::{AutoApproval, Capability, Effect, PolicyError, Posture};
+use ferrohost_claude_settings_syntax::WORKSPACE_LOCAL_SETTINGS_PATH;
+use ferrohost_codex_config_syntax::CONFIG_FILE_NAME;
 use serde::{Deserialize, Serialize};
 
 /// Where a native file belongs. Symbolic: no `~` is ever resolved by the compiler.
@@ -31,8 +33,8 @@ impl ConfigTarget {
     /// The base and the relative location. Never contains `~`.
     pub fn location(self) -> (ConfigBase, &'static str) {
         match self {
-            ConfigTarget::ClaudeSettings => (ConfigBase::Workspace, ".claude/settings.local.json"),
-            ConfigTarget::CodexConfig => (ConfigBase::VendorHome, "config.toml"),
+            ConfigTarget::ClaudeSettings => (ConfigBase::Workspace, WORKSPACE_LOCAL_SETTINGS_PATH),
+            ConfigTarget::CodexConfig => (ConfigBase::VendorHome, CONFIG_FILE_NAME),
             ConfigTarget::CodexRules => (ConfigBase::VendorHome, "rules/ferroloop.rules"),
         }
     }

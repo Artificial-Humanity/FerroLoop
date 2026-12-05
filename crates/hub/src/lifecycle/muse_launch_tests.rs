@@ -9,6 +9,38 @@ use fl_core::at::At;
 use std::os::unix::net::UnixListener;
 use tempfile::TempDir;
 
+#[test]
+fn shared_tmux_address_preserves_legacy_spelling_and_runtime_units() {
+    for (target, shared, unit) in [
+        ("muse:ada", true, "muse:ada"),
+        ("muse:muse", true, "muse:muse"),
+        ("muse: ", true, "muse: "),
+        ("muse:ada:child", true, "muse:ada:child"),
+        ("muse:", false, "muse"),
+        ("muse", false, "muse"),
+        ("Muse:ada", false, "Muse"),
+        ("muse-copy:ada", false, "muse-copy"),
+        ("muse :ada", false, "muse "),
+        ("Ada:muse", false, "Ada"),
+        ("=muse:=ada", false, "=muse"),
+        ("", false, ""),
+    ] {
+        assert_eq!(is_muse_window_target(target), shared, "{target:?}");
+        assert_eq!(runtime_unit(target), unit, "{target:?}");
+    }
+    assert_eq!(
+        hosted_tmux_target("muse", "  Ada:child  "),
+        "muse:  Ada:child  "
+    );
+    assert_eq!(hosted_tmux_target("muse", ""), "muse:");
+    assert_eq!(hosted_tmux_target("Muse", "ada"), "Ada:Muse");
+    assert_eq!(hosted_tmux_target("codex", "ada"), "Ada:codex");
+    assert_eq!(
+        runtime_names("muse", "  Ada:child  "),
+        ("muse".into(), "  Ada:child  ".into())
+    );
+}
+
 fn req(persona: &str, vendor: &str) -> SpinUpRequest {
     SpinUpRequest {
         persona: persona.into(),
@@ -1023,6 +1055,56 @@ fn tmux_new_session_runs_the_launch_as_an_argument_vector() {
             "Take the name of Ada; $(rm -rf /) 'x'",
         ]
     );
+}
+
+#[test]
+fn shared_muse_tmux_spawn_preserves_command_and_launch_arguments() {
+    let dir = TempDir::new().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let launch = LaunchSpec {
+        env: vec![("AGENT_PERSONA".into(), "ada".into())],
+        argv: vec!["/bin/muse".into(), "Keep $HOME literal; say 'ready'".into()],
+    };
+    let window = " Ada:child ";
+    let hosted_id = " hosted-ada ";
+
+    for output_format in ["#{window_id}", "#{window_id}\t#{pane_pid}"] {
+        for (session_runs, command, session_flag, session_target) in [
+            (true, "new-window", "-t", "=muse:"),
+            (false, "new-session", "-s", "muse"),
+        ] {
+            assert_eq!(
+                tmux_muse_spawn_args_with_hosted_id(
+                    session_runs,
+                    window,
+                    Some(cwd),
+                    Some(&launch),
+                    hosted_id,
+                    output_format,
+                ),
+                [
+                    command,
+                    "-d",
+                    "-P",
+                    "-F",
+                    output_format,
+                    session_flag,
+                    session_target,
+                    "-n",
+                    window,
+                    "-c",
+                    cwd,
+                    "-e",
+                    "AGENT_PERSONA=ada",
+                    "-e",
+                    "FL_HOSTED_ID=hosted-ada",
+                    "--",
+                    "/bin/muse",
+                    "Keep $HOME literal; say 'ready'",
+                ]
+            );
+        }
+    }
 }
 
 #[test]

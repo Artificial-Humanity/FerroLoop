@@ -1,13 +1,11 @@
-//! FerroLoop's hosted Codex adapter. Launch admission and permission compilation are
-//! composed here with the Codex implementation in FerroHost.
+//! FerroLoop compatibility API for hosted Codex and Doctor.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ferrohost_adapter_codex::{
-    CODEX_BINARY, CODEX_BINARY_ENV_VAR, CodexVersionAdapter, archive_codex_target,
-    preflight_hosted_codex_daemon, prepare_hosted_launch, probe_codex_launch_auth,
-    resolve_hosted_binary, resolve_hosted_control_socket, validate_hosted_config_spec,
+    CODEX_BINARY, CODEX_BINARY_ENV_VAR, CodexVersionAdapter, HostedCodexAdapter,
+    resolve_hosted_binary, resolve_hosted_control_socket,
 };
 pub use ferrohost_adapter_codex::{
     CODEX_CONTROL_SOCKET_REL, CODEX_RPC_TIMEOUT, archive_codex_thread, interrupt_codex_turn,
@@ -41,6 +39,10 @@ impl CodexHostAdapter {
 
     pub fn with_rpc_timeout(rpc_timeout: Duration) -> Self {
         Self { rpc_timeout }
+    }
+
+    fn native(&self) -> HostedCodexAdapter {
+        HostedCodexAdapter::with_rpc_timeout(crate::CODEX_PERMISSION_FALLBACK, self.rpc_timeout)
     }
 
     /// Resolve the `codex` binary path using `FL_WIRE_CODEX_BIN`, `<home>/.local/bin/codex`,
@@ -125,32 +127,25 @@ impl Launch for CodexHostAdapter {
         &self,
         config_home: Option<&Path>,
     ) -> Result<(), LaunchPrerequisiteRefusal> {
-        self.preflight_launch_with_daemon(config_home).map(drop)
+        self.native().preflight_launch(config_home)
     }
 
     fn preflight_launch_with_daemon(
         &self,
         config_home: Option<&Path>,
     ) -> Result<Option<VendorDaemonLaunchEvidence>, LaunchPrerequisiteRefusal> {
-        preflight_hosted_codex_daemon(config_home).map(Some)
+        self.native().preflight_launch_with_daemon(config_home)
     }
 
     fn probe_launch_auth(&self, config_home: &Path, cwd: &Path) -> Option<LaunchSignInIssue> {
-        probe_codex_launch_auth(config_home, cwd)
+        self.native().probe_launch_auth(config_home, cwd)
     }
 
     fn prepare_launch(
         &self,
         request: &VendorLaunchRequest,
     ) -> Result<VendorLaunchPlan, VendorAdapterError> {
-        let permission_args = crate::host_permission_args(
-            fl_core::permissions::Vendor::Codex,
-            self.vendor_id(),
-            request.permission_args.as_deref(),
-            request.posture,
-            request.auto_approval,
-        )?;
-        prepare_hosted_launch(request, permission_args)
+        self.native().prepare_launch(request)
     }
 }
 
@@ -164,13 +159,13 @@ impl VendorHostAdapter for CodexHostAdapter {
         model: Option<&str>,
         thinking_effort: Option<&str>,
     ) -> Result<VendorConfigSpec, VendorAdapterError> {
-        validate_hosted_config_spec(model, thinking_effort)
+        self.native().validate_config(model, thinking_effort)
     }
 }
 
 impl Session for CodexHostAdapter {
     fn archive(&self, target: &TeardownTarget) -> Result<TeardownOutcome, VendorAdapterError> {
-        archive_codex_target(target, self.rpc_timeout)
+        self.native().archive(target)
     }
 }
 

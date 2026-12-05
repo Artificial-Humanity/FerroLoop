@@ -11,8 +11,8 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::{
-    RouteEntry, RouteTable, VendorRoute, antigravity_route, claude_route, codex_route, grok_route,
-    muse_route, parse_legacy_route_item,
+    RouteEntry, RouteEntryInput, RouteTable, VendorRoute, antigravity_route, claude_route,
+    codex_route, grok_route, muse_route, parse_legacy_route_item,
 };
 const FORMAT_KEY: &str = "route_format";
 const FORMAT_V1: &str = "ferrowire-route-envelope-v1";
@@ -91,19 +91,45 @@ pub(super) fn has_format_marker(raw: &[u8]) -> bool {
     probe.non_object_marker || (probe.saw_marker && probe.entries.is_some_and(raw_wrapped_entries))
 }
 
-/// Convert a duplicate-checked envelope snapshot to the existing typed route
-/// table. Reuse the checked legacy parser for the projected entry metadata so
-/// both representations apply the same alias, timestamp, and field rules.
+/// Decode the envelope route field directly while sharing row metadata and
+/// checked table validation with the legacy format.
 pub(crate) fn decode_versioned_route_snapshot(mut value: Value) -> Option<RouteTable> {
     let object = value.as_object_mut()?;
     if object.remove(FORMAT_KEY)?.as_str()? != FORMAT_V1 {
         return None;
     }
-    for entry in object.get_mut("entries")?.as_object_mut()?.values_mut() {
-        let route = entry.get_mut("route")?;
-        *route = serde_json::to_value(decode_route(std::mem::take(route))?).ok()?;
+    let entries = object
+        .get("entries")?
+        .as_object()?
+        .iter()
+        .map(|(key, entry)| {
+            let entry = RouteEntryInput::<EnvelopeRoute>::deserialize(entry).ok()?;
+            Some((key.clone(), entry.into_entry(|route| route.0)))
+        })
+        .collect::<Option<_>>()?;
+    let registration_diagnostics = object
+        .get("registration_diagnostics")
+        .map(Vec::deserialize)
+        .transpose()
+        .ok()?
+        .unwrap_or_default();
+    let table = RouteTable {
+        entries,
+        registration_diagnostics,
+        ..RouteTable::default()
+    };
+    // EnvelopeRoute has already validated the envelope and its payload fields.
+    RouteTable::check_wrapped_writer_table(object, table, |_, _| true)
+}
+
+struct EnvelopeRoute(VendorRoute);
+
+impl<'de> Deserialize<'de> for EnvelopeRoute {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        decode_route(Value::deserialize(deserializer)?)
+            .map(Self)
+            .ok_or_else(|| serde::de::Error::custom("invalid route envelope"))
     }
-    RouteTable::decode_wrapped_writer_table(&value)
 }
 
 #[derive(Deserialize)]
@@ -360,10 +386,12 @@ mod tests {
     fn versioned_route_snapshot_loads_all_route_shapes_and_can_save_as_legacy() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("routes.json");
-        let (mut next, typed) = envelope_disk_fixture();
+        let (mut next, mut typed) = envelope_disk_fixture();
         let entries = next["entries"].as_object_mut().unwrap();
-        let ada = entries.remove("ada").unwrap();
+        let mut ada = entries.remove("ada").unwrap();
+        ada["persona"] = serde_json::json!(" ADA ");
         entries.insert("AdA".into(), ada);
+        typed["entries"]["ada"]["persona"] = serde_json::json!(" ADA ");
         let bytes = serde_json::to_vec(&next).unwrap();
         fs::write(&path, &bytes).unwrap();
 
@@ -393,6 +421,53 @@ mod tests {
             RouteTable::load_for_write(Some(&path)).unwrap().entries,
             checked.entries
         );
+    }
+
+    #[test]
+    fn wrapped_route_snapshots_share_diagnostic_defaults_sanitization_and_retention() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let (mut versioned, mut legacy) = envelope_disk_fixture();
+        let mut diagnostic = versioned["registration_diagnostics"][0].clone();
+        diagnostic.as_object_mut().unwrap().remove("count");
+        diagnostic["future"] = serde_json::json!({"nested": true});
+        let diagnostics: Vec<_> = (0..65)
+            .map(|index| {
+                let mut row = diagnostic.clone();
+                row["persona"] = serde_json::json!(format!(" Diag-{index} "));
+                row["incumbent_hosted_id"] = serde_json::json!("not a hosted identity");
+                row["challenger_generation"] = serde_json::json!(" valid-generation ");
+                row
+            })
+            .collect();
+        versioned["registration_diagnostics"] = serde_json::json!(diagnostics);
+        legacy["registration_diagnostics"] = versioned["registration_diagnostics"].clone();
+
+        let mut saved = Vec::new();
+        for snapshot in [versioned, legacy] {
+            fs::write(&path, snapshot.to_string()).unwrap();
+            let recovery = RouteTable::load(Some(&path));
+            let checked = RouteTable::load_for_write(Some(&path)).unwrap();
+            assert_eq!(
+                recovery.registration_diagnostics,
+                checked.registration_diagnostics
+            );
+            let retained = &checked.registration_diagnostics;
+            assert_eq!(retained.len(), 64);
+            assert_eq!(retained[0].persona, "diag-1");
+            assert_eq!(retained[63].persona, "diag-64");
+            for row in retained {
+                assert_eq!(row.count, 1);
+                assert_eq!(row.incumbent_hosted_id, None);
+                assert_eq!(
+                    row.challenger_generation.as_deref(),
+                    Some("valid-generation")
+                );
+            }
+            checked.save(Some(&path)).unwrap();
+            saved.push(fs::read(&path).unwrap());
+        }
+        assert_eq!(saved[0], saved[1]);
     }
 
     #[test]
@@ -563,6 +638,8 @@ mod tests {
             ),
             ("/entries/dee/route/payload/tmux_pane", serde_json::json!(7)),
             ("/entries/cy/route", typed["entries"]["cy"]["route"].clone()),
+            ("/registration_diagnostics", serde_json::json!(null)),
+            ("/registration_diagnostics/0/count", serde_json::json!("1")),
         ] {
             let mut candidate = next.clone();
             *candidate.pointer_mut(pointer).unwrap() = value;
@@ -571,6 +648,21 @@ mod tests {
         let mut collision = next.clone();
         collision["entries"]["ADA"] = next["entries"]["ada"].clone();
         invalid.push(("alias collision", collision.to_string()));
+        let mut collision = next.clone();
+        collision["entries"]["bea"]["persona"] = serde_json::json!(" ADA ");
+        invalid.push(("persona collision", collision.to_string()));
+        let mut missing_id = next.clone();
+        missing_id["entries"]["cy"]["route"]
+            .as_object_mut()
+            .unwrap()
+            .remove("native_id");
+        invalid.push(("missing native ID", missing_id.to_string()));
+        let mut unknown_null = next.clone();
+        unknown_null["entries"]["ada"]["future"] = Value::Null;
+        invalid.push(("unknown null entry field", unknown_null.to_string()));
+        let mut webhook_null = next.clone();
+        webhook_null["entries"]["gia"]["route"]["native_id"] = Value::Null;
+        invalid.push(("present null webhook ID", webhook_null.to_string()));
         for (scope, key) in [
             ("", "extra"),
             ("/entries/ada", "registration"),
@@ -589,6 +681,7 @@ mod tests {
             invalid.push((key, candidate.to_string()));
         }
         let next_raw = next.to_string();
+        let duplicate_diagnostic = r#""future":{"nested":false,"nested":true},"count":2"#;
         for (field, prior, duplicate) in [
             (
                 "nested payload",
@@ -605,6 +698,7 @@ mod tests {
                 r#""vendor":"grok""#,
                 r#""vendor":"unknown","vendor":"grok""#,
             ),
+            ("diagnostic extension", r#""count":2"#, duplicate_diagnostic),
         ] {
             assert!(next_raw.contains(prior));
             invalid.push((field, next_raw.replacen(prior, duplicate, 1)));

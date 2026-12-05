@@ -7,16 +7,18 @@
 //! `FL_HUB_CLAUDE_BIN` is set.
 
 use std::cell::Cell;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ferrohost_allowance_window_evidence::decode_allowance_window;
 use ferrohost_antigravity_model_evidence::quota as agy_quota;
-use ferrohost_antigravity_route_evidence::QuotaRpc;
+use ferrohost_antigravity_route_evidence::{CSRF_TOKEN_ENV, LS_ADDRESS_ENV, QuotaRpc};
+use ferrohost_antigravity_transcript_evidence as agy_transcript;
 use ferrohost_claude_quota_evidence::{self as claude_quota, OAuthEndpoint};
 use ferrohost_claude_transcript_evidence::{RateLimitObservation, decode_rate_limit};
 use ferrohost_muse_quota_evidence as muse_quota;
@@ -25,8 +27,7 @@ use fl_exec::child_env::{child_env, helper_env};
 use serde_json::Value;
 
 use crate::discovery::{
-    QuotaWindowUsage, SessionQuotaUsage, json_f64, parse_iso8601_unix_millis,
-    parse_timestamp_value_ms,
+    QuotaWindowUsage, SessionQuotaUsage, parse_iso8601_unix_millis, parse_timestamp_value_ms,
 };
 
 fn now_ms() -> u64 {
@@ -221,34 +222,34 @@ fn claude_quota_uncached(
         )?;
         parse_json_document(&raw)
     });
-    let auth_tier = auth
-        .as_ref()
-        .and_then(claude_quota::subscription_type)
-        .map(ToOwned::to_owned);
-    let creds = credentials_path(home_override).and_then(|path| read_claude_credentials(&path));
+    let auth_tier = auth.as_ref().and_then(claude_quota::subscription_type);
+    let credentials_doc = credentials_path(home_override)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let creds = credentials_doc.as_ref().and_then(claude_quota::credentials);
+    let allow_live = home_override.is_none();
     let mut quota = if let Some((doc, observed_at_ms)) = override_json {
         quota_from_claude_usage(claude_quota::usage(&doc)).map(|mut q| {
             q.observed_at_ms = observed_at_ms;
             q
         })
-    } else if let Some(creds) = creds.as_ref() {
-        if let Some(embedded) = creds.embedded.clone() {
-            Some(embedded)
-        } else if home_override.is_none() && creds.has_rate_limit_tier {
-            creds
-                .token
-                .as_deref()
-                .and_then(fetch_claude_oauth_usage)
-                .and_then(|value| quota_from_claude_usage(claude_quota::usage(&value)))
-                .map(|mut q| {
-                    q.observed_at_ms = Some(now_ms());
-                    q
-                })
-        } else {
-            None
-        }
     } else {
-        None
+        creds
+            .as_ref()
+            .and_then(|creds| {
+                creds.select_usage(
+                    allow_live,
+                    quota_from_claude_usage,
+                    fetch_claude_oauth_usage,
+                )
+            })
+            .map(|selected| match selected {
+                claude_quota::SelectedUsage::Embedded(quota) => quota,
+                claude_quota::SelectedUsage::Live(mut quota) => {
+                    quota.observed_at_ms = Some(now_ms());
+                    quota
+                }
+            })
     }
     .unwrap_or(SessionQuotaUsage {
         tier: None,
@@ -257,53 +258,19 @@ fn claude_quota_uncached(
         exhausted_reason: None,
         observed_at_ms: (auth.is_some() && creds.is_none()).then(now_ms),
     });
-    // `subscriptionType` is written once at `claude auth login`, so the
-    // credentials file and `claude auth status` stay on the old plan after an
-    // upgrade. `~/.claude.json` and the live profile track the account.
-    let fresh_tier = resolve_claude_tier(
+    quota.tier = claude_quota::resolve_tier(
         claude_json_plan(home_override),
-        home_override.is_none(),
-        || {
-            creds
-                .as_ref()
-                .and_then(|creds| creds.token.as_deref())
-                .and_then(fetch_claude_oauth_profile)
-                .and_then(|profile| claude_quota::plan_from_profile(&profile))
-        },
+        allow_live,
+        creds.as_ref(),
+        fetch_claude_oauth_profile,
         auth_tier,
+        quota.tier,
     );
-    if let Some(tier) = fresh_tier {
-        quota.tier = Some(tier);
-    } else if quota.tier.is_none()
-        && let Some(creds) = creds.as_ref()
-    {
-        quota.tier = creds.tier.clone();
-    }
     if quota.tier.is_none() && quota.primary_window.is_none() && quota.secondary_window.is_none() {
         None
     } else {
         Some(quota)
     }
-}
-
-/// Picks the Claude plan tier. `~/.claude.json` wins when it names a plan
-/// above `pro`; otherwise the live profile (fetched lazily, only when
-/// `query_profile` is set and the json plan is missing or `pro`) may upgrade
-/// it; `auth_tier` is the last resort.
-fn resolve_claude_tier(
-    json_plan: Option<String>,
-    query_profile: bool,
-    live_profile: impl FnOnce() -> Option<String>,
-    auth_tier: Option<String>,
-) -> Option<String> {
-    let mut fresh_tier = json_plan;
-    if query_profile
-        && matches!(fresh_tier.as_deref(), None | Some("pro"))
-        && let Some(live) = live_profile()
-    {
-        fresh_tier = Some(live);
-    }
-    fresh_tier.or(auth_tier)
 }
 
 /// Where to find the Antigravity language server for a quota read, and which model the
@@ -453,11 +420,11 @@ fn agy_live_endpoint(
             .filter(|v| !v.is_empty())
             .map(ToOwned::to_owned)
     };
-    let csrf = clean(target.csrf).or_else(|| from_env("ANTIGRAVITY_CSRF_TOKEN"))?;
+    let csrf = clean(target.csrf).or_else(|| from_env(CSRF_TOKEN_ENV))?;
     if csrf.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
-    let addresses = [clean(target.address), from_env("ANTIGRAVITY_LS_ADDRESS")];
+    let addresses = [clean(target.address), from_env(LS_ADDRESS_ENV)];
     let port = addresses.into_iter().flatten().find_map(|addr| {
         let port = fl_wire::identity::agy_ls_port(&addr)?;
         // A cached answer (hit or miss) means the port was just tried; skip the connect probe.
@@ -590,29 +557,22 @@ pub(crate) fn antigravity_exhausted_entry(raw: &str) -> Option<(String, Option<u
     let mut latest = None;
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || (!trimmed.contains("ERROR_MESSAGE") && !trimmed.contains("PLANNER_RESPONSE"))
-        {
+        if trimmed.is_empty() || !agy_transcript::has_rate_limit_row_marker(trimmed) {
             continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        match value.get("type").and_then(Value::as_str) {
+        match agy_transcript::decode_rate_limit(&value, is_rate_text) {
+            agy_transcript::RateLimitObservation::Unchanged => {}
             // A later planner turn means the earlier quota error is no longer current.
-            Some("PLANNER_RESPONSE") => latest = None,
-            Some("ERROR_MESSAGE") => {
-                let Some(error) = value.get("error").and_then(Value::as_str) else {
-                    continue;
-                };
-                if is_rate_text(error) {
-                    latest = Some((
-                        error.to_string(),
-                        value.get("created_at").and_then(parse_timestamp_value_ms),
-                    ));
-                }
+            agy_transcript::RateLimitObservation::Cleared => latest = None,
+            agy_transcript::RateLimitObservation::Reported { reason, timestamp } => {
+                latest = Some((
+                    reason.to_owned(),
+                    timestamp.and_then(parse_timestamp_value_ms),
+                ));
             }
-            _ => {}
         }
     }
     latest
@@ -826,58 +786,15 @@ fn quota_from_claude_usage(usage: claude_quota::Usage<'_>) -> Option<SessionQuot
 }
 
 fn window_from_usage(value: &Value, default_minutes: Option<u64>) -> Option<QuotaWindowUsage> {
-    let used_percent = json_f64(value.get("usedPercent"))
-        .or_else(|| json_f64(value.get("used_percent")))
-        .or_else(|| json_f64(value.get("utilization")))
-        .or_else(|| json_f64(value.get("used_percentage")))?;
-    let resets_at_ms = resets_ms(value);
-    if resets_at_ms.is_some_and(|reset| reset <= now_ms()) {
+    let window = decode_allowance_window(value, parse_iso8601_unix_millis)?;
+    if window.resets_at_ms.is_some_and(|reset| reset <= now_ms()) {
         return None;
     }
-    let window_minutes = value
-        .get("windowDurationMins")
-        .and_then(Value::as_u64)
-        .or_else(|| value.get("window_minutes").and_then(Value::as_u64))
-        .or(default_minutes);
     Some(QuotaWindowUsage {
-        used_percent,
-        window_minutes,
-        resets_at_ms,
+        used_percent: window.used_percent,
+        window_minutes: window.window_minutes().or(default_minutes),
+        resets_at_ms: window.resets_at_ms,
     })
-}
-
-fn resets_ms(value: &Value) -> Option<u64> {
-    if let Some(ms) =
-        json_u64(value.get("resetsAtMs")).or_else(|| json_u64(value.get("resets_at_ms")))
-    {
-        return Some(ms);
-    }
-    let raw = value.get("resets_at").or_else(|| value.get("resetsAt"))?;
-    if let Some(text) = raw.as_str() {
-        return parse_iso8601_unix_millis(text.trim().trim_end_matches('.'));
-    }
-    let n = json_u64(Some(raw))?;
-    if n == 0 {
-        return None;
-    }
-    if n < 1_000_000_000_000 {
-        Some(n.saturating_mul(1000))
-    } else {
-        Some(n)
-    }
-}
-
-fn json_u64(value: Option<&Value>) -> Option<u64> {
-    let value = value?;
-    value
-        .as_u64()
-        .or_else(|| value.as_i64().filter(|n| *n >= 0).map(|n| n as u64))
-        .or_else(|| {
-            value
-                .as_f64()
-                .filter(|n| n.is_finite() && *n >= 0.0)
-                .map(|n| n as u64)
-        })
 }
 
 /// Claude Code refreshes the local account document after an account change.
@@ -890,33 +807,11 @@ fn claude_json_plan(home_override: Option<&Path>) -> Option<String> {
     claude_quota::local_account_plan(&value)
 }
 
-struct ClaudeCredentials {
-    tier: Option<String>,
-    has_rate_limit_tier: bool,
-    token: Option<String>,
-    embedded: Option<SessionQuotaUsage>,
-}
-
 fn credentials_path(home_override: Option<&Path>) -> Option<PathBuf> {
     let home = home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
     Some(claude_quota::credentials_path(&home))
-}
-
-fn read_claude_credentials(path: &Path) -> Option<ClaudeCredentials> {
-    let raw = fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
-    let evidence = claude_quota::credentials(&value)?;
-    Some(ClaudeCredentials {
-        tier: evidence.subscription_type.map(ToOwned::to_owned),
-        has_rate_limit_tier: evidence.has_rate_limit_tier,
-        token: evidence.access_token.map(ToOwned::to_owned),
-        embedded: evidence
-            .embedded_usage
-            .into_iter()
-            .find_map(quota_from_claude_usage),
-    })
 }
 
 fn fetch_claude_oauth_usage(token: &str) -> Option<Value> {
@@ -928,72 +823,10 @@ fn fetch_claude_oauth_profile(token: &str) -> Option<Value> {
 }
 
 fn fetch_claude_oauth_json(token: &str, endpoint: OAuthEndpoint) -> Option<Value> {
-    if token.is_empty()
-        || token
-            .chars()
-            .any(|ch| ch == '"' || ch == '\n' || ch == '\r' || ch == '\\')
-    {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        fetch_claude_oauth_unix(token, endpoint)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = endpoint;
-        None
-    }
-}
-
-#[cfg(unix)]
-fn fetch_claude_oauth_unix(token: &str, endpoint: OAuthEndpoint) -> Option<Value> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let name = format!(
-        "fl-hub-claude-usage-{}-{}.cfg",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let path = std::env::temp_dir().join(name);
-    let _cleanup = TempSecret(&path);
-    let curl_timeout = PROBE_TIMEOUT.as_secs().to_string();
-    let body = format!(
-        "silent\nmax-time = {curl_timeout}\n{}",
-        endpoint.curl_config_request(token)
-    );
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .ok()?;
-    file.write_all(body.as_bytes()).ok()?;
-    drop(file);
-    let raw = command_stdout(
-        Path::new("curl"),
-        &[
-            "--fail",
-            "--silent",
-            "--max-time",
-            &curl_timeout,
-            "--config",
-            &path.to_string_lossy(),
-        ],
-        None,
-        PROBE_TIMEOUT,
-    )?;
-    parse_json_document(&raw)
-}
-
-struct TempSecret<'a>(&'a Path);
-
-impl Drop for TempSecret<'_> {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(self.0);
-    }
+    claude_quota::probe_oauth(token, endpoint, PROBE_TIMEOUT, |bin, args, timeout| {
+        let raw = command_stdout(bin, args, None, timeout)?;
+        parse_json_document(&raw)
+    })
 }
 
 fn is_rate_text(text: &str) -> bool {
@@ -1032,53 +865,62 @@ mod tests {
     use fl_core::At;
     use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn resolve_claude_tier_prefers_json_and_fetches_profile_lazily() {
-        let s = |v: &str| Some(v.to_string());
-        let calls = Cell::new(0);
-        let live = |value: Option<String>| {
-            let calls = &calls;
-            move || {
-                calls.set(calls.get() + 1);
-                value
-            }
-        };
-        assert_eq!(
-            resolve_claude_tier(s("pro"), true, live(s("max")), None),
-            s("max")
-        );
-        assert_eq!(calls.get(), 1);
-        assert_eq!(
-            resolve_claude_tier(s("pro"), true, live(None), None),
-            s("pro")
-        );
-        assert_eq!(calls.get(), 2);
-        assert_eq!(
-            resolve_claude_tier(s("max"), true, live(s("pro")), s("pro")),
-            s("max")
-        );
-        assert_eq!(calls.get(), 2, "json max must not fetch the profile");
-        assert_eq!(
-            resolve_claude_tier(None, false, live(s("max")), s("pro")),
-            s("pro")
-        );
-        assert_eq!(calls.get(), 2, "query_profile=false must not fetch");
-        assert_eq!(
-            resolve_claude_tier(None, true, live(None), s("pro")),
-            s("pro")
-        );
-        assert_eq!(
-            resolve_claude_tier(None, true, live(s("max")), s("pro")),
-            s("max")
-        );
-        assert_eq!(calls.get(), 4);
-    }
-
     fn write_script(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
         let mut perms = fs::metadata(path).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn allowance_window_precedence_expiry_and_defaults() {
+        use serde_json::json;
+
+        let allowance = json!({
+            "usedPercent": "99",
+            "used_percent": -12.25,
+            "utilization": 10,
+            "windowDurationMins": 3.5,
+            "window_minutes": 20,
+            "resetsAtMs": -4,
+            "resets_at_ms": 4_102_444_800_000.5_f64,
+            "resets_at": "invalid",
+        });
+        let window = window_from_usage(&allowance, Some(300)).unwrap();
+        assert_eq!(window.used_percent, -12.25);
+        assert_eq!(window.window_minutes, Some(20));
+        assert_eq!(window.resets_at_ms, Some(4_102_444_800_000));
+
+        let now = now_ms();
+        for reset in [0, now.saturating_sub(1), now] {
+            assert!(
+                window_from_usage(
+                    &json!({"usedPercent": 10, "resetsAtMs": reset, "resetsAt": u64::MAX}),
+                    None,
+                )
+                .is_none()
+            );
+        }
+        for reset in [
+            json!(null),
+            json!("invalid"),
+            json!("  2100-01-01T00:00:00Z...  "),
+        ] {
+            let window = window_from_usage(
+                &json!({"used_percentage": 5, "resets_at": reset, "resetsAt": u64::MAX}),
+                Some(10_080),
+            )
+            .unwrap();
+            assert_eq!(window.used_percent, 5.0);
+            assert_eq!(window.window_minutes, Some(10_080));
+            assert_eq!(
+                window.resets_at_ms,
+                (reset == "  2100-01-01T00:00:00Z...  ").then_some(4_102_444_800_000)
+            );
+        }
+        assert!(
+            window_from_usage(&json!({"utilization": "10", "resetsAt": u64::MAX}), None).is_none()
+        );
     }
 
     #[test]
@@ -1172,12 +1014,31 @@ mod tests {
                 )),
                 json!({"tier":"auth-plan","primary_window":{"used_percent":7.0,"window_minutes":300},"observed_at_ms":123}),
             ),
+            (
+                "unusable override suppresses usable embedded windows",
+                r#"{"claudeAiOauth":{"subscriptionType":"stale","seven_day":{"utilization":8}}}"#,
+                "{}",
+                None,
+                Some((json!({"five_hour":{"used_percent":"invalid"}}), Some(123))),
+                json!({"tier":"stale"}),
+            ),
         ] {
             fs::write(&credentials, creds).unwrap();
             fs::write(&account, local).unwrap();
             let actual = claude_quota_uncached(Some(home.path()), auth_bin, override_usage);
             assert_eq!(serde_json::to_value(actual).unwrap(), expected, "{label}");
         }
+
+        fs::remove_file(&credentials).unwrap();
+        let before = now_ms();
+        let mut auth_only = claude_quota_uncached(Some(home.path()), Some(&auth), None).unwrap();
+        let observed = auth_only.observed_at_ms.take().unwrap();
+        assert!((before..=now_ms()).contains(&observed));
+        assert_eq!(
+            serde_json::to_value(auth_only).unwrap(),
+            json!({"tier":"auth-plan"})
+        );
+        assert!(claude_quota_uncached(Some(home.path()), None, None).is_none());
 
         for (profile, expected) in [
             (

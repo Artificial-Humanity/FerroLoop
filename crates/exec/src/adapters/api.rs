@@ -28,12 +28,13 @@ use crate::adapters::harness::{
     EXCERPT_LIMIT, GitSnapshot, LivenessSink, detect_host, now_at, truncate_utf8, usd_f64_to_micros,
 };
 use crate::runner::{AttemptError, AttemptOutcome, AttemptSpec, Runner};
+use ferrohost_contracts::http_completion::{CompletionHeaders, CompletionReply, CompletionRequest};
 use fl_core::ids::ProjectId;
 use fl_core::iri::Iri;
 use fl_core::log::AttemptStatus;
 use fl_core::telemetry::{AttemptHeartbeat, LivenessStatus, RateCard};
 use fl_core::vendor::{ApiDialect, VendorDescriptor, VendorTransport, validate_api_base_url};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -304,7 +305,7 @@ impl HttpApiAdapter {
             Err(why) => return refuse(&mut hb, why),
         };
 
-        let (url, headers, body) = build_request(
+        let CompletionRequest { url, headers, body } = build_request(
             self.dialect,
             &self.descriptor.id,
             &self.base_url,
@@ -361,9 +362,11 @@ impl HttpApiAdapter {
                     "`{}` exceeded its {}s timeout",
                     self.descriptor.id, spec.timeout_secs
                 ),
-                Parsed::default(),
+                CompletionReply::default(),
             ),
-            Err(CallError::Failed(why)) => (AttemptStatus::Crashed, why, Parsed::default()),
+            Err(CallError::Failed(why)) => {
+                (AttemptStatus::Crashed, why, CompletionReply::default())
+            }
             Ok((status, text)) if (200..300).contains(&status) => {
                 match parse_reply(self.dialect, &text) {
                     Some(p) => (AttemptStatus::Completed, p.text.clone(), p),
@@ -373,7 +376,7 @@ impl HttpApiAdapter {
                             "`{}` answered {status} with a body fl cannot read as a {:?} reply",
                             self.descriptor.id, self.dialect
                         ),
-                        Parsed::default(),
+                        CompletionReply::default(),
                     ),
                 }
             }
@@ -386,7 +389,7 @@ impl HttpApiAdapter {
                     // two halves.
                     error_message(&redact(&text, api_key.as_deref()))
                 ),
-                Parsed::default(),
+                CompletionReply::default(),
             ),
         };
         // A server may echo the key it was sent; no path may carry it into the outcome.
@@ -395,7 +398,7 @@ impl HttpApiAdapter {
         let cost_usd_micros = card.resolve_cost(
             parsed.tokens_in,
             parsed.tokens_out,
-            parsed.vendor_cost_usd_micros,
+            parsed.reported_cost_usd.and_then(usd_f64_to_micros),
         );
         let now = now_at();
         hb.heartbeat_at = now.clone();
@@ -481,9 +484,6 @@ fn output_cap(card: &RateCard, spec: &AttemptSpec, cap: u64) -> Result<u64, Stri
     Ok(room)
 }
 
-type Headers = Vec<(&'static str, String)>;
-
-/// The URL, headers and JSON body for one request. The key is only ever in `headers`.
 fn build_request(
     dialect: ApiDialect,
     vendor_id: &str,
@@ -492,56 +492,30 @@ fn build_request(
     instruction: &str,
     max_tokens: u64,
     api_key: Option<&str>,
-) -> (String, Headers, Value) {
-    let mut headers: Headers = vec![("content-type", "application/json".into())];
+) -> CompletionRequest {
     match dialect {
-        ApiDialect::OpenAiChatCompletions => {
-            if let Some(key) = api_key {
-                headers.push(("authorization", format!("Bearer {key}")));
-            }
-            // OpenAI's own newer models refuse `max_tokens`; every other server of this dialect
-            // still expects it.
-            let limit_field = if vendor_id == "openai-api" {
-                "max_completion_tokens"
-            } else {
-                "max_tokens"
-            };
-            let mut body = json!({
-                "model": model,
-                "messages": [{ "role": "user", "content": instruction }],
-            });
-            body[limit_field] = json!(max_tokens);
-            (format!("{base_url}/chat/completions"), headers, body)
-        }
-        ApiDialect::AnthropicMessages => {
-            if let Some(key) = api_key {
-                headers.push(("x-api-key", key.to_string()));
-            }
-            headers.push(("anthropic-version", "2023-06-01".into()));
-            (
-                format!("{base_url}/v1/messages"),
-                headers,
-                json!({
-                    "model": model,
-                    "max_tokens": max_tokens,
-                    "messages": [{ "role": "user", "content": instruction }],
-                }),
-            )
-        }
-        ApiDialect::GeminiGenerateContent => {
-            if let Some(key) = api_key {
-                // A header, not `?key=`: a URL ends up in logs and error text.
-                headers.push(("x-goog-api-key", key.to_string()));
-            }
-            (
-                format!("{base_url}/v1beta/models/{model}:generateContent"),
-                headers,
-                json!({
-                    "contents": [{ "role": "user", "parts": [{ "text": instruction }] }],
-                    "generationConfig": { "maxOutputTokens": max_tokens },
-                }),
-            )
-        }
+        ApiDialect::OpenAiChatCompletions => ferrohost_openai_chat_completions::build_request(
+            vendor_id,
+            base_url,
+            model,
+            instruction,
+            max_tokens,
+            api_key,
+        ),
+        ApiDialect::AnthropicMessages => ferrohost_anthropic_messages::build_request(
+            base_url,
+            model,
+            instruction,
+            max_tokens,
+            api_key,
+        ),
+        ApiDialect::GeminiGenerateContent => ferrohost_gemini_generate_content::build_request(
+            base_url,
+            model,
+            instruction,
+            max_tokens,
+            api_key,
+        ),
     }
 }
 
@@ -575,7 +549,7 @@ fn redact(text: &str, key: Option<&str>) -> String {
 /// error status is an answer, not an error.
 fn call_api(
     url: &str,
-    headers: &Headers,
+    headers: &CompletionHeaders,
     body: &Value,
     limit: Duration,
 ) -> Result<(u16, String), CallError> {
@@ -617,97 +591,11 @@ fn scrub(text: &str) -> String {
     truncate_utf8(text.to_string(), 300)
 }
 
-#[derive(Debug, Default)]
-struct Parsed {
-    text: String,
-    tokens_in: u64,
-    tokens_out: u64,
-    vendor_cost_usd_micros: Option<u64>,
-}
-
-fn u64_at(v: &Value, path: &[&str]) -> Option<u64> {
-    let mut cur = v;
-    for key in path {
-        cur = cur.get(*key)?;
-    }
-    cur.as_u64()
-}
-
-/// The reply's text and usage, or `None` when the body is not JSON or has no usage block of
-/// this dialect. A reply with usage but no text (cut off by the length limit, a tool call, a
-/// refusal) is still a billed reply: its text is empty and its usage is real.
-/// Cached input tokens are inside `tokens_in`.
-fn parse_reply(dialect: ApiDialect, body: &str) -> Option<Parsed> {
-    let v: Value = serde_json::from_str(body).ok()?;
-    if !v.is_object() {
-        return None;
-    }
-    let join_text = |parts: Option<&Vec<Value>>| -> String {
-        parts
-            .map(|parts| {
-                parts
-                    .iter()
-                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("")
-            })
-            .unwrap_or_default()
-    };
+fn parse_reply(dialect: ApiDialect, body: &str) -> Option<CompletionReply> {
     match dialect {
-        ApiDialect::OpenAiChatCompletions => {
-            v.get("usage").filter(|u| u.is_object())?;
-            // OpenRouter reports what it charged, in USD.
-            let vendor_cost = v
-                .pointer("/usage/cost")
-                .and_then(Value::as_f64)
-                .and_then(usd_f64_to_micros);
-            let text = match v.pointer("/choices/0/message/content") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Array(parts)) => join_text(Some(parts)),
-                // Null, absent (a tool call, a refusal) or of another shape: no text.
-                _ => String::new(),
-            };
-            Some(Parsed {
-                text,
-                // `prompt_tokens` already includes `prompt_tokens_details.cached_tokens`.
-                tokens_in: u64_at(&v, &["usage", "prompt_tokens"]).unwrap_or(0),
-                tokens_out: u64_at(&v, &["usage", "completion_tokens"]).unwrap_or(0),
-                vendor_cost_usd_micros: vendor_cost,
-            })
-        }
-        ApiDialect::AnthropicMessages => {
-            v.get("usage").filter(|u| u.is_object())?;
-            let text = join_text(v.get("content").and_then(Value::as_array));
-            let uncached = u64_at(&v, &["usage", "input_tokens"]).unwrap_or(0);
-            let created = u64_at(&v, &["usage", "cache_creation_input_tokens"]).unwrap_or(0);
-            let read = u64_at(&v, &["usage", "cache_read_input_tokens"]).unwrap_or(0);
-            Some(Parsed {
-                text,
-                tokens_in: uncached.saturating_add(created).saturating_add(read),
-                tokens_out: u64_at(&v, &["usage", "output_tokens"]).unwrap_or(0),
-                vendor_cost_usd_micros: None,
-            })
-        }
-        ApiDialect::GeminiGenerateContent => {
-            v.get("usageMetadata").filter(|u| u.is_object())?;
-            // Gemini 2.5 returns a `content` with no `parts` when thinking uses up
-            // `maxOutputTokens`.
-            let text = join_text(
-                v.pointer("/candidates/0/content/parts")
-                    .and_then(Value::as_array),
-            );
-            // `promptTokenCount` already includes `cachedContentTokenCount`; thinking tokens
-            // are billed as output.
-            let out = u64_at(&v, &["usageMetadata", "candidatesTokenCount"])
-                .unwrap_or(0)
-                .saturating_add(u64_at(&v, &["usageMetadata", "thoughtsTokenCount"]).unwrap_or(0));
-            Some(Parsed {
-                text,
-                tokens_in: u64_at(&v, &["usageMetadata", "promptTokenCount"]).unwrap_or(0),
-                tokens_out: out,
-                vendor_cost_usd_micros: None,
-            })
-        }
+        ApiDialect::OpenAiChatCompletions => ferrohost_openai_chat_completions::parse_reply(body),
+        ApiDialect::AnthropicMessages => ferrohost_anthropic_messages::parse_reply(body),
+        ApiDialect::GeminiGenerateContent => ferrohost_gemini_generate_content::parse_reply(body),
     }
 }
 
@@ -728,6 +616,7 @@ mod tests {
     use super::*;
     use fl_core::ids::{RecordId, seq_iri};
     use fl_core::vendor::{VendorRegistry, lookup_vendor};
+    use serde_json::json;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 

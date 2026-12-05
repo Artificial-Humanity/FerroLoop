@@ -15,9 +15,11 @@ ferrohost-muse-mcp-target = { path = "../../submodules/FerroHost/adapters/muse/m
 ferrohost-antigravity-permission-syntax = { path = "../../submodules/FerroHost/adapters/antigravity/permission-syntax" }
 ferrohost-claude-settings-syntax = { path = "../../submodules/FerroHost/adapters/claude/settings-syntax" }
 ferrohost-claude-terminal = { path = "../../submodules/FerroHost/adapters/claude/terminal" }
+ferrohost-codex-config-syntax = { path = "../../submodules/FerroHost/adapters/codex/config-syntax" }
 ferrohost-codex-permission-syntax = { path = "../../submodules/FerroHost/adapters/codex/permission-syntax" }
 ferrohost-grok-permission-syntax = { path = "../../submodules/FerroHost/adapters/grok/permission-syntax" }
 ferrohost-muse-permission-syntax = { path = "../../submodules/FerroHost/adapters/muse/permission-syntax" }
+ferrohost-tool-permission-syntax = { path = "../../submodules/FerroHost/adapters/tool-permission-syntax" }
 ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
 thiserror.workspace = true
 serde.workspace = true

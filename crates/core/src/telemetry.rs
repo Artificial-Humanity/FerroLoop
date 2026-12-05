@@ -25,11 +25,11 @@ pub enum AdapterKind {
 }
 
 crate::wire::wire_names!(AdapterKind as adapter_kind_wire {
-    Claude => "claude",
-    Codex => "codex",
-    Antigravity => "antigravity",
-    Muse => "muse",
-    Grok => "grok",
+    Claude => AdapterKind::Claude.vendor_id(),
+    Codex => AdapterKind::Codex.vendor_id(),
+    Antigravity => AdapterKind::Antigravity.vendor_id(),
+    Muse => AdapterKind::Muse.vendor_id(),
+    Grok => AdapterKind::Grok.vendor_id(),
 });
 crate::wire::wire_parse!(AdapterKind as adapter_kind_parse);
 

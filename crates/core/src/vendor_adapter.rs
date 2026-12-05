@@ -1,8 +1,7 @@
 //! Pure dependency-inversion (DI/IoC) contract for vendor host adapters and runtime ports.
 //!
-//! `fl-core` defines the traits ([`VendorHostAdapter`], [`VendorHostAdapterRegistry`],
-//! [`RuntimePort`]) and domain types for the vendor capability groups. [`VendorHostAdapter`]
-//! extends the [`Launch`] and [`Session`] contracts, which live in `ferrohost-contracts` and are
+//! `fl-core` owns [`VendorHostAdapterRegistry`] and [`RuntimePort`]. The [`VendorHostAdapter`],
+//! [`Launch`] and [`Session`] contracts and their data types live in `ferrohost-contracts` and are
 //! re-exported here:
 //!
 //! 1. **Identity & Lifecycle** — [`AdapterIdentityBinding`], [`AdapterReadiness`],
@@ -17,21 +16,22 @@
 //! rejection from post-write transport ambiguity so callers never blindly retry and cause
 //! duplicate turns.
 //!
-//! Concrete vendor implementations live in `fl-vendor-adapters` (`crates/vendor-adapters`)
-//! and are composed at `fl-cli` (`crates/cli`). `fl-hub`, `fl-wire`, and `fl-host` depend only
-//! on these `fl-core` traits and domain types and never on `fl-vendor-adapters`.
+//! Concrete hosted vendor implementations live in FerroHost and are composed at `fl-cli`
+//! (`crates/cli`). Hub, Wire, and Host consume the contracts without linking those implementations.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 pub use ferrohost_claude_session_maintenance::{
-    MAX_CLAUDE_TAIL_REPAIR_SCAN_BYTES, MAX_CLAUDE_TRANSCRIPT_READ_BYTES, classify_claude_turn_role,
-    claude_queued_prompt, estimate_claude_post_compaction_context, extract_claude_message_content,
-    find_claude_active_session_transcript_path, find_claude_session_transcript_path,
-    is_claude_skipped_record_type, repair_claude_session_transcript_tail,
+    ClaudeQueuedPromptEvidence, MAX_CLAUDE_TAIL_REPAIR_SCAN_BYTES,
+    MAX_CLAUDE_TRANSCRIPT_READ_BYTES, classify_claude_turn_role, claude_queued_prompt,
+    claude_queued_prompt_evidence, estimate_claude_post_compaction_context,
+    extract_claude_message_content, find_claude_active_session_transcript_path,
+    find_claude_session_transcript_path, is_claude_skipped_record_type,
+    repair_claude_session_transcript_tail,
 };
 pub use ferrohost_claude_terminal::{
-    is_valid_session_id as is_valid_claude_session_id,
+    ClaudeWorkflowPath, claude_workflow_path, is_valid_session_id as is_valid_claude_session_id,
     validate_session_id as validate_claude_session_id,
     validate_transcript_path as validate_claude_transcript_path,
 };
@@ -44,13 +44,13 @@ pub use ferrohost_contracts::{
     valid_release_version,
 };
 
-// The Launch and Session contracts and their data types live in `ferrohost-contracts` too,
-// under the same names.
+// The hosted, launch and session contracts keep their existing public paths.
 pub use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, ConfigEffectiveScope,
     Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, PostCompactionContext, Session,
     TeardownOutcome, TeardownTarget, TerminalLaunch, TurnDeliveryOutcome, VendorAdapterError,
-    VendorConfigSpec, VendorDaemonLaunchEvidence, VendorLaunchPlan, VendorLaunchRequest,
+    VendorConfigSpec, VendorDaemonLaunchEvidence, VendorHostAdapter, VendorLaunchPlan,
+    VendorLaunchRequest,
 };
 
 // The Catalog contract is new in phase 2 and keeps its `ferrohost-contracts` names. They are
@@ -97,34 +97,6 @@ pub trait RuntimePort: fmt::Debug + Send + Sync {
 }
 
 use std::fmt;
-
-/// The host launch tier: a vendor adapter that implements the [`Launch`] and [`Session`]
-/// contracts from `ferrohost-contracts`. This trait retains the [binary override][Self::binary_env_var]
-/// and [configuration validation][Self::validate_config] compatibility methods for
-/// `CodexHostAdapter` and `ClaudeHostAdapter`.
-///
-/// The Hub calls the contract methods through this trait and falls back to the CLI tier
-/// (`fl_wire::vendor_adapter::VendorCliAdapter`) when no host adapter is registered or the host
-/// adapter refuses (#635).
-///
-/// A host adapter must override [`Launch::prepare_launch`] and [`Session::archive`]. Both have
-/// `Unsupported` defaults in `ferrohost-contracts`, so an adapter that forgets them still
-/// compiles, but the Hub then silently launches through the CLI tier and cannot archive the
-/// session. `fl-vendor-adapters` has a test that checks every adapter in its default registry.
-pub trait VendorHostAdapter: Launch + Session {
-    /// Optional environment variable overriding the binary path (for example `"FL_WIRE_CODEX_BIN"`).
-    fn binary_env_var(&self) -> Option<&str> {
-        None
-    }
-
-    /// Validate and normalize requested model and thinking-effort settings, returning their
-    /// effective scopes (`Immediate`, `NextTurn`, `RestartRequired`, `Unsupported`).
-    fn validate_config(
-        &self,
-        model: Option<&str>,
-        thinking_effort: Option<&str>,
-    ) -> Result<VendorConfigSpec, VendorAdapterError>;
-}
 
 /// Thread-safe dependency-injection registry mapping canonical vendor IDs to
 /// [`VendorHostAdapter`] implementations composed at the application boundary (`fl-cli`).

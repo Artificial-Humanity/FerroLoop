@@ -30,10 +30,10 @@ pub const MAX_TOTAL_SKILLS: usize = 500;
 pub const LAB_SKILLS_DIR: &str = "AI-Lab-AMD/skills";
 /// Skill dirs, relative to the user's home directory, in precedence order.
 pub const HOME_SKILLS_DIRS: [&str; 4] = [
-    ".agents/skills",
-    ".claude/skills",
-    ".codex/skills",
-    ".gemini/config/skills",
+    SKILLS_DIR,
+    ferrohost_claude_settings_syntax::HOME_SKILLS_DIR,
+    ferrohost_codex_config_syntax::HOME_SKILLS_DIR,
+    ferrohost_antigravity_route_evidence::HOME_SKILLS_DIR,
 ];
 /// Most directory entries examined per scan, so a huge directory cannot stall the request.
 /// The first this many names in sorted order are examined.
@@ -1084,6 +1084,53 @@ mod tests {
             get("ste"),
             "Rewrite text in ASD-STE100 Simplified Technical English"
         );
+    }
+
+    #[test]
+    fn home_skill_roots_keep_their_paths_and_precedence() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ws/root");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&root).unwrap();
+
+        for (dir, description, names) in [
+            (
+                ".agents/skills",
+                "agents",
+                &["agents-only", "agents-first"][..],
+            ),
+            (
+                ".claude/skills",
+                "claude",
+                &["agents-first", "claude-first"],
+            ),
+            (".codex/skills", "codex", &["claude-first", "codex-first"]),
+            (
+                ".gemini/config/skills",
+                "antigravity",
+                &["codex-first", "antigravity-only"],
+            ),
+        ] {
+            for name in names {
+                skill(&home.join(dir).join(name), name, description);
+            }
+        }
+
+        let catalog = list_commands_with_home(&root, Some(&home));
+        for (name, expected) in [
+            ("agents-only", "agents"),
+            ("agents-first", "agents"),
+            ("claude-first", "claude"),
+            ("codex-first", "codex"),
+            ("antigravity-only", "antigravity"),
+        ] {
+            let descriptions: Vec<_> = catalog
+                .iter()
+                .filter(|command| command.kind == "skill" && command.name == name)
+                .map(|command| command.description.as_str())
+                .collect();
+            assert_eq!(descriptions, [expected], "{name}");
+        }
     }
 
     #[test]

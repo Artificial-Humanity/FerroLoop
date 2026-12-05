@@ -1,12 +1,17 @@
 //! Wire selection and caller budgets for the local Codex control socket.
 
+use std::env;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ferrohost_codex_app_server_client as client;
-use ferrohost_codex_terminal::delivery::resolve_codex_control_socket;
+use ferrohost_codex_config_syntax::HOME_ENV as CODEX_HOME_ENV;
+use ferrohost_codex_terminal::CODEX_BINARY_ENV_VAR;
+use ferrohost_codex_terminal::delivery::{
+    CodexControlSocketError, resolve_codex_control_socket_path,
+};
 use serde::{Deserialize, Serialize};
 
 pub use client::{
@@ -24,17 +29,42 @@ pub const CODEX_QUEUE_INSPECT_TIMEOUT: Duration = Duration::from_millis(750);
 /// Where `/compact` goes. `Ok(None)` means "use `codex queue`" (the `FL_WIRE_CODEX_BIN` test
 /// override is set and there is no control-socket override). Empty values count as unset,
 /// except `codex_bin`, which is "set" whenever present (as the queue path treats it).
-pub(crate) fn resolve_control_socket(
+fn resolve_control_socket(
     sock_override: Option<&OsStr>,
     codex_bin: Option<&OsStr>,
     codex_home: Option<&OsStr>,
     home: Option<&OsStr>,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<PathBuf>, CodexControlSocketError> {
     let sock_override = sock_override.filter(|socket| !socket.is_empty());
     if sock_override.is_none() && codex_bin.is_some() {
         return Ok(None);
     }
-    resolve_codex_control_socket(sock_override, codex_home, home).map(Some)
+    resolve_codex_control_socket_path(sock_override, codex_home, home).map(Some)
+}
+
+/// A caller-supplied home bypasses all process environment overrides.
+pub(crate) fn resolve_control_socket_for_home(
+    home_override: Option<&Path>,
+) -> Result<Option<PathBuf>, CodexControlSocketError> {
+    if let Some(home) = home_override {
+        return resolve_control_socket(None, None, None, Some(home.as_os_str()));
+    }
+    resolve_control_socket(
+        env::var_os("FL_WIRE_CODEX_CONTROL_SOCK").as_deref(),
+        env::var_os(CODEX_BINARY_ENV_VAR).as_deref(),
+        env::var_os(CODEX_HOME_ENV).as_deref(),
+        env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Queue status can expose the failure reason without disclosing a configured home path.
+pub(crate) fn queue_status_socket_diagnostic(error: CodexControlSocketError) -> String {
+    match error {
+        CodexControlSocketError::RelativeCodexHome(_) => {
+            "CODEX_HOME must be an absolute path".to_owned()
+        }
+        CodexControlSocketError::MissingHome => error.to_string(),
+    }
 }
 
 /// Display-only Codex queue visibility snapshot for one registered persona route.
@@ -184,8 +214,10 @@ mod tests {
         );
         // A relative CODEX_HOME is refused, not resolved against the daemon's cwd.
         assert_eq!(
-            r(None, None, Some(&os("rel/codex")), Some(&home)),
-            Err("CODEX_HOME must be an absolute path, got `rel/codex`".into())
+            r(None, None, Some(&os("rel/codex")), Some(&home))
+                .unwrap_err()
+                .to_string(),
+            "CODEX_HOME must be an absolute path, got `rel/codex`"
         );
         // ... but an override still wins over it.
         assert_eq!(
@@ -201,9 +233,25 @@ mod tests {
             raw_override
         );
         // Nothing to go on.
-        let missing = Err("cannot locate the Codex app-server control socket: set FL_WIRE_CODEX_CONTROL_SOCK, CODEX_HOME or HOME".into());
+        let missing = Err(CodexControlSocketError::MissingHome);
         assert_eq!(r(None, None, None, None), missing);
         assert_eq!(r(None, None, Some(&os("")), Some(&os(""))), missing);
+    }
+
+    #[test]
+    fn queue_status_preserves_resolution_diagnostics_without_the_configured_path() {
+        let relative =
+            resolve_control_socket(None, None, Some(OsStr::new("relative/private")), None)
+                .unwrap_err();
+        assert_eq!(
+            queue_status_socket_diagnostic(relative),
+            "CODEX_HOME must be an absolute path"
+        );
+        let missing = resolve_control_socket(None, None, None, None).unwrap_err();
+        assert_eq!(
+            queue_status_socket_diagnostic(missing),
+            "cannot locate the Codex app-server control socket: set FL_WIRE_CODEX_CONTROL_SOCK, CODEX_HOME or HOME"
+        );
     }
 
     #[test]

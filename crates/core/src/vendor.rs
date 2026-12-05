@@ -215,12 +215,16 @@ pub fn lookup_vendor(id: &str) -> Option<VendorDescriptor> {
 impl AdapterKind {
     /// This kind's id in the vendor registry.
     pub const fn vendor_id(self) -> &'static str {
+        self.project_mcp_target().vendor_id
+    }
+
+    const fn project_mcp_target(self) -> McpProjectTarget {
         match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Antigravity => "antigravity",
-            Self::Muse => "muse",
-            Self::Grok => "grok",
+            Self::Claude => ferrohost_claude_mcp_target::PROJECT_MCP_TARGET,
+            Self::Codex => ferrohost_codex_mcp_target::PROJECT_MCP_TARGET,
+            Self::Antigravity => ferrohost_antigravity_mcp_target::PROJECT_MCP_TARGET,
+            Self::Muse => ferrohost_muse_mcp_target::PROJECT_MCP_TARGET,
+            Self::Grok => ferrohost_grok_mcp_target::PROJECT_MCP_TARGET,
         }
     }
 }
@@ -326,12 +330,13 @@ fn validate(d: &VendorDescriptor) -> Result<(), VendorError> {
     Ok(())
 }
 
-fn cli(target: McpProjectTarget, binary: &str) -> VendorDescriptor {
+fn cli(kind: AdapterKind) -> VendorDescriptor {
+    let target = kind.project_mcp_target();
     VendorDescriptor {
         id: target.vendor_id.to_string(),
         display_name: target.title.to_string(),
         transport: VendorTransport::SubscriptionCli {
-            default_binary: binary.to_string(),
+            default_binary: kind.default_binary().to_string(),
         },
         default_model: String::new(),
         default_context_window: 0,
@@ -372,11 +377,11 @@ fn api(
 fn builtin_vendors() -> Vec<VendorDescriptor> {
     use ApiDialect::{AnthropicMessages, GeminiGenerateContent, OpenAiChatCompletions};
     vec![
-        cli(ferrohost_claude_mcp_target::PROJECT_MCP_TARGET, "claude"),
-        cli(ferrohost_codex_mcp_target::PROJECT_MCP_TARGET, "codex"),
-        cli(ferrohost_antigravity_mcp_target::PROJECT_MCP_TARGET, "agy"),
-        cli(ferrohost_muse_mcp_target::PROJECT_MCP_TARGET, "muse"),
-        cli(ferrohost_grok_mcp_target::PROJECT_MCP_TARGET, "grok"),
+        cli(AdapterKind::Claude),
+        cli(AdapterKind::Codex),
+        cli(AdapterKind::Antigravity),
+        cli(AdapterKind::Muse),
+        cli(AdapterKind::Grok),
         api(
             "anthropic-api",
             "Anthropic API",

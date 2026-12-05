@@ -7,10 +7,13 @@ version.workspace = true
 
 [dependencies]
 ferrohost-antigravity-attempt = { path = "../../submodules/FerroHost/adapters/antigravity/attempt" }
+ferrohost-anthropic-messages = { path = "../../submodules/FerroHost/adapters/claude/messages" }
 ferrohost-claude-attempt = { path = "../../submodules/FerroHost/adapters/claude/attempt" }
 ferrohost-codex-attempt = { path = "../../submodules/FerroHost/adapters/codex/attempt" }
+ferrohost-gemini-generate-content = { path = "../../submodules/FerroHost/adapters/gemini/generate-content" }
 ferrohost-grok-attempt = { path = "../../submodules/FerroHost/adapters/grok/attempt" }
 ferrohost-muse-attempt = { path = "../../submodules/FerroHost/adapters/muse/attempt" }
+ferrohost-openai-chat-completions = { path = "../../submodules/FerroHost/adapters/openai/chat-completions" }
 ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
 fl-core = { path = "../core" }
 thiserror.workspace = true

@@ -1,8 +1,8 @@
 //! `POST /api/v1/runtimes/update`: run a subscription CLI's own self-update command.
 //!
 //! Owner only. The body is `{ "runtime": "claude" | "codex" | "grok" | "agy" | "muse" | "all" }`
-//! and nothing else: the command is a fixed table in this file ([`UPDATE_COMMANDS`]), the binary is
-//! the one [`find_binary`] resolves, there is no shell, and the caller supplies no argument.
+//! and nothing else. [`UPDATE_COMMANDS`] selects from fixed native commands. [`find_binary`]
+//! resolves the binary, the updater runs without a shell, and the caller supplies no argument.
 //! A runtime with no self-update subcommand (`muse` updates itself in the background) is
 //! `unsupported`; this file never guesses a package-manager install line.
 //!
@@ -38,6 +38,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use ferrohost_antigravity_route_evidence as antigravity_cli;
+use ferrohost_claude_terminal as claude_cli;
+use ferrohost_codex_terminal as codex_cli;
+use ferrohost_grok_terminal as grok_cli;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -65,27 +69,24 @@ pub struct UpdateSpec {
     pub argv: &'static [&'static str],
 }
 
-/// The self-update subcommand of each CLI that has one, from the `--help` of the installed CLI:
-/// `claude update` ("Check for updates and install if available"), `codex update` ("Update Codex
-/// to the latest version"), `grok update` ("Check for updates or install a specific version";
-/// with no flag it installs the latest) and `agy update` ("Update CLI"). `muse` has no update
-/// subcommand: its launcher script updates itself in the background.
+/// The native self-update commands allowed by the Hub. Muse's launcher updates
+/// itself in the background.
 pub const UPDATE_COMMANDS: [UpdateSpec; 4] = [
     UpdateSpec {
-        runtime: "claude",
-        argv: &["update"],
+        runtime: claude_cli::CLAUDE_BINARY,
+        argv: claude_cli::SELF_UPDATE_ARGS,
     },
     UpdateSpec {
-        runtime: "codex",
-        argv: &["update"],
+        runtime: codex_cli::CODEX_BINARY,
+        argv: codex_cli::SELF_UPDATE_ARGS,
     },
     UpdateSpec {
-        runtime: "grok",
-        argv: &["update"],
+        runtime: grok_cli::GROK_BINARY,
+        argv: grok_cli::SELF_UPDATE_ARGS,
     },
     UpdateSpec {
-        runtime: "agy",
-        argv: &["update"],
+        runtime: antigravity_cli::AGY_BINARY,
+        argv: antigravity_cli::SELF_UPDATE_ARGS,
     },
 ];
 

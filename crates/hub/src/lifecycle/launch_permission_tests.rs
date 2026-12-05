@@ -591,6 +591,252 @@ fn codex_native_presets_keep_their_reviewer_across_spin_up_and_restart() {
     }
 }
 
+#[test]
+fn fresh_http_spin_up_uses_the_validated_reviewer_for_receipts_and_argv() {
+    assert_http_spin_up_permission_snapshot(false);
+}
+
+#[test]
+fn fresh_http_spin_up_takes_a_new_permission_snapshot_after_sign_in() {
+    assert_http_spin_up_permission_snapshot(true);
+}
+
+fn save_reviewer(home: &Path, reviewer: AutoApproval) {
+    crate::settings::update(
+        home,
+        crate::settings::SettingsPatch {
+            auto_approval: Some([("codex".into(), Some(reviewer.to_string()))].into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+fn assert_http_spin_up_permission_snapshot(remote_control: bool) {
+    #[derive(Debug)]
+    struct ReviewerChangingRuntime<'a> {
+        fake: FakeRuntime,
+        home: &'a Path,
+        remote_control: bool,
+    }
+
+    impl SessionRuntime for ReviewerChangingRuntime<'_> {
+        fn preflight_spawn(&self, hosted_id: &str) -> Result<(), LifecycleError> {
+            assert_eq!(hosted_id, "codex:ada");
+            assert_eq!(
+                self.fake.env(self.home).auto_approval_for("codex"),
+                Some(AutoApproval::AskHuman)
+            );
+            // The lifecycle has already compiled the permission receipts.
+            save_reviewer(self.home, AutoApproval::VendorReviewer);
+            if self.remote_control {
+                TEST_REMOTE_CONTROL.with(|slot| slot.set(Some(false)));
+            }
+            Ok(())
+        }
+
+        fn spawn(
+            &self,
+            session: &str,
+            window: &str,
+            cwd: Option<&str>,
+            launch: Option<&LaunchSpec>,
+            hosted_id: &str,
+        ) -> bool {
+            self.fake.spawn(session, window, cwd, launch, hosted_id)
+        }
+
+        fn kill(&self, unit: &str, hosted_id: &str) -> bool {
+            self.fake.kill(unit, hosted_id)
+        }
+
+        fn exists(&self, unit: &str) -> bool {
+            self.fake.exists(unit)
+        }
+
+        fn owns(&self, unit: &str, hosted_id: &str) -> bool {
+            self.fake.owns(unit, hosted_id)
+        }
+    }
+
+    let fx = Fixture::new();
+    let _remote = TestRemoteControl::set(remote_control);
+    let _registries = Registries::install(true);
+    let store = MemStore::default();
+    let runtime = ReviewerChangingRuntime {
+        fake: FakeRuntime::default(),
+        home: fx.home.path(),
+        remote_control,
+    };
+    let env = LifecycleEnv {
+        runtime: &runtime,
+        ..runtime.fake.env(fx.home.path())
+    };
+    let probe_calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut request = req("ada", "codex");
+    let permission = if remote_control {
+        save_reviewer(fx.home.path(), AutoApproval::VendorReviewer);
+        let home = fx.home.path().to_path_buf();
+        let calls = probe_calls.clone();
+        TEST_LAUNCH_AUTH.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(move |_| {
+                calls.set(calls.get() + 1);
+                save_reviewer(&home, AutoApproval::AskHuman);
+                None
+            }));
+        });
+        let mut policy = PermissionPolicy::new(Posture::Auto, SandboxChoice::VendorDefault);
+        policy.unenforced_defaults = UnenforcedDefaults::Acknowledge;
+        request.permission_policy = Some(policy.clone());
+        LaunchPermission::Policy(policy)
+    } else {
+        save_reviewer(fx.home.path(), AutoApproval::AskHuman);
+        LaunchPermission::axes(Posture::Auto)
+    };
+    let out = with_lifecycle_fence(&env, "ada", "spin-up", |env| {
+        spin_up_http_fenced(&store, || Ok(&store), env, &request, "owner", Caller::Owner)
+    })
+    .unwrap();
+
+    assert_eq!(probe_calls.get(), u32::from(remote_control));
+    assert!(out.runtime_spawned);
+    assert_eq!(
+        env.auto_approval_for("codex"),
+        Some(AutoApproval::VendorReviewer)
+    );
+    assert!(!remote_control_enabled());
+    let expected = fl_wire::vendor_adapter::compile_launch_permission(
+        "codex",
+        &permission,
+        Some(AutoApproval::AskHuman),
+        remote_control,
+    )
+    .unwrap();
+    assert_eq!(out.permission_receipts, expected.receipts);
+    let argv = only_argv(&runtime.fake);
+    assert_carries_once(&argv, &expected.args, "validated ask-human reviewer");
+    assert_eq!(
+        argv.windows(2).any(|pair| pair == ["--remote", "unix://"]),
+        remote_control
+    );
+    let record = find_hosted_session(&store, &["codex:ada"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.launch_permission(), permission);
+}
+
+#[test]
+fn fresh_http_spin_up_keeps_validated_reviewer_when_occupied_slot_becomes_vacant() {
+    #[derive(Debug)]
+    struct ExitingRuntime<'a> {
+        fake: FakeRuntime,
+        home: &'a Path,
+    }
+
+    impl SessionRuntime for ExitingRuntime<'_> {
+        fn preflight_spawn(&self, hosted_id: &str) -> Result<(), LifecycleError> {
+            assert_eq!(hosted_id, "codex:ada");
+            assert_eq!(self.fake.exists_calls.get(), 1);
+            assert!(self.fake.is_live("Ada"));
+            assert_eq!(
+                self.fake.env(self.home).auto_approval_for("codex"),
+                Some(AutoApproval::AskHuman)
+            );
+            // The reuse check saw the old child. It exits before spawn admission.
+            self.fake.clear();
+            save_reviewer(self.home, AutoApproval::VendorReviewer);
+            Ok(())
+        }
+
+        fn preflight_implicit_spawn(
+            &self,
+            _target: &str,
+        ) -> Result<NativeSpawnAdmission, LifecycleError> {
+            panic!("the Codex Host adapter uses default spawn admission")
+        }
+
+        fn spawn(
+            &self,
+            session: &str,
+            window: &str,
+            cwd: Option<&str>,
+            launch: Option<&LaunchSpec>,
+            hosted_id: &str,
+        ) -> bool {
+            self.fake.spawn(session, window, cwd, launch, hosted_id)
+        }
+
+        fn kill(&self, unit: &str, hosted_id: &str) -> bool {
+            self.fake.kill(unit, hosted_id)
+        }
+
+        fn exists(&self, unit: &str) -> bool {
+            assert_eq!(unit, "Ada");
+            self.fake.exists(unit)
+        }
+
+        fn owns(&self, unit: &str, hosted_id: &str) -> bool {
+            self.fake.owns(unit, hosted_id)
+        }
+    }
+
+    let fx = Fixture::new();
+    let _remote = TestRemoteControl::set(false);
+    let _registries = Registries::install(true);
+    let store = MemStore::default();
+    let fake = FakeRuntime::default();
+    let request = req("ada", "codex");
+    save_reviewer(fx.home.path(), AutoApproval::AskHuman);
+    let initial = spin_up(
+        &store,
+        &fake.env(fx.home.path()),
+        &request,
+        "owner",
+        Caller::Owner,
+    )
+    .unwrap();
+    assert!(initial.runtime_spawned);
+    let record = find_hosted_session(&store, &[&initial.session_id])
+        .unwrap()
+        .unwrap();
+    assert!(
+        record
+            .hydration_generation
+            .as_deref()
+            .is_some_and(is_valid_hydration_generation)
+    );
+    fake.launches.borrow_mut().clear();
+    fake.exists_calls.set(0);
+
+    let runtime = ExitingRuntime {
+        fake,
+        home: fx.home.path(),
+    };
+    let env = LifecycleEnv {
+        runtime: &runtime,
+        ..runtime.fake.env(fx.home.path())
+    };
+    let out = with_lifecycle_fence(&env, "ada", "spin-up", |env| {
+        spin_up_http_fenced(&store, || Ok(&store), env, &request, "owner", Caller::Owner)
+    })
+    .unwrap();
+
+    assert!(out.runtime_spawned);
+    assert_eq!(out.permission_receipts, initial.permission_receipts);
+    let expected = fl_wire::vendor_adapter::compile_launch_permission(
+        "codex",
+        &LaunchPermission::axes(Posture::Auto),
+        Some(AutoApproval::AskHuman),
+        false,
+    )
+    .unwrap();
+    assert_carries_once(
+        &only_argv(&runtime.fake),
+        &expected.args,
+        "validated ask-human reviewer after the old child exits",
+    );
+}
+
 /// #697: a Codex policy whose external write allow compiles to an explicit writable root has no
 /// per-session form on a hosted (`--remote`) launch: Codex refuses the `writable_roots` override
 /// there. The spin-up is a 400 naming the server-side setting, through both launch tiers, and
