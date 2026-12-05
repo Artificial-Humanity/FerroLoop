@@ -146,7 +146,23 @@ impl Fixture {
     }
     fn owner_spin_up_with_status(
         &self,
+        command: Command,
+        request: Value,
+        expected_status: u16,
+        retry_busy_persona: Option<&str>,
+    ) -> Value {
+        self.owner_lifecycle(
+            command,
+            "/api/v1/sessions/spin-up",
+            request,
+            expected_status,
+            retry_busy_persona,
+        )
+    }
+    fn owner_lifecycle(
+        &self,
         mut command: Command,
+        path: &str,
         request: Value,
         expected_status: u16,
         retry_busy_persona: Option<&str>,
@@ -179,22 +195,16 @@ impl Fixture {
             .new_agent();
         let busy_error = retry_busy_persona
             .map(|persona| format!("lifecycle operation for `{persona}` is in progress"));
-        let deadline = retry_busy_persona.map(|_| Instant::now() + Duration::from_secs(3));
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let mut post = agent
-                .post(format!("{url}/api/v1/sessions/spin-up"))
+                .post(format!("{url}{path}"))
                 .header("Authorization", format!("Bearer {token}"));
-            if let Some(deadline) = deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                assert!(!remaining.is_zero(), "lifecycle lock did not clear");
-                post = post.config().timeout_global(Some(remaining)).build();
-            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "lifecycle lock did not clear");
+            post = post.config().timeout_global(Some(remaining)).build();
             let mut reply = post.send_json(&request).unwrap();
             let body: Value = reply.body_mut().read_json().unwrap();
-            assert_eq!(reply.status(), expected_status, "{request}: {body}");
-            let Some(deadline) = deadline else {
-                return body;
-            };
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(!remaining.is_zero(), "lifecycle lock did not clear: {body}");
             let lock_busy = reply.status() == 409
@@ -203,7 +213,10 @@ impl Fixture {
                     .zip(busy_error.as_deref())
                     .and_then(|(error, prefix)| error.strip_prefix(prefix))
                     .is_some_and(|detail| detail.is_empty() || detail.starts_with("; holder "));
-            if !lock_busy {
+            let store_busy = reply.status() == 409
+                && body["error"] == "workspace store is busy with another operation; retry";
+            if !lock_busy && !store_busy {
+                assert_eq!(reply.status(), expected_status, "{request}: {body}");
                 return body;
             }
             std::thread::sleep(remaining.min(Duration::from_millis(10)));

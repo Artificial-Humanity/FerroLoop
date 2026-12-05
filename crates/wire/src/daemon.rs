@@ -312,6 +312,7 @@ pub enum LocalRequest {
     RecordRegistrationDiagnostic {
         diagnostic: RouteRegistrationDiagnostic,
     },
+    RefreshRoutes,
     UnregisterRoute {
         persona: String,
     },
@@ -619,6 +620,7 @@ pub enum LocalResponse {
     RouteRegistered,
     RouteAlreadyRegistered,
     RegistrationDiagnosticRecorded,
+    RoutesRefreshed,
     RouteUnregistered,
     Subscribed,
     Status(DaemonStatus),
@@ -4399,6 +4401,15 @@ where
                     );
                 }
                 (LocalResponse::RegistrationDiagnosticRecorded, None)
+            }
+            LocalRequest::RefreshRoutes => {
+                let reply = match self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE) {
+                    Ok(_) => LocalResponse::RoutesRefreshed,
+                    Err(error) => LocalResponse::Error {
+                        message: error.to_string(),
+                    },
+                };
+                (reply, None)
             }
             LocalRequest::UnregisterRoute { persona } => {
                 let Some(persona) = normalize_persona(&persona) else {

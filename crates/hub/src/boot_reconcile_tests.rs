@@ -1291,6 +1291,7 @@ fn reconcile_pass_refreshes_decommission_tombstones_from_the_store_before_scanni
             pid_start_time: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            supervisor_transfer: false,
             decommission_prepared_at_ms: None,
         };
         crate::lifecycle::persist_hosted_session(&*store, &rec, "owner").unwrap();
@@ -1520,6 +1521,7 @@ fn reconcile_pass_formats_notice_using_hosted_session_hydration_ack_baseline() {
         pid_start_time: None,
         created_at_ms: 10_000,
         updated_at_ms: 10_000,
+        supervisor_transfer: false,
         decommission_prepared_at_ms: None,
     };
     {
@@ -1737,6 +1739,7 @@ fn service_resume_notice_skips_duplicate_when_unread_notice_exists_and_skips_ret
             pid_start_time: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            supervisor_transfer: false,
             decommission_prepared_at_ms: Some(1),
         };
         crate::lifecycle::persist_hosted_session(&*store, &rec, "owner").unwrap();
@@ -1926,6 +1929,7 @@ fn reconcile_pass_does_not_copy_pid_from_route_without_runtime_evidence() {
         pid_start_time: None,
         created_at_ms: 10_000,
         updated_at_ms: 10_000,
+        supervisor_transfer: false,
         decommission_prepared_at_ms: None,
     };
     {

@@ -170,6 +170,14 @@ impl VendorHostAdapter for CodexHostAdapter {
         self.native().prepare_bound_launch(request, thread)
     }
 
+    fn archive_provisioned_thread(
+        &self,
+        endpoint: &VendorDaemonLaunchEvidence,
+        thread: &str,
+    ) -> Result<TeardownOutcome, VendorAdapterError> {
+        self.native().archive_provisioned_thread(endpoint, thread)
+    }
+
     fn confirms_startup(&self, claim: &fl_core::vendor_adapter::HostedStartupClaim<'_>) -> bool {
         self.native().confirms_startup(claim)
     }

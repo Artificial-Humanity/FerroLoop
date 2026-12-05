@@ -505,6 +505,9 @@ fn remember_spawn<S: StateStore>(
             .last()
             .map_or(LaunchAttempt::Baseline, |at| LaunchAttempt::Fast(*at))
     };
+    if let Some(transfer) = state.transfer.as_mut().filter(|t| t.matches(record)) {
+        transfer.stream = Some(stream.clone());
+    }
     state.exit_evidence.launch = Some(HostedLaunch {
         stream: stream.clone(),
         generation: generation.clone(),

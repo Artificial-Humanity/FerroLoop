@@ -54,11 +54,13 @@ mod fence_tests;
 pub(crate) mod launch_versions;
 mod lock;
 mod recovery;
+mod supervisor_transfer;
 pub use launch_versions::{
     HostedVendorVersionChange, HostedVendorVersionComponent, HostedVendorVersions,
     hosted_vendor_versions_for_stream, read_hosted_vendor_versions,
     set_global_vendor_version_adapters,
 };
+pub use supervisor_transfer::SupervisorTransfer;
 
 #[cfg(test)]
 use crate::api::canonical_reforge_prompt;
@@ -4549,6 +4551,9 @@ pub struct HostedSessionRecord {
     pub pid_start_time: Option<u64>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    /// Native transfer cleanup remains scoped after transient launch evidence is cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supervisor_transfer: bool,
     pub decommission_prepared_at_ms: Option<u64>,
 }
 
@@ -4750,6 +4755,8 @@ pub struct HostedRespawnState {
     pub recovery_attention: Option<HostedRecoveryAttention>,
     #[serde(default, skip_serializing_if = "HostedExitIncident::is_empty")]
     pub exit_evidence: HostedExitIncident,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<SupervisorTransfer>,
 }
 
 fn is_zero_recovery_attempts(value: &u8) -> bool {
@@ -4767,12 +4774,14 @@ impl HostedRespawnState {
             && self.crash_loop_notified_recipients.is_empty()
             && self.recovery_attention.is_none()
             && self.exit_evidence.is_empty()
+            && self.transfer.is_none()
     }
 
     fn clear_incident(&mut self) {
         self.exit_evidence.clear_incident();
         *self = Self {
             exit_evidence: std::mem::take(&mut self.exit_evidence),
+            transfer: self.transfer.take(),
             ..Self::default()
         };
     }
@@ -4870,6 +4879,22 @@ fn defer_launch_prerequisite(state: &mut HostedRespawnState, now: u64) {
             .unwrap_or(0)
             .max(now.saturating_add(LAUNCH_PREREQUISITE_RETRY_MS)),
     );
+}
+
+fn save_unavailable_prerequisite<S: StateStore>(
+    store: &S,
+    record: &mut HostedSessionRecord,
+    state: &mut HostedRespawnState,
+    by: &str,
+    now: u64,
+    detail: &str,
+) -> Result<(), LifecycleError> {
+    defer_launch_prerequisite(state, now);
+    save_hosted_respawn_state(store, &record.session_id, state, by)?;
+    record.launch_prerequisite_detail = Some(bounded_prerequisite_detail(detail));
+    record.stop_reason = Some(STOP_REASON_PREREQUISITE_UNAVAILABLE.into());
+    record.updated_at_ms = now;
+    persist_hosted_session(store, record, by)
 }
 
 pub fn load_hosted_respawn_state<S: StateStore>(
@@ -7781,6 +7806,25 @@ where
     }
     warnings.append(&mut guidance.warnings);
 
+    let native_supervisor = v.hosted
+        && env.spawn_runtime
+        && origin != SpinUpOrigin::Remodel
+        && codex_supervisor(&v.vendor, &v.role);
+    let incumbent = if native_supervisor {
+        store.agent_by_name(&v.persona)?
+    } else {
+        None
+    };
+    if native_supervisor
+        && !will_spawn
+        && !previous
+            .as_ref()
+            .is_some_and(|r| supervisor_transfer::reusable(env, &respawn_state, r))
+    {
+        return Err(LifecycleError::Conflict(
+            "occupied supervisor slot has no current native launch binding".into(),
+        ));
+    }
     let mut is_claude_resume = false;
     let mut admission = NativeSpawnAdmission::RuntimeDefault;
     let (mut vendor_session_id, mut launch) = match resume_decision.take() {
@@ -7850,6 +7894,15 @@ where
                         (v.model.as_deref(), v.thinking_level.as_deref()),
                         &options,
                     )?;
+                    if fresh_thread.is_none()
+                        && incumbent
+                            .as_ref()
+                            .is_some_and(|a| a.status == AgentStatus::Active)
+                    {
+                        return Err(LifecycleError::Conflict(
+                            "supervisor transfer requires verified native provisioning".into(),
+                        ));
+                    }
                     sid = fresh_thread.clone();
                 } else if !will_spawn && codex_supervisor(&v.vendor, &v.role) {
                     sid = previous.as_ref().and_then(|r| r.vendor_session_id.clone());
@@ -7908,9 +7961,38 @@ where
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
     );
-    register_spun_up_agent(store, &v, by, policy)?;
+    let assigned = if let Some(active) = incumbent
+        .as_ref()
+        .filter(|agent| agent.status == AgentStatus::Active)
+    {
+        check_registration(store, &v, OwnAgent::AsIs, policy)?;
+        active.clone()
+    } else {
+        register_spun_up_agent(store, &v, by, policy)?
+    };
 
     let now = now_ms();
+    let scoped_transfer =
+        native_supervisor && (admission == NativeSpawnAdmission::NativeVacant || !will_spawn);
+    if scoped_transfer && will_spawn {
+        respawn_state.transfer = Some(SupervisorTransfer::capture(
+            env,
+            &v.persona,
+            &hydration_generation,
+            vendor_session_id.as_deref().ok_or_else(|| {
+                LifecycleError::Conflict("native supervisor thread missing".into())
+            })?,
+            config_home.as_ref(),
+            incumbent.as_ref(),
+            assigned.id,
+            previous
+                .as_ref()
+                .filter(|r| !is_decommissioned(r))
+                .and(respawn_state.transfer.as_ref()),
+        )?);
+    } else if !scoped_transfer {
+        respawn_state.transfer = None;
+    }
     let mut record = HostedSessionRecord {
         session_id: session_id.clone(),
         persona: v.persona.clone(),
@@ -7971,9 +8053,10 @@ where
             }),
         created_at_ms: previous.as_ref().map_or(now, |r| r.created_at_ms),
         updated_at_ms: now,
+        supervisor_transfer: scoped_transfer,
         decommission_prepared_at_ms: None,
     };
-    if !will_spawn && !is_claude_resume && existing_gen.is_some() {
+    if !scoped_transfer && !will_spawn && !is_claude_resume && existing_gen.is_some() {
         let _ = store.delete_state_by_key(
             &StateScope::Workspace,
             StateConcern::Runtime,
@@ -7999,7 +8082,9 @@ where
     // tombstone before hydration, or discovery would hide the new session.
     refresh_decommission_tombstones_dropping(store, env.home_override, &dropped_ids);
     // A route left by another vendor would take the hydration prompt.
-    purge_cross_vendor_routes(store, env.home_override, &v.persona, &v.vendor);
+    if !scoped_transfer {
+        purge_cross_vendor_routes(store, env.home_override, &v.persona, &v.vendor);
+    }
 
     let resume_launch_started_ms = now_ms();
     let mut raw_spawned = has_runtime
@@ -8230,7 +8315,8 @@ where
             rstate.resume_launched_at_ms = None;
             save_claude_resume_state(store, &session_id, &rstate, by)?;
         }
-        if will_spawn
+        if !scoped_transfer
+            && will_spawn
             && !raw_spawned
             && let Some(prev_g) = existing_gen.as_ref()
         {
@@ -8253,6 +8339,18 @@ where
         }
     } else if launched {
         HydrationOutcome::from_launch(survived)
+    } else if native_supervisor {
+        if will_spawn {
+            HydrationOutcome::from_launch(false)
+        } else {
+            let previous = previous
+                .as_ref()
+                .expect("a reused supervisor has a saved launch");
+            HydrationOutcome {
+                dispatched: previous.hydration_dispatched,
+                status: previous.hydration_status,
+            }
+        }
     } else {
         deliver_prompt(env, &v.persona, &session_id, by, &prompt)
     };
@@ -8271,6 +8369,14 @@ where
             env.runtime.kill(&unit, &session_id);
         }
         return Err(e);
+    }
+    if scoped_transfer && will_spawn && !spawned {
+        record.status = STATUS_STOPPED.into();
+        record.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
+        persist_hosted_session(store, &record, by)?;
+        return Err(LifecycleError::Conflict(
+            "native supervisor launch did not acquire a surviving Host stream".into(),
+        ));
     }
     if resumed_existing {
         let baseline_ms = crate::boot_reconcile::hydration_baseline_ms(store, &record);
@@ -8540,6 +8646,7 @@ fn record_for_target<S: AgentRegistry>(
         pid_start_time: None,
         created_at_ms: now,
         updated_at_ms: now,
+        supervisor_transfer: false,
         decommission_prepared_at_ms: None,
     })
 }
@@ -9777,6 +9884,16 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     mut cleanup_queue: impl FnMut(TeardownQueueCleanup<'_>),
 ) -> Result<DecommissionResponse, LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
+    if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
+        return supervisor_transfer::teardown(
+            store,
+            env,
+            record.clone(),
+            by,
+            caller,
+            cleanup_queue,
+        );
+    }
     let TeardownRuntimePlan {
         mut record,
         same_vendor_siblings,
@@ -10352,18 +10469,33 @@ where
     })();
     let config_home = match preparation {
         Ok(home) => home,
-        Err(err @ LifecycleError::PrerequisiteUnavailable { .. }) => {
+        Err(LifecycleError::PrerequisiteUnavailable { code, detail }) => {
             if record.status.eq_ignore_ascii_case(STATUS_STOPPED) && retry_prerequisite {
-                defer_launch_prerequisite(&mut respawn_state, now);
-                save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
-                if let LifecycleError::PrerequisiteUnavailable { detail, .. } = &err {
-                    record.launch_prerequisite_detail = Some(bounded_prerequisite_detail(detail));
-                }
-                record.stop_reason = Some(STOP_REASON_PREREQUISITE_UNAVAILABLE.into());
-                record.updated_at_ms = now;
-                persist_hosted_session(store, &record, by)?;
+                save_unavailable_prerequisite(
+                    store,
+                    &mut record,
+                    &mut respawn_state,
+                    by,
+                    now,
+                    &detail,
+                )?;
             }
-            return Err(err);
+            return Err(LifecycleError::PrerequisiteUnavailable { code, detail });
+        }
+        Err(err) if automatic && codex_supervisor(&record.vendor, &record.role) => {
+            let detail = bounded_prerequisite_detail(&err.to_string());
+            save_unavailable_prerequisite(
+                store,
+                &mut record,
+                &mut respawn_state,
+                by,
+                now,
+                &detail,
+            )?;
+            return Err(LifecycleError::PrerequisiteUnavailable {
+                code: "supervisor_launch_unavailable".into(),
+                detail,
+            });
         }
         Err(err) => {
             if automatic && !matches!(&err, LifecycleError::Conflict(_)) {
@@ -10381,7 +10513,9 @@ where
         }
     };
     let before_reservation = respawn_state.clone();
-    if automatic {
+    let native_supervisor =
+        record.hosted && env.spawn_runtime && codex_supervisor(&record.vendor, &record.role);
+    if automatic && !native_supervisor {
         reserve_automatic_respawn(&mut respawn_state, now)?;
         save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
     }
@@ -10491,6 +10625,15 @@ where
     warnings.append(&mut guidance.warnings);
 
     let mut is_claude_resume = false;
+    let previous_hydration = (record.hydration_dispatched, record.hydration_status);
+    if native_supervisor
+        && !will_spawn
+        && !supervisor_transfer::reusable(env, &respawn_state, &record)
+    {
+        return Err(LifecycleError::Conflict(
+            "occupied supervisor slot has no current native launch binding".into(),
+        ));
+    }
     let mut restart_admission = NativeSpawnAdmission::RuntimeDefault;
     let mut launch = match resume_decision.take() {
         Some(ClaudeResumeDecision::ResumeExisting {
@@ -10552,7 +10695,7 @@ where
                 let mut fresh_thread = None;
                 if will_spawn && codex_supervisor(&record.vendor, &record.role) {
                     let target = hosted_tmux_target(&record.vendor, &record.persona);
-                    (restart_admission, fresh_thread) = provision_supervisor_thread(
+                    let provisioned = provision_supervisor_thread(
                         env,
                         config_home.as_ref(),
                         &target,
@@ -10560,7 +10703,50 @@ where
                         &record.persona,
                         (record.model.as_deref(), record.thinking_level.as_deref()),
                         &options,
-                    )?;
+                    );
+                    let provisioned = provisioned.and_then(|allocation| {
+                        if record.supervisor_transfer && allocation.1.is_none() {
+                            return Err(LifecycleError::Conflict(
+                                "supervisor transfer requires verified native provisioning".into(),
+                            ));
+                        }
+                        Ok(allocation)
+                    });
+                    (restart_admission, fresh_thread) = match provisioned {
+                        Ok(result) => result,
+                        Err(err) if retry_prerequisite => {
+                            let detail = bounded_prerequisite_detail(&err.to_string());
+                            save_unavailable_prerequisite(
+                                store,
+                                &mut record,
+                                &mut respawn_state,
+                                by,
+                                now,
+                                &detail,
+                            )?;
+                            return Err(LifecycleError::PrerequisiteUnavailable {
+                                code: "supervisor_launch_unavailable".into(),
+                                detail,
+                            });
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if let Some(thread) = fresh_thread.as_deref() {
+                        let assigned = store.agent_by_name(&record.persona)?.ok_or_else(|| {
+                            LifecycleError::Conflict("missing supervisor assignment".into())
+                        })?;
+                        respawn_state.transfer = Some(SupervisorTransfer::capture(
+                            env,
+                            &record.persona,
+                            &hydration_generation,
+                            thread,
+                            config_home.as_ref(),
+                            Some(&assigned),
+                            assigned.id.clone(),
+                            respawn_state.transfer.as_ref(),
+                        )?);
+                        record.supervisor_transfer = true;
+                    }
                     record.vendor_session_id = fresh_thread.clone();
                 } else if codex_supervisor(&record.vendor, &record.role) {
                     restart_admission = NativeSpawnAdmission::NativeOccupied;
@@ -10589,7 +10775,7 @@ where
         &mut launch,
         config_home.as_ref().map(|config| config.home.as_path()),
     );
-    if !will_spawn && !is_claude_resume && existing_gen.is_some() {
+    if !native_supervisor && !will_spawn && !is_claude_resume && existing_gen.is_some() {
         let _ = store.delete_state_by_key(
             &StateScope::Workspace,
             StateConcern::Runtime,
@@ -10617,8 +10803,12 @@ where
     {
         record.block = None;
     }
+    if automatic && native_supervisor {
+        reserve_automatic_respawn(&mut respawn_state, now)?;
+        save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
+    }
     if will_spawn {
-        if respawn_state.exit_evidence.clear_launch() {
+        if respawn_state.exit_evidence.clear_launch() || record.supervisor_transfer {
             save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
         }
         record.pid = None;
@@ -10879,7 +11069,10 @@ where
         }
         store
     } else {
-        if will_spawn && let Some(prev_g) = existing_gen.as_ref() {
+        if !native_supervisor
+            && will_spawn
+            && let Some(prev_g) = existing_gen.as_ref()
+        {
             record.hydration_generation = Some(prev_g.clone());
             let _ = store.delete_state_by_key(
                 &StateScope::Workspace,
@@ -10889,6 +11082,28 @@ where
         }
         store
     };
+    if record.supervisor_transfer && will_spawn && !raw_spawned {
+        let detail = "native supervisor launch did not acquire its reserved Host slot";
+        if automatic {
+            let transfer = respawn_state.transfer.take();
+            recovery::refund_unspawned_attempt(&mut respawn_state, &before_reservation, now);
+            respawn_state.transfer = transfer;
+            respawn_state.exit_evidence.clear_launch();
+        } else {
+            defer_launch_prerequisite(&mut respawn_state, now);
+        }
+        save_hosted_respawn_state(store, &record.session_id, &respawn_state, by)?;
+        record.status = STATUS_STOPPED.into();
+        record.runtime_spawned = false;
+        record.hydration_dispatched = false;
+        record.stop_reason = Some(STOP_REASON_PREREQUISITE_UNAVAILABLE.into());
+        record.launch_prerequisite_detail = Some(detail.into());
+        persist_hosted_session(store, &record, by)?;
+        return Err(LifecycleError::PrerequisiteUnavailable {
+            code: "supervisor_launch_unavailable".into(),
+            detail: detail.into(),
+        });
+    }
     if record.vendor == "codex"
         && will_spawn
         && (!raw_spawned || launch_died)
@@ -10957,6 +11172,15 @@ where
         }
     } else if launch_died || launched_with_prompt {
         HydrationOutcome::from_launch(!launch_died)
+    } else if native_supervisor {
+        if will_spawn {
+            HydrationOutcome::from_launch(false)
+        } else {
+            HydrationOutcome {
+                dispatched: previous_hydration.0,
+                status: previous_hydration.1,
+            }
+        }
     } else {
         deliver_prompt(env, &record.persona, &record.session_id, by, &prompt)
     };
@@ -18686,6 +18910,7 @@ mod tests {
             pid_start_time: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            supervisor_transfer: false,
             decommission_prepared_at_ms: None,
         }
     }
@@ -25996,6 +26221,47 @@ mod tests {
         assert_eq!(state.next_allowed_at_ms, Some(61_000));
         assert!(!respawn_due(&state, 60_999));
         assert!(respawn_due(&state, 61_000));
+    }
+
+    #[test]
+    fn unavailable_supervisor_provisioning_preserves_the_recovery_budget() {
+        let home = TempDir::new().unwrap();
+        let _trusted = trusted_codex_home(home.path(), home.path());
+        let store = MemStore::default();
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+        let mut record = hosted_record("codex", "blocked", STATUS_STOPPED, false);
+        record.role = "lead".into();
+        record.supervisor_transfer = true;
+        record.cwd = Some(home.path().display().to_string());
+        record.stop_reason = Some(STOP_REASON_RUNTIME_GONE.into());
+        persist_hosted_session(&store, &record, "owner").unwrap();
+        TEST_LAUNCH_PREREQUISITE.with(|slot| *slot.borrow_mut() = Some(Ok(())));
+        TEST_RESPAWN_NOW_MS.with(|clock| clock.set(Some(1_000)));
+        let result = restart_hosted_session(&store, &env, &record.session_id, AUTO_RESPAWN_ACTOR);
+        TEST_RESPAWN_NOW_MS.with(|clock| clock.set(None));
+        assert!(matches!(
+            result,
+            Err(LifecycleError::PrerequisiteUnavailable { .. })
+        ));
+        let state = load_hosted_respawn_state(&store, &record.session_id).unwrap();
+        assert_eq!(state.next_allowed_at_ms, Some(61_000));
+        assert!(state.respawn_timestamps_ms.is_empty());
+        assert!(fake.launches.borrow().is_empty());
+        let current = get_hosted_session_by_id(&store, &record.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current.stop_reason.as_deref(),
+            Some(STOP_REASON_PREREQUISITE_UNAVAILABLE)
+        );
+        assert!(
+            current
+                .launch_prerequisite_detail
+                .as_deref()
+                .unwrap()
+                .contains("native provisioning")
+        );
     }
 
     #[test]

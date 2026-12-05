@@ -24,9 +24,10 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     use fl_hub::lifecycle::HydrationStatus;
     use std::path::Path;
 
-    const THREADS: [&str; 2] = [
+    const THREADS: [&str; 3] = [
         "01955f90-04c5-7a13-8bc2-a117218804a1",
         "01955f90-04c5-7a13-8bc2-a117218804a2",
+        "01955f90-04c5-7a13-8bc2-a117218804a3",
     ];
     let host = std::env::var_os("FL_FIXTURE_BASELINE_HOST").map(std::path::PathBuf::from);
     let f = Fixture::with_host(
@@ -101,20 +102,18 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         fl_core::At::from_unix_millis(1),
     );
     initial.save(Some(&routes)).unwrap();
-    let mut launch = f.owner_spin_up(
-        command(),
-        serde_json::json!({
-            "persona": "ada",
-            "project": "FerroLoop",
-            "role": "lead",
-            "vendor": "codex",
-            "model":"gpt-6.2-sol",
-            "thinking_level":"high",
-            "cwd": root
-        }),
-    );
+    let request = serde_json::json!({
+        "persona": "ada",
+        "project": "FerroLoop",
+        "role": "lead",
+        "vendor": "codex",
+        "model":"gpt-6.2-sol",
+        "thinking_level":"high",
+        "cwd": root
+    });
+    let mut launch = f.owner_spin_up(command(), request.clone());
     let mut previous_generation = String::new();
-    for (index, thread) in THREADS.iter().enumerate() {
+    for (index, thread) in THREADS[..2].iter().enumerate() {
         let generation = launch["hydration_generation"].as_str().unwrap();
         assert_ne!(generation, previous_generation);
         previous_generation = generation.to_string();
@@ -354,6 +353,10 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
         );
         drop(store);
         if index == 0 {
+            let reused = f.owner_spin_up(command(), request.clone());
+            assert_eq!(reused["hydration_generation"], generation);
+            assert_eq!(reused["hydration_status"], "confirmed");
+            assert_eq!(reused["runtime_spawned"], false);
             // Restart a hosted child through the normal lifecycle entry point. The fallback
             // launch gets a new generation and an independently allocated app-server thread.
             let mut host = f.rpc();
@@ -383,16 +386,23 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
     }
     // Model rollback while the external conversation is still the installed route.
     initial.save(Some(&routes)).unwrap();
-    run(command().args([
-        "agent",
-        "decommission",
-        "codex:ada",
-        "--mode",
-        "teardown",
-        "--by",
-        "owner",
-        "--json",
-    ]));
+    for _ in 0..2 {
+        let response = f.owner_lifecycle(
+            command(),
+            "/api/v1/sessions/codex%3Aada/decommission",
+            serde_json::json!({"mode":"teardown"}),
+            200,
+            None,
+        );
+        assert_eq!(response["status"], "decommissioned");
+        assert_eq!(response["unregistered"], false);
+        use fl_core::AgentRegistry;
+        let db = fl_store::open_store(&root.join("fl.fls")).unwrap();
+        assert_eq!(
+            db.agent_by_name("ada").unwrap().unwrap().status,
+            fl_core::agent::AgentStatus::Active
+        );
+    }
     assert_eq!(
         fl_wire::identity::RouteTable::load(Some(&routes))
             .get("ada")
@@ -401,9 +411,52 @@ fn shared_codex_supervisor_confirms_initial_and_recovery_launches() {
             .session_identity(),
         Some(("codex", OUTGOING))
     );
+    // The same external seat can retry. A pending replacement restores its parked route,
+    // even when ordinary recovery has already cleared its transient launch evidence.
+    let retry = f.owner_spin_up(command(), request);
+    let generation = retry["hydration_generation"].as_str().unwrap();
+    assert_ne!(generation, previous_generation);
+    let receipt = run(command()
+        .env("CODEX_THREAD_ID", THREADS[2])
+        .env("AGENT_PERSONA", "ada")
+        .env("AGENT_HYDRATION_GENERATION", generation)
+        .args([
+            "wire",
+            "register",
+            "Ada",
+            "--project",
+            "FerroLoop",
+            "--role",
+            "lead",
+            "--replace",
+            "--json",
+        ]));
+    assert_eq!(receipt["hydration_ack"], "not_written");
+    {
+        let store = fl_store::open_store(&root.join("fl.fls")).unwrap();
+        let mut state = fl_hub::lifecycle::load_hosted_respawn_state(&store, "codex:ada").unwrap();
+        state.exit_evidence = Default::default();
+        fl_hub::lifecycle::save_hosted_respawn_state(&store, "codex:ada", &state, "fixture")
+            .unwrap();
+    }
+    let result = f.owner_lifecycle(
+        command(),
+        "/api/v1/sessions/codex%3Aada/decommission",
+        serde_json::json!({"mode":"teardown"}),
+        200,
+        None,
+    );
+    assert_eq!(result["unregistered"], false);
+    assert_eq!(
+        fl_wire::identity::RouteTable::load(Some(&routes)).get("ada"),
+        initial.get("ada")
+    );
     assert_eq!(
         app_server.finish(),
-        [serde_json::json!({"threadId":THREADS[1]})]
+        [
+            serde_json::json!({"threadId":THREADS[1]}),
+            serde_json::json!({"threadId":THREADS[2]})
+        ]
     );
 }
 

@@ -388,6 +388,7 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
         pid_start_time: None,
         created_at_ms: 1,
         updated_at_ms: 1,
+        supervisor_transfer: false,
         decommission_prepared_at_ms: None,
     };
     if !owner_overlap {
@@ -718,6 +719,7 @@ fn claude_hosted_fixture_for(
             runtime_leader_pid: Some(pid),
             created_at_ms: 3,
             updated_at_ms: 3,
+            supervisor_transfer: false,
             decommission_prepared_at_ms: None,
         },
         message.id,
@@ -3301,6 +3303,7 @@ fn daemon_hosted_replace_operator_replace_and_foreign_child_replace_e2e() {
         pid_start_time: None,
         created_at_ms: 1,
         updated_at_ms: 1,
+        supervisor_transfer: false,
         decommission_prepared_at_ms: None,
     };
     fl_hub::lifecycle::persist_hosted_session(&*store, &hosted_agy, "owner").unwrap();

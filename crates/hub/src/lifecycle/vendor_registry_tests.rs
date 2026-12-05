@@ -720,6 +720,7 @@ fn stored_record(session_id: &str) -> HostedSessionRecord {
         pid_start_time: None,
         created_at_ms: 1,
         updated_at_ms: 1,
+        supervisor_transfer: false,
         decommission_prepared_at_ms: None,
     }
 }

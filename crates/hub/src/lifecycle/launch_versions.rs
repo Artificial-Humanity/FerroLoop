@@ -232,7 +232,8 @@ impl DaemonEvidence {
     }
 
     pub(super) fn current_endpoint(&self) -> Option<&VendorDaemonLaunchEvidence> {
-        (self.same_socket() && self.peer.as_ref().is_some_and(ProcessIdentity::is_current))
+        let peer = self.peer.as_ref()?;
+        fl_wire::supervisor_startup::daemon_is_current(&self.endpoint, peer.pid, peer.start_ticks)
             .then_some(&self.endpoint)
     }
 
