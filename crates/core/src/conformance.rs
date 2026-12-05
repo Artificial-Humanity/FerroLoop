@@ -2617,7 +2617,7 @@ const AGENT_REGISTRY_CASES: usize = 14;
 /// How many cases [`state_store`] runs. Update deliberately — see [`run_suite`].
 const STATE_STORE_CASES: usize = 11;
 /// How many cases [`message_store`] runs. Update deliberately — see [`run_suite`].
-const MESSAGE_STORE_CASES: usize = 13;
+const MESSAGE_STORE_CASES: usize = 14;
 /// How many cases [`workflow_store`] runs. Update deliberately — see [`run_suite`].
 const WORKFLOW_STORE_CASES: usize = 3;
 
@@ -2660,7 +2660,7 @@ pub fn state_store<S: StateStore + Catalog + Handles, G>(make: impl Fn() -> (S, 
     run_suite("state-store", STATE_STORE_CASES, cases, make);
 }
 
-pub fn message_store<S: MessageStore + AgentRegistry + Catalog + Handles, G>(
+pub fn message_store<S: MessageStore + StateStore + AgentRegistry + Catalog + Handles, G>(
     make: impl Fn() -> (S, G),
 ) {
     let cases: &[fn(&S)] = &[
@@ -2677,6 +2677,7 @@ pub fn message_store<S: MessageStore + AgentRegistry + Catalog + Handles, G>(
         prune_wire_removes_only_acked_or_expired_transient_messages_before_cutoff::<S>,
         send_wire_once_is_atomic_and_deduplicates_until_retention::<S>,
         mark_existing_wire_message_for_daemon_delivery::<S>,
+        claim_only_unattempted_direct_wire_with_exact_runtime_and_recipient::<S>,
     ];
     run_suite("message-store", MESSAGE_STORE_CASES, cases, make);
 }
@@ -5611,6 +5612,18 @@ fn send_wire_once_is_atomic_and_deduplicates_until_retention<S: MessageStore + A
     assert_eq!(message.id, id);
     assert_eq!(receipts.len(), 1);
     assert_eq!(s.list_wire_awaiting_daemon().unwrap().len(), 1);
+    assert_eq!(
+        s.wire_unattempted_delivery_proofs(&[&id]).unwrap(),
+        receipts
+    );
+    let admissions = s.list_wire_delivery_admissions().unwrap();
+    let [admission] = admissions.as_slice() else {
+        panic!("fresh send-once must create one direct admission");
+    };
+    assert!(admission.hosted.as_ref().unwrap().allow_external);
+    s.mark_wire_awaiting_daemon(&id, At::from_unix_millis(11))
+        .unwrap();
+    assert_eq!(s.list_wire_delivery_admissions().unwrap(), admissions);
     s.update_wire_receipt(
         &id,
         "ferris",
@@ -5703,6 +5716,123 @@ fn mark_existing_wire_message_for_daemon_delivery<S: MessageStore>(s: &S) {
     assert_eq!(s.list_wire_receipts(&id).unwrap(), receipts);
     s.clear_wire_awaiting_daemon(&id).unwrap();
     assert!(s.list_wire_awaiting_daemon().unwrap().is_empty());
+}
+
+fn claim_only_unattempted_direct_wire_with_exact_runtime_and_recipient<
+    S: MessageStore + StateStore,
+>(
+    s: &S,
+) {
+    use crate::ferrowire::{
+        DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress, WireDeliveryClaim,
+        WireDeliveryRuntime,
+    };
+    use crate::state::{
+        MergeMode, RuntimeEntry, SensitivityPatch, StatePayload, StateScope, UpsertStateArgs,
+    };
+
+    let at = At::from_unix_millis(10);
+    let direct = |subject: &str| SendWireArgs {
+        id: None,
+        sender_id: None,
+        sender_name: "jarvis".into(),
+        sender_host: None,
+        to: WireAddress::AgentName("ferris".into()),
+        kind: MessageKind::Mail,
+        urgency: MessageUrgency::Normal,
+        durable: true,
+        subject: subject.into(),
+        body: "Direct dispatch contract".into(),
+        reply_to: None,
+        thread_id: None,
+        deadline_at: None,
+        at: at.clone(),
+    };
+    let (message, receipts) = s
+        .send_wire_recover_hosted(direct("Inline"), at.clone())
+        .unwrap();
+    let marker = s.list_wire_delivery_admissions().unwrap().remove(0);
+    assert_eq!(marker.message_id, message.id);
+    assert!(marker.hosted.unwrap().matches(&receipts[0]));
+    let mut wrong = receipts[0].clone();
+    wrong.recipient_name = "fiona".into();
+    assert!(!s.claim_wire_delivery(&wrong).unwrap());
+
+    let mut runtime = WireDeliveryRuntime {
+        slug: "current-recipient-binding".into(),
+        head_revision: None,
+    };
+    let state = s
+        .upsert_state(UpsertStateArgs {
+            scope: StateScope::Workspace,
+            slug: runtime.slug.clone(),
+            payload: StatePayload::Runtime(RuntimeEntry {
+                value: serde_json::json!({"active":true}),
+                merge_mode: MergeMode::LastWriter,
+            }),
+            at: at.clone(),
+            sensitivity: SensitivityPatch::Inherit,
+            by: "test".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        s.claim_wire_delivery_if_runtime(&receipts[0], Some(&runtime))
+            .unwrap(),
+        WireDeliveryClaim::RuntimeChanged
+    );
+    assert_eq!(s.list_wire_delivery_admissions().unwrap().len(), 1);
+    runtime.head_revision = Some(state.head_revision);
+    assert_eq!(
+        s.claim_wire_delivery_if_runtime(&receipts[0], Some(&runtime))
+            .unwrap(),
+        WireDeliveryClaim::Claimed
+    );
+    assert!(!s.claim_wire_delivery(&receipts[0]).unwrap());
+
+    let source = crate::mem::MemStore::starting_at(10000);
+    let (fresh, fresh_receipts) = source.send_wire(direct("Fresh")).unwrap();
+    let (terminal, terminal_receipts) = source.send_wire(direct("Terminal")).unwrap();
+    let (history, history_receipts) = source.send_wire(direct("Historical")).unwrap();
+    let (attempted, attempted_receipts) = source.send_wire(direct("Attempted")).unwrap();
+    let (noncanonical, noncanonical_receipts) = source.send_wire(direct("Mismatched")).unwrap();
+    s.import_wire_batch(std::slice::from_ref(&history), &history_receipts)
+        .unwrap();
+    let mut batch_receipts = [
+        fresh_receipts[0].clone(),
+        terminal_receipts[0].clone(),
+        history_receipts[0].clone(),
+        attempted_receipts[0].clone(),
+        noncanonical_receipts[0].clone(),
+        terminal_receipts[0].clone(),
+    ];
+    batch_receipts[3].attempts = 1;
+    batch_receipts[4].recipient_id = wrong.message_id.0;
+    batch_receipts[5].status = DeliveryStatus::Acked;
+    batch_receipts[5].acked_at = Some(at.clone());
+    let messages = [fresh.clone(), terminal, history, attempted, noncanonical];
+    let proved = messages.iter().map(|message| message.id.clone()).collect();
+    let report = s
+        .import_wire_batch_with_delivery(&messages, &batch_receipts, Some(at.clone()), &proved)
+        .unwrap();
+    assert_eq!(
+        report.hosted_delivery.into_iter().collect::<Vec<_>>(),
+        vec![fresh.id.clone()]
+    );
+    assert_eq!(s.list_wire_delivery_admissions().unwrap().len(), 1);
+    assert!(s.claim_wire_delivery(&fresh_receipts[0]).unwrap());
+    let replay = s
+        .import_wire_batch_with_delivery(&messages, &batch_receipts, Some(at.clone()), &proved)
+        .unwrap();
+    assert!(replay.hosted_delivery.is_empty());
+    assert!(s.list_wire_delivery_admissions().unwrap().is_empty());
+
+    let (pending, pending_receipts) = s
+        .send_wire_recover_hosted(direct("Racing receipt"), at.clone())
+        .unwrap();
+    s.update_wire_receipt(&pending.id, "ferris", DeliveryStatus::Acked, false, at)
+        .unwrap();
+    assert!(!s.claim_wire_delivery(&pending_receipts[0]).unwrap());
+    s.clear_wire_awaiting_daemon(&pending.id).unwrap();
 }
 
 fn prune_wire_removes_only_acked_or_expired_transient_messages_before_cutoff<S: MessageStore>(

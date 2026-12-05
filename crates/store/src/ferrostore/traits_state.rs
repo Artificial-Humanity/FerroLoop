@@ -60,12 +60,16 @@ fn append_state_revision(txn: &mut super::Txn, rev: &StateRevision) -> Result<u6
     Ok(seq)
 }
 
-fn state_key(scope: &StateScope, concern: StateConcern, slug: &str) -> Result<String, StoreError> {
+pub(super) fn state_key(
+    scope: &StateScope,
+    concern: StateConcern,
+    slug: &str,
+) -> Result<String, StoreError> {
     let slug = validate_slug(slug).map_err(|err| StoreError::InvalidState(err.to_string()))?;
     Ok(doc::triple(&scope.as_wire(), concern.as_wire(), &slug))
 }
 
-fn state_by_key(
+pub(super) fn state_by_key(
     txn: &super::Txn,
     label: &str,
     key: &str,

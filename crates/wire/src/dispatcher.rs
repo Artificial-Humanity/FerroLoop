@@ -7290,7 +7290,53 @@ fn dispatch_to_route_for_recipient_with_push_error(
 pub(crate) type DispatchReceiptWriter<'a> = dyn Fn(&MessageId, &str, DeliveryStatus, bool, At) -> Result<Option<DeliveryReceipt>, StoreError>
     + 'a;
 
-pub(crate) type DirectRouteAdmission<'a> = dyn Fn(&str, Option<&RouteEntry>) -> bool + 'a;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectAdmission {
+    Permit,
+    Wait,
+    Skip,
+}
+
+pub(crate) type DirectRouteAdmission<'a> =
+    dyn Fn(&DeliveryReceipt, Option<&RouteEntry>, bool) -> DirectAdmission + 'a;
+
+/// An uncertain earlier transport may already have submitted the mail. Leave
+/// hosted recovery of that receipt to the operator.
+pub(crate) fn permits_direct_hosted_route(
+    binding: Option<&crate::identity::HostedCodexAssistantBinding>,
+    recipient: &str,
+    entry: Option<&RouteEntry>,
+    may_have_sent_keys: bool,
+) -> bool {
+    binding.is_none_or(|binding| !may_have_sent_keys && binding.allows_route(recipient, entry))
+}
+
+pub(crate) fn claim_direct_route(
+    store: &impl MessageStore,
+    receipt: &DeliveryReceipt,
+    lookup: impl Fn() -> Result<
+        (
+            Option<crate::identity::HostedCodexAssistantBinding>,
+            Option<fl_core::ferrowire::WireDeliveryRuntime>,
+        ),
+        StoreError,
+    >,
+    allows: impl Fn(Option<&crate::identity::HostedCodexAssistantBinding>) -> bool,
+) -> Result<DirectAdmission, StoreError> {
+    use fl_core::ferrowire::WireDeliveryClaim;
+    for _ in 0..2 {
+        let (binding, runtime) = lookup()?;
+        if !allows(binding.as_ref()) {
+            return Ok(DirectAdmission::Wait);
+        }
+        match store.claim_wire_delivery_if_runtime(receipt, runtime.as_ref())? {
+            WireDeliveryClaim::Claimed => return Ok(DirectAdmission::Permit),
+            WireDeliveryClaim::Lost => return Ok(DirectAdmission::Skip),
+            WireDeliveryClaim::RuntimeChanged => (),
+        }
+    }
+    Ok(DirectAdmission::Wait)
+}
 
 /// Attempt push delivery for all pending recipients of `msg` on this host,
 /// updating `store` receipts (`Acked` on verified push, `Pending` with `attempts + 1` on failure)
@@ -7326,28 +7372,63 @@ pub fn dispatch_message_for_workspace_store<S: MessageStore + StateStore>(
     msg: &WireMessage,
     now: At,
 ) -> Result<(), StoreError> {
-    let mut report = DispatchReport::default();
-    let (_, attempted) = dispatch_message_selected_with_status(
+    let claimed = std::cell::RefCell::new(None);
+    let failure = std::cell::RefCell::new(None);
+    dispatch_message_selected_with_status(
         store,
         routes,
         home_override,
         msg,
-        now.clone(),
+        now,
         None,
-        &mut report,
+        &mut DispatchReport::default(),
         None,
         None,
-        Some(&|recipient, entry| {
-            crate::identity::hosted_codex_assistant_binding(store, recipient).is_ok_and(|binding| {
-                binding.is_none_or(|binding| binding.allows_route(recipient, entry))
-            })
+        Some(&|receipt, entry, may_have_sent_keys| {
+            let recipient = &receipt.recipient_name;
+            let lookup = || crate::identity::hosted_codex_delivery_binding(store, recipient);
+            let allows = |binding: Option<&crate::identity::HostedCodexAssistantBinding>| {
+                permits_direct_hosted_route(binding, recipient, entry, may_have_sent_keys)
+            };
+            let result = if let Some(id) = claimed.borrow().as_ref() {
+                if id != &receipt.recipient_id {
+                    return DirectAdmission::Skip;
+                }
+                lookup().map(|(binding, _)| {
+                    if allows(binding.as_ref()) {
+                        DirectAdmission::Permit
+                    } else {
+                        DirectAdmission::Wait
+                    }
+                })
+            } else if entry.is_some() {
+                claim_direct_route(store, receipt, lookup, allows)
+            } else {
+                lookup().map(|(binding, _)| {
+                    if allows(binding.as_ref()) {
+                        DirectAdmission::Permit
+                    } else {
+                        DirectAdmission::Wait
+                    }
+                })
+            };
+            match result {
+                Ok(DirectAdmission::Permit) => {
+                    if entry.is_some() {
+                        claimed.replace(Some(receipt.recipient_id.clone()));
+                    }
+                    DirectAdmission::Permit
+                }
+                Ok(admission) => admission,
+                Err(error) => {
+                    failure.replace(Some(error));
+                    DirectAdmission::Wait
+                }
+            }
         }),
         dispatch_to_route_for_recipient_with_push_error,
     );
-    if report.waiting_for_hosted_registration && attempted == Some(false) {
-        store.mark_wire_awaiting_daemon(&msg.id, now)?;
-    }
-    Ok(())
+    failure.into_inner().map_or(Ok(()), Err)
 }
 
 /// Dispatch only one recipient; the daemon schedules each recipient independently.
@@ -7589,9 +7670,13 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         } else {
             routes.get(&rcpt.recipient_name)
         };
-        if admit_direct.is_some_and(|admit| !admit(&rcpt.recipient_name, entry)) {
-            report.waiting_for_hosted_registration = true;
-            continue;
+        match admit_direct.map_or(DirectAdmission::Permit, |admit| admit(&rcpt, entry, false)) {
+            DirectAdmission::Permit => (),
+            DirectAdmission::Wait => {
+                report.waiting_for_hosted_registration = true;
+                continue;
+            }
+            DirectAdmission::Skip => continue,
         }
         let Some(entry) = entry.cloned() else {
             continue;
@@ -7654,7 +7739,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 if recovery.is_none()
                     && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
-                    && admit_direct.is_none_or(|admit| admit(&rcpt.recipient_name, Some(&fresh)))
+                    && admit_direct.is_none_or(|admit| {
+                        admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
+                    })
                 {
                     let slot = report.record_call_started(&fresh);
                     pushed = dispatch(&fresh.route, Some(rcpt.recipient_name.as_str()), msg);
@@ -12842,9 +12929,16 @@ mod tests {
             "resident",
             &mut report,
             None,
-            Some(&|_, entry| {
-                entry.and_then(|entry| entry.route.session_identity())
+            Some(&|_, entry, may_have_sent_keys| {
+                if entry.and_then(|entry| entry.route.session_identity())
                     == Some(("codex", "old-thread"))
+                {
+                    assert!(!may_have_sent_keys);
+                    DirectAdmission::Permit
+                } else {
+                    assert!(may_have_sent_keys);
+                    DirectAdmission::Wait
+                }
             }),
             |_, _| {
                 calls += 1;

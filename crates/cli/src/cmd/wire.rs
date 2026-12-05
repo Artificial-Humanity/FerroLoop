@@ -1382,6 +1382,15 @@ pub fn execute_send(
     execute_send_with_options(env, args, wire_no_daemon_env())
 }
 
+#[cfg(test)]
+type BeforeInlineWireDispatch = Box<dyn FnOnce(&AnyStore, &WireMessage)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_INLINE_WIRE_DISPATCH: std::cell::RefCell<Option<BeforeInlineWireDispatch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn execute_send_with_options(
     env: &StateEnv<'_>,
     mut args: SendWireArgs,
@@ -1439,11 +1448,20 @@ pub fn execute_send_with_options(
             .send_wire_awaiting_daemon(args)
             .map_err(|e| e.to_string());
     }
-    let (msg, receipts) = store.send_wire(args).map_err(|e| e.to_string())?;
+    let stored = if args.to.is_direct() {
+        store.send_wire_recover_hosted(args, now_at())
+    } else {
+        store.send_wire(args)
+    };
+    let (msg, receipts) = stored.map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    if let Some(change_ownership) = BEFORE_INLINE_WIRE_DISPATCH.take() {
+        change_ownership(&store, &msg);
+    }
     dispatch_message_for_workspace_store(&store, &mut routes, None, &msg, now_at()).map_err(
         |error| {
             format!(
-                "message {} was stored but could not be queued: {error}",
+                "message {} was stored but could not be dispatched: {error}",
                 msg.id
             )
         },
@@ -7576,12 +7594,116 @@ pub(crate) mod tests {
             listener.accept().is_ok(),
             "explicit --no-daemon must dispatch in-process"
         );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let admissions = env
+            .open_for_scope(Some(&StateScope::Workspace))
+            .unwrap()
+            .list_wire_delivery_admissions()
+            .unwrap();
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(admissions[0].message_id, queued_msg.id);
 
         unsafe {
             std::env::remove_var("FL_WIRE_SOCKET");
             std::env::remove_var("FL_WIRE_ROUTES");
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_send_keeps_inline_admission_when_hosted_ownership_starts_before_push() {
+        use std::os::unix::net::UnixListener;
+
+        fn assert_unattempted_admission(store: &AnyStore, id: &MessageId) {
+            let receipts = store.list_wire_receipts(id).unwrap();
+            let [receipt] = receipts.as_slice() else {
+                panic!("expected one direct receipt, got {receipts:?}");
+            };
+            assert_eq!(receipt.status, DeliveryStatus::Pending);
+            assert_eq!(receipt.attempts, 0);
+            let admissions = store.list_wire_delivery_admissions().unwrap();
+            let [admission] = admissions.as_slice() else {
+                panic!("expected one delivery admission, got {admissions:?}");
+            };
+            assert_eq!(&admission.message_id, id);
+            assert!(admission.hosted.is_some());
+        }
+
+        let rig = HookRig::new(None);
+        let socket = rig.dir.path().join("felicia.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        rig.seed(
+            "felicia",
+            VendorRoute::Webhook {
+                socket_path: socket,
+            },
+        );
+        let env = StateEnv {
+            explicit_db: Some(&rig.db),
+            default_store: &rig.db,
+            cfg: &rig.cfg,
+            cwd: rig.dir.path(),
+        };
+        BEFORE_INLINE_WIRE_DISPATCH.set(Some(Box::new(|store, message| {
+            assert!(
+                hosted_codex_assistant_binding(store, "felicia")
+                    .unwrap()
+                    .is_none()
+            );
+            assert_unattempted_admission(store, &message.id);
+            let record = serde_json::from_value(json!({
+                "session_id":"codex:felicia", "persona":"felicia", "project":"ferroloop",
+                "role":"assistant", "vendor":"codex", "node_id":"local", "hosted":true,
+                "status":"running", "restart_policy":"on-failure", "restart_count":1,
+                "hydration_dispatched":false,
+                "hydration_generation":"01900000-0000-7000-8000-000000000002",
+                "vendor_session_id":"replacement-thread", "created_at_ms":1, "updated_at_ms":2
+            }))
+            .unwrap();
+            fl_hub::lifecycle::persist_hosted_session(store, &record, "test").unwrap();
+        })));
+        let (message, receipts) = execute_send_with_options(
+            &env,
+            SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "felix".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("felicia".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: true,
+                subject: "during hosted recovery".into(),
+                body: "wait for the replacement".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: now_at(),
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].status, DeliveryStatus::Pending);
+        assert_eq!(receipts[0].attempts, 0);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let reopened = env.open_for_scope(Some(&StateScope::Workspace)).unwrap();
+        assert!(
+            hosted_codex_assistant_binding(&reopened, "felicia")
+                .unwrap()
+                .is_some()
+        );
+        assert_unattempted_admission(&reopened, &message.id);
+    }
+
     #[test]
     fn muse_hook_resolves_persona_past_50_lines_and_via_fl_hosted_id() {
         let rig = HookRig::new(None);

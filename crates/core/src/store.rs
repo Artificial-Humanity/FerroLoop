@@ -6,8 +6,9 @@ use crate::decision::{Decision, Flushed};
 use crate::escalation::EscalationFault;
 use crate::fault::LedgerFault;
 use crate::ferrowire::{
-    DeliveryReceipt, DeliveryStatus, SendWireArgs, ThreadId, WireFilter, WireImportReport,
-    WireInboxItem, WireMessage,
+    DeliveryReceipt, DeliveryStatus, SendWireArgs, ThreadId, WireDeliveryAdmission,
+    WireDeliveryClaim, WireDeliveryRuntime, WireFilter, WireImportReport, WireInboxItem,
+    WireMessage,
 };
 use crate::finding::Finding;
 use crate::ids::{
@@ -1259,6 +1260,22 @@ pub trait MessageStore {
         receipts: &[DeliveryReceipt],
     ) -> Result<WireImportReport, StoreError>;
 
+    /// Peer import with atomic admission for newly accepted direct mail.
+    fn import_wire_batch_with_delivery(
+        &self,
+        messages: &[WireMessage],
+        receipts: &[DeliveryReceipt],
+        queued_at: Option<At>,
+        proved: &BTreeSet<MessageId>,
+    ) -> Result<WireImportReport, StoreError> {
+        if queued_at.is_some() && !proved.is_empty() {
+            return Err(StoreError::Backend(
+                "atomic peer delivery admission is unsupported".into(),
+            ));
+        }
+        self.import_wire_batch(messages, receipts)
+    }
+
     /// Delete transient (`durable == false`) messages whose receipts are all `Acked` or
     /// `Expired` and whose `created_at < before`, as well as terminal `durable == true`
     /// messages whose age at `before` is at least [`crate::ferrowire::DURABLE_WIRE_RETENTION_MS`].
@@ -1272,6 +1289,71 @@ pub trait MessageStore {
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError>;
+
+    /// Accept a direct message atomically with a marker for possible hosted recovery.
+    /// A live inline caller may claim the marker for an external recipient; restarted
+    /// daemons may consume it only while Store owns the recipient's hosted binding.
+    fn send_wire_recover_hosted(
+        &self,
+        _args: SendWireArgs,
+        _queued_at: At,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        Err(StoreError::Backend(
+            "atomic hosted delivery admission is unsupported".into(),
+        ))
+    }
+
+    /// Read unconditional and hosted-only admissions, including each marker's queue time.
+    fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError> {
+        Ok(self
+            .list_wire_awaiting_daemon()?
+            .into_iter()
+            .map(|(message_id, queued_at)| WireDeliveryAdmission {
+                message_id,
+                queued_at,
+                hosted: None,
+            })
+            .collect())
+    }
+
+    /// Capture pending direct peer proofs in the Store snapshot that sees their
+    /// exact receipt and still-unclaimed guard.
+    fn wire_unattempted_delivery_proofs(
+        &self,
+        _messages: &[&MessageId],
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Find guarded messages in an inbox scan, including already claimed rows.
+    fn wire_guarded_delivery_messages(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        Ok(self
+            .list_wire_delivery_admissions()?
+            .into_iter()
+            .filter(|row| row.hosted.is_some() && messages.contains(&&row.message_id))
+            .map(|row| row.message_id)
+            .collect())
+    }
+
+    /// Atomically take a direct marker if its exact receipt still has no attempt.
+    fn claim_wire_delivery(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        self.claim_wire_delivery_if_runtime(receipt, None)
+            .map(|claim| claim == WireDeliveryClaim::Claimed)
+    }
+
+    /// Take the delivery marker only if the runtime head still agrees with route admission.
+    fn claim_wire_delivery_if_runtime(
+        &self,
+        _receipt: &DeliveryReceipt,
+        _runtime: Option<&WireDeliveryRuntime>,
+    ) -> Result<WireDeliveryClaim, StoreError> {
+        Err(StoreError::Backend(
+            "atomic hosted delivery claim is unsupported".into(),
+        ))
+    }
 
     /// Queue an already-stored message for daemon delivery. The caller must know
     /// that no delivery was attempted and serialize admission with its workers.

@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
 
+#[cfg(test)]
+pub(crate) const INTERRUPTED_ACCEPTANCE_BACKEND: &str = "FL_WIRE_INTERRUPTED_ACCEPTANCE_BACKEND";
+
 /// Activate before any test starts; never called by production executables.
 #[doc(hidden)]
 pub fn enable() {
@@ -27,6 +30,13 @@ pub fn enable() {
     // SAFETY: called by the test executable startup constructor before threads exist.
     unsafe {
         std::env::set_var("TMPDIR", root.path());
+        #[cfg(test)]
+        if std::env::var_os(INTERRUPTED_ACCEPTANCE_BACKEND).is_some() {
+            std::env::set_var(
+                "FL_WIRE_CODEX_BIN",
+                root.path().join("interrupted-codex.sh"),
+            );
+        }
         #[cfg(windows)]
         {
             std::env::set_var("TMP", root.path());

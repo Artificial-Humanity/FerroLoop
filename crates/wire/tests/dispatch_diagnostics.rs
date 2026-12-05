@@ -176,7 +176,8 @@ fn fake_transport_fixture() {
 
 use fl_core::agent::{AgentRecord, AreaRecord, RegisterAgentArgs, RegistryEvent};
 use fl_core::ferrowire::{
-    DeliveryReceipt, ThreadId, WireFilter, WireImportReport, WireInboxItem, WireMessage,
+    DeliveryReceipt, ThreadId, WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryRuntime,
+    WireFilter, WireImportReport, WireInboxItem, WireMessage,
 };
 use fl_core::ids::{AgentId, MessageId};
 use fl_core::store::{AgentRegistry, StoreError};
@@ -303,6 +304,27 @@ impl MessageStore for FaultStore {
         lock(&self.calls).push("send");
         self.inner.send_wire_awaiting_daemon(args)
     }
+    fn send_wire_recover_hosted(
+        &self,
+        args: SendWireArgs,
+        queued_at: At,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        lock(&self.calls).push("send");
+        self.inner.send_wire_recover_hosted(args, queued_at)
+    }
+
+    fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError> {
+        self.inner.list_wire_delivery_admissions()
+    }
+
+    fn claim_wire_delivery_if_runtime(
+        &self,
+        receipt: &DeliveryReceipt,
+        runtime: Option<&WireDeliveryRuntime>,
+    ) -> Result<WireDeliveryClaim, StoreError> {
+        self.inner.claim_wire_delivery_if_runtime(receipt, runtime)
+    }
+
     fn mark_wire_awaiting_daemon(
         &self,
         _message_id: &MessageId,

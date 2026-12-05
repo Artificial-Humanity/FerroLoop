@@ -2694,9 +2694,10 @@ mod wire_send {
 
     use fl_core::agent::{AgentRole, RegisterAgentArgs};
     use fl_core::at::At;
-    use fl_core::ids::MessageId;
+    use fl_core::ferrowire::DeliveryStatus;
+    use fl_core::ids::{AgentId, MessageId};
     use fl_core::store::{AgentRegistry, MessageStore};
-    use fl_wire::identity::{RouteTable, VendorRoute};
+    use fl_wire::identity::{RouteTable, VendorRoute, hosted_codex_assistant_binding};
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
@@ -2704,6 +2705,9 @@ mod wire_send {
     use crate::discovery::cost_counters::{Costs, measure};
     use crate::discovery::route_table_path;
     use crate::{HttpRequest, HubState, handle_http_request};
+
+    const RECOVERY_GENERATION: &str = "01900000-0000-7000-8000-000000000002";
+    const REPLACEMENT_THREAD: &str = "replacement-thread";
 
     fn save_webhook(state: &HubState, persona: &str, socket: &std::path::Path) {
         let path = route_table_path(state.config.home_override.as_deref()).unwrap();
@@ -2745,6 +2749,52 @@ mod wire_send {
         })
     }
 
+    fn register_ada(state: &HubState) -> AgentId {
+        state
+            .open_store()
+            .unwrap()
+            .register_agent(RegisterAgentArgs {
+                display_name: "Ada".into(),
+                email: None,
+                project: "FerroLoop".into(),
+                role: AgentRole::Assistant,
+                extra_areas: Vec::new(),
+                create_area: true,
+                replace: false,
+                at: At::from_unix_millis(1),
+                by: "test".into(),
+            })
+            .unwrap()
+            .id
+    }
+
+    fn save_ada_runtime(store: &fl_store::AnyStore, status: &str) {
+        let record = serde_json::from_value(json!({
+            "session_id":"codex:ada", "persona":"ada", "project":"ferroloop", "role":"assistant",
+            "vendor":"codex", "node_id":"test", "hosted":true, "status":status,
+            "restart_policy":"on-failure", "restart_count":1, "hydration_dispatched":false,
+            "hydration_generation":RECOVERY_GENERATION,
+            "vendor_session_id":REPLACEMENT_THREAD, "created_at_ms":1, "updated_at_ms":2
+        }))
+        .unwrap();
+        crate::lifecycle::persist_hosted_session(store, &record, "test").unwrap();
+    }
+
+    fn assert_unattempted_admission(store: &fl_store::AnyStore, id: &MessageId) {
+        let receipts = store.list_wire_receipts(id).unwrap();
+        let [receipt] = receipts.as_slice() else {
+            panic!("expected one direct receipt, got {receipts:?}");
+        };
+        assert_eq!(receipt.status, DeliveryStatus::Pending);
+        assert_eq!(receipt.attempts, 0);
+        let admissions = store.list_wire_delivery_admissions().unwrap();
+        let [admission] = admissions.as_slice() else {
+            panic!("expected one delivery admission, got {admissions:?}");
+        };
+        assert_eq!(&admission.message_id, id);
+        assert!(admission.hosted.is_some());
+    }
+
     #[test]
     fn a_fresh_saved_route_delivers_without_a_scan() {
         let tmp = TempDir::new().unwrap();
@@ -2763,32 +2813,8 @@ mod wire_send {
     fn hosted_codex_direct_mail_waits_for_wire_during_registration() {
         let tmp = TempDir::new().unwrap();
         let state = hub_with_ferris(&tmp, 1);
-        let agent_id = {
-            let store = state.open_store().unwrap();
-            let agent = store
-                .register_agent(RegisterAgentArgs {
-                    display_name: "Ada".into(),
-                    email: None,
-                    project: "FerroLoop".into(),
-                    role: AgentRole::Assistant,
-                    extra_areas: Vec::new(),
-                    create_area: true,
-                    replace: false,
-                    at: At::from_unix_millis(1),
-                    by: "test".into(),
-                })
-                .unwrap();
-            let record = serde_json::from_value(json!({
-                "session_id":"codex:ada", "persona":"ada", "project":"ferroloop", "role":"assistant",
-                "vendor":"codex", "node_id":"test", "hosted":true, "status":"running",
-                "restart_policy":"on-failure", "restart_count":1, "hydration_dispatched":false,
-                "hydration_generation":"01900000-0000-7000-8000-000000000002",
-                "vendor_session_id":"replacement-thread", "created_at_ms":1, "updated_at_ms":2
-            }))
-            .unwrap();
-            crate::lifecycle::persist_hosted_session(&*store, &record, "test").unwrap();
-            agent.id
-        };
+        let agent_id = register_ada(&state);
+        save_ada_runtime(&state.open_store().unwrap(), "running");
         let path = route_table_path(state.config.home_override.as_deref()).unwrap();
         let mut routes = RouteTable::load(Some(&path));
         routes.upsert_explicit_with_meta(
@@ -2817,15 +2843,222 @@ mod wire_send {
         save_webhook(&state, "external", &socket);
         let (body, costs) = send(&state, "external");
         assert_eq!(body["receipts"][0]["status"], "acked");
+        assert_eq!(body["receipts"][0]["attempts"], 1);
         assert_eq!(costs.route_scans, 0);
-        assert!(super::route_lookup::connections(&listener)[0].contains("\"b\""));
+        let calls = super::route_lookup::connections(&listener);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("\"b\""));
 
         let store = state.open_store().unwrap();
         let markers = store.list_wire_awaiting_daemon().unwrap();
         assert_eq!(markers.len(), queued.len());
+        assert_eq!(
+            store.list_wire_delivery_admissions().unwrap().len(),
+            queued.len()
+        );
         for id in queued {
             assert!(markers.iter().any(|(marked, _)| marked == &id));
         }
+    }
+
+    #[test]
+    fn direct_wire_send_preserves_admission_when_hosted_ownership_starts_before_push() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use fl_wire::daemon::{
+            DaemonConfig, LocalClient, LocalRequest, LocalResponse, spawn_daemon,
+        };
+
+        // Native queue uses a process-wide executable override. Keep it local to this test.
+        const CHILD: &str = "FL_TEST_HUB_HOSTED_REPLACEMENT_CALLS";
+        let Some(calls) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let home = TempDir::new().unwrap();
+            let bin = home.path().join("codex");
+            let calls = home.path().join("codex.calls");
+            std::fs::write(
+                &bin,
+                "#!/bin/sh\nset -eu\ntest \"$1\" = queue\ntest \"$2\" = --thread\nprintf '%s\\n' \"$3\" >> \"$0.calls\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "latency_tests::wire_send::direct_wire_send_preserves_admission_when_hosted_ownership_starts_before_push",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, &calls)
+                .env("HOME", home.path())
+                .env("PATH", home.path())
+                .env("FL_WIRE_CODEX_BIN", &bin)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "replacement fixture failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(calls).unwrap(),
+                format!("{REPLACEMENT_THREAD}\n")
+            );
+            return;
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let state = hub_with_ferris(&tmp, 1);
+        let agent_id = register_ada(&state);
+        let socket = tmp.path().join("ada.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        save_webhook(&state, "ada", &socket);
+        super::route_lookup::scanned_just_now(tmp.path());
+
+        crate::api::BEFORE_WIRE_DELIVERY_CLAIM.set(Some(Box::new(|store, message| {
+            assert!(
+                hosted_codex_assistant_binding(store, "ada")
+                    .unwrap()
+                    .is_none()
+            );
+            assert_unattempted_admission(store, &message.id);
+            save_ada_runtime(store, "running");
+        })));
+        let (body, _) = send(&state, agent_id.as_str());
+        assert_eq!(body["receipts"][0]["status"], "pending");
+        assert_eq!(body["receipts"][0]["attempts"], 0);
+        assert!(super::route_lookup::connections(&listener).is_empty());
+
+        let id = serde_json::from_value(body["message"]["id"].clone()).unwrap();
+        let path = state.config.store_path.clone();
+        drop(state);
+        let reopen = || Arc::new(fl_store::open_store(&path).unwrap());
+        let reopened = reopen();
+        assert!(
+            hosted_codex_assistant_binding(reopened.as_ref(), "ada")
+                .unwrap()
+                .is_some()
+        );
+        assert_unattempted_admission(&reopened, &id);
+
+        let config = DaemonConfig {
+            node_id: "hub-recovery-test".into(),
+            host: "hub-recovery-test".into(),
+            socket_path: tmp.path().join("wire.sock"),
+            routes_path: route_table_path(Some(tmp.path())),
+            home_override: Some(tmp.path().to_path_buf()),
+            listen_addr: None,
+            peers: Vec::new(),
+            psk: Vec::new(),
+        };
+        let mut waiting = spawn_daemon(Arc::clone(&reopened), config.clone()).unwrap();
+        assert_unattempted_admission(&reopened, &id);
+        let codex_home = tmp.path().join(".codex");
+        std::fs::create_dir(&codex_home).unwrap();
+        std::fs::write(
+            codex_home.join("session_index.jsonl"),
+            json!({"id": REPLACEMENT_THREAD, "persona": "ada"}).to_string(),
+        )
+        .unwrap();
+        let routes_path = config.routes_path.as_deref();
+        {
+            // A route refresh reads the saved table. Let passive discovery write it first.
+            let _writer = RouteTable::lock_registration_file(routes_path.unwrap()).unwrap();
+            let mut routes = RouteTable::load_for_write(routes_path).unwrap();
+            routes.discover_routes(Some(tmp.path()), fl_exec::stamp::now());
+            routes.save(routes_path).unwrap();
+        }
+        let request = |socket: &std::path::Path, request: LocalRequest| {
+            LocalClient::connect(socket, Duration::from_secs(3))
+                .unwrap()
+                .request(&request)
+                .unwrap()
+        };
+        assert!(matches!(
+            request(waiting.socket_path(), LocalRequest::RefreshRoutes),
+            LocalResponse::RoutesRefreshed
+        ));
+        assert!(
+            RouteTable::load(routes_path)
+                .get("ada")
+                .is_some_and(|entry| {
+                    entry.route.session_identity() == Some(("codex", REPLACEMENT_THREAD))
+                        && entry.registered_hosted_launch("ada").is_none()
+                })
+        );
+        assert_unattempted_admission(&reopened, &id);
+        assert!(!calls.exists());
+        waiting.stop();
+        drop(reopened);
+
+        let reopened = reopen();
+        let mut restarted = spawn_daemon(Arc::clone(&reopened), config).unwrap();
+        assert_unattempted_admission(&reopened, &id);
+        let response = request(
+            restarted.socket_path(),
+            LocalRequest::RegisterRoute {
+                persona: "ada".into(),
+                route: VendorRoute::codex(REPLACEMENT_THREAD.into(), None),
+                explicit: true,
+                replace: true,
+                hosted_id: Some("codex:ada".into()),
+                hydration_generation: Some(RECOVERY_GENERATION.into()),
+                hosted_session_verified: true,
+                unverified_process: true,
+            },
+        );
+        assert!(matches!(response, LocalResponse::RouteRegistered));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let receipts = reopened.list_wire_receipts(&id).unwrap();
+            if receipts[0].status == DeliveryStatus::Delivered {
+                assert_eq!(receipts[0].attempts, 1);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replacement receipt: {receipts:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        restarted.stop();
+        assert!(reopened.list_wire_delivery_admissions().unwrap().is_empty());
+        assert!(super::route_lookup::connections(&listener).is_empty());
+    }
+
+    #[test]
+    fn direct_wire_send_retries_the_claim_when_runtime_changes_without_hosted_ownership() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub_with_ferris(&tmp, 1);
+        let socket = tmp.path().join("ada.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        save_webhook(&state, "ada", &socket);
+        super::route_lookup::scanned_just_now(tmp.path());
+
+        crate::api::BEFORE_WIRE_DELIVERY_CLAIM.set(Some(Box::new(|store, message| {
+            assert_unattempted_admission(store, &message.id);
+            save_ada_runtime(store, "stopped");
+            assert!(
+                hosted_codex_assistant_binding(store, "ada")
+                    .unwrap()
+                    .is_none()
+            );
+        })));
+        let (body, _) = send(&state, "ada");
+        assert_eq!(body["receipts"][0]["status"], "acked");
+        assert_eq!(body["receipts"][0]["attempts"], 1);
+        assert_eq!(super::route_lookup::connections(&listener).len(), 1);
+        assert!(
+            state
+                .open_store()
+                .unwrap()
+                .list_wire_delivery_admissions()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

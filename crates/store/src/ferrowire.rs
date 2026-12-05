@@ -3,18 +3,20 @@
 use fl_core::agent::{AgentRecord, AgentStatus, AreaRecord};
 use fl_core::at::At;
 use fl_core::ferrowire::{
-    DeliveryReceipt, DeliveryStatus, MessageKind, SendWireArgs, ThreadId, WireFilter,
-    WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage,
-    check_group_address, check_local_wire_address, resolve_recipients, validate_sender_name,
-    validate_subject, validate_wire_body,
+    DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
+    WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryRuntime, WireFilter, WireImportBatch,
+    WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage, check_group_address,
+    check_local_wire_address, resolve_recipients, validate_sender_name, validate_subject,
+    validate_wire_body, wire_import_hosted_recipient,
 };
 use fl_core::ids::{Kind, MessageId};
 use fl_core::iri::Iri;
 use fl_core::state::{StateError, validate_slug};
 use fl_core::store::{MessageStore, StoreError, WireReceiptSnapshot};
 use redb::{ReadOnlyTable, ReadableTable, TableDefinition, TableHandle};
+use std::collections::BTreeSet;
 
-use crate::state::{AGENT_BY_NAME, AGENTS, AREAS};
+use crate::state::{AGENT_BY_NAME, AGENTS, AREAS, STATE_KEYS};
 use crate::{
     ALIASES, FORMAT_WITH_WIRE, IDS, META, RedbStore, backend, decode, locate_in, mint, raise_format,
 };
@@ -31,6 +33,10 @@ pub(crate) const WIRE_REPLIES: TableDefinition<(&str, &str), ()> =
     TableDefinition::new("wire_replies");
 pub(crate) const WIRE_AWAITING_DAEMON: TableDefinition<&str, &str> =
     TableDefinition::new("wire_awaiting_daemon");
+pub(crate) const WIRE_AWAITING_HOSTED: TableDefinition<&str, &str> =
+    TableDefinition::new("wire_awaiting_hosted");
+pub(crate) const WIRE_CLAIMED_HOSTED: TableDefinition<&str, ()> =
+    TableDefinition::new("wire_claimed_hosted");
 
 const NEXT_WIRE_MSG_SEQ: &str = "next_wire_msg_seq";
 const NEXT_WIRE_RCPT_SEQ: &str = "next_wire_rcpt_seq";
@@ -470,26 +476,73 @@ impl RedbStore {
                 }
             }
         }
-        if let Ok(awaiting) = tx.open_table(WIRE_AWAITING_DAEMON) {
-            for row in awaiting.iter().map_err(backend)? {
-                let (k, v) = row.map_err(backend)?;
-                let mid = k.value();
-                let _: At = serde_json::from_str(v.value()).map_err(decode)?;
-                if messages.get(mid).map_err(backend)?.is_none() {
-                    return Err(decode(format!(
-                        "wire_awaiting_daemon entry references missing message `{mid}`"
-                    )));
+        for definition in [WIRE_AWAITING_DAEMON, WIRE_AWAITING_HOSTED] {
+            match tx.open_table(definition) {
+                Ok(awaiting) => {
+                    for row in awaiting.iter().map_err(backend)? {
+                        let (k, v) = row.map_err(backend)?;
+                        let mid = k.value();
+                        if definition.name() == WIRE_AWAITING_HOSTED.name() {
+                            let _: HostedDeliveryAdmission =
+                                serde_json::from_str(v.value()).map_err(decode)?;
+                        } else {
+                            let _: At = serde_json::from_str(v.value()).map_err(decode)?;
+                        }
+                        if messages.get(mid).map_err(backend)?.is_none() {
+                            return Err(decode(format!(
+                                "{} entry references missing message `{mid}`",
+                                definition.name()
+                            )));
+                        }
+                    }
                 }
+                Err(redb::TableError::TableDoesNotExist(_)) => (),
+                Err(e) => return Err(backend(e)),
             }
         }
 
+        match tx.open_table(WIRE_CLAIMED_HOSTED) {
+            Ok(claimed) => {
+                for row in claimed.iter().map_err(backend)? {
+                    let (key, _) = row.map_err(backend)?;
+                    let mid = key.value();
+                    if messages.get(mid).map_err(backend)?.is_none() {
+                        return Err(decode(format!(
+                            "wire_claimed_hosted references missing message `{mid}`"
+                        )));
+                    }
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => (),
+            Err(error) => return Err(backend(error)),
+        }
+
         Ok(())
+    }
+
+    fn remove_wire_delivery_markers(
+        tx: &redb::WriteTransaction,
+        message_id: &MessageId,
+    ) -> Result<bool, StoreError> {
+        let mut found = false;
+        for definition in [WIRE_AWAITING_DAEMON, WIRE_AWAITING_HOSTED] {
+            if Self::wtx_has_table(tx, definition.name())? {
+                found |= tx
+                    .open_table(definition)
+                    .map_err(backend)?
+                    .remove(message_id.as_str())
+                    .map_err(backend)?
+                    .is_some();
+            }
+        }
+        Ok(found)
     }
 
     fn send_wire_inner(
         &self,
         args: SendWireArgs,
         awaiting_daemon: bool,
+        hosted_queued_at: Option<At>,
         once: bool,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
         check_local_wire_address(&args.to)?;
@@ -642,11 +695,32 @@ impl RedbStore {
                 receipts.push(rcpt);
             }
         }
-        if awaiting_daemon {
-            let at_json = serde_json::to_string(&msg.created_at).map_err(backend)?;
-            tx.open_table(WIRE_AWAITING_DAEMON)
+        let direct_queued_at = if awaiting_daemon {
+            Some(&msg.created_at)
+        } else {
+            hosted_queued_at.as_ref()
+        };
+        let marker = if let Some(queued_at) = direct_queued_at
+            && msg.to.is_direct()
+            && let [receipt] = receipts.as_slice()
+        {
+            let proof = HostedDeliveryAdmission {
+                recipient_id: receipt.recipient_id.clone(),
+                recipient_name: receipt.recipient_name.clone(),
+                queued_at: queued_at.clone(),
+                allow_external: awaiting_daemon,
+            };
+            Some((WIRE_AWAITING_HOSTED, serde_json::to_string(&proof)))
+        } else if awaiting_daemon {
+            Some((WIRE_AWAITING_DAEMON, serde_json::to_string(&msg.created_at)))
+        } else {
+            None
+        };
+        if let Some((table, value)) = marker {
+            let json = value.map_err(backend)?;
+            tx.open_table(table)
                 .map_err(backend)?
-                .insert(msg.id.as_str(), at_json.as_str())
+                .insert(msg.id.as_str(), json.as_str())
                 .map_err(backend)?;
         }
 
@@ -660,7 +734,7 @@ impl MessageStore for RedbStore {
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, false, false)
+        self.send_wire_inner(args, false, None, false)
             .map(|value| value.expect("ordinary send always inserts"))
     }
 
@@ -668,7 +742,16 @@ impl MessageStore for RedbStore {
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, true, false)
+        self.send_wire_inner(args, true, None, false)
+            .map(|value| value.expect("ordinary send always inserts"))
+    }
+
+    fn send_wire_recover_hosted(
+        &self,
+        args: SendWireArgs,
+        queued_at: At,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        self.send_wire_inner(args, false, Some(queued_at), false)
             .map(|value| value.expect("ordinary send always inserts"))
     }
 
@@ -676,7 +759,7 @@ impl MessageStore for RedbStore {
         &self,
         args: SendWireArgs,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
-        self.send_wire_inner(args, true, true)
+        self.send_wire_inner(args, true, None, true)
     }
 
     fn mark_wire_awaiting_daemon(
@@ -685,6 +768,24 @@ impl MessageStore for RedbStore {
         queued_at: At,
     ) -> Result<(), StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
+        let id = message_id.as_str();
+        if (Self::wtx_has_table(&tx, WIRE_AWAITING_HOSTED.name())?
+            && tx
+                .open_table(WIRE_AWAITING_HOSTED)
+                .map_err(backend)?
+                .get(id)
+                .map_err(backend)?
+                .is_some())
+            || (Self::wtx_has_table(&tx, WIRE_CLAIMED_HOSTED.name())?
+                && tx
+                    .open_table(WIRE_CLAIMED_HOSTED)
+                    .map_err(backend)?
+                    .get(id)
+                    .map_err(backend)?
+                    .is_some())
+        {
+            return Ok(());
+        }
         {
             let mut markers = tx.open_table(WIRE_AWAITING_DAEMON).map_err(backend)?;
             if markers.get(message_id.as_str()).map_err(backend)?.is_none() {
@@ -698,30 +799,183 @@ impl MessageStore for RedbStore {
     }
 
     fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
+        Ok(self
+            .list_wire_delivery_admissions()?
+            .into_iter()
+            .map(|row| (row.message_id, row.queued_at))
+            .collect())
+    }
+
+    fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError> {
         let tx = self.db.begin_read().map_err(backend)?;
-        let table = match tx.open_table(WIRE_AWAITING_DAEMON) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(backend(e)),
-        };
         let mut out = Vec::new();
-        for row in table.iter().map_err(backend)? {
-            let (k, v) = row.map_err(backend)?;
-            let iri = Iri::parse(k.value()).map_err(decode)?;
-            let at: At = serde_json::from_str(v.value()).map_err(decode)?;
-            out.push((MessageId(iri), at));
+        for (definition, hosted_only) in
+            [(WIRE_AWAITING_DAEMON, false), (WIRE_AWAITING_HOSTED, true)]
+        {
+            let table = match tx.open_table(definition) {
+                Ok(table) => table,
+                Err(redb::TableError::TableDoesNotExist(_)) => continue,
+                Err(e) => return Err(backend(e)),
+            };
+            for row in table.iter().map_err(backend)? {
+                let (k, v) = row.map_err(backend)?;
+                let iri = Iri::parse(k.value()).map_err(decode)?;
+                let (queued_at, hosted) = if hosted_only {
+                    let proof: HostedDeliveryAdmission =
+                        serde_json::from_str(v.value()).map_err(decode)?;
+                    (proof.queued_at.clone(), Some(proof))
+                } else {
+                    (serde_json::from_str(v.value()).map_err(decode)?, None)
+                };
+                out.push(WireDeliveryAdmission {
+                    message_id: MessageId(iri),
+                    queued_at,
+                    hosted,
+                });
+            }
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.sort_by(|a, b| a.message_id.cmp(&b.message_id));
         Ok(out)
+    }
+
+    fn wire_unattempted_delivery_proofs(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        let tx = self.db.begin_read().map_err(backend)?;
+        let guards = match tx.open_table(WIRE_AWAITING_HOSTED) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(backend(error)),
+        };
+        let inbox = tx.open_table(WIRE_INBOX).map_err(backend)?;
+        let mut proved = Vec::new();
+        for id in messages {
+            let Some(row) = guards.get(id.as_str()).map_err(backend)? else {
+                continue;
+            };
+            let proof: HostedDeliveryAdmission =
+                serde_json::from_str(row.value()).map_err(decode)?;
+            let Some(row) = inbox
+                .get((proof.recipient_id.as_str(), id.as_str()))
+                .map_err(backend)?
+            else {
+                continue;
+            };
+            let receipt: DeliveryReceipt = serde_json::from_str(row.value()).map_err(decode)?;
+            if proof.matches(&receipt) && receipt.is_unattempted() {
+                proved.push(receipt);
+            }
+        }
+        Ok(proved)
+    }
+
+    fn wire_guarded_delivery_messages(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        let tx = self.db.begin_read().map_err(backend)?;
+        let waiting = match tx.open_table(WIRE_AWAITING_HOSTED) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(error) => return Err(backend(error)),
+        };
+        let claimed = match tx.open_table(WIRE_CLAIMED_HOSTED) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(error) => return Err(backend(error)),
+        };
+        let mut guarded = BTreeSet::new();
+        for id in messages {
+            if let Some(table) = &waiting
+                && table.get(id.as_str()).map_err(backend)?.is_some()
+            {
+                guarded.insert((*id).clone());
+            } else if let Some(table) = &claimed
+                && table.get(id.as_str()).map_err(backend)?.is_some()
+            {
+                guarded.insert((*id).clone());
+            }
+        }
+        Ok(guarded)
+    }
+
+    fn claim_wire_delivery_if_runtime(
+        &self,
+        receipt: &DeliveryReceipt,
+        runtime: Option<&WireDeliveryRuntime>,
+    ) -> Result<WireDeliveryClaim, StoreError> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        if !receipt.is_unattempted() || !Self::wtx_has_table(&tx, WIRE_INBOX.name())? {
+            return Ok(WireDeliveryClaim::Lost);
+        }
+        {
+            let inbox = tx.open_table(WIRE_INBOX).map_err(backend)?;
+            let Some(row) = inbox
+                .get((receipt.recipient_id.as_str(), receipt.message_id.as_str()))
+                .map_err(backend)?
+            else {
+                return Ok(WireDeliveryClaim::Lost);
+            };
+            let current: DeliveryReceipt = serde_json::from_str(row.value()).map_err(decode)?;
+            if current.recipient_id != receipt.recipient_id
+                || current.recipient_name != receipt.recipient_name
+                || !current.is_unattempted()
+            {
+                return Ok(WireDeliveryClaim::Lost);
+            }
+        }
+        if Self::wtx_has_table(&tx, WIRE_CLAIMED_HOSTED.name())?
+            && tx
+                .open_table(WIRE_CLAIMED_HOSTED)
+                .map_err(backend)?
+                .get(receipt.message_id.as_str())
+                .map_err(backend)?
+                .is_some()
+        {
+            return Ok(WireDeliveryClaim::Lost);
+        }
+        let mut guarded = false;
+        if Self::wtx_has_table(&tx, WIRE_AWAITING_HOSTED.name())? {
+            let table = tx.open_table(WIRE_AWAITING_HOSTED).map_err(backend)?;
+            if let Some(row) = table.get(receipt.message_id.as_str()).map_err(backend)? {
+                let proof: HostedDeliveryAdmission =
+                    serde_json::from_str(row.value()).map_err(decode)?;
+                if !proof.matches(receipt) {
+                    return Ok(WireDeliveryClaim::Lost);
+                }
+                guarded = true;
+            }
+        }
+        if let Some(runtime) = runtime {
+            let head = if Self::wtx_has_table(&tx, STATE_KEYS.name())? {
+                self.authority_state_in(&tx, &runtime.slug)?
+                    .map(|entry| entry.head_revision)
+            } else {
+                None
+            };
+            if head != runtime.head_revision {
+                return Ok(WireDeliveryClaim::RuntimeChanged);
+            }
+        }
+        if guarded {
+            tx.open_table(WIRE_CLAIMED_HOSTED)
+                .map_err(backend)?
+                .insert(receipt.message_id.as_str(), ())
+                .map_err(backend)?;
+        }
+        let found = Self::remove_wire_delivery_markers(&tx, &receipt.message_id)?;
+        tx.commit().map_err(backend)?;
+        Ok(if found {
+            WireDeliveryClaim::Claimed
+        } else {
+            WireDeliveryClaim::Lost
+        })
     }
 
     fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError> {
         let tx = self.db.begin_write().map_err(backend)?;
-        if Self::wtx_has_table(&tx, WIRE_AWAITING_DAEMON.name())? {
-            tx.open_table(WIRE_AWAITING_DAEMON)
-                .map_err(backend)?
-                .remove(message_id.as_str())
-                .map_err(backend)?;
+        if Self::remove_wire_delivery_markers(&tx, message_id)? {
             tx.commit().map_err(backend)?;
         }
         Ok(())
@@ -1051,10 +1305,21 @@ impl MessageStore for RedbStore {
         messages: &[WireMessage],
         receipts: &[DeliveryReceipt],
     ) -> Result<WireImportReport, StoreError> {
+        self.import_wire_batch_with_delivery(messages, receipts, None, &BTreeSet::new())
+    }
+
+    fn import_wire_batch_with_delivery(
+        &self,
+        messages: &[WireMessage],
+        receipts: &[DeliveryReceipt],
+        queued_at: Option<At>,
+        proved: &BTreeSet<MessageId>,
+    ) -> Result<WireImportReport, StoreError> {
         if messages.is_empty() && receipts.is_empty() {
             return Ok(WireImportReport::default());
         }
         let mut batch = WireImportBatch::default();
+        let mut hosted_candidates = Vec::new();
         let tx = self.db.begin_write().map_err(backend)?;
         raise_format(&tx, FORMAT_WITH_WIRE)?;
         let all_agents = self.all_agents_in_wtx(&tx)?;
@@ -1112,6 +1377,21 @@ impl MessageStore for RedbStore {
                     .get((rec_id.as_str(), msg.id.as_str()))
                     .map_err(backend)?
                     .is_some();
+                if queued_at.is_some()
+                    && proved.contains(&msg.id)
+                    && !already_in_inbox
+                    && let Some((recipient, recipient_name)) =
+                        wire_import_hosted_recipient(msg, &rec_id, &rec_name, receipts, &all_agents)
+                    && (recipient == rec_id
+                        || tx
+                            .open_table(WIRE_INBOX)
+                            .map_err(backend)?
+                            .get((recipient.as_str(), msg.id.as_str()))
+                            .map_err(backend)?
+                            .is_none())
+                {
+                    hosted_candidates.push((msg.id.clone(), recipient, recipient_name));
+                }
                 if !in_incoming && !already_in_inbox {
                     let rcpt = DeliveryReceipt {
                         message_id: msg.id.clone(),
@@ -1157,8 +1437,32 @@ impl MessageStore for RedbStore {
             }
         }
 
+        let mut report = batch.finish();
+        if let Some(queued_at) = queued_at {
+            for (id, recipient, name) in hosted_candidates {
+                let inbox = tx.open_table(WIRE_INBOX).map_err(backend)?;
+                let receipt = inbox
+                    .get((recipient.as_str(), id.as_str()))
+                    .map_err(backend)?
+                    .map(|row| serde_json::from_str(row.value()).map_err(decode))
+                    .transpose()?;
+                if report.admit_hosted_delivery(&id, &recipient, &name, receipt) {
+                    let proof = HostedDeliveryAdmission {
+                        recipient_id: recipient,
+                        recipient_name: name,
+                        queued_at: queued_at.clone(),
+                        allow_external: false,
+                    };
+                    let json = serde_json::to_string(&proof).map_err(backend)?;
+                    tx.open_table(WIRE_AWAITING_HOSTED)
+                        .map_err(backend)?
+                        .insert(id.as_str(), json.as_str())
+                        .map_err(backend)?;
+                }
+            }
+        }
         tx.commit().map_err(backend)?;
-        Ok(batch.finish())
+        Ok(report)
     }
 
     fn prune_wire(&self, before: At) -> Result<usize, StoreError> {
@@ -1218,8 +1522,9 @@ impl MessageStore for RedbStore {
                 .map_err(backend)?
                 .remove(msg.id.as_str())
                 .map_err(backend)?;
-            if Self::wtx_has_table(&tx, WIRE_AWAITING_DAEMON.name())? {
-                tx.open_table(WIRE_AWAITING_DAEMON)
+            Self::remove_wire_delivery_markers(&tx, &msg.id)?;
+            if Self::wtx_has_table(&tx, WIRE_CLAIMED_HOSTED.name())? {
+                tx.open_table(WIRE_CLAIMED_HOSTED)
                     .map_err(backend)?
                     .remove(msg.id.as_str())
                     .map_err(backend)?;

@@ -130,12 +130,14 @@ fn tree_receipts_arriving_after_the_message_relay_and_dispatch_once() {
         let publish = PeerFrame::Publish {
             message: message.clone(),
             receipts: vec![],
+            direct_delivery_proof: None,
         };
         let first = if id == 501 {
             PeerFrame::SyncBatch {
                 registry_events: vec![],
                 messages: vec![message.clone()],
                 receipts: vec![],
+                direct_delivery_proofs: vec![],
             }
         } else {
             publish.clone()
@@ -162,10 +164,12 @@ fn tree_receipts_arriving_after_the_message_relay_and_dispatch_once() {
                 registry_events: vec![],
                 messages: vec![],
                 receipts: vec![receipt.clone()],
+                direct_delivery_proofs: vec![],
             },
             502 => PeerFrame::Publish {
                 message: message.clone(),
                 receipts: vec![receipt.clone()],
+                direct_delivery_proof: None,
             },
             _ => PeerFrame::ReceiptUpdate {
                 receipt: receipt.clone(),

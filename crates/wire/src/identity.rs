@@ -30,6 +30,7 @@ use ferrohost_muse_transcript_evidence::{identity_model_messages_text, is_accept
 use ferrohost_ollama_terminal as ollama_terminal;
 use fl_core::agent::{AgentRole, AgentStatus};
 use fl_core::at::At;
+use fl_core::ferrowire::WireDeliveryRuntime;
 use fl_core::state::{StateConcern, StatePayload, StateScope, validate_slug};
 use fl_core::store::{AgentRegistry, StateStore, StoreError};
 use serde::{Deserialize, Serialize};
@@ -541,17 +542,31 @@ pub fn hosted_codex_assistant_binding<S: StateStore>(
     store: &S,
     persona: &str,
 ) -> Result<Option<HostedCodexAssistantBinding>, StoreError> {
+    hosted_codex_delivery_binding(store, persona).map(|(binding, _)| binding)
+}
+
+/// Observe the local runtime together with the head used to claim first delivery.
+pub fn hosted_codex_delivery_binding<S: StateStore>(
+    store: &S,
+    persona: &str,
+) -> Result<
+    (
+        Option<HostedCodexAssistantBinding>,
+        Option<WireDeliveryRuntime>,
+    ),
+    StoreError,
+> {
     let Some(persona) = normalize_persona(persona) else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let slug = format!("hosted-session-codex-{persona}");
-    let Some(state) =
-        store.get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)?
-    else {
-        return Ok(None);
-    };
-    let StatePayload::Runtime(runtime) = state.payload else {
-        return Ok(None);
+    let state = store.get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)?;
+    let observed = Some(WireDeliveryRuntime {
+        slug,
+        head_revision: state.as_ref().map(|row| row.head_revision.clone()),
+    });
+    let Some(StatePayload::Runtime(runtime)) = state.map(|row| row.payload) else {
+        return Ok((None, observed));
     };
     let value = runtime.value;
     let session_id = format!("codex:{persona}");
@@ -574,22 +589,25 @@ pub fn hosted_codex_assistant_binding<S: StateStore>(
             .is_none_or(|name| !name.eq_ignore_ascii_case(&persona))
         || value["vendor"].as_str().map(canonical_vendor_id) != Some(codex_route::VENDOR_ID)
     {
-        return Ok(None);
+        return Ok((None, observed));
     }
-    Ok(Some(HostedCodexAssistantBinding {
-        session_id,
-        // Backoff still owns the persona, but the departed launch cannot deliver
-        // or register even if its native thread remains reachable.
-        generation: sanitize_generation_token(
-            running
-                .then(|| value["hydration_generation"].as_str())
-                .flatten(),
-        ),
-        native_thread: value["vendor_session_id"]
-            .as_str()
-            .filter(|thread| !thread.is_empty())
-            .map(str::to_owned),
-    }))
+    Ok((
+        Some(HostedCodexAssistantBinding {
+            session_id,
+            // Backoff still owns the persona, but the departed launch cannot deliver
+            // or register even if its native thread remains reachable.
+            generation: sanitize_generation_token(
+                running
+                    .then(|| value["hydration_generation"].as_str())
+                    .flatten(),
+            ),
+            native_thread: value["vendor_session_id"]
+                .as_str()
+                .filter(|thread| !thread.is_empty())
+                .map(str::to_owned),
+        }),
+        observed,
+    ))
 }
 
 pub fn same_opt_registration_identity(a: Option<&RouteEntry>, b: Option<&RouteEntry>) -> bool {

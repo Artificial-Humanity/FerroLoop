@@ -696,6 +696,8 @@ fn known_collection(c: &str) -> bool {
             | doc::WIRE_THREADS
             | doc::WIRE_REPLIES
             | doc::WIRE_AWAITING_DAEMON
+            | doc::WIRE_AWAITING_HOSTED
+            | doc::WIRE_CLAIMED_HOSTED
             | doc::IDS
             | doc::ALIASES
             | doc::HANDLES
@@ -1045,6 +1047,16 @@ fn validate_domain(
         }
         doc::WIRE_AWAITING_DAEMON => {
             let _ = parse!(fl_core::At);
+            reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
+        }
+        doc::WIRE_CLAIMED_HOSTED => {
+            if !value.is_null() {
+                return Err(l.verification());
+            }
+            reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
+        }
+        doc::WIRE_AWAITING_HOSTED => {
+            let _ = parse!(fl_core::ferrowire::HostedDeliveryAdmission);
             reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
         }
         doc::ALIASES => reference("", doc::IDS, value)?,
