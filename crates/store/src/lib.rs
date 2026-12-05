@@ -57,8 +57,9 @@ mod manifest_conformance;
 pub use any::{
     AnyStats, AnyStore, BACKEND_ENV, BackendKind, COMPACT_FERRO_ONLY, DEFAULT_BACKEND,
     MigrationLock, StoreOptions, Unmigrated, choose_backend, ferro_stats_at, forget_fallback,
-    is_redb_busy, migrate_locked, open_redb, open_store, open_store_file, open_store_for_scan,
-    open_store_with, physical_path, store_exists, store_identity,
+    is_redb_busy, migrate_locked, open_redb, open_store, open_store_file,
+    open_store_for_repository_binding, open_store_for_scan, open_store_with, physical_path,
+    store_exists, store_identity,
 };
 pub use code_knowledge::{
     CodeSession, CodeSidecar, CodeSidecarCache, DEFAULT_CODE_SYNC_BUDGET, RankedCode, search_code,
@@ -670,6 +671,13 @@ impl RedbSharedLock {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RedbOpenMode {
+    Create,
+    Existing,
+    Initialised,
+}
+
 impl RedbStore {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Self::open_with_retries(path, 200)
@@ -679,17 +687,28 @@ impl RedbStore {
     /// it retries an "already open" file `retries` times, 15 ms apart, then fails. `open` is
     /// this with 200 retries (about 3 s).
     pub fn open_with_retries(path: &Path, retries: u32) -> Result<Self, StoreError> {
-        Self::open_write(path, retries, true)
+        Self::open_write(path, retries, RedbOpenMode::Create)
     }
 
     pub(crate) fn open_existing_with_retries(
         path: &Path,
         retries: u32,
     ) -> Result<Self, StoreError> {
-        Self::open_write(path, retries, false)
+        Self::open_write(path, retries, RedbOpenMode::Existing)
     }
 
-    fn open_write(path: &Path, retries: u32, create: bool) -> Result<Self, StoreError> {
+    pub(crate) fn open_initialised_with_retries(
+        path: &Path,
+        retries: u32,
+    ) -> Result<Self, StoreError> {
+        // A writable redb open can rewrite internal pages. Check the schema
+        // read-only first so refusing a bare database leaves it untouched.
+        drop(Self::open_read_only(path, retries)?);
+        Self::open_write(path, retries, RedbOpenMode::Initialised)
+    }
+
+    fn open_write(path: &Path, retries: u32, mode: RedbOpenMode) -> Result<Self, StoreError> {
+        let create = matches!(mode, RedbOpenMode::Create);
         let label = path.display().to_string();
         // A new store file is private from its first byte: create it empty with mode 0600 so
         // `Database::create` finds a file it already accepts as a new database. An existing file
@@ -739,6 +758,10 @@ impl RedbStore {
             }
         };
         match found {
+            // Check again under the writer lock in case the file changed after preflight.
+            None if matches!(mode, RedbOpenMode::Initialised) => {
+                return Err(backend(format!("{label} is not an initialised store")));
+            }
             // No META table at all: a brand-new file.
             None => Self::create_tables(&db)?,
             Some(v) => check_format(v)?,

@@ -16,6 +16,7 @@ pub mod commands;
 mod context_window;
 mod direct_quota;
 mod director_api;
+mod director_pr_target_api;
 pub mod discovery;
 mod doctor_api;
 mod doctor_vendors;

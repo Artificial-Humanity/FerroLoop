@@ -87,7 +87,7 @@ impl HubGithub {
             .map(String::as_str)
     }
 
-    fn api(&self) -> &str {
+    pub(crate) fn api(&self) -> &str {
         self.api_url.as_deref().unwrap_or(fl_github::DEFAULT_API)
     }
 
@@ -1086,6 +1086,40 @@ mod tests {
             .expect("tests require the `openssl` CLI");
         assert!(out.status.success());
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn pr_target_preview_with_an_app_only_reader_reads_the_pr_without_repository_writes() {
+        let mut f = Fixture::new();
+        let key = f._tmp.path().join("app.pem");
+        std::fs::write(&key, rsa_pem()).unwrap();
+        f.state.config.github.token = None;
+        f.state.config.github.app_id = Some(42);
+        f.state.config.github.private_key = Some(key);
+
+        let response = f.post(
+            OWNER,
+            None,
+            "/api/v1/director-model/pr-target-preview",
+            &json!({
+                "locator_project": "ferroloop",
+                "number": 1,
+                "expected_github_api_origin": f.fake.url(),
+                "trial_bindings": [],
+            }),
+        );
+        assert_eq!(response.status, 200, "{response:?}");
+        assert_eq!(json_of(&response)["base_repository_id"], 1);
+        let fake = f.fake.state();
+        assert_eq!(fake.token_requests, 1);
+        assert_eq!(
+            fake.requests,
+            [
+                format!("GET /repos/{REPO}/installation"),
+                "POST /app/installations/7/access_tokens".into(),
+                format!("GET /repos/{REPO}/pulls/1"),
+            ]
+        );
     }
 
     #[test]

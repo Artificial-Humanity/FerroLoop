@@ -25,6 +25,8 @@
 //! made through the Hub also writes one audit entry ([`write_authority_audit`]). The Hub reads the
 //! setting for administration. Neither CLI nor Hub PR policy reads a persisted Director setting.
 
+pub mod pr_target;
+
 use crate::agent::{AgentRecord, AgentRole, AgentStatus, AreaRecord};
 use crate::at::At;
 use crate::state::{

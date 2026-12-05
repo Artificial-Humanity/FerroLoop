@@ -1005,6 +1005,7 @@ impl State {
             },
             "base": {
                 "ref": p.base_ref,
+                "repo": { "id": self.bound().id, "full_name": self.bound().full_name },
             },
             "user": {
                 "login": p.user_login,

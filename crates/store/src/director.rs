@@ -2,12 +2,20 @@
 
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
-use fl_core::agent::{AgentRecord, AmbiguousProjectAssignment, AreaRecord, ProjectAssignments};
-use fl_core::at::At;
-use fl_core::authority::{
-    AuthorityAudit, DirectorSetting, ParentLinkError, authority_runtime_args, relink_area,
+use fl_core::agent::{
+    AgentRecord, AmbiguousProjectAssignment, AreaRecord, ProjectAssignments, RegistryEvent,
+    RegistryEventKind,
 };
-use fl_core::state::{StateEntry, StatePayload, UpsertStateArgs};
+use fl_core::at::At;
+use fl_core::authority::pr_target::{
+    REPOSITORY_BINDINGS_SLUG, RepositoryBindings, RepositoryKey, TooManyRepositoryBindings,
+};
+use fl_core::authority::{
+    AuthorityAudit, DIRECTOR_SETTING_SLUG, DirectorSetting, ParentLinkError,
+    authority_runtime_args, director_setting_from_entry, relink_area,
+};
+use fl_core::iri::Iri;
+use fl_core::state::{StateEntry, StatePayload, UpsertStateArgs, validate_slug};
 use fl_core::store::StoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -24,6 +32,14 @@ pub enum DirectorEdit {
         parent: Option<String>,
         raise_format: bool,
     },
+    BindRepository {
+        repository: RepositoryKey,
+        area: String,
+    },
+    RevokeRepository {
+        repository: RepositoryKey,
+        area: String,
+    },
 }
 
 /// The saved setting or area after the change and audit both commit.
@@ -31,6 +47,11 @@ pub enum DirectorEdit {
 pub enum DirectorChange {
     Setting(DirectorSetting),
     Parent(AreaRecord),
+    RepositoryBinding {
+        repository: RepositoryKey,
+        area: String,
+        bound: bool,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -63,6 +84,14 @@ pub enum DirectorEditError {
     ProjectAmbiguousAssignment(#[from] AmbiguousProjectAssignment),
     #[error("a parent link requires format consent")]
     FormatConsent(Option<u64>),
+    #[error("repository bindings require a registered, non-virtual area: `{0}`")]
+    InvalidRepositoryArea(String),
+    #[error("repository bindings require corroborated registry history for area `{0}`")]
+    UnverifiedRepositoryArea(String),
+    #[error("no such repository and area binding")]
+    UnknownRepositoryBinding,
+    #[error(transparent)]
+    TooManyRepositoryBindings(#[from] TooManyRepositoryBindings),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -70,22 +99,26 @@ pub enum DirectorEditError {
 pub(crate) struct DirectorPlan {
     pub change: DirectorChange,
     pub audit: AuthorityAudit,
+    pub state_write: Option<(&'static str, Value)>,
 }
 
 impl DirectorEdit {
     pub(crate) fn plan(
         &self,
-        at: &At,
-        by: &str,
-        read_setting: impl FnOnce() -> Result<DirectorSetting, StoreError>,
+        actor: (&At, &str),
+        read_runtime: impl FnOnce(&str) -> Result<Option<StateEntry>, StoreError>,
         read_area: impl FnOnce(&str) -> Result<Option<AreaRecord>, StoreError>,
         list_areas: impl FnOnce() -> Result<Vec<AreaRecord>, StoreError>,
         format_version: impl FnOnce() -> Result<Option<u64>, StoreError>,
+        read_area_event: impl FnOnce(&AreaRecord) -> Result<Option<Iri>, StoreError>,
     ) -> Result<DirectorPlan, DirectorEditError> {
-        let (change, kind, area, before, after) = match self {
+        let (at, by) = actor;
+        let (change, kind, area, before, after, state_write) = match self {
             Self::Setting(patch) => {
                 // The Owner can repair a stored setting that no longer reads.
-                let before = read_setting().ok();
+                let before = read_runtime(DIRECTOR_SETTING_SLUG)
+                    .and_then(director_setting_from_entry)
+                    .ok();
                 let mut value = encode(before.clone().unwrap_or_default())?;
                 value
                     .as_object_mut()
@@ -113,7 +146,8 @@ impl DirectorEdit {
                     "director_setting",
                     None,
                     encode(before)?,
-                    after,
+                    after.clone(),
+                    Some((DIRECTOR_SETTING_SLUG, after)),
                 )
             }
             Self::Parent {
@@ -127,7 +161,9 @@ impl DirectorEdit {
                     .collect();
                 let mut record = relink_area(&areas, area, parent.as_deref())?;
                 if record.parent.is_some() {
-                    if read_setting()?.workspace_node.as_deref() == Some(&record.area_key) {
+                    let setting =
+                        director_setting_from_entry(read_runtime(DIRECTOR_SETTING_SLUG)?)?;
+                    if setting.workspace_node.as_deref() == Some(&record.area_key) {
                         return Err(DirectorEditError::WorkspaceHasParent(record.area_key));
                     }
                     require_format_consent(*raise_format, format_version)?;
@@ -150,6 +186,41 @@ impl DirectorEdit {
                     Some(key),
                     before,
                     after,
+                    None,
+                )
+            }
+            Self::BindRepository { repository, area }
+            | Self::RevokeRepository { repository, area } => {
+                let key = validate_slug(area)
+                    .map_err(|_| DirectorEditError::InvalidRepositoryArea(area.clone()))?;
+                let mut bindings =
+                    RepositoryBindings::from_entry(read_runtime(REPOSITORY_BINDINGS_SLUG)?)?;
+                let bound = matches!(self, Self::BindRepository { .. });
+                let (before, after) = if bound {
+                    let record = read_area(&key)?
+                        .filter(|record| record.area_key == key && !record.is_virtual())
+                        .ok_or_else(|| DirectorEditError::InvalidRepositoryArea(key.clone()))?;
+                    let area_event = read_area_event(&record)?
+                        .ok_or_else(|| DirectorEditError::UnverifiedRepositoryArea(key.clone()))?;
+                    let (before, after) = bindings.set(repository.clone(), &key, &area_event)?;
+                    (encode(before)?, encode(after)?)
+                } else {
+                    let before = bindings
+                        .remove(repository, &key)
+                        .ok_or(DirectorEditError::UnknownRepositoryBinding)?;
+                    (encode(before)?, Value::Null)
+                };
+                (
+                    DirectorChange::RepositoryBinding {
+                        repository: repository.clone(),
+                        area: key.clone(),
+                        bound,
+                    },
+                    "director_repository_binding",
+                    Some(key),
+                    before,
+                    after,
+                    Some((REPOSITORY_BINDINGS_SLUG, encode(bindings)?)),
                 )
             }
         };
@@ -163,8 +234,57 @@ impl DirectorEdit {
                 before,
                 after,
             },
+            state_write,
         })
     }
+}
+
+/// Staged claims and the registry state needed to resolve them at one read boundary.
+pub struct RepositoryBindingSnapshot {
+    pub bindings: RepositoryBindings,
+    pub areas: Vec<AreaRecord>,
+    pub area_events: BTreeMap<String, Iri>,
+}
+
+/// Corroborate the current row against its last effective mutation. The caller supplies
+/// the local append order, newest first. Registry import does not append duplicate
+/// events, and an imported event's ID and timestamp do not describe its local order.
+pub(crate) fn effective_area_events(
+    areas: &[AreaRecord],
+    events: impl IntoIterator<Item = Result<RegistryEvent, StoreError>>,
+) -> Result<BTreeMap<String, Iri>, StoreError> {
+    let mut pending: BTreeMap<_, _> = areas
+        .iter()
+        .filter(|area| !area.is_virtual())
+        .map(|area| (area.area_key.as_str(), area))
+        .collect();
+    let mut revisions = BTreeMap::new();
+    let mut events = events.into_iter();
+    while !pending.is_empty() {
+        let Some(event) = events.next().transpose()? else {
+            break;
+        };
+        match event.kind {
+            RegistryEventKind::AreaUpsert(area) => {
+                let area = area
+                    .normalized()
+                    .map_err(|error| StoreError::InvalidState(error.to_string()))?;
+                if pending.remove(area.area_key.as_str()) == Some(&area) {
+                    revisions.insert(area.area_key, event.event_id);
+                }
+            }
+            RegistryEventKind::AreaDelete { area_key } => {
+                // Current import normalizes delete keys, while legacy import may
+                // have used the original key. Either way, stop on a plausible
+                // matching deletion rather than corroborating from an older event.
+                if let Ok(key) = validate_slug(area_key.trim()) {
+                    pending.remove(key.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(revisions)
 }
 
 pub(crate) const PROJECT_AREA_RECEIPT_SLUG: &str = "fl-authority-project-area-receipt";
