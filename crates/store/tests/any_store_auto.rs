@@ -150,6 +150,94 @@ fn assert_everything(store: &AnyStore, project: &fl_core::ProjectId) {
 }
 
 #[test]
+fn synced_agent_updates_share_the_physical_registry_guard_with_local_lifecycle() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_store::registry_authority::RegistryAuthorityGuard;
+
+    for (kind, transport) in [
+        (BackendKind::Redb, "file"),
+        (BackendKind::Ferro, "file"),
+        (BackendKind::Ferro, "unix"),
+        (BackendKind::Ferro, "ws"),
+    ] {
+        let dir = short_dir();
+        let path = dir.path().join(if kind == BackendKind::Redb {
+            "fl.redb"
+        } else {
+            "fl.fls"
+        });
+        let options = StoreOptions {
+            backend: Some(kind),
+            ..Default::default()
+        };
+        let server = match transport {
+            "unix" => Some(serve_file(&path)),
+            "ws" => Some(
+                FerroStoreServer::bind_tcp(
+                    "127.0.0.1:0",
+                    FerroStore::open(&path).unwrap(),
+                    fl_store::ServerAuth::new()
+                        .with_psk("fixture", &[71; 32])
+                        .unwrap(),
+                )
+                .unwrap(),
+            ),
+            _ => None,
+        };
+        let store: AnyStore = if transport == "ws" {
+            FerroStore::connect_with(
+                &format!("ws://{}", server.as_ref().unwrap().local_addr()),
+                &fl_store::ConnectOptions::psk("fixture", vec![71; 32]),
+            )
+            .unwrap()
+            .into()
+        } else {
+            open_store_with(&path, &options).unwrap()
+        };
+        assert_eq!(store.is_remote(), server.is_some());
+        let mut ada = store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Ada".into(),
+                email: None,
+                project: "source".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: At::from_unix_millis(1),
+                by: "test".into(),
+            })
+            .unwrap();
+        ada.project = "sibling".into();
+        ada.updated_at = At::from_unix_millis(2);
+        let change = [RegistryEvent {
+            event_id: fl_core::ids::seq_iri(1),
+            at: ada.updated_at.clone(),
+            by: "sync".into(),
+            kind: RegistryEventKind::AgentUpsert(ada),
+        }];
+        let guard = RegistryAuthorityGuard::acquire_for_bound_file(
+            path.canonicalize().unwrap(),
+            kind,
+            false,
+        )
+        .unwrap();
+        let busy = store.import_ordinary_registry_events(&change).unwrap_err();
+        assert!(busy.to_string().contains("in progress; retry"), "{busy}");
+        assert_eq!(
+            store.agent_by_name("ada").unwrap().unwrap().project,
+            "source"
+        );
+        drop(guard);
+        store.import_ordinary_registry_events(&change).unwrap();
+        assert_eq!(
+            store.agent_by_name("ada").unwrap().unwrap().project,
+            "sibling"
+        );
+    }
+}
+
+#[test]
 fn any_store_works_through_a_listening_server_and_opens_the_file_once_it_stops() {
     let dir = short_dir();
     let fls = dir.path().join("fl.fls");

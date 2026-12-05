@@ -514,6 +514,17 @@ where
     let transitions = store.list_transitions(id)?.len();
     let records = store.list_records(id)?.len();
     let routed = store.routes(id)?.is_some();
+    check_project_data_counts(id, gates, transitions, records, routed)
+}
+
+/// Refuse catalog removal when the store snapshot still holds project data.
+pub fn check_project_data_counts(
+    id: &ProjectId,
+    gates: usize,
+    transitions: usize,
+    records: usize,
+    routed: bool,
+) -> Result<(), StoreError> {
     if gates + transitions + records > 0 || routed {
         return Err(StoreError::InvalidState(format!(
             "project {} still holds {gates} gates, {transitions} transitions and {records} \

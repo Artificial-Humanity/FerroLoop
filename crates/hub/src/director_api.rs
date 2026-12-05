@@ -141,6 +141,7 @@ pub(crate) fn edit_error(e: &DirectorEditError) -> HttpResponse {
         | DirectorEditError::WorkspaceHasParent(_)
         | DirectorEditError::ProjectChanged(_)
         | DirectorEditError::ProjectWorkspace(_)
+        | DirectorEditError::ProjectAmbiguousAssignment(_)
         | DirectorEditError::ProjectHasChild { .. } => error(409, e.to_string()),
         DirectorEditError::ParentLink(link) => {
             let status = match link {

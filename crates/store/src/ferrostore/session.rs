@@ -320,6 +320,7 @@ pub(super) fn commit_txn(
     sessions: &Sessions,
     conn: u64,
     params: &Value,
+    registry_import: bool,
 ) -> Result<Value, StoreError> {
     // The session ends with its commit, lost or not.
     if let Some(session) = optional_u64(params, "session")? {
@@ -348,6 +349,14 @@ pub(super) fn commit_txn(
     for op in &ops {
         schema_ops.extend(admit_remote_op(op)?);
     }
+    let _assignments = if registry_import {
+        crate::registry_authority::RegistryAuthorityGuard::for_import(
+            store.bound_disk_path().map(std::path::Path::to_path_buf),
+            crate::BackendKind::Ferro,
+        )?
+    } else {
+        None
+    };
     let (committed, seq) = store.write_local(silent, |txn| {
         let current = txn.local_arc()?;
         for (key, hash) in &reads {

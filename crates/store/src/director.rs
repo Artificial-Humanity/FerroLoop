@@ -1,12 +1,11 @@
 //! Store transaction inputs and validation for staged Owner Director edits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
-use fl_core::agent::{AgentRecord, AreaRecord};
+use fl_core::agent::{AgentRecord, AmbiguousProjectAssignment, AreaRecord, ProjectAssignments};
 use fl_core::at::At;
 use fl_core::authority::{
-    AreaTreeError, AuthorityAudit, DirectorSetting, ParentLinkError, authority_runtime_args,
-    parent_chain, relink_area,
+    AuthorityAudit, DirectorSetting, ParentLinkError, authority_runtime_args, relink_area,
 };
 use fl_core::state::{StateEntry, StatePayload, UpsertStateArgs};
 use fl_core::store::StoreError;
@@ -60,6 +59,8 @@ pub enum DirectorEditError {
     ProjectHasChild { area: String, child: String },
     #[error("project has active agents")]
     ProjectHasAgents(Vec<String>),
+    #[error(transparent)]
+    ProjectAmbiguousAssignment(#[from] AmbiguousProjectAssignment),
     #[error("a parent link requires format consent")]
     FormatConsent(Option<u64>),
     #[error(transparent)]
@@ -282,12 +283,24 @@ pub enum ProjectAreaEdit<'a> {
     },
 }
 
+/// External membership and catalog selection for one final project transaction.
+#[derive(Default, Clone, Copy)]
+pub struct ProjectAreaBindings<'a> {
+    pub slugs: &'a [String],
+    pub incomplete_store_scan: bool,
+    /// Catalog rows selected for removal, including their original roots.
+    pub catalog: Option<&'a [fl_core::Project]>,
+}
+
 #[derive(Default)]
 pub(crate) struct ProjectAreaPlan {
     pub upserts: Vec<AreaRecord>,
     pub delete: Option<AreaRecord>,
+    pub remove_projects: Vec<fl_core::ids::ProjectId>,
     pub audits: Vec<AuthorityAudit>,
 }
+
+type ProjectMembershipRows = (Vec<AgentRecord>, Vec<fl_core::Project>);
 
 impl ProjectAreaEdit<'_> {
     pub(crate) fn actor(&self) -> (&At, &str) {
@@ -302,7 +315,8 @@ impl ProjectAreaEdit<'_> {
         list_areas: impl FnOnce() -> Result<Vec<AreaRecord>, StoreError>,
         read_setting: impl FnOnce() -> Result<DirectorSetting, StoreError>,
         format_version: impl FnOnce() -> Result<Option<u64>, StoreError>,
-        final_agents: Option<impl FnOnce() -> Result<Vec<AgentRecord>, StoreError>>,
+        final_membership: Option<impl FnOnce() -> Result<ProjectMembershipRows, StoreError>>,
+        bindings: ProjectAreaBindings<'_>,
     ) -> Result<ProjectAreaPlan, DirectorEditError> {
         let mut areas: BTreeMap<_, _> = list_areas()?
             .into_iter()
@@ -393,17 +407,36 @@ impl ProjectAreaEdit<'_> {
                     }
                     plan.delete = Some(deleted);
                 }
-                if let Some(list_agents) = final_agents {
-                    let mut active = list_agents()?
-                        .into_iter()
-                        .filter(|agent| {
-                            agent.active_in_project(key, before.map(|area| area.name.as_str()))
-                        })
-                        .collect::<Vec<_>>();
+                if let Some(read_membership) = final_membership {
+                    let (agents, projects) = read_membership()?;
+                    if let Some(expected) = bindings.catalog {
+                        let current = projects
+                            .iter()
+                            .filter(|p| {
+                                fl_core::state::catalog_project_slug(&p.root).as_deref()
+                                    == Some(key)
+                            })
+                            .collect::<Vec<_>>();
+                        if current.len() != expected.len()
+                            || current.iter().any(|p| !expected.contains(p))
+                        {
+                            return Err(DirectorEditError::ProjectChanged(key.to_owned()));
+                        }
+                        plan.remove_projects
+                            .extend(current.into_iter().map(|p| p.id.clone()));
+                    }
+                    let assignments = ProjectAssignments::new(areas.values())
+                        .with_project_slugs(bindings.slugs)
+                        .with_incomplete_store_scan(bindings.incomplete_store_scan)
+                        .with_catalog_projects(&projects);
+                    let mut active = assignments.for_project(key).deletion_members(&agents)?;
                     if !active.is_empty() {
                         active.sort_by(|a, b| a.name_key.cmp(&b.name_key));
                         return Err(DirectorEditError::ProjectHasAgents(
-                            active.into_iter().map(|agent| agent.display_name).collect(),
+                            active
+                                .into_iter()
+                                .map(|agent| agent.display_name.clone())
+                                .collect(),
                         ));
                     }
                 }
@@ -489,17 +522,35 @@ pub(crate) fn validate_registry_import_tree(
             ));
         }
     }
-    for area in areas.values() {
-        parent_chain(&areas, area).map_err(|error| {
-            let message = match error {
-                AreaTreeError::Cycle(_) => "registry import leaves an area parent cycle",
-                AreaTreeError::UnknownParent { .. } => {
-                    "registry import leaves an area with an unknown parent"
+    let mut visited_by = HashMap::with_capacity(areas.len());
+    for start in areas.keys().map(String::as_str) {
+        let mut current = start;
+        loop {
+            match visited_by.entry(current) {
+                Entry::Occupied(entry) => {
+                    // An earlier walk verified this suffix. Only the current
+                    // walk can revisit a key whose suffix is still unchecked.
+                    if *entry.get() == start {
+                        return Err(StoreError::InvalidState(
+                            "registry import leaves an area parent cycle".into(),
+                        ));
+                    }
+                    break;
                 }
-                AreaTreeError::TooDeep(_) => "registry import exceeds the area parent depth limit",
-            };
-            StoreError::InvalidState(message.into())
-        })?;
+                Entry::Vacant(entry) => {
+                    let area = areas.get(current).ok_or_else(|| {
+                        StoreError::InvalidState(
+                            "registry import leaves an area with an unknown parent".into(),
+                        )
+                    })?;
+                    entry.insert(start);
+                    let Some(parent) = area.parent.as_deref() else {
+                        break;
+                    };
+                    current = parent;
+                }
+            }
+        }
     }
     Ok(())
 }

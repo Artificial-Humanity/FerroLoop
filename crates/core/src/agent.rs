@@ -9,7 +9,7 @@ use crate::state::{
 };
 use crate::store::{StateStore, StoreError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -249,18 +249,169 @@ impl AgentRecord {
         format!("Co-authored-by: {} <{}>", self.display_name, self.email)
     }
 
-    /// Active membership for a project registry entry, including legacy display names.
+    /// Match a slug and optional display name when a full area registry is unavailable.
+    /// Registry-backed callers can use [`ProjectAssignments`] to resolve aliases.
     pub fn active_in_project(&self, slug: &str, area_name: Option<&str>) -> bool {
-        let names = |candidate: &str| {
-            candidate.trim().eq_ignore_ascii_case(slug)
-                || area_name.is_some_and(|name| candidate.trim().eq_ignore_ascii_case(name.trim()))
-        };
-        self.status == AgentStatus::Active
-            && (names(&self.project) || self.extra_areas.iter().any(|area| names(area)))
+        ProjectAssignmentMatcher {
+            slug,
+            legacy_alias: area_name.map(|name| LegacyProjectAlias::Unique(name.trim())),
+        }
+        .includes(self)
+    }
+
+    fn active_assignments(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.project.as_str())
+            .chain(self.extra_areas.iter().map(String::as_str))
+            .filter(|_| self.status == AgentStatus::Active)
     }
 
     pub fn covers_area(&self, slug: &str) -> bool {
         self.project == slug || self.extra_areas.iter().any(|a| a == slug)
+    }
+}
+
+/// Resolves current slugs and legacy display-name assignments against one area snapshot.
+pub struct ProjectAssignments<'a> {
+    area_names: BTreeMap<&'a str, &'a str>,
+    display_name_counts: BTreeMap<String, usize>,
+    project_slugs: BTreeSet<String>,
+    store_scan_incomplete: bool,
+}
+
+impl<'a> ProjectAssignments<'a> {
+    pub fn new(areas: impl IntoIterator<Item = &'a AreaRecord>) -> Self {
+        let mut area_names = BTreeMap::new();
+        let mut display_name_counts = BTreeMap::new();
+        for area in areas {
+            let name = area.name.trim();
+            area_names.insert(area.area_key.as_str(), name);
+            *display_name_counts
+                .entry(name.to_ascii_lowercase())
+                .or_default() += 1;
+        }
+        Self {
+            area_names,
+            display_name_counts,
+            project_slugs: BTreeSet::new(),
+            store_scan_incomplete: false,
+        }
+    }
+
+    /// Include exact project bindings that need not have a registered area.
+    pub fn with_project_slugs(mut self, slugs: &[String]) -> Self {
+        self.project_slugs
+            .extend(slugs.iter().filter_map(|slug| validate_slug(slug).ok()));
+        self
+    }
+
+    /// An omitted physical slug might own a slug-shaped display name.
+    pub fn with_incomplete_store_scan(mut self, incomplete: bool) -> Self {
+        self.store_scan_incomplete = incomplete;
+        self
+    }
+
+    pub fn with_catalog_projects(mut self, projects: &[crate::model::Project]) -> Self {
+        self.project_slugs.extend(
+            projects
+                .iter()
+                .filter_map(|project| crate::state::catalog_project_slug(&project.root)),
+        );
+        self
+    }
+
+    pub fn for_project<'b>(&'b self, slug: &'b str) -> ProjectAssignmentMatcher<'b> {
+        let legacy_alias = self.area_names.get(slug).and_then(|name| {
+            let normalized = name.to_ascii_lowercase();
+            // An exact binding takes precedence over another area's display name.
+            if self.area_names.contains_key(normalized.as_str())
+                || self.project_slugs.contains(normalized.as_str())
+            {
+                return None;
+            }
+            Some(
+                if self.display_name_counts[&normalized] > 1
+                    || (self.store_scan_incomplete && validate_slug(name).is_ok())
+                {
+                    LegacyProjectAlias::Ambiguous(name)
+                } else {
+                    LegacyProjectAlias::Unique(name)
+                },
+            )
+        });
+        ProjectAssignmentMatcher { slug, legacy_alias }
+    }
+}
+
+pub struct ProjectAssignmentMatcher<'a> {
+    slug: &'a str,
+    legacy_alias: Option<LegacyProjectAlias<'a>>,
+}
+
+enum LegacyProjectAlias<'a> {
+    Unique(&'a str),
+    Ambiguous(&'a str),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "cannot delete project `{project}`: agent `{agent}` has ambiguous legacy area assignment `{alias}`. Reassign it to an exact area slug first"
+)]
+pub struct AmbiguousProjectAssignment {
+    project: String,
+    agent: String,
+    alias: String,
+}
+
+impl ProjectAssignmentMatcher<'_> {
+    /// Exact slugs also match for projects found outside of the area registry.
+    pub fn matches_slug(&self, assignment: &str) -> bool {
+        assignment.trim().eq_ignore_ascii_case(self.slug)
+    }
+
+    pub fn matches(&self, assignment: &str) -> bool {
+        self.matches_slug(assignment)
+            || matches!(self.legacy_alias, Some(LegacyProjectAlias::Unique(alias))
+                if assignment.trim().eq_ignore_ascii_case(alias))
+    }
+
+    pub fn includes(&self, agent: &AgentRecord) -> bool {
+        agent.active_assignments().any(|area| self.matches(area))
+    }
+
+    /// The legacy alias used by this active agent, when it resolves only to this project.
+    pub fn legacy_assignment(&self, agent: &AgentRecord) -> Option<&str> {
+        let Some(LegacyProjectAlias::Unique(alias)) = self.legacy_alias else {
+            return None;
+        };
+        agent
+            .active_assignments()
+            .any(|area| area.trim().eq_ignore_ascii_case(alias))
+            .then_some(alias)
+    }
+
+    /// Refuse a deletion when an active legacy assignment could mean this project.
+    pub fn deletion_members<'a>(
+        &self,
+        agents: &'a [AgentRecord],
+    ) -> Result<Vec<&'a AgentRecord>, AmbiguousProjectAssignment> {
+        let mut members = Vec::new();
+        for agent in agents {
+            if let Some(LegacyProjectAlias::Ambiguous(alias)) = self.legacy_alias
+                && agent
+                    .active_assignments()
+                    .any(|area| area.trim().eq_ignore_ascii_case(alias))
+            {
+                return Err(AmbiguousProjectAssignment {
+                    project: self.slug.to_owned(),
+                    agent: agent.display_name.clone(),
+                    alias: alias.to_owned(),
+                });
+            }
+            if self.includes(agent) {
+                members.push(agent);
+            }
+        }
+        Ok(members)
     }
 }
 
