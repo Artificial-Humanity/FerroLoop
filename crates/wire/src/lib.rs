@@ -17,6 +17,7 @@ pub mod peer;
 mod registration_evidence;
 pub mod runtime_context;
 pub mod scanner;
+pub mod supervisor_startup;
 mod unique_json;
 pub mod vendor_adapter;
 pub mod ws;

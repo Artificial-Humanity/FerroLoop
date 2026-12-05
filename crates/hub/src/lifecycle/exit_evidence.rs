@@ -18,7 +18,20 @@ enum LaunchAttempt {
 struct HostedLaunch {
     stream: StreamId,
     generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    startup: Option<CodexStartupBinding>,
     attempt: LaunchAttempt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CodexStartupBinding {
+    pub(super) thread: String,
+    pub(super) cwd: PathBuf,
+    pub(super) prompt_digest: String,
+    pub(super) daemon: launch_versions::DaemonEvidence,
+    pub(super) agent_id: fl_core::AgentId,
+    pub(super) project: String,
+    pub(super) role: AgentRole,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +169,14 @@ impl HostedExitIncident {
         self.launch.as_ref().filter(|launch| {
             record.hydration_generation.as_deref() == Some(launch.generation.as_str())
         })
+    }
+
+    pub(super) fn startup(
+        &self,
+        record: &HostedSessionRecord,
+    ) -> Option<(&StreamId, &CodexStartupBinding)> {
+        let launch = self.matching_launch(record)?;
+        Some((&launch.stream, launch.startup.as_ref()?))
     }
 
     pub(super) fn bound_stream(&self, record: &HostedSessionRecord) -> Option<&StreamId> {
@@ -335,7 +356,7 @@ fn capture_exact(
     }
 }
 
-pub(super) fn spawn_and_remember<S: StateStore>(
+pub(super) fn spawn_and_remember<S: StateStore + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
     state: &mut HostedRespawnState,
@@ -357,7 +378,7 @@ pub(super) fn spawn_and_remember<S: StateStore>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_and_remember_admitted<S: StateStore>(
+pub(super) fn spawn_and_remember_admitted<S: StateStore + AgentRegistry>(
     store: &S,
     env: &LifecycleEnv<'_>,
     state: &mut HostedRespawnState,
@@ -379,7 +400,46 @@ pub(super) fn spawn_and_remember_admitted<S: StateStore>(
     let (spawned, stream, leader_pid) = launched;
     if spawned {
         let leader = leader_pid.and_then(launch_versions::ProcessIdentity::capture);
-        remember_spawn(store, env, state, record, stream.clone(), by)?;
+        let startup = if codex_supervisor(&record.vendor, &record.role)
+            && admission == NativeSpawnAdmission::NativeVacant
+        {
+            use sha2::{Digest, Sha256};
+            let binding = (|| {
+                let agent = store.agent_by_name(&record.persona).ok()??;
+                if agent.status != AgentStatus::Active
+                    || agent.role != agent_role_from_label(&record.role)
+                    || !agent.project.eq_ignore_ascii_case(&record.project)
+                {
+                    return None;
+                }
+                Some(CodexStartupBinding {
+                    thread: record.vendor_session_id.clone()?,
+                    cwd: PathBuf::from(record.cwd.as_deref()?),
+                    daemon: config?.daemon.clone()?,
+                    prompt_digest: format!("{:x}", Sha256::digest(launch?.argv.last()?.as_bytes())),
+                    agent_id: agent.id,
+                    project: agent.project,
+                    role: agent.role,
+                })
+            })();
+            if binding.is_none() {
+                if let Some(stream) = stream.as_ref() {
+                    let target = hosted_tmux_target(&record.vendor, &record.persona);
+                    env.runtime.rollback_host_spawn(
+                        stream,
+                        env.runtime.unit(&target),
+                        &record.session_id,
+                    );
+                }
+                return Err(LifecycleError::Conflict(
+                    "could not bind the supervisor startup to its current assignment".into(),
+                ));
+            }
+            binding
+        } else {
+            None
+        };
+        remember_spawn(store, env, state, record, stream.clone(), startup, by)?;
         launch_versions::remember_launch(store, env, record, stream, leader, config, by);
     }
     Ok(spawned)
@@ -429,6 +489,7 @@ fn remember_spawn<S: StateStore>(
     state: &mut HostedRespawnState,
     record: &HostedSessionRecord,
     stream: Option<StreamId>,
+    startup: Option<CodexStartupBinding>,
     by: &str,
 ) -> Result<(), LifecycleError> {
     let (Some(stream), Some(generation)) = (stream, record.hydration_generation.as_ref()) else {
@@ -448,6 +509,7 @@ fn remember_spawn<S: StateStore>(
         stream: stream.clone(),
         generation: generation.clone(),
         attempt,
+        startup,
     });
     if let Err(err) = save_hosted_respawn_state(store, &record.session_id, state, by) {
         // The initial running record already exists. Do not leave a new child alive

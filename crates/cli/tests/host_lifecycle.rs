@@ -68,13 +68,16 @@ impl Drop for FixtureHub {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_host(Path::new(env!("CARGO_BIN_EXE_fl")))
+    }
+    fn with_host(executable: &Path) -> Self {
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let endpoint = HostEndpoint::unix(root.path().join("h.sock")).unwrap();
         let stub = root.path().join("vendor");
         std::fs::write(&stub, "#!/bin/sh\nexec /bin/cat\n").unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let daemon = Command::new(env!("CARGO_BIN_EXE_fl"))
+        let daemon = Command::new(executable)
             .env_clear()
             .env("HOME", root.path())
             .env("PATH", "/usr/bin:/bin")
@@ -2547,3 +2550,7 @@ exec /bin/cat
         assert_eq!(table.get("ada").unwrap().route.canonical_vendor(), vendor);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "host_lifecycle/hosted_supervisor.rs"]
+mod hosted_supervisor;

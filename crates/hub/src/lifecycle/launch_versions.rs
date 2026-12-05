@@ -219,7 +219,7 @@ fn is_launcher_image(path: &Path) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct DaemonEvidence {
     endpoint: VendorDaemonLaunchEvidence,
     peer: Option<ProcessIdentity>,
@@ -229,6 +229,11 @@ impl DaemonEvidence {
     pub(super) fn capture(endpoint: VendorDaemonLaunchEvidence) -> Self {
         let peer = endpoint.peer_pid.and_then(ProcessIdentity::capture);
         Self { endpoint, peer }
+    }
+
+    pub(super) fn current_endpoint(&self) -> Option<&VendorDaemonLaunchEvidence> {
+        (self.same_socket() && self.peer.as_ref().is_some_and(ProcessIdentity::is_current))
+            .then_some(&self.endpoint)
     }
 
     fn same_socket(&self) -> bool {

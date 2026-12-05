@@ -3730,7 +3730,15 @@ where
             return Err(refused());
         }
         if let Some(binding) = registration.route.codex_binding()
-            && value["cwd"].as_str().map(Path::new) != binding.cwd()
+            && (value["cwd"].as_str().map(Path::new) != binding.cwd()
+                || !crate::supervisor_startup::writable_thread(
+                    store,
+                    agent,
+                    &hosted_id,
+                    generation,
+                    session,
+                    binding.cwd(),
+                ))
         {
             return Err(refused());
         }

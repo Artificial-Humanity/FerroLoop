@@ -699,6 +699,19 @@ pub trait SessionRuntime: std::fmt::Debug {
     fn owns_host_stream(&self, _stream: &fl_host_proto::StreamId, _hosted_id: &str) -> bool {
         false
     }
+    /// Whether a native supervisor can later verify exact ownership and writable input.
+    fn supports_writable_owner(&self) -> bool {
+        false
+    }
+
+    /// Whether this precise stream still accepts input from its recorded owner.
+    fn owns_writable_host_stream(
+        &self,
+        _stream: &fl_host_proto::StreamId,
+        _hosted_id: &str,
+    ) -> bool {
+        false
+    }
 
     fn hosted_exit_evidence(
         &self,
@@ -1316,6 +1329,75 @@ fn check_vendor_launch_config(
     .transpose()
 }
 
+fn codex_supervisor(vendor: &str, role: &str) -> bool {
+    vendor == fl_core::permissions::Vendor::Codex.as_str()
+        && agent_role_from_label(role).has_review_authority()
+}
+
+fn provision_supervisor_thread(
+    env: &LifecycleEnv<'_>,
+    config: Option<&CheckedVendorConfig>,
+    target: &str,
+    cwd: Option<&str>,
+    persona: &str,
+    settings: (Option<&str>, Option<&str>),
+    options: &VendorLaunchOptions,
+) -> Result<(NativeSpawnAdmission, Option<String>), LifecycleError> {
+    let admission = env.runtime.preflight_implicit_spawn(target)?;
+    // Custom runtimes and the legacy launch tier cannot produce a native supervisor binding.
+    match admission {
+        NativeSpawnAdmission::RuntimeDefault => return Ok((admission, None)),
+        NativeSpawnAdmission::NativeOccupied => {
+            return Err(LifecycleError::Conflict(
+                "native supervisor slot is already occupied".into(),
+            ));
+        }
+        NativeSpawnAdmission::LegacyTmux => {
+            return Err(LifecycleError::Conflict(
+                "supervisor thread transfer requires a native FerroHost slot".into(),
+            ));
+        }
+        NativeSpawnAdmission::NativeVacant => {}
+    }
+    if !env.runtime.supports_writable_owner() {
+        return Err(LifecycleError::Conflict(
+            "native Host cannot verify a writable supervisor stream".into(),
+        ));
+    }
+    if !options.remote_control {
+        return Err(LifecycleError::Invalid(
+            "hosted Codex supervisors require the managed remote app server".into(),
+        ));
+    }
+    let unavailable = || {
+        LifecycleError::PrerequisiteUnavailable {
+            code: "codex_supervisor_thread_unavailable".into(),
+            detail: "hosted supervisor requires a verified managed daemon, native adapter and project directory".into(),
+        }
+    };
+    let daemon = config
+        .and_then(|c| c.daemon.as_ref())
+        .ok_or_else(unavailable)?;
+    let endpoint = daemon.current_endpoint().ok_or_else(unavailable)?;
+    let cwd = cwd
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(unavailable)?;
+    let adapter = env
+        .host_vendor_adapter(fl_core::permissions::Vendor::Codex.as_str())
+        .ok_or_else(unavailable)?;
+    let thread = adapter
+        .provision_hosted_thread(endpoint, cwd, persona, settings.0, settings.1)
+        .map_err(|err| LifecycleError::PrerequisiteUnavailable {
+            code: "codex_supervisor_thread_unavailable".into(),
+            detail: bounded_prerequisite_detail(&err.to_string()),
+        })?;
+    if daemon.current_endpoint().is_none() || uuid::Uuid::parse_str(&thread).is_err() {
+        return Err(unavailable());
+    }
+    Ok((admission, Some(thread)))
+}
+
 fn bounded_prerequisite_detail(detail: &str) -> String {
     let mut result = String::new();
     for c in detail.chars().filter(|c| !c.is_control()) {
@@ -1559,6 +1641,7 @@ fn launch_spec_for_with_session(
         cwd,
         vendor_session_id,
         hydration_generation,
+        None,
     )
     .map(|launch| launch.map(|launch| launch.spec))
 }
@@ -1580,12 +1663,18 @@ fn prepare_vendor_launch_spec(
     cwd: Option<&str>,
     vendor_session_id: Option<&str>,
     hydration_generation: Option<&str>,
+    fresh_thread: Option<&str>,
 ) -> Result<Option<PreparedVendorLaunch>, LifecycleError> {
     let home = env
         .home_override
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     let host_adapter = env.host_vendor_adapter(vendor);
+    if fresh_thread.is_some() && host_adapter.is_none() {
+        return Err(LifecycleError::Conflict(
+            "native supervisor adapter unavailable".into(),
+        ));
+    }
     if host_adapter.is_none() && env.vendor_adapter(vendor).is_none() {
         return Ok(None);
     }
@@ -1613,7 +1702,11 @@ fn prepare_vendor_launch_spec(
             auto_approval: options.auto_approval,
             permission_args: options.permission_args.clone(),
         };
-        match host_adapter.prepare_launch(&req) {
+        let plan = match fresh_thread {
+            Some(thread) => host_adapter.prepare_bound_launch(&req, thread),
+            None => host_adapter.prepare_launch(&req),
+        };
+        match plan {
             Ok(plan) => {
                 let mut spec = LaunchSpec {
                     env: plan.env,
@@ -1639,7 +1732,10 @@ fn prepare_vendor_launch_spec(
                 return Err(invalid_field("posture", detail));
             }
             Err(host_err) => {
-                if vendor_session_id.is_some() || env.vendor_adapter(vendor).is_none() {
+                if fresh_thread.is_some()
+                    || vendor_session_id.is_some()
+                    || env.vendor_adapter(vendor).is_none()
+                {
                     return Err(LifecycleError::Invalid(host_err.to_string()));
                 }
             }
@@ -2647,6 +2743,19 @@ impl SessionRuntime for HostRuntime {
         connect_host_client().is_some_and(|mut client| {
             client
                 .check_session_owner(stream.clone(), hosted_id)
+                .unwrap_or(false)
+        })
+    }
+
+    fn supports_writable_owner(&self) -> bool {
+        connect_host_client()
+            .is_some_and(|mut client| client.supports_writable_session_owner().unwrap_or(false))
+    }
+
+    fn owns_writable_host_stream(&self, stream: &fl_host_proto::StreamId, hosted_id: &str) -> bool {
+        connect_host_client().is_some_and(|mut client| {
+            client
+                .check_writable_session_owner(stream.clone(), hosted_id)
                 .unwrap_or(false)
         })
     }
@@ -4609,27 +4718,7 @@ pub fn delete_claude_resume_state<S: StateStore>(store: &S, session_id: &str) {
     );
 }
 
-pub use fl_core::state::HOSTED_RESPAWN_STATE_SLUG_PREFIX;
-
-/// Slug of the disjoint runtime entry for a hosted session's automatic respawn state.
-pub fn hosted_respawn_state_slug(session_id: &str) -> String {
-    let slug = format!(
-        "{HOSTED_RESPAWN_STATE_SLUG_PREFIX}{}",
-        session_id.replace(':', "-")
-    );
-    if slug.len() <= MAX_STATE_SLUG_LEN {
-        return slug;
-    }
-    // Keep every valid legacy key. Longer hosted ids could never store a recovery row.
-    const HASH_MARKER: &str = "h_";
-    let digest = crate::auth::sha256_hex(session_id);
-    let digest_len =
-        MAX_STATE_SLUG_LEN - HOSTED_RESPAWN_STATE_SLUG_PREFIX.len() - HASH_MARKER.len();
-    format!(
-        "{HOSTED_RESPAWN_STATE_SLUG_PREFIX}{HASH_MARKER}{}",
-        &digest[..digest_len]
-    )
-}
+pub use fl_core::state::{HOSTED_RESPAWN_STATE_SLUG_PREFIX, hosted_respawn_state_slug};
 
 /// Recovery phase that needs the owner's attention when no eligible recipient exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -5254,6 +5343,14 @@ fn record_hydration_ack_inner<S: StateStore>(
     if !session_id.trim().is_empty()
         && let Some(mut rec) = find_hosted_session(store, &[&session_id])?
     {
+        // Tool commands run in the shared app-server. Their process cannot acknowledge a
+        // bound supervisor startup; the Hub independently checks its first native turn.
+        if !update_hosted_record
+            && codex_supervisor(&rec.vendor, &rec.role)
+            && rec.vendor_session_id.is_some()
+        {
+            return Ok(false);
+        }
         let saved_pids = (rec.pid, rec.pid_start_time, rec.runtime_leader_pid);
         if rec.pid.is_none()
             && let Some(runtime) = runtime
@@ -7729,27 +7826,47 @@ where
             (fresh_sid, spec)
         }
         None => {
-            let sid = (v.vendor == "claude").then(|| uuid::Uuid::now_v7().to_string());
+            let mut sid = (v.vendor == "claude").then(|| uuid::Uuid::now_v7().to_string());
             let spec = if has_runtime && v.hosted && env.spawn_runtime {
                 env.runtime.preflight_spawn(&session_id)?;
+                let options = if origin == SpinUpOrigin::Http {
+                    validated_options
+                } else {
+                    launch_options_for(env, &v.vendor, &v.permission)?
+                };
+                let mut fresh_thread = None;
+                if will_spawn
+                    && codex_supervisor(&v.vendor, &v.role)
+                    && origin != SpinUpOrigin::Remodel
+                {
+                    check_registration(store, &v, OwnAgent::AsIs, policy)?;
+                    let target = tmux_target.as_deref().expect("hosted vendor has a target");
+                    (admission, fresh_thread) = provision_supervisor_thread(
+                        env,
+                        config_home.as_ref(),
+                        target,
+                        v.cwd.as_deref(),
+                        &v.persona,
+                        (v.model.as_deref(), v.thinking_level.as_deref()),
+                        &options,
+                    )?;
+                    sid = fresh_thread.clone();
+                } else if !will_spawn && codex_supervisor(&v.vendor, &v.role) {
+                    sid = previous.as_ref().and_then(|r| r.vendor_session_id.clone());
+                    admission = NativeSpawnAdmission::NativeOccupied;
+                }
                 let prepared = prepare_vendor_launch_spec(
                     env,
                     &v.vendor,
                     &v.persona,
                     v.model.as_deref(),
                     v.thinking_level.as_deref(),
-                    || {
-                        // Spawn admission can observe a vacancy even if the reuse check saw a child.
-                        if origin == SpinUpOrigin::Http {
-                            Ok(validated_options)
-                        } else {
-                            launch_options_for(env, &v.vendor, &v.permission)
-                        }
-                    },
+                    || Ok(options),
                     &guidance.text,
                     v.cwd.as_deref(),
                     sid.as_deref(),
                     Some(&hydration_generation),
+                    fresh_thread.as_deref(),
                 )?;
                 if let Some(mut prepared) = prepared {
                     if origin != SpinUpOrigin::Remodel
@@ -9714,6 +9831,20 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
             push_tombstone(&mut tombstone_ids, tid);
         }
     }
+    // A parked external chat can still be the installed route during a failed transfer.
+    // Only this generation's allocated native thread belongs to this Host launch.
+    let bound = if codex_supervisor(&record.vendor, &record.role) {
+        let state = load_hosted_respawn_state(store, &record.session_id)?;
+        state
+            .exit_evidence
+            .startup(&record)
+            .map(|(_, binding)| binding.clone())
+    } else {
+        None
+    };
+    if let Some(binding) = &bound {
+        tombstone_ids = vec![binding.thread.clone()];
+    }
     delete_agy_cascade_trajectories(env.home_override, &record, target, &tombstone_ids);
     if (env.spawn_runtime || env.home_override.is_some())
         && let Some(adapter) = env.host_vendor_adapter(&record.vendor)
@@ -9725,16 +9856,26 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
         let host_session = record.tmux_target.as_deref().unwrap_or(&record.session_id);
         let binding =
             fl_core::AdapterIdentityBinding::new(record.session_id.clone(), 1, host_session, None);
+        let endpoint = bound
+            .as_ref()
+            .and_then(|b| b.daemon.current_endpoint())
+            .and_then(|e| e.socket.to_str())
+            .map(str::to_owned);
         for tid in &tombstone_ids {
+            if bound.is_some() && endpoint.is_none() {
+                continue;
+            }
             let _ = adapter.archive(&fl_core::TeardownTarget {
                 binding: binding.clone(),
                 vendor_session_id: Some(tid.clone()),
-                control_endpoint: None,
+                control_endpoint: endpoint.clone(),
                 home_dir: home_dir.clone(),
             });
         }
     }
-    if persona_still_running {
+    if let Some(bound) = &bound {
+        remove_routes(env.home_override, &[], &[&bound.thread]);
+    } else if persona_still_running {
         remove_routes(env.home_override, &[], &session_ids);
     } else {
         remove_routes(env.home_override, &[target.persona.as_str()], &session_ids);
@@ -10350,6 +10491,7 @@ where
     warnings.append(&mut guidance.warnings);
 
     let mut is_claude_resume = false;
+    let mut restart_admission = NativeSpawnAdmission::RuntimeDefault;
     let mut launch = match resume_decision.take() {
         Some(ClaudeResumeDecision::ResumeExisting {
             vendor_session_id: sid,
@@ -10406,18 +10548,37 @@ where
                 && vendor_has_runtime(&record.vendor)
                 && env.spawn_runtime
             {
-                launch_spec_for_with_session(
+                let options = launch_options_for(env, &record.vendor, &record.launch_permission())?;
+                let mut fresh_thread = None;
+                if will_spawn && codex_supervisor(&record.vendor, &record.role) {
+                    let target = hosted_tmux_target(&record.vendor, &record.persona);
+                    (restart_admission, fresh_thread) = provision_supervisor_thread(
+                        env,
+                        config_home.as_ref(),
+                        &target,
+                        record.cwd.as_deref(),
+                        &record.persona,
+                        (record.model.as_deref(), record.thinking_level.as_deref()),
+                        &options,
+                    )?;
+                    record.vendor_session_id = fresh_thread.clone();
+                } else if codex_supervisor(&record.vendor, &record.role) {
+                    restart_admission = NativeSpawnAdmission::NativeOccupied;
+                }
+                prepare_vendor_launch_spec(
                     env,
                     &record.vendor,
                     &record.persona,
                     record.model.as_deref(),
                     record.thinking_level.as_deref(),
-                    &record.launch_permission(),
+                    || Ok(options),
                     &guidance.text,
                     record.cwd.as_deref(),
                     record.vendor_session_id.as_deref(),
                     Some(&hydration_generation),
+                    fresh_thread.as_deref(),
                 )?
+                .map(|prepared| prepared.spec)
             } else {
                 None
             }
@@ -10484,7 +10645,7 @@ where
         && !adopted_old_session
         && vendor_has_runtime(&record.vendor)
         && env.spawn_runtime
-        && exit_evidence::spawn_and_remember(
+        && exit_evidence::spawn_and_remember_admitted(
             store,
             env,
             &mut respawn_state,
@@ -10492,6 +10653,7 @@ where
             launch.as_ref(),
             config_home.as_ref(),
             by,
+            restart_admission,
         )?;
     let _reopened_guard;
     let store: &S = if is_claude_resume {
@@ -11121,6 +11283,109 @@ where
     reconcile_and_respawn_with_launch_guard(store_guard, reopen_store, env, on_event, None, None)
 }
 
+fn codex_startup_candidate<S: StateStore + AgentRegistry>(
+    store: &S,
+    env: &LifecycleEnv<'_>,
+    record: &HostedSessionRecord,
+) -> Option<(fl_host_proto::StreamId, exit_evidence::CodexStartupBinding)> {
+    if !record.hosted
+        || !record.runtime_spawned
+        || record.status != STATUS_RUNNING
+        || record.hydration_status != HydrationStatus::Unconfirmed
+        || !codex_supervisor(&record.vendor, &record.role)
+    {
+        return None;
+    }
+    let incident = load_hosted_respawn_state(store, &record.session_id).ok()?;
+    let (stream, binding) = incident.exit_evidence.startup(record)?;
+    let agent = store.agent_by_name(&record.persona).ok()??;
+    if agent.status != AgentStatus::Active
+        || agent.id != binding.agent_id
+        || agent.project != binding.project
+        || agent.role != binding.role
+        || !agent.project.eq_ignore_ascii_case(&record.project)
+        || agent.role != agent_role_from_label(&record.role)
+        || record.vendor_session_id.as_deref() != Some(binding.thread.as_str())
+        || record.cwd.as_deref().map(Path::new) != Some(binding.cwd.as_path())
+        || !env
+            .runtime
+            .owns_writable_host_stream(stream, &record.session_id)
+        || binding.daemon.current_endpoint().is_none()
+    {
+        return None;
+    }
+    let path = route_table_paths(env.home_override).into_iter().next()?;
+    let table = RouteTable::load(Some(&path));
+    let route = table.get(&agent.name_key)?;
+    if route.route.session_identity() != Some((record.vendor.as_str(), binding.thread.as_str()))
+        || route.registered_hosted_launch(&agent.name_key)
+            != Some((&record.session_id, record.hydration_generation.as_deref()?))
+    {
+        return None;
+    }
+    Some((stream.clone(), binding.clone()))
+}
+
+fn confirm_codex_startup<S: StateStore + AgentRegistry, G: std::ops::Deref<Target = S>>(
+    reopen: &mut impl FnMut() -> Result<G, LifecycleError>,
+    env: &LifecycleEnv<'_>,
+    record: &HostedSessionRecord,
+    protect: LaunchAuthority<S>,
+) {
+    if !codex_supervisor(&record.vendor, &record.role)
+        || record.hydration_status != HydrationStatus::Unconfirmed
+    {
+        return;
+    }
+    let Some(candidate) = reopen()
+        .ok()
+        .and_then(|store| codex_startup_candidate(&*store, env, record))
+    else {
+        return;
+    };
+    let (_, binding) = &candidate;
+    let (Some(endpoint), Some(generation), Some(adapter)) = (
+        binding.daemon.current_endpoint(),
+        record.hydration_generation.as_deref(),
+        env.host_vendor_adapter(&record.vendor),
+    ) else {
+        return;
+    };
+    let role = reforge_role_label(&binding.role);
+    let observed = adapter.confirms_startup(&fl_core::vendor_adapter::HostedStartupClaim {
+        endpoint,
+        vendor_session_id: &binding.thread,
+        cwd: &binding.cwd,
+        persona: &record.persona,
+        project: &record.project,
+        role: &role,
+        generation,
+        prompt_digest: &binding.prompt_digest,
+    });
+    if !observed {
+        return;
+    }
+    with_background_lifecycle_fence(env, record, "codex-startup-confirmation", |env| {
+        let store = reopen()?;
+        let _assignment = protect.map(|lock| lock(&*store)).transpose()?;
+        let Some(fresh) = reload_background_session(&*store, env, &record.session_id)? else {
+            return Ok(());
+        };
+        if fresh.hydration_generation == record.hydration_generation
+            && codex_startup_candidate(&*store, env, &fresh).as_ref() == Some(&candidate)
+        {
+            record_hydration_ack(
+                &*store,
+                &fresh.persona,
+                true,
+                Some(generation),
+                Some(&fresh.session_id),
+            )?;
+        }
+        Ok(())
+    });
+}
+
 fn reconcile_and_respawn_with_launch_guard<S, G, F>(
     store_guard: G,
     mut reopen_store: F,
@@ -11150,6 +11415,7 @@ where
     };
     let mut respawned = Vec::new();
     for record in candidates {
+        confirm_codex_startup(&mut reopen_store, env, &record, launch_guard);
         with_background_lifecycle_fence(env, &record, "auto-respawn", |env| {
             let guard = reopen_store()?;
             let launch = launch_guard.map(|protect| protect(&*guard)).transpose()?;

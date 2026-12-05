@@ -456,7 +456,7 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
     // Codex supplies the thread ID. Hosted hydration adds only persona and generation.
     let mut current = register("hosted-native-thread");
     current.env("AGENT_HYDRATION_GENERATION", &generation);
-    let current = if owner_overlap {
+    let output = if owner_overlap {
         use fl_store::registry_authority::RegistryAuthorityGuard;
 
         let owner_guard = RegistryAuthorityGuard::acquire(&store, true).unwrap();
@@ -495,14 +495,40 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
         drop(owner_guard);
         let output = child.wait_with_output().unwrap();
         assert!(
-            early_exit.is_none() && output.status.success(),
+            early_exit.is_none(),
             "startup should wait for the Owner guard: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice(&output.stdout).unwrap()
+        output
     } else {
-        run_json(current)
+        current.output().unwrap()
     };
+    if supervisor {
+        // The Owner-created row has an ID but no writable launch binding. It cannot
+        // establish a new supervisor destination or accept startup on that thread.
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("authenticated Owner"));
+        assert!(
+            RouteTable::load(Some(&env.routes_file))
+                .get("feira")
+                .is_none()
+        );
+        assert!(
+            store
+                .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &ack_slug)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.agent_by_name("feira").unwrap(), supervisor_record);
+        daemon.stop();
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let current: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(current["hydration_ack"], "written");
     let ack = store
         .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &ack_slug)

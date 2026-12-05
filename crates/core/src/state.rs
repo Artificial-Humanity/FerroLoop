@@ -16,6 +16,23 @@ pub const MAX_NOTES_BYTES: usize = 64 * 1024;
 /// Workspace runtime key prefix for per-session automatic respawn and crash-loop state.
 pub const HOSTED_RESPAWN_STATE_SLUG_PREFIX: &str = "hosted-respawn-state-";
 
+/// Slug shared by recovery writers and consumers of their generation-bound launch evidence.
+pub fn hosted_respawn_state_slug(session_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    const MAX_LEN: usize = 64;
+    let slug = format!(
+        "{HOSTED_RESPAWN_STATE_SLUG_PREFIX}{}",
+        session_id.replace(':', "-")
+    );
+    if slug.len() <= MAX_LEN {
+        return slug;
+    }
+    const MARKER: &str = "h_";
+    let digest = format!("{:x}", Sha256::digest(session_id.as_bytes()));
+    let n = MAX_LEN - HOSTED_RESPAWN_STATE_SLUG_PREFIX.len() - MARKER.len();
+    format!("{HOSTED_RESPAWN_STATE_SLUG_PREFIX}{MARKER}{}", &digest[..n])
+}
+
 /// Workspace runtime key prefix for sensitive hosted recovery notice excerpts.
 pub const NOTICE_STATE_SLUG_PREFIX: &str = "hosted-recovery-notice-";
 

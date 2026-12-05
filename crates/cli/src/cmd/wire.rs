@@ -3023,7 +3023,21 @@ fn execute_register_with_hydration_env_output(
         (Some(supervisor), Some(captured)) => {
             let incumbent = existing_route_for(env, &by);
             let hosted_route = verdict.hosted_assignment.as_ref().and_then(|assignment| {
-                hosted_supervisor_route(assignment, supervisor, &captured, incumbent.as_ref())
+                let route =
+                    hosted_supervisor_route(assignment, supervisor, &captured, incumbent.as_ref())?;
+                if let Some(binding) = route.codex_binding()
+                    && !fl_wire::supervisor_startup::writable_thread(
+                        &store,
+                        supervisor,
+                        verdict.effective_hosted_id.as_deref()?,
+                        verdict.effective_generation.as_deref()?,
+                        route.session_identity()?.1,
+                        binding.cwd(),
+                    )
+                {
+                    return None;
+                }
+                Some(route)
             });
             hosted_reattachment = hosted_route.is_some();
             let same_route = incumbent.as_ref().is_some_and(|route| {
