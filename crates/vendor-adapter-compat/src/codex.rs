@@ -150,6 +150,38 @@ impl Launch for CodexHostAdapter {
 }
 
 impl VendorHostAdapter for CodexHostAdapter {
+    fn provision_hosted_thread(
+        &self,
+        endpoint: &VendorDaemonLaunchEvidence,
+        cwd: &Path,
+        persona: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<String, VendorAdapterError> {
+        self.native()
+            .provision_hosted_thread(endpoint, cwd, persona, model, effort)
+    }
+
+    fn prepare_bound_launch(
+        &self,
+        request: &VendorLaunchRequest,
+        thread: &str,
+    ) -> Result<VendorLaunchPlan, VendorAdapterError> {
+        self.native().prepare_bound_launch(request, thread)
+    }
+
+    fn archive_provisioned_thread(
+        &self,
+        endpoint: &VendorDaemonLaunchEvidence,
+        thread: &str,
+    ) -> Result<TeardownOutcome, VendorAdapterError> {
+        self.native().archive_provisioned_thread(endpoint, thread)
+    }
+
+    fn confirms_startup(&self, claim: &fl_core::vendor_adapter::HostedStartupClaim<'_>) -> bool {
+        self.native().confirms_startup(claim)
+    }
+
     fn binary_env_var(&self) -> Option<&str> {
         Some(CODEX_BINARY_ENV_VAR)
     }

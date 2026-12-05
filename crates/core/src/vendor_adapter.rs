@@ -47,10 +47,10 @@ pub use ferrohost_contracts::{
 // The hosted, launch and session contracts keep their existing public paths.
 pub use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, ConfigEffectiveScope,
-    Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue, PostCompactionContext, Session,
-    TeardownOutcome, TeardownTarget, TerminalLaunch, TurnDeliveryOutcome, VendorAdapterError,
-    VendorConfigSpec, VendorDaemonLaunchEvidence, VendorHostAdapter, VendorLaunchPlan,
-    VendorLaunchRequest,
+    HostedStartupClaim, Launch, LaunchPrerequisiteRefusal, LaunchSignInIssue,
+    PostCompactionContext, Session, TeardownOutcome, TeardownTarget, TerminalLaunch,
+    TurnDeliveryOutcome, VendorAdapterError, VendorConfigSpec, VendorDaemonLaunchEvidence,
+    VendorHostAdapter, VendorLaunchPlan, VendorLaunchRequest,
 };
 
 // The Catalog contract is new in phase 2 and keeps its `ferrohost-contracts` names. They are

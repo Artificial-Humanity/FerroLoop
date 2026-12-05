@@ -14,9 +14,28 @@ use fl_host_proto::{
 use serde_json::Value;
 
 struct Fixture {
+    daemon: std::sync::Mutex<FixtureDaemon>,
     root: tempfile::TempDir,
-    daemon: Child,
     endpoint: HostEndpoint,
+}
+
+struct FixtureDaemon(Child);
+
+impl Drop for FixtureDaemon {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        unsafe {
+            libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.0.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 struct FixtureHub {
@@ -68,35 +87,50 @@ impl Drop for FixtureHub {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_host(Path::new(env!("CARGO_BIN_EXE_fl")))
+    }
+    fn with_host(executable: &Path) -> Self {
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let endpoint = HostEndpoint::unix(root.path().join("h.sock")).unwrap();
         let stub = root.path().join("vendor");
         std::fs::write(&stub, "#!/bin/sh\nexec /bin/cat\n").unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let daemon = Command::new(env!("CARGO_BIN_EXE_fl"))
-            .env_clear()
-            .env("HOME", root.path())
-            .env("PATH", "/usr/bin:/bin")
-            .args(["host", "serve", "--socket"])
-            .arg(endpoint.socket_path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let mut f = Self {
+        let daemon = Self::start_daemon(executable, root.path(), &endpoint);
+        Self {
             root,
-            daemon,
+            daemon: std::sync::Mutex::new(daemon),
             endpoint,
-        };
+        }
+    }
+    fn start_daemon(executable: &Path, root: &Path, endpoint: &HostEndpoint) -> FixtureDaemon {
+        let mut daemon = FixtureDaemon(
+            Command::new(executable)
+                .env_clear()
+                .env("HOME", root)
+                .env("PATH", "/usr/bin:/bin")
+                .args(["host", "serve", "--socket"])
+                .arg(endpoint.socket_path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
-        while BlockingHostClient::connect(&f.endpoint).is_err() {
-            assert!(f.daemon.try_wait().unwrap().is_none(), "host exited");
+        while BlockingHostClient::connect(endpoint).is_err() {
+            assert!(daemon.0.try_wait().unwrap().is_none(), "host exited");
             assert!(Instant::now() < deadline, "host startup timeout");
             std::thread::sleep(Duration::from_millis(10));
         }
-        f
+        daemon
+    }
+    #[cfg(target_os = "linux")]
+    fn replace_daemon(&self, executable: &Path) {
+        let mut daemon = self.daemon.lock().unwrap();
+        daemon.0.kill().unwrap();
+        daemon.0.wait().unwrap();
+        *daemon = Self::start_daemon(executable, self.root.path(), &self.endpoint);
     }
     fn rpc(&self) -> BlockingHostClient {
         BlockingHostClient::connect(&self.endpoint).unwrap()
@@ -143,7 +177,23 @@ impl Fixture {
     }
     fn owner_spin_up_with_status(
         &self,
+        command: Command,
+        request: Value,
+        expected_status: u16,
+        retry_busy_persona: Option<&str>,
+    ) -> Value {
+        self.owner_lifecycle(
+            command,
+            "/api/v1/sessions/spin-up",
+            request,
+            expected_status,
+            retry_busy_persona,
+        )
+    }
+    fn owner_lifecycle(
+        &self,
         mut command: Command,
+        path: &str,
         request: Value,
         expected_status: u16,
         retry_busy_persona: Option<&str>,
@@ -176,22 +226,16 @@ impl Fixture {
             .new_agent();
         let busy_error = retry_busy_persona
             .map(|persona| format!("lifecycle operation for `{persona}` is in progress"));
-        let deadline = retry_busy_persona.map(|_| Instant::now() + Duration::from_secs(3));
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let mut post = agent
-                .post(format!("{url}/api/v1/sessions/spin-up"))
+                .post(format!("{url}{path}"))
                 .header("Authorization", format!("Bearer {token}"));
-            if let Some(deadline) = deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                assert!(!remaining.is_zero(), "lifecycle lock did not clear");
-                post = post.config().timeout_global(Some(remaining)).build();
-            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "lifecycle lock did not clear");
+            post = post.config().timeout_global(Some(remaining)).build();
             let mut reply = post.send_json(&request).unwrap();
             let body: Value = reply.body_mut().read_json().unwrap();
-            assert_eq!(reply.status(), expected_status, "{request}: {body}");
-            let Some(deadline) = deadline else {
-                return body;
-            };
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(!remaining.is_zero(), "lifecycle lock did not clear: {body}");
             let lock_busy = reply.status() == 409
@@ -200,7 +244,10 @@ impl Fixture {
                     .zip(busy_error.as_deref())
                     .and_then(|(error, prefix)| error.strip_prefix(prefix))
                     .is_some_and(|detail| detail.is_empty() || detail.starts_with("; holder "));
-            if !lock_busy {
+            let store_busy = reply.status() == 409
+                && body["error"] == "workspace store is busy with another operation; retry";
+            if !lock_busy && !store_busy {
+                assert_eq!(reply.status(), expected_status, "{request}: {body}");
                 return body;
             }
             std::thread::sleep(remaining.min(Duration::from_millis(10)));
@@ -278,15 +325,6 @@ impl Drop for Fixture {
                 }
             }
         }
-        unsafe {
-            libc::kill(self.daemon.id() as libc::pid_t, libc::SIGTERM);
-        }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while self.daemon.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = self.daemon.kill();
-        let _ = self.daemon.wait();
     }
 }
 
@@ -2547,3 +2585,7 @@ exec /bin/cat
         assert_eq!(table.get("ada").unwrap().route.canonical_vendor(), vendor);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "host_lifecycle/hosted_supervisor.rs"]
+mod hosted_supervisor;
