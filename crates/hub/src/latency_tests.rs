@@ -2692,7 +2692,10 @@ mod wire_send {
     use std::io::BufRead;
     use std::os::unix::net::UnixListener;
 
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
     use fl_core::at::At;
+    use fl_core::ids::MessageId;
+    use fl_core::store::{AgentRegistry, MessageStore};
     use fl_wire::identity::{RouteTable, VendorRoute};
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -2754,6 +2757,75 @@ mod wire_send {
         assert!(reader.join().unwrap().contains("\"b\""));
         assert_eq!(body["receipts"][0]["status"], "acked");
         assert_eq!(costs.route_scans, 0);
+    }
+
+    #[test]
+    fn hosted_codex_direct_mail_waits_for_wire_during_registration() {
+        let tmp = TempDir::new().unwrap();
+        let state = hub_with_ferris(&tmp, 1);
+        let agent_id = {
+            let store = state.open_store().unwrap();
+            let agent = store
+                .register_agent(RegisterAgentArgs {
+                    display_name: "Ada".into(),
+                    email: None,
+                    project: "FerroLoop".into(),
+                    role: AgentRole::Assistant,
+                    extra_areas: Vec::new(),
+                    create_area: true,
+                    replace: false,
+                    at: At::from_unix_millis(1),
+                    by: "test".into(),
+                })
+                .unwrap();
+            let record = serde_json::from_value(json!({
+                "session_id":"codex:ada", "persona":"ada", "project":"ferroloop", "role":"assistant",
+                "vendor":"codex", "node_id":"test", "hosted":true, "status":"running",
+                "restart_policy":"on-failure", "restart_count":1, "hydration_dispatched":false,
+                "hydration_generation":"01900000-0000-7000-8000-000000000002",
+                "vendor_session_id":"replacement-thread", "created_at_ms":1, "updated_at_ms":2
+            }))
+            .unwrap();
+            crate::lifecycle::persist_hosted_session(&*store, &record, "test").unwrap();
+            agent.id
+        };
+        let path = route_table_path(state.config.home_override.as_deref()).unwrap();
+        let mut routes = RouteTable::load(Some(&path));
+        routes.upsert_explicit_with_meta(
+            "ada",
+            VendorRoute::codex("previous-thread".into(), None),
+            At::from_unix_millis(1),
+            Some("codex:ada".into()),
+            Some("01900000-0000-7000-8000-000000000001".into()),
+            false,
+        );
+        routes.save(Some(&path)).unwrap();
+        super::route_lookup::scanned_just_now(tmp.path());
+
+        let mut queued = Vec::new();
+        for address in ["ada", agent_id.as_str()] {
+            let (body, costs) = send(&state, address);
+            assert_eq!(body["receipts"][0]["status"], "pending");
+            assert_eq!(body["receipts"][0]["attempts"], 0);
+            assert_eq!(costs.route_scans, 0);
+            queued
+                .push(serde_json::from_value::<MessageId>(body["message"]["id"].clone()).unwrap());
+        }
+
+        let socket = tmp.path().join("external.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        save_webhook(&state, "external", &socket);
+        let (body, costs) = send(&state, "external");
+        assert_eq!(body["receipts"][0]["status"], "acked");
+        assert_eq!(costs.route_scans, 0);
+        assert!(super::route_lookup::connections(&listener)[0].contains("\"b\""));
+
+        let store = state.open_store().unwrap();
+        let markers = store.list_wire_awaiting_daemon().unwrap();
+        assert_eq!(markers.len(), queued.len());
+        for id in queued {
+            assert!(markers.iter().any(|(marked, _)| marked == &id));
+        }
     }
 
     #[test]
