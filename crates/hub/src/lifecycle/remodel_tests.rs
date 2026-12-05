@@ -2240,6 +2240,7 @@ fn a_failed_remodel_refreshes_tombstones_when_it_undoes_the_new_record() {
         pid_start_time: None,
         created_at_ms: 1,
         updated_at_ms: 1,
+        supervisor_transfer: false,
         decommission_prepared_at_ms: None,
         context_window: None,
     };

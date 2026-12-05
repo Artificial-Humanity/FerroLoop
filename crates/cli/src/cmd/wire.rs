@@ -3023,7 +3023,21 @@ fn execute_register_with_hydration_env_output(
         (Some(supervisor), Some(captured)) => {
             let incumbent = existing_route_for(env, &by);
             let hosted_route = verdict.hosted_assignment.as_ref().and_then(|assignment| {
-                hosted_supervisor_route(assignment, supervisor, &captured, incumbent.as_ref())
+                let route =
+                    hosted_supervisor_route(assignment, supervisor, &captured, incumbent.as_ref())?;
+                if let Some(binding) = route.codex_binding()
+                    && !fl_wire::supervisor_startup::writable_thread(
+                        &store,
+                        supervisor,
+                        verdict.effective_hosted_id.as_deref()?,
+                        verdict.effective_generation.as_deref()?,
+                        route.session_identity()?.1,
+                        binding.cwd(),
+                    )
+                {
+                    return None;
+                }
+                Some(route)
             });
             hosted_reattachment = hosted_route.is_some();
             let same_route = incumbent.as_ref().is_some_and(|route| {
@@ -4024,6 +4038,7 @@ pub(crate) mod tests {
             pid_start_time: Some(98765),
             created_at_ms: 2,
             updated_at_ms: 2,
+            supervisor_transfer: false,
             decommission_prepared_at_ms: None,
         };
         fl_hub::lifecycle::persist_hosted_session(&store, &rec, "owner").unwrap();
@@ -5102,6 +5117,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &rec, "owner").unwrap();
@@ -5331,6 +5347,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &kacey_decom, "owner").unwrap();
@@ -5779,6 +5796,7 @@ pub(crate) mod tests {
                 pid_start_time: fl_wire::identity::proc_start_time_ticks(std::process::id()),
                 created_at_ms: 10,
                 updated_at_ms: 10,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &hosted_claude, "owner").unwrap();
@@ -6183,6 +6201,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &hosted_agy, "owner").unwrap();
@@ -6290,6 +6309,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 2,
                 updated_at_ms: 2,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &remodeled, "owner").unwrap();
@@ -6633,6 +6653,7 @@ pub(crate) mod tests {
                 pid_start_time: hosted_st,
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &rec, "owner").unwrap();
@@ -6986,6 +7007,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 2,
                 updated_at_ms: 2,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &rec_no_pid, "owner").unwrap();
@@ -7113,6 +7135,7 @@ pub(crate) mod tests {
                 pid_start_time: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                supervisor_transfer: false,
                 decommission_prepared_at_ms: None,
             };
             fl_hub::lifecycle::persist_hosted_session(&store, &rec, "owner").unwrap();
@@ -7832,6 +7855,7 @@ pub(crate) mod tests {
             pid_start_time: None,
             created_at_ms: 2,
             updated_at_ms: 2,
+            supervisor_transfer: false,
             decommission_prepared_at_ms: None,
         };
         fl_hub::lifecycle::persist_hosted_session(&store, &rec, "owner").unwrap();
