@@ -156,6 +156,8 @@ pub struct PrReviewSummary {
 }
 
 /// Complete deterministic policy evaluation for a pull request.
+///
+/// The wire representation is informational. Enforcement requires the evaluator's local result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrPolicyEvaluation {
     pub project: String,
@@ -166,6 +168,16 @@ pub struct PrPolicyEvaluation {
     pub required_tier: RequiredTier,
     pub target_reviewer: String,
     pub escalation_reasons: Vec<String>,
+    #[serde(skip)]
+    source: PolicySource,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PolicySource {
+    #[default]
+    Unverified,
+    Legacy,
+    Director,
 }
 
 /// Verdict recorded inside a structured `FlReviewMarker`.
@@ -228,6 +240,7 @@ pub enum PolicyRefusal {
         required: RequiredTier,
     },
     AuthenticatedDirectorCallerRequired,
+    PrPolicyEvaluationRequired,
     MissingValidApproval {
         head_sha: String,
     },
@@ -281,6 +294,9 @@ impl fmt::Display for PolicyRefusal {
             }
             Self::AuthenticatedDirectorCallerRequired => {
                 f.write_str("this pull request requires an authenticated Director caller or Owner")
+            }
+            Self::PrPolicyEvaluationRequired => {
+                f.write_str("a fresh server-side pull request policy evaluation is required")
             }
             Self::MissingValidApproval { head_sha } => {
                 write!(
@@ -607,6 +623,7 @@ pub fn evaluate_pr_policy_in_tree(
             required_tier,
             target_reviewer,
             escalation_reasons,
+            source: PolicySource::Director,
         };
     }
 
@@ -671,6 +688,7 @@ pub fn evaluate_pr_policy_in_tree(
         required_tier,
         target_reviewer,
         escalation_reasons,
+        source: PolicySource::Legacy,
     }
 }
 
@@ -772,23 +790,33 @@ pub fn extract_review_marker(body: &str) -> Option<FlReviewMarker> {
     serde_json::from_str(json_slice).ok()
 }
 
-fn requires_authenticated_director_caller(eval: &PrPolicyEvaluation) -> bool {
-    matches!(eval.required_tier, RequiredTier::Director { .. })
+fn accepts_legacy_agent_evidence(eval: &PrPolicyEvaluation) -> Result<bool, PolicyRefusal> {
+    match eval.source {
+        PolicySource::Legacy => Ok(!matches!(eval.required_tier, RequiredTier::Director { .. })),
+        PolicySource::Director => Ok(false),
+        PolicySource::Unverified => Err(PolicyRefusal::PrPolicyEvaluationRequired),
+    }
+}
+
+fn require_legacy_agent_caller(eval: &PrPolicyEvaluation) -> Result<(), PolicyRefusal> {
+    if accepts_legacy_agent_evidence(eval)? {
+        Ok(())
+    } else {
+        Err(PolicyRefusal::AuthenticatedDirectorCallerRequired)
+    }
 }
 
 /// Authorize a state-changing review using the caller information available to legacy entry points.
 ///
 /// A registry record proves eligibility. The caller name supplied to those entry points cannot
-/// authenticate an agent. Director-tier actions need a verified caller before using eligibility.
+/// authenticate an agent. Actions under Director governance need a verified caller even when
+/// the review tier is Owner.
 pub fn authorize_agent_action(
     eval: &PrPolicyEvaluation,
     caller: &AgentRecord,
 ) -> Result<(), PolicyRefusal> {
     check_agent_review_eligibility(eval, caller)?;
-    if requires_authenticated_director_caller(eval) {
-        return Err(PolicyRefusal::AuthenticatedDirectorCallerRequired);
-    }
-    Ok(())
+    require_legacy_agent_caller(eval)
 }
 
 fn check_agent_review_eligibility(
@@ -877,8 +905,9 @@ fn check_agent_review_eligibility(
 /// Under the Author-Owned Merge rule (spec §4.3), a registered active co-author in
 /// `eval.co_authors` may merge their own pull request across all tiers (`Lead`,
 /// `LabManager`, and `Owner`-reviewed PRs) once the required reviewer tier has
-/// approved `head_sha`. Director-tier merges also need a verified caller, including when the
-/// caller names a co-author. Non-co-author reviewers meeting `authorize_agent_action` are accepted.
+/// approved `head_sha`. Under Director governance merges also need a verified caller, including
+/// when the caller names a co-author. Non-co-author reviewers meeting `authorize_agent_action`
+/// are accepted.
 pub fn authorize_agent_merge(
     eval: &PrPolicyEvaluation,
     caller: &AgentRecord,
@@ -903,10 +932,7 @@ pub fn authorize_agent_merge(
         .iter()
         .any(|c| c.eq_ignore_ascii_case(&caller.name_key))
     {
-        if requires_authenticated_director_caller(eval) {
-            return Err(PolicyRefusal::AuthenticatedDirectorCallerRequired);
-        }
-        return Ok(());
+        return require_legacy_agent_caller(eval);
     }
     authorize_agent_action(eval, caller)
 }
@@ -929,8 +955,8 @@ pub fn authorize_agent_merge(
 /// names the agent, and only the Reviewer App can speak for one. An approval from any other
 /// account is ignored here, so an outsider's approval can neither pass nor make this check
 /// refuse.
-/// Director-tier decisions disregard legacy App markers. The separate approval check still
-/// requires an exact-head Owner review while authenticated agent reviews are unavailable.
+/// Director governance disregards legacy App markers. The separate approval check still requires
+/// an exact-head Owner review while authenticated agent reviews are unavailable.
 pub fn verify_review_integrity(
     head_sha: &str,
     eval: &PrPolicyEvaluation,
@@ -939,7 +965,7 @@ pub fn verify_review_integrity(
     owner_login: &str,
     reviewer_apps: &ReviewerApps,
 ) -> Result<(), PolicyRefusal> {
-    if requires_authenticated_director_caller(eval) {
+    if !accepts_legacy_agent_evidence(eval)? {
         return Ok(());
     }
     let owner = if owner_login.trim().is_empty() {
@@ -1001,7 +1027,7 @@ struct FoldedReviewState {
 /// keeps blocking; from an account outside `reviewer_apps` it is folded under its login, not
 /// under the agent the marker names, so it cannot erase the agent's own review. The owner's
 /// reviews are matched by login and need no marker.
-/// For the Director tier, only reviews GitHub attributes to the Owner can affect the decision.
+/// Under Director governance, only reviews GitHub attributes to the Owner can affect the decision.
 pub fn verify_merge_approvals(
     head_sha: &str,
     eval: &PrPolicyEvaluation,
@@ -1010,6 +1036,7 @@ pub fn verify_merge_approvals(
     owner_login: &str,
     reviewer_apps: &ReviewerApps,
 ) -> Result<String, PolicyRefusal> {
+    let use_legacy_agent_reviews = accepts_legacy_agent_evidence(eval)?;
     let owner = if owner_login.trim().is_empty() {
         DEFAULT_OWNER_LOGIN
     } else {
@@ -1049,7 +1076,7 @@ pub fn verify_merge_approvals(
             continue;
         }
 
-        if requires_authenticated_director_caller(eval) {
+        if !use_legacy_agent_reviews {
             continue;
         }
         let from_reviewer_app = reviewer_apps.wrote(review);
@@ -2059,6 +2086,17 @@ Signed-off-by: Someone <someone@example.com>
         }
     }
 
+    fn current_owner_approval(id: u64) -> PrReviewSummary {
+        PrReviewSummary {
+            id,
+            author_login: DEFAULT_OWNER_LOGIN.into(),
+            author_id: Some(900),
+            state: "APPROVED".into(),
+            body: String::new(),
+            commit_id: Some(HEAD.into()),
+        }
+    }
+
     /// What `fl github pr verify-ci --require-approval` decides: the integrity check, then a
     /// valid approval on the head.
     fn verify_ci_requiring_approval(
@@ -3026,6 +3064,96 @@ Signed-off-by: Someone <someone@example.com>
     }
 
     #[test]
+    fn director_governance_requires_a_verified_merge_caller_when_owner_review_is_required() {
+        let agents = [make_agent(1, "EngA", "a", AgentRole::Tester, &[])];
+        let tree = DirectorTree::new(&agents, vec![area("a", None)], &opt_in(None));
+        let commits = by(&["EngA"]);
+        let owner = current_owner_approval(1);
+        let stale = PrReviewSummary {
+            commit_id: Some(OLD.into()),
+            ..owner.clone()
+        };
+
+        // Owner review follows either from a protected path or from no eligible reviewer.
+        for path in [".github/workflows/ci.yml", "src/a.rs"] {
+            let files = [path.to_owned()];
+            let legacy =
+                evaluate_pr_policy("a", &commits, &files, &[], &agents, DEFAULT_OWNER_LOGIN);
+            let director = evaluate_pr_policy_in_tree(
+                "a",
+                &commits,
+                &files,
+                &[],
+                &agents,
+                &tree,
+                DEFAULT_OWNER_LOGIN,
+            );
+            for eval in [&legacy, &director] {
+                assert_eq!(eval.required_tier, RequiredTier::Owner, "{path}");
+                assert_eq!(
+                    verify_ci_requiring_approval(eval, std::slice::from_ref(&stale), &agents),
+                    Err(missing()),
+                    "{path}"
+                );
+                assert_eq!(
+                    verify_ci_requiring_approval(eval, std::slice::from_ref(&owner), &agents),
+                    Ok(DEFAULT_OWNER_LOGIN.into()),
+                    "{path}"
+                );
+            }
+            assert_eq!(authorize_agent_merge(&legacy, &agents[0]), Ok(()), "{path}");
+            assert_eq!(
+                authorize_agent_merge(&director, &agents[0]),
+                Err(PolicyRefusal::AuthenticatedDirectorCallerRequired),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_decoded_policy_summary_cannot_supply_enforcement_provenance() {
+        let agents = sample_roster();
+        let eval = integrity_eval(&agents);
+        let reviewer = &agents[1];
+        let owner = current_owner_approval(1);
+        let reviews = [owner];
+        assert_eq!(authorize_agent_action(&eval, reviewer), Ok(()));
+        assert_eq!(
+            verify_ci_requiring_approval(&eval, &reviews, &agents),
+            Ok(DEFAULT_OWNER_LOGIN.into())
+        );
+        let mut wire = serde_json::to_value(eval).unwrap();
+        assert!(wire.get("source").is_none());
+        wire["source"] = serde_json::json!("legacy");
+        let decoded: PrPolicyEvaluation = serde_json::from_value(wire).unwrap();
+        for result in [
+            authorize_agent_action(&decoded, reviewer),
+            authorize_agent_merge(&decoded, reviewer),
+            verify_review_integrity(
+                HEAD,
+                &decoded,
+                &reviews,
+                &agents,
+                DEFAULT_OWNER_LOGIN,
+                &apps(),
+            ),
+        ] {
+            assert_eq!(result, Err(PolicyRefusal::PrPolicyEvaluationRequired));
+        }
+        assert_eq!(
+            verify_merge_approvals(
+                HEAD,
+                &decoded,
+                &reviews,
+                &agents,
+                DEFAULT_OWNER_LOGIN,
+                &apps()
+            ),
+            Err(PolicyRefusal::PrPolicyEvaluationRequired)
+        );
+    }
+
+    #[test]
     fn director_tier_disregards_app_markers_and_accepts_only_a_current_owner_approval() {
         let agents = director_roster();
         let eval = eval_in("a", &["ADir1"], &["src/x.rs"]);
@@ -3045,14 +3173,7 @@ Signed-off-by: Someone <someone@example.com>
             HEAD,
             Some(HEAD),
         );
-        let owner = PrReviewSummary {
-            id: 2,
-            author_login: DEFAULT_OWNER_LOGIN.into(),
-            author_id: Some(900),
-            state: "APPROVED".into(),
-            body: String::new(),
-            commit_id: Some(HEAD.into()),
-        };
+        let owner = current_owner_approval(2);
         assert_eq!(
             verify_ci_requiring_approval(&eval, std::slice::from_ref(&app), &agents),
             Err(missing())

@@ -390,21 +390,18 @@ fn pr_policy_wire_types_round_trip_cleanly() {
     let marker_back: FlReviewMarker = serde_json::from_str(&marker_json).unwrap();
     assert_eq!(marker_back, marker);
 
-    let eval = PrPolicyEvaluation {
-        project: "ferroloop".into(),
-        co_authors: vec!["felicia".into()],
-        unattributed_commits: vec![],
-        unknown_co_authors: vec![],
-        protected_files: vec![],
-        required_tier: RequiredTier::Lead {
-            project: "ferroloop".into(),
-        },
-        target_reviewer: "ferris".into(),
-        escalation_reasons: vec![],
-    };
-    let eval_json = serde_json::to_string(&eval).unwrap();
-    let eval_back: PrPolicyEvaluation = serde_json::from_str(&eval_json).unwrap();
-    assert_eq!(eval_back, eval);
+    let eval_json = serde_json::json!({
+        "project": "ferroloop",
+        "co_authors": ["felicia"],
+        "unattributed_commits": [],
+        "unknown_co_authors": [],
+        "protected_files": [],
+        "required_tier": { "tier": "lead", "project": "ferroloop" },
+        "target_reviewer": "ferris",
+        "escalation_reasons": [],
+    });
+    let eval: PrPolicyEvaluation = serde_json::from_value(eval_json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(eval).unwrap(), eval_json);
 
     for refusal in [
         PolicyRefusal::UnknownOrInactiveAgent {
@@ -431,6 +428,7 @@ fn pr_policy_wire_types_round_trip_cleanly() {
             },
         },
         PolicyRefusal::AuthenticatedDirectorCallerRequired,
+        PolicyRefusal::PrPolicyEvaluationRequired,
         PolicyRefusal::MissingValidApproval {
             head_sha: "abc1234".into(),
         },
