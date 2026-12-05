@@ -2013,6 +2013,16 @@ impl FerroStore {
         Self::read_existing_snapshot(path, |txn, _| doc::scan_json(txn, doc::PROJECTS))
     }
 
+    /// Read registry areas through the local server or from a read-only published snapshot.
+    pub fn list_existing_areas(path: &Path) -> Result<Vec<fl_core::AreaRecord>, StoreError> {
+        use fl_core::store::AgentRegistry;
+
+        if let Some(remote) = Self::try_auto_remote(path)? {
+            return remote.list_areas();
+        }
+        Self::read_existing_snapshot(path, |txn, _| doc::scan_json(txn, doc::AREAS))
+    }
+
     fn read_existing_snapshot<T>(
         path: &Path,
         read_state: impl FnOnce(&Txn, &str) -> Result<T, StoreError>,
