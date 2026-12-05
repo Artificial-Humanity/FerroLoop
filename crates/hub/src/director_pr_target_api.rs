@@ -23,7 +23,9 @@
 use std::num::NonZeroU64;
 
 use fl_core::AreaRecord;
-use fl_core::authority::pr_target::{RepositoryKey, TrialBinding, TrialBindings, preview_scope};
+use fl_core::authority::pr_target::{
+    RepositoryBindings, RepositoryKey, TrialBinding, TrialBindings, preview_scope,
+};
 use fl_core::state::validate_slug;
 use fl_core::store::{AgentRegistry, StoreError};
 use fl_exec::stamp;
@@ -112,7 +114,7 @@ fn owner_request(
     match (path, req.method.as_str()) {
         (PREVIEW, _) => preview_request(state, req),
         (BINDINGS, "GET") => match read_workspace_bindings(state) {
-            Ok(snapshot) => HttpResponse::json(200, json!({ "bindings": snapshot.bindings })),
+            Ok(bindings) => HttpResponse::json(200, json!({ "bindings": bindings })),
             Err(_) => registry_unavailable(),
         },
         (BINDINGS, "POST") => bind_request(state, authority, req),
@@ -152,7 +154,7 @@ fn preview_request(state: &HubState, req: &HttpRequest) -> HttpResponse {
         };
         ("owner_trial", resolution_json(scope))
     } else {
-        let Ok(snapshot) = read_workspace_bindings(state) else {
+        let Ok(snapshot) = read_workspace_binding_snapshot(state) else {
             return registry_unavailable();
         };
         (
@@ -389,7 +391,18 @@ fn read_workspace_areas(state: &HubState) -> Result<Vec<AreaRecord>, StoreError>
     }
 }
 
-fn read_workspace_bindings(state: &HubState) -> Result<RepositoryBindingSnapshot, StoreError> {
+fn read_workspace_bindings(state: &HubState) -> Result<RepositoryBindings, StoreError> {
+    let _guard = state.store_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (path, backend) = workspace_registry(state)?;
+    match backend {
+        BackendKind::Ferro => FerroStore::read_repository_bindings(&path),
+        BackendKind::Redb => RedbStore::read_repository_bindings(&path, 20),
+    }
+}
+
+fn read_workspace_binding_snapshot(
+    state: &HubState,
+) -> Result<RepositoryBindingSnapshot, StoreError> {
     let _guard = state.store_lock.lock().unwrap_or_else(|e| e.into_inner());
     let (path, backend) = workspace_registry(state)?;
     match backend {
@@ -621,68 +634,87 @@ mod tests {
 
     #[test]
     fn repository_binding_handles_shared_claims_stale_areas_and_offline_revocation() {
-        let mut fixture = Fixture::new(BackendKind::Ferro);
-        fixture.seed_areas();
-        {
-            let registry = fixture.state.open_store().unwrap();
-            registry
-                .upsert_area(
-                    AreaRecord::new(
-                        "other",
-                        Some("/other".into()),
-                        "fixture",
-                        At::from_unix_millis(1),
-                        "owner",
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-        }
-        for area in ["target", "other"] {
-            let bind = fixture.binding_request("POST", OWNER, fixture.binding_payload(area, 1));
-            assert_eq!(bind.status, 200, "{bind:?}");
-        }
-        assert_eq!(
-            fixture.staged_preview().json_value().unwrap()["resolution"],
-            json!({"status": "unresolved", "reason": "shared_repository"})
-        );
-        let token = fixture.state.config.github.token.take();
-        let requests = fixture.github.state().requests.len();
-        let revoke_fields = json!({
-            "github_api_origin": fixture.github.url(),
-            "repository_id": 1,
-            "area": "other",
-        });
-        let revoke = fixture.binding_request("DELETE", OWNER, revoke_fields.clone());
-        assert_eq!(revoke.status, 200, "{revoke:?}");
-        assert_eq!(revoke.json_value().unwrap()["bound"], false);
-        assert_eq!(
-            fixture
-                .binding_request("DELETE", OWNER, revoke_fields)
-                .status,
-            404
-        );
-        assert_eq!(fixture.github.state().requests.len(), requests);
-        fixture.state.config.github.token = token;
+        use fl_core::authority::AUTHORITY_AUDIT_PREFIX;
 
-        {
-            let registry = fixture.state.open_store().unwrap();
-            let mut replacement = registry.get_area("target").unwrap().unwrap();
-            let at = At::from_unix_millis(20);
-            registry.delete_area("target", at.clone(), "owner").unwrap();
-            replacement.updated_at = at;
-            registry.upsert_area(replacement).unwrap();
+        for backend in [BackendKind::Ferro, BackendKind::Redb] {
+            let mut fixture = Fixture::new(backend);
+            fixture.seed_areas();
+            {
+                let registry = fixture.state.open_store().unwrap();
+                registry
+                    .upsert_area(
+                        AreaRecord::new(
+                            "other",
+                            Some("/other".into()),
+                            "fixture",
+                            At::from_unix_millis(1),
+                            "owner",
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+            for area in ["target", "other"] {
+                let bind = fixture.binding_request("POST", OWNER, fixture.binding_payload(area, 1));
+                assert_eq!(bind.status, 200, "{bind:?}");
+            }
+            assert_eq!(
+                fixture.staged_preview().json_value().unwrap()["resolution"],
+                json!({"status": "unresolved", "reason": "shared_repository"})
+            );
+            let token = fixture.state.config.github.token.take();
+            let requests = fixture.github.state().requests.len();
+            assert_eq!(fixture.staged_preview().status, 503);
+            let audit_count = || {
+                fixture
+                    .state
+                    .open_store()
+                    .unwrap()
+                    .list_state(Some(&StateScope::Workspace), Some(StateConcern::Runtime))
+                    .unwrap()
+                    .into_iter()
+                    .filter(|entry| entry.slug.starts_with(AUTHORITY_AUDIT_PREFIX))
+                    .count()
+            };
+            let prior_audit_count = audit_count();
+            let revoke_fields = json!({
+                "github_api_origin": fixture.github.url(),
+                "repository_id": 1,
+                "area": "other",
+            });
+            let revoke = fixture.binding_request("DELETE", OWNER, revoke_fields.clone());
+            assert_eq!(revoke.status, 200, "{revoke:?}");
+            assert_eq!(revoke.json_value().unwrap()["bound"], false);
+            assert_eq!(audit_count(), prior_audit_count + 1);
+            assert_eq!(
+                fixture
+                    .binding_request("DELETE", OWNER, revoke_fields)
+                    .status,
+                404
+            );
+            assert_eq!(audit_count(), prior_audit_count + 1);
+            assert_eq!(fixture.github.state().requests.len(), requests);
+            fixture.state.config.github.token = token;
+
+            {
+                let registry = fixture.state.open_store().unwrap();
+                let mut replacement = registry.get_area("target").unwrap().unwrap();
+                let at = At::from_unix_millis(20);
+                registry.delete_area("target", at.clone(), "owner").unwrap();
+                replacement.updated_at = at;
+                registry.upsert_area(replacement).unwrap();
+            }
+            assert_eq!(
+                fixture.staged_preview().json_value().unwrap()["resolution"],
+                json!({"status": "unresolved", "reason": "stale_area"})
+            );
+            let bind = fixture.binding_request("POST", OWNER, fixture.binding_payload("target", 1));
+            assert_eq!(bind.status, 200, "{bind:?}");
+            assert_eq!(
+                fixture.staged_preview().json_value().unwrap()["resolution"]["status"],
+                "matched"
+            );
         }
-        assert_eq!(
-            fixture.staged_preview().json_value().unwrap()["resolution"],
-            json!({"status": "unresolved", "reason": "stale_area"})
-        );
-        let bind = fixture.binding_request("POST", OWNER, fixture.binding_payload("target", 1));
-        assert_eq!(bind.status, 200, "{bind:?}");
-        assert_eq!(
-            fixture.staged_preview().json_value().unwrap()["resolution"]["status"],
-            "matched"
-        );
     }
 
     #[test]
@@ -761,6 +793,34 @@ mod tests {
         let database = redb::ReadOnlyDatabase::open(path).unwrap();
         let tx = database.begin_read().unwrap();
         assert!(tx.list_tables().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn listing_repository_bindings_does_not_read_registry_events() {
+        const AGENT_EVENTS: redb::TableDefinition<u64, &str> =
+            redb::TableDefinition::new("agent_events");
+
+        let fixture = Fixture::new(BackendKind::Redb);
+        fixture.seed_areas();
+        let bind = fixture.binding_request("POST", OWNER, fixture.binding_payload("target", 1));
+        assert_eq!(bind.status, 200, "{bind:?}");
+
+        {
+            let database = redb::Database::open(&fixture.state.config.store_path).unwrap();
+            let tx = database.begin_write().unwrap();
+            tx.open_table(AGENT_EVENTS)
+                .unwrap()
+                .insert(u64::MAX, "invalid registry event")
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(fixture.staged_preview().status, 503);
+        let listed = fixture.binding_request("GET", OWNER, Value::Null);
+        assert_eq!(listed.status, 200, "{listed:?}");
+        assert_eq!(
+            listed.json_value().unwrap()["bindings"][0]["area"],
+            "target"
+        );
     }
 
     #[test]

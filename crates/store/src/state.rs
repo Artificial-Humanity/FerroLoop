@@ -586,6 +586,28 @@ fn area_events_in(
 }
 
 impl RedbStore {
+    fn repository_bindings_in(
+        &self,
+        tx: &redb::ReadTransaction,
+    ) -> Result<RepositoryBindings, StoreError> {
+        RepositoryBindings::from_entry(self.state_by_key_in(
+            tx,
+            &StateScope::Workspace,
+            StateConcern::Runtime,
+            REPOSITORY_BINDINGS_SLUG,
+        )?)
+    }
+
+    /// Read staged claims from the existing store in a read-only transaction.
+    pub fn read_repository_bindings(
+        path: &Path,
+        retries: u32,
+    ) -> Result<RepositoryBindings, StoreError> {
+        let store = Self::open_read_only(path, retries)?;
+        let tx = store.db.begin_read().map_err(backend)?;
+        store.repository_bindings_in(&tx)
+    }
+
     /// Read staged bindings and their registry history from one read-only transaction.
     pub fn read_repository_binding_snapshot(
         path: &Path,
@@ -593,12 +615,7 @@ impl RedbStore {
     ) -> Result<RepositoryBindingSnapshot, StoreError> {
         let store = Self::open_read_only(path, retries)?;
         let tx = store.db.begin_read().map_err(backend)?;
-        let bindings = RepositoryBindings::from_entry(store.state_by_key_in(
-            &tx,
-            &StateScope::Workspace,
-            StateConcern::Runtime,
-            REPOSITORY_BINDINGS_SLUG,
-        )?)?;
+        let bindings = store.repository_bindings_in(&tx)?;
         let areas = Self::read_areas_in(&tx)?;
         let area_events = match tx.open_table(AGENT_EVENTS) {
             Ok(events) => area_events_in(&areas, &events)?,

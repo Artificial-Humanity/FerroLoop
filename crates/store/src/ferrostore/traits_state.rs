@@ -366,18 +366,27 @@ fn delete_area_in(txn: &mut super::Txn, key: &str, at: At, by: &str) -> Result<b
     Ok(true)
 }
 
+fn repository_bindings_in(txn: &super::Txn, label: &str) -> Result<RepositoryBindings, StoreError> {
+    let key = state_key(
+        &StateScope::Workspace,
+        StateConcern::Runtime,
+        REPOSITORY_BINDINGS_SLUG,
+    )?;
+    RepositoryBindings::from_entry(state_by_key(txn, label, &key)?)
+}
+
 impl FerroStore {
+    /// Read staged claims from the existing store's published snapshot.
+    pub fn read_repository_bindings(path: &Path) -> Result<RepositoryBindings, StoreError> {
+        Self::read_existing_snapshot(path, repository_bindings_in)
+    }
+
     /// Read staged bindings and their registry history from one published snapshot.
     pub fn read_repository_binding_snapshot(
         path: &std::path::Path,
     ) -> Result<RepositoryBindingSnapshot, StoreError> {
         Self::read_existing_snapshot(path, |txn, label| {
-            let key = state_key(
-                &StateScope::Workspace,
-                StateConcern::Runtime,
-                REPOSITORY_BINDINGS_SLUG,
-            )?;
-            let bindings = RepositoryBindings::from_entry(state_by_key(txn, label, &key)?)?;
+            let bindings = repository_bindings_in(txn, label)?;
             let areas = doc::scan_json(txn, AREAS)?;
             let area_events = area_events_in(txn, &areas)?;
             Ok(RepositoryBindingSnapshot {
