@@ -1050,11 +1050,21 @@ fn validate_domain(
             let _ = parse!(fl_core::At);
             reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
         }
-        doc::WIRE_CLAIMED_HOSTED | doc::WIRE_PEER_INBOX_ONLY => {
+        doc::WIRE_CLAIMED_HOSTED => {
             if !value.is_null() {
                 return Err(l.verification());
             }
             reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
+        }
+        doc::WIRE_PEER_INBOX_ONLY => {
+            l.charge_query_work((id.len() as u64 + 1) * 3)?;
+            if !value.is_null()
+                || state.docs.get(doc::WIRE_MESSAGES, id).is_none()
+                || state.docs.get(doc::WIRE_AWAITING_DAEMON, id).is_some()
+                || state.docs.get(doc::WIRE_AWAITING_HOSTED, id).is_some()
+            {
+                return Err(l.verification());
+            }
         }
         doc::WIRE_AWAITING_HOSTED => {
             let row = parse!(fl_core::ferrowire::HostedDeliveryAdmission);
@@ -1686,6 +1696,17 @@ mod tests {
 
         store
             .put_doc(doc::WIRE_INBOX, &recipient_key, &json!(receipt))
+            .unwrap();
+        capture(&store).expectations(&profile(), &limits()).unwrap();
+        store
+            .put_doc(doc::WIRE_PEER_INBOX_ONLY, message.id.as_str(), &json!(null))
+            .unwrap();
+        assert!(matches!(
+            capture(&store).expectations(&profile(), &limits()),
+            Err(RecoveryError::Verification { .. })
+        ));
+        store
+            .delete_doc(doc::WIRE_PEER_INBOX_ONLY, message.id.as_str())
             .unwrap();
         let advanced = store
             .update_wire_receipt(

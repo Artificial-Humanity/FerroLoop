@@ -1,14 +1,14 @@
 //! The migration verifier and the verified cutover (cutover spec §3.4).
 
 use super::verify::{self, ParityReport};
-use super::{FerroStore, migrate_redb_to_ferrostore};
+use super::{FerroStore, doc, migrate_redb_to_ferrostore};
 use crate::RedbStore;
 use crate::migrate::{migrate_verified, verify_redb_vs_ferrostore};
 use fl_core::agent::{AgentRole, AreaRecord, RegisterAgentArgs};
 use fl_core::at::At;
 use fl_core::conformance::{entry_iri, sample_attempt, sample_record_run};
 use fl_core::escalation::{Escalations, Mark};
-use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
+use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, ThreadId, WireAddress};
 use fl_core::finding::Finding;
 use fl_core::ids::{GateId, ProjectId, RecordId, RevisionId, WorkflowId, WorkflowRunId, seq_iri};
 use fl_core::model::{
@@ -43,6 +43,8 @@ struct Populated {
     project: ProjectId,
     gate: GateId,
     record: RecordId,
+    reply_thread: ThreadId,
+    peer_thread: ThreadId,
     /// Marked for escalation.
     marked: RecordId,
     /// Marked, then tombstoned.
@@ -284,6 +286,7 @@ fn populate(redb: &RedbStore) -> Populated {
             ..reply
         })
         .unwrap();
+    let peer_thread = peer_mail.thread_id.clone();
     redb.import_wire_batch_with_delivery(
         &[peer_mail],
         &[],
@@ -358,6 +361,8 @@ fn populate(redb: &RedbStore) -> Populated {
         project,
         gate,
         record,
+        reply_thread: first.thread_id,
+        peer_thread,
         marked,
         gone,
     }
@@ -497,6 +502,22 @@ fn parity_is_clean_on_a_migrated_populated_store() {
         !report.tables.iter().any(|t| t.table.starts_with("redb:")),
         "every redb table is on the copy list"
     );
+    assert!(
+        view(
+            &report,
+            &format!("MessageStore::list_wire_thread({})", populated.reply_thread)
+        )
+        .redb_rows
+            >= 2
+    );
+    assert_eq!(
+        view(
+            &report,
+            &format!("MessageStore::list_wire_thread({})", populated.peer_thread)
+        )
+        .redb_rows,
+        1
+    );
     for (prefix, at_least) in [
         ("Catalog::list_projects", 1),
         ("Catalog::list_gates(", 2),
@@ -517,7 +538,6 @@ fn parity_is_clean_on_a_migrated_populated_store() {
         ("MessageStore::list_wire_inbox", 2),
         ("MessageStore::wire_messages_after", 2),
         ("MessageStore::wire_receipts_after", 2),
-        ("MessageStore::list_wire_thread(", 2),
         ("MessageStore::list_wire_receipts(", 1),
         ("WorkflowStore::list_workflow_defs(all)", 1),
         ("WorkflowStore::list_workflow_runs(all)", 1),
@@ -675,6 +695,61 @@ fn data_outside_the_copy_list_is_a_mismatch_on_either_side() {
         .unwrap();
     let report = verify_redb_vs_ferrostore(&redb, &ferro).unwrap();
     assert_eq!(mismatch_names(&report), vec!["__meta".to_string()]);
+}
+
+#[test]
+fn parity_rejects_inbox_only_wire_with_an_admission_on_either_side() {
+    let (_dir, redb, ferro, _) = migrated();
+    let hosted = redb
+        .list_wire_delivery_admissions()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.hosted.is_some())
+        .unwrap()
+        .message_id;
+    assert_eq!(
+        redb.wire_unattempted_delivery_proofs(&[&hosted])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        ferro
+            .wire_unattempted_delivery_proofs(&[&hosted])
+            .unwrap()
+            .len(),
+        1
+    );
+
+    ferro
+        .put_doc(doc::WIRE_PEER_INBOX_ONLY, hosted.as_str(), &json!(null))
+        .unwrap();
+    assert!(
+        ferro
+            .wire_unattempted_delivery_proofs(&[&hosted])
+            .unwrap()
+            .is_empty()
+    );
+    let error = verify_redb_vs_ferrostore(&redb, &ferro).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("FerroStore inbox-only Wire message")
+    );
+
+    let tx = redb.db.begin_write().unwrap();
+    tx.open_table(crate::ferrowire::WIRE_PEER_INBOX_ONLY)
+        .unwrap()
+        .insert(hosted.as_str(), ())
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(
+        redb.wire_unattempted_delivery_proofs(&[&hosted])
+            .unwrap()
+            .is_empty()
+    );
+    let error = verify_redb_vs_ferrostore(&redb, &ferro).unwrap_err();
+    assert!(error.to_string().contains("redb inbox-only Wire message"));
 }
 
 #[test]

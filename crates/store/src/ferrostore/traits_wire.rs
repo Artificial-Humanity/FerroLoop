@@ -454,6 +454,9 @@ impl MessageStore for FerroStore {
         self.with_read(|txn| {
             let mut proved = Vec::new();
             for id in messages {
+                if txn.get(WIRE_PEER_INBOX_ONLY, id.as_str()).is_some() {
+                    continue;
+                }
                 let Some(proof) = doc::get_json::<HostedDeliveryAdmission>(
                     txn,
                     WIRE_AWAITING_HOSTED,

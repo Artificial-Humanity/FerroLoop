@@ -944,7 +944,34 @@ fn table_parity(src: &RedbStore, state: &DocState) -> Result<Vec<TableParity>, S
     for name in COPIED {
         let redb = redb_table(&tx, name)?
             .ok_or_else(|| backend(format!("the verifier has no mapping for `{name}`")))?;
-        out.push(parity(name, redb, ferro_collection(state, name))?);
+        let ferro = ferro_collection(state, name);
+        if name == doc::WIRE_PEER_INBOX_ONLY {
+            for waiting in [doc::WIRE_AWAITING_DAEMON, doc::WIRE_AWAITING_HOSTED] {
+                if !redb.is_empty() {
+                    match tx.open_table(TableDefinition::<&str, &str>::new(waiting)) {
+                        Ok(table) => {
+                            for (id, _) in &redb {
+                                if table.get(id.as_str()).map_err(backend)?.is_some() {
+                                    return Err(backend(format!(
+                                        "redb inbox-only Wire message {id} has a {waiting} admission"
+                                    )));
+                                }
+                            }
+                        }
+                        Err(redb::TableError::TableDoesNotExist(_)) => {}
+                        Err(error) => return Err(backend(error)),
+                    }
+                }
+                for (id, _) in &ferro {
+                    if state.docs.get(waiting, id).is_some() {
+                        return Err(backend(format!(
+                            "FerroStore inbox-only Wire message {id} has a {waiting} admission"
+                        )));
+                    }
+                }
+            }
+        }
+        out.push(parity(name, redb, ferro)?);
     }
 
     // The schema version: redb's `meta.format_version`, FerroStore's `__meta`.

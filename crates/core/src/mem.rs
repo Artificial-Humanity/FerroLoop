@@ -2280,6 +2280,7 @@ impl MessageStore for MemStore {
         let s = self.inner.borrow();
         Ok(messages
             .iter()
+            .filter(|id| !s.wire_peer_inbox_only.contains(**id))
             .filter_map(|id| {
                 let proof = s.wire_awaiting_hosted.get(*id)?;
                 let receipt = s

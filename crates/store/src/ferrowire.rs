@@ -866,9 +866,19 @@ impl MessageStore for RedbStore {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
             Err(error) => return Err(backend(error)),
         };
+        let inbox_only = match tx.open_table(WIRE_PEER_INBOX_ONLY) {
+            Ok(table) => Some(table),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(error) => return Err(backend(error)),
+        };
         let inbox = tx.open_table(WIRE_INBOX).map_err(backend)?;
         let mut proved = Vec::new();
         for id in messages {
+            if let Some(markers) = &inbox_only
+                && markers.get(id.as_str()).map_err(backend)?.is_some()
+            {
+                continue;
+            }
             let Some(row) = guards.get(id.as_str()).map_err(backend)? else {
                 continue;
             };
