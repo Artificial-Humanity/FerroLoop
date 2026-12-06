@@ -1545,6 +1545,8 @@ fn recognised_payload_suffix(payload: Option<&'static str>) -> String {
 #[derive(Default)]
 struct AwaitingDaemonEntry {
     direct_singleton: bool,
+    // Volatile provenance for diagnostics. Peer imports and durable recovery leave it false.
+    accepted_local_send: bool,
     require_hosted: bool,
     transport_started: bool,
     queued_at: Option<At>,
@@ -2060,6 +2062,21 @@ where
             })
     }
 
+    fn observes_external_codex_refusal(
+        &self,
+        id: &MessageId,
+        authorization: &DirectDispatch,
+    ) -> bool {
+        matches!(
+            authorization,
+            DirectDispatch::FirstClaim {
+                require_hosted: false
+            }
+        ) && lock(&self.awaiting_daemon_state)
+            .get(id)
+            .is_some_and(|entry| entry.accepted_local_send)
+    }
+
     fn admit_direct_route(
         &self,
         receipt: &DeliveryReceipt,
@@ -2160,6 +2177,8 @@ where
         let dispatch = tests::dispatch_with_test_transport;
         #[cfg(not(test))]
         let dispatch = dispatch_message_for_recipient_with_report;
+        report.observe_external_codex_refusal =
+            self.observes_external_codex_refusal(&msg.id, &direct.authorization.borrow());
         let admitted_recipient = std::cell::RefCell::new(None);
         let (updated, attempted) = dispatch(
             self.store.as_ref(),
@@ -4434,6 +4453,7 @@ where
                                 msg.id.clone(),
                                 AwaitingDaemonEntry {
                                     direct_singleton: true,
+                                    accepted_local_send: true,
                                     notified: true,
                                     queued_at: Some(now.clone()),
                                     ..Default::default()
@@ -12139,6 +12159,88 @@ mod tests {
             transport.accept().err().unwrap().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn external_codex_refusal_observation_requires_local_send_provenance() {
+        let rig = rig();
+        let inner = &rig.inner;
+        inner.shutdown.store(true, Ordering::SeqCst);
+
+        let mut recovered_args = mail("recovered", "durable admission");
+        recovered_args.at = now_at();
+        let (recovered, _) = inner
+            .store
+            .send_wire_awaiting_daemon(recovered_args)
+            .unwrap();
+        inner.drain_awaiting_daemon_messages(true);
+        let first_external_claim = DirectDispatch::FirstClaim {
+            require_hosted: false,
+        };
+        let recovered_authorization = inner.direct_dispatch(&recovered.id);
+        assert!(!inner.observes_external_codex_refusal(&recovered.id, &recovered_authorization));
+        assert!(
+            !inner.observes_external_codex_refusal(&recovered.id, &first_external_claim),
+            "recovered admission must never supply local-send provenance"
+        );
+
+        let peer_agent = inner
+            .store
+            .register_agent(RegisterAgentArgs {
+                display_name: "External".into(),
+                email: None,
+                project: "ferroloop".into(),
+                role: AgentRole::Assistant,
+                extra_areas: Vec::new(),
+                create_area: true,
+                replace: false,
+                at: now_at(),
+                by: "test".into(),
+            })
+            .unwrap();
+        lock(&inner.routes).upsert_explicit(
+            &peer_agent.name_key,
+            VendorRoute::codex("019b5a11-bc52-7000-8000-0000000000cc".into(), None),
+            now_at(),
+        );
+        let mut peer_args = mail(&peer_agent.name_key, "imported admission");
+        peer_args.at = now_at();
+        let (peer, receipts) = rig
+            .source
+            .send_wire_recover_hosted(peer_args, now_at())
+            .unwrap();
+        inner
+            .process_incoming_peer_frame(
+                rig.sender,
+                PeerFrame::Publish {
+                    message: peer.clone(),
+                    direct_delivery_proof: Some(DirectDeliveryProof::Unattempted(Box::new(
+                        receipts[0].clone(),
+                    ))),
+                    receipts,
+                },
+            )
+            .unwrap();
+
+        let (LocalResponse::Sent { message: local, .. }, _) =
+            inner.handle_local_request(LocalRequest::Send {
+                args: mail("local", "local admission"),
+            })
+        else {
+            panic!("local send was rejected");
+        };
+        for (ingress, message, expected) in [("peer", peer, false), ("local", local, true)] {
+            let authorization = inner.direct_dispatch(&message.id);
+            assert_eq!(
+                authorization, first_external_claim,
+                "{ingress} admission must qualify for an external claim"
+            );
+            assert_eq!(
+                inner.observes_external_codex_refusal(&message.id, &authorization),
+                expected,
+                "{ingress} admission diagnostic provenance"
+            );
+        }
     }
 
     #[test]

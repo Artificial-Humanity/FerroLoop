@@ -61,7 +61,7 @@ use fl_core::store::{MessageStore, StateStore, StoreError};
 use fl_core::telemetry::AdapterKind;
 
 use crate::dispatch_diagnostics::{
-    DispatchCallOutcome, DispatchReport, FailureStage, FenceRecoveryOutcome,
+    DispatchCallOutcome, DispatchNativeRefusal, DispatchReport, FailureStage, FenceRecoveryOutcome,
 };
 use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona, resolve_agy_exe};
 
@@ -177,6 +177,15 @@ pub fn dispatch_to_route_for_recipient_with_status(
     recipient_persona: Option<&str>,
     msg: &WireMessage,
 ) -> Result<DeliveryStatus, String> {
+    dispatch_to_route_observing_steer_error(route, recipient_persona, msg, |_| {})
+}
+
+fn dispatch_to_route_observing_steer_error(
+    route: &VendorRoute,
+    recipient_persona: Option<&str>,
+    msg: &WireMessage,
+    observe_steer_error: impl FnOnce(&CodexSteerError),
+) -> Result<DeliveryStatus, String> {
     match route {
         VendorRoute::Claude {
             pid,
@@ -233,7 +242,7 @@ pub fn dispatch_to_route_for_recipient_with_status(
         VendorRoute::Codex { .. } => {
             let binding = route.codex_binding().expect("matched the Codex variant");
             let formatted = format_push_message(msg);
-            dispatch_codex_wire_message(binding, &formatted)
+            dispatch_codex_wire_message(binding, &formatted, observe_steer_error)
         }
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => deliver_legacy_terminal_prompt(
             route,
@@ -273,6 +282,7 @@ pub fn dispatch_to_route_for_recipient_with_status(
 fn dispatch_codex_wire_message(
     binding: DirectRouteBinding<'_>,
     formatted: &str,
+    observe_steer_error: impl FnOnce(&CodexSteerError),
 ) -> Result<DeliveryStatus, String> {
     let sock = crate::codex_control::resolve_control_socket_for_home(None)
         .map_err(|err| err.to_string())?;
@@ -294,7 +304,10 @@ fn dispatch_codex_wire_message(
                 reason: CodexSteerRefusalReason::NoActiveTurn,
                 ..
             }) => {}
-            Err(err) => return Err(err.to_string()),
+            Err(err) => {
+                observe_steer_error(&err);
+                return Err(err.to_string());
+            }
         }
     }
     deliver_to_codex_route(binding, formatted).map(|()| DeliveryStatus::Delivered)
@@ -7285,13 +7298,32 @@ fn dispatch_to_route_for_recipient_with_push_error(
     route: &VendorRoute,
     recipient_persona: Option<&str>,
     msg: &WireMessage,
+    native_refusal: &mut Option<DispatchNativeRefusal>,
 ) -> Result<DeliveryStatus, PushError> {
     match route {
         VendorRoute::Webhook { socket_path } => {
             push_webhook_message(socket_path, msg).map(|()| DeliveryStatus::Acked)
         }
-        _ => dispatch_to_route_for_recipient_with_status(route, recipient_persona, msg)
-            .map_err(PushError::Failed),
+        _ => dispatch_to_route_observing_steer_error(route, recipient_persona, msg, |err| {
+            if matches!(
+                err,
+                CodexSteerError::Refused {
+                    stage: CodexSteerStage::ThreadRead,
+                    reason: CodexSteerRefusalReason::NotLoaded,
+                    ..
+                }
+            ) && route.codex_binding().is_some_and(|binding| {
+                let raw = binding.raw_thread_id();
+                uuid::Uuid::parse_str(raw).is_ok_and(|id| {
+                    &*id.hyphenated()
+                        .encode_lower(&mut uuid::Uuid::encode_buffer())
+                        == raw
+                })
+            }) {
+                *native_refusal = Some(DispatchNativeRefusal::CodexThreadNotLoaded);
+            }
+        })
+        .map_err(PushError::Failed),
     }
 }
 
@@ -7556,7 +7588,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
         None,
         write_receipt,
         admit_direct,
-        |route, _recipient, msg| {
+        |route, _recipient, msg, _native_refusal| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
                 .map_err(PushError::Failed)
@@ -7588,7 +7620,7 @@ fn dispatch_message_selected<S: MessageStore>(
         None,
         write_receipt,
         None,
-        |route, _recipient, msg| {
+        |route, _recipient, msg, _native_refusal| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
                 .map_err(PushError::Failed)
@@ -7620,6 +7652,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         &VendorRoute,
         Option<&str>,
         &WireMessage,
+        &mut Option<DispatchNativeRefusal>,
     ) -> Result<DeliveryStatus, PushError>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     let store_receipt = |id: &MessageId, recipient: &str, status, increment, at| {
@@ -7693,6 +7726,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         // erase that (duplicate-delivery risk), so track it across the re-route retry.
         let mut may_have_sent_keys = false;
         let slot = report.record_call_started(&entry);
+        let mut native_refusal = None;
         let mut pushed = if let Some(recovery) = &mut recovery {
             match (recovery.deliver)(msg) {
                 Ok(status) => Ok(status),
@@ -7711,8 +7745,24 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 }
             }
         } else {
-            dispatch(&entry.route, Some(rcpt.recipient_name.as_str()), msg)
+            dispatch(
+                &entry.route,
+                Some(rcpt.recipient_name.as_str()),
+                msg,
+                &mut native_refusal,
+            )
         };
+        if report.observe_external_codex_refusal
+            && report.route_dispatch_calls == 1
+            && admit_direct.is_some()
+            && entry.explicit
+            && entry.hosted_id.is_none()
+            && entry.hydration_generation.is_none()
+            && entry.registered_hosted_native_id.is_none()
+            && let Some(observation) = slot.and_then(|slot| report.route_observations.get_mut(slot))
+        {
+            observation.native_refusal = native_refusal;
+        }
         attempted = true;
         if let Err(ref e) = pushed {
             may_have_sent_keys |= matches!(e, PushError::Failed(_))
@@ -7752,7 +7802,12 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                     })
                 {
                     let slot = report.record_call_started(&fresh);
-                    pushed = dispatch(&fresh.route, Some(rcpt.recipient_name.as_str()), msg);
+                    pushed = dispatch(
+                        &fresh.route,
+                        Some(rcpt.recipient_name.as_str()),
+                        msg,
+                        &mut None,
+                    );
                     if let Err(ref e) = pushed {
                         may_have_sent_keys = may_have_sent_keys
                             || (matches!(e, PushError::Failed(_))
@@ -14993,9 +15048,23 @@ exit 1"#,
             assert!(!out.exists(), "Delivered receipt must not be re-pushed");
         }
 
-        // Case 3: Steer refused on busy/non-idle thread (e.g. stale expectedTurnId or notLoaded) ->
-        // does NOT call `codex queue`, receipt stays Pending with attempts == 1, and report records failure stages.
-        for status in ["notLoaded", "active"] {
+        // Case 3: Distinguish an exact unloaded read from mismatch, a name-like
+        // selector, and an ambiguous steer. Receipt and fallback behavior stay the same.
+        const EXACT: &str = "019b5a11-bc52-7000-8000-0000000000ee";
+        const FOREIGN: &str = "019b5a11-bc52-7000-8000-0000000000ff";
+        for (requested, returned, status, observe, refusal) in [
+            (
+                EXACT,
+                EXACT,
+                "notLoaded",
+                true,
+                Some(DispatchNativeRefusal::CodexThreadNotLoaded),
+            ),
+            (EXACT, EXACT, "notLoaded", false, None),
+            (EXACT, FOREIGN, "notLoaded", true, None),
+            ("thread-refused", "thread-refused", "notLoaded", true, None),
+            (EXACT, EXACT, "active", true, None),
+        ] {
             let tmp = TempDir::new().unwrap();
             let (bin, out) = fake_codex_queue_bin(tmp.path());
             let (sock, server) = fake_server::spawn(tmp.path(), move |c| {
@@ -15003,13 +15072,16 @@ exit 1"#,
                 c.expect_json();
                 c.send_text(r#"{"id":1,"result":{}}"#);
                 c.expect_json();
-                c.expect_json();
-                c.send_text(&serde_json::json!({"id":2,"result":{"thread":{
-                    "id":"thread-refused", "sessionId":"s-3", "cliVersion":"0.166.0", "createdAt":1,
-                    "cwd":"/tmp", "ephemeral":false, "modelProvider":"openai", "path":null,
-                    "preview":"", "source":"cli", "status":{"type":status,"activeFlags":[]},
-                    "canAcceptDirectInput":true, "turns":[], "updatedAt":1
-                }}}).to_string());
+                assert_eq!(c.expect_json()["params"]["threadId"], requested);
+                c.send_text(
+                    &serde_json::json!({"id":2,"result":{"thread":{
+                        "id":returned, "sessionId":"s-3", "cliVersion":"0.166.0", "createdAt":1,
+                        "cwd":"/tmp", "ephemeral":false, "modelProvider":"openai", "path":null,
+                        "preview":"", "source":"cli", "status":{"type":status,"activeFlags":[]},
+                        "canAcceptDirectInput":true, "turns":[], "updatedAt":1
+                    }}})
+                    .to_string(),
+                );
                 if status == "active" {
                     c.expect_json();
                     c.send_text(
@@ -15018,10 +15090,8 @@ exit 1"#,
                     }],"nextCursor":null,"backwardsCursor":null}})
                         .to_string(),
                     );
-                    c.expect_json();
-                    c.send_text(
-                        r#"{"id":4,"error":{"code":-32602,"message":"stale expectedTurnId"}}"#,
-                    );
+                    assert_eq!(c.expect_json()["method"], "turn/steer");
+                    return; // No result after a possible submit.
                 }
                 c.drain_until_eof();
             });
@@ -15031,13 +15101,12 @@ exit 1"#,
             let store = MemStore::default();
             let msg = mail_to(&store, "fiona");
             let mut routes = RouteTable::default();
-            routes.upsert_explicit(
-                "fiona",
-                codex_route("thread-refused"),
-                At::from_unix_millis(100),
-            );
+            routes.upsert_explicit("fiona", codex_route(requested), At::from_unix_millis(100));
 
-            let mut report = DispatchReport::default();
+            let mut report = DispatchReport {
+                observe_external_codex_refusal: observe,
+                ..DispatchReport::default()
+            };
             let (updated, attempted) = dispatch_message_for_recipient_with_report(
                 &store,
                 &mut routes,
@@ -15047,9 +15116,28 @@ exit 1"#,
                 "fiona",
                 &mut report,
                 None,
-                None,
+                Some(&|_, _, _| DirectAdmission::Permit),
             );
-            server.join().unwrap();
+            let frames = server.join().unwrap();
+            let methods: Vec<_> = frames
+                .iter()
+                .filter(|f| f.opcode == 1)
+                .map(|f| f.json()["method"].as_str().unwrap().to_owned())
+                .collect();
+            if status == "active" {
+                assert_eq!(
+                    methods,
+                    [
+                        "initialize",
+                        "initialized",
+                        "thread/read",
+                        "thread/turns/list",
+                        "turn/steer"
+                    ]
+                );
+            } else {
+                assert_eq!(methods, ["initialize", "initialized", "thread/read"]);
+            }
             assert_eq!(attempted, Some(true));
             assert_eq!(updated.len(), 1);
             assert!(
@@ -15057,16 +15145,22 @@ exit 1"#,
                 "refused steer on {status} route must never fall back to `codex queue`"
             );
             assert_eq!(report.failure_stages, vec![FailureStage::TransportError]);
+            assert_eq!(report.route_observations[0].native_refusal, refusal);
+            let observation = serde_json::to_value(&report.route_observations[0]).unwrap();
+            if refusal.is_some() {
+                assert_eq!(observation["native_refusal"], "codex_thread_not_loaded");
+            } else {
+                assert!(observation.get("native_refusal").is_none());
+            }
+            assert!(!observation.to_string().contains(requested));
             let rcpts = store.list_wire_receipts(&msg.id).unwrap();
             assert_eq!(rcpts[0].status, DeliveryStatus::Pending);
             assert_eq!(rcpts[0].attempts, 1);
         }
 
-        // Case 4: End-to-end isolated daemon (`spawn_daemon`) with fake app-server control socket:
-        // refused steer on busy route holds with FenceDiagnostic and stays Pending in DaemonStatus;
-        // hook/read (`LocalRequest::Read { ack: true }`) delivers, marks Acked, clears pending_recipients,
-        // and unfences the recipient so the next message is steered when the turn becomes idle/active.
-        {
+        // Case 4: An isolated daemon reports the original refusal while leaving the
+        // receipt pending. Its ordinary hook/read ACK clears the pending receipt.
+        for native_status in ["active", "notLoaded"] {
             use crate::daemon::{
                 DEFAULT_LOCAL_RPC_TIMEOUT, DaemonConfig, LocalClient, LocalRequest, LocalResponse,
                 spawn_daemon,
@@ -15075,28 +15169,32 @@ exit 1"#,
 
             let tmp = TempDir::new().unwrap();
             let (bin, out) = fake_codex_queue_bin(tmp.path());
-            let (sock, server) = fake_server::spawn(tmp.path(), |c| {
-                // 1st connection: busy thread, turn/steer rejected with -32602 -> held
+            let (sock, server) = fake_server::spawn(tmp.path(), move |c| {
                 c.handshake();
                 c.expect_json();
                 c.send_text(r#"{"id":1,"result":{}}"#);
                 c.expect_json();
                 c.expect_json();
-                c.send_text(&serde_json::json!({"id":2,"result":{"thread":{
-                    "id":"thread-daemon", "sessionId":"s-d", "cliVersion":"0.166.0", "createdAt":1,
-                    "cwd":"/tmp", "ephemeral":false, "modelProvider":"openai", "path":null,
-                    "preview":"", "source":"cli", "status":{"type":"active","activeFlags":[]},
-                    "canAcceptDirectInput":true, "turns":[], "updatedAt":1
-                }}}).to_string());
-                c.expect_json();
                 c.send_text(
-                    &serde_json::json!({"id":3,"result":{"data":[{
-                    "id":"turn-1", "status":"inProgress", "items":[], "itemsView":"notLoaded"
-                }],"nextCursor":null,"backwardsCursor":null}})
+                    &serde_json::json!({"id":2,"result":{"thread":{
+                        "id":EXACT, "sessionId":"s-d", "cliVersion":"0.166.0", "createdAt":1,
+                        "cwd":"/tmp", "ephemeral":false, "modelProvider":"openai", "path":null,
+                    "preview":"", "source":"cli", "status":{"type":native_status,"activeFlags":[]},
+                        "canAcceptDirectInput":true, "turns":[], "updatedAt":1
+                    }}})
                     .to_string(),
                 );
-                c.expect_json();
-                c.send_text(r#"{"id":4,"error":{"code":-32602,"message":"turn busy"}}"#);
+                if native_status == "active" {
+                    c.expect_json();
+                    c.send_text(
+                        &serde_json::json!({"id":3,"result":{"data":[{
+                        "id":"turn-1", "status":"inProgress", "items":[], "itemsView":"notLoaded"
+                    }],"nextCursor":null,"backwardsCursor":null}})
+                        .to_string(),
+                    );
+                    c.expect_json();
+                    c.send_text(r#"{"id":4,"error":{"code":-32602,"message":"turn busy"}}"#);
+                }
                 c.drain_until_eof();
             });
             let _bin_env = EnvGuard::set("FL_WIRE_CODEX_BIN", &bin);
@@ -15126,7 +15224,7 @@ exit 1"#,
             client
                 .request(&LocalRequest::RegisterRoute {
                     persona: "fiona".into(),
-                    route: codex_route("thread-daemon"),
+                    route: codex_route(EXACT),
                     explicit: true,
                     replace: false,
                     hosted_id: None,
@@ -15194,6 +15292,11 @@ exit 1"#,
             assert_eq!(diag.first_reason, FenceReason::TransportError);
             assert_eq!(diag.decisive_reason, FenceReason::UnresolvedReceiptStatus);
             assert_eq!(diag.route_observations[0].adapter, RouteAdapter::Codex);
+            assert_eq!(
+                diag.route_observations[0].native_refusal,
+                (native_status == "notLoaded")
+                    .then_some(DispatchNativeRefusal::CodexThreadNotLoaded),
+            );
             assert_eq!(status.pending_recipients.len(), 1);
             assert_eq!(status.pending_recipients[0].recipient, "fiona");
             assert_eq!(status.pending_recipients[0].pending_count, 1);
