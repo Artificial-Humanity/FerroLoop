@@ -2615,12 +2615,20 @@ fn record_unconfirmed_wire_delivery_with_raw(
     let mut ledger = UNCONFIRMED_WIRE_DELIVERIES
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    insert_unconfirmed_wire_delivery(&mut ledger, route_keys, entry);
+}
+
+fn insert_unconfirmed_wire_delivery(
+    ledger: &mut RouteDeliveryLedger,
+    route_keys: &[String],
+    entry: UnconfirmedWireDelivery,
+) {
     for key in route_keys {
         if key.is_empty() {
             continue;
         }
         if let Some((_, entries)) = ledger.iter_mut().find(|(k, _)| k == key) {
-            if let Some(existing) = entries.iter_mut().find(|e| e.wire_id == wire_id) {
+            if let Some(existing) = entries.iter_mut().find(|e| e.wire_id == entry.wire_id) {
                 *existing = entry.clone();
             } else {
                 while entries.len() >= MAX_UNCONFIRMED_PER_ROUTE {
@@ -20516,42 +20524,50 @@ exit 1"#,
         let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        // 1. FIFO eviction invariants on `UNCONFIRMED_WIRE_DELIVERIES`:
+        // 1. FIFO eviction invariants in a local delivery ledger:
         //    (i) Route cap (`256`): inserting `"zzz-oldest-route"` FIRST and then 256 `"aaa-route-..."`
         //        entries MUST evict `"zzz-oldest-route"` (FIFO!), NEVER `"aaa-route-000"` alphabetically!
         //    (ii) Per-route cap (`8`): recording 10 distinct URNs on one route keeps the newest 8
         //        in exact FIFO order (`02..=09`), and re-recording an existing `wire_id` updates in place
         //        without duplicating or evicting.
-        UNCONFIRMED_WIRE_DELIVERIES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        record_unconfirmed_wire_delivery(
+        let mut ledger = RouteDeliveryLedger::new();
+        let record =
+            |ledger: &mut RouteDeliveryLedger, routes: &[String], id: &str, message: &str| {
+                insert_unconfirmed_wire_delivery(
+                    ledger,
+                    routes,
+                    build_delivery_descriptor(id, message, None),
+                );
+            };
+        record(
+            &mut ledger,
             &["zzz-oldest-route".to_string()],
             "urn:uuid:00000000-0000-7000-8000-000000000001",
             "[fl-wire mail/normal] from a (id: urn:uuid:00000000-0000-7000-8000-000000000001, thread: t): s\n\noldest",
         );
         for i in 0..MAX_UNCONFIRMED_WIRE_DELIVERIES {
             let wid = format!("urn:uuid:00000000-0000-7000-8000-100000000{i:03}");
-            record_unconfirmed_wire_delivery(
+            record(
+                &mut ledger,
                 &[format!("aaa-route-{i:03}")],
                 &wid,
                 &format!("[fl-wire mail/normal] from a (id: {wid}, thread: t): s\n\nbody {i}"),
             );
         }
         assert!(
-            !route_has_unconfirmed_wire_deliveries(&["zzz-oldest-route".to_string()]),
+            !ledger.iter().any(|(key, _)| key == "zzz-oldest-route"),
             "FIFO must evict oldest route zzz-oldest-route, never alphabetically first aaa-route-000"
         );
         assert!(
-            route_has_unconfirmed_wire_deliveries(&["aaa-route-000".to_string()]),
+            ledger.iter().any(|(key, _)| key == "aaa-route-000"),
             "aaa-route-000 must remain in ledger (inserted after zzz-oldest-route)"
         );
 
         let per_route_key = vec!["fifo-per-route".to_string()];
         for idx in 0..10usize {
             let wid = format!("urn:uuid:00000000-0000-7000-8000-2000000000{idx:02}");
-            record_unconfirmed_wire_delivery(
+            record(
+                &mut ledger,
                 &per_route_key,
                 &wid,
                 &format!(
@@ -20560,15 +20576,13 @@ exit 1"#,
             );
         }
         // Re-record `05` in place: must not grow beyond 8 or evict `02`.
-        record_unconfirmed_wire_delivery(
+        record(
+            &mut ledger,
             &per_route_key,
             "urn:uuid:00000000-0000-7000-8000-200000000005",
             "[fl-wire mail/normal] from a (id: urn:uuid:00000000-0000-7000-8000-200000000005, thread: t): s\n\nentry-05-updated",
         );
         {
-            let ledger = UNCONFIRMED_WIRE_DELIVERIES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
             let (_, entries) = ledger
                 .iter()
                 .find(|(k, _)| k == "fifo-per-route")
