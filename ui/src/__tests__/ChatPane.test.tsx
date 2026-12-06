@@ -51,6 +51,46 @@ describe("ChatPane", () => {
     },
   ];
 
+  it("shows elapsed queue age and the delivery state alongside each original prompt", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-06T05:15:00Z"));
+    try {
+      const prompt = {
+        session_id: "queue-visibility", by: "owner", created_at: "2026-12-06T05:14:05Z",
+      };
+      const queue: QueuedOperatorPrompt[] = [
+        { ...prompt, id: "pending", prompt: "First: keep this text" },
+        { ...prompt, id: "later", prompt: "Second: wait here", created_at: "unknown" },
+        { ...prompt, id: "held", prompt: "Third: retained for retry", hold_reason: "composer_occupied" },
+        { ...prompt, id: "refused", prompt: "Fourth: rejected", delivery_state: "refused", delivery_error: "Route changed" },
+        { ...prompt, id: "unconfirmed", prompt: "Fifth: outcome unclear", delivery_state: "unconfirmed", created_at: "2026-12-06T03:00:00Z" },
+        { ...prompt, id: "sending", prompt: "Sixth: dispatching", delivery_state: "sending" },
+      ];
+      render(<ChatPane agentName="ferris" sessionId={prompt.session_id} turns={[]} queue={queue} />);
+      const row = (id: string) => within(screen.getByTestId(`queued-prompt-item-${id}`));
+
+      for (const item of queue) {
+        expect(row(item.id).getByText(item.prompt)).toHaveAttribute("title", item.prompt);
+      }
+      expect(row("pending").getByText("Queued for less than 1m")).toHaveAttribute("datetime", prompt.created_at);
+      expect(row("pending").getByRole("status")).toHaveTextContent("Waiting for the Hub to confirm the session is idle.");
+      expect(row("later").getByText("Queue age unavailable")).toBeVisible();
+      expect(row("later").getByRole("status")).toHaveTextContent("Waiting for earlier queued messages.");
+      expect(row("held").getByRole("status")).toHaveTextContent(/Held: the session composer is occupied/);
+      expect(row("refused").getByText(/Delivery refused/)).toBeVisible();
+      expect(row("refused").getByText("Route changed")).toBeVisible();
+      expect(row("unconfirmed").getByText("Queued for 2h 15m")).toBeVisible();
+      expect(row("unconfirmed").getByRole("status")).toHaveTextContent(/Delivery unconfirmed/);
+      expect(row("unconfirmed").getByRole("button", { name: "Send Now" })).toBeDisabled();
+      expect(row("sending").getByRole("status")).toHaveTextContent("Sending…");
+
+      act(() => vi.advanceTimersByTime(10_000));
+      expect(row("pending").getByText("Queued for 1m")).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     ["fetch", false, false], ["body", false, false],
     ["fetch", false, true], ["body", false, true],

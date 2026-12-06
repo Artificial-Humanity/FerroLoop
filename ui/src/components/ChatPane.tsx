@@ -1034,6 +1034,48 @@ export function composerHoldText(item: QueuedOperatorPrompt): string {
     ? `Held: ${reason}, so nothing was sent. Automatic retries have stopped. You can use Send Now or remove this item.`
     : `Held: ${reason}, so nothing was sent. It will retry automatically when the session is ready.`;
 }
+
+function queuedPromptStatus(item: QueuedOperatorPrompt, hasEarlierPrompt: boolean, hasUnconfirmedReceipt: boolean): string {
+  switch (item.delivery_state) {
+    case "sending":
+      return "Sending…";
+    case "refused":
+      return item.refusal_reason === "session_replaced"
+        ? "Delivery refused."
+        : "Delivery refused. Remove this item before submitting a new prompt.";
+    case "unconfirmed":
+      return hasUnconfirmedReceipt
+        ? "Unconfirmed."
+        : "Delivery unconfirmed. Check the session before removing this item.";
+    default:
+      if (isComposerHeldPrompt(item)) return composerHoldText(item);
+      if (item.hold_reason) return "Held by the Hub.";
+      if (item.delivery_error) return "Queued with a delivery issue.";
+      return hasEarlierPrompt
+        ? "Waiting for earlier queued messages."
+        : "Waiting for the Hub to confirm the session is idle.";
+  }
+}
+
+function QueuedPromptAge({ createdAt }: { createdAt: string }) {
+  const queuedAt = Date.parse(createdAt);
+  const [now, setNow] = React.useState(Date.now);
+  React.useEffect(() => {
+    if (!Number.isFinite(queuedAt)) return;
+    setNow(Date.now());
+    const interval = window.setInterval(() => setNow(Date.now()), 10_000);
+    return () => window.clearInterval(interval);
+  }, [queuedAt]);
+
+  if (!Number.isFinite(queuedAt) || now < queuedAt) return <span>Queue age unavailable</span>;
+
+  const elapsedMinutes = Math.floor((now - queuedAt) / 60_000);
+  const hours = Math.floor(elapsedMinutes / 60);
+  const minutes = elapsedMinutes % 60;
+  const age = hours > 0 ? `${hours}h ${minutes}m` : minutes > 0 ? `${minutes}m` : "less than 1m";
+  return <time dateTime={createdAt} title={formatTimestamp(createdAt)}>Queued for {age}</time>;
+}
+
 // A lost Send Now reply must also hold its queue item against another click.
 const unconfirmedQueuedPrompts = new Map<string, Set<string>>();
 const deliveryReceiptListeners = new Set<() => void>();
@@ -4333,10 +4375,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 color: "#FBBF24",
               }}
             >
-              <span>Queued Messages ({effectiveQueue.length})</span>
-              <span style={{ fontWeight: 400, color: "var(--text-muted)" }}>
-                Waiting for session to finish current turn
-              </span>
+              Queued Messages ({effectiveQueue.length})
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
               {effectiveQueue.map((item, idx) => {
@@ -4436,11 +4475,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                             by {item.by}
                           </span>
                         )}
-                        {item.delivery_state === "refused" && item.refusal_reason !== "session_replaced" && <span role="status">Send now refused. Remove this item before submitting a new prompt.</span>}
-                        {!isHeld && item.delivery_state === "unconfirmed" && deliveryReceipt?.stage !== "unconfirmed" && (
-                          <span role="status">Delivery unconfirmed. Check the session before removing this item.</span>
-                        )}
-                        {!isHeld && item.delivery_error && <span role="status">{item.delivery_error}</span>}
                         {item.attachments && item.attachments.length > 0 && (
                           <span className="fd-badge" style={{ fontSize: "10px" }}>
                             {item.attachments.length} file{item.attachments.length === 1 ? "" : "s"}
@@ -4485,11 +4519,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       </>
                     )}
                   </div>
-                  {isHeld && (
-                    <div role="status" data-testid={`queued-hold-reason-${item.id}`} style={{ color: "#FBBF24", fontSize: "11px", paddingLeft: "34px" }}>
-                      {composerHoldText(item)}
-                    </div>
-                  )}
+                  <div style={{ display: "flex", flexWrap: "wrap", columnGap: "8px", color: "var(--text-muted)", fontSize: "11px", paddingLeft: "34px" }}>
+                    <QueuedPromptAge createdAt={item.created_at} />
+                    <span
+                      role="status"
+                      data-testid={isHeld ? `queued-hold-reason-${item.id}` : undefined}
+                      style={isHeld ? { color: "#FBBF24" } : undefined}
+                    >
+                      {queuedPromptStatus(item, idx > 0, deliveryReceipt?.stage === "unconfirmed")}
+                    </span>
+                    {!isHeld && item.delivery_error && <span role="status">{item.delivery_error}</span>}
+                  </div>
                   {effectiveQueue.some((q) => q.retries_exhausted) && idx === 0 && (
                     <div role="status" data-testid="queued-retries-exhausted" style={{ color: "#FBBF24", fontSize: "11px", paddingLeft: "34px" }}>
                       Automatic retries stopped for the first queued item; the rest of the queue is blocked behind it.

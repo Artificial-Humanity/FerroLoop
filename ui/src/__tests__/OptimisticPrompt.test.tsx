@@ -81,7 +81,7 @@ describe("optimistic prompt submission", () => {
     render(<ChatPane agentName="alpha" sessionId="held-session" apiClient={apiClient} />);
     fireEvent.click(await screen.findByTestId("queued-send-now-held-q"));
     fireEvent.change(input(), { target: { value: "keep my draft" } });
-    expect(await screen.findByText(/Send now refused/)).toBeInTheDocument();
+    expect(await screen.findByText(/Delivery refused/)).toBeInTheDocument();
     expect(screen.getByText("Idle")).toBeInTheDocument();
     expect(screen.getByTestId("queued-send-now-held-q")).toBeDisabled();
     expect(screen.getByTestId("queued-edit-held-q")).toBeDisabled();

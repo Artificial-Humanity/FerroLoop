@@ -1764,7 +1764,7 @@ describe("Agent switch transcript isolation", () => {
     const wsClient = { setToken: vi.fn(), connect: vi.fn(), disconnect: vi.fn(), onStatusChange: () => () => {}, subscribe: () => () => {} } as unknown as HubWsClient;
     const view = render(<App apiClient={apiClient} wsClient={wsClient} />);
     fireEvent.click(await screen.findByTestId("queued-send-now-refused-app-q"));
-    expect(await screen.findByText(/Send now refused/)).toBeInTheDocument();
+    expect(await screen.findByText(/Delivery refused/)).toBeInTheDocument();
     expect(screen.getByTestId("queued-send-now-refused-app-q")).toBeDisabled();
     expect(screen.getByTestId("queued-edit-refused-app-q")).toBeDisabled();
     expect(screen.getByTestId("queued-cancel-refused-app-q")).toBeEnabled();
