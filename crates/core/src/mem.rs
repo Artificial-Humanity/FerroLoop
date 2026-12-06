@@ -119,6 +119,7 @@ struct Inner {
     wire_awaiting_daemon: BTreeMap<MessageId, At>,
     wire_awaiting_hosted: BTreeMap<MessageId, HostedDeliveryAdmission>,
     wire_claimed_hosted: BTreeSet<MessageId>,
+    wire_peer_inbox_only: BTreeSet<MessageId>,
 
     delivery: ManagedMemory,
 
@@ -2231,6 +2232,7 @@ impl MessageStore for MemStore {
         let mut s = self.inner.borrow_mut();
         if !s.wire_awaiting_hosted.contains_key(message_id)
             && !s.wire_claimed_hosted.contains(message_id)
+            && !s.wire_peer_inbox_only.contains(message_id)
         {
             s.wire_awaiting_daemon
                 .entry(message_id.clone())
@@ -2303,6 +2305,19 @@ impl MessageStore for MemStore {
             .collect())
     }
 
+    fn wire_peer_inbox_only_messages(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        let s = self.inner.borrow();
+        Ok(messages
+            .iter()
+            .copied()
+            .filter(|id| s.wire_peer_inbox_only.contains(*id))
+            .cloned()
+            .collect())
+    }
+
     fn claim_wire_delivery_with_guard(
         &self,
         receipt: &DeliveryReceipt,
@@ -2313,6 +2328,7 @@ impl MessageStore for MemStore {
         let mut s = self.inner.borrow_mut();
         let key = (receipt.recipient_id.clone(), receipt.message_id.clone());
         if !receipt.is_unattempted()
+            || s.wire_peer_inbox_only.contains(&receipt.message_id)
             || !s.wire_inbox.get(&key).is_some_and(|current| {
                 current.recipient_id == receipt.recipient_id
                     && current.recipient_name == receipt.recipient_name
@@ -2664,6 +2680,9 @@ impl MessageStore for MemStore {
                     );
                 }
             }
+            for id in crate::ferrowire::unproved_peer_direct_imports(messages, &report) {
+                s.wire_peer_inbox_only.insert(id.clone());
+            }
         }
         Ok(report)
     }
@@ -2699,6 +2718,7 @@ impl MessageStore for MemStore {
                 s.wire_awaiting_daemon.remove(&mid);
                 s.wire_awaiting_hosted.remove(&mid);
                 s.wire_claimed_hosted.remove(&mid);
+                s.wire_peer_inbox_only.remove(&mid);
             }
         }
         Ok(count)

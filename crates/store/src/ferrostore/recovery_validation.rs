@@ -698,6 +698,7 @@ fn known_collection(c: &str) -> bool {
             | doc::WIRE_AWAITING_DAEMON
             | doc::WIRE_AWAITING_HOSTED
             | doc::WIRE_CLAIMED_HOSTED
+            | doc::WIRE_PEER_INBOX_ONLY
             | doc::IDS
             | doc::ALIASES
             | doc::HANDLES
@@ -1049,7 +1050,7 @@ fn validate_domain(
             let _ = parse!(fl_core::At);
             reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
         }
-        doc::WIRE_CLAIMED_HOSTED => {
+        doc::WIRE_CLAIMED_HOSTED | doc::WIRE_PEER_INBOX_ONLY => {
             if !value.is_null() {
                 return Err(l.verification());
             }
@@ -1068,7 +1069,10 @@ fn validate_domain(
                     .ok_or_else(|| l.verification())?,
                 l,
             )?;
-            if receipt.recipient_id != row.recipient_id || receipt.message_id.as_str() != id {
+            if receipt.recipient_id != row.recipient_id
+                || receipt.message_id.as_str() != id
+                || (receipt.is_unattempted() && !row.matches(&receipt))
+            {
                 return Err(l.verification());
             }
         }
@@ -1644,7 +1648,7 @@ mod tests {
         };
         let recipient = register("Recipient");
         let other = register("Other");
-        let (message, _) = store
+        let (message, receipts) = store
             .send_wire_recover_hosted(
                 SendWireArgs {
                     id: None,
@@ -1665,6 +1669,24 @@ mod tests {
                 At::from_unix_millis(2),
             )
             .unwrap();
+        let receipt = &receipts[0];
+        let recipient_key = doc::pair(recipient.id.as_str(), message.id.as_str());
+        let renamed = DeliveryReceipt {
+            recipient_name: "renamed".into(),
+            ..receipt.clone()
+        };
+        assert!(renamed.is_unattempted());
+        store
+            .put_doc(doc::WIRE_INBOX, &recipient_key, &json!(renamed))
+            .unwrap();
+        assert!(matches!(
+            capture(&store).expectations(&profile(), &limits()),
+            Err(RecoveryError::Verification { .. })
+        ));
+
+        store
+            .put_doc(doc::WIRE_INBOX, &recipient_key, &json!(receipt))
+            .unwrap();
         let advanced = store
             .update_wire_receipt(
                 &message.id,
@@ -1679,6 +1701,16 @@ mod tests {
         assert_eq!(advanced.attempts, 1);
         assert_eq!(store.list_wire_delivery_admissions().unwrap().len(), 1);
 
+        // An advanced receipt can still be present when admission cleanup has not run.
+        let renamed_advanced = DeliveryReceipt {
+            recipient_name: renamed.recipient_name,
+            ..advanced.clone()
+        };
+        store
+            .put_doc(doc::WIRE_INBOX, &recipient_key, &json!(renamed_advanced))
+            .unwrap();
+        capture(&store).expectations(&profile(), &limits()).unwrap();
+
         let other_key = doc::pair(other.id.as_str(), message.id.as_str());
         let other_receipt = json!(DeliveryReceipt {
             recipient_id: other.id.iri().clone(),
@@ -1688,7 +1720,6 @@ mod tests {
         store
             .put_doc(doc::WIRE_INBOX, &other_key, &other_receipt)
             .unwrap();
-        let recipient_key = doc::pair(recipient.id.as_str(), message.id.as_str());
         store
             .put_doc(doc::IDS, &other_key, &json!("message"))
             .unwrap();

@@ -847,7 +847,7 @@ fn redb_table(tx: &redb::ReadTransaction, name: &str) -> Result<Option<Rows>, St
             pair(k.0, k.1),
             Value::Bool(v)
         ))),
-        doc::WIRE_CLAIMED_HOSTED => {
+        doc::WIRE_CLAIMED_HOSTED | doc::WIRE_PEER_INBOX_ONLY => {
             redb_rows!(tx, name, &str, (), |k, _v| Ok((k.to_string(), Value::Null)))
         }
         doc::WIRE_THREADS | doc::WIRE_REPLIES => {
@@ -878,7 +878,7 @@ fn redb_table(tx: &redb::ReadTransaction, name: &str) -> Result<Option<Rows>, St
 }
 
 /// Every redb table `migrate.rs` copies, in its order.
-const COPIED: [&str; 48] = [
+const COPIED: [&str; 49] = [
     doc::META,
     doc::IDS,
     doc::ALIASES,
@@ -924,6 +924,7 @@ const COPIED: [&str; 48] = [
     doc::WIRE_AWAITING_DAEMON,
     doc::WIRE_AWAITING_HOSTED,
     doc::WIRE_CLAIMED_HOSTED,
+    doc::WIRE_PEER_INBOX_ONLY,
     doc::WORKFLOW_DEFS,
     doc::WORKFLOW_SLUGS,
     doc::WORKFLOW_RUNS,

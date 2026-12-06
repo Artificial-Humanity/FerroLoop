@@ -487,6 +487,20 @@ impl WireDeliveryClaimGuard {
     }
 }
 
+/// A peer's receipt history alone does not authorize automatic delivery. Mark
+/// first-seen direct envelopes unless this transaction admitted a current proof.
+pub fn unproved_peer_direct_imports<'a>(
+    messages: &'a [WireMessage],
+    report: &'a WireImportReport,
+) -> impl Iterator<Item = &'a MessageId> {
+    messages.iter().filter_map(|message| {
+        (message.to.is_direct()
+            && report.new_legacy.contains(&message.id)
+            && !report.hosted_delivery.contains(&message.id))
+        .then_some(&message.id)
+    })
+}
+
 /// Receipt key eligible for a newly imported direct message. A name-addressed
 /// peer may have accepted mail before it knew this persona's registry ID. Its
 /// deterministic fallback identifies the same persona and remains the inbox key.

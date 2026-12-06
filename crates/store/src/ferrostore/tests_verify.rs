@@ -269,10 +269,28 @@ fn populate(redb: &RedbStore) -> Populated {
         .send_wire_awaiting_daemon(SendWireArgs {
             subject: "claimed reply".into(),
             at: At::from_unix_millis(12),
-            ..reply
+            ..reply.clone()
         })
         .unwrap();
     assert!(redb.claim_wire_delivery(&claimed[0]).unwrap());
+    let source = fl_core::mem::MemStore::default();
+    let (peer_mail, _) = source
+        .send_wire(SendWireArgs {
+            subject: "peer history".into(),
+            kind: MessageKind::Mail,
+            reply_to: None,
+            thread_id: None,
+            at: At::from_unix_millis(13),
+            ..reply
+        })
+        .unwrap();
+    redb.import_wire_batch_with_delivery(
+        &[peer_mail],
+        &[],
+        Some(At::from_unix_millis(13)),
+        &Default::default(),
+    )
+    .unwrap();
 
     // A state conflict: a local edit and a remote revision off one base.
     let base = redb
@@ -464,6 +482,7 @@ fn parity_is_clean_on_a_migrated_populated_store() {
         "wire_awaiting_daemon",
         "wire_awaiting_hosted",
         "wire_claimed_hosted",
+        "wire_peer_inbox_only",
         "workflow_defs",
         "workflow_slugs",
         "workflow_runs",

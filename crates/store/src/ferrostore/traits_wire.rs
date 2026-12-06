@@ -4,7 +4,7 @@ use super::FerroStore;
 use super::doc::{
     self, AGENT_BY_NAME, AGENTS, AREAS, IDS, NEXT_WIRE_MSG_SEQ, NEXT_WIRE_RCPT_SEQ,
     WIRE_AWAITING_DAEMON, WIRE_AWAITING_HOSTED, WIRE_CLAIMED_HOSTED, WIRE_INBOX, WIRE_MESSAGES,
-    WIRE_MSG_LOG, WIRE_MSG_SEQ, WIRE_RCPT_LOG, WIRE_REPLIES, WIRE_THREADS,
+    WIRE_MSG_LOG, WIRE_MSG_SEQ, WIRE_PEER_INBOX_ONLY, WIRE_RCPT_LOG, WIRE_REPLIES, WIRE_THREADS,
 };
 use super::traits_state::{state_by_key, state_key};
 use crate::{FORMAT_WITH_WIRE, decode, mint};
@@ -403,6 +403,7 @@ impl MessageStore for FerroStore {
         self.with_write(|txn| {
             if txn.get(WIRE_AWAITING_HOSTED, &id).is_none()
                 && txn.get(WIRE_CLAIMED_HOSTED, &id).is_none()
+                && txn.get(WIRE_PEER_INBOX_ONLY, &id).is_none()
                 && doc::get_json::<At>(txn, WIRE_AWAITING_DAEMON, &id)?.is_none()
             {
                 doc::put_json(txn, WIRE_AWAITING_DAEMON, &id, &queued_at)?;
@@ -490,6 +491,20 @@ impl MessageStore for FerroStore {
         })
     }
 
+    fn wire_peer_inbox_only_messages(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        self.with_read(|txn| {
+            Ok(messages
+                .iter()
+                .copied()
+                .filter(|id| txn.get(WIRE_PEER_INBOX_ONLY, id.as_str()).is_some())
+                .cloned()
+                .collect())
+        })
+    }
+
     fn claim_wire_delivery_with_guard(
         &self,
         receipt: &DeliveryReceipt,
@@ -521,6 +536,7 @@ impl MessageStore for FerroStore {
                 return Ok(WireDeliveryClaim::Lost);
             }
             if hosted.as_ref().is_some_and(|proof| !proof.matches(receipt))
+                || txn.get(WIRE_PEER_INBOX_ONLY, id).is_some()
                 || txn.get(WIRE_CLAIMED_HOSTED, id).is_some() != legacy_claim.unwrap_or(false)
             {
                 return Ok(WireDeliveryClaim::Lost);
@@ -907,6 +923,9 @@ impl MessageStore for FerroStore {
                         doc::put_json(txn, WIRE_AWAITING_HOSTED, id.as_str(), &proof)?;
                     }
                 }
+                for id in fl_core::ferrowire::unproved_peer_direct_imports(&messages, &report) {
+                    doc::put_unit(txn, WIRE_PEER_INBOX_ONLY, id.as_str());
+                }
             }
             Ok(report)
         })
@@ -940,6 +959,7 @@ impl MessageStore for FerroStore {
                 txn.delete(IDS, msg.id.as_str());
                 remove_wire_delivery_markers(txn, msg.id.as_str());
                 txn.delete(WIRE_CLAIMED_HOSTED, msg.id.as_str());
+                txn.delete(WIRE_PEER_INBOX_ONLY, msg.id.as_str());
                 txn.delete(
                     WIRE_THREADS,
                     doc::pair(msg.thread_id.as_str(), msg.id.as_str()),

@@ -28,9 +28,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fl_core::agent::{AgentRecord, AgentRole, AgentStatus, RegistryEvent};
 use fl_core::at::At;
 use fl_core::ferrowire::{
-    DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireAddress, WireDeliveryClaim,
+    DeliveryReceipt, DeliveryStatus, SendWireArgs, TreeWireImport, WireDeliveryClaim,
     WireDeliveryClaimGuard, WireDeliveryRuntime, WireFilter, WireImportRejectReason,
-    WireImportReport, WireInboxItem, WireMessage, resolve_recipients, wire_import_hosted_recipient,
+    WireImportReport, WireInboxItem, WireMessage,
 };
 use fl_core::ids::MessageId;
 use fl_core::state::{StateConcern, StatePayload, StateScope};
@@ -1532,6 +1532,7 @@ struct ComposerOccupiedReprobeEntry {
     /// Recognised composer payload (`"/clear"`/`"/new"`) at hold time, if any.
     recognised_payload: Option<&'static str>,
     legacy_continuation: Option<Arc<LegacyPeerDelivery>>,
+    waiting_for_ack: bool,
 }
 
 fn recognised_payload_suffix(payload: Option<&'static str>) -> String {
@@ -3623,12 +3624,17 @@ where
         &self,
         unread: &[WireInboxItem],
     ) -> Result<BTreeSet<MessageId>, StoreError> {
-        let ids: Vec<_> = unread
-            .iter()
-            .filter(|item| item.message.to.is_direct() && item.receipt.is_unattempted())
+        let direct = unread.iter().filter(|item| {
+            item.message.to.is_direct() && item.receipt.status == DeliveryStatus::Pending
+        });
+        let pending: Vec<_> = direct.clone().map(|item| &item.message.id).collect();
+        let unattempted: Vec<_> = direct
+            .filter(|item| item.receipt.is_unattempted())
             .map(|item| &item.message.id)
             .collect();
-        self.store.wire_guarded_delivery_messages(&ids)
+        let mut guarded = self.store.wire_guarded_delivery_messages(&unattempted)?;
+        guarded.extend(self.store.wire_peer_inbox_only_messages(&pending)?);
+        Ok(guarded)
     }
 
     fn fence_reschedule_authorization(
@@ -3945,10 +3951,23 @@ where
         recognised_payload: Option<&'static str>,
     ) {
         if !self.recipient_has_zero_attempt_pending_only(recipient) {
-            lock(&self.composer_occupied_reprobes).remove(recipient);
+            self.pause_composer_reprobe(recipient);
             return;
         }
         self.record_composer_occupied_reprobe(recipient, observed_at, recognised_payload, None);
+    }
+
+    fn pause_composer_reprobe(&self, recipient: &str) {
+        let mut reprobes = lock(&self.composer_occupied_reprobes);
+        if let Some(entry) = reprobes.get_mut(recipient)
+            && entry.legacy_continuation.is_some()
+        {
+            // An uncertain receipt blocks probes and dispatch. Keep only the worker's
+            // exact zero-key continuation until ACK can release it.
+            entry.waiting_for_ack = true;
+        } else {
+            reprobes.remove(recipient);
+        }
     }
 
     fn record_composer_occupied_reprobe(
@@ -3986,6 +4005,7 @@ where
                     probes_run: 0,
                     recognised_payload,
                     legacy_continuation: None,
+                    waiting_for_ack: false,
                 }
             })
             .legacy_continuation = legacy_continuation;
@@ -3997,6 +4017,7 @@ where
         let mut reprobes = lock(&self.composer_occupied_reprobes);
         if let Some(entry) = reprobes.get_mut(&name) {
             entry.probes_run = 0;
+            entry.waiting_for_ack = false;
             // Keep `recognised_payload`: a reset re-arms probing but must not erase
             // what the composer was seen holding; the next real hold overwrites it.
             entry.backoff = COMPOSER_OCCUPIED_REPROBE_INITIAL_BACKOFF;
@@ -4016,7 +4037,8 @@ where
         let due: Vec<String> = lock(&self.composer_occupied_reprobes)
             .iter()
             .filter(|(_, entry)| {
-                entry.probes_run < COMPOSER_OCCUPIED_MAX_REPROBES
+                !entry.waiting_for_ack
+                    && entry.probes_run < COMPOSER_OCCUPIED_MAX_REPROBES
                     && now_ms >= entry.next_probe_at.unix_millis()
             })
             .map(|(recipient, _)| recipient.clone())
@@ -4027,7 +4049,7 @@ where
                 continue;
             }
             if !self.recipient_has_zero_attempt_pending_only(&recipient) {
-                lock(&self.composer_occupied_reprobes).remove(&recipient);
+                self.pause_composer_reprobe(&recipient);
                 continue;
             }
             let route = lock(&self.routes).get(&recipient).map(|e| e.route.clone());
@@ -5362,48 +5384,6 @@ where
             .import_wire_batch_with_delivery(messages, &combined, Some(now.clone()), &proved)
     }
 
-    fn legacy_peer_external_delivery(
-        &self,
-        message: &WireMessage,
-        committed: &[DeliveryReceipt],
-        offered: &[DeliveryReceipt],
-    ) -> Option<LegacyPeerDelivery> {
-        let [receipt] = committed else {
-            return None;
-        };
-        let mut offered = offered.iter().filter(|row| row.message_id == message.id);
-        if offered.next() != Some(receipt) || offered.next().is_some() || !receipt.is_unattempted()
-        {
-            return None;
-        }
-        let agents = self.store.list_agents(None, true).ok()?;
-        let resolved = resolve_recipients(
-            &message.to,
-            message.sender_id.as_ref(),
-            &message.sender_name,
-            &agents,
-            &[],
-        );
-        let [(recipient, name)] = resolved.as_slice() else {
-            return None;
-        };
-        // A legacy receipt cannot supply a persona for an unknown registry ID.
-        if matches!(&message.to, WireAddress::AgentId(id) if id.as_str() == name) {
-            return None;
-        }
-        wire_import_hosted_recipient(message, recipient, name, committed, &agents)?;
-        let (None, Some(runtime)) =
-            (self.hosted_codex_delivery_lookup)(self.store.as_ref(), name).ok()?
-        else {
-            return None;
-        };
-        Some(LegacyPeerDelivery {
-            receipt: receipt.clone(),
-            runtime,
-            claimed: false,
-        })
-    }
-
     fn schedule_imported_delivery(
         self: &Arc<Self>,
         message: &WireMessage,
@@ -5411,26 +5391,9 @@ where
         now: &At,
         first_holds: &mut Vec<FenceDiagnostic>,
         admitted: bool,
-        legacy_receipts: Option<&[DeliveryReceipt]>,
     ) {
         if message.to.is_direct() {
             if !admitted {
-                // Only a new old-format envelope paired with its own canonical receipt
-                // can request external delivery. No startup marker survives this path.
-                if let Some(legacy) = legacy_receipts.and_then(|offered| {
-                    self.legacy_peer_external_delivery(message, receipts, offered)
-                }) && let Err(error) = self.schedule_delivery(
-                    message,
-                    receipts,
-                    QueuedDelivery {
-                        message_id: message.id.clone(),
-                        enqueued_at: now.clone(),
-                        direct: DirectDispatch::LegacyPeerExternal(Arc::new(legacy)),
-                    },
-                    first_holds,
-                ) {
-                    warn(&format!("peer message scheduling failed: {error}"));
-                }
                 return;
             }
             lock(&self.awaiting_daemon_state).insert(
@@ -5544,7 +5507,6 @@ where
                 now,
                 first_holds,
                 false,
-                None,
             );
         }
     }
@@ -5614,8 +5576,6 @@ where
                                 &now,
                                 &mut first_holds,
                                 report.hosted_delivery.contains(&message.id),
-                                (direct_delivery_proofs.is_none() && !report.rejects(&message.id))
-                                    .then_some(&receipts),
                             );
                         } else {
                             deferred_legacy.push((message, committed));
@@ -5631,8 +5591,6 @@ where
                         &now,
                         &mut first_holds,
                         report.hosted_delivery.contains(&message.id),
-                        (direct_delivery_proofs.is_none() && !report.rejects(&message.id))
-                            .then_some(&receipts),
                     );
                 }
                 self.schedule_imported_tree_delivery(dispatches, &now, &mut first_holds);
@@ -5686,6 +5644,9 @@ where
                     }
                     true
                 });
+                // V2 authenticates a shared-secret peer, not the immutable envelope's origin.
+                // Legacy peers can rebroadcast catch-up history in a bare Publish. Only a
+                // positive current proof can authorize automatic direct delivery.
                 let proof = match &direct_delivery_proof {
                     Some(DirectDeliveryProof::Unattempted(receipt)) => {
                         std::slice::from_ref(receipt.as_ref())
@@ -5721,10 +5682,6 @@ where
                             && !report.rejects_message(&message.id)
                         {
                             let committed = self.store.list_wire_receipts(&message.id);
-                            let legacy = (committed.is_ok()
-                                && direct_delivery_proof.is_none()
-                                && !report.rejects(&message.id))
-                            .then_some(receipts.as_slice());
                             let committed = committed.as_deref().unwrap_or(&receipts);
                             self.announce_imported_legacy_message(
                                 from_peer_id,
@@ -5737,7 +5694,6 @@ where
                                 &now,
                                 &mut first_holds,
                                 report.hosted_delivery.contains(&message.id),
-                                legacy,
                             );
                         } else {
                             for receipt in &receipts {
@@ -6854,6 +6810,12 @@ mod tests {
             messages: &[&MessageId],
         ) -> Result<BTreeSet<MessageId>, StoreError> {
             self.inner.wire_guarded_delivery_messages(messages)
+        }
+        fn wire_peer_inbox_only_messages(
+            &self,
+            messages: &[&MessageId],
+        ) -> Result<BTreeSet<MessageId>, StoreError> {
+            self.inner.wire_peer_inbox_only_messages(messages)
         }
         fn wire_unattempted_delivery_proofs(
             &self,
@@ -11676,166 +11638,243 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_peer_external_publish_and_catchup_dispatch_once() {
-        for catch_up in [false, true] {
-            let rig = rig();
-            let inner = &rig.inner;
-            let persona = "external";
-            let socket = rig._tmp.path().join("legacy-external.sock");
-            let transport = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
-            transport.set_nonblocking(true).unwrap();
-            assert!(matches!(
-                inner
-                    .handle_local_request(LocalRequest::register(
-                        persona,
-                        VendorRoute::Webhook {
-                            socket_path: socket
-                        },
-                        true,
-                    ))
-                    .0,
-                LocalResponse::RouteRegistered
-            ));
-
-            let incoming = |json: serde_json::Value| {
-                inner
-                    .process_incoming_peer_frame(
-                        rig.sender,
-                        serde_json::from_slice(&serde_json::to_vec(&json).unwrap()).unwrap(),
-                    )
-                    .unwrap()
-            };
-            let (message, receipts) = rig
-                .source
-                .send_wire(mail(persona, "Compatible message"))
-                .unwrap();
-            let frame = legacy_direct_frame(catch_up, &message, &receipts);
-            incoming(frame.clone());
-            incoming(frame.clone());
-            wait_on_recovery(|| Arc::strong_count(inner) == 1);
-            incoming(frame);
-            wait_on_recovery(|| Arc::strong_count(inner) == 1);
-            let (stream, _) = transport.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line).unwrap();
-            assert_eq!(
-                serde_json::from_str::<WireMessage>(&line).unwrap().id,
-                message.id
-            );
-            let [receipt] = &inner.store.list_wire_receipts(&message.id).unwrap()[..] else {
-                panic!("external mail should keep one receipt");
-            };
-            assert_eq!(
-                (receipt.status, receipt.attempts),
-                (DeliveryStatus::Acked, 1)
-            );
-
-            let (ambiguous, receipts) = rig
-                .source
-                .send_wire(mail(persona, "Ambiguous message"))
-                .unwrap();
-            let mut modern = legacy_direct_frame(catch_up, &ambiguous, &receipts);
-            if catch_up {
-                modern["direct_delivery_proofs"] = serde_json::json!([]);
-            } else {
-                modern["direct_delivery_proof"] =
-                    serde_json::to_value(DirectDeliveryProof::Ambiguous).unwrap();
-            }
-            incoming(modern);
-            assert!(inner.store.list_wire_receipts(&ambiguous.id).unwrap()[0].is_unattempted());
-
-            let (split, receipts) = rig
-                .source
-                .send_wire(mail(persona, "Incomplete legacy batch"))
-                .unwrap();
-            incoming(legacy_direct_frame(catch_up, &split, &[]));
-            if catch_up {
-                incoming(serde_json::json!({
-                    "type": "sync_batch",
-                    "registry_events": [],
-                    "messages": [],
-                    "receipts": receipts,
-                }));
-            }
-            assert!(inner.store.list_wire_receipts(&split.id).unwrap()[0].is_unattempted());
-
-            let (claimed, receipts) = inner
-                .store
-                .send_wire_recover_hosted(mail(persona, "Transport previously claimed"), now_at())
-                .unwrap();
-            assert!(inner.store.claim_wire_delivery(&receipts[0]).unwrap());
-            incoming(legacy_direct_frame(catch_up, &claimed, &receipts));
-            wait_on_recovery(|| Arc::strong_count(inner) == 1);
-            assert!(inner.store.list_wire_receipts(&claimed.id).unwrap()[0].is_unattempted());
-            assert!(
-                inner
-                    .store
-                    .list_wire_delivery_admissions()
-                    .unwrap()
-                    .is_empty()
-            );
-            assert_eq!(
-                transport.accept().err().unwrap().kind(),
-                io::ErrorKind::WouldBlock
-            );
-        }
+    fn schedule_verified_legacy_external_for_test(
+        inner: &Arc<DaemonInner<RedbStore>>,
+        message: &WireMessage,
+        receipts: &[DeliveryReceipt],
+    ) {
+        let [receipt] = receipts else {
+            panic!("the verified external fixture needs an exact singleton receipt");
+        };
+        assert!(receipt.is_unattempted());
+        let (None, Some(runtime)) =
+            (inner.hosted_codex_delivery_lookup)(inner.store.as_ref(), &receipt.recipient_name)
+                .unwrap()
+        else {
+            panic!("the verified external fixture needs an external runtime");
+        };
+        let _order = lock(&inner.enqueue_gate);
+        inner
+            .schedule_delivery(
+                message,
+                receipts,
+                QueuedDelivery {
+                    message_id: message.id.clone(),
+                    enqueued_at: now_at(),
+                    direct: DirectDispatch::LegacyPeerExternal(Arc::new(LegacyPeerDelivery {
+                        receipt: receipt.clone(),
+                        runtime,
+                        claimed: false,
+                    })),
+                },
+                &mut Vec::new(),
+            )
+            .unwrap();
     }
 
     #[test]
-    fn legacy_peer_external_delivery_stops_when_hosted_assignment_begins() {
-        for catch_up in [false, true] {
-            let rig = rig();
-            let inner = &rig.inner;
-            let persona = "external";
-            let socket = rig._tmp.path().join("stale-external.sock");
-            let transport = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
-            transport.set_nonblocking(true).unwrap();
-            assert!(matches!(
-                inner
-                    .handle_local_request(LocalRequest::register(
-                        persona,
-                        VendorRoute::Webhook {
-                            socket_path: socket
-                        },
-                        true,
-                    ))
-                    .0,
-                LocalResponse::RouteRegistered
-            ));
-            let store = Arc::clone(&inner.store);
-            *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
-                set_hosted_codex_assistant(store.as_ref(), persona, "gen-2", Some("replacement"));
-            }));
-            let (message, receipts) = rig
-                .source
-                .send_wire(mail(persona, "Ownership changed"))
-                .unwrap();
-            let json = legacy_direct_frame(catch_up, &message, &receipts);
-            for _ in 0..2 {
-                inner
-                    .process_incoming_peer_frame(
-                        rig.sender,
-                        serde_json::from_slice(&serde_json::to_vec(&json).unwrap()).unwrap(),
-                    )
-                    .unwrap();
-            }
+    fn proofless_direct_history_and_bare_publish_never_dispatch() {
+        let rig = rig();
+        let inner = &rig.inner;
+        let persona = "external";
+        let socket = rig._tmp.path().join("legacy-external.sock");
+        let transport = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        transport.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            inner
+                .handle_local_request(LocalRequest::register(
+                    persona,
+                    VendorRoute::Webhook {
+                        socket_path: socket
+                    },
+                    true,
+                ))
+                .0,
+            LocalResponse::RouteRegistered
+        ));
+        let (old_peer, _, _out) = inner
+            .register_peer_with_catchup(
+                crate::peer::PeerHandshakeOutcome {
+                    remote_node_id: "old-a".into(),
+                    remote_host: "node-a".into(),
+                    remote_last_msg_seq: 0,
+                    remote_last_rcpt_seq: 0,
+                    remote_last_agent_seq: 0,
+                },
+                0,
+            )
+            .unwrap();
+        let incoming = |json: serde_json::Value| {
+            inner
+                .process_incoming_peer_frame(
+                    old_peer,
+                    serde_json::from_slice(&serde_json::to_vec(&json).unwrap()).unwrap(),
+                )
+                .unwrap()
+        };
+        let assert_no_transport = || {
             wait_on_recovery(|| Arc::strong_count(inner) == 1);
-            assert!(lock(&inner.before_direct_route_admission).is_none());
-            assert!(inner.store.list_wire_receipts(&message.id).unwrap()[0].is_unattempted());
-            inner.drain_awaiting_daemon_messages(true);
-            assert!(
-                inner
-                    .store
-                    .list_wire_delivery_admissions()
-                    .unwrap()
-                    .is_empty()
-            );
             assert_eq!(
                 transport.accept().err().unwrap().kind(),
                 io::ErrorKind::WouldBlock
             );
+        };
+
+        let (history, offered) = rig
+            .source
+            .send_wire(mail(persona, "Historical direct message"))
+            .unwrap();
+        let first_frame = legacy_direct_frame(true, &history, &offered);
+        incoming(first_frame.clone());
+        assert_no_transport();
+        assert_eq!(
+            inner.store.list_wire_receipts(&history.id).unwrap(),
+            offered
+        );
+        assert!(
+            inner
+                .store
+                .wire_peer_inbox_only_messages(&[&history.id])
+                .unwrap()
+                .contains(&history.id)
+        );
+
+        // A retained external fence sweep may inspect the first batch before the
+        // following terminal receipt arrives. It still cannot acquire authority.
+        lock(&inner.overflow_recipients).insert(persona.into());
+        inner.maybe_unfence_and_resume(persona, now_at());
+        assert_no_transport();
+        incoming(first_frame);
+        let terminal = rig
+            .source
+            .update_wire_receipt(&history.id, persona, DeliveryStatus::Acked, true, now_at())
+            .unwrap()
+            .unwrap();
+        incoming(serde_json::json!({
+            "type": "sync_batch",
+            "registry_events": [],
+            "messages": [],
+            "receipts": [terminal.clone()],
+        }));
+        assert_no_transport();
+        assert_eq!(
+            inner.store.list_wire_receipts(&history.id).unwrap(),
+            [terminal]
+        );
+
+        // The sender_host field can match the ingress host or name another node.
+        // V2's shared-secret authentication cannot verify origin in either case.
+        for sender_host in [Some("node-a"), Some("node-other"), None] {
+            let mut args = mail(persona, "Bare publish");
+            args.sender_host = sender_host.map(str::to_owned);
+            let (message, receipts) = rig.source.send_wire(args).unwrap();
+            let bare = legacy_direct_frame(false, &message, &receipts);
+            incoming(bare.clone());
+            incoming(bare);
+            let mut replay_with_proof = legacy_direct_frame(false, &message, &receipts);
+            replay_with_proof["direct_delivery_proof"] = serde_json::to_value(
+                DirectDeliveryProof::Unattempted(Box::new(receipts[0].clone())),
+            )
+            .unwrap();
+            incoming(replay_with_proof);
+            assert_eq!(
+                inner.store.list_wire_receipts(&message.id).unwrap(),
+                receipts
+            );
+            assert!(
+                inner
+                    .store
+                    .wire_peer_inbox_only_messages(&[&message.id])
+                    .unwrap()
+                    .contains(&message.id)
+            );
         }
+        let (ambiguous, receipts) = rig
+            .source
+            .send_wire(mail(persona, "Ambiguous relay"))
+            .unwrap();
+        let mut relayed = legacy_direct_frame(false, &ambiguous, &receipts);
+        relayed["direct_delivery_proof"] =
+            serde_json::to_value(DirectDeliveryProof::Ambiguous).unwrap();
+        incoming(relayed);
+        assert!(
+            inner
+                .store
+                .wire_peer_inbox_only_messages(&[&ambiguous.id])
+                .unwrap()
+                .contains(&ambiguous.id)
+        );
+        lock(&inner.overflow_recipients).insert(persona.into());
+        inner.maybe_unfence_and_resume(persona, now_at());
+        inner.drain_awaiting_daemon_messages(true);
+        assert_no_transport();
+
+        let (proved, receipts) = rig
+            .source
+            .send_wire(mail(persona, "Current proof"))
+            .unwrap();
+        let mut modern = legacy_direct_frame(false, &proved, &receipts);
+        modern["direct_delivery_proof"] = serde_json::to_value(DirectDeliveryProof::Unattempted(
+            Box::new(receipts[0].clone()),
+        ))
+        .unwrap();
+        incoming(modern.clone());
+        incoming(modern);
+        wait_on_recovery(|| Arc::strong_count(inner) == 1);
+        let (stream, _) = transport.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WireMessage>(&line).unwrap().id,
+            proved.id
+        );
+        assert_no_transport();
+    }
+
+    #[test]
+    fn verified_external_delivery_stops_when_hosted_assignment_begins() {
+        let rig = rig();
+        let inner = &rig.inner;
+        let persona = "external";
+        let socket = rig._tmp.path().join("stale-external.sock");
+        let transport = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        transport.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            inner
+                .handle_local_request(LocalRequest::register(
+                    persona,
+                    VendorRoute::Webhook {
+                        socket_path: socket
+                    },
+                    true,
+                ))
+                .0,
+            LocalResponse::RouteRegistered
+        ));
+        let store = Arc::clone(&inner.store);
+        *lock(&inner.before_direct_route_admission) = Some(Box::new(move || {
+            set_hosted_codex_assistant(store.as_ref(), persona, "gen-2", Some("replacement"));
+        }));
+        let (message, receipts) = inner
+            .store
+            .send_wire(mail(persona, "Ownership changed"))
+            .unwrap();
+        schedule_verified_legacy_external_for_test(inner, &message, &receipts);
+        wait_on_recovery(|| Arc::strong_count(inner) == 1);
+        assert!(lock(&inner.before_direct_route_admission).is_none());
+        assert!(inner.store.list_wire_receipts(&message.id).unwrap()[0].is_unattempted());
+        inner.drain_awaiting_daemon_messages(true);
+        assert!(
+            inner
+                .store
+                .list_wire_delivery_admissions()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            transport.accept().err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
@@ -11868,8 +11907,8 @@ mod tests {
                     .0,
                 LocalResponse::RouteRegistered
             ));
-            // Let normal peer admission enqueue the job, then drive its worker on this
-            // thread so the first real dispatch attempt can use the composer test double.
+            // Run an already-admitted job on this thread so its first real dispatch
+            // attempt can use the composer test double.
             let released_route = (first_result == session_busy)
                 .then(|| lock(&inner.routes).get(recipient).unwrap().clone());
             lock(&inner.dispatch_queues).insert(
@@ -11880,17 +11919,12 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let (message, receipts) = rig
-                .source
+            let (message, receipts) = inner
+                .store
                 .send_wire(mail(recipient, "Composer hold"))
                 .unwrap();
             let legacy = legacy_direct_frame(false, &message, &receipts);
-            inner
-                .process_incoming_peer_frame(
-                    rig.sender,
-                    serde_json::from_value(legacy.clone()).unwrap(),
-                )
-                .unwrap();
+            schedule_verified_legacy_external_for_test(inner, &message, &receipts);
             with_transport(Err(first_result.into()), || {
                 Arc::clone(inner).run_recipient_queue(recipient.into());
                 assert_eq!(TRANSPORT_CALLS.with(Cell::get), 1);
@@ -11983,6 +12017,128 @@ mod tests {
                 io::ErrorKind::WouldBlock
             );
         }
+    }
+
+    #[test]
+    fn legacy_zero_key_continuation_survives_older_uncertain_mail_until_ack() {
+        let rig = rig();
+        let inner = &rig.inner;
+        let recipient = "external";
+        let socket = rig._tmp.path().join("legacy-composer-ack.sock");
+        let transport = crate::test_isolation::bind_unix_fixture(&socket).unwrap();
+        transport.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            inner
+                .handle_local_request(LocalRequest::register(
+                    recipient,
+                    VendorRoute::Webhook {
+                        socket_path: socket
+                    },
+                    true,
+                ))
+                .0,
+            LocalResponse::RouteRegistered
+        ));
+
+        let (older, _) = inner
+            .store
+            .send_wire(mail(recipient, "Older uncertain mail"))
+            .unwrap();
+        let uncertain = inner
+            .store
+            .update_wire_receipt(
+                &older.id,
+                recipient,
+                DeliveryStatus::Pending,
+                true,
+                now_at(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(uncertain.attempts, 1);
+
+        lock(&inner.dispatch_queues).insert(
+            recipient.into(),
+            RecipientDispatchQueue {
+                worker_active: true,
+                ..Default::default()
+            },
+        );
+        let (message, receipts) = inner
+            .store
+            .send_wire(mail(recipient, "Proven zero-key composer hold"))
+            .unwrap();
+        schedule_verified_legacy_external_for_test(inner, &message, &receipts);
+        with_transport(
+            Err(
+                "composer_occupied_by_non_wire_input: holding delivery without sending keys".into(),
+            ),
+            || {
+                Arc::clone(inner).run_recipient_queue(recipient.into());
+                assert_eq!(TRANSPORT_CALLS.with(Cell::get), 1);
+            },
+        );
+
+        let (held, next_probe_at) = {
+            let reprobes = lock(&inner.composer_occupied_reprobes);
+            let entry = &reprobes[recipient];
+            (
+                entry.legacy_continuation.as_ref().unwrap().receipt.clone(),
+                entry.next_probe_at.clone(),
+            )
+        };
+        assert!(held.is_unattempted());
+        assert_eq!(held.message_id, message.id);
+        *lock(&inner.composer_probe_hook) = Some(Box::new(|_, _| {
+            panic!("must not probe while the older attempted receipt is pending")
+        }));
+        inner.poll_composer_occupied_holds(next_probe_at);
+        assert!(lock(&inner.composer_occupied_reprobes)[recipient].waiting_for_ack);
+        assert_eq!(
+            inner.store.list_wire_receipts(&older.id).unwrap(),
+            [uncertain]
+        );
+        assert_eq!(inner.store.list_wire_receipts(&message.id).unwrap(), [held]);
+        assert_eq!(
+            transport.accept().err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        assert!(matches!(
+            inner.handle_local_request(LocalRequest::Ack {
+                message_ids: vec![older.id.clone()],
+                recipient: recipient.into(),
+            }).0,
+            LocalResponse::Acked { receipts }
+                if receipts.len() == 1 && receipts[0].message_id == older.id
+        ));
+        wait_on_recovery(|| Arc::strong_count(inner) == 1);
+        let (stream, _) = transport.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WireMessage>(&line).unwrap().id,
+            message.id
+        );
+        let receipt = inner
+            .store
+            .list_wire_receipts(&message.id)
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            (receipt.status, receipt.attempts),
+            (DeliveryStatus::Acked, 1)
+        );
+        let receipt = inner.store.list_wire_receipts(&older.id).unwrap().remove(0);
+        assert_eq!(
+            (receipt.status, receipt.attempts),
+            (DeliveryStatus::Acked, 1)
+        );
+        assert!(!lock(&inner.composer_occupied_reprobes).contains_key(recipient));
+        assert_eq!(
+            transport.accept().err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

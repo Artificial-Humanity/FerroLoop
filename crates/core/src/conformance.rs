@@ -5794,6 +5794,7 @@ fn claim_only_unattempted_direct_wire_with_exact_runtime_and_recipient<
     let (terminal, terminal_receipts) = source.send_wire(direct("Terminal")).unwrap();
     let (history, history_receipts) = source.send_wire(direct("Historical")).unwrap();
     let (attempted, attempted_receipts) = source.send_wire(direct("Attempted")).unwrap();
+    let (proofless, proofless_receipts) = source.send_wire(direct("Proofless peer")).unwrap();
     let (noncanonical, noncanonical_receipts) = source.send_wire(direct("Mismatched")).unwrap();
     s.import_wire_batch(std::slice::from_ref(&history), &history_receipts)
         .unwrap();
@@ -5804,13 +5805,24 @@ fn claim_only_unattempted_direct_wire_with_exact_runtime_and_recipient<
         attempted_receipts[0].clone(),
         noncanonical_receipts[0].clone(),
         terminal_receipts[0].clone(),
+        proofless_receipts[0].clone(),
     ];
     batch_receipts[3].attempts = 1;
     batch_receipts[4].recipient_id = wrong.message_id.0;
     batch_receipts[5].status = DeliveryStatus::Acked;
     batch_receipts[5].acked_at = Some(at.clone());
-    let messages = [fresh.clone(), terminal, history, attempted, noncanonical];
-    let proved = messages.iter().map(|message| message.id.clone()).collect();
+    let messages = [
+        fresh.clone(),
+        terminal,
+        history,
+        attempted,
+        noncanonical,
+        proofless,
+    ];
+    let proved = messages[..5]
+        .iter()
+        .map(|message| message.id.clone())
+        .collect();
     let report = s
         .import_wire_batch_with_delivery(&messages, &batch_receipts, Some(at.clone()), &proved)
         .unwrap();
@@ -5825,6 +5837,19 @@ fn claim_only_unattempted_direct_wire_with_exact_runtime_and_recipient<
         .unwrap();
     assert!(replay.hosted_delivery.is_empty());
     assert!(s.list_wire_delivery_admissions().unwrap().is_empty());
+    let message_ids: Vec<_> = messages.iter().map(|message| &message.id).collect();
+    assert_eq!(
+        s.wire_peer_inbox_only_messages(&message_ids).unwrap(),
+        [1, 3, 4, 5]
+            .into_iter()
+            .map(|index| messages[index].id.clone())
+            .collect()
+    );
+    let proofless = &proofless_receipts[0];
+    s.mark_wire_awaiting_daemon(&proofless.message_id, at.clone())
+        .unwrap();
+    assert!(s.list_wire_delivery_admissions().unwrap().is_empty());
+    assert!(!s.claim_wire_delivery(proofless).unwrap());
 
     let (legacy, legacy_receipts) = source.send_wire(direct("Legacy peer")).unwrap();
     let report = s

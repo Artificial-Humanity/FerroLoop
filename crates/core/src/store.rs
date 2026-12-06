@@ -1260,15 +1260,16 @@ pub trait MessageStore {
         receipts: &[DeliveryReceipt],
     ) -> Result<WireImportReport, StoreError>;
 
-    /// Peer import with atomic admission for newly accepted direct mail.
+    /// Peer import with atomic disposition for newly accepted direct mail.
+    /// With a queue timestamp, imports without an accepted proof are inbox-only.
     fn import_wire_batch_with_delivery(
         &self,
         messages: &[WireMessage],
         receipts: &[DeliveryReceipt],
         queued_at: Option<At>,
-        proved: &BTreeSet<MessageId>,
+        _proved: &BTreeSet<MessageId>,
     ) -> Result<WireImportReport, StoreError> {
-        if queued_at.is_some() && !proved.is_empty() {
+        if queued_at.is_some() && messages.iter().any(|message| message.to.is_direct()) {
             return Err(StoreError::Backend(
                 "atomic peer delivery admission is unsupported".into(),
             ));
@@ -1336,6 +1337,15 @@ pub trait MessageStore {
             .filter(|row| row.hosted.is_some() && messages.contains(&&row.message_id))
             .map(|row| row.message_id)
             .collect())
+    }
+
+    /// Find direct peer imports that must remain in the inbox. A retained-fence
+    /// sweep cannot confer transport authority on a message accepted without proof.
+    fn wire_peer_inbox_only_messages(
+        &self,
+        _messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        Ok(BTreeSet::new())
     }
 
     /// Atomically take a direct marker if its exact receipt still has no attempt.

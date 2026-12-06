@@ -37,6 +37,8 @@ pub(crate) const WIRE_AWAITING_HOSTED: TableDefinition<&str, &str> =
     TableDefinition::new("wire_awaiting_hosted");
 pub(crate) const WIRE_CLAIMED_HOSTED: TableDefinition<&str, ()> =
     TableDefinition::new("wire_claimed_hosted");
+pub(crate) const WIRE_PEER_INBOX_ONLY: TableDefinition<&str, ()> =
+    TableDefinition::new("wire_peer_inbox_only");
 
 const NEXT_WIRE_MSG_SEQ: &str = "next_wire_msg_seq";
 const NEXT_WIRE_RCPT_SEQ: &str = "next_wire_rcpt_seq";
@@ -501,23 +503,38 @@ impl RedbStore {
             }
         }
 
-        match tx.open_table(WIRE_CLAIMED_HOSTED) {
-            Ok(claimed) => {
-                for row in claimed.iter().map_err(backend)? {
-                    let (key, _) = row.map_err(backend)?;
-                    let mid = key.value();
-                    if messages.get(mid).map_err(backend)?.is_none() {
-                        return Err(decode(format!(
-                            "wire_claimed_hosted references missing message `{mid}`"
-                        )));
+        for definition in [WIRE_CLAIMED_HOSTED, WIRE_PEER_INBOX_ONLY] {
+            match tx.open_table(definition) {
+                Ok(markers) => {
+                    for row in markers.iter().map_err(backend)? {
+                        let (key, _) = row.map_err(backend)?;
+                        let mid = key.value();
+                        if messages.get(mid).map_err(backend)?.is_none() {
+                            return Err(decode(format!(
+                                "{} references missing message `{mid}`",
+                                definition.name()
+                            )));
+                        }
                     }
                 }
+                Err(redb::TableError::TableDoesNotExist(_)) => (),
+                Err(error) => return Err(backend(error)),
             }
-            Err(redb::TableError::TableDoesNotExist(_)) => (),
-            Err(error) => return Err(backend(error)),
         }
 
         Ok(())
+    }
+
+    fn wire_peer_inbox_only_in(tx: &redb::WriteTransaction, id: &str) -> Result<bool, StoreError> {
+        if !Self::wtx_has_table(tx, WIRE_PEER_INBOX_ONLY.name())? {
+            return Ok(false);
+        }
+        Ok(tx
+            .open_table(WIRE_PEER_INBOX_ONLY)
+            .map_err(backend)?
+            .get(id)
+            .map_err(backend)?
+            .is_some())
     }
 
     fn remove_wire_delivery_markers(
@@ -783,6 +800,7 @@ impl MessageStore for RedbStore {
                     .get(id)
                     .map_err(backend)?
                     .is_some())
+            || Self::wire_peer_inbox_only_in(&tx, id)?
         {
             return Ok(());
         }
@@ -900,6 +918,25 @@ impl MessageStore for RedbStore {
         Ok(guarded)
     }
 
+    fn wire_peer_inbox_only_messages(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        let tx = self.db.begin_read().map_err(backend)?;
+        let markers = match tx.open_table(WIRE_PEER_INBOX_ONLY) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(BTreeSet::new()),
+            Err(error) => return Err(backend(error)),
+        };
+        let mut inbox_only = BTreeSet::new();
+        for id in messages {
+            if markers.get(id.as_str()).map_err(backend)?.is_some() {
+                inbox_only.insert((*id).clone());
+            }
+        }
+        Ok(inbox_only)
+    }
+
     fn claim_wire_delivery_with_guard(
         &self,
         receipt: &DeliveryReceipt,
@@ -908,7 +945,10 @@ impl MessageStore for RedbStore {
     ) -> Result<WireDeliveryClaim, StoreError> {
         let legacy_claim = guard.legacy_external_claim();
         let tx = self.db.begin_write().map_err(backend)?;
-        if !receipt.is_unattempted() || !Self::wtx_has_table(&tx, WIRE_INBOX.name())? {
+        if !receipt.is_unattempted()
+            || Self::wire_peer_inbox_only_in(&tx, receipt.message_id.as_str())?
+            || !Self::wtx_has_table(&tx, WIRE_INBOX.name())?
+        {
             return Ok(WireDeliveryClaim::Lost);
         }
         {
@@ -1477,6 +1517,12 @@ impl MessageStore for RedbStore {
                         .map_err(backend)?;
                 }
             }
+            for id in fl_core::ferrowire::unproved_peer_direct_imports(messages, &report) {
+                tx.open_table(WIRE_PEER_INBOX_ONLY)
+                    .map_err(backend)?
+                    .insert(id.as_str(), ())
+                    .map_err(backend)?;
+            }
         }
         tx.commit().map_err(backend)?;
         Ok(report)
@@ -1540,11 +1586,13 @@ impl MessageStore for RedbStore {
                 .remove(msg.id.as_str())
                 .map_err(backend)?;
             Self::remove_wire_delivery_markers(&tx, &msg.id)?;
-            if Self::wtx_has_table(&tx, WIRE_CLAIMED_HOSTED.name())? {
-                tx.open_table(WIRE_CLAIMED_HOSTED)
-                    .map_err(backend)?
-                    .remove(msg.id.as_str())
-                    .map_err(backend)?;
+            for definition in [WIRE_CLAIMED_HOSTED, WIRE_PEER_INBOX_ONLY] {
+                if Self::wtx_has_table(&tx, definition.name())? {
+                    tx.open_table(definition)
+                        .map_err(backend)?
+                        .remove(msg.id.as_str())
+                        .map_err(backend)?;
+                }
             }
             tx.open_table(WIRE_THREADS)
                 .map_err(backend)?

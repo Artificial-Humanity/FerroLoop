@@ -58,6 +58,7 @@ pub(super) const WIRE_REPLIES: &str = "wire_replies";
 pub(super) const WIRE_AWAITING_DAEMON: &str = "wire_awaiting_daemon";
 pub(super) const WIRE_AWAITING_HOSTED: &str = "wire_awaiting_hosted";
 pub(super) const WIRE_CLAIMED_HOSTED: &str = "wire_claimed_hosted";
+pub(super) const WIRE_PEER_INBOX_ONLY: &str = "wire_peer_inbox_only";
 pub(super) const WORKFLOW_DEFS: &str = "workflow_defs";
 pub(super) const WORKFLOW_SLUGS: &str = "workflow_slugs";
 pub(super) const WORKFLOW_RUNS: &str = "workflow_runs";
