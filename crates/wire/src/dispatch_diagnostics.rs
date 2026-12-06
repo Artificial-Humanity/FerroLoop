@@ -237,6 +237,16 @@ pub enum DispatchCallOutcome {
     ReturnedError,
 }
 
+/// A typed observation of one native preflight refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchNativeRefusal {
+    /// Historical evidence from the control socket observed by this Wire process.
+    CodexThreadNotLoaded,
+    #[serde(other)]
+    Unsupported,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteAdapter {
@@ -392,6 +402,9 @@ pub struct RouteDispatchObservation {
     pub route_updated_at: Option<At>,
     pub explicit: bool,
     pub outcome: DispatchCallOutcome,
+    /// This call only. A later call or an older attempt may have submitted input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_refusal: Option<DispatchNativeRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paste_settle_ms: Option<u64>,
 }
@@ -445,6 +458,8 @@ pub struct FenceDiagnostic {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DispatchReport {
     pub(crate) waiting_for_hosted_registration: bool,
+    /// This pass was admitted as a first local direct delivery, without requiring a hosted route.
+    pub(crate) observe_external_codex_refusal: bool,
     pub(crate) failure_stages: Vec<FailureStage>,
     pub(crate) omitted_failure_stages: u64,
     pub(crate) omitted_failure_stages_saturated: bool,
@@ -506,6 +521,7 @@ impl DispatchReport {
             route_updated_at: Some(entry.updated_at.clone()),
             explicit: entry.explicit,
             outcome: DispatchCallOutcome::Unknown,
+            native_refusal: None,
             paste_settle_ms: None,
         });
         Some(slot)
@@ -745,6 +761,23 @@ impl DiagnosticsState {
                 // Prefix marking has no dispatch report. The decisive worker's
                 // bounded report is appended on promotion, never a later ACK.
                 first.route_observations = row.route_observations;
+                let same_trigger = first
+                    .trigger_message_id
+                    .as_ref()
+                    .is_some_and(|id| row.trigger_message_id.as_ref() == Some(id))
+                    || first
+                        .trigger_message_id_digest
+                        .as_ref()
+                        .is_some_and(|digest| {
+                            row.trigger_message_id_digest.as_ref() == Some(digest)
+                        });
+                // The overflow trigger can differ from the decisive worker's message.
+                // Preserve the first trigger, and attach native refusals only to its own message.
+                if !same_trigger {
+                    for observation in &mut first.route_observations {
+                        observation.native_refusal = None;
+                    }
+                }
                 first.omitted_route_observations = row.omitted_route_observations;
                 first.omitted_route_observations_saturated =
                     row.omitted_route_observations_saturated;
@@ -1055,6 +1088,59 @@ mod tests {
             ]
         );
         assert_eq!(state.snapshot.records[0].omitted_failure_stages, 1);
+    }
+
+    #[test]
+    fn diagnostic_prefix_promotion_attributes_native_refusal_to_the_same_message_only() {
+        let first_id = MessageId(seq_iri(1));
+        let other_id = MessageId(seq_iri(2));
+        let oversized = MessageId(Iri::parse(&format!("x:{}", "a".repeat(257))).unwrap());
+        let other_oversized = MessageId(Iri::parse(&format!("x:{}", "b".repeat(257))).unwrap());
+        let refusal = DispatchNativeRefusal::CodexThreadNotLoaded;
+        let mut report = DispatchReport::default();
+        let slot = report.record_call_started(&codex()).unwrap();
+        report.route_observations[slot].native_refusal = Some(refusal);
+        report.record_call_finished(Some(slot), DispatchCallOutcome::ReturnedError);
+        report.record_failure(FailureStage::TransportError);
+
+        for (original_id, decisive_id, matches_trigger) in [
+            (Some(&first_id), Some(&first_id), true),
+            (Some(&first_id), Some(&other_id), false),
+            (Some(&first_id), None, false),
+            (None, None, false),
+            (Some(&oversized), Some(&oversized), true),
+            (Some(&oversized), Some(&other_oversized), false),
+        ] {
+            let mut state = DiagnosticsState::new(At::from_unix_millis(1), None);
+            let first = FenceDiagnostic::from_report(
+                "freya",
+                original_id,
+                At::from_unix_millis(2),
+                SuppressionPhase::PrefixDraining,
+                FenceReason::QueueOverflow,
+                &DispatchReport::default(),
+            );
+            let decisive = FenceDiagnostic::from_report(
+                "freya",
+                decisive_id,
+                At::from_unix_millis(3),
+                SuppressionPhase::RetainedFence,
+                FenceReason::TransportError,
+                &report,
+            );
+            assert!(state.retain(first.clone()).is_some());
+            assert!(state.retain(decisive).is_none());
+            let retained = &state.snapshot.records[0];
+            assert_eq!(retained.trigger_message_id, first.trigger_message_id);
+            assert_eq!(
+                retained.trigger_message_id_digest,
+                first.trigger_message_id_digest
+            );
+            assert_eq!(retained.route_dispatch_calls, 1);
+            let mut expected = report.route_observations[slot].clone();
+            expected.native_refusal = matches_trigger.then_some(refusal);
+            assert_eq!(retained.route_observations, vec![expected]);
+        }
     }
 
     #[test]

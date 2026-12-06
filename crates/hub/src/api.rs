@@ -2081,6 +2081,8 @@ pub struct HubRouteDispatchObservation {
     pub explicit: bool,
     pub outcome: fl_wire::dispatch_diagnostics::DispatchCallOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_refusal: Option<fl_wire::dispatch_diagnostics::DispatchNativeRefusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paste_settle_ms: Option<u64>,
 }
 
@@ -2140,6 +2142,7 @@ impl HubRouteDispatchObservation {
             route_updated_at,
             explicit,
             outcome,
+            native_refusal,
             paste_settle_ms,
         } = obs;
         Self {
@@ -2148,6 +2151,7 @@ impl HubRouteDispatchObservation {
             route_updated_at,
             explicit,
             outcome,
+            native_refusal,
             paste_settle_ms,
         }
     }
@@ -14860,6 +14864,7 @@ mod council_guidance_tests {
                                 route_updated_at: Some(ts_for_status.clone()),
                                 explicit: true,
                                 outcome: DispatchCallOutcome::ReturnedOk,
+                                native_refusal: None,
                                 paste_settle_ms: None,
                             },
                             RouteDispatchObservation {
@@ -14868,6 +14873,7 @@ mod council_guidance_tests {
                                 route_updated_at: Some(ts_for_status.clone()),
                                 explicit: false,
                                 outcome: DispatchCallOutcome::ReturnedError,
+                                native_refusal: None,
                                 paste_settle_ms: None,
                             },
                         ],
