@@ -241,6 +241,7 @@ pub enum DispatchCallOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchNativeRefusal {
+    /// Historical evidence from the control socket observed by this Wire process.
     CodexThreadNotLoaded,
     #[serde(other)]
     Unsupported,

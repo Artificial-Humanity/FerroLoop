@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use ferrohost_antigravity_route_evidence::agentapi::{agy_exe_is_usable, resolve_agy_exe};
@@ -428,6 +429,19 @@ impl RouteEntry {
             && self.pid_start_time == other.pid_start_time
     }
 
+    fn external_codex_thread_id(&self) -> Option<&str> {
+        if !self.explicit
+            || self.hosted_id.is_some()
+            || self.hydration_generation.is_some()
+            || self.registered_hosted_native_id.is_some()
+        {
+            return None;
+        }
+        self.route
+            .codex_binding()
+            .map(|binding| binding.raw_thread_id())
+    }
+
     /// Hosted launch explicitly bound to this exact native session and persona.
     pub fn registered_hosted_launch(&self, persona: &str) -> Option<(&str, &str)> {
         let registered_native_id = self.registered_hosted_native_id.as_deref()?;
@@ -720,6 +734,10 @@ pub struct RouteTable {
     /// invalidation or identity-age normalization survives snapshot reconciliation.
     #[serde(skip)]
     passive_agy_revalidation: BTreeMap<String, PassiveAgyRevalidation>,
+    /// Exact external registrations observed in this process. A reused UUID after a route
+    /// replacement needs new explicit evidence, and routes loaded from disk have none.
+    #[serde(skip)]
+    external_codex_registrations: BTreeMap<String, Arc<str>>,
 }
 
 pub(crate) fn validate_typed_route_entries(
@@ -2498,7 +2516,7 @@ impl RouteTable {
                         true
                     }
                 });
-                self.entries.insert(k, v);
+                self.insert_route_entry(k, v);
             } else {
                 match self.entries.get_mut(&k) {
                     Some(existing) if !incoming_beats_incumbent(&v, existing, true) => {
@@ -2526,14 +2544,15 @@ impl RouteTable {
                         {
                             v.inherit_hosted_metadata(existing);
                         }
-                        self.entries.insert(k, v);
+                        self.insert_route_entry(k, v);
                     }
                     None => {
-                        self.entries.insert(k, v);
+                        self.insert_route_entry(k, v);
                     }
                 }
             }
         }
+        self.retain_current_external_codex_registrations();
         for diag in other.registration_diagnostics {
             let diag = diag.sanitized();
             if let Some(existing) = self
@@ -2617,6 +2636,7 @@ impl RouteTable {
         for key in pruned {
             self.entries.remove(key);
         }
+        self.merge_external_codex_registration_revocations(base, &working);
         self.merge_newer(working);
     }
 
@@ -2651,6 +2671,7 @@ impl RouteTable {
                     .session_identity()
                     .is_some_and(|(kind, id)| changed_sessions.contains(&(kind, id.to_owned())))
         });
+        self.merge_external_codex_registration_revocations(base, &working);
         self.merge_newer(working);
     }
 
@@ -2679,8 +2700,7 @@ impl RouteTable {
             return Some(RouteTable {
                 entries,
                 registration_diagnostics: Vec::new(),
-                last_discovery: None,
-                passive_agy_revalidation: BTreeMap::new(),
+                ..Self::default()
             });
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
@@ -2694,8 +2714,7 @@ impl RouteTable {
                 return Some(RouteTable {
                     entries,
                     registration_diagnostics: Vec::new(),
-                    last_discovery: None,
-                    passive_agy_revalidation: BTreeMap::new(),
+                    ..Self::default()
                 });
             }
         }
@@ -3007,6 +3026,14 @@ impl RouteTable {
             // the former hosted registration.
             self.entries.remove(&norm);
         }
+        let explicit_external_thread =
+            if args.hosted_id.is_none() && args.hydration_generation.is_none() {
+                args.route
+                    .codex_binding()
+                    .map(|binding| Arc::<str>::from(binding.raw_thread_id()))
+            } else {
+                None
+            };
         self.upsert_inner_with_meta(
             &norm,
             args.route,
@@ -3018,6 +3045,17 @@ impl RouteTable {
             clear_existing_meta,
             bind_hosted,
         );
+        if let Some(thread_id) = explicit_external_thread
+            && self
+                .entries
+                .get(&norm)
+                .and_then(RouteEntry::external_codex_thread_id)
+                == Some(thread_id.as_ref())
+        {
+            self.external_codex_registrations.insert(norm, thread_id);
+        } else {
+            self.external_codex_registrations.remove(&norm);
+        }
         Ok(recorded_diag)
     }
 
@@ -3084,7 +3122,7 @@ impl RouteTable {
                         .any(|entry| takes_session(incumbent, entry))
                 })
             {
-                self.entries.remove(key);
+                self.unregister_route(key);
             }
         }
         for (key, entry) in &after.entries {
@@ -3124,8 +3162,12 @@ impl RouteTable {
                     entry.inherit_hosted_metadata(existing);
                 }
             }
+            // A changed disk row cannot establish continuity for this process's registration.
+            // Another process could have passively replaced the route and returned to this UUID.
+            self.external_codex_registrations.remove(key);
             self.entries.insert(key.clone(), entry);
         }
+        self.retain_current_external_codex_registrations();
         if before.registration_diagnostics != after.registration_diagnostics {
             self.registration_diagnostics
                 .clone_from(&after.registration_diagnostics);
@@ -3311,6 +3353,9 @@ impl RouteTable {
                 self.entries.retain(|k, existing| {
                     if existing.route.session_identity() == Some(target_sid) {
                         preserve_muse_tmux_fields(&mut route, &existing.route);
+                        if k != &norm {
+                            self.external_codex_registrations.remove(k);
+                        }
                         k == &norm
                     } else {
                         true
@@ -3345,8 +3390,58 @@ impl RouteTable {
             {
                 entry.inherit_hosted_metadata(existing);
             }
-            self.entries.insert(norm, entry);
+            self.insert_route_entry(norm, entry);
         }
+    }
+
+    pub(crate) fn has_registered_external_codex_thread(&self, entry: &RouteEntry) -> bool {
+        self.external_codex_registrations
+            .get(&entry.persona)
+            .is_some_and(|thread_id| entry.external_codex_thread_id() == Some(thread_id.as_ref()))
+    }
+
+    fn insert_route_entry(&mut self, key: String, entry: RouteEntry) {
+        if self.external_codex_registrations.contains_key(&key)
+            && (entry.external_codex_thread_id().is_none()
+                || self
+                    .entries
+                    .get(&key)
+                    .and_then(RouteEntry::external_codex_thread_id)
+                    != entry.external_codex_thread_id())
+        {
+            self.external_codex_registrations.remove(&key);
+        }
+        self.entries.insert(key, entry);
+    }
+
+    fn retain_current_external_codex_registrations(&mut self) {
+        self.external_codex_registrations.retain(|key, thread_id| {
+            self.entries
+                .get(key)
+                .and_then(RouteEntry::external_codex_thread_id)
+                == Some(thread_id.as_ref())
+        });
+    }
+
+    fn merge_external_codex_registration_revocations(&mut self, base: &Self, working: &Self) {
+        // A scan can remove the registration and then passively rediscover the same UUID.
+        // Carry that loss back to the live table without revoking a concurrent registration.
+        self.external_codex_registrations.retain(|key, current| {
+            let previously_present = base
+                .external_codex_registrations
+                .get(key)
+                .is_some_and(|prior| Arc::ptr_eq(prior, current));
+            !previously_present
+                || working
+                    .external_codex_registrations
+                    .get(key)
+                    .is_some_and(|survived| Arc::ptr_eq(survived, current))
+        });
+    }
+
+    pub(crate) fn unregister_route(&mut self, persona: &str) {
+        self.external_codex_registrations.remove(persona);
+        self.entries.remove(persona);
     }
 
     /// Record a file-discovered route at its own mtime.
@@ -3521,6 +3616,7 @@ impl RouteTable {
         }
         self.entries
             .retain(|_persona, entry| !route_is_decommissioned(&entry.route, &banned));
+        self.retain_current_external_codex_registrations();
     }
 
     /// Drop routes whose native session id was decommissioned, plus any passive route
@@ -11524,6 +11620,81 @@ mod tests {
             table.get("bob").is_some(),
             "a different thread id for bob stays"
         );
+    }
+
+    #[test]
+    fn passive_rediscovery_cannot_restore_revoked_external_codex_registration() {
+        let mut base = RouteTable::default();
+        let register = |table: &mut RouteTable, registered_at| {
+            table
+                .register_route_checked(RegisterRouteCheckArgs {
+                    persona: "feira".into(),
+                    route: codex_route("019b5a11-bc52-7000-8000-0000000000ee"),
+                    explicit: true,
+                    replace: false,
+                    hosted_id: None,
+                    hydration_generation: None,
+                    hosted_session_verified: false,
+                    unverified_process: false,
+                    allow_host_probes: false,
+                    incumbent_dead_override: None,
+                    at: At::from_unix_millis(registered_at),
+                })
+                .unwrap();
+        };
+        register(&mut base, 100);
+        let original = base.get("feira").unwrap();
+        assert!(base.has_registered_external_codex_thread(original));
+
+        let mut working = base.clone();
+        working.upsert_discovered(
+            "feira",
+            codex_route("019b5a11-bc52-7000-8000-0000000000ff"),
+            200,
+            &At::from_unix_millis(200),
+        );
+        working.upsert_discovered(
+            "feira",
+            original.route.clone(),
+            300,
+            &At::from_unix_millis(300),
+        );
+        assert!(working.get("feira").unwrap().explicit);
+        assert!(!working.has_registered_external_codex_thread(working.get("feira").unwrap()));
+
+        let mut live = base.clone();
+        live.merge_daemon_dispatch_result(&base, working.clone());
+        assert_eq!(live.get("feira").unwrap().route, original.route);
+        assert!(!live.has_registered_external_codex_thread(live.get("feira").unwrap()));
+
+        let mut concurrent = base.clone();
+        register(&mut concurrent, 350);
+        concurrent.merge_daemon_dispatch_result(&base, working.clone());
+        assert!(concurrent.has_registered_external_codex_thread(concurrent.get("feira").unwrap()));
+
+        // A disk reader can miss the intermediate replacement and receive only the
+        // changed row with the original UUID. Verify that it cannot inherit proof.
+        let disk_snapshot = |table: &RouteTable| {
+            serde_json::from_value(serde_json::to_value(table).unwrap()).unwrap()
+        };
+        let before = disk_snapshot(&base);
+        let after = disk_snapshot(&working);
+        let mut live = base.clone();
+        live.apply_persisted_delta(&before, &before, |_| Ok(None));
+        assert!(live.has_registered_external_codex_thread(live.get("feira").unwrap()));
+        live.apply_persisted_delta(&before, &after, |_| Ok(None));
+        let selected = live.get("feira").unwrap();
+        assert_eq!(selected.route, original.route);
+        assert_eq!(selected.updated_at, At::from_unix_millis(300));
+        assert!(!live.has_registered_external_codex_thread(selected));
+
+        let mut live = base.clone();
+        let empty = RouteTable::default();
+        live.apply_persisted_delta(&before, &empty, |_| Ok(None));
+        assert!(live.get("feira").is_none());
+        assert!(!live.has_registered_external_codex_thread(original));
+        live.apply_persisted_delta(&empty, &before, |_| Ok(None));
+        assert!(!live.has_registered_external_codex_thread(live.get("feira").unwrap()));
     }
 
     #[test]

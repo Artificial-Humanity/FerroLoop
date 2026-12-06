@@ -4988,7 +4988,7 @@ where
                         }
                     };
                 let before = routes.clone();
-                routes.entries.remove(&persona);
+                routes.unregister_route(&persona);
                 if let Err(error) = self.persist_route_change(before, &mut routes) {
                     return (
                         LocalResponse::Error {

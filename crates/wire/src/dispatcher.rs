@@ -7755,10 +7755,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         if report.observe_external_codex_refusal
             && report.route_dispatch_calls == 1
             && admit_direct.is_some()
-            && entry.explicit
-            && entry.hosted_id.is_none()
-            && entry.hydration_generation.is_none()
-            && entry.registered_hosted_native_id.is_none()
+            && routes.has_registered_external_codex_thread(&entry)
             && let Some(observation) = slot.and_then(|slot| report.route_observations.get_mut(slot))
         {
             observation.native_refusal = native_refusal;
@@ -15048,22 +15045,59 @@ exit 1"#,
             assert!(!out.exists(), "Delivered receipt must not be re-pushed");
         }
 
-        // Case 3: Distinguish an exact unloaded read from mismatch, a name-like
-        // selector, and an ambiguous steer. Receipt and fallback behavior stay the same.
+        // Case 3: Distinguish an exact unloaded read for this process's registration from
+        // mismatch, ambiguity, and passive discovery. Receipt and fallback behavior are shared.
         const EXACT: &str = "019b5a11-bc52-7000-8000-0000000000ee";
         const FOREIGN: &str = "019b5a11-bc52-7000-8000-0000000000ff";
-        for (requested, returned, status, observe, refusal) in [
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RouteFixture {
+            Registered,
+            DiscoveredBeforeSend,
+            ReloadedAfterDiscovery,
+        }
+        use RouteFixture::*;
+        let unloaded = Some(DispatchNativeRefusal::CodexThreadNotLoaded);
+        for (registered, requested, returned, status, observe, route_fixture, refusal) in [
+            (EXACT, EXACT, EXACT, "notLoaded", true, Registered, unloaded),
+            (EXACT, EXACT, EXACT, "notLoaded", false, Registered, None),
+            (EXACT, EXACT, FOREIGN, "notLoaded", true, Registered, None),
             (
+                "thread-refused",
+                "thread-refused",
+                "thread-refused",
+                "notLoaded",
+                true,
+                Registered,
+                None,
+            ),
+            (EXACT, EXACT, EXACT, "active", true, Registered, None),
+            (
+                EXACT,
                 EXACT,
                 EXACT,
                 "notLoaded",
                 true,
-                Some(DispatchNativeRefusal::CodexThreadNotLoaded),
+                DiscoveredBeforeSend,
+                unloaded,
             ),
-            (EXACT, EXACT, "notLoaded", false, None),
-            (EXACT, FOREIGN, "notLoaded", true, None),
-            ("thread-refused", "thread-refused", "notLoaded", true, None),
-            (EXACT, EXACT, "active", true, None),
+            (
+                EXACT,
+                FOREIGN,
+                FOREIGN,
+                "notLoaded",
+                true,
+                DiscoveredBeforeSend,
+                None,
+            ),
+            (
+                EXACT,
+                FOREIGN,
+                FOREIGN,
+                "notLoaded",
+                true,
+                ReloadedAfterDiscovery,
+                None,
+            ),
         ] {
             let tmp = TempDir::new().unwrap();
             let (bin, out) = fake_codex_queue_bin(tmp.path());
@@ -15101,7 +15135,48 @@ exit 1"#,
             let store = MemStore::default();
             let msg = mail_to(&store, "fiona");
             let mut routes = RouteTable::default();
-            routes.upsert_explicit("fiona", codex_route(requested), At::from_unix_millis(100));
+            routes
+                .register_route_checked(crate::identity::RegisterRouteCheckArgs {
+                    persona: "fiona".into(),
+                    route: codex_route(registered),
+                    explicit: true,
+                    replace: false,
+                    hosted_id: None,
+                    hydration_generation: None,
+                    hosted_session_verified: false,
+                    unverified_process: false,
+                    allow_host_probes: false,
+                    incumbent_dead_override: None,
+                    at: At::from_unix_millis(100),
+                })
+                .unwrap();
+            assert!(routes.has_registered_external_codex_thread(routes.get("fiona").unwrap()));
+            if route_fixture != Registered {
+                let index = tmp.path().join(".codex").join("session_index.jsonl");
+                fs::create_dir_all(index.parent().unwrap()).unwrap();
+                fs::write(
+                    index,
+                    serde_json::json!({
+                        "id": requested, "persona": "fiona", "updated_at": At::from_unix_millis(150)
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            if route_fixture == ReloadedAfterDiscovery {
+                routes.discover_routes(Some(tmp.path()), At::from_unix_millis(160));
+                let passive = routes.get("fiona").unwrap();
+                assert!(passive.explicit);
+                assert_eq!(passive.route.session_identity(), Some(("codex", requested)));
+                assert!(!routes.has_registered_external_codex_thread(passive));
+                let routes_path = tmp.path().join("routes.json");
+                routes.save(Some(&routes_path)).unwrap();
+                routes = RouteTable::load_for_write(Some(&routes_path)).unwrap();
+                let passive = routes.get("fiona").unwrap();
+                assert!(passive.explicit);
+                assert_eq!(passive.route.session_identity(), Some(("codex", requested)));
+                assert!(!routes.has_registered_external_codex_thread(passive));
+            }
 
             let mut report = DispatchReport {
                 observe_external_codex_refusal: observe,
