@@ -30,8 +30,9 @@ use ferrohost_muse_transcript_evidence::{identity_model_messages_text, is_accept
 use ferrohost_ollama_terminal as ollama_terminal;
 use fl_core::agent::{AgentRole, AgentStatus};
 use fl_core::at::At;
-use fl_core::state::validate_slug;
-use fl_core::store::AgentRegistry;
+use fl_core::ferrowire::WireDeliveryRuntime;
+use fl_core::state::{StateConcern, StatePayload, StateScope, validate_slug};
+use fl_core::store::{AgentRegistry, StateStore, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -423,6 +424,7 @@ impl RouteEntry {
             && self.explicit == other.explicit
             && self.hosted_id == other.hosted_id
             && self.hydration_generation == other.hydration_generation
+            && self.registered_hosted_native_id == other.registered_hosted_native_id
             && self.pid_start_time == other.pid_start_time
     }
 
@@ -442,7 +444,47 @@ impl RouteEntry {
             .then_some((hosted_id, generation))
     }
 
+    fn rejects_codex_hosted_update(&self, route: &VendorRoute, generation: Option<&str>) -> bool {
+        let Some(incumbent_generation) = self.registered_codex_generation() else {
+            return false;
+        };
+        let same_thread = self.route.session_identity() == route.session_identity();
+        match generation {
+            None => !same_thread,
+            Some(generation) if generation == incumbent_generation => !same_thread,
+            Some(generation) => compare_hydration_generations(generation, incumbent_generation)
+                .is_some_and(|order| order.is_le()),
+        }
+    }
+
+    fn registered_codex_generation(&self) -> Option<&str> {
+        if !matches!(self.route, VendorRoute::Codex { .. }) {
+            return None;
+        }
+        self.registered_hosted_launch(&self.persona)
+            .map(|(_, generation)| generation)
+    }
+
     fn inherit_hosted_metadata(&mut self, prior: &Self) {
+        if matches!(self.route, VendorRoute::Codex { .. })
+            && matches!(prior.route, VendorRoute::Codex { .. })
+        {
+            if self.route.session_identity() != prior.route.session_identity() {
+                return;
+            }
+            // A weak same-thread refresh may update the route details, but it
+            // cannot modify the hosted launch already bound to this thread.
+            if self.registered_hosted_launch(&self.persona).is_none()
+                && prior.registered_hosted_launch(&self.persona).is_some()
+            {
+                self.hosted_id.clone_from(&prior.hosted_id);
+                self.hydration_generation
+                    .clone_from(&prior.hydration_generation);
+                self.registered_hosted_native_id
+                    .clone_from(&prior.registered_hosted_native_id);
+                return;
+            }
+        }
         if self.hosted_id.is_none() {
             self.hosted_id = prior.hosted_id.clone();
         }
@@ -461,6 +503,113 @@ impl RouteEntry {
     }
 }
 
+/// The workspace-owned destination for a running or recovering hosted Codex assistant.
+pub struct HostedCodexAssistantBinding {
+    session_id: String,
+    generation: Option<String>,
+    native_thread: Option<String>,
+}
+
+impl HostedCodexAssistantBinding {
+    pub fn allows_route(&self, persona: &str, entry: Option<&RouteEntry>) -> bool {
+        entry.is_some_and(|entry| {
+            entry
+                .registered_hosted_launch(persona)
+                .is_some_and(|(hosted_id, generation)| {
+                    self.allows_registration(&entry.route, Some(hosted_id), Some(generation))
+                })
+        })
+    }
+
+    /// Admission for an explicit registration that already passed caller verification.
+    pub fn allows_registration(
+        &self,
+        route: &VendorRoute,
+        hosted_id: Option<&str>,
+        generation: Option<&str>,
+    ) -> bool {
+        hosted_id == Some(self.session_id.as_str())
+            && generation.is_some()
+            && generation == self.generation.as_deref()
+            && route.session_identity().is_some_and(|(vendor, thread)| {
+                vendor == codex_route::VENDOR_ID
+                    && self.native_thread.as_deref().is_none_or(|id| id == thread)
+            })
+    }
+}
+
+pub fn hosted_codex_assistant_binding<S: StateStore>(
+    store: &S,
+    persona: &str,
+) -> Result<Option<HostedCodexAssistantBinding>, StoreError> {
+    hosted_codex_delivery_binding(store, persona).map(|(binding, _)| binding)
+}
+
+/// Observe the local runtime together with the head used to claim first delivery.
+pub fn hosted_codex_delivery_binding<S: StateStore>(
+    store: &S,
+    persona: &str,
+) -> Result<
+    (
+        Option<HostedCodexAssistantBinding>,
+        Option<WireDeliveryRuntime>,
+    ),
+    StoreError,
+> {
+    let Some(persona) = normalize_persona(persona) else {
+        return Ok((None, None));
+    };
+    let slug = format!("hosted-session-codex-{persona}");
+    let state = store.get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)?;
+    let observed = Some(WireDeliveryRuntime {
+        slug,
+        head_revision: state.as_ref().map(|row| row.head_revision.clone()),
+    });
+    let Some(StatePayload::Runtime(runtime)) = state.map(|row| row.payload) else {
+        return Ok((None, observed));
+    };
+    let value = runtime.value;
+    let session_id = format!("codex:{persona}");
+    let running = value["status"].as_str() == Some("running");
+    let recovering = value["status"].as_str() == Some("stopped")
+        && value["restart_policy"].as_str() == Some("on-failure")
+        && matches!(
+            value["stop_reason"].as_str(),
+            Some("runtime_gone" | "crash_loop" | "prerequisite_unavailable")
+        );
+    if value["hosted"].as_bool() != Some(true)
+        || !(running || recovering)
+        || value["role"].as_str() != Some("assistant")
+        || value["session_id"]
+            .as_str()
+            .and_then(|raw| parse_hosted_identity(raw).ok())
+            .is_none_or(|(vendor, owner)| vendor != codex_route::VENDOR_ID || owner != persona)
+        || value["persona"]
+            .as_str()
+            .is_none_or(|name| !name.eq_ignore_ascii_case(&persona))
+        || value["vendor"].as_str().map(canonical_vendor_id) != Some(codex_route::VENDOR_ID)
+    {
+        return Ok((None, observed));
+    }
+    Ok((
+        Some(HostedCodexAssistantBinding {
+            session_id,
+            // Backoff still owns the persona, but the departed launch cannot deliver
+            // or register even if its native thread remains reachable.
+            generation: sanitize_generation_token(
+                running
+                    .then(|| value["hydration_generation"].as_str())
+                    .flatten(),
+            ),
+            native_thread: value["vendor_session_id"]
+                .as_str()
+                .filter(|thread| !thread.is_empty())
+                .map(str::to_owned),
+        }),
+        observed,
+    ))
+}
+
 pub fn same_opt_registration_identity(a: Option<&RouteEntry>, b: Option<&RouteEntry>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -473,11 +622,35 @@ fn passive_identity_beats(challenger: &RouteEntry, incumbent: &RouteEntry) -> bo
     challenger.identity_evidence_at() > incumbent.identity_evidence_at()
 }
 
+fn compare_hydration_generations(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    let left = uuid::Uuid::parse_str(left).ok()?;
+    let right = uuid::Uuid::parse_str(right).ok()?;
+    // Only the UUIDv7 generation format has a defined launch order.
+    (left.get_version_num() == 7 && right.get_version_num() == 7).then(|| left.cmp(&right))
+}
+
 fn incoming_beats_incumbent(
     challenger: &RouteEntry,
     incumbent: &RouteEntry,
     same_persona: bool,
 ) -> bool {
+    let challenger_generation = challenger.registered_codex_generation();
+    let incumbent_generation = incumbent.registered_codex_generation();
+    if challenger_generation.is_some() != incumbent_generation.is_some()
+        && (!same_persona
+            || challenger.route.session_identity() != incumbent.route.session_identity())
+    {
+        return challenger_generation.is_some();
+    }
+    if same_persona
+        && let (Some(challenger_generation), Some(incumbent_generation)) =
+            (challenger_generation, incumbent_generation)
+        && let Some(order) =
+            compare_hydration_generations(challenger_generation, incumbent_generation)
+        && !order.is_eq()
+    {
+        return order.is_gt();
+    }
     if challenger.explicit || incumbent.explicit {
         challenger.updated_at.unix_millis() > incumbent.updated_at.unix_millis()
     } else if same_persona
@@ -2215,6 +2388,15 @@ impl RouteTable {
                 .is_none_or(|result| result.normalize_or_reject(entry))
         });
         for (k, mut v) in other.entries {
+            if self.entries.get(&k).is_some_and(|existing| {
+                existing.rejects_codex_hosted_update(
+                    &v.route,
+                    v.registered_hosted_launch(&k)
+                        .map(|(_, generation)| generation),
+                )
+            }) {
+                continue;
+            }
             if self
                 .passive_agy_revalidation
                 .get(&k)
@@ -2390,13 +2572,50 @@ impl RouteTable {
     /// `base` and went through `discover_routes`, which both adds routes and prunes dead ones.
     /// A route that `base` held but `working` dropped is removed here too, unless the live table
     /// changed it meanwhile (a concurrent `RegisterRoute`), in which case the live entry wins.
-    /// Everything else merges as in [`RouteTable::merge_newer`].
-    pub fn merge_dispatch_result(&mut self, base: &Self, working: Self) {
+    /// A concurrent change involving an exact hosted Codex registration also wins over
+    /// scanned candidates for that persona or either session. Other routes merge as in
+    /// [`RouteTable::merge_newer`].
+    pub fn merge_dispatch_result(&mut self, base: &Self, mut working: Self) {
         self.last_discovery = self.last_discovery.max(working.last_discovery);
-        for (key, base_entry) in &base.entries {
-            if !working.entries.contains_key(key) && self.entries.get(key) == Some(base_entry) {
-                self.entries.remove(key);
+        // Determine actual scan prunes before suppressing any stale candidates.
+        let pruned: Vec<_> = base
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                !working.entries.contains_key(*key) && self.entries.get(*key) == Some(*entry)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        let mut protected_personas = BTreeSet::new();
+        let mut protected_sessions = BTreeSet::new();
+        for key in base.entries.keys().chain(self.entries.keys()) {
+            let before = base.entries.get(key);
+            let after = self.entries.get(key);
+            let entries = [before, after];
+            if !same_opt_registration_identity(before, after)
+                && entries
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.registered_codex_generation().is_some())
+            {
+                protected_personas.insert(key);
+                protected_sessions.extend(
+                    entries
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|entry| entry.route.session_identity()),
+                );
             }
+        }
+        working.entries.retain(|key, entry| {
+            !protected_personas.contains(key)
+                && !entry
+                    .route
+                    .session_identity()
+                    .is_some_and(|identity| protected_sessions.contains(&identity))
+        });
+        for key in pruned {
+            self.entries.remove(key);
         }
         self.merge_newer(working);
     }
@@ -2608,9 +2827,77 @@ impl RouteTable {
         Ok(true)
     }
 
+    /// Apply an explicit registration under the current workspace ownership check.
+    pub fn register_workspace_hosted_route_checked(
+        &mut self,
+        args: RegisterRouteCheckArgs,
+        lookup: impl Fn(&str) -> Result<Option<HostedCodexAssistantBinding>, StoreError>,
+    ) -> Result<Option<RouteRegistrationDiagnostic>, RegisterRouteRefusal> {
+        let refuse = |message| RegisterRouteRefusal {
+            message,
+            diagnostic: None,
+        };
+        let norm = normalize_persona(&args.persona)
+            .ok_or_else(|| refuse(format!("invalid persona name `{}`", args.persona)))?;
+        if let Some(identity) = args.route.session_identity() {
+            for (owner, incumbent) in &self.entries {
+                if owner != &norm
+                    && incumbent.route.session_identity() == Some(identity)
+                    && incumbent.registered_codex_generation().is_some()
+                    && lookup(owner)
+                        .map_err(|error| refuse(error.to_string()))?
+                        .is_some()
+                {
+                    return Err(refuse(format!(
+                        "session route belongs to hosted Codex assistant `{owner}`"
+                    )));
+                }
+            }
+        }
+        let binding = lookup(&norm).map_err(|error| refuse(error.to_string()))?;
+        let no_metadata = args.hosted_id.is_none() && args.hydration_generation.is_none();
+        let incumbent = self.get(&norm);
+        let allow_guarded_update = if let Some(binding) = &binding {
+            if no_metadata
+                && binding.allows_route(&norm, incumbent)
+                && incumbent.is_some_and(|entry| {
+                    entry.route.session_identity() == args.route.session_identity()
+                })
+            {
+                // An ambient observation of the exact thread has no new registration proof.
+                return Ok(None);
+            }
+            if !(args.hosted_session_verified
+                && binding.allows_registration(
+                    &args.route,
+                    args.hosted_id.as_deref(),
+                    args.hydration_generation.as_deref(),
+                ))
+            {
+                return Err(refuse(format!(
+                    "refused route registration for `{norm}`: hosted Codex launch does not match the current native binding"
+                )));
+            }
+            // Hub can disambiguate conflicting registrations for the same generation
+            // once it publishes the exact native thread.
+            binding.native_thread.is_some() && !binding.allows_route(&norm, incumbent)
+        } else {
+            !matches!(args.route, VendorRoute::Codex { .. }) || (args.replace && no_metadata)
+        };
+        self.register_route_checked_inner(args, allow_guarded_update)
+    }
+
     pub fn register_route_checked(
         &mut self,
         args: RegisterRouteCheckArgs,
+    ) -> Result<Option<RouteRegistrationDiagnostic>, RegisterRouteRefusal> {
+        self.register_route_checked_inner(args, false)
+    }
+
+    fn register_route_checked_inner(
+        &mut self,
+        args: RegisterRouteCheckArgs,
+        allow_guarded_update: bool,
     ) -> Result<Option<RouteRegistrationDiagnostic>, RegisterRouteRefusal> {
         let Some(norm) = normalize_persona(&args.persona) else {
             return Err(RegisterRouteRefusal {
@@ -2628,6 +2915,24 @@ impl RouteTable {
             .and_then(|raw| parse_hosted_identity(raw).ok())
             .map(|(v, p)| format!("{v}:{p}"));
         let new_generation = sanitize_generation_token(args.hydration_generation.as_deref());
+
+        let verified_hosted_codex = args.hosted_session_verified
+            && new_hosted_id
+                .as_deref()
+                .is_some_and(|id| id.strip_prefix("codex:") == Some(norm.as_str()))
+            && new_generation.is_some();
+        let verified_generation = new_generation.as_deref().filter(|_| verified_hosted_codex);
+        let guarded_update = self.entries.get(&norm).is_some_and(|incumbent| {
+            incumbent.rejects_codex_hosted_update(&args.route, verified_generation)
+        });
+        if guarded_update && !allow_guarded_update {
+            return Err(RegisterRouteRefusal {
+                message: format!(
+                    "refused route registration for `{norm}`: hosted Codex launch is bound to a different native thread"
+                ),
+                diagnostic: None,
+            });
+        }
 
         let mut clear_existing_meta = false;
         let mut recorded_diag: Option<RouteRegistrationDiagnostic> = None;
@@ -2696,13 +3001,22 @@ impl RouteTable {
             }
         }
 
-        self.upsert_explicit_with_meta(
+        let bind_hosted = !matches!(args.route, VendorRoute::Codex { .. }) || verified_hosted_codex;
+        if guarded_update {
+            // The workspace authorized changing the exact launch. Do not inherit
+            // the former hosted registration.
+            self.entries.remove(&norm);
+        }
+        self.upsert_inner_with_meta(
             &norm,
             args.route,
             args.at,
+            None,
+            true,
             new_hosted_id,
             new_generation,
             clear_existing_meta,
+            bind_hosted,
         );
         Ok(recorded_diag)
     }
@@ -2748,16 +3062,69 @@ impl RouteTable {
 
     /// Apply just the durable changes made between two snapshots. Preserve
     /// all unrelated routes and the receiver's local discovery state.
-    pub(crate) fn apply_persisted_delta(&mut self, before: &Self, after: &Self) {
+    pub(crate) fn apply_persisted_delta(
+        &mut self,
+        before: &Self,
+        after: &Self,
+        lookup: impl Fn(&str) -> Result<Option<HostedCodexAssistantBinding>, StoreError>,
+    ) {
+        let owned = |key: &str| !matches!(lookup(key), Ok(None));
+        let takes_session = |incumbent: &RouteEntry, challenger: &RouteEntry| {
+            incumbent.persona != challenger.persona
+                && incumbent.registered_codex_generation().is_some()
+                && incumbent.route.session_identity() == challenger.route.session_identity()
+                && owned(&incumbent.persona)
+        };
         for key in before.entries.keys() {
-            if !after.entries.contains_key(key) {
+            if !after.entries.contains_key(key)
+                && !self.entries.get(key).is_some_and(|incumbent| {
+                    after
+                        .entries
+                        .values()
+                        .any(|entry| takes_session(incumbent, entry))
+                })
+            {
                 self.entries.remove(key);
             }
         }
         for (key, entry) in &after.entries {
-            if before.entries.get(key) != Some(entry) {
-                self.entries.insert(key.clone(), entry.clone());
+            if before.entries.get(key) == Some(entry)
+                || (entry.route.session_identity().is_some()
+                    && self
+                        .entries
+                        .values()
+                        .any(|incumbent| takes_session(incumbent, entry)))
+            {
+                continue;
             }
+            let mut entry = entry.clone();
+            if let Some(existing) = self.entries.get(key) {
+                if existing.rejects_codex_hosted_update(
+                    &entry.route,
+                    entry
+                        .registered_hosted_launch(key)
+                        .map(|(_, generation)| generation),
+                ) && !lookup(key).is_ok_and(|binding| match binding {
+                    Some(binding) => {
+                        binding.native_thread.is_some() && binding.allows_route(key, Some(&entry))
+                    }
+                    None => {
+                        entry.explicit
+                            && (!matches!(entry.route, VendorRoute::Codex { .. })
+                                || (entry.hosted_id.is_none()
+                                    && entry.hydration_generation.is_none()))
+                    }
+                }) {
+                    continue;
+                }
+                if matches!(entry.route, VendorRoute::Codex { .. })
+                    && entry.route.session_identity() == existing.route.session_identity()
+                {
+                    entry.explicit |= existing.explicit;
+                    entry.inherit_hosted_metadata(existing);
+                }
+            }
+            self.entries.insert(key.clone(), entry);
         }
         if before.registration_diagnostics != after.registration_diagnostics {
             self.registration_diagnostics
@@ -2813,7 +3180,7 @@ impl RouteTable {
 
     /// Register a route selected by the caller rather than discovered by a passive scan.
     pub fn upsert_explicit(&mut self, persona: &str, route: VendorRoute, at: At) {
-        self.upsert_inner_with_meta(persona, route, at, None, true, None, None, false);
+        self.upsert_inner_with_meta(persona, route, at, None, true, None, None, false, false);
     }
 
     pub fn upsert_explicit_with_meta(
@@ -2834,6 +3201,7 @@ impl RouteTable {
             hosted_id,
             hydration_generation,
             clear_existing_meta,
+            true,
         );
     }
 
@@ -2863,6 +3231,7 @@ impl RouteTable {
             None,
             None,
             false,
+            false,
         );
     }
 
@@ -2877,6 +3246,7 @@ impl RouteTable {
         hosted_id: Option<String>,
         hydration_generation: Option<String>,
         clear_existing_meta: bool,
+        bind_hosted: bool,
     ) {
         if let Some(norm) = normalize_persona(persona) {
             if !requested_explicit
@@ -2907,6 +3277,7 @@ impl RouteTable {
                 .map(|(v, p)| format!("{v}:{p}"));
             let normalized_generation = sanitize_generation_token(hydration_generation.as_deref());
             let registered_hosted_native_id = if requested_explicit
+                && bind_hosted
                 && normalized_hosted_id.is_some()
                 && normalized_generation.is_some()
             {
@@ -2916,6 +3287,17 @@ impl RouteTable {
             };
             let mut preserved_pid_start = None;
             if let Some(existing) = self.entries.get(&norm) {
+                if existing.rejects_codex_hosted_update(
+                    &route,
+                    normalized_generation.as_deref().filter(|_| {
+                        registered_hosted_native_id.is_some()
+                            && normalized_hosted_id
+                                .as_deref()
+                                .is_some_and(|id| id.strip_prefix("codex:") == Some(norm.as_str()))
+                    }),
+                ) {
+                    return;
+                }
                 preserve_muse_tmux_fields(&mut route, &existing.route);
                 if route.route_pid().is_some() && route.route_pid() == existing.route.route_pid() {
                     preserved_pid_start = existing.pid_start_time;
@@ -14728,6 +15110,8 @@ mod tests {
             thread_id: thread.into(),
             cwd: None,
         };
+        let first_generation = "019b5a11-bc52-7000-8000-000000000001";
+        let next_generation = "019b5a11-bc52-7000-8000-000000000002";
         let mut table = RouteTable::default();
         table
             .register_route_checked(RegisterRouteCheckArgs {
@@ -14737,14 +15121,14 @@ mod tests {
                 explicit: true,
                 replace: true,
                 hosted_id: Some("codex:ada".into()),
-                hydration_generation: Some("gen-1".into()),
+                hydration_generation: Some(first_generation.into()),
                 hosted_session_verified: true,
                 unverified_process: false,
                 allow_host_probes: false,
                 incumbent_dead_override: None,
             })
             .unwrap();
-        let registered = Some(("codex:ada", "gen-1"));
+        let registered = Some(("codex:ada", first_generation));
         let raw = serde_json::to_vec(&table).unwrap();
         let mut table: RouteTable = serde_json::from_slice(&raw).unwrap();
         assert_eq!(
@@ -14758,21 +15142,130 @@ mod tests {
             registered
         );
 
-        let mut scanned = table.clone();
-        scanned.upsert_discovered("ada", route("native-external"), 3, &At::from_unix_millis(3));
-        assert_eq!(
-            scanned.get("ada").unwrap().registered_hosted_launch("ada"),
-            None
+        let assert_bound = |table: &RouteTable| {
+            let entry = table.get("ada").unwrap();
+            assert_eq!(
+                entry.route.session_identity(),
+                Some(("codex", "native-hosted"))
+            );
+            assert_eq!(entry.registered_hosted_launch("ada"), registered);
+        };
+        table.upsert_discovered("ada", route("native-external"), 3, &At::from_unix_millis(3));
+        assert_bound(&table);
+
+        assert!(
+            table
+                .register_route_checked(RegisterRouteCheckArgs {
+                    persona: "ada".into(),
+                    route: route("native-external"),
+                    at: At::from_unix_millis(4),
+                    explicit: true,
+                    replace: true,
+                    hosted_id: None,
+                    hydration_generation: None,
+                    hosted_session_verified: false,
+                    unverified_process: false,
+                    allow_host_probes: false,
+                    incumbent_dead_override: None,
+                })
+                .is_err()
         );
-        table.merge_newer(scanned);
-        let external = table.get("ada").unwrap();
-        assert_eq!(
-            external.route.session_identity(),
-            Some(("codex", "native-external"))
+        assert_bound(&table);
+
+        let empty = RouteTable::default();
+        let active_binding = |_: &str| {
+            Ok(Some(HostedCodexAssistantBinding {
+                session_id: "codex:ada".into(),
+                generation: Some(first_generation.into()),
+                native_thread: Some("native-hosted".into()),
+            }))
+        };
+        let mut alias = empty.clone();
+        alias.upsert_explicit(
+            "contender",
+            route("native-hosted"),
+            At::from_unix_millis(10),
         );
-        assert_eq!(external.hosted_id.as_deref(), Some("codex:ada"));
-        assert_eq!(external.hydration_generation.as_deref(), Some("gen-1"));
-        assert_eq!(external.registered_hosted_launch("ada"), None);
+        let before = table.clone();
+        table.apply_persisted_delta(&before, &alias, active_binding);
+        assert_bound(&table);
+        assert!(table.get("contender").is_none());
+        table.merge_newer(alias);
+        assert_bound(&table);
+        assert!(table.get("contender").is_none());
+
+        let mut independently_scanned = empty.clone();
+        independently_scanned.upsert_discovered(
+            "ada",
+            route("native-external"),
+            5,
+            &At::from_unix_millis(5),
+        );
+        let mut scan_first = independently_scanned.clone();
+        scan_first.merge_newer(table.clone());
+        assert_bound(&scan_first);
+
+        table.merge_newer(independently_scanned.clone());
+        assert_bound(&table);
+        table.apply_persisted_delta(&empty, &independently_scanned, active_binding);
+        assert_bound(&table);
+
+        let incumbent = table.clone();
+        let mut replacement = table.clone();
+        replacement
+            .register_route_checked(RegisterRouteCheckArgs {
+                persona: "ada".into(),
+                route: route("native-replacement"),
+                at: At::from_unix_millis(6),
+                explicit: true,
+                replace: true,
+                hosted_id: Some("codex:ada".into()),
+                hydration_generation: Some(next_generation.into()),
+                hosted_session_verified: true,
+                unverified_process: false,
+                allow_host_probes: false,
+                incumbent_dead_override: None,
+            })
+            .unwrap();
+        table.merge_newer(replacement);
+        let assert_replacement = |table: &RouteTable| {
+            let entry = table.get("ada").unwrap();
+            assert_eq!(
+                entry.route.session_identity(),
+                Some(("codex", "native-replacement"))
+            );
+            assert_eq!(
+                entry.registered_hosted_launch("ada"),
+                Some(("codex:ada", next_generation))
+            );
+        };
+        assert_replacement(&table);
+
+        let mut stale = incumbent;
+        stale.entries.get_mut("ada").unwrap().updated_at = At::from_unix_millis(100);
+        table.merge_newer(stale.clone());
+        let replacement_binding = |_: &str| {
+            Ok(Some(HostedCodexAssistantBinding {
+                session_id: "codex:ada".into(),
+                generation: Some(next_generation.into()),
+                native_thread: Some("native-replacement".into()),
+            }))
+        };
+        table.apply_persisted_delta(&empty, &stale, replacement_binding);
+        assert_replacement(&table);
+
+        let mut different_same_generation = RouteTable::default();
+        different_same_generation.upsert_explicit_with_meta(
+            "ada",
+            route("native-contender"),
+            At::from_unix_millis(101),
+            Some("codex:ada".into()),
+            Some(next_generation.into()),
+            true,
+        );
+        table.merge_newer(different_same_generation.clone());
+        table.apply_persisted_delta(&empty, &different_same_generation, replacement_binding);
+        assert_replacement(&table);
     }
 
     #[test]

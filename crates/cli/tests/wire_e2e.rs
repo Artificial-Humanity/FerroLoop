@@ -595,16 +595,58 @@ fn assert_daemon_binds_codex_native_route_from_hosted_generation(
         return;
     }
 
-    assert_eq!(foreign.status.code(), Some(3));
+    assert!(!foreign.status.success());
     let table = RouteTable::load(Some(&env.routes_file));
     assert_eq!(
         table
             .get("feira")
             .unwrap()
             .registered_hosted_launch("feira"),
-        None
+        Some(("codex:feira", generation.as_str()))
+    );
+    assert!(
+        !register("external-native-thread")
+            .output()
+            .unwrap()
+            .status
+            .success()
     );
 
+    hosted.vendor_session_id = Some("replacement-native-thread".into());
+    persist_hosted_session(&*store, &hosted, "owner").unwrap();
+    let wrong_current_native = register("hosted-native-thread")
+        .env("AGENT_HYDRATION_GENERATION", &newer_generation)
+        .output()
+        .unwrap();
+    assert!(!wrong_current_native.status.success());
+    let mut current = register("replacement-native-thread");
+    current.env("AGENT_HYDRATION_GENERATION", &newer_generation);
+    assert_eq!(run_json(current)["hydration_ack"], "written");
+    let table = RouteTable::load(Some(&env.routes_file));
+    let replacement = table.get("feira").unwrap();
+    assert_eq!(
+        replacement.route.session_identity(),
+        Some(("codex", "replacement-native-thread"))
+    );
+    assert_eq!(
+        replacement.registered_hosted_launch("feira"),
+        Some(("codex:feira", newer_generation.as_str()))
+    );
+
+    // Releasing the hosted route still permits external registration.
+    hosted.status = "stopped".into();
+    persist_hosted_session(&*store, &hosted, "owner").unwrap();
+    use fl_wire::daemon::{LocalClient, LocalRequest, LocalResponse};
+    let mut client =
+        LocalClient::connect(&env.sock_file, std::time::Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        client
+            .request(&LocalRequest::UnregisterRoute {
+                persona: "feira".into()
+            })
+            .unwrap(),
+        LocalResponse::RouteUnregistered
+    ));
     assert_eq!(
         run_json(register("external-native-thread"))["hydration_ack"],
         "not_written"

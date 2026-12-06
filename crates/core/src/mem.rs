@@ -6,10 +6,11 @@ use crate::at::At;
 use crate::authority::{DIRECTOR_SETTING_SLUG, director_setting_from_entry};
 use crate::escalation::{EscalationFault, Escalations, Mark, Tombstone, escalate_command};
 use crate::ferrowire::{
-    DeliveryReceipt, DeliveryStatus, MessageKind, SendWireArgs, ThreadId, WireFilter,
-    WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage,
-    check_group_address, check_local_wire_address, resolve_recipients, validate_sender_name,
-    validate_subject, validate_wire_body,
+    DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
+    WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
+    WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem,
+    WireMessage, check_group_address, check_local_wire_address, resolve_recipients,
+    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
 };
 use crate::finding::{Finding, FindingState};
 use crate::ids::{
@@ -116,6 +117,9 @@ struct Inner {
     wire_threads: BTreeSet<(ThreadId, MessageId)>,
     wire_replies: BTreeSet<(MessageId, MessageId)>,
     wire_awaiting_daemon: BTreeMap<MessageId, At>,
+    wire_awaiting_hosted: BTreeMap<MessageId, HostedDeliveryAdmission>,
+    wire_claimed_hosted: BTreeSet<MessageId>,
+    wire_peer_inbox_only: BTreeSet<MessageId>,
 
     delivery: ManagedMemory,
 
@@ -2024,6 +2028,7 @@ impl MemStore {
         &self,
         args: SendWireArgs,
         awaiting_daemon: bool,
+        hosted_queued_at: Option<At>,
         once: bool,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
         check_local_wire_address(&args.to)?;
@@ -2159,7 +2164,25 @@ impl MemStore {
             s.append_wire_receipt(rcpt.clone());
             receipts.push(rcpt);
         }
-        if awaiting_daemon {
+        let direct_queued_at = if awaiting_daemon {
+            Some(&msg.created_at)
+        } else {
+            hosted_queued_at.as_ref()
+        };
+        if let Some(queued_at) = direct_queued_at
+            && msg.to.is_direct()
+            && let [receipt] = receipts.as_slice()
+        {
+            s.wire_awaiting_hosted.insert(
+                msg.id.clone(),
+                HostedDeliveryAdmission {
+                    recipient_id: receipt.recipient_id.clone(),
+                    recipient_name: receipt.recipient_name.clone(),
+                    queued_at: queued_at.clone(),
+                    allow_external: awaiting_daemon,
+                },
+            );
+        } else if awaiting_daemon {
             s.wire_awaiting_daemon
                 .insert(msg.id.clone(), msg.created_at.clone());
         }
@@ -2173,7 +2196,7 @@ impl MessageStore for MemStore {
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, false, false)
+        self.send_wire_inner(args, false, None, false)
             .map(|value| value.expect("ordinary send always inserts"))
     }
 
@@ -2181,7 +2204,16 @@ impl MessageStore for MemStore {
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, true, false)
+        self.send_wire_inner(args, true, None, false)
+            .map(|value| value.expect("ordinary send always inserts"))
+    }
+
+    fn send_wire_recover_hosted(
+        &self,
+        args: SendWireArgs,
+        queued_at: At,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        self.send_wire_inner(args, false, Some(queued_at), false)
             .map(|value| value.expect("ordinary send always inserts"))
     }
 
@@ -2189,20 +2221,170 @@ impl MessageStore for MemStore {
         &self,
         args: SendWireArgs,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
-        self.send_wire_inner(args, true, true)
+        self.send_wire_inner(args, true, None, true)
+    }
+
+    fn mark_wire_awaiting_daemon(
+        &self,
+        message_id: &MessageId,
+        queued_at: At,
+    ) -> Result<(), StoreError> {
+        let mut s = self.inner.borrow_mut();
+        if !s.wire_awaiting_hosted.contains_key(message_id)
+            && !s.wire_claimed_hosted.contains(message_id)
+            && !s.wire_peer_inbox_only.contains(message_id)
+        {
+            s.wire_awaiting_daemon
+                .entry(message_id.clone())
+                .or_insert(queued_at);
+        }
+        Ok(())
     }
 
     fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
-        let s = self.inner.borrow();
-        Ok(s.wire_awaiting_daemon
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+        Ok(self
+            .list_wire_delivery_admissions()?
+            .into_iter()
+            .map(|row| (row.message_id, row.queued_at))
             .collect())
+    }
+
+    fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError> {
+        let s = self.inner.borrow();
+        let mut rows: Vec<_> = s
+            .wire_awaiting_daemon
+            .iter()
+            .map(|(id, at)| WireDeliveryAdmission {
+                message_id: id.clone(),
+                queued_at: at.clone(),
+                hosted: None,
+            })
+            .chain(
+                s.wire_awaiting_hosted
+                    .iter()
+                    .map(|(id, proof)| WireDeliveryAdmission {
+                        message_id: id.clone(),
+                        queued_at: proof.queued_at.clone(),
+                        hosted: Some(proof.clone()),
+                    }),
+            )
+            .collect();
+        rows.sort_by(|a, b| a.message_id.cmp(&b.message_id));
+        Ok(rows)
+    }
+
+    fn wire_unattempted_delivery_proofs(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        let s = self.inner.borrow();
+        Ok(messages
+            .iter()
+            .filter(|id| !s.wire_peer_inbox_only.contains(**id))
+            .filter_map(|id| {
+                let proof = s.wire_awaiting_hosted.get(*id)?;
+                let receipt = s
+                    .wire_inbox
+                    .get(&(proof.recipient_id.clone(), (*id).clone()))?;
+                (proof.matches(receipt) && receipt.is_unattempted()).then(|| receipt.clone())
+            })
+            .collect())
+    }
+
+    fn wire_guarded_delivery_messages(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        let s = self.inner.borrow();
+        Ok(messages
+            .iter()
+            .copied()
+            .filter(|id| {
+                s.wire_awaiting_hosted.contains_key(*id) || s.wire_claimed_hosted.contains(*id)
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn wire_peer_inbox_only_messages(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        let s = self.inner.borrow();
+        Ok(messages
+            .iter()
+            .copied()
+            .filter(|id| s.wire_peer_inbox_only.contains(*id))
+            .cloned()
+            .collect())
+    }
+
+    fn claim_wire_delivery_with_guard(
+        &self,
+        receipt: &DeliveryReceipt,
+        runtime: Option<&WireDeliveryRuntime>,
+        guard: WireDeliveryClaimGuard,
+    ) -> Result<WireDeliveryClaim, StoreError> {
+        let legacy_claim = guard.legacy_external_claim();
+        let mut s = self.inner.borrow_mut();
+        let key = (receipt.recipient_id.clone(), receipt.message_id.clone());
+        if !receipt.is_unattempted()
+            || s.wire_peer_inbox_only.contains(&receipt.message_id)
+            || !s.wire_inbox.get(&key).is_some_and(|current| {
+                current.recipient_id == receipt.recipient_id
+                    && current.recipient_name == receipt.recipient_name
+                    && current.is_unattempted()
+                    && (legacy_claim.is_none() || current == receipt)
+            })
+        {
+            return Ok(WireDeliveryClaim::Lost);
+        }
+        if legacy_claim.is_some()
+            && (runtime.is_none()
+                || s.wire_awaiting_daemon.contains_key(&receipt.message_id)
+                || s.wire_awaiting_hosted.contains_key(&receipt.message_id))
+        {
+            return Ok(WireDeliveryClaim::Lost);
+        }
+        if s.wire_claimed_hosted.contains(&receipt.message_id) != legacy_claim.unwrap_or(false)
+            || s.wire_awaiting_hosted
+                .get(&receipt.message_id)
+                .is_some_and(|proof| !proof.matches(receipt))
+        {
+            return Ok(WireDeliveryClaim::Lost);
+        }
+        if let Some(runtime) = runtime {
+            let key = (
+                StateScope::Workspace.as_wire(),
+                StateConcern::Runtime.as_wire().to_owned(),
+                runtime.slug.clone(),
+            );
+            if s.state_at_key(key).map(|entry| entry.head_revision) != runtime.head_revision {
+                return Ok(WireDeliveryClaim::RuntimeChanged);
+            }
+        }
+        if let Some(claimed) = legacy_claim {
+            if !claimed {
+                s.wire_claimed_hosted.insert(receipt.message_id.clone());
+            }
+            return Ok(WireDeliveryClaim::Claimed);
+        }
+        let hosted = s.wire_awaiting_hosted.remove(&receipt.message_id).is_some();
+        if hosted {
+            s.wire_claimed_hosted.insert(receipt.message_id.clone());
+        }
+        let daemon = s.wire_awaiting_daemon.remove(&receipt.message_id).is_some();
+        Ok(if hosted || daemon {
+            WireDeliveryClaim::Claimed
+        } else {
+            WireDeliveryClaim::Lost
+        })
     }
 
     fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError> {
         let mut s = self.inner.borrow_mut();
         s.wire_awaiting_daemon.remove(message_id);
+        s.wire_awaiting_hosted.remove(message_id);
         Ok(())
     }
 
@@ -2388,7 +2570,18 @@ impl MessageStore for MemStore {
         messages: &[WireMessage],
         receipts: &[DeliveryReceipt],
     ) -> Result<WireImportReport, StoreError> {
+        self.import_wire_batch_with_delivery(messages, receipts, None, &BTreeSet::new())
+    }
+
+    fn import_wire_batch_with_delivery(
+        &self,
+        messages: &[WireMessage],
+        receipts: &[DeliveryReceipt],
+        queued_at: Option<At>,
+        proved: &BTreeSet<MessageId>,
+    ) -> Result<WireImportReport, StoreError> {
         let mut batch = WireImportBatch::default();
+        let mut hosted_candidates = Vec::new();
         let mut s = self.inner.borrow_mut();
         let all_agents: Vec<AgentRecord> = s.agents.values().cloned().collect();
 
@@ -2431,7 +2624,19 @@ impl MessageStore for MemStore {
                     r.message_id == msg.id
                         && (r.recipient_id == rec_id || r.recipient_name == rec_name)
                 });
-                if !in_incoming && !s.wire_inbox.contains_key(&(rec_id.clone(), msg.id.clone())) {
+                let already_in_inbox = s.wire_inbox.contains_key(&(rec_id.clone(), msg.id.clone()));
+                if queued_at.is_some()
+                    && proved.contains(&msg.id)
+                    && !already_in_inbox
+                    && let Some((recipient, recipient_name)) =
+                        wire_import_hosted_recipient(msg, &rec_id, &rec_name, receipts, &all_agents)
+                    && !s
+                        .wire_inbox
+                        .contains_key(&(recipient.clone(), msg.id.clone()))
+                {
+                    hosted_candidates.push((msg.id.clone(), recipient, recipient_name));
+                }
+                if !in_incoming && !already_in_inbox {
                     let rcpt = DeliveryReceipt {
                         message_id: msg.id.clone(),
                         recipient_id: rec_id.clone(),
@@ -2460,7 +2665,27 @@ impl MessageStore for MemStore {
                 s.append_wire_receipt(merged);
             }
         }
-        Ok(batch.finish())
+        let mut report = batch.finish();
+        if let Some(queued_at) = queued_at {
+            for (id, recipient, name) in hosted_candidates {
+                let receipt = s.wire_inbox.get(&(recipient.clone(), id.clone())).cloned();
+                if report.admit_hosted_delivery(&id, &recipient, &name, receipt) {
+                    s.wire_awaiting_hosted.insert(
+                        id,
+                        HostedDeliveryAdmission {
+                            recipient_id: recipient,
+                            recipient_name: name,
+                            queued_at: queued_at.clone(),
+                            allow_external: false,
+                        },
+                    );
+                }
+            }
+            for id in crate::ferrowire::unproved_peer_direct_imports(messages, &report) {
+                s.wire_peer_inbox_only.insert(id.clone());
+            }
+        }
+        Ok(report)
     }
 
     fn prune_wire(&self, before: At) -> Result<usize, StoreError> {
@@ -2492,6 +2717,9 @@ impl MessageStore for MemStore {
                 s.wire_inbox.retain(|(_, m), _| m != &mid);
                 s.wire_rcpt_log.retain(|_, r| r.message_id != mid);
                 s.wire_awaiting_daemon.remove(&mid);
+                s.wire_awaiting_hosted.remove(&mid);
+                s.wire_claimed_hosted.remove(&mid);
+                s.wire_peer_inbox_only.remove(&mid);
             }
         }
         Ok(count)

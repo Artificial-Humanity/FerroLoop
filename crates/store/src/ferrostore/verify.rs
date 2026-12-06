@@ -809,6 +809,7 @@ fn redb_table(tx: &redb::ReadTransaction, name: &str) -> Result<Option<Rows>, St
         | doc::AREAS
         | doc::WIRE_MESSAGES
         | doc::WIRE_AWAITING_DAEMON
+        | doc::WIRE_AWAITING_HOSTED
         | doc::WORKFLOW_DEFS
         | doc::WORKFLOW_RUNS => {
             redb_rows!(tx, name, &str, &str, |k, v| Ok((
@@ -846,6 +847,9 @@ fn redb_table(tx: &redb::ReadTransaction, name: &str) -> Result<Option<Rows>, St
             pair(k.0, k.1),
             Value::Bool(v)
         ))),
+        doc::WIRE_CLAIMED_HOSTED | doc::WIRE_PEER_INBOX_ONLY => {
+            redb_rows!(tx, name, &str, (), |k, _v| Ok((k.to_string(), Value::Null)))
+        }
         doc::WIRE_THREADS | doc::WIRE_REPLIES => {
             redb_rows!(tx, name, (&str, &str), (), |k, _v| Ok((
                 pair(k.0, k.1),
@@ -874,7 +878,7 @@ fn redb_table(tx: &redb::ReadTransaction, name: &str) -> Result<Option<Rows>, St
 }
 
 /// Every redb table `migrate.rs` copies, in its order.
-const COPIED: [&str; 46] = [
+const COPIED: [&str; 49] = [
     doc::META,
     doc::IDS,
     doc::ALIASES,
@@ -918,6 +922,9 @@ const COPIED: [&str; 46] = [
     doc::WIRE_THREADS,
     doc::WIRE_REPLIES,
     doc::WIRE_AWAITING_DAEMON,
+    doc::WIRE_AWAITING_HOSTED,
+    doc::WIRE_CLAIMED_HOSTED,
+    doc::WIRE_PEER_INBOX_ONLY,
     doc::WORKFLOW_DEFS,
     doc::WORKFLOW_SLUGS,
     doc::WORKFLOW_RUNS,
@@ -937,7 +944,34 @@ fn table_parity(src: &RedbStore, state: &DocState) -> Result<Vec<TableParity>, S
     for name in COPIED {
         let redb = redb_table(&tx, name)?
             .ok_or_else(|| backend(format!("the verifier has no mapping for `{name}`")))?;
-        out.push(parity(name, redb, ferro_collection(state, name))?);
+        let ferro = ferro_collection(state, name);
+        if name == doc::WIRE_PEER_INBOX_ONLY {
+            for waiting in [doc::WIRE_AWAITING_DAEMON, doc::WIRE_AWAITING_HOSTED] {
+                if !redb.is_empty() {
+                    match tx.open_table(TableDefinition::<&str, &str>::new(waiting)) {
+                        Ok(table) => {
+                            for (id, _) in &redb {
+                                if table.get(id.as_str()).map_err(backend)?.is_some() {
+                                    return Err(backend(format!(
+                                        "redb inbox-only Wire message {id} has a {waiting} admission"
+                                    )));
+                                }
+                            }
+                        }
+                        Err(redb::TableError::TableDoesNotExist(_)) => {}
+                        Err(error) => return Err(backend(error)),
+                    }
+                }
+                for (id, _) in &ferro {
+                    if state.docs.get(waiting, id).is_some() {
+                        return Err(backend(format!(
+                            "FerroStore inbox-only Wire message {id} has a {waiting} admission"
+                        )));
+                    }
+                }
+            }
+        }
+        out.push(parity(name, redb, ferro)?);
     }
 
     // The schema version: redb's `meta.format_version`, FerroStore's `__meta`.

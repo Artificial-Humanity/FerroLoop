@@ -27,7 +27,7 @@ use fl_core::ferrostate::{
 };
 use fl_core::ferrowire::{
     DeliveryReceipt, DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, ThreadId,
-    WireAddress, WireFilter, validate_sender_name,
+    WireAddress, WireDeliveryClaim, WireFilter, validate_sender_name,
 };
 use fl_core::governor::Principal;
 use fl_core::ids::{GateId, Kind, MessageId, WorkflowId, WorkflowRunId};
@@ -68,7 +68,9 @@ use fl_wire::dispatcher::{
     push_operator_prompt_to_route, push_operator_prompt_with_intent, push_to_route_for_recipient,
 };
 use fl_wire::hosted_recovery_notice::NOTICE_STATE_SLUG_PREFIX;
-use fl_wire::identity::{RouteTable, normalize_persona};
+use fl_wire::identity::{
+    RouteTable, hosted_codex_assistant_binding, hosted_codex_delivery_binding, normalize_persona,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -2429,6 +2431,15 @@ fn scan_routes_once(
     }
 }
 
+#[cfg(test)]
+type BeforeWireDeliveryClaim = Box<dyn FnOnce(&AnyStore, &fl_core::ferrowire::WireMessage)>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_WIRE_DELIVERY_CLAIM: std::cell::RefCell<Option<BeforeWireDeliveryClaim>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn handle_post_wire_send(
     state: &HubState,
     authority: &HubAuthority,
@@ -2510,11 +2521,44 @@ fn handle_post_wire_send(
         at: now.clone(),
     };
 
-    let (msg, mut receipts) = match store.send_wire(args) {
+    let recipient = match &args.to {
+        WireAddress::AgentName(name) => Ok(Some(name.clone())),
+        WireAddress::AgentId(id) => store.get_agent(id).map(|agent| agent.map(|a| a.name_key)),
+        _ => Ok(None),
+    };
+    let Ok(recipient) = recipient else {
+        return store_open_failure();
+    };
+    let queue_for_daemon = if let Some(persona) = recipient {
+        let Ok(binding) = hosted_codex_assistant_binding(&*store, &persona) else {
+            return store_open_failure();
+        };
+        binding.is_some()
+    } else {
+        false
+    };
+    // Wire revalidates the launch before transport. Commit the message and its
+    // marker together so delivery can continue after a service restart.
+    let stored = if queue_for_daemon {
+        store.send_wire_awaiting_daemon(args)
+    } else if args.to.is_direct() {
+        store.send_wire_recover_hosted(args, now.clone())
+    } else {
+        store.send_wire(args)
+    };
+    let (msg, mut receipts) = match stored {
         Ok(res) => res,
         Err(e) => return HttpResponse::json(400, json!({ "error": e.to_string() })),
     };
     drop(store);
+    let respond = |message, receipts| {
+        let event_data = json!({ "message": message, "receipts": receipts });
+        state.broadcast("wire", "message_sent", event_data.clone());
+        HttpResponse::json(200, event_data)
+    };
+    if queue_for_daemon {
+        return respond(msg, receipts);
+    }
 
     // The saved route table first, as fl-wire's dispatcher does. The host is scanned at most once
     // per send, and the scan saved, only when a recipient is still to deliver (fl-wire's rule:
@@ -2545,6 +2589,12 @@ fn handle_post_wire_send(
     {
         scan_routes_once(&mut routes, home, &mut scan_started);
     }
+    let external_at_delivery = |store: &AnyStore, receipt: &DeliveryReceipt| {
+        matches!(
+            hosted_codex_assistant_binding(store, &receipt.recipient_name),
+            Ok(None)
+        )
+    };
     let mut any_updated = false;
     for rcpt in &receipts {
         if !deliverable(rcpt) {
@@ -2561,6 +2611,32 @@ fn handle_post_wire_send(
                 entry = fresh;
             }
         }
+        if msg.to.is_direct() {
+            let Ok(store) = state.open_store() else {
+                continue;
+            };
+            let claim_external = || {
+                let Ok((None, runtime)) =
+                    hosted_codex_delivery_binding(&*store, &rcpt.recipient_name)
+                else {
+                    return None;
+                };
+                #[cfg(test)]
+                if let Some(change_ownership) = BEFORE_WIRE_DELIVERY_CLAIM.take() {
+                    change_ownership(&store, &msg);
+                }
+                store
+                    .claim_wire_delivery_if_runtime(rcpt, runtime.as_ref())
+                    .ok()
+            };
+            let claim = match claim_external() {
+                Some(WireDeliveryClaim::RuntimeChanged) => claim_external(),
+                result => result,
+            };
+            if claim != Some(WireDeliveryClaim::Claimed) {
+                continue;
+            }
+        }
         let mut pushed =
             push_to_route_for_recipient(&entry.route, Some(rcpt.recipient_name.as_str()), &msg);
         if scan_started.is_none() && matches!(pushed, Err(PushError::NotConnected(_))) {
@@ -2570,6 +2646,10 @@ fn handle_post_wire_send(
             if let Some(fresh) = routes
                 .get(&rcpt.recipient_name)
                 .filter(|fresh| fresh.route != entry.route)
+                && (!msg.to.is_direct()
+                    || state
+                        .open_store()
+                        .is_ok_and(|store| external_at_delivery(&store, rcpt)))
             {
                 pushed = push_to_route_for_recipient(
                     &fresh.route,
@@ -2608,12 +2688,7 @@ fn handle_post_wire_send(
         receipts = fresh;
     }
 
-    let event_data = json!({
-        "message": msg,
-        "receipts": receipts,
-    });
-    state.broadcast("wire", "message_sent", event_data.clone());
-    HttpResponse::json(200, event_data)
+    respond(msg, receipts)
 }
 
 fn resolve_message_id(store: &AnyStore, raw: &str) -> Result<MessageId, String> {

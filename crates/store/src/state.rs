@@ -900,7 +900,7 @@ impl RedbStore {
         additive(tx, STATE_ENTRIES, &target)
     }
 
-    fn authority_state_in(
+    pub(crate) fn authority_state_in(
         &self,
         tx: &redb::WriteTransaction,
         slug: &str,

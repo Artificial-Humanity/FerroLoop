@@ -308,6 +308,27 @@ fn copy_tables(redb: &RedbStore, txn: &mut Txn) -> Result<(), StoreError> {
     );
     copy_rows!(
         tx,
+        TableDefinition::<&str, &str>::new(doc::WIRE_AWAITING_HOSTED),
+        |key, value| put_json_text(txn, doc::WIRE_AWAITING_HOSTED, key, value)
+    );
+    copy_rows!(
+        tx,
+        TableDefinition::<&str, ()>::new(doc::WIRE_CLAIMED_HOSTED),
+        |key, _value| {
+            doc::put_unit(txn, doc::WIRE_CLAIMED_HOSTED, key);
+            Ok(())
+        }
+    );
+    copy_rows!(
+        tx,
+        TableDefinition::<&str, ()>::new(doc::WIRE_PEER_INBOX_ONLY),
+        |key, _value| {
+            doc::put_unit(txn, doc::WIRE_PEER_INBOX_ONLY, key);
+            Ok(())
+        }
+    );
+    copy_rows!(
+        tx,
         TableDefinition::<&str, &str>::new(doc::WORKFLOW_DEFS),
         |key, value| put_json_text(txn, doc::WORKFLOW_DEFS, key, value)
     );

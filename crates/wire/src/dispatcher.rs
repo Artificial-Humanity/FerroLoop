@@ -57,7 +57,7 @@ use sha2::{Digest, Sha256};
 use fl_core::at::At;
 use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireMessage};
 use fl_core::ids::MessageId;
-use fl_core::store::{MessageStore, StoreError};
+use fl_core::store::{MessageStore, StateStore, StoreError};
 use fl_core::telemetry::AdapterKind;
 
 use crate::dispatch_diagnostics::{
@@ -2615,12 +2615,20 @@ fn record_unconfirmed_wire_delivery_with_raw(
     let mut ledger = UNCONFIRMED_WIRE_DELIVERIES
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    insert_unconfirmed_wire_delivery(&mut ledger, route_keys, entry);
+}
+
+fn insert_unconfirmed_wire_delivery(
+    ledger: &mut RouteDeliveryLedger,
+    route_keys: &[String],
+    entry: UnconfirmedWireDelivery,
+) {
     for key in route_keys {
         if key.is_empty() {
             continue;
         }
         if let Some((_, entries)) = ledger.iter_mut().find(|(k, _)| k == key) {
-            if let Some(existing) = entries.iter_mut().find(|e| e.wire_id == wire_id) {
+            if let Some(existing) = entries.iter_mut().find(|e| e.wire_id == entry.wire_id) {
                 *existing = entry.clone();
             } else {
                 while entries.len() >= MAX_UNCONFIRMED_PER_ROUTE {
@@ -7290,6 +7298,54 @@ fn dispatch_to_route_for_recipient_with_push_error(
 pub(crate) type DispatchReceiptWriter<'a> = dyn Fn(&MessageId, &str, DeliveryStatus, bool, At) -> Result<Option<DeliveryReceipt>, StoreError>
     + 'a;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectAdmission {
+    Permit,
+    Wait,
+    Skip,
+}
+
+pub(crate) type DirectRouteAdmission<'a> =
+    dyn Fn(&DeliveryReceipt, Option<&RouteEntry>, bool) -> DirectAdmission + 'a;
+
+/// An uncertain earlier transport may already have submitted the mail. Leave
+/// hosted recovery of that receipt to the operator.
+pub(crate) fn permits_direct_hosted_route(
+    binding: Option<&crate::identity::HostedCodexAssistantBinding>,
+    recipient: &str,
+    entry: Option<&RouteEntry>,
+    may_have_sent_keys: bool,
+) -> bool {
+    binding.is_none_or(|binding| !may_have_sent_keys && binding.allows_route(recipient, entry))
+}
+
+pub(crate) fn claim_direct_route(
+    store: &impl MessageStore,
+    receipt: &DeliveryReceipt,
+    lookup: impl Fn() -> Result<
+        (
+            Option<crate::identity::HostedCodexAssistantBinding>,
+            Option<fl_core::ferrowire::WireDeliveryRuntime>,
+        ),
+        StoreError,
+    >,
+    allows: impl Fn(Option<&crate::identity::HostedCodexAssistantBinding>) -> bool,
+) -> Result<DirectAdmission, StoreError> {
+    use fl_core::ferrowire::WireDeliveryClaim;
+    for _ in 0..2 {
+        let (binding, runtime) = lookup()?;
+        if !allows(binding.as_ref()) {
+            return Ok(DirectAdmission::Wait);
+        }
+        match store.claim_wire_delivery_if_runtime(receipt, runtime.as_ref())? {
+            WireDeliveryClaim::Claimed => return Ok(DirectAdmission::Permit),
+            WireDeliveryClaim::Lost => return Ok(DirectAdmission::Skip),
+            WireDeliveryClaim::RuntimeChanged => (),
+        }
+    }
+    Ok(DirectAdmission::Wait)
+}
+
 /// Attempt push delivery for all pending recipients of `msg` on this host,
 /// updating `store` receipts (`Acked` on verified push, `Pending` with `attempts + 1` on failure)
 /// and returning any modified `DeliveryReceipt`s.
@@ -7310,9 +7366,77 @@ pub fn dispatch_message_for_store<S: MessageStore>(
         &mut DispatchReport::default(),
         None,
         None,
+        None,
         dispatch_to_route_for_recipient_with_push_error,
     )
     .0
+}
+
+/// Dispatch inline against the workspace's current hosted Codex bindings.
+pub fn dispatch_message_for_workspace_store<S: MessageStore + StateStore>(
+    store: &S,
+    routes: &mut RouteTable,
+    home_override: Option<&Path>,
+    msg: &WireMessage,
+    now: At,
+) -> Result<(), StoreError> {
+    let claimed = std::cell::RefCell::new(None);
+    let failure = std::cell::RefCell::new(None);
+    dispatch_message_selected_with_status(
+        store,
+        routes,
+        home_override,
+        msg,
+        now,
+        None,
+        &mut DispatchReport::default(),
+        None,
+        None,
+        Some(&|receipt, entry, may_have_sent_keys| {
+            let recipient = &receipt.recipient_name;
+            let lookup = || crate::identity::hosted_codex_delivery_binding(store, recipient);
+            let allows = |binding: Option<&crate::identity::HostedCodexAssistantBinding>| {
+                permits_direct_hosted_route(binding, recipient, entry, may_have_sent_keys)
+            };
+            let result = if let Some(id) = claimed.borrow().as_ref() {
+                if id != &receipt.recipient_id {
+                    return DirectAdmission::Skip;
+                }
+                lookup().map(|(binding, _)| {
+                    if allows(binding.as_ref()) {
+                        DirectAdmission::Permit
+                    } else {
+                        DirectAdmission::Wait
+                    }
+                })
+            } else if entry.is_some() {
+                claim_direct_route(store, receipt, lookup, allows)
+            } else {
+                lookup().map(|(binding, _)| {
+                    if allows(binding.as_ref()) {
+                        DirectAdmission::Permit
+                    } else {
+                        DirectAdmission::Wait
+                    }
+                })
+            };
+            match result {
+                Ok(DirectAdmission::Permit) => {
+                    if entry.is_some() {
+                        claimed.replace(Some(receipt.recipient_id.clone()));
+                    }
+                    DirectAdmission::Permit
+                }
+                Ok(admission) => admission,
+                Err(error) => {
+                    failure.replace(Some(error));
+                    DirectAdmission::Wait
+                }
+            }
+        }),
+        dispatch_to_route_for_recipient_with_push_error,
+    );
+    failure.into_inner().map_or(Ok(()), Err)
 }
 
 /// Dispatch only one recipient; the daemon schedules each recipient independently.
@@ -7334,6 +7458,7 @@ pub(crate) fn dispatch_message_for_recipient<S: MessageStore>(
         recipient,
         &mut DispatchReport::default(),
         None,
+        None,
     )
 }
 
@@ -7348,6 +7473,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
     recipient: &str,
     report: &mut DispatchReport,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
+    admit_direct: Option<&DirectRouteAdmission<'_>>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
         store,
@@ -7359,6 +7485,7 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
         report,
         None,
         write_receipt,
+        admit_direct,
         dispatch_to_route_for_recipient_with_push_error,
     )
 }
@@ -7393,6 +7520,7 @@ pub(crate) fn dispatch_message_for_recipient_on_recovery_target<S: MessageStore>
             refusal: &mut refusal,
         }),
         Some(write_receipt),
+        None,
         dispatch_to_route_for_recipient_with_push_error,
     );
     match refusal {
@@ -7414,9 +7542,10 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
     recipient: &str,
     report: &mut DispatchReport,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
-    dispatch: impl FnMut(&VendorRoute, &WireMessage) -> Result<(), String>,
+    admit_direct: Option<&DirectRouteAdmission<'_>>,
+    mut dispatch: impl FnMut(&VendorRoute, &WireMessage) -> Result<(), String>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
-    dispatch_message_selected(
+    dispatch_message_selected_with_status(
         store,
         routes,
         home,
@@ -7424,8 +7553,14 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
         now,
         Some(recipient),
         report,
+        None,
         write_receipt,
-        dispatch,
+        admit_direct,
+        |route, _recipient, msg| {
+            dispatch(route, msg)
+                .map(|()| DeliveryStatus::Acked)
+                .map_err(PushError::Failed)
+        },
     )
 }
 
@@ -7452,6 +7587,7 @@ fn dispatch_message_selected<S: MessageStore>(
         report,
         None,
         write_receipt,
+        None,
         |route, _recipient, msg| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
@@ -7479,6 +7615,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     report: &mut DispatchReport,
     mut recovery: Option<FixedRecoveryDispatch<'_>>,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
+    admit_direct: Option<&DirectRouteAdmission<'_>>,
     mut dispatch: impl FnMut(
         &VendorRoute,
         Option<&str>,
@@ -7529,6 +7666,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         routes.discover_routes(home_override, now.clone());
     }
     let allow_probes = crate::identity::host_probes_allowed(home_override);
+    let admit_direct = admit_direct.filter(|_| msg.to.is_direct());
     let mut updated = Vec::new();
     let mut attempted = false;
     for rcpt in receipts {
@@ -7540,6 +7678,14 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         } else {
             routes.get(&rcpt.recipient_name)
         };
+        match admit_direct.map_or(DirectAdmission::Permit, |admit| admit(&rcpt, entry, false)) {
+            DirectAdmission::Permit => (),
+            DirectAdmission::Wait => {
+                report.waiting_for_hosted_registration = true;
+                continue;
+            }
+            DirectAdmission::Skip => continue,
+        }
         let Some(entry) = entry.cloned() else {
             continue;
         };
@@ -7601,6 +7747,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 if recovery.is_none()
                     && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
+                    && admit_direct.is_none_or(|admit| {
+                        admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
+                    })
                 {
                     let slot = report.record_call_started(&fresh);
                     pushed = dispatch(&fresh.route, Some(rcpt.recipient_name.as_str()), msg);
@@ -7652,7 +7801,10 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             increment_attempts,
             now.clone(),
         ) {
-            Ok(Some(new_rcpt)) => updated.push(new_rcpt),
+            Ok(Some(new_rcpt)) => {
+                report.composer_held_without_keys |= !increment_attempts;
+                updated.push(new_rcpt);
+            }
             Ok(None) => report.record_failure(FailureStage::ReceiptWriteMissing),
             Err(_) => report.record_failure(FailureStage::ReceiptWriteError),
         }
@@ -8528,6 +8680,14 @@ mod tests {
             self.calls.borrow_mut().push("send_awaiting_daemon");
             self.inner.send_wire_awaiting_daemon(args)
         }
+        fn mark_wire_awaiting_daemon(
+            &self,
+            _message_id: &MessageId,
+            _queued_at: At,
+        ) -> Result<(), StoreError> {
+            unreachable!("dispatcher receipt test never queues a message")
+        }
+
         fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
             self.inner.list_wire_awaiting_daemon()
         }
@@ -8613,6 +8773,7 @@ mod tests {
                 "diagnostic-recipient",
                 &mut report,
                 None,
+                None,
             );
             assert_eq!(attempted, Some(true));
             assert_eq!(updated.len(), 1);
@@ -8659,6 +8820,7 @@ mod tests {
             At::from_unix_millis(20),
             "diagnostic-recipient",
             &mut report,
+            None,
             None,
         );
         assert_eq!(result, (vec![], None));
@@ -12754,6 +12916,61 @@ mod tests {
             .0
     }
 
+    #[test]
+    fn hosted_codex_retry_rechecks_admission_after_discovery() {
+        let store = MemStore::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join(".codex");
+        fs::create_dir(&codex_home).unwrap();
+        let msg = mail_to(&store, "resident");
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "resident",
+            VendorRoute::codex("old-thread".to_owned(), None),
+            At::from_unix_millis(1),
+        );
+        let mut report = DispatchReport::default();
+        let mut calls = 0;
+        let (updated, attempted) = dispatch_message_for_recipient_with_test_dispatch(
+            &store,
+            &mut routes,
+            Some(tmp.path()),
+            &msg,
+            At::from_unix_millis(20),
+            "resident",
+            &mut report,
+            None,
+            Some(&|_, entry, may_have_sent_keys| {
+                if entry.and_then(|entry| entry.route.session_identity())
+                    == Some(("codex", "old-thread"))
+                {
+                    assert!(!may_have_sent_keys);
+                    DirectAdmission::Permit
+                } else {
+                    assert!(may_have_sent_keys);
+                    DirectAdmission::Wait
+                }
+            }),
+            |_, _| {
+                calls += 1;
+                fs::write(
+                    codex_home.join("session_index.jsonl"),
+                    r#"{"id":"discovered-thread","persona":"resident"}"#,
+                )
+                .unwrap();
+                Err("fixture transport failed".into())
+            },
+        );
+        assert_eq!(
+            routes.get("resident").unwrap().route.session_identity(),
+            Some(("codex", "discovered-thread"))
+        );
+        assert_eq!(attempted, Some(true));
+        assert_eq!(calls, 1);
+        assert_eq!(updated[0].status, DeliveryStatus::Pending);
+        assert_eq!(updated[0].attempts, 1);
+    }
+
     /// A webhook socket for a dispatch. The caller keeps the listener open until the dispatch
     /// returns, so every push connects, then reads them with [`pushed_lines`]. A helper thread
     /// that accepted one push and then closed the listener refused any later push, and that
@@ -14829,6 +15046,7 @@ exit 1"#,
                 At::from_unix_millis(200),
                 "fiona",
                 &mut report,
+                None,
                 None,
             );
             server.join().unwrap();
@@ -18272,6 +18490,7 @@ exit 1"#,
                 "quarantine",
                 &mut report,
                 None,
+                None,
             );
             assert_eq!(attempted, Some(true), "{label}");
             assert_eq!(updated.len(), 1, "{label}");
@@ -20305,42 +20524,50 @@ exit 1"#,
         let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        // 1. FIFO eviction invariants on `UNCONFIRMED_WIRE_DELIVERIES`:
+        // 1. FIFO eviction invariants in a local delivery ledger:
         //    (i) Route cap (`256`): inserting `"zzz-oldest-route"` FIRST and then 256 `"aaa-route-..."`
         //        entries MUST evict `"zzz-oldest-route"` (FIFO!), NEVER `"aaa-route-000"` alphabetically!
         //    (ii) Per-route cap (`8`): recording 10 distinct URNs on one route keeps the newest 8
         //        in exact FIFO order (`02..=09`), and re-recording an existing `wire_id` updates in place
         //        without duplicating or evicting.
-        UNCONFIRMED_WIRE_DELIVERIES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        record_unconfirmed_wire_delivery(
+        let mut ledger = RouteDeliveryLedger::new();
+        let record =
+            |ledger: &mut RouteDeliveryLedger, routes: &[String], id: &str, message: &str| {
+                insert_unconfirmed_wire_delivery(
+                    ledger,
+                    routes,
+                    build_delivery_descriptor(id, message, None),
+                );
+            };
+        record(
+            &mut ledger,
             &["zzz-oldest-route".to_string()],
             "urn:uuid:00000000-0000-7000-8000-000000000001",
             "[fl-wire mail/normal] from a (id: urn:uuid:00000000-0000-7000-8000-000000000001, thread: t): s\n\noldest",
         );
         for i in 0..MAX_UNCONFIRMED_WIRE_DELIVERIES {
             let wid = format!("urn:uuid:00000000-0000-7000-8000-100000000{i:03}");
-            record_unconfirmed_wire_delivery(
+            record(
+                &mut ledger,
                 &[format!("aaa-route-{i:03}")],
                 &wid,
                 &format!("[fl-wire mail/normal] from a (id: {wid}, thread: t): s\n\nbody {i}"),
             );
         }
         assert!(
-            !route_has_unconfirmed_wire_deliveries(&["zzz-oldest-route".to_string()]),
+            !ledger.iter().any(|(key, _)| key == "zzz-oldest-route"),
             "FIFO must evict oldest route zzz-oldest-route, never alphabetically first aaa-route-000"
         );
         assert!(
-            route_has_unconfirmed_wire_deliveries(&["aaa-route-000".to_string()]),
+            ledger.iter().any(|(key, _)| key == "aaa-route-000"),
             "aaa-route-000 must remain in ledger (inserted after zzz-oldest-route)"
         );
 
         let per_route_key = vec!["fifo-per-route".to_string()];
         for idx in 0..10usize {
             let wid = format!("urn:uuid:00000000-0000-7000-8000-2000000000{idx:02}");
-            record_unconfirmed_wire_delivery(
+            record(
+                &mut ledger,
                 &per_route_key,
                 &wid,
                 &format!(
@@ -20349,15 +20576,13 @@ exit 1"#,
             );
         }
         // Re-record `05` in place: must not grow beyond 8 or evict `02`.
-        record_unconfirmed_wire_delivery(
+        record(
+            &mut ledger,
             &per_route_key,
             "urn:uuid:00000000-0000-7000-8000-200000000005",
             "[fl-wire mail/normal] from a (id: urn:uuid:00000000-0000-7000-8000-200000000005, thread: t): s\n\nentry-05-updated",
         );
         {
-            let ledger = UNCONFIRMED_WIRE_DELIVERIES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
             let (_, entries) = ledger
                 .iter()
                 .find(|(k, _)| k == "fifo-per-route")
@@ -20638,6 +20863,7 @@ exit 1"#,
                 At::from_unix_millis(200),
                 "melisandre",
                 &mut report,
+                None,
                 None,
             );
             assert_eq!(attempted, Some(true), "{label}");
@@ -23912,6 +24138,7 @@ exit 1"#,
             "kacey",
             &mut report,
             None,
+            None,
             |_, _| Err(composer_occupied_by_non_wire_input_error()),
         );
         assert_eq!(attempted, Some(true));
@@ -23936,6 +24163,7 @@ exit 1"#,
             At::from_unix_millis(40),
             "kacey",
             &mut post_report,
+            None,
             None,
             |_, _| Err(composer_occupied_after_paste_error()),
         );
@@ -24000,6 +24228,7 @@ exit 1"#,
             At::from_unix_millis(30),
             "kacey",
             &mut report,
+            None,
             None,
             |_, _| {
                 let n = calls.get() + 1;

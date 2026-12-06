@@ -444,6 +444,7 @@ pub struct FenceDiagnostic {
 /// arbitrary errors, panic payloads or message contents.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DispatchReport {
+    pub(crate) waiting_for_hosted_registration: bool,
     pub(crate) failure_stages: Vec<FailureStage>,
     pub(crate) omitted_failure_stages: u64,
     pub(crate) omitted_failure_stages_saturated: bool,
@@ -455,6 +456,8 @@ pub(crate) struct DispatchReport {
     pub(crate) recognised_composer_payload: Option<&'static str>,
     /// A dispatch reported known session activity and sent no keys in that call.
     pub(crate) composer_busy: bool,
+    /// The receipt write succeeded after a composer hold with no possible key submission.
+    pub(crate) composer_held_without_keys: bool,
 }
 
 impl DispatchReport {

@@ -3,25 +3,27 @@
 use super::FerroStore;
 use super::doc::{
     self, AGENT_BY_NAME, AGENTS, AREAS, IDS, NEXT_WIRE_MSG_SEQ, NEXT_WIRE_RCPT_SEQ,
-    WIRE_AWAITING_DAEMON, WIRE_INBOX, WIRE_MESSAGES, WIRE_MSG_LOG, WIRE_MSG_SEQ, WIRE_RCPT_LOG,
-    WIRE_REPLIES, WIRE_THREADS,
+    WIRE_AWAITING_DAEMON, WIRE_AWAITING_HOSTED, WIRE_CLAIMED_HOSTED, WIRE_INBOX, WIRE_MESSAGES,
+    WIRE_MSG_LOG, WIRE_MSG_SEQ, WIRE_PEER_INBOX_ONLY, WIRE_RCPT_LOG, WIRE_REPLIES, WIRE_THREADS,
 };
+use super::traits_state::{state_by_key, state_key};
 use crate::{FORMAT_WITH_WIRE, decode, mint};
 use fl_core::agent::{AgentRecord, AgentStatus, AreaRecord};
 use fl_core::at::At;
 use fl_core::ferrowire::{
-    DeliveryReceipt, DeliveryStatus, MessageKind, SendWireArgs, ThreadId, WireAddress, WireFilter,
-    WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem, WireMessage,
-    check_group_address, check_local_wire_address, resolve_recipients, validate_sender_name,
-    validate_subject, validate_wire_body,
+    DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
+    WireAddress, WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard,
+    WireDeliveryRuntime, WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport,
+    WireInboxItem, WireMessage, check_group_address, check_local_wire_address, resolve_recipients,
+    validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
 };
 use fl_core::ids::{Kind, MessageId};
 use fl_core::iri::Iri;
-use fl_core::state::{StateError, validate_slug};
+use fl_core::state::{StateConcern, StateError, StateScope, validate_slug};
 use fl_core::store::{MessageStore, StoreError, WireReceiptSnapshot};
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn read_wire_receipt_rows(
     txn: &super::Txn,
@@ -183,6 +185,7 @@ impl FerroStore {
         &self,
         args: SendWireArgs,
         awaiting_daemon: bool,
+        hosted_queued_at: Option<At>,
         once: bool,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
         check_local_wire_address(&args.to)?;
@@ -323,7 +326,23 @@ impl FerroStore {
                 append_wire_receipt(txn, &rcpt)?;
                 receipts.push(rcpt);
             }
-            if awaiting_daemon {
+            let direct_queued_at = if awaiting_daemon {
+                Some(&msg.created_at)
+            } else {
+                hosted_queued_at.as_ref()
+            };
+            if let Some(queued_at) = direct_queued_at
+                && msg.to.is_direct()
+                && let [receipt] = receipts.as_slice()
+            {
+                let proof = HostedDeliveryAdmission {
+                    recipient_id: receipt.recipient_id.clone(),
+                    recipient_name: receipt.recipient_name.clone(),
+                    queued_at: queued_at.clone(),
+                    allow_external: awaiting_daemon,
+                };
+                doc::put_json(txn, WIRE_AWAITING_HOSTED, msg.id.as_str(), &proof)?;
+            } else if awaiting_daemon {
                 doc::put_json(txn, WIRE_AWAITING_DAEMON, msg.id.as_str(), &msg.created_at)?;
             }
             Ok(Some((msg, receipts)))
@@ -331,12 +350,23 @@ impl FerroStore {
     }
 }
 
+fn remove_wire_delivery_markers(txn: &mut super::Txn, id: &str) -> bool {
+    let mut found = false;
+    for table in [WIRE_AWAITING_DAEMON, WIRE_AWAITING_HOSTED] {
+        if txn.get(table, id).is_some() {
+            txn.delete(table, id);
+            found = true;
+        }
+    }
+    found
+}
+
 impl MessageStore for FerroStore {
     fn send_wire(
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, false, false)
+        self.send_wire_inner(args, false, None, false)
             .map(|value| value.expect("ordinary send always inserts"))
     }
 
@@ -344,7 +374,16 @@ impl MessageStore for FerroStore {
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, true, false)
+        self.send_wire_inner(args, true, None, false)
+            .map(|value| value.expect("ordinary send always inserts"))
+    }
+
+    fn send_wire_recover_hosted(
+        &self,
+        args: SendWireArgs,
+        queued_at: At,
+    ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
+        self.send_wire_inner(args, false, Some(queued_at), false)
             .map(|value| value.expect("ordinary send always inserts"))
     }
 
@@ -352,26 +391,183 @@ impl MessageStore for FerroStore {
         &self,
         args: SendWireArgs,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
-        self.send_wire_inner(args, true, true)
+        self.send_wire_inner(args, true, None, true)
+    }
+
+    fn mark_wire_awaiting_daemon(
+        &self,
+        message_id: &MessageId,
+        queued_at: At,
+    ) -> Result<(), StoreError> {
+        let id = message_id.as_str().to_owned();
+        self.with_write(|txn| {
+            if txn.get(WIRE_AWAITING_HOSTED, &id).is_none()
+                && txn.get(WIRE_CLAIMED_HOSTED, &id).is_none()
+                && txn.get(WIRE_PEER_INBOX_ONLY, &id).is_none()
+                && doc::get_json::<At>(txn, WIRE_AWAITING_DAEMON, &id)?.is_none()
+            {
+                doc::put_json(txn, WIRE_AWAITING_DAEMON, &id, &queued_at)?;
+            }
+            Ok(())
+        })
     }
 
     fn list_wire_awaiting_daemon(&self) -> Result<Vec<(MessageId, At)>, StoreError> {
+        Ok(self
+            .list_wire_delivery_admissions()?
+            .into_iter()
+            .map(|row| (row.message_id, row.queued_at))
+            .collect())
+    }
+
+    fn list_wire_delivery_admissions(&self) -> Result<Vec<WireDeliveryAdmission>, StoreError> {
         self.with_read(|txn| {
             let mut out = Vec::new();
-            for (id, doc) in txn.scan(WIRE_AWAITING_DAEMON) {
-                let iri = Iri::parse(&id).map_err(decode)?;
-                let at: At = serde_json::from_value(doc).map_err(decode)?;
-                out.push((MessageId(iri), at));
+            for (table, hosted_only) in
+                [(WIRE_AWAITING_DAEMON, false), (WIRE_AWAITING_HOSTED, true)]
+            {
+                for (id, value) in txn.scan(table) {
+                    let iri = Iri::parse(&id).map_err(decode)?;
+                    let (queued_at, hosted) = if hosted_only {
+                        let proof: HostedDeliveryAdmission =
+                            serde_json::from_value(value.clone()).map_err(decode)?;
+                        (proof.queued_at.clone(), Some(proof))
+                    } else {
+                        (serde_json::from_value(value.clone()).map_err(decode)?, None)
+                    };
+                    out.push(WireDeliveryAdmission {
+                        message_id: MessageId(iri),
+                        queued_at,
+                        hosted,
+                    });
+                }
             }
-            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out.sort_by(|a, b| a.message_id.cmp(&b.message_id));
             Ok(out)
         })
     }
 
-    fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError> {
-        let id = message_id.as_str().to_owned();
+    fn wire_unattempted_delivery_proofs(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<Vec<DeliveryReceipt>, StoreError> {
+        self.with_read(|txn| {
+            let mut proved = Vec::new();
+            for id in messages {
+                if txn.get(WIRE_PEER_INBOX_ONLY, id.as_str()).is_some() {
+                    continue;
+                }
+                let Some(proof) = doc::get_json::<HostedDeliveryAdmission>(
+                    txn,
+                    WIRE_AWAITING_HOSTED,
+                    id.as_str(),
+                )?
+                else {
+                    continue;
+                };
+                let key = doc::pair(proof.recipient_id.as_str(), id.as_str());
+                if let Some(receipt) = doc::get_json::<DeliveryReceipt>(txn, WIRE_INBOX, &key)?
+                    && proof.matches(&receipt)
+                    && receipt.is_unattempted()
+                {
+                    proved.push(receipt);
+                }
+            }
+            Ok(proved)
+        })
+    }
+
+    fn wire_guarded_delivery_messages(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        self.with_read(|txn| {
+            Ok(messages
+                .iter()
+                .copied()
+                .filter(|id| {
+                    txn.get(WIRE_AWAITING_HOSTED, id.as_str()).is_some()
+                        || txn.get(WIRE_CLAIMED_HOSTED, id.as_str()).is_some()
+                })
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn wire_peer_inbox_only_messages(
+        &self,
+        messages: &[&MessageId],
+    ) -> Result<BTreeSet<MessageId>, StoreError> {
+        self.with_read(|txn| {
+            Ok(messages
+                .iter()
+                .copied()
+                .filter(|id| txn.get(WIRE_PEER_INBOX_ONLY, id.as_str()).is_some())
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn claim_wire_delivery_with_guard(
+        &self,
+        receipt: &DeliveryReceipt,
+        runtime: Option<&WireDeliveryRuntime>,
+        guard: WireDeliveryClaimGuard,
+    ) -> Result<WireDeliveryClaim, StoreError> {
+        let legacy_claim = guard.legacy_external_claim();
         self.with_write(|txn| {
-            txn.delete(WIRE_AWAITING_DAEMON, &id);
+            let key = doc::pair(receipt.recipient_id.as_str(), receipt.message_id.as_str());
+            if !receipt.is_unattempted()
+                || !doc::get_json::<DeliveryReceipt>(txn, WIRE_INBOX, &key)?.is_some_and(
+                    |current| {
+                        current.recipient_id == receipt.recipient_id
+                            && current.recipient_name == receipt.recipient_name
+                            && current.is_unattempted()
+                            && (legacy_claim.is_none() || &current == receipt)
+                    },
+                )
+            {
+                return Ok(WireDeliveryClaim::Lost);
+            }
+            let id = receipt.message_id.as_str();
+            let hosted = doc::get_json::<HostedDeliveryAdmission>(txn, WIRE_AWAITING_HOSTED, id)?;
+            if legacy_claim.is_some()
+                && (runtime.is_none()
+                    || hosted.is_some()
+                    || txn.get(WIRE_AWAITING_DAEMON, id).is_some())
+            {
+                return Ok(WireDeliveryClaim::Lost);
+            }
+            if hosted.as_ref().is_some_and(|proof| !proof.matches(receipt))
+                || txn.get(WIRE_PEER_INBOX_ONLY, id).is_some()
+                || txn.get(WIRE_CLAIMED_HOSTED, id).is_some() != legacy_claim.unwrap_or(false)
+            {
+                return Ok(WireDeliveryClaim::Lost);
+            }
+            if let Some(runtime) = runtime {
+                let key = state_key(&StateScope::Workspace, StateConcern::Runtime, &runtime.slug)?;
+                if state_by_key(txn, &self.label, &key)?.map(|entry| entry.head_revision)
+                    != runtime.head_revision
+                {
+                    return Ok(WireDeliveryClaim::RuntimeChanged);
+                }
+            }
+            if hosted.is_some() || legacy_claim == Some(false) {
+                doc::put_unit(txn, WIRE_CLAIMED_HOSTED, id);
+            }
+            Ok(
+                if legacy_claim.is_some() || remove_wire_delivery_markers(txn, id) {
+                    WireDeliveryClaim::Claimed
+                } else {
+                    WireDeliveryClaim::Lost
+                },
+            )
+        })
+    }
+
+    fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError> {
+        self.with_write(|txn| {
+            remove_wire_delivery_markers(txn, message_id.as_str());
             Ok(())
         })
     }
@@ -599,6 +795,16 @@ impl MessageStore for FerroStore {
         messages: &[WireMessage],
         receipts: &[DeliveryReceipt],
     ) -> Result<WireImportReport, StoreError> {
+        self.import_wire_batch_with_delivery(messages, receipts, None, &BTreeSet::new())
+    }
+
+    fn import_wire_batch_with_delivery(
+        &self,
+        messages: &[WireMessage],
+        receipts: &[DeliveryReceipt],
+        queued_at: Option<At>,
+        proved: &BTreeSet<MessageId>,
+    ) -> Result<WireImportReport, StoreError> {
         if messages.is_empty() && receipts.is_empty() {
             return Ok(WireImportReport::default());
         }
@@ -606,6 +812,7 @@ impl MessageStore for FerroStore {
         let receipts = receipts.to_vec();
         self.with_write(|txn| {
             let mut batch = WireImportBatch::default();
+            let mut hosted_candidates = Vec::new();
             doc::raise_format(txn, FORMAT_WITH_WIRE)?;
             let all_agents = doc::scan_json::<AgentRecord>(txn, AGENTS)?;
             let areas = doc::scan_json::<AreaRecord>(txn, AREAS)?;
@@ -658,7 +865,25 @@ impl MessageStore for FerroStore {
                             && (rcpt.recipient_id == rec_id || rcpt.recipient_name == rec_name)
                     });
                     let key = doc::pair(rec_id.as_str(), msg.id.as_str());
-                    if !in_incoming && txn.get(WIRE_INBOX, &key).is_none() {
+                    let already_in_inbox = txn.get(WIRE_INBOX, &key).is_some();
+                    if queued_at.is_some()
+                        && proved.contains(&msg.id)
+                        && !already_in_inbox
+                        && let Some((recipient, recipient_name)) = wire_import_hosted_recipient(
+                            msg,
+                            &rec_id,
+                            &rec_name,
+                            &receipts,
+                            &all_agents,
+                        )
+                        && (recipient == rec_id
+                            || txn
+                                .get(WIRE_INBOX, &doc::pair(recipient.as_str(), msg.id.as_str()))
+                                .is_none())
+                    {
+                        hosted_candidates.push((msg.id.clone(), recipient, recipient_name));
+                    }
+                    if !in_incoming && !already_in_inbox {
                         let rcpt = DeliveryReceipt {
                             message_id: msg.id.clone(),
                             recipient_id: rec_id.clone(),
@@ -686,7 +911,26 @@ impl MessageStore for FerroStore {
                     append_wire_receipt(txn, &merged)?;
                 }
             }
-            Ok(batch.finish())
+            let mut report = batch.finish();
+            if let Some(queued_at) = &queued_at {
+                for (id, recipient, name) in hosted_candidates {
+                    let key = doc::pair(recipient.as_str(), id.as_str());
+                    let receipt = doc::get_json::<DeliveryReceipt>(txn, WIRE_INBOX, &key)?;
+                    if report.admit_hosted_delivery(&id, &recipient, &name, receipt) {
+                        let proof = HostedDeliveryAdmission {
+                            recipient_id: recipient,
+                            recipient_name: name,
+                            queued_at: queued_at.clone(),
+                            allow_external: false,
+                        };
+                        doc::put_json(txn, WIRE_AWAITING_HOSTED, id.as_str(), &proof)?;
+                    }
+                }
+                for id in fl_core::ferrowire::unproved_peer_direct_imports(&messages, &report) {
+                    doc::put_unit(txn, WIRE_PEER_INBOX_ONLY, id.as_str());
+                }
+            }
+            Ok(report)
         })
     }
 
@@ -716,7 +960,9 @@ impl MessageStore for FerroStore {
             for msg in &to_prune {
                 txn.delete(WIRE_MESSAGES, msg.id.as_str());
                 txn.delete(IDS, msg.id.as_str());
-                txn.delete(WIRE_AWAITING_DAEMON, msg.id.as_str());
+                remove_wire_delivery_markers(txn, msg.id.as_str());
+                txn.delete(WIRE_CLAIMED_HOSTED, msg.id.as_str());
+                txn.delete(WIRE_PEER_INBOX_ONLY, msg.id.as_str());
                 txn.delete(
                     WIRE_THREADS,
                     doc::pair(msg.thread_id.as_str(), msg.id.as_str()),

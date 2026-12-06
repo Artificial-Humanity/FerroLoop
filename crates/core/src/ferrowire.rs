@@ -3,11 +3,11 @@
 
 use crate::agent::{AgentRecord, AgentRole, AgentStatus, AreaRecord};
 use crate::at::At;
-use crate::ids::{AgentId, MessageId};
+use crate::ids::{AgentId, MessageId, RevisionId};
 use crate::iri::Iri;
 use crate::state::{StateError, validate_slug};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 use std::str::FromStr;
 
@@ -78,6 +78,10 @@ pub enum WireAddress {
 pub const COUNCIL_AREA: &str = "council";
 
 impl WireAddress {
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::AgentName(_) | Self::AgentId(_))
+    }
+
     pub fn is_tree(&self) -> bool {
         matches!(self, Self::Tree { .. })
     }
@@ -337,6 +341,11 @@ pub struct DeliveryReceipt {
 }
 
 impl DeliveryReceipt {
+    /// A receipt that can still be claimed before the first transport attempt.
+    pub fn is_unattempted(&self) -> bool {
+        self.status == DeliveryStatus::Pending && self.attempts == 0 && self.acked_at.is_none()
+    }
+
     /// Deterministic, commutative monotonic receipt merge (spec §1.3).
     pub fn merge(&self, incoming: &DeliveryReceipt) -> DeliveryReceipt {
         let status = if self.status.rank() >= incoming.status.rank() {
@@ -416,6 +425,133 @@ impl fmt::Display for WireImportRejectReason {
     }
 }
 
+/// Durable proof of the recipient selected when direct mail was first accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedDeliveryAdmission {
+    pub recipient_id: Iri,
+    pub recipient_name: String,
+    pub queued_at: At,
+    /// The sender explicitly delegated delivery to the daemon, including external routes.
+    #[serde(default)]
+    pub allow_external: bool,
+}
+
+impl HostedDeliveryAdmission {
+    pub fn matches(&self, receipt: &DeliveryReceipt) -> bool {
+        self.recipient_id == receipt.recipient_id && self.recipient_name == receipt.recipient_name
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireDeliveryAdmission {
+    pub message_id: MessageId,
+    pub queued_at: At,
+    pub hosted: Option<HostedDeliveryAdmission>,
+}
+
+/// The workspace runtime revision observed during a direct route check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireDeliveryRuntime {
+    pub slug: String,
+    pub head_revision: Option<RevisionId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireDeliveryClaim {
+    Claimed,
+    Lost,
+    RuntimeChanged,
+}
+
+/// The provenance authorizing a process to claim a direct delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireDeliveryClaimGuard {
+    AwaitingDaemon,
+    /// A transaction-new legacy peer envelope with its exact offered receipt
+    /// and a runtime revision observed before scheduling. This path must not
+    /// consume a daemon marker or create a recoverable hosted admission.
+    LegacyPeerExternal {
+        claimed: bool,
+    },
+}
+
+impl WireDeliveryClaimGuard {
+    /// Expected tombstone state for a legacy external delivery. An existing
+    /// claim can be used only with the live worker's transport knowledge.
+    pub fn legacy_external_claim(self) -> Option<bool> {
+        match self {
+            Self::AwaitingDaemon => None,
+            Self::LegacyPeerExternal { claimed } => Some(claimed),
+        }
+    }
+}
+
+/// A peer's receipt history alone does not authorize automatic delivery. Mark
+/// first-seen direct envelopes unless this transaction admitted a current proof.
+pub fn unproved_peer_direct_imports<'a>(
+    messages: &'a [WireMessage],
+    report: &'a WireImportReport,
+) -> impl Iterator<Item = &'a MessageId> {
+    messages.iter().filter_map(|message| {
+        (message.to.is_direct()
+            && report.new_legacy.contains(&message.id)
+            && !report.hosted_delivery.contains(&message.id))
+        .then_some(&message.id)
+    })
+}
+
+/// Receipt key eligible for a newly imported direct message. A name-addressed
+/// peer may have accepted mail before it knew this persona's registry ID. Its
+/// deterministic fallback identifies the same persona and remains the inbox key.
+/// For an unknown explicit ID, a positive peer attestation can name the persona
+/// until its registry row arrives, provided a local row does not contradict it.
+pub fn wire_import_hosted_recipient(
+    message: &WireMessage,
+    recipient: &Iri,
+    name: &str,
+    incoming: &[DeliveryReceipt],
+    all_agents: &[AgentRecord],
+) -> Option<(Iri, String)> {
+    if !message.to.is_direct() {
+        return None;
+    }
+    let unresolved_id = matches!(&message.to, WireAddress::AgentId(id) if id.as_str() == name);
+    let mut resolved_name = (!unresolved_id).then_some(name);
+    if resolved_name.is_some_and(|name| validate_slug(name).ok().as_deref() != Some(name)) {
+        return None;
+    }
+    let fallback =
+        matches!(&message.to, WireAddress::AgentName(_)).then(|| fallback_agent_iri(name));
+    let mut key = None;
+    for receipt in incoming
+        .iter()
+        .filter(|receipt| receipt.message_id == message.id)
+    {
+        let receipt_name = receipt.recipient_name.as_str();
+        if resolved_name.is_some_and(|name| name != receipt_name)
+            || !receipt.is_unattempted()
+            || (&receipt.recipient_id != recipient
+                && fallback.as_ref() != Some(&receipt.recipient_id))
+            || key.is_some_and(|key| key != &receipt.recipient_id)
+        {
+            return None;
+        }
+        resolved_name = Some(receipt_name);
+        key = Some(&receipt.recipient_id);
+    }
+    let resolved_name = resolved_name?;
+    if unresolved_id
+        && (validate_slug(resolved_name).ok().as_deref() != Some(resolved_name)
+            || all_agents
+                .iter()
+                .any(|agent| agent.name_key == resolved_name && &agent.id.0 != recipient))
+    {
+        return None;
+    }
+    Some((key.unwrap_or(recipient).clone(), resolved_name.to_owned()))
+}
+
 /// One message or receipt of an imported batch that was skipped, and why.
 ///
 /// `detail` is the validation text, never a message body.
@@ -435,6 +571,10 @@ pub struct WireImportRejection {
 pub struct WireImportReport {
     /// Messages stored for the first time by this call.
     pub imported_messages: usize,
+    /// New legacy messages, identified in the import transaction.
+    pub new_legacy: BTreeSet<MessageId>,
+    /// New direct messages durably admitted for hosted delivery in this import.
+    pub hosted_delivery: BTreeSet<MessageId>,
     /// Receipts stored or advanced by this call.
     pub imported_receipts: usize,
     pub rejected: Vec<WireImportRejection>,
@@ -469,6 +609,29 @@ impl WireImportReport {
     }
 
     /// Whether the message `id` itself was skipped (not just a receipt for it).
+    /// Admit only canonical new direct receipts after this batch has converged.
+    pub fn admit_hosted_delivery(
+        &mut self,
+        id: &MessageId,
+        recipient: &Iri,
+        name: &str,
+        final_receipt: Option<DeliveryReceipt>,
+    ) -> bool {
+        if self.new_legacy.contains(id)
+            && !self.rejects_message(id)
+            && final_receipt.is_some_and(|receipt| {
+                receipt.recipient_id == *recipient
+                    && receipt.recipient_name == name
+                    && receipt.is_unattempted()
+            })
+        {
+            self.hosted_delivery.insert(id.clone());
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn rejects_message(&self, id: &MessageId) -> bool {
         self.rejected
             .iter()
@@ -561,6 +724,7 @@ impl WireImportBatch {
             );
             self.targets.insert(message.id.clone(), ReceiptTarget::Tree);
         } else {
+            self.report.new_legacy.insert(message.id.clone());
             self.targets
                 .insert(message.id.clone(), ReceiptTarget::Legacy);
         }

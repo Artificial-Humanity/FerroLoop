@@ -696,6 +696,9 @@ fn known_collection(c: &str) -> bool {
             | doc::WIRE_THREADS
             | doc::WIRE_REPLIES
             | doc::WIRE_AWAITING_DAEMON
+            | doc::WIRE_AWAITING_HOSTED
+            | doc::WIRE_CLAIMED_HOSTED
+            | doc::WIRE_PEER_INBOX_ONLY
             | doc::IDS
             | doc::ALIASES
             | doc::HANDLES
@@ -1047,6 +1050,42 @@ fn validate_domain(
             let _ = parse!(fl_core::At);
             reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
         }
+        doc::WIRE_CLAIMED_HOSTED => {
+            if !value.is_null() {
+                return Err(l.verification());
+            }
+            reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
+        }
+        doc::WIRE_PEER_INBOX_ONLY => {
+            l.charge_query_work((id.len() as u64 + 1) * 3)?;
+            if !value.is_null()
+                || state.docs.get(doc::WIRE_MESSAGES, id).is_none()
+                || state.docs.get(doc::WIRE_AWAITING_DAEMON, id).is_some()
+                || state.docs.get(doc::WIRE_AWAITING_HOSTED, id).is_some()
+            {
+                return Err(l.verification());
+            }
+        }
+        doc::WIRE_AWAITING_HOSTED => {
+            let row = parse!(fl_core::ferrowire::HostedDeliveryAdmission);
+            reference("/key", doc::WIRE_MESSAGES, &json!(id))?;
+            // Delivery reads this exact local key, even when the receipt has advanced.
+            let inbox_key = doc::pair(row.recipient_id.as_str(), id);
+            l.charge_query_work(inbox_key.len() as u64 + 1)?;
+            let receipt: DeliveryReceipt = typed(
+                state
+                    .docs
+                    .get(doc::WIRE_INBOX, &inbox_key)
+                    .ok_or_else(|| l.verification())?,
+                l,
+            )?;
+            if receipt.recipient_id != row.recipient_id
+                || receipt.message_id.as_str() != id
+                || (receipt.is_unattempted() && !row.matches(&receipt))
+            {
+                return Err(l.verification());
+            }
+        }
         doc::ALIASES => reference("", doc::IDS, value)?,
         doc::HANDLES => reference("", doc::IDS, value)?,
         doc::HANDLE_OF => {
@@ -1074,7 +1113,9 @@ mod tests {
     use fl_core::{
         At,
         agent::{AgentRole, RegisterAgentArgs},
-        ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress},
+        ferrowire::{
+            DeliveryReceipt, DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
+        },
         state::{
             HandoffEntry, MergeMode, RuntimeEntry, SensitivityPatch, StateScope, UpsertStateArgs,
         },
@@ -1595,6 +1636,131 @@ mod tests {
         assert!(
             expectations_from_reader(&read, expected.descriptor, &profile(), &limits()).is_err()
         );
+    }
+    #[test]
+    fn hosted_delivery_admission_requires_exact_inbox_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FerroStore::open(dir.path().join("hosted-wire.fls")).unwrap();
+        let register = |display_name: &str| {
+            store
+                .register_agent(RegisterAgentArgs {
+                    display_name: display_name.into(),
+                    email: None,
+                    project: "fixture".into(),
+                    role: AgentRole::Assistant,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace: false,
+                    at: At::from_unix_millis(1),
+                    by: "test".into(),
+                })
+                .unwrap()
+        };
+        let recipient = register("Recipient");
+        let other = register("Other");
+        let (message, receipts) = store
+            .send_wire_recover_hosted(
+                SendWireArgs {
+                    id: None,
+                    sender_id: Some(other.id.clone()),
+                    sender_name: "other".into(),
+                    sender_host: None,
+                    to: WireAddress::AgentName("recipient".into()),
+                    kind: MessageKind::Mail,
+                    urgency: MessageUrgency::Normal,
+                    durable: true,
+                    subject: "fixture mail".into(),
+                    body: "fixture body".into(),
+                    reply_to: None,
+                    thread_id: None,
+                    deadline_at: None,
+                    at: At::from_unix_millis(2),
+                },
+                At::from_unix_millis(2),
+            )
+            .unwrap();
+        let receipt = &receipts[0];
+        let recipient_key = doc::pair(recipient.id.as_str(), message.id.as_str());
+        let renamed = DeliveryReceipt {
+            recipient_name: "renamed".into(),
+            ..receipt.clone()
+        };
+        assert!(renamed.is_unattempted());
+        store
+            .put_doc(doc::WIRE_INBOX, &recipient_key, &json!(renamed))
+            .unwrap();
+        assert!(matches!(
+            capture(&store).expectations(&profile(), &limits()),
+            Err(RecoveryError::Verification { .. })
+        ));
+
+        store
+            .put_doc(doc::WIRE_INBOX, &recipient_key, &json!(receipt))
+            .unwrap();
+        capture(&store).expectations(&profile(), &limits()).unwrap();
+        store
+            .put_doc(doc::WIRE_PEER_INBOX_ONLY, message.id.as_str(), &json!(null))
+            .unwrap();
+        assert!(matches!(
+            capture(&store).expectations(&profile(), &limits()),
+            Err(RecoveryError::Verification { .. })
+        ));
+        store
+            .delete_doc(doc::WIRE_PEER_INBOX_ONLY, message.id.as_str())
+            .unwrap();
+        let advanced = store
+            .update_wire_receipt(
+                &message.id,
+                "recipient",
+                DeliveryStatus::Delivered,
+                true,
+                At::from_unix_millis(3),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(advanced.status, DeliveryStatus::Delivered);
+        assert_eq!(advanced.attempts, 1);
+        assert_eq!(store.list_wire_delivery_admissions().unwrap().len(), 1);
+
+        // An advanced receipt can still be present when admission cleanup has not run.
+        let renamed_advanced = DeliveryReceipt {
+            recipient_name: renamed.recipient_name,
+            ..advanced.clone()
+        };
+        store
+            .put_doc(doc::WIRE_INBOX, &recipient_key, &json!(renamed_advanced))
+            .unwrap();
+        capture(&store).expectations(&profile(), &limits()).unwrap();
+
+        let other_key = doc::pair(other.id.as_str(), message.id.as_str());
+        let other_receipt = json!(DeliveryReceipt {
+            recipient_id: other.id.iri().clone(),
+            recipient_name: "other".into(),
+            ..advanced
+        });
+        store
+            .put_doc(doc::WIRE_INBOX, &other_key, &other_receipt)
+            .unwrap();
+        store
+            .put_doc(doc::IDS, &other_key, &json!("message"))
+            .unwrap();
+        store
+            .put_doc(doc::ALIASES, &recipient_key, &json!(other_key))
+            .unwrap();
+        capture(&store).expectations(&profile(), &limits()).unwrap();
+
+        store.delete_doc(doc::WIRE_INBOX, &recipient_key).unwrap();
+        assert!(matches!(
+            capture(&store).expectations(&profile(), &limits()),
+            Err(RecoveryError::Verification { .. })
+        ));
+        store
+            .put_doc(doc::WIRE_INBOX, &recipient_key, &other_receipt)
+            .unwrap();
+        assert!(matches!(
+            capture(&store).expectations(&profile(), &limits()),
+            Err(RecoveryError::Verification { .. })
+        ));
     }
     #[test]
     fn project_references_require_resolution_exception_or_dependency() {
