@@ -3016,9 +3016,12 @@ export const App: React.FC<AppProps> = ({
     return res;
   };
 
-  const refreshQueueAfterMutation = async (targetId: string, owner: TranscriptReadOwner) => {
+  const refreshQueueAfterMutation = async (targetId: string, owner: TranscriptReadOwner, resolvedSessionId?: string) => {
     if (!ownsSnapshot(owner.authEpoch)) return;
     queueReadTargetsRef.current.add(targetId);
+    // A persona-targeted mutation can finish as its exact session becomes visible.
+    const exactTarget = typeof resolvedSessionId === "string" ? resolvedSessionId.trim() : "";
+    if (exactTarget) queueReadTargetsRef.current.add(exactTarget);
     const ownsSelection = () => sameTranscriptOwner(owner, ownerRef.current) && !isTranscriptResetPending(owner);
     if (!ownsSelection()) return;
     const refresh = { owner, pending: true };
@@ -3042,16 +3045,16 @@ export const App: React.FC<AppProps> = ({
     const targetId = activeSession?.id || selectedAgent?.name_key;
     if (!targetId) return;
     const submittedOwner = { ...ownerRef.current };
-    await apiClient.cancelQueuedPrompt(targetId, promptId);
-    void refreshQueueAfterMutation(targetId, submittedOwner);
+    const receipt = await apiClient.cancelQueuedPrompt(targetId, promptId);
+    void refreshQueueAfterMutation(targetId, submittedOwner, receipt?.session_id);
   };
 
   const handleUpdateQueued = async (promptId: string, prompt: string) => {
     const targetId = activeSession?.id || selectedAgent?.name_key;
     if (!targetId) return;
     const submittedOwner = { ...ownerRef.current };
-    await apiClient.updateQueuedPrompt(targetId, promptId, prompt);
-    void refreshQueueAfterMutation(targetId, submittedOwner);
+    const receipt = await apiClient.updateQueuedPrompt(targetId, promptId, prompt);
+    void refreshQueueAfterMutation(targetId, submittedOwner, receipt?.session_id);
   };
 
   const handleReviewPr = async (number: number, payload: PrReviewRequest) => {

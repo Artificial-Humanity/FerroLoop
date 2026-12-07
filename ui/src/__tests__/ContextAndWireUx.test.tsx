@@ -2194,9 +2194,12 @@ describe("App transcript observation ownership", () => {
   const observed = (content: string) => response({ session_id: "session-a", turns: content ? [turn({ index: 0, content })] : [], queue: [], is_busy: false });
   function harness(
     initialRead?: (target: string) => Promise<Response>,
-    { adapter = "claude", send }: { adapter?: string; send?: (request: PromptRequest) => Response } = {},
+    { adapter = "claude", send, sessionDiscovered = true }:
+      { adapter?: string; send?: (request: PromptRequest) => Response; sessionDiscovered?: boolean } = {},
   ) {
-    let sessions = [{ id: "session-a", source: "route", adapter, persona: "ferris", status: "active", updated_at: "t1" }];
+    let sessions = sessionDiscovered
+      ? [{ id: "session-a", source: "route", adapter, persona: "ferris", status: "active", updated_at: "t1" }]
+      : [];
     let rosterRoutes: typeof sessions = [];
     let read: (target: string) => Promise<Response> = initialRead ?? (async () => observed("Last good history"));
     let readSessions = async () => response({ sessions });
@@ -3293,6 +3296,59 @@ describe("App transcript observation ownership", () => {
     expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
     await act(async () => {
       followup.resolve(observed("Buffered frame follow-up history"));
+      await followup.promise;
+    });
+  });
+
+  it.each(["cancel", "edit"] as const)("fences a buffered exact-session frame after a persona-targeted %s", async (operation) => {
+    const item = { id: "alias-mutation", session_id: "session-a", prompt: "Old alias queue", by: "owner", created_at: "now" };
+    const updated = { ...item, prompt: "Edited alias queue" };
+    const h = harness(async () => response({ session_id: "session-a", turns: [turn({ index: 0, content: "Persona history" })],
+      queue: [item], is_busy: false }), { sessionDiscovered: false });
+    await screen.findByText(item.prompt);
+    const mutation = deferred<{
+      session_id: string; status: string; prompt_id: string; queue: typeof item[]; queued_prompt: typeof item;
+    }>();
+    const cancel = vi.spyOn(h.api, "cancelQueuedPrompt").mockReturnValue(mutation.promise);
+    const edit = vi.spyOn(h.api, "updateQueuedPrompt").mockReturnValue(mutation.promise);
+    if (operation === "cancel") {
+      fireEvent.click(screen.getByTestId("queued-cancel-alias-mutation"));
+      expect(cancel).toHaveBeenCalledExactlyOnceWith("ferris", item.id);
+    } else {
+      fireEvent.click(screen.getByTestId("queued-edit-alias-mutation"));
+      fireEvent.change(screen.getByTestId("queued-edit-input-alias-mutation"), { target: { value: updated.prompt } });
+      fireEvent.click(screen.getByTestId("queued-save-alias-mutation"));
+      expect(edit).toHaveBeenCalledExactlyOnceWith("ferris", item.id, updated.prompt);
+    }
+
+    const queue = operation === "edit" ? [updated] : [];
+    h.setSessions([{ id: "session-a", source: "route", adapter: "claude", persona: "ferris", status: "active", updated_at: "t1" }]);
+    h.setRead(async () => response({ session_id: "session-a", turns: [turn({ index: 0, content: "Discovered session history" })],
+      queue, is_busy: false }));
+    h.refresh();
+    await screen.findByText("Discovered session history");
+    await act(async () => {
+      mutation.resolve({ session_id: "session-a", status: "ok", prompt_id: item.id, queue: [item], queued_prompt: updated });
+      await mutation.promise;
+    });
+
+    if (operation === "edit") {
+      fireEvent.click(screen.getByTestId("queued-edit-cancel-alias-mutation"));
+      expect(screen.getByText(updated.prompt)).toBeInTheDocument();
+    }
+
+    const followup = deferred<Response>();
+    const read = vi.fn(() => followup.promise);
+    h.setRead(read);
+    h.refresh({ session_id: "session-a", persona: "ferris", effective_body: "Buffered alias prompt",
+      delivered: true, queue: [item], is_busy: true });
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    expect(within(screen.getByTestId("turn-card-1")).getByText("Buffered alias prompt")).toBeInTheDocument();
+    expect(screen.queryByText(item.prompt)).toBeNull();
+    if (operation === "edit") expect(screen.getByText(updated.prompt)).toBeInTheDocument();
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+    await act(async () => {
+      followup.resolve(observed("Exact session follow-up history"));
       await followup.promise;
     });
   });
