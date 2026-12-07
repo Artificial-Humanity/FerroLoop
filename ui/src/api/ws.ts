@@ -95,6 +95,7 @@ export class HubWsClient {
     if (this.ws) {
       const previous = this.ws;
       this.ws = null;
+      this.setConnected(false);
       try {
         previous.close();
       } catch {

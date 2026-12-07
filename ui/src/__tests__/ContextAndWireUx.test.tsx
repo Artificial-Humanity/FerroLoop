@@ -17,7 +17,7 @@ import {
   THEME_STORAGE_KEY,
   transcriptPollIntervalMs,
 } from "../App";
-import type { HubWsClient } from "../api/ws";
+import { HubWsClient } from "../api/ws";
 import {
   ChatPane,
   coalesceTurnsWithToolOutputs,
@@ -31,6 +31,12 @@ import { ThinkingBlock } from "../components/ThinkingBlock";
 import { summarizeWireContent } from "../components/TurnCard";
 import type { PromptRequest, PromptResponse, SessionTranscriptResponse, TranscriptTurn } from "../types/api";
 import { TEST_WORKSPACE_AGENTS } from "./fixtures/testAgents";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => { resolve = complete; });
+  return { promise, resolve };
+}
 
 function turn(partial: Partial<TranscriptTurn> & { index: number }): TranscriptTurn {
   return {
@@ -2009,6 +2015,155 @@ describe("Agent switch transcript isolation", () => {
   });
 });
 
+describe("App Wire snapshot ownership", () => {
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+  const wireItem = (subject: string) => ({
+    message: { id: subject, thread_id: subject, sender_name: "jarvis", to: "ferris", kind: "mail",
+      urgency: "normal", durable: true, subject, body: "Fixture mail", created_at: "2026-12-07T06:00:00Z" },
+    receipt: { message_id: subject, recipient_id: "urn:fl:agent:ferris", recipient_name: "ferris",
+      status: "delivered", attempts: 1, updated_at: "2026-12-07T06:00:00Z", acked_at: null },
+  });
+  const authority = { tier: "owner", login: "owner" };
+  const selectedAgent = TEST_WORKSPACE_AGENTS.find((agent) => agent.name_key === "ferris")!;
+
+  function harness(authenticated = true, rejectPair = false) {
+    let wireResponse = async () => json({ messages: [] });
+    let rosterResponse = async () => json({ agents: TEST_WORKSPACE_AGENTS });
+    const sockets: WebSocket[] = [];
+    const ws = new HubWsClient({
+      autoReconnect: false,
+      webSocketFactory: () => {
+        const socket = { readyState: WebSocket.OPEN, close: vi.fn(), send: vi.fn() } as unknown as WebSocket;
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), window.location.href).pathname;
+      if (path === "/api/v1/auth/session") return json({ authenticated, ...(authenticated ? { authority } : {}) });
+      if (path === "/api/v1/auth/pair") return rejectPair
+        ? json({ message: "Fixture pairing denied" }, 401)
+        : json({ authenticated: true, authority });
+      if (path === "/api/v1/agents") return rosterResponse();
+      if (path === "/api/v1/wire/messages") return wireResponse();
+      if (path.endsWith("/transcript")) return json({ session_id: "session-a", turns: [], queue: [], is_busy: false });
+      return json({});
+    });
+    const api = new HubApiClient({ fetchImpl: fetchImpl as typeof fetch });
+    const view = render(<App apiClient={api} wsClient={ws} />);
+    const socket = () => sockets[sockets.length - 1];
+    return {
+      ...view,
+      wireCalls: () => fetchImpl.mock.calls.filter(([input]) => String(input).endsWith("/api/v1/wire/messages")),
+      setWireResponse: (next: typeof wireResponse) => { wireResponse = next; },
+      setRosterResponse: (next: typeof rosterResponse) => { rosterResponse = next; },
+      open: () => act(() => socket().onopen?.(new Event("open"))),
+      reopen: () => act(() => {
+        socket().onclose?.(new CloseEvent("close"));
+        ws.connect();
+        socket().onopen?.(new Event("open"));
+      }),
+      wireFrame: () => act(() => socket().onmessage?.(new MessageEvent("message", {
+        data: JSON.stringify({ channel: "wire", event: "wire.message" }),
+      }))),
+    };
+  }
+
+  const openWire = async () => {
+    fireEvent.click(await screen.findByTestId("agent-row-ferris"));
+    fireEvent.click(screen.getByTestId("split-view-toggle"));
+    fireEvent.click(screen.getByTestId("right-panel-tab-mail"));
+  };
+
+  const pairWithCode = () => {
+    fireEvent.click(screen.getByTestId("settings-modal-btn"));
+    fireEvent.click(screen.getByTestId("settings-tab-auth"));
+    fireEvent.click(screen.getByTestId("settings-open-pairing-btn"));
+    fireEvent.change(screen.getByLabelText("1-Hour Pairing Code"), { target: { value: "fixture-code" } });
+    fireEvent.click(screen.getByRole("button", { name: "Pair with Code" }));
+  };
+
+  it("requests exactly one authenticated inbox snapshot on a socket reopen", async () => {
+    const h = harness();
+    await openWire();
+    h.open();
+    expect(h.wireCalls()).toHaveLength(1);
+    h.setWireResponse(async () => json({ messages: [wireItem("Mail delivered offline")] }));
+    h.reopen();
+    expect(await screen.findByText("Mail delivered offline")).toBeInTheDocument();
+    h.open();
+    expect(h.wireCalls()).toHaveLength(2);
+    expect(h.wireCalls()[1][1]?.cache).toBe("no-store");
+  });
+
+  it("does not refresh the inbox on an unauthenticated socket reopen", async () => {
+    const h = harness(false);
+    await screen.findByRole("dialog", { name: "Pair with FerroLoop Hub" });
+    await waitFor(() => expect(h.wireCalls()).toHaveLength(1));
+    h.open();
+    h.reopen();
+    expect(h.wireCalls()).toHaveLength(1);
+  });
+
+  it("ignores old roster and inbox results across cookie-based re-pairing", async () => {
+    const h = harness();
+    await openWire();
+    h.open();
+    const oldRoster = deferred<Response>();
+    const oldInbox = deferred<Response>();
+    h.setRosterResponse(() => oldRoster.promise);
+    h.setWireResponse(() => oldInbox.promise);
+    h.wireFrame();
+    expect(h.wireCalls()).toHaveLength(2);
+
+    const newAgent = TEST_WORKSPACE_AGENTS.find((agent) => agent.name_key === "kayla")!;
+    h.setRosterResponse(async () => json({ agents: [selectedAgent, newAgent] }));
+    h.setWireResponse(async () => json({ messages: [wireItem("New owner's inbox")] }));
+    pairWithCode();
+    await screen.findByText("New owner's inbox");
+    expect(screen.getByTestId("agent-row-kayla")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-row-felicia")).toBeNull();
+    h.open();
+    expect(h.wireCalls()).toHaveLength(3);
+
+    await act(async () => {
+      oldRoster.resolve(json({ agents: TEST_WORKSPACE_AGENTS }));
+      oldInbox.resolve(json({ messages: [wireItem("Old owner's inbox")] }));
+      await Promise.all([oldRoster.promise, oldInbox.promise]);
+    });
+    expect(screen.getByText("New owner's inbox")).toBeInTheDocument();
+    expect(screen.queryByText("Old owner's inbox")).toBeNull();
+    expect(screen.queryByTestId("agent-row-felicia")).toBeNull();
+
+    h.setWireResponse(async () => json({ messages: [wireItem("Mail after re-pairing")] }));
+    h.reopen();
+    await screen.findByText("Mail after re-pairing");
+    expect(h.wireCalls()).toHaveLength(4);
+  });
+
+  it("keeps the confirmed inbox and resumes reconnect snapshots after a rejected pair", async () => {
+    const h = harness(true, true);
+    await openWire();
+    h.open();
+    h.setWireResponse(async () => json({ messages: [wireItem("Confirmed inbox")] }));
+    h.wireFrame();
+    await screen.findByText("Confirmed inbox");
+    pairWithCode();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Pair with Code" })).toBeEnabled());
+    expect(screen.getByText("Confirmed inbox")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-row-ferris")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Close Pairing Modal"));
+
+    h.setWireResponse(async () => json({ messages: [wireItem("Mail after rejected pair")] }));
+    h.reopen();
+    await screen.findByText("Mail after rejected pair");
+    expect(h.wireCalls()).toHaveLength(3);
+  });
+});
+
 describe("App transcript observation ownership", () => {
   const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   const observed = (content: string) => response({ session_id: "session-a", turns: content ? [turn({ index: 0, content })] : [], queue: [], is_busy: false });
@@ -3032,7 +3187,8 @@ describe("App transcript observation ownership", () => {
     h.setRead(async () => { started = true; return pending; }); h.refresh();
     await waitFor(() => expect(started).toBe(true));
     const queue = operation === "cancel" ? [] : [{ ...item, prompt: "Edited operation queue" }];
-    vi.spyOn(h.api, operation === "cancel" ? "cancelQueuedPrompt" : "updateQueuedPrompt").mockResolvedValue({ queue, is_busy: true } as never);
+    vi.spyOn(h.api, operation === "cancel" ? "cancelQueuedPrompt" : "updateQueuedPrompt").mockResolvedValue({ queue: [item], is_busy: false } as never);
+    const readQueue = vi.spyOn(h.api, "getSessionQueue").mockResolvedValue({ session_id: "session-a", queue, is_busy: true });
     if (operation === "edit") {
       fireEvent.click(screen.getByTestId("queued-edit-operation-read"));
       fireEvent.change(screen.getByTestId("queued-edit-input-operation-read"), { target: { value: "Edited operation queue" } });
@@ -3042,12 +3198,91 @@ describe("App transcript observation ownership", () => {
       fireEvent.click(screen.getByTestId("queued-cancel-operation-read"));
       await waitFor(() => expect(screen.queryByText("Original operation queue")).toBeNull());
     }
+    expect(readQueue).toHaveBeenCalledExactlyOnceWith("session-a");
     await act(async () => { release(response({ session_id: "session-a", turns: [turn({ index: 0, content: "Obsolete operation history" })], queue: [item], is_busy: false })); await pending; });
     expect(screen.queryByText("Obsolete operation history")).toBeNull();
     expect(screen.getByText("Operation owner history")).toBeInTheDocument();
     expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy");
     expect(screen.queryByText("Original operation queue")).toBeNull();
     h.unmount();
+  });
+
+  it("keeps a row canceled when the older edit queue GET resolves last", async () => {
+    const item = { id: "overlap", session_id: "session-a", prompt: "Queue before edit", by: "owner", created_at: "now" };
+    const canceled = { ...item, id: "other-row", prompt: "Queue to cancel" };
+    const h = harness(async () => response({ session_id: "session-a",
+      turns: [turn({ index: 0, content: "Queue operation history" })], queue: [item, canceled], is_busy: false }));
+    await screen.findByText("Queue before edit");
+    const edited = { ...item, prompt: "Queue after edit" };
+    const oldQueue = deferred<{ session_id: string; queue: typeof item[]; is_busy: boolean }>();
+    const readQueue = vi.spyOn(h.api, "getSessionQueue")
+      .mockReturnValueOnce(oldQueue.promise)
+      .mockResolvedValueOnce({ session_id: "session-a", queue: [edited], is_busy: false });
+    vi.spyOn(h.api, "updateQueuedPrompt").mockResolvedValue({ queue: [edited] } as never);
+    vi.spyOn(h.api, "cancelQueuedPrompt").mockResolvedValue({ queue: [] } as never);
+    fireEvent.click(screen.getByTestId("queued-edit-overlap"));
+    fireEvent.change(screen.getByTestId("queued-edit-input-overlap"), { target: { value: edited.prompt } });
+    fireEvent.click(screen.getByTestId("queued-save-overlap"));
+    await waitFor(() => expect(readQueue).toHaveBeenCalledTimes(1));
+
+    // A transcript can start during the older queue refresh, but its rows
+    // must still be superseded by the newer authoritative queue read.
+    const staleTranscript = deferred<Response>();
+    const read = vi.fn(() => staleTranscript.promise);
+    h.setRead(read);
+    h.refresh();
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    fireEvent.click(screen.getByTestId("queued-cancel-other-row"));
+    await waitFor(() => expect(readQueue).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(edited.prompt)).toBeInTheDocument();
+    await act(async () => {
+      oldQueue.resolve({ session_id: "session-a", queue: [edited, canceled], is_busy: true });
+      staleTranscript.resolve(response({ session_id: "session-a", turns: [], queue: [edited, canceled], is_busy: true }));
+      await Promise.all([oldQueue.promise, staleTranscript.promise]);
+    });
+    expect(screen.queryByText(canceled.prompt)).toBeNull();
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+    expect(screen.getByText("Queue operation history")).toBeInTheDocument();
+  });
+
+  it.each(["ordinary send", "send now"])("keeps a row canceled when its old %s receipt arrives late", async (action) => {
+    const canceled = { id: "cancel-receipt", session_id: "session-a", prompt: "Queue to remove", by: "owner", created_at: "now" };
+    const sending = { ...canceled, id: "send-receipt", prompt: "Queued send now" };
+    const h = harness(async () => response({ session_id: "session-a",
+      turns: [turn({ index: 0, content: "Receipt fixture history" })],
+      queue: action === "ordinary send" ? [canceled] : [sending, canceled], is_busy: true }));
+    await screen.findByText(canceled.prompt);
+    const receipt = deferred<PromptResponse>();
+    const send = action === "ordinary send"
+      ? vi.spyOn(h.api, "sendSessionPrompt").mockReturnValue(receipt.promise)
+      : vi.spyOn(h.api, "sendQueuedPromptNow").mockReturnValue(receipt.promise);
+    vi.spyOn(h.api, "cancelQueuedPrompt").mockResolvedValue({ queue: [] } as never);
+    vi.spyOn(h.api, "getSessionQueue").mockResolvedValue({ session_id: "session-a", queue: [], is_busy: false });
+
+    if (action === "ordinary send") {
+      fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Ordinary outgoing prompt" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
+    } else {
+      fireEvent.click(screen.getByTestId("queued-send-now-send-receipt"));
+    }
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByTestId("queued-cancel-cancel-receipt"));
+    await waitFor(() => expect(screen.queryByText(canceled.prompt)).toBeNull());
+
+    const followup = deferred<Response>();
+    const read = vi.fn(() => followup.promise);
+    h.setRead(read);
+    await act(async () => {
+      receipt.resolve({ status: "sent", session_id: "session-a", delivered: true, queue: [canceled], is_busy: true });
+      await receipt.promise;
+    });
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    expect(screen.queryByText(canceled.prompt)).toBeNull();
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+    await act(async () => {
+      followup.resolve(observed("Receipt fixture follow-up history"));
+      await followup.promise;
+    });
   });
 
   it.each(["partial send", "empty send", "partial event", "empty event"] as const)("does not relabel predecessor metadata after an unavailable successor and %s", async (operation) => {
