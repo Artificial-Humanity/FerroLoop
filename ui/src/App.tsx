@@ -128,6 +128,7 @@ const sameTranscriptOwner = (a: TranscriptReadOwner, b: TranscriptReadOwner) =>
 const sameTranscriptTarget = (a: TranscriptReadOwner, b: TranscriptReadOwner) =>
   a.authEpoch === b.authEpoch && a.agentKey === b.agentKey && a.sessionId === b.sessionId;
 type TranscriptRefreshState = "loading" | "ready" | "stale" | "unavailable" | "denied";
+const CODEX_ADAPTER = "codex";
 
 export interface AppProps {
   apiClient?: HubApiClient;
@@ -1294,6 +1295,12 @@ export const App: React.FC<AppProps> = ({
   const backgroundTranscriptsRef = useRef<Record<string, TranscriptTurn[]>>({});
   backgroundTranscriptsRef.current = backgroundTranscripts;
   const backgroundStampRef = useRef<Record<string, string>>({});
+  const backgroundActivityReadsRef = useRef<Record<string, {
+    stamp: string;
+    owner: TranscriptReadOwner;
+    startedAt: number;
+    pending: boolean;
+  }>>({});
   const backgroundOwnersRef = useRef<Record<string, TranscriptReadOwner>>({});
   const cachedTranscriptOwnersRef = useRef<Record<string, TranscriptReadOwner>>({});
   const [busyByAgent, setBusyByAgent] = useState<Record<string, boolean>>({});
@@ -1337,6 +1344,7 @@ export const App: React.FC<AppProps> = ({
     optimisticPromptRef.current = [];
     backgroundTranscriptsRef.current = {};
     backgroundStampRef.current = {};
+    backgroundActivityReadsRef.current = {};
     backgroundOwnersRef.current = {};
     cachedTranscriptOwnersRef.current = {};
     setTranscriptSnapshot(null);
@@ -1711,6 +1719,7 @@ export const App: React.FC<AppProps> = ({
       if (livenessRes?.liveness) {
         setLiveness(livenessRes.liveness);
       }
+      return Array.isArray(agentsRes?.routes) ? agentsRes.routes : undefined;
     } catch {
       // Ignore background refresh errors
     } finally {
@@ -1747,11 +1756,10 @@ export const App: React.FC<AppProps> = ({
     }
   }, [apiClient]);
 
-  // Refresh background agents' transcripts only when their session stamp
-  // moved, so roster badges track new assistant output without refetching
-  // every window on every poll.
+  // A changed session stamp refreshes history. Codex activity can also
+  // start or expire while the registration and transcript stay unchanged.
   const scanBackgroundTranscripts = useCallback(
-    async (list: DiscoveredSessionSummary[]) => {
+    async (list: DiscoveredSessionSummary[], activityOnly = false) => {
       // Read through the ref so this callback stays referentially stable;
       // see the WebSocket effect, which depends on it.
       const selectedKey = selectedAgentNameRef.current.trim().toLowerCase();
@@ -1761,20 +1769,41 @@ export const App: React.FC<AppProps> = ({
         if (!persona || persona === selectedKey || scannedPersonas.has(persona)) {
           continue;
         }
-        scannedPersonas.add(persona);
         const stamp = `${session.id}:${session.updated_at ?? ""}`;
-        if (backgroundStampRef.current[persona] === stamp) {
+        const stampChanged = backgroundStampRef.current[persona] !== stamp;
+        const tracksNativeActivity = session.adapter === CODEX_ADAPTER;
+        // Roster polls can recheck activity for a known route. Only the
+        // normal session scan may promote a changed stamp or replacement.
+        if (activityOnly && (stampChanged || backgroundOwnersRef.current[persona]?.sessionId !== session.id)) {
           continue;
         }
+        scannedPersonas.add(persona);
+        if (!stampChanged && (!tracksNativeActivity || document.hidden)) continue;
+
         const viewOwner = { ...ownerRef.current };
         const bgOwner = { ...viewOwner, agentKey: persona, sessionId: session.id };
         if (isTranscriptResetPending(bgOwner)) continue;
+
+        const previousRead = backgroundActivityReadsRef.current[persona];
+        const startedAt = Date.now();
+        if (tracksNativeActivity && previousRead && sameTranscriptTarget(previousRead.owner, bgOwner)) {
+          // A cached-stamp recheck must not supersede a pending history refresh.
+          if (previousRead.pending && sameTranscriptOwner(previousRead.owner, bgOwner) &&
+            (!stampChanged || previousRead.stamp === stamp)) continue;
+          if (!stampChanged && startedAt - previousRead.startedAt < ROSTER_POLL_INTERVAL_MS) continue;
+        }
+        const activityRead = tracksNativeActivity ? { stamp, owner: bgOwner, startedAt, pending: true } : null;
+        if (activityRead) backgroundActivityReadsRef.current[persona] = activityRead;
+
         backgroundOwnersRef.current[persona] = bgOwner;
         const ticket = transcriptGuard.begin(bgOwner);
         const bgRes = await apiClient.getSessionTranscript(session.id).catch(() => null);
+        if (activityRead) activityRead.pending = false;
         if (!mountedRef.current || loggedOutRef.current || isTranscriptResetPending(bgOwner) ||
           !sameTranscriptOwner(viewOwner, ownerRef.current) || !transcriptGuard.accepts(ticket, backgroundOwnersRef.current[persona] ?? bgOwner)) return;
         if (bgRes && isObservedTranscriptTurns(bgRes.turns) && (!bgRes.resolved_session_id || bgRes.resolved_session_id === session.id)) {
+          recordAgentBusy(persona, transcriptShowsWork(bgRes));
+          if (!stampChanged) continue;
           if (bgRes.turns) {
             backgroundStampRef.current[persona] = stamp;
             recordTranscript(bgOwner, bgRes.turns);
@@ -1785,7 +1814,6 @@ export const App: React.FC<AppProps> = ({
           if (bgRes.quota_usage !== undefined) {
             recordAgentQuotaUsage(persona, bgRes.quota_usage);
           }
-          recordAgentBusy(persona, transcriptShowsWork(bgRes));
         } else {
           recordAgentBusy(persona, false);
         }
@@ -2686,10 +2714,15 @@ export const App: React.FC<AppProps> = ({
       if (typeof document !== "undefined" && document.hidden) {
         return;
       }
-      void refreshRosterAndLiveness();
+      const viewOwner = ownerRef.current;
+      void refreshRosterAndLiveness().then((routes) => {
+        if (routes && sameTranscriptOwner(viewOwner, ownerRef.current) && !document.hidden) {
+          void scanBackgroundTranscripts(routes, true);
+        }
+      });
     }, ROSTER_POLL_INTERVAL_MS);
     return () => clearInterval(intervalId);
-  }, [authority, pairingOpen, refreshRosterAndLiveness]);
+  }, [authority, pairingOpen, refreshRosterAndLiveness, scanBackgroundTranscripts]);
 
   // Re-fetch /api/v1/sessions, roster, liveness, and active transcript when returning focus or visibility
   // to FerroDeck (e.g. after changing model in a vendor CLI or the Claude app).
@@ -2838,6 +2871,7 @@ export const App: React.FC<AppProps> = ({
     optimisticPromptRef.current = [];
     backgroundTranscriptsRef.current = {};
     backgroundStampRef.current = {};
+    backgroundActivityReadsRef.current = {};
     setBackgroundTranscripts({});
     setBusyByAgent({});
     setContextUsageByAgent({});
@@ -2874,7 +2908,7 @@ export const App: React.FC<AppProps> = ({
     const submittedSession = selectedSessionIdRef.current;
     const submittedActiveSession = activeSessionIdRef.current;
     const response = await apiClient.sendSessionPrompt(targetId, payload);
-    const res = activeAdapter === "codex" && authority?.tier !== "peer" && payload.send_now
+    const res = activeAdapter === CODEX_ADAPTER && authority?.tier !== "peer" && payload.send_now
       ? codexSendNowReceipt(targetId, response) : response;
     if (
       !mountedRef.current || loggedOutRef.current || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
@@ -2918,7 +2952,7 @@ export const App: React.FC<AppProps> = ({
     const submittedSession = activeSessionIdRef.current;
     const submittedAgent = selectedAgentNameRef.current;
     const response = await apiClient.sendQueuedPromptNow(targetId, promptId);
-    const res = activeAdapter === "codex" && authority?.tier !== "peer" ? codexSendNowReceipt(targetId, response) : response;
+    const res = activeAdapter === CODEX_ADAPTER && authority?.tier !== "peer" ? codexSendNowReceipt(targetId, response) : response;
     if (!mountedRef.current || loggedOutRef.current || !sameTranscriptOwner(submittedOwner, ownerRef.current) ||
       activeSessionIdRef.current !== submittedSession || selectedAgentNameRef.current !== submittedAgent) {
       return res;
@@ -3082,6 +3116,10 @@ export const App: React.FC<AppProps> = ({
     optimisticPromptRef.current = optimisticPromptRef.current.filter((prompt) =>
       prompt.authEpoch !== authEpoch || prompt.agentKey !== agentKey || (prompt.sessionId ?? null) !== sessionId);
     // Persona caches may already belong to a successor concrete session.
+    const activityRead = backgroundActivityReadsRef.current[agentKey];
+    if (activityRead && sameTranscriptTarget(activityRead.owner, resetOwner)) {
+      delete backgroundActivityReadsRef.current[agentKey];
+    }
     const cachedOwner = cachedTranscriptOwnersRef.current[agentKey];
     if (cachedOwner && sameTranscriptTarget(cachedOwner, resetOwner)) {
       delete backgroundTranscriptsRef.current[agentKey];

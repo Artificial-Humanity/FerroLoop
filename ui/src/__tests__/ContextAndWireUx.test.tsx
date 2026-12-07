@@ -13,6 +13,7 @@ import {
   pruneOptimisticPrompts,
   preserveOptimisticTurn,
   resolvePromptSentAtMs,
+  ROSTER_POLL_INTERVAL_MS,
   THEME_STORAGE_KEY,
   transcriptPollIntervalMs,
 } from "../App";
@@ -2016,6 +2017,7 @@ describe("App transcript observation ownership", () => {
     { adapter = "claude", send }: { adapter?: string; send?: (request: PromptRequest) => Response } = {},
   ) {
     let sessions = [{ id: "session-a", source: "route", adapter, persona: "ferris", status: "active", updated_at: "t1" }];
+    let rosterRoutes: typeof sessions = [];
     let read: (target: string) => Promise<Response> = initialRead ?? (async () => observed("Last good history"));
     let readSessions = async () => response({ sessions });
     let listener: ((frame: unknown) => void) | undefined;
@@ -2026,14 +2028,14 @@ describe("App transcript observation ownership", () => {
       if (url.endsWith("/sessions/session-a/prompt") && init?.method === "POST" && send) {
         return send(JSON.parse(String(init.body)));
       }
-      if (url.endsWith("/agents")) return response({ agents: TEST_WORKSPACE_AGENTS, routes: [] });
+      if (url.endsWith("/agents")) return response({ agents: TEST_WORKSPACE_AGENTS, routes: rosterRoutes });
       if (url.endsWith("/sessions")) return readSessions();
       return response({});
     });
     const api = new HubApiClient({ fetchImpl: fetchImpl as typeof fetch });
     const ws = { setToken: vi.fn(), connect: vi.fn(), disconnect: vi.fn(), onStatusChange: () => () => {}, subscribe: (topic: string, cb: (frame: unknown) => void) => { if (topic === "session") listener = cb; return () => {}; } } as unknown as HubWsClient;
     const view = render(<App apiClient={api} wsClient={ws} />);
-    return { ...view, api, ws, fetchImpl, setRead: (next: typeof read) => { read = next; }, setSessionsRead: (next: typeof readSessions) => { readSessions = next; }, setSessions: (next: typeof sessions) => { sessions = next; }, refresh: (data?: Record<string, unknown>) => act(() => listener?.({ type: "event", topic: "session", event: data ? "prompt_sent" : "updated", data: data ?? {} })) };
+    return { ...view, api, ws, fetchImpl, setRead: (next: typeof read) => { read = next; }, setSessionsRead: (next: typeof readSessions) => { readSessions = next; }, setSessions: (next: typeof sessions) => { sessions = next; }, setRosterRoutes: (next: typeof rosterRoutes) => { rosterRoutes = next; }, refresh: (data?: Record<string, unknown>) => act(() => listener?.({ type: "event", topic: "session", event: data ? "prompt_sent" : "updated", data: data ?? {} })) };
   }
 
   it("keeps ordinary Send visible through uncertain completion and a Hub-observed queue drain", async () => {
@@ -2644,6 +2646,123 @@ describe("App transcript observation ownership", () => {
     expect(within(screen.getByTestId("turn-card-0")).getByText("Confirmed outbound message")).toBeInTheDocument();
     expect(screen.queryByText("History refresh unavailable; showing last loaded history")).toBeNull();
     h.unmount();
+  });
+
+  it("refreshes background Codex activity at a fixed registration stamp, including age expiry", async () => {
+    const initialTime = Date.now();
+    const now = vi.spyOn(Date, "now").mockReturnValue(initialTime);
+    const existingTurns = [turn({ index: 1, role: "user", content: "Check the fixed registration." })];
+    let working = false;
+    let codexReads = 0;
+    let claudeReads = 0;
+    let latestActivityRead: Promise<Response> | undefined;
+    const h = harness(async (target) => {
+      if (target.includes("jarvis-fixed")) {
+        codexReads++;
+        return latestActivityRead ?? response({
+          session_id: "jarvis-fixed",
+          turns: existingTurns,
+          is_working: working,
+        });
+      }
+      if (target.includes("fiona-fixed")) {
+        claudeReads++;
+        return response({ session_id: "fiona-fixed", turns: [] });
+      }
+      return observed("Last good history");
+    });
+    const selected = { id: "session-a", source: "route", adapter: "claude", persona: "ferris", status: "active", updated_at: "registration" };
+    h.setSessions([
+      selected,
+      { ...selected, id: "jarvis-fixed", persona: "jarvis", adapter: "codex" },
+      { ...selected, id: "fiona-fixed", persona: "fiona" },
+    ]);
+    try {
+      await screen.findByText("Last good history");
+      await waitFor(() => expect(claudeReads).toBeGreaterThan(0));
+      const initialCodexReads = codexReads;
+      const initialClaudeReads = claudeReads;
+      const jarvisActivity = () => screen.getByTestId("activity-tag-jarvis");
+      expect(jarvisActivity()).not.toHaveAttribute("data-activity", "working");
+
+      working = true;
+      now.mockReturnValue(initialTime + ROSTER_POLL_INTERVAL_MS - 1);
+      await act(async () => { h.refresh(); });
+      expect(codexReads).toBe(initialCodexReads);
+
+      now.mockReturnValue(initialTime + ROSTER_POLL_INTERVAL_MS);
+      h.refresh();
+      await waitFor(() => expect(jarvisActivity()).toHaveAttribute("data-activity", "working"));
+      expect(codexReads).toBe(initialCodexReads + 1);
+
+      // Hub's native activity expires with time. Neither the fixed route nor its turns get another write.
+      now.mockReturnValue(initialTime + ROSTER_POLL_INTERVAL_MS + 5 * 60_000 + 1);
+      let release!: (result: Response) => void;
+      latestActivityRead = new Promise<Response>((resolve) => { release = resolve; });
+      h.refresh();
+      await waitFor(() => expect(codexReads).toBe(initialCodexReads + 2));
+      now.mockReturnValue(Date.now() + ROSTER_POLL_INTERVAL_MS);
+      await act(async () => { h.refresh(); });
+      expect(codexReads).toBe(initialCodexReads + 2);
+      expect(jarvisActivity()).toHaveAttribute("data-activity", "working");
+
+      await act(async () => {
+        release(response({ session_id: "jarvis-fixed", turns: existingTurns, is_working: false }));
+        await latestActivityRead;
+      });
+      expect(jarvisActivity()).not.toHaveAttribute("data-activity", "working");
+      expect(claudeReads).toBe(initialClaudeReads);
+    } finally {
+      h.unmount();
+      now.mockRestore();
+    }
+  });
+
+  it("rechecks the proven background Codex route from the roster timer outside chat", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const selected = { id: "session-a", source: "route", adapter: "claude", persona: "ferris", status: "active", updated_at: "registration" };
+    const proven = { ...selected, id: "jarvis-proven", persona: "jarvis", adapter: "codex" };
+    const alternate = { ...proven, id: "jarvis-alternate" };
+    let working = false;
+    const h = harness(async (target) => target.includes("jarvis-proven")
+      ? response({ session_id: proven.id, turns: [], is_working: working })
+      : observed("Last good history"));
+    const getCount = (suffix: string) => h.fetchImpl.mock.calls.filter(([url]) => String(url).endsWith(suffix)).length;
+    const provenRead = "/sessions/jarvis-proven/transcript";
+    try {
+      h.setSessions([selected, proven]);
+      await screen.findByText("Last good history");
+      await waitFor(() => expect(getCount(provenRead)).toBe(1));
+      h.setRosterRoutes([selected, alternate, proven]);
+      await act(async () => { fireEvent.click(screen.getByTestId("left-panel-tab-triage")); });
+      const sessionsBeforeTick = getCount("/sessions");
+      working = true;
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(ROSTER_POLL_INTERVAL_MS); });
+      expect(getCount("/sessions")).toBe(sessionsBeforeTick);
+      expect(getCount(provenRead)).toBe(2);
+      expect(getCount("/sessions/jarvis-alternate/transcript")).toBe(0);
+
+      let release!: (result: Response) => void;
+      const historyRead = new Promise<Response>((resolve) => { release = resolve; });
+      h.setSessions([selected, { ...proven, updated_at: "next-registration" }]);
+      h.setRead(async (target) => target.includes("jarvis-proven") ? historyRead : observed("Last good history"));
+      h.refresh();
+      await waitFor(() => expect(getCount(provenRead)).toBe(3));
+      // An /agents response can lag /sessions while the changed-stamp read is pending.
+      await act(async () => { await vi.advanceTimersByTimeAsync(ROSTER_POLL_INTERVAL_MS); });
+      expect(getCount(provenRead)).toBe(3);
+      await act(async () => {
+        release(response({ session_id: proven.id, turns: [], is_working: true }));
+        await historyRead;
+      });
+
+      fireEvent.click(screen.getByTestId("left-panel-tab-roster"));
+      expect(screen.getByTestId("activity-tag-jarvis")).toHaveAttribute("data-activity", "working");
+    } finally {
+      h.unmount();
+      vi.useRealTimers();
+    }
   });
 
   it("rejects a background predecessor after the same persona's concrete session changes", async () => {
