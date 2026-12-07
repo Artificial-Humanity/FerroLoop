@@ -179,6 +179,7 @@ pub fn dispatch_to_route_for_recipient_with_status(
     msg: &WireMessage,
 ) -> Result<DeliveryStatus, String> {
     dispatch_to_route_observing_steer_error(route, recipient_persona, msg, |_| {})
+        .map_err(String::from)
 }
 
 fn dispatch_to_route_observing_steer_error(
@@ -186,8 +187,8 @@ fn dispatch_to_route_observing_steer_error(
     recipient_persona: Option<&str>,
     msg: &WireMessage,
     observe_steer_error: impl FnOnce(&CodexSteerError),
-) -> Result<DeliveryStatus, String> {
-    match route {
+) -> Result<DeliveryStatus, WirePushError> {
+    let result = match route {
         VendorRoute::Claude {
             pid,
             session_id,
@@ -243,7 +244,7 @@ fn dispatch_to_route_observing_steer_error(
         VendorRoute::Codex { .. } => {
             let binding = route.codex_binding().expect("matched the Codex variant");
             let formatted = format_push_message(msg);
-            dispatch_codex_wire_message(binding, &formatted, observe_steer_error)
+            return dispatch_codex_wire_message(binding, &formatted, observe_steer_error);
         }
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => deliver_legacy_terminal_prompt(
             route,
@@ -268,10 +269,13 @@ fn dispatch_to_route_observing_steer_error(
             )
             .map(|()| DeliveryStatus::Acked)
         }
-        VendorRoute::Webhook { socket_path } => push_webhook_message(socket_path, msg)
-            .map(|()| DeliveryStatus::Acked)
-            .map_err(String::from),
-    }
+        VendorRoute::Webhook { socket_path } => {
+            return push_webhook_message(socket_path, msg)
+                .map(|()| DeliveryStatus::Acked)
+                .map_err(WirePushError::Push);
+        }
+    };
+    result.map_err(WirePushError::failed)
 }
 
 /// Dispatch a `WireMessage` to a Codex route: steer the active turn over the app-server control
@@ -284,9 +288,9 @@ fn dispatch_codex_wire_message(
     binding: DirectRouteBinding<'_>,
     formatted: &str,
     observe_steer_error: impl FnOnce(&CodexSteerError),
-) -> Result<DeliveryStatus, String> {
+) -> Result<DeliveryStatus, WirePushError> {
     let sock = crate::codex_control::resolve_control_socket_for_home(None)
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| WirePushError::failed(err.to_string()))?;
     if let Some(sock) = sock {
         match crate::codex_control::steer_active_turn(
             &sock,
@@ -307,13 +311,50 @@ fn dispatch_codex_wire_message(
             }) => {}
             Err(err) => {
                 observe_steer_error(&err);
-                return Err(err.to_string());
+                return Err(WirePushError::failed(err.to_string()));
             }
         }
     }
-    deliver_to_codex_route(binding, formatted)
-        .map(|_| DeliveryStatus::Delivered)
-        .map_err(|error| error.to_string())
+    deliver_to_codex_route_classified(binding, formatted).map(|_| DeliveryStatus::Delivered)
+}
+
+#[derive(Debug)]
+enum WirePushError {
+    Push(PushError),
+    /// None of the CLI candidates spawned and the Host paste fallback was unused.
+    CodexQueueNotSpawned(String),
+    CodexQueueUnconfirmed(String),
+}
+
+impl WirePushError {
+    fn failed(error: String) -> Self {
+        Self::Push(PushError::Failed(error))
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Push(error) => error.as_str(),
+            Self::CodexQueueNotSpawned(error) | Self::CodexQueueUnconfirmed(error) => error,
+        }
+    }
+
+    fn may_have_submitted(&self) -> bool {
+        match self {
+            Self::Push(PushError::NotConnected(_)) | Self::CodexQueueNotSpawned(_) => false,
+            Self::Push(PushError::Failed(error)) => !is_composer_occupied_zero_keys_error(error),
+            Self::CodexQueueUnconfirmed(_) => true,
+        }
+    }
+}
+
+impl From<WirePushError> for String {
+    fn from(error: WirePushError) -> Self {
+        match error {
+            WirePushError::Push(error) => error.into(),
+            WirePushError::CodexQueueNotSpawned(error)
+            | WirePushError::CodexQueueUnconfirmed(error) => error,
+        }
+    }
 }
 
 /// Why a push failed, for a caller that may send to another route instead.
@@ -1293,7 +1334,22 @@ fn deliver_to_codex_route(
     binding: DirectRouteBinding<'_>,
     text: &str,
 ) -> Result<Option<CodexNativeQueueReceipt>, OperatorPromptError> {
-    let push_failed = |error| OperatorPromptError::Push(PushError::Failed(error));
+    deliver_to_codex_route_classified(binding, text).map_err(|error| match error {
+        WirePushError::Push(error) => OperatorPromptError::Push(error),
+        WirePushError::CodexQueueNotSpawned(error) => {
+            OperatorPromptError::Push(PushError::Failed(error))
+        }
+        WirePushError::CodexQueueUnconfirmed(error) => {
+            OperatorPromptError::CodexQueueUnconfirmed(error)
+        }
+    })
+}
+
+fn deliver_to_codex_route_classified(
+    binding: DirectRouteBinding<'_>,
+    text: &str,
+) -> Result<Option<CodexNativeQueueReceipt>, WirePushError> {
+    let push_failed = WirePushError::failed;
     let thread_id = binding.raw_thread_id();
     if codex_delivery::is_session_reset_command(text) {
         return Err(push_failed(
@@ -1329,7 +1385,7 @@ fn deliver_to_codex_route(
             Ok(receipt) => return Ok(receipt),
             Err(CodexQueueError::Spawn(e)) => last_err = e,
             Err(CodexQueueError::Unconfirmed(e)) => {
-                return Err(OperatorPromptError::CodexQueueUnconfirmed(e));
+                return Err(WirePushError::CodexQueueUnconfirmed(e));
             }
         }
     }
@@ -1340,7 +1396,7 @@ fn deliver_to_codex_route(
             .map(|()| None)
             .map_err(push_failed);
     }
-    Err(push_failed(last_err))
+    Err(WirePushError::CodexQueueNotSpawned(last_err))
 }
 
 /// Why one `codex queue` attempt failed. Only a proven pre-spawn failure permits another
@@ -7392,32 +7448,26 @@ fn dispatch_to_route_for_recipient_with_push_error(
     recipient_persona: Option<&str>,
     msg: &WireMessage,
     native_refusal: &mut Option<DispatchNativeRefusal>,
-) -> Result<DeliveryStatus, PushError> {
-    match route {
-        VendorRoute::Webhook { socket_path } => {
-            push_webhook_message(socket_path, msg).map(|()| DeliveryStatus::Acked)
-        }
-        _ => dispatch_to_route_observing_steer_error(route, recipient_persona, msg, |err| {
-            if matches!(
-                err,
-                CodexSteerError::Refused {
-                    stage: CodexSteerStage::ThreadRead,
-                    reason: CodexSteerRefusalReason::NotLoaded,
-                    ..
-                }
-            ) && route.codex_binding().is_some_and(|binding| {
-                let raw = binding.raw_thread_id();
-                uuid::Uuid::parse_str(raw).is_ok_and(|id| {
-                    &*id.hyphenated()
-                        .encode_lower(&mut uuid::Uuid::encode_buffer())
-                        == raw
-                })
-            }) {
-                *native_refusal = Some(DispatchNativeRefusal::CodexThreadNotLoaded);
+) -> Result<DeliveryStatus, WirePushError> {
+    dispatch_to_route_observing_steer_error(route, recipient_persona, msg, |err| {
+        if matches!(
+            err,
+            CodexSteerError::Refused {
+                stage: CodexSteerStage::ThreadRead,
+                reason: CodexSteerRefusalReason::NotLoaded,
+                ..
             }
-        })
-        .map_err(PushError::Failed),
-    }
+        ) && route.codex_binding().is_some_and(|binding| {
+            let raw = binding.raw_thread_id();
+            uuid::Uuid::parse_str(raw).is_ok_and(|id| {
+                &*id.hyphenated()
+                    .encode_lower(&mut uuid::Uuid::encode_buffer())
+                    == raw
+            })
+        }) {
+            *native_refusal = Some(DispatchNativeRefusal::CodexThreadNotLoaded);
+        }
+    })
 }
 
 pub(crate) type DispatchReceiptWriter<'a> = dyn Fn(&MessageId, &str, DeliveryStatus, bool, At) -> Result<Option<DeliveryReceipt>, StoreError>
@@ -7684,7 +7734,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
         |route, _recipient, msg, _native_refusal| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
-                .map_err(PushError::Failed)
+                .map_err(WirePushError::failed)
         },
     )
 }
@@ -7716,7 +7766,7 @@ fn dispatch_message_selected<S: MessageStore>(
         |route, _recipient, msg, _native_refusal| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
-                .map_err(PushError::Failed)
+                .map_err(WirePushError::failed)
         },
     )
 }
@@ -7746,7 +7796,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         Option<&str>,
         &WireMessage,
         &mut Option<DispatchNativeRefusal>,
-    ) -> Result<DeliveryStatus, PushError>,
+    ) -> Result<DeliveryStatus, WirePushError>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     let store_receipt = |id: &MessageId, recipient: &str, status, increment, at| {
         store.update_wire_receipt(id, recipient, status, increment, at)
@@ -7825,7 +7875,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 Ok(status) => Ok(status),
                 Err(RecoveryPasteError::Uncertain(err)) => {
                     may_have_sent_keys = true;
-                    Err(err)
+                    Err(WirePushError::Push(err))
                 }
                 Err(RecoveryPasteError::AlreadyResolved) => {
                     report.record_call_finished(slot, DispatchCallOutcome::ReturnedOk);
@@ -7855,8 +7905,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         }
         attempted = true;
         if let Err(ref e) = pushed {
-            may_have_sent_keys |= matches!(e, PushError::Failed(_))
-                && !is_composer_occupied_zero_keys_error(e.as_str());
+            may_have_sent_keys |= e.may_have_submitted();
         }
         report.record_call_finished(
             slot,
@@ -7871,7 +7920,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 report.record_composer_occupied(err.as_str());
             } else {
                 let dead_explicit = entry.explicit
-                    && (matches!(err, PushError::NotConnected(_))
+                    && (matches!(err, WirePushError::Push(PushError::NotConnected(_)))
                         || crate::identity::explicit_route_entry_is_dead(
                             &entry,
                             Some(&rcpt.recipient_name),
@@ -7901,9 +7950,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                         &mut None,
                     );
                     if let Err(ref e) = pushed {
-                        may_have_sent_keys = may_have_sent_keys
-                            || (matches!(e, PushError::Failed(_))
-                                && !is_composer_occupied_zero_keys_error(e.as_str()));
+                        may_have_sent_keys |= e.may_have_submitted();
                     }
                     report.record_call_finished(
                         slot,
@@ -7918,12 +7965,14 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                             report.record_composer_occupied(retry_err.as_str());
                         } else {
                             let retry_dead_explicit = fresh.explicit
-                                && (matches!(retry_err, PushError::NotConnected(_))
-                                    || crate::identity::explicit_route_entry_is_dead(
-                                        &fresh,
-                                        Some(&rcpt.recipient_name),
-                                        allow_probes,
-                                    ));
+                                && (matches!(
+                                    retry_err,
+                                    WirePushError::Push(PushError::NotConnected(_))
+                                ) || crate::identity::explicit_route_entry_is_dead(
+                                    &fresh,
+                                    Some(&rcpt.recipient_name),
+                                    allow_probes,
+                                ));
                             report.record_failure(if retry_dead_explicit {
                                 FailureStage::DeadExplicitRoute
                             } else {
@@ -9280,11 +9329,13 @@ mod tests {
                         if changed {
                             write_session("after");
                         }
-                        Err(PushError::NotConnected(DIAGNOSTIC_ERROR_SENTINEL.into()))
+                        Err(WirePushError::Push(PushError::NotConnected(
+                            DIAGNOSTIC_ERROR_SENTINEL.into(),
+                        )))
                     } else if succeeds {
                         Ok(DeliveryStatus::Acked)
                     } else {
-                        Err(PushError::Failed(DIAGNOSTIC_ERROR_SENTINEL.into()))
+                        Err(WirePushError::failed(DIAGNOSTIC_ERROR_SENTINEL.into()))
                     }
                 },
             );
@@ -13328,9 +13379,11 @@ mod tests {
                     )
                     .unwrap();
                     Err(if no_submit {
-                        PushError::NotConnected("fixture connection absent".into())
+                        WirePushError::Push(PushError::NotConnected(
+                            "fixture connection absent".into(),
+                        ))
                     } else {
-                        PushError::Failed("fixture submission acknowledgement lost".into())
+                        WirePushError::failed("fixture submission acknowledgement lost".into())
                     })
                 },
             );
@@ -13349,6 +13402,104 @@ mod tests {
                 assert_eq!(updated[0].status, DeliveryStatus::Pending);
                 assert_eq!(report.route_dispatch_calls, 1);
             }
+        }
+    }
+
+    #[test]
+    fn direct_codex_route_rediscovery_only_retries_when_no_queue_process_started() {
+        let _tmux = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _codex = CODEX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _no_sock = EnvGuard::remove("FL_WIRE_CODEX_CONTROL_SOCK");
+        for spawned in [false, true] {
+            let store = MemStore::default();
+            let tmp = TempDir::new().unwrap();
+            let codex_home = tmp.path().join(".codex");
+            fs::create_dir(&codex_home).unwrap();
+            let _codex_home = EnvGuard::set("CODEX_HOME", &codex_home);
+            let log = tmp.path().join("queued");
+            let replacement = write_script(
+                tmp.path(),
+                "queue-replacement",
+                &format!("printf '%s\\n' \"$3\" >> '{}'", log.display()),
+            );
+            let original = if spawned {
+                write_script(
+                    tmp.path(),
+                    "queue-failed",
+                    &format!("printf '%s\\n' \"$3\" >> '{}'; exit 9", log.display()),
+                )
+            } else {
+                tmp.path().join("missing-queue")
+            };
+            let _disable_host = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmp.path().join("unused"));
+            let msg = mail_to(&store, "resident");
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit(
+                "resident",
+                codex_route("old-thread"),
+                At::from_unix_millis(1),
+            );
+            let mut report = DispatchReport::default();
+            let (updated, attempted) = dispatch_message_selected_with_status(
+                &store,
+                &mut routes,
+                Some(tmp.path()),
+                &msg,
+                At::from_unix_millis(20),
+                Some("resident"),
+                &mut report,
+                None,
+                None,
+                Some(&|_, _, _| DirectAdmission::Permit),
+                |route, recipient, msg, refusal| {
+                    let original_route = route.session_identity() == Some(("codex", "old-thread"));
+                    let _bin = EnvGuard::set(
+                        CODEX_BINARY_ENV_VAR,
+                        if original_route {
+                            &original
+                        } else {
+                            &replacement
+                        },
+                    );
+                    let result = dispatch_to_route_for_recipient_with_push_error(
+                        route, recipient, msg, refusal,
+                    );
+                    if original_route {
+                        if spawned {
+                            assert!(matches!(
+                                result,
+                                Err(WirePushError::CodexQueueUnconfirmed(_))
+                            ));
+                        } else {
+                            assert!(matches!(
+                                result,
+                                Err(WirePushError::CodexQueueNotSpawned(_))
+                            ));
+                        }
+                        fs::write(
+                            codex_home.join("session_index.jsonl"),
+                            r#"{"id":"discovered-thread","persona":"resident"}"#,
+                        )
+                        .unwrap();
+                    }
+                    result
+                },
+            );
+            assert_eq!(attempted, Some(true));
+            assert_eq!(updated.len(), 1);
+            assert_eq!(updated[0].attempts, 1);
+            let (calls, status, dispatched) = if spawned {
+                (1, DeliveryStatus::Pending, "old-thread\n")
+            } else {
+                (2, DeliveryStatus::Delivered, "discovered-thread\n")
+            };
+            assert_eq!(report.route_dispatch_calls, calls);
+            assert_eq!(updated[0].status, status);
+            assert_eq!(fs::read_to_string(log).unwrap(), dispatched);
+            assert_eq!(
+                routes.get("resident").unwrap().route.session_identity(),
+                Some(("codex", "discovered-thread")),
+            );
         }
     }
 
