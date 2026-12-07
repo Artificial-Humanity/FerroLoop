@@ -259,7 +259,17 @@ impl HubServer {
     pub(crate) async fn serve_with<A: Acceptor>(
         self,
         make_acceptor: impl FnOnce(TcpListener) -> A,
+        guard: AcceptGuard,
+    ) -> io::Result<()> {
+        self.serve_with_queue_drain(make_acceptor, guard, drain_ready_session_queues)
+            .await
+    }
+
+    pub(crate) async fn serve_with_queue_drain<A: Acceptor>(
+        self,
+        make_acceptor: impl FnOnce(TcpListener) -> A,
         mut guard: AcceptGuard,
+        drain_queues: impl Fn(&HubState) + Clone + Send + 'static,
     ) -> io::Result<()> {
         // `shutdown_tx` stays alive for the whole loop: with every sender gone, the receiver
         // reports a change and the loop would end.
@@ -356,6 +366,7 @@ impl HubServer {
         }
         let mut drain_tick = tokio::time::interval(Duration::from_secs(1));
         drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut drain_worker = tokio::task::JoinSet::new();
         let mut hosted_reconcile_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + crate::boot_reconcile::RETRY_INTERVAL,
             crate::boot_reconcile::RETRY_INTERVAL,
@@ -380,7 +391,7 @@ impl HubServer {
         let cooldown = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(cooldown);
         let mut cooling = false;
-        loop {
+        let result = loop {
             tokio::select! {
                 accept_res = acceptor.accept(), if !cooling => {
                     match guard.on_result(accept_res, std::time::Instant::now()) {
@@ -406,20 +417,20 @@ impl HubServer {
                             cooldown.as_mut().reset(tokio::time::Instant::now() + delay);
                             cooling = true;
                         }
-                        AcceptAction::Stop(e) => return Err(e),
+                        AcceptAction::Stop(e) => break Err(e),
                     }
                 }
                 () = &mut cooldown, if cooling => {
                     cooling = false;
                 }
-                _ = drain_tick.tick() => {
+                _ = drain_tick.tick(), if drain_worker.is_empty() => {
                     if !state.queued_session_keys().is_empty() {
                         let state = state.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            drain_ready_session_queues(&state);
-                        }).await;
+                        let drain_queues = drain_queues.clone();
+                        drain_worker.spawn_blocking(move || drain_queues(&state));
                     }
                 }
+                _ = drain_worker.join_next(), if !drain_worker.is_empty() => {}
                 _ = hosted_reconcile_tick.tick(), if run_hosted_reconcile => {
                     if hosted_reconcile_in_flight
                         .compare_exchange(
@@ -468,11 +479,16 @@ impl HubServer {
                 }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
-                        return Ok(());
+                        break Ok(());
                     }
                 }
             }
-        }
+        };
+        // Close the listener as soon as shutdown wins. An admitted sweep still
+        // finishes its transport and receipt work before serve returns.
+        drop(acceptor);
+        let _ = drain_worker.join_next().await;
+        result
     }
 }
 

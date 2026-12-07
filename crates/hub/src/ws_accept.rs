@@ -519,6 +519,99 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paused_queue_drain_keeps_serving_without_overlapping_sweeps() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct ObservedListener(TcpListener, Option<tokio::sync::oneshot::Sender<()>>);
+
+        impl Acceptor for ObservedListener {
+            async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+                self.0.accept().await
+            }
+        }
+
+        impl Drop for ObservedListener {
+            fn drop(&mut self) {
+                if let Some(closed) = self.1.take() {
+                    let _ = closed.send(());
+                }
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let srv = server(&tmp).await;
+        let addr = srv.local_addr();
+        let shutdown = srv.shutdown_handle();
+        srv.state().enqueue_session_prompt(
+            "fixture",
+            None,
+            "hello".into(),
+            "hello".into(),
+            "owner".into(),
+            vec![],
+        );
+
+        let (entered, mut sweeps) = tokio::sync::mpsc::unbounded_channel();
+        let (closed, listener_closed) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(srv.serve_with_queue_drain(
+            move |inner| ObservedListener(inner, Some(closed)),
+            AcceptGuard::default(),
+            move |_| {
+                let (release, wait) = std::sync::mpsc::channel::<()>();
+                if entered.send(release).is_ok() {
+                    let _ = wait.recv();
+                }
+            },
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(5), sweeps.recv())
+            .await
+            .expect("initial queue sweep did not start")
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut tcp = TcpStream::connect(addr).await?;
+            tcp.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut out = String::new();
+            tcp.read_to_string(&mut out).await?;
+            Ok::<_, io::Error>(out)
+        })
+        .await;
+        // The queue remains populated and a full periodic tick elapses while the
+        // first worker is held. A second worker must not enter until it finishes.
+        let overlap = tokio::time::timeout(ms(1250), sweeps.recv()).await;
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(5), sweeps.recv())
+            .await
+            .expect("the next sweep did not start after release")
+            .unwrap();
+        shutdown.send(true).unwrap();
+        let closed_while_draining =
+            tokio::time::timeout(Duration::from_secs(3), listener_closed).await;
+        let waited_for_drain = !task.is_finished();
+        drop(second);
+        drop(sweeps);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("serve did not stop")
+            .unwrap()
+            .unwrap();
+
+        let reply = reply
+            .expect("a paused sweep blocked a fresh health connection")
+            .unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(overlap.is_err(), "another sweep started before release");
+        closed_while_draining
+            .expect("shutdown did not close the accept loop while a sweep was active")
+            .unwrap();
+        assert!(
+            waited_for_drain,
+            "serve returned before the active sweep finished"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shutdown_during_a_backoff_is_honoured() {
         let tmp = tempfile::TempDir::new().unwrap();
         let srv = server(&tmp).await;
