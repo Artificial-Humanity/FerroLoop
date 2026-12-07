@@ -16567,7 +16567,7 @@ mod claude_registration_binding_tests {
             agent: Some("alice".into()),
         };
         let call = |authority: &HubAuthority, method: &str, path: &str| {
-            let request = HttpRequest::new(method, &format!("/api/v1/sessions/{native}/{path}"));
+            let request = HttpRequest::new(method, format!("/api/v1/sessions/{native}/{path}"));
             handle_dynamic_api_routes(&state, authority, &request)
         };
         for path in ["transcript", "queue"] {

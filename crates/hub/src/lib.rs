@@ -11213,7 +11213,10 @@ mod tests {
             &json!({"prompt":"first native"}),
         );
         assert_eq!(accepted["queued"], true, "{accepted}");
-        assert_eq!(state.session_queue(&legacy), [previous.clone()]);
+        assert_eq!(
+            state.session_queue(&legacy).as_slice(),
+            std::slice::from_ref(&previous)
+        );
         let queued = state.session_queue(thread);
         assert_eq!(queued.len(), 2);
         assert_eq!(queued[0].prompt, "first native");
@@ -11385,7 +11388,10 @@ mod tests {
         crate::api::reset_queued_delivery_calls();
         drain_ready_session_queues(&state);
         assert_eq!(crate::api::queued_delivery_calls(), 0);
-        assert_eq!(state.session_queue(thread), [older.clone()]);
+        assert_eq!(
+            state.session_queue(thread).as_slice(),
+            std::slice::from_ref(&older)
+        );
         assert_eq!(
             state.session_queue(&alias)[0].delivery_state,
             QueuedDeliveryState::Sending

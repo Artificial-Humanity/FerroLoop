@@ -949,9 +949,7 @@ fn completed_turn(text: &str, submitted_at: u64, prompt: &[u8; 32]) -> Option<Co
                         unphased_answer = answer_hash(content);
                     }
                 } else {
-                    if native_id(&payload["id"]).is_none() {
-                        return None;
-                    }
+                    native_id(&payload["id"])?;
                     input = Some(if input.is_none() {
                         if !matches_prompt(content, prompt) {
                             return None;
@@ -1282,8 +1280,9 @@ mod tests {
             &expected
         ));
         assert!(legacy_queued_idle(&completed, submitted_at, &expected, true).is_none());
-        assert!(steer_completed(&jsonl(&[terminal.clone()]), submitted_at, "turn").is_some());
-        assert!(steer_completed(&jsonl(&[terminal.clone()]), submitted_at, "other").is_none());
+        let terminal_only = jsonl(std::slice::from_ref(&terminal));
+        assert!(steer_completed(&terminal_only, submitted_at, "turn").is_some());
+        assert!(steer_completed(&terminal_only, submitted_at, "other").is_none());
 
         let mut wrong_terminal = terminal.clone();
         wrong_terminal["payload"]["turn_id"] = json!("other");
@@ -1305,7 +1304,7 @@ mod tests {
         }
         for later in ["later", "turn"] {
             let start = test_turn(TIME, later, "different")[0].clone();
-            let text = format!("{completed}{}", jsonl(&[start.clone()]));
+            let text = format!("{completed}{}", jsonl(std::slice::from_ref(&start)));
             assert!(!completed_queued_input(
                 &text,
                 None,
@@ -1601,7 +1600,7 @@ mod tests {
         };
         let unavailable = completion(Some(path_str));
         let missing = completion(None);
-        fs::write(&path, jsonl(&[header.clone()])).unwrap();
+        fs::write(&path, jsonl(std::slice::from_ref(&header))).unwrap();
         let existing = completion(Some(path_str));
         let mut legacy = test_turn(TIME, "turn", "prompt");
         legacy[0]["payload"]["turn_attribution"] = Value::Null;
