@@ -11441,9 +11441,15 @@ mod tests {
         codex_completion_drains_fifo(CodexFirstDispatch::LateFirstRollout);
     }
 
+    #[test]
+    fn codex_prompt_completion_long_pre_cursor_turn_drains_fifo() {
+        codex_completion_drains_fifo(CodexFirstDispatch::LongNative);
+    }
+
     enum CodexFirstDispatch {
         Prefixed,
         QueuedSendNow,
+        LongNative,
         LateNative,
         LatePrefixed,
         LateActiveNative,
@@ -11457,9 +11463,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let queued_send_now = matches!(first_dispatch, CodexFirstDispatch::QueuedSendNow);
+        let long_native = matches!(first_dispatch, CodexFirstDispatch::LongNative);
         let late = !matches!(
             first_dispatch,
-            CodexFirstDispatch::Prefixed | CodexFirstDispatch::QueuedSendNow
+            CodexFirstDispatch::Prefixed
+                | CodexFirstDispatch::QueuedSendNow
+                | CodexFirstDispatch::LongNative
         );
         let late_active = matches!(
             first_dispatch,
@@ -11509,7 +11518,9 @@ mod tests {
         let alias = format!("codex-{thread}");
         let target = if matches!(
             first_dispatch,
-            CodexFirstDispatch::LateNative | CodexFirstDispatch::LateActiveNative
+            CodexFirstDispatch::LateNative
+                | CodexFirstDispatch::LateActiveNative
+                | CodexFirstDispatch::LongNative
         ) {
             thread
         } else {
@@ -11615,6 +11626,22 @@ mod tests {
             "an earlier native input",
         );
         prior_turn[2]["payload"]["phase"] = json!("commentary");
+        if long_native {
+            prior_turn[0]["payload"]["turn_attribution"]["turn_trigger"] = json!("user");
+            let mut file = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+            let mut long_comment = prior_turn[2].clone();
+            long_comment["payload"]["content"][0]["text"] = json!("x".repeat(300 * 1024));
+            // The native start falls outside the activity sample, while its
+            // latest complete commentary still identifies the exact turn.
+            for row in [
+                &prior_turn[0],
+                &prior_turn[1],
+                &long_comment,
+                &prior_turn[2],
+            ] {
+                writeln!(file, "{row}").unwrap();
+            }
+        }
         if late {
             let home = tmp.path().to_path_buf();
             let path = rollout.clone();
@@ -11670,6 +11697,7 @@ mod tests {
             assert!(!rollout.exists());
         }
         let path = rollout.clone();
+        let preceding_terminal = long_native.then(|| prior_turn[3].clone());
         crate::api::after_next_prompt_dispatch(move || {
             if late_first_rollout {
                 fs::write(&path, format!("{header}\n")).unwrap();
@@ -11678,6 +11706,10 @@ mod tests {
             }
             let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
             let time = stamp::now().to_string();
+            if let Some(mut terminal) = preceding_terminal {
+                terminal["timestamp"] = json!(&time);
+                writeln!(file, "{terminal}").unwrap();
+            }
             for row in crate::codex_prompt_completion::test_turn(&time, "fast-turn", "first") {
                 writeln!(file, "{row}").unwrap();
             }
