@@ -401,6 +401,7 @@ fn cursor_active_turn(text: &str, truncated: bool) -> Option<ActiveTask> {
 
 fn scan_latest_task<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<TaskScan> {
     let mut task: Option<(String, u64, bool)> = None;
+    let mut newest_at = None;
     let mut previous_at = u64::MAX;
     let mut saw_progress = false;
     let mut malformed_progress_id = false;
@@ -426,6 +427,7 @@ fn scan_latest_task<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<T
             return None;
         }
         previous_at = time;
+        newest_at.get_or_insert(time);
         let Some(id) = id else {
             continue;
         };
@@ -456,7 +458,9 @@ fn scan_latest_task<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<T
             task = Some((id.to_owned(), time, terminal));
         }
     }
-    let (id, at, terminal) = task?;
+    // An ID-less row can set the chronology floor for a truncated fragment.
+    let (id, _, terminal) = task?;
+    let at = newest_at?;
     (!terminal && !malformed_progress_id).then_some(TaskScan::ProgressOnly(ActiveTask { id, at }))
 }
 
@@ -1230,6 +1234,33 @@ mod tests {
                 "{name}",
             );
             assert_eq!(observe_task_state(&path, "exact"), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn codex_prompt_completion_preserves_latest_progress_time_in_a_truncated_cursor() {
+        let newest_time = "2026-12-07T01:00:42.875Z";
+        let preceding = test_turn(TIME, "preceding", "earlier prompt");
+        let mut unbound = preceding[2].clone();
+        unbound["timestamp"] = json!(newest_time);
+        unbound["payload"]["internal_chat_message_metadata_passthrough"] = Value::Null;
+        let leading = cursor_active_turn(&jsonl(&[preceding[2].clone(), unbound]), true).unwrap();
+        let minimum_time = parse_iso8601_unix_millis(newest_time).unwrap();
+        let queued = test_turn("2026-12-07T01:00:42.877Z", "queued", "queued prompt");
+        let prompt = hash("queued prompt");
+        for (terminal_time, completes) in [
+            ("2026-12-07T01:00:42.874Z", false),
+            ("2026-12-07T01:00:42.876Z", true),
+        ] {
+            let mut terminal = preceding[3].clone();
+            terminal["timestamp"] = json!(terminal_time);
+            let mut suffix = vec![terminal];
+            suffix.extend(queued.iter().cloned());
+            assert_eq!(
+                completed_queued_input(&jsonl(&suffix), Some(&leading), minimum_time, &prompt),
+                completes,
+                "terminal at {terminal_time}",
+            );
         }
     }
 
