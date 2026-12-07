@@ -28,7 +28,7 @@ import {
 } from "../components/ChatPane";
 import { ThinkingBlock } from "../components/ThinkingBlock";
 import { summarizeWireContent } from "../components/TurnCard";
-import type { PromptResponse, TranscriptTurn } from "../types/api";
+import type { PromptRequest, PromptResponse, SessionTranscriptResponse, TranscriptTurn } from "../types/api";
 import { TEST_WORKSPACE_AGENTS } from "./fixtures/testAgents";
 
 function turn(partial: Partial<TranscriptTurn> & { index: number }): TranscriptTurn {
@@ -2011,15 +2011,21 @@ describe("Agent switch transcript isolation", () => {
 describe("App transcript observation ownership", () => {
   const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   const observed = (content: string) => response({ session_id: "session-a", turns: content ? [turn({ index: 0, content })] : [], queue: [], is_busy: false });
-  function harness(initialRead?: (target: string) => Promise<Response>) {
-    let sessions = [{ id: "session-a", source: "route", adapter: "claude", persona: "ferris", status: "active", updated_at: "t1" }];
+  function harness(
+    initialRead?: (target: string) => Promise<Response>,
+    { adapter = "claude", send }: { adapter?: string; send?: (request: PromptRequest) => Response } = {},
+  ) {
+    let sessions = [{ id: "session-a", source: "route", adapter, persona: "ferris", status: "active", updated_at: "t1" }];
     let read: (target: string) => Promise<Response> = initialRead ?? (async () => observed("Last good history"));
     let readSessions = async () => response({ sessions });
     let listener: ((frame: unknown) => void) | undefined;
-    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/auth/session")) return response({ authenticated: true, authority: { tier: "owner", login: "owner" } });
       if (url.includes("/transcript")) return read(url);
+      if (url.endsWith("/sessions/session-a/prompt") && init?.method === "POST" && send) {
+        return send(JSON.parse(String(init.body)));
+      }
       if (url.endsWith("/agents")) return response({ agents: TEST_WORKSPACE_AGENTS, routes: [] });
       if (url.endsWith("/sessions")) return readSessions();
       return response({});
@@ -2029,6 +2035,87 @@ describe("App transcript observation ownership", () => {
     const view = render(<App apiClient={api} wsClient={ws} />);
     return { ...view, api, ws, fetchImpl, setRead: (next: typeof read) => { read = next; }, setSessionsRead: (next: typeof readSessions) => { readSessions = next; }, setSessions: (next: typeof sessions) => { sessions = next; }, refresh: (data?: Record<string, unknown>) => act(() => listener?.({ type: "event", topic: "session", event: data ? "prompt_sent" : "updated", data: data ?? {} })) };
   }
+
+  it("keeps ordinary Send visible through uncertain completion and a Hub-observed queue drain", async () => {
+    const sessionId = "session-a";
+    const startedAt = new Date().toISOString();
+    const firstPrompt = "A fast Codex request";
+    const queuedPrompt = "The ordinary follow-up";
+    const pending = { id: "follow-up", session_id: sessionId, prompt: queuedPrompt, by: "owner", created_at: startedAt };
+    const receipt = { session_id: sessionId, persona: "ferris", is_busy: true, accepted_at: startedAt,
+      effective_body: firstPrompt, queued: false, delivered: true, delivery_stage: "vendor_queued",
+      in_flight_unconfirmed: true, queue: [] };
+    const completed = [
+      turn({ index: 0, content: "Ready for an ordinary prompt" }),
+      turn({ index: 1, role: "user", content: firstPrompt, created_at: startedAt }),
+      turn({ index: 2, content: "The fast reply is complete", created_at: startedAt }),
+    ];
+    let observation: SessionTranscriptResponse = {
+      session_id: sessionId, resolved_session_id: sessionId, queue_epoch: "fixture", turns: completed.slice(0, 1),
+      is_busy: false, in_flight_unconfirmed: false, queue: [],
+    };
+    const send = vi.fn((request: PromptRequest) => {
+      if (request.prompt === firstPrompt) {
+        observation = { ...observation, turns: completed, is_busy: true, in_flight_unconfirmed: true };
+        return response(receipt);
+      }
+      expect(request.prompt).toBe(queuedPrompt);
+      observation = { ...observation, queue: [pending] };
+      return response({ session_id: sessionId, status: "queued", queued: true, is_busy: true, queue: [pending] });
+    });
+    const h = harness(async () => response(observation), { adapter: "codex", send });
+    const sendOrdinary = (prompt: string) => {
+      fireEvent.change(screen.getByLabelText("Message", { exact: true }), { target: { value: prompt } });
+      fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
+    };
+    const firstPromptCards = () => screen.getAllByTestId(/^turn-card-/)
+      .filter((card) => within(card).queryByText(firstPrompt));
+    await screen.findByText("Ready for an ordinary prompt");
+    sendOrdinary(firstPrompt);
+    await screen.findByText("The fast reply is complete");
+    await screen.findByText(/Previous send could not be confirmed/);
+    expect.soft(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+    expect.soft(screen.queryByTestId("thinking-activity-dot")).toBeNull();
+    expect.soft(screen.getByTestId("activity-tag-ferris")).not.toHaveAttribute("data-activity", "working");
+    expect(firstPromptCards()).toHaveLength(1);
+
+    sendOrdinary(queuedPrompt);
+    await screen.findByText("Waiting for the Hub to confirm the session is idle.");
+    expect(within(screen.getByTestId("prompt-queue-bar")).getByText(queuedPrompt)).toBeInTheDocument();
+
+    observation = { ...observation, is_busy: false, in_flight_unconfirmed: false };
+    h.refresh();
+    await waitFor(() => expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle"));
+    expect(screen.queryByText(/Previous send could not be confirmed/)).toBeNull();
+    expect(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+    expect(screen.getByTestId("prompt-queue-bar")).toBeInTheDocument();
+
+    const running = [...completed, turn({ index: 3, role: "user", content: queuedPrompt, created_at: startedAt })];
+    observation = { ...observation, turns: running, is_busy: true, queue: [] };
+    h.refresh();
+    await screen.findByTestId("live-thinking-indicator");
+    expect(screen.queryByTestId("prompt-queue-bar")).toBeNull();
+
+    observation = { ...observation, is_busy: false, turns: [...running, turn({ index: 4, content: "The follow-up reply is complete" })] };
+    h.refresh();
+    await screen.findByText("The follow-up reply is complete");
+    expect(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+
+    // Hold the refresh after replaying an old receipt so it cannot mask a false activity flash.
+    let finishRefresh!: (result: Response) => void;
+    const refresh = new Promise<Response>((resolve) => { finishRefresh = resolve; });
+    h.setRead(() => refresh);
+    h.refresh(receipt);
+    expect.soft(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+    expect.soft(screen.getByTestId("activity-tag-ferris")).not.toHaveAttribute("data-activity", "working");
+    expect(firstPromptCards()).toHaveLength(1);
+    await act(async () => { finishRefresh(response(observation)); await refresh; });
+    expect(screen.queryByTestId("prompt-queue-bar")).toBeNull();
+    expect(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+    expect(send.mock.calls.map(([request]) => [request.prompt, request.send_now])).toEqual([
+      [firstPrompt, false], [queuedPrompt, false],
+    ]);
+  });
 
   it("shares overlapping passive concrete startup reads and applies the first response", async () => {
     let release!: (result: Response) => void;

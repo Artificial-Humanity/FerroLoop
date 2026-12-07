@@ -1222,7 +1222,7 @@ export const App: React.FC<AppProps> = ({
   const isTranscriptResetPending = useCallback((owner: TranscriptReadOwner) =>
     Array.from(pendingTranscriptResetsRef.current).some((reset) => sameTranscriptTarget(reset, owner)), []);
   const [transcriptSnapshot, setTranscriptSnapshot] = useState<{
-    owner: TranscriptReadOwner; turns: TranscriptTurn[]; status: TranscriptRefreshState;
+    owner: TranscriptReadOwner; turns: TranscriptTurn[]; status: TranscriptRefreshState; isWorking?: boolean;
   } | null>(null);
   const snapshotRef = useRef(transcriptSnapshot);
   snapshotRef.current = transcriptSnapshot;
@@ -1478,7 +1478,7 @@ export const App: React.FC<AppProps> = ({
   );
 
   /** Apply a disk transcript without wiping just-sent optimistic turns. */
-  const applyTranscriptTurns = useCallback((turns: TranscriptTurn[]) => {
+  const applyTranscriptTurns = useCallback((owner: TranscriptReadOwner, turns: TranscriptTurn[], isWorking: boolean) => {
     const nowMs = Date.now();
     const activeKey = selectedAgentNameRef.current;
     optimisticPromptRef.current = pruneOptimisticPrompts(
@@ -1489,7 +1489,7 @@ export const App: React.FC<AppProps> = ({
       activeSessionIdRef.current,
       sessionBusyRef.current,
     );
-    setTranscriptTurns(turns);
+    setTranscriptSnapshot({ owner, turns, status: "ready", isWorking });
   }, []);
 
   // Independent queue observations supersede older reads, but can only adopt their dispatch owner.
@@ -1536,9 +1536,10 @@ export const App: React.FC<AppProps> = ({
         if (result.resolved_session_id && owner.sessionId && result.resolved_session_id !== owner.sessionId) {
           throw new Error("Transcript session changed");
         }
+        const isWorking = !result.in_flight_unconfirmed &&
+          (result.is_busy ?? hasTrailingIncompleteWork(result.turns));
         recordTranscript(owner, result.turns);
-        applyTranscriptTurns(result.turns);
-        setTranscriptSnapshot((previous) => previous ? { ...previous, owner, status: "ready" } : null);
+        applyTranscriptTurns(owner, result.turns, isWorking);
         if (!sessionMetadataOwnerRef.current || !sameTranscriptOwner(sessionMetadataOwnerRef.current, owner)) {
           setSessionQueue([]);
           setIsSessionBusy(false);
@@ -1550,7 +1551,7 @@ export const App: React.FC<AppProps> = ({
         setSessionMetadataOwner(owner);
         recordAgentContextUsage(owner.agentKey, result.context_usage);
         recordAgentQuotaUsage(owner.agentKey, result.quota_usage);
-        recordAgentBusy(owner.agentKey, typeof result.is_busy === "boolean" ? result.is_busy : hasTrailingIncompleteWork(result.turns));
+        recordAgentBusy(owner.agentKey, isWorking);
         if (Array.isArray(result.queue)) setSessionQueue(result.queue);
         setSessionQueueEpoch(result.queue_epoch);
         if (typeof result.is_busy === "boolean") setIsSessionBusy(result.is_busy);
@@ -1783,7 +1784,7 @@ export const App: React.FC<AppProps> = ({
             typeof bgRes.is_busy === "boolean"
               ? bgRes.is_busy
               : hasTrailingIncompleteWork(bgRes.turns ?? []);
-          recordAgentBusy(persona, busy);
+          recordAgentBusy(persona, busy && !bgRes.in_flight_unconfirmed);
         }
       }
     },
@@ -2503,6 +2504,10 @@ export const App: React.FC<AppProps> = ({
     transcriptRefreshState !== "denied";
   const sessionQueue = metadataMatches ? rawSessionQueue : [];
   const isSessionBusy = metadataMatches ? rawIsSessionBusy : false;
+  const inFlightUnconfirmed = unconfirmedBySession[activeSession?.id ?? selectedAgent?.name_key ?? ""] ?? false;
+  // Send receipts can set the queue gate. Only an accepted transcript read supplies working evidence.
+  const isSessionWorking = isSessionBusy && !inFlightUnconfirmed &&
+    transcriptRefreshState === "ready" && transcriptSnapshot?.isWorking === true;
   const activeSessionBusy = isSessionBusy ||
     (!!ownerRef.current.sessionId && !!unconfirmedBySession[ownerRef.current.sessionId]);
   useEffect(() => {
@@ -3583,14 +3588,14 @@ export const App: React.FC<AppProps> = ({
     const selectedKey = (selectedAgent?.name_key ?? selectedAgentName)
       .trim()
       .toLowerCase();
-    if (!selectedKey || !isSessionBusy) {
+    if (!selectedKey || (!isSessionBusy && !inFlightUnconfirmed)) {
       return busyByAgent;
     }
-    if (busyByAgent[selectedKey] === true) {
+    if (busyByAgent[selectedKey] === isSessionWorking) {
       return busyByAgent;
     }
-    return { ...busyByAgent, [selectedKey]: true };
-  }, [busyByAgent, isSessionBusy, selectedAgent?.name_key, selectedAgentName]);
+    return { ...busyByAgent, [selectedKey]: isSessionWorking };
+  }, [busyByAgent, inFlightUnconfirmed, isSessionBusy, isSessionWorking, selectedAgent?.name_key, selectedAgentName]);
 
   const effectiveContextUsageByAgent = useMemo<
     Record<string, SessionContextUsage | null>
@@ -3848,7 +3853,8 @@ export const App: React.FC<AppProps> = ({
       }
       livenessState={activeLivenessState}
       isBusy={metadataMatches ? isSessionBusy : false}
-      inFlightUnconfirmed={unconfirmedBySession[activeSession?.id ?? selectedAgent?.name_key ?? ""] ?? false}
+      isWorking={isSessionWorking}
+      inFlightUnconfirmed={inFlightUnconfirmed}
       queue={metadataMatches ? sessionQueue : []}
       queueEpoch={metadataMatches ? sessionQueueEpoch : undefined}
       loading={loading}
