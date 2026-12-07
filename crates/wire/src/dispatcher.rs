@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -310,7 +311,7 @@ fn dispatch_codex_wire_message(
             }
         }
     }
-    deliver_to_codex_route(binding, formatted).map(|()| DeliveryStatus::Delivered)
+    deliver_to_codex_route(binding, formatted).map(|_| DeliveryStatus::Delivered)
 }
 
 /// Why a push failed, for a caller that may send to another route instead.
@@ -426,24 +427,39 @@ pub fn push_operator_prompt_with_intent(
     body: &str,
     intent: OperatorPromptIntent,
 ) -> Result<OperatorPromptOutcome, OperatorPromptError> {
-    if matches!(route, VendorRoute::Codex { .. }) {
+    push_operator_prompt_with_receipt(route, sender_name, body, intent).map(|(outcome, _)| outcome)
+}
+
+/// The existing operator delivery outcome, with private reconciliation evidence when the
+/// Codex CLI accepted input and its default endpoint was already present and unchanged.
+pub fn push_operator_prompt_with_receipt(
+    route: &VendorRoute,
+    sender_name: &str,
+    body: &str,
+    intent: OperatorPromptIntent,
+) -> Result<(OperatorPromptOutcome, Option<CodexNativeQueueReceipt>), OperatorPromptError> {
+    if let Some(binding) = route.codex_binding() {
         if codex_delivery::is_compact_command(body) {
             let socket = crate::codex_control::resolve_control_socket_for_home(None)
                 .map_err(|err| OperatorPromptError::Push(PushError::Failed(err.to_string())))?;
             push_operator_prompt_to_route(route, sender_name, body)
                 .map_err(OperatorPromptError::Push)?;
-            return Ok(if socket.is_some() {
+            let outcome = if socket.is_some() {
                 OperatorPromptOutcome::CompactionAccepted
             } else {
                 OperatorPromptOutcome::VendorQueued
-            });
+            };
+            return Ok((outcome, None));
         }
         if intent == OperatorPromptIntent::OwnerSendNow {
             match steer_codex_active_turn(route, body) {
                 Ok(ack) => {
-                    return Ok(OperatorPromptOutcome::AppServerAccepted {
-                        turn_id: ack.turn_id,
-                    });
+                    return Ok((
+                        OperatorPromptOutcome::AppServerAccepted {
+                            turn_id: ack.turn_id,
+                        },
+                        None,
+                    ));
                 }
                 Err(CodexSteerError::Refused {
                     stage: CodexSteerStage::ThreadRead,
@@ -453,12 +469,12 @@ pub fn push_operator_prompt_with_intent(
                 Err(e) => return Err(OperatorPromptError::Steer(e)),
             }
         }
-        push_operator_prompt_to_route(route, sender_name, body)
-            .map_err(OperatorPromptError::Push)?;
-        return Ok(OperatorPromptOutcome::VendorQueued);
+        let receipt = deliver_to_codex_route(binding, body)
+            .map_err(|error| OperatorPromptError::Push(PushError::Failed(error)))?;
+        return Ok((OperatorPromptOutcome::VendorQueued, receipt));
     }
     push_operator_prompt_to_route(route, sender_name, body).map_err(OperatorPromptError::Push)?;
-    Ok(OperatorPromptOutcome::TransportAccepted)
+    Ok((OperatorPromptOutcome::TransportAccepted, None))
 }
 
 fn push_webhook_message(socket_path: &Path, msg: &WireMessage) -> Result<(), PushError> {
@@ -1162,8 +1178,74 @@ fn failure_with_output(what: &str, run: &CapturedRun) -> String {
 }
 
 pub use crate::codex_control::{
-    CodexSteerAck, CodexSteerError, CodexSteerRefusalReason, CodexSteerStage,
+    CodexExactQueueIdle, CodexSteerAck, CodexSteerError, CodexSteerRefusalReason, CodexSteerStage,
 };
+
+/// A successful `codex queue` subprocess on an existing default native endpoint.
+/// This is private observation evidence, separate from the public delivery stage.
+#[derive(Debug)]
+pub struct CodexNativeQueueReceipt {
+    thread_id: String,
+    socket: PathBuf,
+    socket_identity: (u64, u64, i64, i64),
+}
+
+impl CodexNativeQueueReceipt {
+    fn capture(thread_id: &str, env: &[(OsString, OsString)]) -> Option<Self> {
+        let get = |key| {
+            env.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_os_str())
+        };
+        // The ordinary CLI has no --remote flag and does not inherit Wire's control override.
+        let socket = codex_delivery::resolve_codex_control_socket_path(
+            None,
+            get(ferrohost_codex_config_syntax::HOME_ENV),
+            get("HOME"),
+        )
+        .ok()?;
+        if !socket.is_absolute() {
+            return None;
+        }
+        Some(Self {
+            thread_id: thread_id.to_owned(),
+            socket_identity: Self::socket_identity(&socket)?,
+            socket,
+        })
+    }
+
+    fn socket_identity(socket: &Path) -> Option<(u64, u64, i64, i64)> {
+        let meta = fs::metadata(socket).ok()?;
+        meta.file_type()
+            .is_socket()
+            .then(|| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    }
+
+    fn is_current(&self) -> bool {
+        Self::socket_identity(&self.socket) == Some(self.socket_identity)
+    }
+
+    /// Two accepted writes share occupancy evidence only on the same native endpoint and thread.
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        self.thread_id == other.thread_id
+            && self.socket == other.socket
+            && self.socket_identity == other.socket_identity
+    }
+
+    /// Read only the endpoint and thread associated with this successful queue command.
+    pub fn inspect_idle(&self, thread_id: &str, rollout: &Path) -> CodexExactQueueIdle {
+        if self.thread_id != thread_id || !self.is_current() {
+            return CodexExactQueueIdle::Unavailable;
+        }
+        let observation =
+            crate::codex_control::inspect_exact_queue_idle(&self.socket, thread_id, rollout);
+        if self.is_current() {
+            observation
+        } else {
+            CodexExactQueueIdle::Unavailable
+        }
+    }
+}
 
 /// Submit explicit owner input to a Codex route's currently active turn, returning the server's
 /// acknowledged turn ID. The caller MUST authenticate the owner and obtain explicit intent to
@@ -1204,7 +1286,10 @@ pub fn steer_codex_active_turn(
     )
 }
 
-fn deliver_to_codex_route(binding: DirectRouteBinding<'_>, text: &str) -> Result<(), String> {
+fn deliver_to_codex_route(
+    binding: DirectRouteBinding<'_>,
+    text: &str,
+) -> Result<Option<CodexNativeQueueReceipt>, String> {
     let thread_id = binding.raw_thread_id();
     if codex_delivery::is_session_reset_command(text) {
         return Err(SessionResetRefusal::for_vendor("codex").to_string());
@@ -1221,7 +1306,8 @@ fn deliver_to_codex_route(binding: DirectRouteBinding<'_>, text: &str) -> Result
             &sock,
             thread_id,
             crate::codex_control::COMPACT_TIMEOUT,
-        );
+        )
+        .map(|()| None);
     }
 
     let (primary, fallback) = codex_delivery::queue_binary_candidates(
@@ -1233,13 +1319,14 @@ fn deliver_to_codex_route(binding: DirectRouteBinding<'_>, text: &str) -> Result
     let mut last_err = String::new();
     for bin in bins {
         match run_codex_queue(&bin, thread_id, binding.cwd(), text) {
-            Ok(()) => return Ok(()),
+            Ok(receipt) => return Ok(receipt),
             Err(CodexQueueError::Spawn(e)) => last_err = e,
             Err(CodexQueueError::Exit(e)) => {
                 if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
                     && resolve_live_host_session(thread_id).is_some()
                 {
-                    return deliver_via_tmux_paste_opts(thread_id, &sanitize_for_paste(text), true);
+                    return deliver_via_tmux_paste_opts(thread_id, &sanitize_for_paste(text), true)
+                        .map(|()| None);
                 }
                 return Err(e);
             }
@@ -1248,7 +1335,8 @@ fn deliver_to_codex_route(binding: DirectRouteBinding<'_>, text: &str) -> Result
     if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
         && resolve_live_host_session(thread_id).is_some()
     {
-        return deliver_via_tmux_paste_opts(thread_id, &sanitize_for_paste(text), true);
+        return deliver_via_tmux_paste_opts(thread_id, &sanitize_for_paste(text), true)
+            .map(|()| None);
     }
     Err(last_err)
 }
@@ -1265,7 +1353,7 @@ fn run_codex_queue(
     thread_id: &str,
     cwd: Option<&Path>,
     text: &str,
-) -> Result<(), CodexQueueError> {
+) -> Result<Option<CodexNativeQueueReceipt>, CodexQueueError> {
     #[cfg(feature = "wire-test-isolation")]
     crate::test_isolation::ensure_executable(bin)
         .map_err(|err| CodexQueueError::Spawn(err.to_string()))?;
@@ -1280,12 +1368,13 @@ fn run_codex_queue(
     }
     // Keep the same vendor environment policy, but preserve the mutation boundary: once a
     // child exists it may have queued input, even if waiting times out or otherwise fails.
-    cmd.env_clear()
-        .envs(vendor_child_env(AdapterKind::Codex, &[]));
+    let env = vendor_child_env(AdapterKind::Codex, &[]);
+    let receipt = CodexNativeQueueReceipt::capture(thread_id, &env);
+    cmd.env_clear().envs(env);
     let mut child = spawn_retrying_text_busy(&mut cmd)
         .map_err(|e| CodexQueueError::Spawn(format!("failed to spawn codex queue: {e}")))?;
     match wait_with_deadline(&mut child, cli_timeout(CliKind::Enqueue)) {
-        Ok(status) if status.success() => Ok(()),
+        Ok(status) if status.success() => Ok(receipt.filter(CodexNativeQueueReceipt::is_current)),
         Ok(status) => Err(CodexQueueError::Exit(format!(
             "codex queue exited with {status}"
         ))),
@@ -7270,7 +7359,7 @@ pub fn dispatch_operator_prompt_to_route(
         }
         VendorRoute::Codex { .. } => {
             let binding = route.codex_binding().expect("matched the Codex variant");
-            deliver_to_codex_route(binding, body)
+            deliver_to_codex_route(binding, body).map(|_| ())
         }
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => {
             deliver_legacy_terminal_prompt(route, TerminalPromptMode::Prompt, body)
@@ -11554,6 +11643,49 @@ mod tests {
             OperatorPromptOutcome::VendorQueued
         );
         assert!(fs::read_to_string(out).unwrap().contains("ordinary"));
+    }
+
+    #[test]
+    fn codex_native_queue_receipt_uses_child_default_socket_only() {
+        let _lock = CODEX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let (bin, _) = fake_codex_queue_bin(tmp.path());
+        let _bin = EnvGuard::set("FL_WIRE_CODEX_BIN", &bin);
+        let _codex_home = EnvGuard::set("CODEX_HOME", tmp.path());
+        let decoy = tmp.path().join("decoy.sock");
+        let _decoy_listener = std::os::unix::net::UnixListener::bind(&decoy).unwrap();
+        let _control = EnvGuard::set("FL_WIRE_CODEX_CONTROL_SOCK", &decoy);
+        let send = || {
+            push_operator_prompt_with_receipt(
+                &codex_route("native-thread"),
+                "owner",
+                "ordinary",
+                OperatorPromptIntent::Ordinary,
+            )
+            .unwrap()
+        };
+
+        let (outcome, receipt) = send();
+        assert_eq!(outcome, OperatorPromptOutcome::VendorQueued);
+        assert!(receipt.is_none());
+
+        let expected = tmp.path().join(codex_delivery::CODEX_CONTROL_SOCKET_REL);
+        fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        let _server = std::os::unix::net::UnixListener::bind(&expected).unwrap();
+        let (outcome, receipt) = send();
+        assert_eq!(outcome, OperatorPromptOutcome::VendorQueued);
+        let receipt = receipt.unwrap();
+        assert_eq!(receipt.thread_id, "native-thread");
+        assert_eq!(receipt.socket, expected);
+        assert!(receipt.is_current());
+
+        fs::remove_file(&expected).unwrap();
+        let _replacement = std::os::unix::net::UnixListener::bind(&expected).unwrap();
+        assert!(!receipt.is_current());
+        assert_eq!(
+            receipt.inspect_idle("native-thread", &tmp.path().join("rollout.jsonl")),
+            CodexExactQueueIdle::Unavailable,
+        );
     }
 
     #[test]

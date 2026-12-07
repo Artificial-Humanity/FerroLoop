@@ -15,8 +15,9 @@ use ferrohost_codex_terminal::delivery::{
 use serde::{Deserialize, Serialize};
 
 pub use client::{
-    CODEX_QUEUE_LIST_LIMIT, CodexQueueInspection, CodexSteerAck, CodexSteerError,
-    CodexSteerRefusalReason, CodexSteerStage, MIN_CODEX_QUEUE_RPC_VERSION, parse_uuid_v7_unix_ms,
+    CODEX_QUEUE_LIST_LIMIT, CodexExactQueueIdle, CodexQueueInspection, CodexSteerAck,
+    CodexSteerError, CodexSteerRefusalReason, CodexSteerStage, MIN_CODEX_QUEUE_RPC_VERSION,
+    parse_uuid_v7_unix_ms,
 };
 
 /// Overall budget for one compaction request (connect through the `thread/compact/start` reply).
@@ -93,6 +94,20 @@ pub(crate) fn inspect_thread_queues(
     timeout: Duration,
 ) -> Vec<CodexQueueInspection> {
     client::inspect_thread_queues(sock, thread_ids, now_ms, timeout, check_socket)
+}
+
+pub(crate) fn inspect_exact_queue_idle(
+    sock: &Path,
+    thread_id: &str,
+    rollout: &Path,
+) -> CodexExactQueueIdle {
+    client::inspect_exact_queue_idle(
+        sock,
+        thread_id,
+        rollout,
+        CODEX_QUEUE_INSPECT_TIMEOUT,
+        check_socket,
+    )
 }
 
 pub(crate) fn steer_active_turn(

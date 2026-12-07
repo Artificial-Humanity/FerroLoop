@@ -1207,6 +1207,8 @@ export interface ChatPaneProps {
   /** Process liveness state (`alive`, `stale`, `dead`) passed on to the agent settings modal. */
   livenessState?: "alive" | "stale" | "dead" | null;
   isBusy?: boolean;
+  /** Active work observed by the transcript owner, independently of queue admission. */
+  isWorking?: boolean;
   inFlightUnconfirmed?: boolean;
   queue?: QueuedOperatorPrompt[];
   queueEpoch?: string;
@@ -1302,6 +1304,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   quotaUsage = null,
   livenessState = null,
   isBusy,
+  isWorking,
   inFlightUnconfirmed,
   queue,
   queueEpoch,
@@ -1562,6 +1565,10 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const effectiveTurns = turns ?? [...observedTurns, ...optimisticTurns];
   const metadataMatches = sameTranscriptOwner(metadataOwner, owner);
   const effectiveIsBusy = isBusy ?? (metadataMatches ? internalIsBusy : false);
+  const effectiveInFlightUnconfirmed = inFlightUnconfirmed ?? (metadataMatches && internalInFlightUnconfirmed);
+  const isActivelyWorking = isWorking ?? (effectiveIsBusy && !effectiveInFlightUnconfirmed);
+  const activityLabel = isActivelyWorking ? "Busy · Working"
+    : effectiveIsBusy ? "Busy · Waiting for confirmation" : "Idle";
   const observedQueue = queue ?? (metadataMatches ? internalQueue : []);
   const queueEpochEvidence = queueEpoch ?? (metadataMatches ? internalQueueEpoch : undefined);
   const effectiveQueue = observedQueue.filter((item) => !item.retained_as_draft).map((item) =>
@@ -3160,11 +3167,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           />
           <span
             data-testid="session-busy-badge"
-            title={
-              effectiveIsBusy
-                ? "Agent session is actively working"
-                : "Agent session is idle"
-            }
+            title={activityLabel}
             style={{
               position: "absolute",
               width: "1px",
@@ -3177,7 +3180,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
               border: 0,
             }}
           >
-            {effectiveIsBusy ? "Busy · Working" : "Idle"}
+            {activityLabel}
           </span>
           {showQuotaBadge && effectiveQuotaUsage && quotaExhausted && (
             <button
@@ -4210,7 +4213,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                       key={`work-run-${item.groups[0].turn.index}-${item.groups[item.groups.length - 1].turn.index}`}
                       groups={item.groups}
                       agentDisplayName={agentDisplayName ?? agentName ?? undefined}
-                      isLastActive={effectiveIsBusy && isLastItem}
+                      isLastActive={isActivelyWorking && isLastItem}
                       onOpenArtifact={onOpenArtifact}
                     />
                   );
@@ -4223,7 +4226,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     attachedToolOutputs={group.attachedToolOutputs}
                     agentDisplayName={agentDisplayName ?? agentName ?? undefined}
                     isActive={
-                      effectiveIsBusy &&
+                      isActivelyWorking &&
                       isLastItem &&
                       group.attachedToolOutputs.length === 0
                     }
@@ -4252,7 +4255,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           </div>
         )}
 
-        {effectiveIsBusy &&
+        {isActivelyWorking &&
           !displayedTurns[displayedTurns.length - 1]?.thinking?.trim() && (
             <div data-testid="live-thinking-indicator">
               <ThinkingBlock
@@ -4348,7 +4351,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           </div>
         )}
 
-        {(inFlightUnconfirmed ?? (metadataMatches && internalInFlightUnconfirmed)) && (
+        {effectiveInFlightUnconfirmed && (
           <div role="status" className="fd-composer-unconfirmed-warning">Previous send could not be confirmed. Check the session before sending queued messages.{effectiveQueue.some((item) => !item.delivery_state || item.delivery_state === "pending") && (onSendQueuedNow || apiClient) && " Send Now sends that item immediately and may overlap the previous turn."}</div>
         )}
 

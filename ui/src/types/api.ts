@@ -677,7 +677,10 @@ export interface SessionTranscriptResponse {
   /** Concrete discovered session identity; absent on older servers or unresolved requests. */
   resolved_session_id?: string | null;
   turns: TranscriptTurn[];
+  /** Operational gate for prompt dispatch. */
   is_busy?: boolean;
+  /** Observed agent activity, independent of the dispatch gate. */
+  is_working?: boolean;
   in_flight_unconfirmed?: boolean;
   queue?: QueuedOperatorPrompt[];
   queue_epoch?: string;
