@@ -279,8 +279,8 @@ impl Cursor {
             Some(_) => return Err(CaptureError::WrongThread),
             None => return Err(CaptureError::Unavailable(Some(before.identity))),
         }
-        let active_turn =
-            rollout_tail(&mut file, before.len).and_then(|tail| cursor_active_turn(&tail));
+        let active_turn = rollout_tail(&mut file, before.len)
+            .and_then(|tail| cursor_active_turn(&tail, before.len > ACTIVITY_BYTES));
         let Some(anchor) =
             boundary_anchor(&mut file, before.len).filter(|_| before.still_current(&file, path))
         else {
@@ -341,7 +341,10 @@ fn observe_task_state(path: &Path, thread: &str) -> Option<TaskState> {
     }
     let tail = rollout_tail(&mut file, before.len)?;
     before.still_current(&file, path).then_some(())?;
-    latest_task_state(tail.lines().rev())
+    match scan_latest_task(tail.lines().rev())? {
+        TaskScan::WithStart(state) => Some(state),
+        TaskScan::ProgressOnly(_) => None,
+    }
 }
 
 fn recent(timestamp: u64) -> bool {
@@ -355,6 +358,11 @@ fn recent(timestamp: u64) -> bool {
 enum TaskState {
     Active(ActiveTask),
     Idle,
+}
+
+enum TaskScan {
+    WithStart(TaskState),
+    ProgressOnly(ActiveTask),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -405,10 +413,14 @@ fn task_record(row: &Value) -> TaskRecord<'_> {
     }
 }
 
-fn cursor_active_turn(text: &str) -> Option<ActiveTask> {
+fn cursor_active_turn(text: &str, truncated: bool) -> Option<ActiveTask> {
     let mut newest_first = text.lines().rev();
-    let TaskState::Active(task) = latest_task_state(&mut newest_first)? else {
-        return None;
+    let task = match scan_latest_task(&mut newest_first)? {
+        TaskScan::WithStart(TaskState::Active(task)) => task,
+        // The bounded sample can begin within an already active turn. Its
+        // exact progress ID can bind a later terminal at this cursor only.
+        TaskScan::ProgressOnly(task) if truncated => return Some(task),
+        _ => return None,
     };
     // The latest task scan stopped at this start. Reject conflicting evidence
     // for the same native ID anywhere earlier in the sampled tail.
@@ -424,10 +436,11 @@ fn cursor_active_turn(text: &str) -> Option<ActiveTask> {
     Some(task)
 }
 
-fn latest_task_state<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<TaskState> {
+fn scan_latest_task<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<TaskScan> {
     let mut task: Option<(String, u64, bool)> = None;
     let mut previous_at = u64::MAX;
     let mut saw_progress = false;
+    let mut malformed_progress_id = false;
     for line in newest_first {
         if line.trim().is_empty() {
             continue;
@@ -438,7 +451,9 @@ fn latest_task_state<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<
             TaskRecord::Start(id) | TaskRecord::Terminal(id) => Some(native_id(id)?),
             TaskRecord::Progress(id) => {
                 saw_progress = true;
-                native_id(id)
+                let native = native_id(id);
+                malformed_progress_id |= !id.is_null() && native.is_none();
+                native
             }
             TaskRecord::Other => continue,
         };
@@ -455,20 +470,20 @@ fn latest_task_state<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<
                 return None;
             }
             if matches!(record, TaskRecord::Start(_)) {
-                return Some(if *terminal {
+                return Some(TaskScan::WithStart(if *terminal {
                     TaskState::Idle
                 } else {
                     TaskState::Active(ActiveTask {
                         id: id.to_owned(),
                         at: *last_at,
                     })
-                });
+                }));
             }
         } else if matches!(record, TaskRecord::Start(_)) {
-            return Some(TaskState::Active(ActiveTask {
+            return Some(TaskScan::WithStart(TaskState::Active(ActiveTask {
                 id: id.to_owned(),
                 at: time,
-            }));
+            })));
         } else {
             let terminal = matches!(record, TaskRecord::Terminal(_));
             if terminal && saw_progress {
@@ -477,7 +492,8 @@ fn latest_task_state<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<
             task = Some((id.to_owned(), time, terminal));
         }
     }
-    None
+    let (id, at, terminal) = task?;
+    (!terminal && !malformed_progress_id).then_some(TaskScan::ProgressOnly(ActiveTask { id, at }))
 }
 
 fn open_rollout(path: &Path) -> Option<File> {
@@ -1207,6 +1223,81 @@ mod tests {
             jsonl(&earlier[2..]),
             jsonl(&test_turn(earlier_time, "matching", "second submission"))
         )));
+    }
+
+    #[test]
+    fn codex_prompt_completion_requires_consistent_progress_in_a_truncated_cursor() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("rollout.jsonl");
+        let header = json!({"type":"session_meta","payload":{"id":"exact"}});
+        let padding = json!({
+            "type":"event_msg",
+            "payload":{"type":"token_count","padding":"x".repeat(ACTIVITY_BYTES as usize)}
+        });
+        let preceding = test_turn(TIME, "preceding", "earlier prompt");
+        let other = test_turn(TIME, "other", "other prompt");
+        let mut unbound = preceding[2].clone();
+        unbound["payload"]["internal_chat_message_metadata_passthrough"] = Value::Null;
+        let mut malformed = preceding[2].clone();
+        malformed["payload"]["internal_chat_message_metadata_passthrough"]["turn_id"] = json!(7);
+        let mut later = preceding[2].clone();
+        later["timestamp"] = json!("2026-12-07T01:00:42.872Z");
+
+        for (name, truncated, rows, binds) in [
+            ("full file without start", false, vec![&preceding[2]], false),
+            (
+                "truncated progress",
+                true,
+                vec![&preceding[1], &preceding[2]],
+                true,
+            ),
+            ("absent ID", true, vec![&unbound], false),
+            ("malformed ID", true, vec![&preceding[2], &malformed], false),
+            (
+                "conflicting ID",
+                true,
+                vec![&other[2], &preceding[2]],
+                false,
+            ),
+            (
+                "terminal then progress",
+                true,
+                vec![&preceding[3], &preceding[2]],
+                false,
+            ),
+            (
+                "progress then terminal",
+                true,
+                vec![&preceding[2], &preceding[3]],
+                false,
+            ),
+            (
+                "regressing timestamp",
+                true,
+                vec![&later, &preceding[2]],
+                false,
+            ),
+        ] {
+            let mut file = File::create(&path).unwrap();
+            writeln!(file, "{header}").unwrap();
+            if truncated {
+                writeln!(file, "{}\n{padding}", preceding[0]).unwrap();
+            }
+            for row in rows {
+                writeln!(file, "{row}").unwrap();
+            }
+            drop(file);
+            let cursor = Cursor::capture(&path, "exact").unwrap();
+            assert_eq!(
+                cursor.active_turn,
+                binds.then(|| ActiveTask {
+                    id: "preceding".into(),
+                    at: parse_iso8601_unix_millis(TIME).unwrap(),
+                }),
+                "{name}",
+            );
+            assert_eq!(observe_task_state(&path, "exact"), None, "{name}");
+        }
     }
 
     #[test]
