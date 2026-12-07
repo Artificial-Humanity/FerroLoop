@@ -3373,6 +3373,59 @@ describe("App transcript observation ownership", () => {
     expect(screen.queryByText(item.prompt)).toBeNull();
   });
 
+  it.each(["before the cancel receipt", "during the queue read"] as const)(
+    "keeps a newer persona transcript and queue that resolves to another session %s", async (ordering) => {
+      const canceled = { id: "prior-persona-row", session_id: "session-a", prompt: "Queue row before persona switch",
+        by: "owner", created_at: "now" };
+      const priorQueueItem = { ...canceled, id: "prior-queue-result", prompt: "Queue response from the old session" };
+      const currentQueueItem = { ...canceled, id: "current-queue-result", session_id: "session-b",
+        prompt: "Queue observed in the new session" };
+      const h = harness(async () => response({ session_id: "ferris", resolved_session_id: "session-a",
+        turns: [turn({ index: 0, content: "Persona transcript from the old session" })],
+        queue: [canceled], is_busy: true }), { sessionDiscovered: false });
+      await screen.findByText(canceled.prompt);
+
+      const mutation = deferred<Awaited<ReturnType<HubApiClient["cancelQueuedPrompt"]>>>();
+      const queueObservation = deferred<Awaited<ReturnType<HubApiClient["getSessionQueue"]>>>();
+      const cancel = vi.spyOn(h.api, "cancelQueuedPrompt").mockReturnValue(mutation.promise);
+      const readQueue = vi.spyOn(h.api, "getSessionQueue").mockReturnValue(queueObservation.promise);
+      fireEvent.click(screen.getByTestId("queued-cancel-prior-persona-row"));
+      expect(cancel).toHaveBeenCalledExactlyOnceWith("ferris", canceled.id);
+      const finishMutation = () => act(async () => {
+        mutation.resolve({ session_id: "session-a", status: "cancelled", prompt_id: canceled.id, queue: [] });
+        await mutation.promise;
+      });
+      if (ordering === "during the queue read") {
+        await finishMutation();
+        expect(readQueue).toHaveBeenCalledExactlyOnceWith("session-a");
+      }
+
+      const readCurrentTranscript = vi.fn(async () => response({ session_id: "ferris", resolved_session_id: "session-b",
+        turns: [turn({ index: 0, content: "Persona transcript from the new session" })],
+        queue: [currentQueueItem], is_busy: false, in_flight_unconfirmed: false }));
+      h.setRead(readCurrentTranscript);
+      h.refresh();
+      await screen.findByText("Persona transcript from the new session");
+      expect(readCurrentTranscript).toHaveBeenCalledWith(expect.stringContaining("/sessions/ferris/transcript"));
+      expect.soft(screen.queryByText(currentQueueItem.prompt)).toBeInTheDocument();
+      expect.soft(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+
+      if (ordering === "before the cancel receipt") {
+        await finishMutation();
+        expect.soft(readQueue).not.toHaveBeenCalled();
+      }
+      await act(async () => {
+        queueObservation.resolve({ session_id: "session-a", queue: [priorQueueItem],
+          is_busy: true, in_flight_unconfirmed: true });
+        await queueObservation.promise;
+      });
+      expect(screen.getByText("Persona transcript from the new session")).toBeInTheDocument();
+      expect.soft(screen.queryByText(priorQueueItem.prompt)).toBeNull();
+      expect.soft(screen.queryByText(currentQueueItem.prompt)).toBeInTheDocument();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+    },
+  );
+
   it.each(["session-a", "session-b"])("verifies the queue response from %s after an unresolved persona cancel", async (responseSession) => {
     const item = { id: "unresolved-cancel", session_id: "session-a", prompt: "Unresolved persona queue",
       by: "owner", created_at: "now" };

@@ -1231,6 +1231,8 @@ export const App: React.FC<AppProps> = ({
   const transcriptGuard = useRef(createTranscriptReadGuard()).current;
   const ownerRef = useRef<TranscriptReadOwner>({ authEpoch: 0, selectionEpoch: 0,
     agentKey: selectedAgentName.trim().toLowerCase(), sessionId: null, resetEpoch: 0 });
+  // A successful persona read can identify the session before roster discovery.
+  const resolvedPersonaTranscriptRef = useRef<{ owner: TranscriptReadOwner; sessionId: string } | null>(null);
   const mountedRef = useRef(true);
   // Entries live only while their authenticated target mutation is in flight.
   const pendingTranscriptResetsRef = useRef(new Set<TranscriptReadOwner>());
@@ -1284,9 +1286,11 @@ export const App: React.FC<AppProps> = ({
   const queueRefreshRef = useRef<{ owner: TranscriptReadOwner; exactTarget: string; pending: boolean } | null>(null);
   // After an edit or cancel, unversioned socket frames can only trigger reads for that target.
   const queueReadTargetsRef = useRef(new Set<string>());
-  const queueRefreshPending = useCallback((owner: TranscriptReadOwner) => {
+  const queueRefreshPending = useCallback((owner: TranscriptReadOwner, observedSessionId?: string) => {
     const refresh = queueRefreshRef.current;
-    return Boolean(refresh?.pending && ownsQueueRefreshSelection(refresh.owner, owner, refresh.exactTarget));
+    if (!refresh?.pending || !ownsQueueRefreshSelection(refresh.owner, owner, refresh.exactTarget)) return false;
+    const queueSessionId = refresh.owner.sessionId ?? refresh.exactTarget;
+    return !observedSessionId || !queueSessionId || observedSessionId === queueSessionId;
   }, []);
   const [sessionQueueEpoch, setSessionQueueEpoch] = useState<string>();
   const [rawIsSessionBusy, setIsSessionBusy] = useState<boolean>(false);
@@ -1580,6 +1584,11 @@ export const App: React.FC<AppProps> = ({
         if (result.resolved_session_id && owner.sessionId && result.resolved_session_id !== owner.sessionId) {
           throw new Error("Transcript session changed");
         }
+        const observedSessionId = typeof result.resolved_session_id === "string"
+          ? result.resolved_session_id.trim() : undefined;
+        if (owner.sessionId === null && observedSessionId) {
+          resolvedPersonaTranscriptRef.current = { owner, sessionId: observedSessionId };
+        }
         const isWorking = transcriptShowsWork(result);
         recordTranscript(owner, result.turns);
         applyTranscriptTurns(owner, result.turns, isWorking);
@@ -1595,7 +1604,7 @@ export const App: React.FC<AppProps> = ({
         recordAgentContextUsage(owner.agentKey, result.context_usage);
         recordAgentQuotaUsage(owner.agentKey, result.quota_usage);
         recordAgentBusy(owner.agentKey, isWorking);
-        if (!queueRefreshPending(owner)) {
+        if (!queueRefreshPending(owner, observedSessionId)) {
           if (Array.isArray(result.queue)) setSessionQueue(result.queue);
           setSessionQueueEpoch(result.queue_epoch);
           if (typeof result.is_busy === "boolean") setIsSessionBusy(result.is_busy);
@@ -3028,10 +3037,18 @@ export const App: React.FC<AppProps> = ({
     // A persona-targeted mutation can finish as its exact session becomes visible.
     const exactTarget = typeof resolvedSessionId === "string" ? resolvedSessionId.trim() : "";
     if (exactTarget) queueReadTargetsRef.current.add(exactTarget);
-    const ownsSelection = () => ownsQueueRefreshSelection(owner, ownerRef.current, exactTarget) &&
-      !isTranscriptResetPending(ownerRef.current);
+    const queueSessionId = owner.sessionId ?? exactTarget;
+    const ownsSelection = () => {
+      const currentOwner = ownerRef.current;
+      const resolvedTranscript = resolvedPersonaTranscriptRef.current;
+      if (queueSessionId && currentOwner.sessionId === null && resolvedTranscript &&
+        sameTranscriptOwner(resolvedTranscript.owner, currentOwner) && resolvedTranscript.sessionId !== queueSessionId) {
+        return false;
+      }
+      return ownsQueueRefreshSelection(owner, currentOwner, exactTarget) && !isTranscriptResetPending(currentOwner);
+    };
     if (!ownsSelection()) return;
-    const queueTarget = owner.sessionId ?? (exactTarget || targetId);
+    const queueTarget = queueSessionId || targetId;
     const refresh = { owner, exactTarget, pending: true };
     queueRefreshRef.current = refresh;
     transcriptGuard.invalidate();
