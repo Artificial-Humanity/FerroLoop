@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use ferrohost_codex_transcript_evidence::{RolloutRecord, rollout_record};
+use ferrohost_codex_transcript_evidence::{
+    AnswerPhase, ReportedAnswer, TaskMessage, TaskOutcome, TaskRecord, TaskTrigger,
+    rollout_session_id, task_record,
+};
 use fl_wire::dispatcher::{CodexExactQueueIdle, CodexNativeQueueReceipt};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -274,7 +277,7 @@ impl Cursor {
             .and_then(FileStamp::of)
             .ok_or(CaptureError::Unavailable(None))?;
         let header = rollout_header(&mut file);
-        match header.as_ref().and_then(header_thread) {
+        match header.as_ref().and_then(rollout_session_id) {
             Some(id) if id == thread => {}
             Some(_) => return Err(CaptureError::WrongThread),
             None => return Err(CaptureError::Unavailable(Some(before.identity))),
@@ -336,7 +339,7 @@ pub(crate) fn queue_busy(path: &str, thread: &str) -> Option<bool> {
 fn observe_task_state(path: &Path, thread: &str) -> Option<TaskState> {
     let mut file = open_rollout(path)?;
     let before = FileStamp::of(file.metadata().ok()?)?;
-    if header_thread(&rollout_header(&mut file)?)? != thread {
+    if rollout_session_id(&rollout_header(&mut file)?)? != thread {
         return None;
     }
     let tail = rollout_tail(&mut file, before.len)?;
@@ -371,48 +374,6 @@ struct ActiveTask {
     at: u64,
 }
 
-enum TaskRecord<'a> {
-    Start(&'a Value),
-    Terminal(&'a Value),
-    Progress(&'a Value),
-    Other,
-}
-
-fn task_record(row: &Value) -> TaskRecord<'_> {
-    let payload = &row["payload"];
-    match (row["type"].as_str(), payload["type"].as_str()) {
-        (Some("event_msg"), Some("task_started")) => TaskRecord::Start(&payload["turn_id"]),
-        (Some("event_msg"), Some("task_complete" | "turn_aborted")) => {
-            TaskRecord::Terminal(&payload["turn_id"])
-        }
-        (
-            Some("event_msg"),
-            Some(
-                "item_started" | "item_completed" | "user_message" | "agent_message"
-                | "agent_reasoning",
-            ),
-        )
-        | (Some("turn_context" | "token_usage_record"), _) => {
-            TaskRecord::Progress(&payload["turn_id"])
-        }
-        (Some("response_item"), _) => match rollout_record(row) {
-            Some(
-                RolloutRecord::Message {
-                    role: "user" | "assistant",
-                    ..
-                }
-                | RolloutRecord::Reasoning(_)
-                | RolloutRecord::ToolCall { .. }
-                | RolloutRecord::ToolOutput(_),
-            ) => TaskRecord::Progress(
-                &payload["internal_chat_message_metadata_passthrough"]["turn_id"],
-            ),
-            _ => TaskRecord::Other,
-        },
-        _ => TaskRecord::Other,
-    }
-}
-
 fn cursor_active_turn(text: &str, truncated: bool) -> Option<ActiveTask> {
     let mut newest_first = text.lines().rev();
     let task = match scan_latest_task(&mut newest_first)? {
@@ -426,10 +387,12 @@ fn cursor_active_turn(text: &str, truncated: bool) -> Option<ActiveTask> {
     // for the same native ID anywhere earlier in the sampled tail.
     for line in newest_first.filter(|line| !line.trim().is_empty()) {
         let row: Value = serde_json::from_str(line).ok()?;
-        if let TaskRecord::Start(id) | TaskRecord::Terminal(id) | TaskRecord::Progress(id) =
-            task_record(&row)
-            && native_id(id) == Some(task.id.as_str())
-        {
+        if matches!(
+            task_record(&row),
+            TaskRecord::Start { id: Some(id), .. }
+                | TaskRecord::Terminal { id: Some(id), .. }
+                | TaskRecord::Progress { id: Some(id), .. } if id == task.id.as_str()
+        ) {
             return None;
         }
     }
@@ -448,12 +411,13 @@ fn scan_latest_task<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<T
         let row: Value = serde_json::from_str(line).ok()?;
         let record = task_record(&row);
         let id = match record {
-            TaskRecord::Start(id) | TaskRecord::Terminal(id) => Some(native_id(id)?),
-            TaskRecord::Progress(id) => {
+            TaskRecord::Start { id, .. } | TaskRecord::Terminal { id, .. } => Some(id?),
+            TaskRecord::Progress {
+                id, malformed_id, ..
+            } => {
                 saw_progress = true;
-                let native = native_id(id);
-                malformed_progress_id |= !id.is_null() && native.is_none();
-                native
+                malformed_progress_id |= malformed_id;
+                id
             }
             TaskRecord::Other => continue,
         };
@@ -466,10 +430,10 @@ fn scan_latest_task<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<T
             continue;
         };
         if let Some((task_id, last_at, terminal)) = &task {
-            if task_id != id || matches!(record, TaskRecord::Terminal(_)) {
+            if task_id != id || matches!(record, TaskRecord::Terminal { .. }) {
                 return None;
             }
-            if matches!(record, TaskRecord::Start(_)) {
+            if matches!(record, TaskRecord::Start { .. }) {
                 return Some(TaskScan::WithStart(if *terminal {
                     TaskState::Idle
                 } else {
@@ -479,13 +443,13 @@ fn scan_latest_task<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<T
                     })
                 }));
             }
-        } else if matches!(record, TaskRecord::Start(_)) {
+        } else if matches!(record, TaskRecord::Start { .. }) {
             return Some(TaskScan::WithStart(TaskState::Active(ActiveTask {
                 id: id.to_owned(),
                 at: time,
             })));
         } else {
-            let terminal = matches!(record, TaskRecord::Terminal(_));
+            let terminal = matches!(record, TaskRecord::Terminal { .. });
             if terminal && saw_progress {
                 return None;
             }
@@ -512,13 +476,6 @@ fn rollout_header(file: &mut File) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&line).ok()
-}
-
-fn header_thread(header: &Value) -> Option<&str> {
-    if header["type"] != "session_meta" {
-        return None;
-    }
-    native_id(&header["payload"]["id"])
 }
 
 fn boundary_anchor(file: &mut File, offset: u64) -> Option<[u8; 32]> {
@@ -555,7 +512,7 @@ fn read_new_records(path: &Path, thread: &str, submission: &Submission) -> Optio
     let mut file = open_rollout(path)?;
     let before = FileStamp::of(file.metadata().ok()?)?;
     let header = rollout_header(&mut file)?;
-    if header_thread(&header)? != thread {
+    if rollout_session_id(&header)? != thread {
         return None;
     }
     let (offset, span) = match &submission.baseline {
@@ -640,10 +597,6 @@ fn row_time(row: &Value) -> Option<u64> {
     parse_iso8601_unix_millis(row.get("timestamp")?.as_str()?)
 }
 
-fn native_id(value: &Value) -> Option<&str> {
-    value.as_str().filter(|id| !id.trim().is_empty())
-}
-
 fn steer_completed(text: &str, submitted_at: u64, expected_turn: &str) -> Option<()> {
     let mut previous_at = submitted_at;
     let mut started = false;
@@ -657,8 +610,8 @@ fn steer_completed(text: &str, submitted_at: u64, expected_turn: &str) -> Option
         let row: Value = serde_json::from_str(line).ok()?;
         let record = task_record(&row);
         let id = match record {
-            TaskRecord::Start(id) | TaskRecord::Terminal(id) => Some(native_id(id)?),
-            TaskRecord::Progress(id) => native_id(id),
+            TaskRecord::Start { id, .. } | TaskRecord::Terminal { id, .. } => Some(id?),
+            TaskRecord::Progress { id, .. } => id,
             TaskRecord::Other => continue,
         };
         let time = row_time(&row)?;
@@ -666,10 +619,10 @@ fn steer_completed(text: &str, submitted_at: u64, expected_turn: &str) -> Option
             return None;
         }
         match record {
-            TaskRecord::Start(_) if started || progressed => return None,
-            TaskRecord::Start(_) => started = true,
-            TaskRecord::Progress(_) => progressed = true,
-            TaskRecord::Terminal(_) => {
+            TaskRecord::Start { .. } if started || progressed => return None,
+            TaskRecord::Start { .. } => started = true,
+            TaskRecord::Progress { .. } => progressed = true,
+            TaskRecord::Terminal { .. } => {
                 return later_turns_are_complete(&text[offset..], expected_turn, time);
             }
             TaskRecord::Other => unreachable!(),
@@ -695,7 +648,6 @@ fn legacy_queued_idle(
     let mut answer = false;
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let row: Value = serde_json::from_str(line).ok()?;
-        let payload = &row["payload"];
         let record = task_record(&row);
         if matches!(record, TaskRecord::Other) {
             continue;
@@ -706,26 +658,30 @@ fn legacy_queued_idle(
         }
         previous_at = time;
         match record {
-            TaskRecord::Start(id) => {
-                let id = native_id(id)?;
-                let attribution = &payload["turn_attribution"];
-                let trigger = attribution["turn_trigger"].as_str();
-                let attribution_id = native_id(&attribution["turn_id"]);
+            TaskRecord::Start {
+                id,
+                trigger,
+                attribution_id,
+                has_parent,
+            } => {
+                let id = id?;
                 if turn.is_some()
                     || user
-                    || trigger.is_some_and(|trigger| {
-                        trigger != "queue" && !(allow_direct_input && trigger == "user")
+                    || trigger.is_some_and(|trigger| match trigger {
+                        TaskTrigger::Queue => false,
+                        TaskTrigger::User => !allow_direct_input,
+                        TaskTrigger::Other => true,
                     })
                     || attribution_id.is_some_and(|attribution_id| attribution_id != id)
-                    || !attribution["parent_turn_id"].is_null()
+                    || has_parent
                 {
                     return None;
                 }
                 turn = Some(id.to_owned());
             }
-            TaskRecord::Terminal(id) => {
-                if turn.as_deref() != Some(native_id(id)?)
-                    || payload["type"] != "task_complete"
+            TaskRecord::Terminal { id, outcome } => {
+                if turn.as_deref() != Some(id?)
+                    || !matches!(outcome, TaskOutcome::Completed(_))
                     || !user
                     || !answer
                 {
@@ -733,31 +689,24 @@ fn legacy_queued_idle(
                 }
                 terminal = true;
             }
-            TaskRecord::Progress(id) => {
-                let id = native_id(id);
+            TaskRecord::Progress { id, message, .. } => {
                 if id.is_some() && id != turn.as_deref() {
                     return None;
                 }
-                match rollout_record(&row) {
-                    Some(RolloutRecord::Message {
-                        role: "user",
-                        content,
-                    }) => {
-                        if user || !matches_prompt(content, prompt) {
+                match message {
+                    Some(TaskMessage::User { text, .. }) => {
+                        if user || !matches_prompt(text, prompt) {
                             return None;
                         }
                         user = true;
                     }
-                    Some(RolloutRecord::Message {
-                        role: "assistant",
-                        content,
-                    }) if payload["phase"].is_null() || payload["phase"] == "final_answer" => {
+                    Some(TaskMessage::Assistant { text, .. }) => {
                         if !user || answer {
                             return None;
                         }
-                        answer = answer_hash(content).is_some();
+                        answer = text.is_some();
                     }
-                    _ => {}
+                    None => {}
                 }
             }
             TaskRecord::Other => unreachable!(),
@@ -766,22 +715,8 @@ fn legacy_queued_idle(
     (user && answer && (terminal || turn.is_none())).then_some(())
 }
 
-fn matches_prompt(content: Option<&Value>, prompt: &[u8; 32]) -> bool {
-    let Some([item]) = content.and_then(Value::as_array).map(Vec::as_slice) else {
-        return false;
-    };
-    item["type"] == "input_text"
-        && item["text"]
-            .as_str()
-            .is_some_and(|text| hash(text) == *prompt)
-}
-
-fn answer_hash(content: Option<&Value>) -> Option<[u8; 32]> {
-    let [output] = content?.as_array()?.as_slice() else {
-        return None;
-    };
-    let text = output["text"].as_str()?;
-    (output["type"] == "output_text" && !text.trim().is_empty()).then(|| hash(text))
+fn matches_prompt(text: Option<&str>, prompt: &[u8; 32]) -> bool {
+    text.is_some_and(|text| hash(text) == *prompt)
 }
 
 fn later_turns_are_complete(text: &str, first_turn: &str, previous_at: u64) -> Option<()> {
@@ -820,16 +755,15 @@ fn closed_native_turns(
         }
         previous_at = time;
         match record {
-            TaskRecord::Start(id) => {
-                let id = native_id(id)?;
+            TaskRecord::Start { id, .. } => {
+                let id = id?;
                 if active.is_some() || !seen.insert(id.to_owned()) {
                     return None;
                 }
                 active = Some((id.to_owned(), Some(start)));
             }
-            TaskRecord::Progress(id) => {
+            TaskRecord::Progress { id, .. } => {
                 let (active_id, start) = active.as_ref()?;
-                let id = native_id(id);
                 // Progress before a sampled start must identify the pre-cursor turn.
                 if (id.is_none() && start.is_none())
                     || id.is_some_and(|id| id != active_id.as_str())
@@ -837,9 +771,9 @@ fn closed_native_turns(
                     return None;
                 }
             }
-            TaskRecord::Terminal(id) => {
+            TaskRecord::Terminal { id, .. } => {
                 let (active_id, start) = active.take()?;
-                if native_id(id)? != active_id.as_str() {
+                if id? != active_id.as_str() {
                     return None;
                 }
                 if let Some(start) = start {
@@ -895,89 +829,88 @@ fn completed_turn(text: &str, submitted_at: u64, prompt: &[u8; 32]) -> Option<Co
             continue;
         }
         let row: Value = serde_json::from_str(line).ok()?;
-        let payload = &row["payload"];
-        if !matches!(task_record(&row), TaskRecord::Other) {
-            let time = row_time(&row)?;
-            if time < previous_at {
-                return None;
-            }
-            previous_at = time;
+        let record = task_record(&row);
+        if matches!(record, TaskRecord::Other) {
+            continue;
         }
-        match (row["type"].as_str(), payload["type"].as_str()) {
-            (Some("event_msg"), Some("task_started")) => {
-                let turn = native_id(&payload["turn_id"])?;
-                let attribution = &payload["turn_attribution"];
+        let time = row_time(&row)?;
+        if time < previous_at {
+            return None;
+        }
+        previous_at = time;
+        match record {
+            TaskRecord::Start {
+                id,
+                trigger,
+                attribution_id,
+                has_parent,
+            } => {
+                let turn = id?;
                 if queued_turn.is_some()
-                    || attribution["turn_trigger"] != "queue"
-                    || native_id(&attribution["turn_id"]) != Some(turn)
-                    || !attribution["parent_turn_id"].is_null()
+                    || !matches!(trigger, Some(TaskTrigger::Queue))
+                    || attribution_id != Some(turn)
+                    || has_parent
                 {
                     return None;
                 }
                 queued_turn = Some(turn.to_owned());
             }
-            (Some("event_msg"), Some("task_complete" | "turn_aborted")) => {
-                let turn = native_id(&payload["turn_id"])?;
+            TaskRecord::Terminal { id, outcome } => {
+                let turn = id?;
                 if queued_turn.as_deref() != Some(turn) {
                     return None;
                 }
                 let input = input?;
-                let reported_answer = payload["last_agent_message"].as_str();
-                let completed = if payload["type"] == "turn_aborted" {
-                    CompletedTurn::Aborted
-                } else if final_seen
-                    || unphased_answer.is_some_and(|digest| {
-                        reported_answer.is_some_and(|text| hash(text) == digest)
-                    })
-                {
-                    input
-                } else if unphased_answer.is_none()
-                    && payload.get("last_agent_message") == Some(&Value::Null)
-                {
-                    CompletedTurn::Silent
-                } else {
-                    return None;
+                let completed = match (outcome, unphased_answer) {
+                    (TaskOutcome::Aborted, _) => CompletedTurn::Aborted,
+                    (TaskOutcome::Completed(_), _) if final_seen => input,
+                    (TaskOutcome::Completed(ReportedAnswer::Text(text)), Some(digest))
+                        if hash(text) == digest =>
+                    {
+                        input
+                    }
+                    (TaskOutcome::Completed(ReportedAnswer::Null), None) => CompletedTurn::Silent,
+                    (TaskOutcome::Completed(_), _) => return None,
                 };
                 later_turns_are_complete(&text[offset..], turn, previous_at)?;
                 return Some(completed);
             }
-            _ => {
-                let Some(RolloutRecord::Message { role, content }) = rollout_record(&row) else {
-                    continue;
-                };
-                let assistant_answer = role == "assistant"
-                    && (payload["phase"].is_null() || payload["phase"] == "final_answer");
-                if role != "user" && !assistant_answer {
-                    continue;
-                }
-                let turn =
-                    native_id(&payload["internal_chat_message_metadata_passthrough"]["turn_id"])?;
+            TaskRecord::Progress {
+                id,
+                message: Some(message),
+                ..
+            } => {
+                let turn = id?;
                 if queued_turn.as_deref() != Some(turn) {
                     return None;
                 }
-                if assistant_answer {
-                    if input.is_none() || final_seen {
-                        return None;
-                    }
-                    if payload["phase"] == "final_answer" {
-                        final_seen = true;
-                    } else {
-                        unphased_answer = answer_hash(content);
-                    }
-                } else {
-                    native_id(&payload["id"])?;
-                    input = Some(if input.is_none() {
-                        if !matches_prompt(content, prompt) {
+                match message {
+                    TaskMessage::Assistant { phase, text } => {
+                        if input.is_none() || final_seen {
                             return None;
                         }
-                        CompletedTurn::SingleInput
-                    } else {
-                        final_seen = false;
-                        unphased_answer = None;
-                        CompletedTurn::AdditionalInput
-                    });
+                        match phase {
+                            AnswerPhase::Final => final_seen = true,
+                            AnswerPhase::Unphased => unphased_answer = text.map(hash),
+                        }
+                    }
+                    TaskMessage::User { id, text } => {
+                        id?;
+                        input = Some(if input.is_none() {
+                            if !matches_prompt(text, prompt) {
+                                return None;
+                            }
+                            CompletedTurn::SingleInput
+                        } else {
+                            final_seen = false;
+                            unphased_answer = None;
+                            CompletedTurn::AdditionalInput
+                        });
+                    }
                 }
             }
+            TaskRecord::Progress { message: None, .. } => {}
+            TaskRecord::Other => unreachable!(),
         }
     }
     None

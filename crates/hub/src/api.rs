@@ -5803,7 +5803,7 @@ fn handle_dynamic_api_routes(
                 }) {
                     body["is_working"] = json!(codex_rollout.is_some_and(|path| {
                         canonical_observation.is_some()
-                            && crate::codex_prompt_completion::is_working(path, &canonical_id)
+                            && crate::prompt_completion::is_working(path, &canonical_id)
                     }));
                 }
                 return HttpResponse::json(200, body);
@@ -5845,7 +5845,7 @@ fn handle_dynamic_api_routes(
                             "is_busy": is_busy || view.is_busy,
                             "in_flight_unconfirmed": view.in_flight_unconfirmed,
                             "is_working": turns.is_some() && codex_rollout.is_some_and(|path| {
-                                crate::codex_prompt_completion::is_working(path, &resolved_id)
+                                crate::prompt_completion::is_working(path, &resolved_id)
                             }),
                             "queue": view.queue,
                             "queue_epoch": state.queue_epoch,
@@ -6527,7 +6527,7 @@ struct CodexDispatchEvidence<'a> {
     thread: &'a str,
     rollout: Option<&'a str>,
     rediscovered_thread: Option<String>,
-    submission: Option<crate::codex_prompt_completion::Submission>,
+    submission: Option<crate::prompt_completion::Submission>,
     receipt: Option<CodexNativeQueueReceipt>,
 }
 
@@ -6549,7 +6549,7 @@ impl<'a> CodexDispatchEvidence<'a> {
         body: &str,
         result: &Result<OperatorPromptOutcome, OperatorPromptError>,
     ) -> bool {
-        use crate::codex_prompt_completion::Completion;
+        use crate::prompt_completion::Completion;
         let session = self.rediscovered_thread.as_deref().unwrap_or(session);
         if self.submission.is_none()
             && matches!(
@@ -6816,7 +6816,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 if blocked
                     || (intent == OperatorPromptIntent::Ordinary
                         && late_rollout.is_some_and(|path| {
-                            crate::codex_prompt_completion::queue_busy(path, thread) == Some(true)
+                            crate::prompt_completion::queue_busy(path, thread) == Some(true)
                         }))
                 {
                     let error = OperatorPromptError::CodexClaimDeferred {
@@ -6846,7 +6846,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
             }
             // Use the exact source discovered with the expanded claim, even on a
             // pre-write retry for the same thread. Capture a new cursor for each attempt.
-            use crate::codex_prompt_completion::Submission;
+            use crate::prompt_completion::Submission;
             let expanded = rediscovered
                 .as_ref()
                 .filter(|(thread, _)| actual_thread == Some(thread.as_str()));
@@ -16546,7 +16546,7 @@ mod claude_registration_binding_tests {
         fs::create_dir_all(&sessions).unwrap();
         let rollout = sessions.join(format!("rollout-2026-12-07T01-00-00-{native}.jsonl"));
         let header = json!({"type":"session_meta","payload":{"id":native,"cwd":tmp.path()}});
-        let completed = crate::codex_prompt_completion::test_turn(
+        let completed = crate::prompt_completion::test_turn(
             &stamp::now().to_string(),
             "native-turn",
             "completed input",

@@ -12,7 +12,6 @@ pub mod auth;
 mod balance_api;
 mod boot_reconcile;
 pub mod cloud_adapters;
-mod codex_prompt_completion;
 pub mod commands;
 mod context_window;
 mod direct_quota;
@@ -44,6 +43,7 @@ mod project_hierarchy;
 pub mod project_init;
 pub mod project_list;
 mod projects_api;
+mod prompt_completion;
 mod records;
 pub mod restore_source;
 pub mod runtime_matrix;
@@ -200,7 +200,7 @@ pub enum QueuedDeliveryState {
 struct InFlightPrompt {
     baseline_turn_count: Option<usize>,
     baseline_busy: bool,
-    codex_completion: Option<Arc<codex_prompt_completion::Completion>>,
+    codex_completion: Option<Arc<prompt_completion::Completion>>,
     require_observed_completion: bool,
     dispatch: ObservedPromptDispatch,
     /// Later acknowledged work makes transcript count changes ambiguous for an unknown write.
@@ -2268,7 +2268,7 @@ impl HubState {
         }
         drop(guard);
         codex_rollout
-            .and_then(|path| codex_prompt_completion::queue_busy(path, session_id))
+            .and_then(|path| prompt_completion::queue_busy(path, session_id))
             .unwrap_or(transcript_busy)
             || self
                 .prompt_queues
@@ -2427,7 +2427,7 @@ impl HubState {
     pub(crate) fn mark_codex_prompt_in_flight(
         &self,
         session_key: &str,
-        mut completion: codex_prompt_completion::Completion,
+        mut completion: prompt_completion::Completion,
     ) {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(flight) = guard.in_flight.get_mut(session_key)
@@ -10600,7 +10600,7 @@ mod tests {
 
     #[test]
     fn codex_prompt_completion_exact_steer_releases_generic_busy_tail() {
-        use crate::codex_prompt_completion::{Completion, Submission, test_turn};
+        use crate::prompt_completion::{Completion, Submission, test_turn};
         use std::io::Write;
 
         let tmp = TempDir::new().unwrap();
@@ -10638,7 +10638,7 @@ mod tests {
 
     #[test]
     fn codex_prompt_completion_no_flight_vetoes_only_fresh_active_commentary() {
-        use crate::codex_prompt_completion::test_turn;
+        use crate::prompt_completion::test_turn;
 
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -10667,7 +10667,7 @@ mod tests {
 
     #[test]
     fn codex_prompt_completion_does_not_clear_an_earlier_unknown_override() {
-        use crate::codex_prompt_completion::Completion;
+        use crate::prompt_completion::Completion;
 
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -10690,7 +10690,7 @@ mod tests {
 
     #[test]
     fn codex_prompt_completion_steer_does_not_replace_prior_vendor_queue() {
-        use crate::codex_prompt_completion::Completion;
+        use crate::prompt_completion::Completion;
 
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -10709,7 +10709,7 @@ mod tests {
 
     #[test]
     fn codex_prompt_completion_compaction_preserves_prior_fences() {
-        use crate::codex_prompt_completion::{Completion, Submission};
+        use crate::prompt_completion::{Completion, Submission};
 
         const CONTROL_SOCKET: &str = "FL_WIRE_CODEX_CONTROL_SOCK";
         struct RestoreSocket(Option<std::ffi::OsString>);
@@ -10922,7 +10922,7 @@ mod tests {
         fs::create_dir_all(&sessions).unwrap();
         let rollout = sessions.join(format!("rollout-2026-12-07T01-00-00-{thread}.jsonl"));
         let header = json!({"type":"session_meta","payload":{"id":thread,"cwd":tmp.path()}});
-        let completed = crate::codex_prompt_completion::test_turn(
+        let completed = crate::prompt_completion::test_turn(
             &stamp::now().to_string(),
             "native-turn",
             "completed message",
@@ -11544,7 +11544,7 @@ mod tests {
         let rollout = sessions.join(format!("rollout-2026-12-07T01-00-00-{thread}.jsonl"));
         let header = json!({"type":"session_meta","payload":{"id":thread,"cwd":tmp.path()}});
         let time = stamp::now().to_string();
-        let old = crate::codex_prompt_completion::test_turn(&time, "old-turn", "old message");
+        let old = crate::prompt_completion::test_turn(&time, "old-turn", "old message");
         let initial_rollout = std::iter::once(header.clone())
             .chain(old)
             .map(|row| format!("{row}\n"))
@@ -11620,7 +11620,7 @@ mod tests {
             }
         });
 
-        let mut prior_turn = crate::codex_prompt_completion::test_turn(
+        let mut prior_turn = crate::prompt_completion::test_turn(
             &stamp::now().to_string(),
             "before-late",
             "an earlier native input",
@@ -11710,7 +11710,7 @@ mod tests {
                 terminal["timestamp"] = json!(&time);
                 writeln!(file, "{terminal}").unwrap();
             }
-            for row in crate::codex_prompt_completion::test_turn(&time, "fast-turn", "first") {
+            for row in crate::prompt_completion::test_turn(&time, "fast-turn", "first") {
                 writeln!(file, "{row}").unwrap();
             }
         });
@@ -11753,7 +11753,7 @@ mod tests {
         assert!(!state.session_in_flight_unconfirmed(thread));
         assert!(state.session_queue(&alias).is_empty());
 
-        let mut next = crate::codex_prompt_completion::test_turn(
+        let mut next = crate::prompt_completion::test_turn(
             &stamp::now().to_string(),
             "later",
             "another native prompt",
@@ -11836,14 +11836,14 @@ mod tests {
             // Recovery from a torn capture requires a timestamp strictly after dispatch.
             std::thread::sleep(std::time::Duration::from_millis(1));
             let time = stamp::now().to_string();
-            for row in crate::codex_prompt_completion::test_turn(
+            for row in crate::prompt_completion::test_turn(
                 &time,
                 "previous-native-input",
                 "previously accepted native input",
             ) {
                 writeln!(file, "{row}").unwrap();
             }
-            let rows = crate::codex_prompt_completion::test_turn(&time, "second-turn", "second");
+            let rows = crate::prompt_completion::test_turn(&time, "second-turn", "second");
             let abort = json!({"timestamp":time,"type":"event_msg","payload":{
                 "type":"turn_aborted","turn_id":"second-turn","reason":"interrupted"
             }});
@@ -11869,11 +11869,9 @@ mod tests {
         // after the known-send compatibility deadline.
         fs::remove_file(socket).unwrap();
         let mut file = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
-        for row in crate::codex_prompt_completion::test_turn(
-            &stamp::now().to_string(),
-            "third-turn",
-            "third",
-        ) {
+        for row in
+            crate::prompt_completion::test_turn(&stamp::now().to_string(), "third-turn", "third")
+        {
             writeln!(file, "{row}").unwrap();
         }
         state
@@ -11889,9 +11887,8 @@ mod tests {
 
         // A newer known delivery without a native receipt cannot discard the
         // occupancy check for the earlier independently accepted queue input.
-        let submission =
-            crate::codex_prompt_completion::Submission::capture(rollout.to_str(), thread);
-        let mut fallback = crate::codex_prompt_completion::test_turn(
+        let submission = crate::prompt_completion::Submission::capture(rollout.to_str(), thread);
+        let mut fallback = crate::prompt_completion::test_turn(
             &stamp::now().to_string(),
             "fallback-turn",
             "terminal fallback",
@@ -11902,7 +11899,7 @@ mod tests {
         }
         state.mark_codex_prompt_in_flight(
             thread,
-            crate::codex_prompt_completion::Completion::queued(
+            crate::prompt_completion::Completion::queued(
                 Some(submission),
                 "terminal fallback",
                 None,
