@@ -2029,7 +2029,7 @@ describe("App Wire snapshot ownership", () => {
   const authority = { tier: "owner", login: "owner" };
   const selectedAgent = TEST_WORKSPACE_AGENTS.find((agent) => agent.name_key === "ferris")!;
 
-  function harness(authenticated = true, rejectPair = false) {
+  function harness(authenticated = true, pairResponse = async () => json({ authenticated: true, authority })) {
     let wireResponse = async () => json({ messages: [] });
     let rosterResponse = async () => json({ agents: TEST_WORKSPACE_AGENTS });
     const sockets: WebSocket[] = [];
@@ -2044,9 +2044,7 @@ describe("App Wire snapshot ownership", () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input), window.location.href).pathname;
       if (path === "/api/v1/auth/session") return json({ authenticated, ...(authenticated ? { authority } : {}) });
-      if (path === "/api/v1/auth/pair") return rejectPair
-        ? json({ message: "Fixture pairing denied" }, 401)
-        : json({ authenticated: true, authority });
+      if (path === "/api/v1/auth/pair") return pairResponse();
       if (path === "/api/v1/agents") return rosterResponse();
       if (path === "/api/v1/wire/messages") return wireResponse();
       if (path.endsWith("/transcript")) return json({ session_id: "session-a", turns: [], queue: [], is_busy: false });
@@ -2109,7 +2107,9 @@ describe("App Wire snapshot ownership", () => {
   });
 
   it("ignores old roster and inbox results across cookie-based re-pairing", async () => {
-    const h = harness();
+    const pairing = deferred<Response>();
+    const pairResponse = vi.fn(() => pairing.promise);
+    const h = harness(true, pairResponse);
     await openWire();
     h.open();
     const oldRoster = deferred<Response>();
@@ -2123,6 +2123,14 @@ describe("App Wire snapshot ownership", () => {
     h.setRosterResponse(async () => json({ agents: [selectedAgent, newAgent] }));
     h.setWireResponse(async () => json({ messages: [wireItem("New owner's inbox")] }));
     pairWithCode();
+    await waitFor(() => expect(pairResponse).toHaveBeenCalledOnce());
+    h.reopen();
+    h.wireFrame();
+    expect(h.wireCalls()).toHaveLength(2);
+    await act(async () => {
+      pairing.resolve(json({ authenticated: true, authority }));
+      await pairing.promise;
+    });
     await screen.findByText("New owner's inbox");
     expect(screen.getByTestId("agent-row-kayla")).toBeInTheDocument();
     expect(screen.queryByTestId("agent-row-felicia")).toBeNull();
@@ -2144,23 +2152,40 @@ describe("App Wire snapshot ownership", () => {
     expect(h.wireCalls()).toHaveLength(4);
   });
 
-  it("keeps the confirmed inbox and resumes reconnect snapshots after a rejected pair", async () => {
-    const h = harness(true, true);
+  it("refreshes a confirmed inbox once when a pair rejects after a socket reconnect", async () => {
+    const pairing = deferred<Response>();
+    const pairResponse = vi.fn(() => pairing.promise);
+    const h = harness(true, pairResponse);
     await openWire();
     h.open();
     h.setWireResponse(async () => json({ messages: [wireItem("Confirmed inbox")] }));
     h.wireFrame();
     await screen.findByText("Confirmed inbox");
     pairWithCode();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Pair with Code" })).toBeEnabled());
+    await waitFor(() => expect(pairResponse).toHaveBeenCalledOnce());
+    h.setWireResponse(async () => json({ messages: [wireItem("Mail missed during pairing")] }));
+    h.reopen();
+    h.wireFrame();
+    await act(async () => {});
+    expect(h.wireCalls()).toHaveLength(2);
     expect(screen.getByText("Confirmed inbox")).toBeInTheDocument();
+
+    await act(async () => {
+      pairing.resolve(json({ message: "Fixture pairing denied" }, 401));
+      await pairing.promise;
+    });
+    await screen.findByText("Mail missed during pairing");
     expect(screen.getByTestId("agent-row-ferris")).toBeInTheDocument();
+    expect(h.wireCalls()).toHaveLength(3);
+    expect(h.wireCalls()[2][1]).toMatchObject({ cache: "no-store", credentials: "same-origin" });
     fireEvent.click(screen.getByLabelText("Close Pairing Modal"));
 
-    h.setWireResponse(async () => json({ messages: [wireItem("Mail after rejected pair")] }));
-    h.reopen();
-    await screen.findByText("Mail after rejected pair");
+    h.open();
     expect(h.wireCalls()).toHaveLength(3);
+    h.setWireResponse(async () => json({ messages: [wireItem("Mail on the next reconnect")] }));
+    h.reopen();
+    await screen.findByText("Mail on the next reconnect");
+    expect(h.wireCalls()).toHaveLength(4);
   });
 });
 
@@ -3243,6 +3268,33 @@ describe("App transcript observation ownership", () => {
     expect(screen.queryByText(canceled.prompt)).toBeNull();
     expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
     expect(screen.getByText("Queue operation history")).toBeInTheDocument();
+  });
+
+  it("keeps a row canceled when a buffered prompt_sent frame arrives", async () => {
+    const canceled = { id: "buffered-cancel", session_id: "session-a", prompt: "Queue to remove", by: "owner", created_at: "now" };
+    const h = harness(async () => response({ session_id: "session-a",
+      turns: [turn({ index: 0, content: "Buffered frame history" })], queue: [canceled], is_busy: true }));
+    await screen.findByText(canceled.prompt);
+    vi.spyOn(h.api, "cancelQueuedPrompt").mockResolvedValue({ queue: [] } as never);
+    const readQueue = vi.spyOn(h.api, "getSessionQueue").mockResolvedValue({ session_id: "session-a", queue: [], is_busy: false });
+    fireEvent.click(screen.getByTestId("queued-cancel-buffered-cancel"));
+    await waitFor(() => expect(screen.queryByText(canceled.prompt)).toBeNull());
+    expect(readQueue).toHaveBeenCalledOnce();
+
+    // Keep the follow-up read pending so it cannot hide adoption of the obsolete frame.
+    const followup = deferred<Response>();
+    const read = vi.fn(() => followup.promise);
+    h.setRead(read);
+    h.refresh({ session_id: "session-a", persona: "ferris", effective_body: "Buffered optimistic prompt",
+      delivered: true, queue: [canceled], is_busy: true });
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    expect(within(screen.getByTestId("turn-card-1")).getByText("Buffered optimistic prompt")).toBeInTheDocument();
+    expect(screen.queryByText(canceled.prompt)).toBeNull();
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+    await act(async () => {
+      followup.resolve(observed("Buffered frame follow-up history"));
+      await followup.promise;
+    });
   });
 
   it.each(["ordinary send", "send now"])("keeps a row canceled when its old %s receipt arrives late", async (action) => {
