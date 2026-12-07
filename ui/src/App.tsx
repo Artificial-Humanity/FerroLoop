@@ -129,6 +129,12 @@ const sameTranscriptOwner = (a: TranscriptReadOwner, b: TranscriptReadOwner) =>
   a.agentKey === b.agentKey && a.sessionId === b.sessionId && a.resetEpoch === b.resetEpoch;
 const sameTranscriptTarget = (a: TranscriptReadOwner, b: TranscriptReadOwner) =>
   a.authEpoch === b.authEpoch && a.agentKey === b.agentKey && a.sessionId === b.sessionId;
+// Discovery can promote an unresolved persona to the exact target confirmed by its mutation.
+const ownsQueueRefreshSelection = (submitted: TranscriptReadOwner, current: TranscriptReadOwner, exactTarget: string) =>
+  sameTranscriptOwner(submitted, current) ||
+  (submitted.sessionId === null && current.sessionId !== null && current.sessionId === exactTarget &&
+    current.authEpoch === submitted.authEpoch && current.agentKey === submitted.agentKey &&
+    current.resetEpoch === submitted.resetEpoch && current.selectionEpoch === submitted.selectionEpoch + 1);
 type TranscriptRefreshState = "loading" | "ready" | "stale" | "unavailable" | "denied";
 const CODEX_ADAPTER = "codex";
 
@@ -1275,12 +1281,12 @@ export const App: React.FC<AppProps> = ({
   }; }, [transcriptGuard]);
   const [rawSessionQueue, setSessionQueue] = useState<QueuedOperatorPrompt[]>([]);
   // Keep the latest refresh identity after it settles to fence older send receipts.
-  const queueRefreshRef = useRef<{ owner: TranscriptReadOwner; pending: boolean } | null>(null);
+  const queueRefreshRef = useRef<{ owner: TranscriptReadOwner; exactTarget: string; pending: boolean } | null>(null);
   // After an edit or cancel, unversioned socket frames can only trigger reads for that target.
   const queueReadTargetsRef = useRef(new Set<string>());
   const queueRefreshPending = useCallback((owner: TranscriptReadOwner) => {
     const refresh = queueRefreshRef.current;
-    return Boolean(refresh?.pending && sameTranscriptOwner(refresh.owner, owner));
+    return Boolean(refresh?.pending && ownsQueueRefreshSelection(refresh.owner, owner, refresh.exactTarget));
   }, []);
   const [sessionQueueEpoch, setSessionQueueEpoch] = useState<string>();
   const [rawIsSessionBusy, setIsSessionBusy] = useState<boolean>(false);
@@ -3022,22 +3028,25 @@ export const App: React.FC<AppProps> = ({
     // A persona-targeted mutation can finish as its exact session becomes visible.
     const exactTarget = typeof resolvedSessionId === "string" ? resolvedSessionId.trim() : "";
     if (exactTarget) queueReadTargetsRef.current.add(exactTarget);
-    const ownsSelection = () => sameTranscriptOwner(owner, ownerRef.current) && !isTranscriptResetPending(owner);
+    const ownsSelection = () => ownsQueueRefreshSelection(owner, ownerRef.current, exactTarget) &&
+      !isTranscriptResetPending(ownerRef.current);
     if (!ownsSelection()) return;
-    const refresh = { owner, pending: true };
+    const queueTarget = owner.sessionId ?? (exactTarget || targetId);
+    const refresh = { owner, exactTarget, pending: true };
     queueRefreshRef.current = refresh;
     transcriptGuard.invalidate();
-    const observation = await apiClient.getSessionQueue(targetId).catch(() => null);
+    const observation = await apiClient.getSessionQueue(queueTarget).catch(() => null);
     refresh.pending = false;
     if (queueRefreshRef.current !== refresh || !ownsSnapshot(owner.authEpoch) || !ownsSelection()) return;
-    if (!observation) {
+    if (observation?.session_id !== queueTarget) {
       transcriptGuard.invalidate();
-      void readSelectedTranscript(targetId);
+      void readSelectedTranscript(ownerRef.current.sessionId ?? targetId);
       return;
     }
-    adoptPromptMetadata(observation, owner);
+    const currentOwner = ownerRef.current;
+    adoptPromptMetadata(observation, currentOwner);
     setUnconfirmedBySession((previous) => ({
-      ...previous, [targetId]: Boolean(observation.in_flight_unconfirmed),
+      ...previous, [currentOwner.sessionId ?? targetId]: Boolean(observation.in_flight_unconfirmed),
     }));
   };
 
