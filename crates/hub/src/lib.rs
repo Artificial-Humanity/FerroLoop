@@ -12,6 +12,7 @@ pub mod auth;
 mod balance_api;
 mod boot_reconcile;
 pub mod cloud_adapters;
+mod codex_prompt_completion;
 pub mod commands;
 mod context_window;
 mod direct_quota;
@@ -177,6 +178,12 @@ pub struct QueuedOperatorPrompt {
     pub retries_exhausted: bool,
 }
 
+pub(crate) struct CodexQueueView {
+    pub(crate) queue: Vec<QueuedOperatorPrompt>,
+    pub(crate) is_busy: bool,
+    pub(crate) in_flight_unconfirmed: bool,
+}
+
 /// Sending and unconfirmed items stay visible and cannot be drained automatically.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,10 +200,21 @@ pub enum QueuedDeliveryState {
 struct InFlightPrompt {
     baseline_turn_count: Option<usize>,
     baseline_busy: bool,
+    codex_completion: Option<Arc<codex_prompt_completion::Completion>>,
     require_observed_completion: bool,
+    dispatch: ObservedPromptDispatch,
+    /// Later acknowledged work makes transcript count changes ambiguous for an unknown write.
+    unknown_overridden: bool,
     /// Queue aliases associated with this specific unwound dispatch, if any.
     unwind_queue_keys: Option<(String, String)>,
     dispatched_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedPromptDispatch {
+    Generic,
+    CodexAccepted,
+    CodexSteerUnconfirmed,
 }
 
 /// Dispatch ownership only: this does not restore a route or establish discovery identity.
@@ -311,11 +329,77 @@ pub(crate) struct SessionDispatchGuard<'a> {
     state: &'a HubState,
     canonical: String,
     raw: String,
+    codex_peer: Option<String>,
     prompt_id: Option<String>,
+    require_idle: bool,
+    direct_admission_seq: Option<u64>,
     completed: bool,
 }
 
 impl SessionDispatchGuard<'_> {
+    pub(crate) fn codex_queue_pair(&self) -> Option<(&str, &str)> {
+        let peer = self.codex_peer.as_deref()?;
+        let canonical = self.canonical.as_str();
+        let prefix = codex_route::LEGACY_SESSION_ID_PREFIX;
+        if peer.strip_prefix(prefix) == Some(canonical) {
+            return Some((canonical, peer));
+        }
+        (canonical.strip_prefix(prefix) == Some(peer)).then_some((peer, canonical))
+    }
+
+    pub(crate) fn covers_codex_peer(&self, peer: &str) -> bool {
+        self.canonical == peer || self.raw == peer || self.codex_peer.as_deref() == Some(peer)
+    }
+
+    /// Discovery can supply an exact native route after the initial claim was taken.
+    /// Extend the same claim under the controller lock before the first vendor write.
+    pub(crate) fn claim_codex_peer(&mut self, native: &str, legacy: &str, peer: String) -> bool {
+        let mut queues = self
+            .state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prompt_id = self.prompt_id.as_deref();
+        let older_head = || {
+            queues
+                .oldest_codex_queue_head(native, legacy)
+                .is_some_and(|head| {
+                    if let Some(id) = prompt_id {
+                        head.id != id
+                    } else {
+                        self.direct_admission_seq
+                            .is_none_or(|seq| head.admission_seq < seq)
+                    }
+                })
+        };
+        if queues.active_queue_sends.contains(&peer)
+            || (self.require_idle
+                && ([native, legacy]
+                    .iter()
+                    .any(|key| queues.in_flight.contains_key(*key))
+                    || queues.codex_queue_has_unconfirmed(native, legacy, prompt_id)
+                    || older_head()))
+        {
+            return false;
+        }
+        queues.active_queue_sends.insert(peer.clone());
+        self.codex_peer = Some(peer);
+        true
+    }
+
+    pub(crate) fn defer_codex_prompt(
+        &self,
+        native: &str,
+        mut input: DirectPromptInput,
+    ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
+        input.intended_codex_thread_id = Some(native.to_owned());
+        self.state
+            .prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enqueue_direct_prompt(native, input, self.direct_admission_seq)
+    }
+
     pub(crate) fn park_claude_prompt(
         &self,
         input: DirectPromptInput,
@@ -380,7 +464,10 @@ impl Drop for SessionDispatchGuard<'_> {
                 InFlightPrompt {
                     baseline_turn_count: None,
                     baseline_busy: false,
+                    codex_completion: None,
                     require_observed_completion: true,
+                    dispatch: ObservedPromptDispatch::Generic,
+                    unknown_overridden: false,
                     unwind_queue_keys: has_queue_evidence
                         .then(|| (self.canonical.clone(), self.raw.clone())),
                     dispatched_at_ms: stamp::now().unix_millis() as i64,
@@ -390,6 +477,9 @@ impl Drop for SessionDispatchGuard<'_> {
         queues.direct_park_reservations.remove(&self.canonical);
         queues.active_queue_sends.remove(&self.canonical);
         queues.active_queue_sends.remove(&self.raw);
+        if let Some(key) = &self.codex_peer {
+            queues.active_queue_sends.remove(key);
+        }
         queues.active_claude_clears.remove(&self.canonical);
     }
 }
@@ -418,9 +508,13 @@ pub(crate) enum DirectPromptDecision<'a> {
     Dispatch(SessionDispatchGuard<'a>),
     Queued(Box<QueuedOperatorPrompt>, Vec<QueuedOperatorPrompt>),
     DispatchBusy,
-    QueueFull { refused_drafts_hold_room: bool },
-    PromptTooLarge,
+    QueueRefused(DirectQueueRefusal),
     FencedAlias(String),
+}
+
+pub(crate) enum DirectQueueRefusal {
+    Full { refused_drafts_hold_room: bool },
+    PromptTooLarge,
 }
 
 impl QueuedOperatorPrompt {
@@ -462,6 +556,38 @@ impl QueuedOperatorPrompt {
 }
 
 impl PromptQueueState {
+    fn queue_head(&self, key: &str) -> Option<&QueuedOperatorPrompt> {
+        self.queues.get(key)?.first()
+    }
+
+    fn oldest_codex_queue_head(
+        &self,
+        canonical: &str,
+        legacy: &str,
+    ) -> Option<&QueuedOperatorPrompt> {
+        [canonical, legacy]
+            .into_iter()
+            .filter_map(|key| self.queue_head(key))
+            .min_by_key(|item| item.admission_seq)
+    }
+
+    fn codex_queue_has_unconfirmed(
+        &self,
+        canonical: &str,
+        legacy: &str,
+        owned_prompt_id: Option<&str>,
+    ) -> bool {
+        [canonical, legacy].into_iter().any(|key| {
+            self.queues.get(key).is_some_and(|queue| {
+                queue.iter().any(|item| {
+                    item.delivery_state == QueuedDeliveryState::Unconfirmed
+                        || (item.delivery_state == QueuedDeliveryState::Sending
+                            && owned_prompt_id != Some(item.id.as_str()))
+                })
+            })
+        })
+    }
+
     fn next_admission_seq(&mut self) -> u64 {
         self.next_seq += 1;
         self.next_seq
@@ -530,9 +656,37 @@ impl PromptQueueState {
         input: DirectPromptInput,
     ) -> (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>) {
         let admission_seq = self.next_admission_seq();
+        self.enqueue_at(session_key, input, admission_seq)
+    }
+
+    fn enqueue_direct_prompt(
+        &mut self,
+        session_key: &str,
+        input: DirectPromptInput,
+        admission_seq: Option<u64>,
+    ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
+        if !self.has_room(session_key) {
+            return Err(DirectQueueRefusal::Full {
+                refused_drafts_hold_room: self.refused_drafts_hold_room(session_key),
+            });
+        }
+        if !input.fits_queue() {
+            return Err(DirectQueueRefusal::PromptTooLarge);
+        }
+        let admission_seq = admission_seq.unwrap_or_else(|| self.next_admission_seq());
+        Ok(self.enqueue_at(session_key, input, admission_seq))
+    }
+
+    fn enqueue_at(
+        &mut self,
+        session_key: &str,
+        input: DirectPromptInput,
+        admission_seq: u64,
+    ) -> (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>) {
         let item = self.make_item(session_key, input, admission_seq);
         let queue = self.queues.entry(session_key.to_string()).or_default();
-        queue.push(item.clone());
+        let index = queue.partition_point(|pending| pending.admission_seq < admission_seq);
+        queue.insert(index, item.clone());
         (item, queue.clone())
     }
 
@@ -982,6 +1136,82 @@ impl HubState {
         guard.queues.get(session_key).cloned().unwrap_or_default()
     }
 
+    pub(crate) fn codex_queue_view(&self, canonical: &str, legacy: &str) -> CodexQueueView {
+        self.codex_queue_projection(canonical, legacy, false, None)
+    }
+
+    pub(crate) fn codex_queue_view_with_drafts(
+        &self,
+        canonical: &str,
+        legacy: &str,
+        draft_persona: Option<&str>,
+    ) -> CodexQueueView {
+        self.codex_queue_projection(canonical, legacy, true, draft_persona)
+    }
+
+    fn codex_queue_projection(
+        &self,
+        canonical: &str,
+        legacy: &str,
+        include_refused_drafts: bool,
+        draft_persona: Option<&str>,
+    ) -> CodexQueueView {
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [canonical, legacy];
+        let mut queue: Vec<_> = keys
+            .into_iter()
+            .filter_map(|key| guard.queues.get(key))
+            .flatten()
+            .cloned()
+            .collect();
+        queue.sort_by_key(|item| item.admission_seq);
+
+        let in_flight_unconfirmed = keys.into_iter().any(|key| {
+            guard.in_flight.get(key).is_some_and(|flight| {
+                flight.require_observed_completion && flight.codex_completion.is_none()
+            })
+        }) || queue
+            .iter()
+            .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
+        let is_busy = in_flight_unconfirmed
+            || keys.into_iter().any(|key| {
+                guard.in_flight.contains_key(key) || guard.active_queue_sends.contains(key)
+            })
+            || queue
+                .iter()
+                .any(|item| item.delivery_state == QueuedDeliveryState::Sending);
+        if include_refused_drafts {
+            guard.expire_refused_claude_drafts(Instant::now());
+            queue.extend(Self::matching_refused_claude_drafts(
+                &guard,
+                canonical,
+                draft_persona,
+            ));
+        }
+        CodexQueueView {
+            queue,
+            is_busy,
+            in_flight_unconfirmed,
+        }
+    }
+
+    pub(crate) fn find_queued_prompt(
+        &self,
+        canonical: &str,
+        requested: &str,
+        codex_legacy: Option<&str>,
+        prompt_id: &str,
+    ) -> Option<QueuedOperatorPrompt> {
+        let guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        [Some(canonical), Some(requested), codex_legacy]
+            .into_iter()
+            .flatten()
+            .filter_map(|key| guard.queues.get(key))
+            .flatten()
+            .find(|item| item.id == prompt_id)
+            .cloned()
+    }
+
     pub(crate) fn session_prompt_queue_view(
         &self,
         session_key: &str,
@@ -992,17 +1222,29 @@ impl HubState {
         guard.expire_refused_claude_drafts(Instant::now());
         let mut queue = guard.queues.get(session_key).cloned().unwrap_or_default();
         if include_refused_drafts {
-            let mut drafts: Vec<_> = guard
-                .refused_claude_drafts
-                .values()
-                .map(|(item, _)| item)
-                .filter(|item| Self::matches_refused_claude_draft(item, session_key, persona))
-                .cloned()
-                .collect();
-            drafts.sort_by_key(|item| item.admission_seq);
-            queue.extend(drafts);
+            queue.extend(Self::matching_refused_claude_drafts(
+                &guard,
+                session_key,
+                persona,
+            ));
         }
         queue
+    }
+
+    fn matching_refused_claude_drafts(
+        queues: &PromptQueueState,
+        session_key: &str,
+        persona: Option<&str>,
+    ) -> Vec<QueuedOperatorPrompt> {
+        let mut drafts: Vec<_> = queues
+            .refused_claude_drafts
+            .values()
+            .map(|(item, _)| item)
+            .filter(|item| Self::matches_refused_claude_draft(item, session_key, persona))
+            .cloned()
+            .collect();
+        drafts.sort_by_key(|item| item.admission_seq);
+        drafts
     }
 
     fn matches_refused_claude_draft(
@@ -1133,22 +1375,38 @@ impl HubState {
         raw: &str,
         prompt_id: &str,
     ) -> Option<QueuedOperatorPrompt> {
-        self.claim_queued_prompt_aliases_inner(canonical, raw, prompt_id, false)
+        self.claim_queued_prompt_aliases_inner(canonical, raw, None, prompt_id, false)
     }
 
     fn claim_queued_prompt_aliases_inner(
         &self,
         canonical: &str,
         raw: &str,
+        codex_legacy: Option<&str>,
         prompt_id: &str,
         require_idle: bool,
     ) -> Option<QueuedOperatorPrompt> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.active_queue_sends.contains(canonical) || guard.active_queue_sends.contains(raw) {
+        let keys = [Some(canonical), Some(raw), codex_legacy];
+        if keys
+            .into_iter()
+            .flatten()
+            .any(|key| guard.active_queue_sends.contains(key))
+        {
             return None;
         }
         if require_idle
-            && (guard.in_flight.contains_key(canonical) || guard.in_flight.contains_key(raw))
+            && (keys
+                .into_iter()
+                .flatten()
+                .any(|key| guard.in_flight.contains_key(key))
+                || codex_legacy.is_some_and(|legacy| {
+                    ((raw == canonical || raw == legacy)
+                        && guard
+                            .oldest_codex_queue_head(canonical, legacy)
+                            .is_none_or(|item| item.id != prompt_id))
+                        || guard.codex_queue_has_unconfirmed(canonical, legacy, None)
+                }))
         {
             return None;
         }
@@ -1175,9 +1433,23 @@ impl HubState {
             item.hold_reason = None;
             item.clone()
         };
-        guard.active_queue_sends.insert(canonical.to_string());
-        guard.active_queue_sends.insert(raw.to_string());
+        guard
+            .active_queue_sends
+            .extend(keys.into_iter().flatten().map(str::to_owned));
         Some(item)
+    }
+
+    pub(crate) fn is_oldest_codex_queue_head(
+        &self,
+        canonical: &str,
+        legacy: &str,
+        prompt_id: &str,
+    ) -> bool {
+        self.prompt_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .oldest_codex_queue_head(canonical, legacy)
+            .is_some_and(|item| item.id == prompt_id)
     }
 
     /// Claim a queued item and keep its session fenced until the returned guard drops.
@@ -1188,15 +1460,40 @@ impl HubState {
         prompt_id: &str,
         require_idle: bool,
     ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
-        let item =
-            self.claim_queued_prompt_aliases_inner(canonical, raw, prompt_id, require_idle)?;
+        self.claim_queued_for_dispatch_with_codex_alias(
+            canonical,
+            raw,
+            None,
+            prompt_id,
+            require_idle,
+        )
+    }
+
+    pub(crate) fn claim_queued_for_dispatch_with_codex_alias<'a>(
+        &'a self,
+        canonical: &str,
+        raw: &str,
+        codex_legacy: Option<&str>,
+        prompt_id: &str,
+        require_idle: bool,
+    ) -> Option<(QueuedOperatorPrompt, SessionDispatchGuard<'a>)> {
+        let item = self.claim_queued_prompt_aliases_inner(
+            canonical,
+            raw,
+            codex_legacy,
+            prompt_id,
+            require_idle,
+        )?;
         Some((
             item,
             SessionDispatchGuard {
                 state: self,
                 canonical: canonical.into(),
                 raw: raw.into(),
+                codex_peer: codex_legacy.map(str::to_owned),
                 prompt_id: Some(prompt_id.to_owned()),
+                require_idle,
+                direct_admission_seq: None,
                 completed: false,
             },
         ))
@@ -1220,17 +1517,33 @@ impl HubState {
             state: self,
             canonical: native.into(),
             raw: requested.into(),
+            codex_peer: None,
             prompt_id: None,
+            require_idle: false,
+            direct_admission_seq: None,
             completed: false,
         })
     }
 
     /// Atomically check queue/flight state and claim the same gate used by queued sends.
     /// An explicit send-now may bypass an existing queue/flight, but never another dispatch.
+    #[cfg(test)]
     pub(crate) fn admit_direct_prompt<'a>(
         &'a self,
         canonical: &str,
         raw: &str,
+        force: bool,
+        observed_busy: bool,
+        input: DirectPromptInput,
+    ) -> DirectPromptDecision<'a> {
+        self.admit_direct_prompt_with_codex_alias(canonical, raw, None, force, observed_busy, input)
+    }
+
+    pub(crate) fn admit_direct_prompt_with_codex_alias<'a>(
+        &'a self,
+        canonical: &str,
+        raw: &str,
+        codex_legacy: Option<&str>,
         force: bool,
         observed_busy: bool,
         input: DirectPromptInput,
@@ -1251,35 +1564,31 @@ impl HubState {
         {
             return DirectPromptDecision::FencedAlias(target.session_id.clone());
         }
-        let active =
-            guard.active_queue_sends.contains(canonical) || guard.active_queue_sends.contains(raw);
+        let keys = [Some(canonical), Some(raw), codex_legacy];
+        let active = keys
+            .into_iter()
+            .flatten()
+            .any(|key| guard.active_queue_sends.contains(key));
         if (force && active) || guard.active_claude_clears.contains(canonical) {
             return DirectPromptDecision::DispatchBusy;
         }
         if !force
             && (active
                 || observed_busy
-                || guard.in_flight.contains_key(canonical)
-                || guard.in_flight.contains_key(raw)
-                || guard.queues.get(canonical).is_some_and(|q| !q.is_empty())
-                || guard.queues.get(raw).is_some_and(|q| !q.is_empty()))
+                || keys.into_iter().flatten().any(|key| {
+                    guard.in_flight.contains_key(key) || guard.queue_head(key).is_some()
+                }))
         {
-            if !guard.has_room(canonical) {
-                return DirectPromptDecision::QueueFull {
-                    refused_drafts_hold_room: guard.refused_drafts_hold_room(canonical),
-                };
-            }
-            if !input.fits_queue() {
-                return DirectPromptDecision::PromptTooLarge;
-            }
-            let (item, queue) = guard.enqueue(canonical, input);
-            return DirectPromptDecision::Queued(Box::new(item), queue);
+            return match guard.enqueue_direct_prompt(canonical, input, None) {
+                Ok((item, queue)) => DirectPromptDecision::Queued(Box::new(item), queue),
+                Err(error) => DirectPromptDecision::QueueRefused(error),
+            };
         }
         if !force && let Some(binding) = &input.claude_binding {
             if !guard.has_room(canonical) {
-                return DirectPromptDecision::QueueFull {
+                return DirectPromptDecision::QueueRefused(DirectQueueRefusal::Full {
                     refused_drafts_hold_room: guard.refused_drafts_hold_room(canonical),
-                };
+                });
             }
             let admission_seq = guard.next_admission_seq();
             guard.direct_park_reservations.insert(
@@ -1291,14 +1600,27 @@ impl HubState {
                 },
             );
         }
+        let direct_admission_seq = (!force
+            && codex_legacy.is_none()
+            && uuid::Uuid::parse_str(
+                canonical
+                    .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
+                    .unwrap_or(canonical),
+            )
+            .is_ok())
+        .then(|| guard.next_admission_seq());
         guard.remember_target(input.queue_target);
-        guard.active_queue_sends.insert(canonical.into());
-        guard.active_queue_sends.insert(raw.into());
+        guard
+            .active_queue_sends
+            .extend(keys.into_iter().flatten().map(str::to_owned));
         DirectPromptDecision::Dispatch(SessionDispatchGuard {
             state: self,
             canonical: canonical.into(),
             raw: raw.into(),
+            codex_peer: codex_legacy.map(str::to_owned),
             prompt_id: None,
+            require_idle: !force,
+            direct_admission_seq,
             completed: false,
         })
     }
@@ -1844,12 +2166,7 @@ impl HubState {
 
     pub fn is_session_busy(&self, store: &AnyStore, session_id: &str) -> bool {
         let snap = discovery::snapshot_discovery_store(store);
-        let turns = discovery::read_session_transcript_observation_from_snapshot(
-            session_id,
-            &snap,
-            self.config.home_override.as_deref(),
-        );
-        self.is_session_busy_from_observation(session_id, turns.as_deref())
+        self.is_session_busy_from_snapshot(session_id, &snap)
     }
 
     /// Whether a send's completion cannot yet be established from a reliable baseline.
@@ -1859,7 +2176,9 @@ impl HubState {
             .unwrap_or_else(|e| e.into_inner())
             .in_flight
             .get(session_id)
-            .is_some_and(|flight| flight.require_observed_completion)
+            .is_some_and(|flight| {
+                flight.require_observed_completion && flight.codex_completion.is_none()
+            })
     }
 
     /// Busy check from turns already read. Does not open the store or the transcript file.
@@ -1873,14 +2192,51 @@ impl HubState {
         session_id: &str,
         observation: Option<&[TranscriptTurn]>,
     ) -> bool {
+        self.is_session_busy_from_transcript(session_id, observation, None)
+    }
+
+    pub(crate) fn is_session_busy_from_transcript(
+        &self,
+        session_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        codex_rollout: Option<&str>,
+    ) -> bool {
         let Some(turns) = observation else {
             return true;
         };
         let transcript_busy = is_transcript_busy(turns);
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(completion) = guard
+            .in_flight
+            .get(session_id)
+            .and_then(|flight| flight.codex_completion.clone())
+        {
+            let allow_legacy = guard.in_flight.get(session_id).is_some_and(|flight| {
+                !transcript_busy && !turns.is_empty() && now_ms - flight.dispatched_at_ms > 300_000
+            });
+            // Read outside the queue lock, then clear only the same send we observed.
+            drop(guard);
+            if !codex_rollout
+                .is_some_and(|path| completion.observed(path, session_id, allow_legacy))
+            {
+                return true;
+            }
+            let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .in_flight
+                .get(session_id)
+                .and_then(|flight| flight.codex_completion.as_ref())
+                .is_some_and(|current| Arc::ptr_eq(current, &completion))
+            {
+                guard.in_flight.remove(session_id);
+            }
+            return guard.in_flight.contains_key(session_id);
+        }
         let in_flight_active = if let Some(in_flight) = guard.in_flight.get_mut(session_id) {
-            if let Some(baseline) = in_flight.baseline_turn_count {
+            if in_flight.unknown_overridden {
+                true
+            } else if let Some(baseline) = in_flight.baseline_turn_count {
                 let expired = !in_flight.require_observed_completion
                     && now_ms - in_flight.dispatched_at_ms > 300_000;
                 let completed = !turns.is_empty()
@@ -1907,7 +2263,46 @@ impl HubState {
         } else {
             false
         };
-        in_flight_active || transcript_busy
+        if in_flight_active {
+            return true;
+        }
+        drop(guard);
+        codex_rollout
+            .and_then(|path| codex_prompt_completion::queue_busy(path, session_id))
+            .unwrap_or(transcript_busy)
+            || self
+                .prompt_queues
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight
+                .contains_key(session_id)
+    }
+
+    pub(crate) fn is_session_busy_for_prompt(
+        &self,
+        session_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        codex_rollout: Option<&str>,
+        codex_legacy: Option<&str>,
+    ) -> bool {
+        if self.is_session_busy_from_transcript(session_id, observation, codex_rollout) {
+            return true;
+        }
+        let Some(legacy) = codex_legacy else {
+            return false;
+        };
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flight) = guard.in_flight.get(legacy)
+            && flight.dispatch == ObservedPromptDispatch::CodexAccepted
+            && !flight.unknown_overridden
+            && observation.is_some_and(|turns| !turns.is_empty())
+            && stamp::now().unix_millis() as i64 - flight.dispatched_at_ms > 300_000
+        {
+            // Keep the finite fallback for known legacy acceptance. A canonical
+            // turn count cannot resolve an uncertain write recorded under the alias.
+            guard.in_flight.remove(legacy);
+        }
+        guard.in_flight.contains_key(legacy)
     }
 
     /// Open the store, snapshot attempt rows, drop the guard, then read the transcript.
@@ -1917,12 +2312,28 @@ impl HubState {
             Ok(store) => discovery::snapshot_discovery_store(&store),
             Err(_) => discovery::DiscoveryStoreSnapshot::default(),
         };
-        let turns = discovery::read_session_transcript_observation_from_snapshot(
+        self.is_session_busy_from_snapshot(session_id, &snap)
+    }
+
+    fn is_session_busy_from_snapshot(
+        &self,
+        session_id: &str,
+        snap: &discovery::DiscoveryStoreSnapshot,
+    ) -> bool {
+        let home = self.config.home_override.as_deref();
+        let sessions = discovery::lookup_sessions(snap, home);
+        let turns = discovery::transcript_observation_from_sessions(
             session_id,
-            &snap,
-            self.config.home_override.as_deref(),
+            &sessions,
+            snap,
+            home,
+            &mut discovery::TranscriptReads::default(),
         );
-        self.is_session_busy_from_observation(session_id, turns.as_deref())
+        self.is_session_busy_from_transcript(
+            session_id,
+            turns.as_deref(),
+            discovery::codex_rollout_path(session_id, &sessions),
+        )
     }
 
     pub fn mark_session_in_flight(&self, store: &AnyStore, session_key: &str) {
@@ -1945,16 +2356,110 @@ impl HubState {
         session_key: &str,
         observation: Option<&[TranscriptTurn]>,
     ) {
+        self.mark_observed_prompt_dispatch(
+            session_key,
+            observation,
+            ObservedPromptDispatch::Generic,
+        );
+    }
+
+    pub(crate) fn mark_codex_accepted_without_submission(&self, session_key: &str) {
+        // The first reliable read supplies the legacy baseline when no exact cursor exists.
+        self.mark_observed_prompt_dispatch(
+            session_key,
+            None,
+            ObservedPromptDispatch::CodexAccepted,
+        );
+    }
+
+    pub(crate) fn mark_codex_steer_unconfirmed(&self, session_key: &str) {
+        self.mark_observed_prompt_dispatch(
+            session_key,
+            None,
+            ObservedPromptDispatch::CodexSteerUnconfirmed,
+        );
+    }
+
+    fn mark_observed_prompt_dispatch(
+        &self,
+        session_key: &str,
+        observation: Option<&[TranscriptTurn]>,
+        dispatch: ObservedPromptDispatch,
+    ) {
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let codex_steer_unconfirmed = dispatch == ObservedPromptDispatch::CodexSteerUnconfirmed;
+        let mut unknown_overridden = false;
+        if let Some(flight) = guard.in_flight.get_mut(session_key) {
+            if codex_steer_unconfirmed {
+                // Two unresolved dispatches cannot be attributed by transcript growth.
+                unknown_overridden =
+                    flight.require_observed_completion || flight.codex_completion.is_some();
+            } else {
+                if flight.unknown_overridden || flight.codex_completion.is_some() {
+                    return;
+                }
+                if flight.dispatch == ObservedPromptDispatch::CodexSteerUnconfirmed
+                    || (dispatch == ObservedPromptDispatch::CodexAccepted
+                        && flight.require_observed_completion)
+                {
+                    flight.unknown_overridden = true;
+                    return;
+                }
+            }
+        }
         guard.in_flight.insert(
             session_key.to_string(),
             InFlightPrompt {
                 baseline_turn_count: observation.map(<[TranscriptTurn]>::len),
                 baseline_busy: observation.is_some_and(is_transcript_busy),
-                require_observed_completion: observation.is_none(),
+                codex_completion: None,
+                require_observed_completion: observation.is_none()
+                    && dispatch != ObservedPromptDispatch::CodexAccepted,
+                dispatch,
+                unknown_overridden,
                 unwind_queue_keys: None,
                 dispatched_at_ms: now_ms,
+            },
+        );
+    }
+
+    pub(crate) fn mark_codex_prompt_in_flight(
+        &self,
+        session_key: &str,
+        mut completion: codex_prompt_completion::Completion,
+    ) {
+        let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flight) = guard.in_flight.get_mut(session_key)
+            && flight.require_observed_completion
+            && flight.codex_completion.is_none()
+        {
+            // An explicit override may be accepted while a previous write remains unknown.
+            flight.unknown_overridden = true;
+            return;
+        }
+        if let Some(earlier) = guard
+            .in_flight
+            .get(session_key)
+            .and_then(|flight| flight.codex_completion.as_ref())
+        {
+            if !completion.is_queued() && earlier.is_queued() {
+                // A steer acknowledges an active turn and says nothing about the vendor queue.
+                return;
+            }
+            completion.retain_earlier_queue(earlier);
+        }
+        guard.in_flight.insert(
+            session_key.to_owned(),
+            InFlightPrompt {
+                baseline_turn_count: None,
+                baseline_busy: false,
+                codex_completion: Some(Arc::new(completion)),
+                require_observed_completion: true,
+                dispatch: ObservedPromptDispatch::Generic,
+                unknown_overridden: false,
+                unwind_queue_keys: None,
+                dispatched_at_ms: stamp::now().unix_millis() as i64,
             },
         );
     }
@@ -1972,6 +2477,9 @@ impl HubState {
         if has_evidence
             && let Some(flight) = guard.in_flight.get_mut(canonical)
             && flight.require_observed_completion
+            && flight.codex_completion.is_none()
+            && !(flight.dispatch == ObservedPromptDispatch::CodexSteerUnconfirmed
+                && flight.unknown_overridden)
         {
             flight.unwind_queue_keys = Some((canonical.to_string(), raw.to_string()));
         }
@@ -10091,6 +10599,1290 @@ mod tests {
     }
 
     #[test]
+    fn codex_prompt_completion_exact_steer_releases_generic_busy_tail() {
+        use crate::codex_prompt_completion::{Completion, Submission, test_turn};
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "thread";
+        let rollout = tmp.path().join("rollout.jsonl");
+        let path = rollout.to_str().unwrap();
+        let time = stamp::now().to_string();
+        let rows = test_turn(&time, "turn", "prompt");
+        let header = json!({"type":"session_meta","payload":{"id":thread}});
+        fs::write(&rollout, format!("{header}\n{}\n{}\n", rows[0], rows[1])).unwrap();
+        let observation = discovery::parse_jsonl_transcript(&format!("{}\n", rows[1]));
+        assert!(is_transcript_busy(&observation));
+        let submission = Submission::capture(Some(path), thread);
+        state.mark_codex_prompt_in_flight(
+            thread,
+            Completion::steered(Some(submission), "turn".into()),
+        );
+        assert!(state.is_session_busy_from_transcript(thread, Some(&observation), Some(path)));
+        assert!(!state.session_in_flight_unconfirmed(thread));
+
+        let mut terminal = rows[3].clone();
+        terminal["payload"]["last_agent_message"] = Value::Null;
+        terminal["timestamp"] = json!(stamp::now().to_string());
+        let mut file = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+        writeln!(file, "{terminal}").unwrap();
+        assert!(state.is_session_busy_from_transcript(thread, None, Some(path)));
+        assert!(!state.is_session_busy_from_transcript(thread, Some(&observation), Some(path)));
+        assert!(!state.is_session_busy_from_transcript(thread, Some(&observation), Some(path)));
+
+        let next = test_turn(&stamp::now().to_string(), "next", "new work");
+        writeln!(file, "{}", next[0]).unwrap();
+        assert!(state.is_session_busy_from_transcript(thread, Some(&observation), Some(path)));
+    }
+
+    #[test]
+    fn codex_prompt_completion_no_flight_vetoes_only_fresh_active_commentary() {
+        use crate::codex_prompt_completion::test_turn;
+
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let path = tmp.path().join("rollout.jsonl");
+        let path_str = path.to_str().unwrap();
+        let header = json!({"type":"session_meta","payload":{"id":"thread"}});
+        for (time, busy) in [
+            (stamp::now().to_string(), true),
+            ("2000-01-01T00:00:00Z".to_owned(), false),
+        ] {
+            let mut rows = test_turn(&time, "turn", "prompt");
+            rows[2]["payload"]["phase"] = json!("commentary");
+            let commentary = format!("{}\n{}\n{}\n", rows[0], rows[1], rows[2]);
+            fs::write(&path, format!("{header}\n{commentary}")).unwrap();
+            let observed = discovery::parse_jsonl_transcript(&commentary);
+            assert!(!observed.is_empty());
+            assert!(!is_transcript_busy(&observed));
+            assert_eq!(
+                state.is_session_busy_from_transcript("thread", Some(&observed), Some(path_str)),
+                busy
+            );
+        }
+        assert!(!state.session_in_flight_unconfirmed("thread"));
+        assert!(state.prompt_queues.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
+    fn codex_prompt_completion_does_not_clear_an_earlier_unknown_override() {
+        use crate::codex_prompt_completion::Completion;
+
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let session = "thread";
+        let old = discovery::parse_jsonl_transcript(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
+        );
+        let new = discovery::parse_jsonl_transcript(concat!(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"later override\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"new reply\"}}\n",
+        ));
+        state.mark_session_in_flight_from_observation(session, None);
+        assert!(state.is_session_busy_from_turns(session, &old));
+        state.mark_codex_prompt_in_flight(session, Completion::steered(None, "turn".into()));
+        assert!(state.session_in_flight_unconfirmed(session));
+        assert!(state.is_session_busy_from_turns(session, &new));
+        assert!(state.session_in_flight_unconfirmed(session));
+    }
+
+    #[test]
+    fn codex_prompt_completion_steer_does_not_replace_prior_vendor_queue() {
+        use crate::codex_prompt_completion::Completion;
+
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let session = "thread";
+        state.mark_codex_prompt_in_flight(session, Completion::queued(None, "queued", None));
+        state.mark_codex_prompt_in_flight(session, Completion::steered(None, "turn".into()));
+        let guard = state.prompt_queues.lock().unwrap();
+        assert!(
+            guard.in_flight[session]
+                .codex_completion
+                .as_ref()
+                .unwrap()
+                .is_queued()
+        );
+    }
+
+    #[test]
+    fn codex_prompt_completion_compaction_preserves_prior_fences() {
+        use crate::codex_prompt_completion::{Completion, Submission};
+
+        const CONTROL_SOCKET: &str = "FL_WIRE_CODEX_CONTROL_SOCK";
+        struct RestoreSocket(Option<std::ffi::OsString>);
+        impl Drop for RestoreSocket {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(value) => std::env::set_var(CONTROL_SOCKET, value),
+                        None => std::env::remove_var(CONTROL_SOCKET),
+                    }
+                }
+            }
+        }
+        let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _control = RestoreSocket(std::env::var_os(CONTROL_SOCKET));
+        for known_queued in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let thread = "thread-fixture";
+            install_route(
+                tmp.path(),
+                "seat",
+                fl_wire::identity::VendorRoute::Codex {
+                    thread_id: thread.into(),
+                    cwd: Some(tmp.path().into()),
+                },
+            );
+            let prior = if known_queued {
+                let completion = Completion::queued(
+                    Some(Submission::capture(None, thread)),
+                    "previous queue admission",
+                    None,
+                );
+                state.mark_codex_prompt_in_flight(thread, completion);
+                state.prompt_queues.lock().unwrap().in_flight[thread]
+                    .codex_completion
+                    .clone()
+            } else {
+                let socket = tmp.path().join("steer.sock");
+                let server = mock_codex_control(&socket, "unconfirmed");
+                unsafe { std::env::set_var(CONTROL_SOCKET, &socket) };
+                let response = post_prompt(
+                    &state,
+                    thread,
+                    OWNER,
+                    None,
+                    &json!({"prompt":"uncertain steer","send_now":true}),
+                );
+                assert_eq!(response["delivery_stage"], "unconfirmed", "{response}");
+                assert_eq!(response["in_flight_unconfirmed"], true);
+                assert_eq!(server.join().unwrap().last().unwrap(), "turn/steer");
+                None
+            };
+            let old = discovery::parse_jsonl_transcript(
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
+            );
+            assert!(state.is_session_busy_from_turns(thread, &old));
+
+            let socket = tmp.path().join("compact.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                serve_mock_codex_control(stream, |request| {
+                    match request["method"].as_str().unwrap() {
+                        "initialize" => Some(json!({})),
+                        "thread/compact/start" => {
+                            assert_eq!(request["params"]["threadId"], thread);
+                            Some(json!({}))
+                        }
+                        other => panic!("unexpected compaction method: {other}"),
+                    }
+                })
+            });
+            unsafe { std::env::set_var(CONTROL_SOCKET, &socket) };
+            let compact = post_prompt(
+                &state,
+                thread,
+                OWNER,
+                None,
+                &json!({"prompt":"/compact","send_now":true}),
+            );
+            assert_eq!(
+                compact["delivery_stage"], "compaction_accepted",
+                "{compact}"
+            );
+            assert_eq!(compact["in_flight_unconfirmed"], !known_queued, "{compact}");
+            assert_eq!(
+                server.join().unwrap(),
+                ["initialize", "initialized", "thread/compact/start"]
+            );
+
+            let later = discovery::parse_jsonl_transcript(concat!(
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"later\"}}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"new reply\"}}\n",
+            ));
+            assert!(!is_transcript_busy(&later));
+            assert!(state.is_session_busy_from_turns(thread, &later));
+            if let Some(prior) = prior {
+                let guard = state.prompt_queues.lock().unwrap();
+                assert!(Arc::ptr_eq(
+                    &prior,
+                    guard.in_flight[thread].codex_completion.as_ref().unwrap()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn codex_prompt_completion_unsupported_acceptance_uses_legacy_baseline() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let session = "thread";
+        state.mark_codex_accepted_without_submission(session);
+        assert!(state.is_session_busy_from_observation(session, None));
+        assert!(!state.session_in_flight_unconfirmed(session));
+        let idle = discovery::parse_jsonl_transcript(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"old\"}}\n",
+        );
+        assert!(state.is_session_busy_from_turns(session, &idle));
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .get_mut(session)
+            .unwrap()
+            .dispatched_at_ms -= 300_001;
+        assert!(!state.is_session_busy_from_turns(session, &idle));
+    }
+
+    #[test]
+    fn codex_prompt_completion_drains_fifo_after_fast_send_and_changing_read() {
+        codex_completion_drains_fifo(CodexFirstDispatch::Prefixed);
+    }
+
+    #[test]
+    fn codex_prompt_completion_orders_raw_and_native_queue_heads() {
+        let thread = "73000000-0000-4000-8000-000000000002";
+        let alias = format!("codex-{thread}");
+        for request_target in [thread, alias.as_str()] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let (older, _) = state.enqueue_session_prompt(
+                &alias,
+                None,
+                "older raw".into(),
+                "older raw".into(),
+                "ferris".into(),
+                vec![],
+            );
+            install_route(
+                tmp.path(),
+                "seat",
+                fl_wire::identity::VendorRoute::Codex {
+                    thread_id: thread.into(),
+                    cwd: Some(tmp.path().into()),
+                },
+            );
+            let accepted = post_prompt(
+                &state,
+                request_target,
+                OWNER,
+                None,
+                &json!({"prompt":"newer native"}),
+            );
+            assert_eq!(accepted["queued"], true, "{accepted}");
+            assert_eq!(accepted["session_id"], thread);
+            assert_eq!(state.session_queue(&alias), [older]);
+            let newer = state.session_queue(thread);
+            assert_eq!(newer.len(), 1);
+
+            let _delivery = crate::api::stub_queued_delivery_success();
+            crate::api::reset_queued_delivery_calls();
+            drain_ready_session_queues(&state);
+            assert_eq!(crate::api::queued_delivery_calls(), 1);
+            assert!(state.session_queue(&alias).is_empty());
+            assert_eq!(state.session_queue(thread), newer);
+
+            state.clear_session_in_flight(thread);
+            drain_ready_session_queues(&state);
+            assert_eq!(crate::api::queued_delivery_calls(), 2);
+            assert!(state.session_queue(thread).is_empty());
+        }
+    }
+
+    #[test]
+    fn codex_prompt_completion_paired_reads_and_exact_actions_preserve_raw_evidence() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "73000000-0000-4000-8000-000000000007";
+        let alias = format!("codex-{thread}");
+        let (older, _) = state.enqueue_session_prompt(
+            &alias,
+            None,
+            "older raw".into(),
+            "older raw".into(),
+            "ferris".into(),
+            vec![],
+        );
+        install_route(
+            tmp.path(),
+            "seat",
+            fl_wire::identity::VendorRoute::Codex {
+                thread_id: thread.into(),
+                cwd: Some(tmp.path().into()),
+            },
+        );
+        let sessions = tmp.path().join(".codex/sessions/2026/12/07");
+        fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join(format!("rollout-2026-12-07T01-00-00-{thread}.jsonl"));
+        let header = json!({"type":"session_meta","payload":{"id":thread,"cwd":tmp.path()}});
+        let completed = crate::codex_prompt_completion::test_turn(
+            &stamp::now().to_string(),
+            "native-turn",
+            "completed message",
+        );
+        fs::write(
+            rollout,
+            std::iter::once(header)
+                .chain(completed)
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let item_path = format!("queue/{}", older.id);
+        let send_path = format!("{item_path}/send-now");
+        let for_session = |session: &str, method: &str, path: &str, token: &str, body: &Value| {
+            let req = authed(
+                method,
+                &format!("/api/v1/sessions/{session}/{path}"),
+                token,
+                body,
+            )
+            .with_header("X-Fl-Agent", "mallory");
+            handle_http_request(&state, &req)
+        };
+        let call = |method: &str, path: &str, token: &str, body: &Value| {
+            for_session(thread, method, path, token, body)
+        };
+        let edited = call("PATCH", &item_path, OWNER, &json!({"prompt":"edited raw"}));
+        assert_eq!(edited.status, 200, "{}", error_text(&edited));
+        assert_eq!(
+            edited.json_value().unwrap()["queued_prompt"]["session_id"],
+            alias
+        );
+
+        let (_, claim) = state
+            .claim_queued_for_dispatch(&alias, &alias, &older.id, false)
+            .unwrap();
+        drop(claim);
+        let mut events = state.subscribe();
+        let receipt = post_prompt(
+            &state,
+            "seat",
+            OWNER,
+            None,
+            &json!({"prompt":"newer native"}),
+        );
+        let newer = &receipt["queued_prompt"];
+        assert_eq!(receipt["session_id"], thread);
+        assert_eq!(receipt["in_flight_unconfirmed"], true);
+        assert_eq!(receipt["queue"][0]["id"], older.id);
+        assert_eq!(&receipt["queue"][1], newer);
+        let admitted = events.try_recv().unwrap();
+        assert_eq!(admitted.event, "queue_updated");
+        assert_eq!(admitted.data["in_flight_unconfirmed"], true);
+        assert_eq!(admitted.data["queue"], receipt["queue"]);
+        let _delivery = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+
+        for session in [thread, alias.as_str(), "seat"] {
+            for path in ["transcript", "queue"] {
+                let response = for_session(session, "GET", path, OWNER, &Value::Null);
+                assert_eq!(
+                    response.status,
+                    200,
+                    "{session}/{path}: {}",
+                    error_text(&response)
+                );
+                let body = response.json_value().unwrap();
+                assert_eq!(body["is_busy"], true, "{session}/{path}: {body}");
+                assert_eq!(
+                    body["in_flight_unconfirmed"], true,
+                    "{session}/{path}: {body}"
+                );
+                assert_eq!(body["is_working"], false, "{session}/{path}: {body}");
+                if path == "transcript" {
+                    assert_eq!(body["resolved_session_id"], thread);
+                    assert!(body["total_turns"].as_u64().unwrap() > 0);
+                }
+                let queue = body["queue"].as_array().unwrap();
+                assert_eq!(queue.len(), 2);
+                assert_eq!(queue[0]["id"], older.id);
+                assert_eq!(queue[0]["session_id"], alias);
+                assert_eq!(queue[0]["by"], "ferris");
+                assert_eq!(queue[0]["prompt"], "edited raw");
+                assert_eq!(&queue[1], newer);
+            }
+        }
+        assert_eq!(
+            for_session("seat", "DELETE", &item_path, OWNER, &Value::Null).status,
+            404
+        );
+        assert_eq!(call("POST", &send_path, OWNER, &Value::Null).status, 409);
+        assert_eq!(call("DELETE", &item_path, PEER, &Value::Null).status, 403);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+
+        let removed = call("DELETE", &item_path, OWNER, &Value::Null);
+        assert_eq!(removed.status, 200, "{}", error_text(&removed));
+        assert_eq!(removed.json_value().unwrap()["queue"], json!([newer]));
+        assert!(!state.session_in_flight_unconfirmed(&alias));
+        let (later_raw, _) = state.enqueue_session_prompt(
+            &alias,
+            None,
+            "later raw".into(),
+            "later raw".into(),
+            "ferris".into(),
+            vec![],
+        );
+        let mut events = state.subscribe();
+        drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 1);
+        assert!(state.session_queue(thread).is_empty());
+        for event in ["prompt_sent", "queue_updated"] {
+            let frame = events.try_recv().unwrap();
+            assert_eq!(frame.event, event);
+            assert_eq!(frame.data["session_id"], thread);
+            assert_eq!(frame.data["in_flight_unconfirmed"], false);
+            assert_eq!(frame.data["queue"], json!([later_raw]));
+        }
+        assert_eq!(
+            call(
+                "DELETE",
+                &format!("queue/{}", later_raw.id),
+                OWNER,
+                &Value::Null
+            )
+            .status,
+            200
+        );
+
+        let (ready, _) = state.enqueue_session_prompt(
+            &alias,
+            None,
+            "ready raw".into(),
+            "ready raw".into(),
+            "ferris".into(),
+            vec![],
+        );
+        let sent = call(
+            "POST",
+            &format!("queue/{}/send-now", ready.id),
+            OWNER,
+            &Value::Null,
+        );
+        assert_eq!(sent.status, 200, "{}", error_text(&sent));
+        assert_eq!(crate::api::queued_delivery_calls(), 2);
+        assert!(state.session_queue(&alias).is_empty());
+
+        state.mark_codex_steer_unconfirmed(&alias);
+        let (unrelated, _) = state.enqueue_session_prompt(
+            &alias,
+            None,
+            "draft".into(),
+            "draft".into(),
+            "ferris".into(),
+            vec![],
+        );
+        let removed = call(
+            "DELETE",
+            &format!("queue/{}", unrelated.id),
+            OWNER,
+            &Value::Null,
+        );
+        assert_eq!(removed.status, 200, "{}", error_text(&removed));
+        assert_eq!(removed.json_value().unwrap()["is_busy"], true);
+        assert!(state.session_in_flight_unconfirmed(&alias));
+    }
+
+    #[test]
+    fn codex_prompt_completion_keeps_unresolved_raw_flight_after_discovery() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "73000000-0000-4000-8000-000000000003";
+        let alias = format!("codex-{thread}");
+        state.mark_codex_steer_unconfirmed(&alias);
+        install_route(
+            tmp.path(),
+            "seat",
+            fl_wire::identity::VendorRoute::Codex {
+                thread_id: thread.into(),
+                cwd: Some(tmp.path().into()),
+            },
+        );
+
+        let accepted = post_prompt(&state, thread, OWNER, None, &json!({"prompt":"next"}));
+        assert_eq!(accepted["queued"], true, "{accepted}");
+        let _delivery = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        let idle = discovery::parse_jsonl_transcript(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"later reply\"}}\n",
+        );
+        assert!(state.is_session_busy_for_prompt(thread, Some(&idle), None, Some(&alias)));
+        drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        assert_eq!(state.session_queue(thread).len(), 1);
+        assert!(state.session_queue(&alias).is_empty());
+        assert!(state.session_in_flight_unconfirmed(&alias));
+        assert_eq!(
+            state.prompt_queues.lock().unwrap().in_flight[&alias].baseline_turn_count,
+            None,
+        );
+    }
+
+    fn reveal_codex_route_before_prompt_delivery(home: &Path, thread: &'static str) {
+        let home = home.to_path_buf();
+        crate::api::before_next_prompt_dispatch(move || {
+            install_route(
+                &home,
+                "seat",
+                fl_wire::identity::VendorRoute::Codex {
+                    thread_id: thread.into(),
+                    cwd: Some(home.clone()),
+                },
+            );
+            discovery::note_route_file_scan(Some(&home), Instant::now());
+        });
+    }
+
+    #[test]
+    fn codex_prompt_completion_late_route_defers_direct_behind_other_key() {
+        let thread = "73000000-0000-4000-8000-000000000007";
+        let legacy = format!("codex-{thread}");
+        for (request, other) in [(thread, legacy.as_str()), (legacy.as_str(), thread)] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            state.mark_codex_steer_unconfirmed(other);
+            reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
+
+            let accepted = post_prompt(&state, request, OWNER, None, &json!({"prompt":"next"}));
+            assert_eq!(accepted["queued"], true, "{accepted}");
+            assert_eq!(accepted["session_id"], thread, "{accepted}");
+            let deferred = state.session_queue(thread);
+            assert_eq!(deferred.len(), 1);
+            assert_eq!(deferred[0].prompt, "next");
+            assert_eq!(deferred[0].delivery_state, QueuedDeliveryState::Pending);
+            assert_eq!(
+                deferred[0].intended_codex_thread_id.as_deref(),
+                Some(thread)
+            );
+            let queues = state.prompt_queues.lock().unwrap();
+            assert_eq!(queues.in_flight.len(), 1);
+            assert!(queues.in_flight.contains_key(other));
+            assert!(queues.active_queue_sends.is_empty());
+        }
+    }
+
+    #[test]
+    fn codex_prompt_completion_late_direct_deferral_keeps_admission_order() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(test_hub_state(&tmp));
+        let thread = "73000000-0000-4000-8000-000000000010";
+        let legacy = format!("codex-{thread}");
+        let (previous, _) = state.enqueue_session_prompt(
+            &legacy,
+            None,
+            "previous raw".into(),
+            "previous raw".into(),
+            "ferris".into(),
+            vec![],
+        );
+        let during_dispatch = Arc::clone(&state);
+        let home = tmp.path().to_owned();
+        crate::api::before_next_prompt_dispatch(move || {
+            let accepted = post_prompt(
+                &during_dispatch,
+                thread,
+                OWNER,
+                None,
+                &json!({"prompt":"concurrent"}),
+            );
+            assert_eq!(accepted["queued"], true, "{accepted}");
+            install_route(
+                &home,
+                "seat",
+                fl_wire::identity::VendorRoute::Codex {
+                    thread_id: thread.into(),
+                    cwd: Some(home.clone()),
+                },
+            );
+            discovery::note_route_file_scan(Some(&home), Instant::now());
+        });
+
+        let accepted = post_prompt(
+            &state,
+            thread,
+            OWNER,
+            None,
+            &json!({"prompt":"first native"}),
+        );
+        assert_eq!(accepted["queued"], true, "{accepted}");
+        assert_eq!(state.session_queue(&legacy), [previous.clone()]);
+        let queued = state.session_queue(thread);
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].prompt, "first native");
+        assert_eq!(queued[1].prompt, "concurrent");
+        assert!(previous.admission_seq < queued[0].admission_seq);
+        assert!(queued[0].admission_seq < queued[1].admission_seq);
+    }
+
+    #[test]
+    fn codex_prompt_completion_late_route_keeps_ordinary_queue_item_pending() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "73000000-0000-4000-8000-000000000008";
+        let legacy = format!("codex-{thread}");
+        state.mark_codex_steer_unconfirmed(thread);
+        let (queued, _) = state.enqueue_session_prompt(
+            &legacy,
+            None,
+            "ordinary queued".into(),
+            "ordinary queued".into(),
+            "ferris".into(),
+            vec![],
+        );
+        reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
+        let _delivery = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+
+        drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        let retained = state.session_queue(&legacy);
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].id, queued.id);
+        assert_eq!(retained[0].delivery_state, QueuedDeliveryState::Pending);
+        let queues = state.prompt_queues.lock().unwrap();
+        assert_eq!(queues.in_flight.len(), 1);
+        assert!(queues.in_flight.contains_key(thread));
+        assert!(queues.active_queue_sends.is_empty());
+    }
+
+    #[test]
+    fn codex_send_now_late_route_cannot_bypass_other_active_claim() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "73000000-0000-4000-8000-000000000009";
+        let legacy = format!("codex-{thread}");
+        let (older, _) = state.enqueue_session_prompt(
+            &legacy,
+            None,
+            "legacy active".into(),
+            "legacy active".into(),
+            "ferris".into(),
+            vec![],
+        );
+        let (_, active) = state
+            .claim_queued_for_dispatch(&legacy, &legacy, &older.id, false)
+            .unwrap();
+        reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
+
+        let request = authed(
+            "POST",
+            &format!("/api/v1/sessions/{thread}/prompt"),
+            OWNER,
+            &json!({"prompt":"explicit override", "send_now":true}),
+        );
+        let response = handle_http_request(&state, &request);
+        assert_eq!(response.status, 409, "{}", error_text(&response));
+        let body = response.json_value().unwrap();
+        assert_eq!(body["refusal_reason"], "dispatch_busy", "{body}");
+        assert_eq!(
+            state.session_queue(&legacy)[0].delivery_state,
+            QueuedDeliveryState::Sending
+        );
+        assert!(state.session_queue(thread).is_empty());
+        let queues = state.prompt_queues.lock().unwrap();
+        assert_eq!(queues.active_queue_sends.len(), 1);
+        assert!(queues.active_queue_sends.contains(&legacy));
+        assert!(queues.in_flight.is_empty());
+        drop(queues);
+        active.finish();
+    }
+
+    #[test]
+    fn codex_prompt_completion_ages_only_known_legacy_raw_acceptance() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "73000000-0000-4000-8000-000000000005";
+        let alias = format!("codex-{thread}");
+        let idle = discovery::parse_jsonl_transcript(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"older reply\"}}\n",
+        );
+        state.mark_codex_accepted_without_submission(&alias);
+        assert!(state.is_session_busy_for_prompt(thread, Some(&idle), None, Some(&alias)));
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .get_mut(&alias)
+            .unwrap()
+            .dispatched_at_ms -= 300_001;
+        assert!(state.is_session_busy_for_prompt(thread, None, None, Some(&alias)));
+        assert!(state.is_session_busy_for_prompt(thread, Some(&[]), None, Some(&alias)));
+        assert!(!state.is_session_busy_for_prompt(thread, Some(&idle), None, Some(&alias)));
+    }
+
+    #[test]
+    fn codex_prompt_completion_does_not_pair_other_vendors_prefixed_persona() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "73000000-0000-4000-8000-000000000006";
+        let alias = format!("codex-{thread}");
+        state.mark_session_in_flight_from_observation(&alias, None);
+        install_route(
+            tmp.path(),
+            "seat",
+            fl_wire::identity::VendorRoute::Codex {
+                thread_id: thread.into(),
+                cwd: Some(tmp.path().into()),
+            },
+        );
+        install_route(
+            tmp.path(),
+            &alias,
+            webhook_route(&tmp.path().join("unused")),
+        );
+        crate::api::refuse_next_prompt_push(|| {});
+
+        let response = post_prompt(&state, thread, OWNER, None, &json!({"prompt":"native"}));
+        assert_eq!(response["queued"], false, "{response}");
+        assert_eq!(response["session_id"], thread);
+        assert!(state.session_queue(thread).is_empty());
+        assert!(state.session_in_flight_unconfirmed(&alias));
+    }
+
+    #[test]
+    fn codex_prompt_completion_retains_newer_raw_claim_and_uncertain_item() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let thread = "73000000-0000-4000-8000-000000000004";
+        let alias = format!("codex-{thread}");
+        let (older, _) = state.enqueue_session_prompt(
+            thread,
+            None,
+            "older native".into(),
+            "older native".into(),
+            "ferris".into(),
+            vec![],
+        );
+        let (newer, _) = state.enqueue_session_prompt(
+            &alias,
+            None,
+            "newer raw".into(),
+            "newer raw".into(),
+            "ferris".into(),
+            vec![],
+        );
+        let (_, raw_claim) = state
+            .claim_queued_for_dispatch(&alias, &alias, &newer.id, false)
+            .unwrap();
+        install_route(
+            tmp.path(),
+            "seat",
+            fl_wire::identity::VendorRoute::Codex {
+                thread_id: thread.into(),
+                cwd: Some(tmp.path().into()),
+            },
+        );
+        let _delivery = crate::api::stub_queued_delivery_success();
+        crate::api::reset_queued_delivery_calls();
+        drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        assert_eq!(state.session_queue(thread), [older.clone()]);
+        assert_eq!(
+            state.session_queue(&alias)[0].delivery_state,
+            QueuedDeliveryState::Sending
+        );
+
+        // Retained queue evidence still fences ordinary sends if a separate flight
+        // has already reconciled or an explicit override could not register one.
+        state.finish_queued_prompt(
+            &alias,
+            &newer.id,
+            Err(fl_wire::dispatcher::PushError::Failed("uncertain".into())),
+        );
+        raw_claim.finish();
+        drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 0);
+        assert_eq!(state.session_queue(thread), [older]);
+        assert_eq!(
+            state.session_queue(&alias)[0].delivery_state,
+            QueuedDeliveryState::Unconfirmed
+        );
+        state.remove_queued_prompt(&alias, &newer.id).unwrap();
+        drain_ready_session_queues(&state);
+        assert_eq!(crate::api::queued_delivery_calls(), 1);
+        assert!(state.session_queue(thread).is_empty());
+    }
+
+    #[test]
+    fn codex_send_now_prefixed_legacy_queue_adopts_exact_completion() {
+        codex_completion_drains_fifo(CodexFirstDispatch::QueuedSendNow);
+    }
+
+    #[test]
+    fn codex_prompt_completion_late_native_and_prefixed_route_drain_fifo() {
+        codex_completion_drains_fifo(CodexFirstDispatch::LateNative);
+        codex_completion_drains_fifo(CodexFirstDispatch::LatePrefixed);
+    }
+
+    #[test]
+    fn codex_prompt_completion_late_active_route_defers_until_native_terminal() {
+        codex_completion_drains_fifo(CodexFirstDispatch::LateActiveNative);
+        codex_completion_drains_fifo(CodexFirstDispatch::LateActivePrefixed);
+        codex_completion_drains_fifo(CodexFirstDispatch::LateActiveFifo);
+    }
+
+    #[test]
+    fn codex_prompt_completion_late_first_rollout_drains_fifo() {
+        codex_completion_drains_fifo(CodexFirstDispatch::LateFirstRollout);
+    }
+
+    enum CodexFirstDispatch {
+        Prefixed,
+        QueuedSendNow,
+        LateNative,
+        LatePrefixed,
+        LateActiveNative,
+        LateActivePrefixed,
+        LateActiveFifo,
+        LateFirstRollout,
+    }
+
+    fn codex_completion_drains_fifo(first_dispatch: CodexFirstDispatch) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let queued_send_now = matches!(first_dispatch, CodexFirstDispatch::QueuedSendNow);
+        let late = !matches!(
+            first_dispatch,
+            CodexFirstDispatch::Prefixed | CodexFirstDispatch::QueuedSendNow
+        );
+        let late_active = matches!(
+            first_dispatch,
+            CodexFirstDispatch::LateActiveNative
+                | CodexFirstDispatch::LateActivePrefixed
+                | CodexFirstDispatch::LateActiveFifo
+        );
+        let late_first_rollout = matches!(first_dispatch, CodexFirstDispatch::LateFirstRollout);
+        let _lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let binary = tmp.path().join("fake-codex");
+        let calls = tmp.path().join("calls");
+        fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.1.take() {
+                        Some(value) => std::env::set_var(self.0, value),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+        }
+        let _restore = [
+            "FL_WIRE_CODEX_BIN",
+            "CODEX_HOME",
+            "FL_WIRE_CODEX_CONTROL_SOCK",
+        ]
+        .map(|key| RestoreEnv(key, std::env::var_os(key)));
+        let codex_home = tmp.path().join(".codex");
+        unsafe {
+            std::env::set_var("FL_WIRE_CODEX_BIN", &binary);
+            std::env::set_var("CODEX_HOME", &codex_home);
+        };
+
+        let thread = "73000000-0000-4000-8000-000000000001";
+        let alias = format!("codex-{thread}");
+        let target = if matches!(
+            first_dispatch,
+            CodexFirstDispatch::LateNative | CodexFirstDispatch::LateActiveNative
+        ) {
+            thread
+        } else {
+            &alias
+        };
+        let install = move |home: &Path| {
+            install_route(
+                home,
+                "seat",
+                fl_wire::identity::VendorRoute::Codex {
+                    thread_id: thread.into(),
+                    cwd: Some(home.into()),
+                },
+            );
+        };
+        if !late {
+            install(tmp.path());
+        }
+        let sessions = codex_home.join("sessions/2026/12/07");
+        fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join(format!("rollout-2026-12-07T01-00-00-{thread}.jsonl"));
+        let header = json!({"type":"session_meta","payload":{"id":thread,"cwd":tmp.path()}});
+        let time = stamp::now().to_string();
+        let old = crate::codex_prompt_completion::test_turn(&time, "old-turn", "old message");
+        let initial_rollout = std::iter::once(header.clone())
+            .chain(old)
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        if !late {
+            fs::write(&rollout, &initial_rollout).unwrap();
+        }
+
+        let socket = codex_home.join("app-server-control/app-server-control.sock");
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        unsafe {
+            std::env::set_var("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
+        }
+        let expected_rollout = rollout.clone();
+        let inspection = std::thread::spawn(move || {
+            if queued_send_now {
+                let (stream, _) = listener.accept().unwrap();
+                let methods = serve_mock_codex_control(stream, |request| {
+                    match request["method"].as_str().unwrap() {
+                        "initialize" => Some(json!({})),
+                        "thread/read" => {
+                            assert_eq!(request["params"]["threadId"], thread);
+                            Some(
+                                json!({"thread":{"id":thread,"status":{"type":"idle"},"canAcceptDirectInput":true}}),
+                            )
+                        }
+                        other => panic!("unexpected Send Now readiness method: {other}"),
+                    }
+                });
+                assert_eq!(methods, ["initialize", "initialized", "thread/read"]);
+            }
+            for (occupied, wrong_rollout) in
+                [(true, false), (false, true), (false, false), (false, false)]
+            {
+                let (stream, _) = listener.accept().unwrap();
+                let methods = serve_mock_codex_control(stream, |request| {
+                    match request["method"].as_str().unwrap() {
+                        "initialize" => Some(json!({"userAgent":"codex-cli/0.167.0"})),
+                        "thread/read" => {
+                            assert_eq!(
+                                request["params"],
+                                json!({"threadId":thread,"includeTurns":false})
+                            );
+                            let path = if wrong_rollout {
+                                "/wrong.jsonl"
+                            } else {
+                                expected_rollout.to_str().unwrap()
+                            };
+                            Some(
+                                json!({"thread":{"id":thread,"path":path,"status":{"type":"idle"},"canAcceptDirectInput":true}}),
+                            )
+                        }
+                        "thread/queue/list" => {
+                            assert_eq!(request["params"], json!({"threadId":thread,"limit":1}));
+                            Some(if occupied {
+                                json!({"data":[{"id":"still-pending","text":"first"}],"nextCursor":null})
+                            } else {
+                                json!({"data":[],"nextCursor":null})
+                            })
+                        }
+                        other => panic!("unexpected native inspection method: {other}"),
+                    }
+                });
+                let mut expected = vec!["initialize", "initialized", "thread/read"];
+                if !wrong_rollout {
+                    expected.push("thread/queue/list");
+                    if !occupied {
+                        expected.push("thread/read");
+                    }
+                }
+                assert_eq!(methods, expected);
+            }
+        });
+
+        let mut prior_turn = crate::codex_prompt_completion::test_turn(
+            &stamp::now().to_string(),
+            "before-late",
+            "an earlier native input",
+        );
+        prior_turn[2]["payload"]["phase"] = json!("commentary");
+        if late {
+            let home = tmp.path().to_path_buf();
+            let path = rollout.clone();
+            let active_rows = prior_turn[..3].to_vec();
+            crate::api::before_next_prompt_dispatch(move || {
+                if !late_first_rollout {
+                    fs::write(&path, initial_rollout).unwrap();
+                }
+                if late_active {
+                    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+                    for row in active_rows {
+                        writeln!(file, "{row}").unwrap();
+                    }
+                }
+                install(&home);
+                discovery::note_route_file_scan(Some(&home), Instant::now());
+            });
+        }
+        if late_active {
+            let (key, queued_id) = if matches!(first_dispatch, CodexFirstDispatch::LateActiveFifo) {
+                let (initial, _) = state.enqueue_session_prompt(
+                    target,
+                    None,
+                    "first".into(),
+                    "first".into(),
+                    "ferris".into(),
+                    vec![],
+                );
+                drain_ready_session_queues(&state);
+                (target, Some(initial.id))
+            } else {
+                let held = post_prompt(&state, target, OWNER, None, &json!({"prompt":"first"}));
+                assert_eq!(held["queued"], true, "{held}");
+                assert_eq!(held["session_id"], thread, "{held}");
+                (thread, None)
+            };
+            let held = state.session_queue(key);
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].prompt, "first");
+            assert_eq!(held[0].delivery_state, QueuedDeliveryState::Pending);
+            if let Some(id) = queued_id {
+                assert_eq!(held[0].id, id);
+            }
+            assert!(state.prompt_queues.lock().unwrap().in_flight.is_empty());
+            drain_ready_session_queues(&state);
+            assert_eq!(state.session_queue(key), held);
+            assert!(!calls.exists());
+
+            let mut file = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+            writeln!(file, "{}", prior_turn[3]).unwrap();
+        }
+        if late_first_rollout {
+            assert!(!rollout.exists());
+        }
+        let path = rollout.clone();
+        crate::api::after_next_prompt_dispatch(move || {
+            if late_first_rollout {
+                fs::write(&path, format!("{header}\n")).unwrap();
+                // A first rollout must have evidence strictly after submission.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            let time = stamp::now().to_string();
+            for row in crate::codex_prompt_completion::test_turn(&time, "fast-turn", "first") {
+                writeln!(file, "{row}").unwrap();
+            }
+        });
+        if late_active {
+            drain_ready_session_queues(&state);
+            assert!(state.session_queue(thread).is_empty());
+        } else if queued_send_now {
+            let (legacy, _) = state.enqueue_session_prompt(
+                &alias,
+                Some("seat".into()),
+                "first".into(),
+                "first".into(),
+                "ferris".into(),
+                vec![],
+            );
+            let first = call(
+                &state,
+                "POST",
+                &format!("/api/v1/sessions/{alias}/queue/{}/send-now", legacy.id),
+                OWNER,
+                &json!({}),
+            )
+            .json_value()
+            .unwrap();
+            assert_eq!(first["delivery_stage"], "vendor_queued", "{first}");
+            assert_eq!(first["session_id"], thread, "{first}");
+        } else {
+            let first = post_prompt(&state, target, OWNER, None, &json!({"prompt":"first"}));
+            assert_eq!(first["delivery_stage"], "vendor_queued", "{first}");
+            if !late {
+                assert_eq!(first["session_id"], thread, "{first}");
+            }
+        }
+        if late {
+            let queues = state.prompt_queues.lock().unwrap();
+            let completion = queues.in_flight[thread].codex_completion.as_ref().unwrap();
+            assert_eq!(completion.has_pre_submit_cursor(), !late_first_rollout);
+            assert!(!queues.in_flight.contains_key(&alias));
+        }
+        assert!(!state.session_in_flight_unconfirmed(thread));
+        assert!(state.session_queue(&alias).is_empty());
+
+        let mut next = crate::codex_prompt_completion::test_turn(
+            &stamp::now().to_string(),
+            "later",
+            "another native prompt",
+        );
+        next[2]["payload"]["phase"] = json!("commentary");
+        {
+            let mut file = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+            for row in &next[..3] {
+                writeln!(file, "{row}").unwrap();
+            }
+        }
+        let observed = handle_http_request(
+            &state,
+            &authed(
+                "GET",
+                &format!("/api/v1/sessions/{thread}/transcript"),
+                OWNER,
+                &json!({}),
+            ),
+        )
+        .json_value()
+        .unwrap();
+        assert_eq!(observed["is_working"], true, "{observed}");
+        assert_eq!(observed["is_busy"], true, "{observed}");
+        assert_eq!(observed["in_flight_unconfirmed"], false, "{observed}");
+        writeln!(
+            fs::OpenOptions::new().append(true).open(&rollout).unwrap(),
+            "{}",
+            next[3]
+        )
+        .unwrap();
+
+        let path = rollout.clone();
+        discovery::after_next_transcript_read(move || {
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(
+                file,
+                "{}",
+                json!({"type":"event_msg","payload":{"type":"token_count"}})
+            )
+            .unwrap();
+        });
+        let second = post_prompt(&state, &alias, OWNER, None, &json!({"prompt":"second"}));
+        assert_eq!(second["queued"], true, "{second}");
+        assert_eq!(second["session_id"], thread);
+        let third = post_prompt(&state, thread, OWNER, None, &json!({"prompt":"third"}));
+        assert_eq!(third["queued"], true, "{third}");
+        assert_eq!(state.session_queue(thread).len(), 2);
+        assert!(
+            !fs::read_to_string(&calls)
+                .unwrap()
+                .lines()
+                .any(|line| line == "second")
+        );
+        // The first exact-looking completion could belong to an independent
+        // same-text native input. The receipt's pending item vetoed release.
+        drain_ready_session_queues(&state);
+        assert_eq!(
+            state.session_queue(thread).len(),
+            2,
+            "different rollout cannot release the guard"
+        );
+
+        // The second send starts with a torn capture and is interrupted before Hub observes
+        // it. The exact stable abort and empty native queue let the third prompt drain.
+        let path = rollout.clone();
+        crate::api::before_next_prompt_dispatch(move || {
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            write!(
+                file,
+                "{}",
+                json!({"type":"event_msg","payload":{"type":"token_count"}})
+            )
+            .unwrap();
+        });
+        let path = rollout.clone();
+        crate::api::after_next_prompt_dispatch(move || {
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(file).unwrap();
+            // Recovery from a torn capture requires a timestamp strictly after dispatch.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let time = stamp::now().to_string();
+            for row in crate::codex_prompt_completion::test_turn(
+                &time,
+                "previous-native-input",
+                "previously accepted native input",
+            ) {
+                writeln!(file, "{row}").unwrap();
+            }
+            let rows = crate::codex_prompt_completion::test_turn(&time, "second-turn", "second");
+            let abort = json!({"timestamp":time,"type":"event_msg","payload":{
+                "type":"turn_aborted","turn_id":"second-turn","reason":"interrupted"
+            }});
+            for row in [&rows[0], &rows[1], &abort] {
+                writeln!(file, "{row}").unwrap();
+            }
+        });
+        drain_ready_session_queues(&state);
+        assert_eq!(state.session_queue(thread)[0].prompt, "third");
+        drain_ready_session_queues(&state);
+        assert!(state.session_queue(thread).is_empty());
+        let calls = fs::read_to_string(calls).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| matches!(*line, "first" | "second" | "third"))
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"],
+        );
+        inspection.join().unwrap();
+
+        // A previously proven endpoint that disappears is unavailable, even
+        // after the known-send compatibility deadline.
+        fs::remove_file(socket).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+        for row in crate::codex_prompt_completion::test_turn(
+            &stamp::now().to_string(),
+            "third-turn",
+            "third",
+        ) {
+            writeln!(file, "{row}").unwrap();
+        }
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .get_mut(thread)
+            .unwrap()
+            .dispatched_at_ms = 0;
+        assert!(state.is_session_busy_released(thread));
+        assert!(!state.session_in_flight_unconfirmed(thread));
+
+        // A newer known delivery without a native receipt cannot discard the
+        // occupancy check for the earlier independently accepted queue input.
+        let submission =
+            crate::codex_prompt_completion::Submission::capture(rollout.to_str(), thread);
+        let mut fallback = crate::codex_prompt_completion::test_turn(
+            &stamp::now().to_string(),
+            "fallback-turn",
+            "terminal fallback",
+        );
+        fallback[0]["payload"]["turn_attribution"]["turn_trigger"] = json!("user");
+        for row in fallback {
+            writeln!(file, "{row}").unwrap();
+        }
+        state.mark_codex_prompt_in_flight(
+            thread,
+            crate::codex_prompt_completion::Completion::queued(
+                Some(submission),
+                "terminal fallback",
+                None,
+            ),
+        );
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .in_flight
+            .get_mut(thread)
+            .unwrap()
+            .dispatched_at_ms = 0;
+        assert!(state.is_session_busy_released(thread));
+        assert!(!state.session_in_flight_unconfirmed(thread));
+    }
+
+    #[test]
     fn hosted_session_id_codex_fallback_preserves_queue_entry_point_trimming() {
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
@@ -10152,101 +11944,126 @@ mod tests {
         socket: &std::path::Path,
         outcome: &'static str,
     ) -> std::thread::JoinHandle<Vec<String>> {
-        use std::io::{Read, Write};
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            let mut header = Vec::new();
-            while !header.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                stream.read_exact(&mut byte).unwrap();
-                header.push(byte[0]);
-            }
-            let header = String::from_utf8(header).unwrap();
-            let key = header
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("Sec-WebSocket-Key")
-                        .then(|| value.trim())
-                })
-                .unwrap();
-            write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", crate::ws::compute_accept_key(key)).unwrap();
-            let mut buffered = Vec::new();
-            let mut methods = Vec::new();
-            loop {
-                if let Some(frame) = crate::ws::try_parse_ws_frame(&mut buffered).unwrap() {
-                    if frame.opcode == fl_wire::ws::WsOpcode::Close {
-                        break;
+            let (stream, _) = listener.accept().unwrap();
+            serve_mock_codex_control(stream, |request| {
+                let params = &request["params"];
+                let result = match request["method"].as_str().unwrap() {
+                    "initialize" => json!({}),
+                    "thread/read" => {
+                        assert_eq!(params["threadId"], "thread-fixture");
+                        json!({"thread":{"id":"thread-fixture", "sessionId":"session-fixture", "cliVersion":"0.166.0",
+                            "createdAt":1,"updatedAt":2,"cwd":"/tmp/mock-project","ephemeral":false,"modelProvider":"openai",
+                            "preview":"fixture","projectId":null,"source":"cli", "status":{"type":if outcome=="idle" {"idle"} else {"active"},"activeFlags":[]},
+                            "canAcceptDirectInput":true,"turns":[]}})
                     }
-                    let request: Value = serde_json::from_slice(&frame.payload).unwrap();
-                    let method = request["method"].as_str().unwrap();
-                    methods.push(method.to_string());
-                    let result = match method {
-                        "initialize" => json!({}),
-                        "initialized" => continue,
-                        "thread/read" => {
-                            assert_eq!(request["params"]["threadId"], "thread-fixture");
-                            json!({"thread":{"id":"thread-fixture", "sessionId":"session-fixture", "cliVersion":"0.166.0",
-                                "createdAt":1,"updatedAt":2,"cwd":"/tmp/mock-project","ephemeral":false,"modelProvider":"openai",
-                                "preview":"fixture","projectId":null,"source":"cli", "status":{"type":if outcome=="idle" {"idle"} else {"active"},"activeFlags":[]},
-                                "canAcceptDirectInput":true,"turns":[]}})
-                        }
-                        "thread/turns/list" => {
-                            json!({"data":[{"id":"turn-fixture","status":"inProgress","items":[],"itemsView":"notLoaded"}],"nextCursor":null,"backwardsCursor":null})
-                        }
-                        "turn/steer" => {
-                            assert_eq!(request["params"]["threadId"], "thread-fixture");
-                            assert_eq!(request["params"]["expectedTurnId"], "turn-fixture");
-                            if outcome == "unconfirmed" {
-                                break;
-                            }
-                            json!({"turnId":"turn-fixture"})
-                        }
-                        other => panic!("forbidden Codex method {other}"),
-                    };
-                    let bytes =
-                        serde_json::to_vec(&json!({"id":request["id"],"result":result})).unwrap();
-                    let mut encoded = vec![0x81];
-                    if bytes.len() < 126 {
-                        encoded.push(bytes.len() as u8);
-                    } else {
-                        encoded.push(126);
-                        encoded.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                    "thread/turns/list" => {
+                        json!({"data":[{"id":"turn-fixture","status":"inProgress","items":[],"itemsView":"notLoaded"}],"nextCursor":null,"backwardsCursor":null})
                     }
-                    encoded.extend_from_slice(&bytes);
-                    stream.write_all(&encoded).unwrap();
-                } else {
-                    let mut chunk = [0; 4096];
-                    let read = stream.read(&mut chunk).unwrap();
-                    if read == 0 {
-                        break;
+                    "turn/steer" => {
+                        assert_eq!(params["threadId"], "thread-fixture");
+                        assert_eq!(params["expectedTurnId"], "turn-fixture");
+                        if outcome == "unconfirmed" {
+                            return None;
+                        }
+                        json!({"turnId":"turn-fixture"})
                     }
-                    buffered.extend_from_slice(&chunk[..read]);
-                }
-            }
-            methods
+                    other => panic!("forbidden Codex method {other}"),
+                };
+                Some(result)
+            })
         })
     }
 
+    fn serve_mock_codex_control(
+        mut stream: std::os::unix::net::UnixStream,
+        mut response: impl FnMut(&Value) -> Option<Value>,
+    ) -> Vec<String> {
+        use std::io::{Read, Write};
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            header.push(byte[0]);
+        }
+        let header = String::from_utf8(header).unwrap();
+        let key = header
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("Sec-WebSocket-Key")
+                    .then(|| value.trim())
+            })
+            .unwrap();
+        write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", crate::ws::compute_accept_key(key)).unwrap();
+        let mut buffered = Vec::new();
+        let mut methods = Vec::new();
+        loop {
+            if let Some(frame) = crate::ws::try_parse_ws_frame(&mut buffered).unwrap() {
+                if frame.opcode == fl_wire::ws::WsOpcode::Close {
+                    break;
+                }
+                let request: Value = serde_json::from_slice(&frame.payload).unwrap();
+                let method = request["method"].as_str().unwrap();
+                methods.push(method.to_string());
+                if method == "initialized" {
+                    continue;
+                }
+                let Some(result) = response(&request) else {
+                    break;
+                };
+                let bytes =
+                    serde_json::to_vec(&json!({"id":request["id"],"result":result})).unwrap();
+                let mut encoded = vec![0x81];
+                if bytes.len() < 126 {
+                    encoded.push(bytes.len() as u8);
+                } else {
+                    encoded.push(126);
+                    encoded.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                }
+                encoded.extend_from_slice(&bytes);
+                stream.write_all(&encoded).unwrap();
+            } else {
+                let mut chunk = [0; 4096];
+                let read = stream.read(&mut chunk).unwrap();
+                if read == 0 {
+                    break;
+                }
+                buffered.extend_from_slice(&chunk[..read]);
+            }
+        }
+        methods
+    }
+
     #[test]
-    fn send_now_preserves_non_codex_personas_with_a_codex_prefix() {
+    fn codex_send_now_preserves_non_codex_personas_with_a_codex_prefix() {
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
+        let thread = "73000000-0000-4000-8000-000000000001";
+        let alias = format!("codex-{thread}");
         for queued in [false, true] {
             let tmp = TempDir::new().unwrap();
             let state = test_hub_state(&tmp);
             let socket = tmp.path().join("webhook.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             listener.set_nonblocking(true).unwrap();
-            install_route(tmp.path(), "codex-persona", webhook_route(&socket));
+            install_route(
+                tmp.path(),
+                "native-codex",
+                fl_wire::identity::VendorRoute::Codex {
+                    thread_id: thread.into(),
+                    cwd: Some(tmp.path().into()),
+                },
+            );
+            install_route(tmp.path(), &alias, webhook_route(&socket));
             let response = if queued {
                 let (item, _) = state.enqueue_session_prompt(
-                    "codex-persona",
-                    Some("codex-persona".into()),
+                    &alias,
+                    Some(alias.clone()),
                     "non-Codex".into(),
                     "non-Codex".into(),
                     "ferris".into(),
@@ -10255,7 +12072,7 @@ mod tests {
                 call(
                     &state,
                     "POST",
-                    &format!("/api/v1/sessions/codex-persona/queue/{}/send-now", item.id),
+                    &format!("/api/v1/sessions/{alias}/queue/{}/send-now", item.id),
                     OWNER,
                     &json!({}),
                 )
@@ -10264,7 +12081,7 @@ mod tests {
             } else {
                 post_prompt(
                     &state,
-                    "codex-persona",
+                    &alias,
                     OWNER,
                     None,
                     &json!({"prompt":"non-Codex", "send_now":true}),

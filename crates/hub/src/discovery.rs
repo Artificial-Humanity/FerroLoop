@@ -1563,7 +1563,7 @@ fn agy_live_model_info(
 
 /// Largest transcript the hub reads whole. A bigger file is read from its tail, so the newest
 /// turns survive and one runaway log cannot exhaust memory.
-const TRANSCRIPT_READ_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const TRANSCRIPT_READ_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// A JSONL line longer than this is skipped, not parsed.
 const TRANSCRIPT_LINE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Newest bytes of a vendor log (such as Grok's `unified.jsonl`) read for a quota poll.
@@ -2901,6 +2901,36 @@ pub(crate) fn lookup_sessions(
     home_override: Option<&Path>,
 ) -> Vec<DiscoveredSessionSummary> {
     discover_sessions_impl(snap, home_override, false)
+}
+
+/// Completion evidence is scoped to the discovered native Codex thread, never its persona.
+pub(crate) fn codex_rollout_path<'a>(
+    session_id: &str,
+    sessions: &'a [DiscoveredSessionSummary],
+) -> Option<&'a str> {
+    sessions
+        .iter()
+        .find(|session| session.id == session_id && session.adapter == codex_route::VENDOR_ID)?
+        .transcript_path
+        .as_deref()
+        .filter(|path| is_codex_rollout(path))
+}
+
+/// Use the exact native UUID already bound by dispatch. The shared route discovery
+/// snapshot can predate the route that expanded this send's claim.
+pub(crate) fn codex_rollout_path_for_bound_thread(
+    home_override: Option<&Path>,
+    thread: &str,
+) -> Option<String> {
+    let home = home_override
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+    find_transcript_file_in_home(&home, thread).filter(|path| is_codex_rollout(path))
+}
+
+fn is_codex_rollout(path: &str) -> bool {
+    codex_route::has_transcript_path_marker(path)
+        && codex_route::has_rollout_filename(Path::new(path))
 }
 
 /// The transcript read of [`read_session_transcript_from_snapshot`] over sessions the caller
