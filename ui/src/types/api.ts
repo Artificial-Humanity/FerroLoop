@@ -708,6 +708,7 @@ export interface SavedPromptAttachment {
 }
 
 export interface QueuedOperatorPrompt {
+  admission_wait_reason?: "awaiting_confirmed_idle";
   delivery_state?: "pending" | "sending" | "unconfirmed" | "refused";
   delivery_error?: string | null;
   hold_reason?: string | null;
@@ -1446,7 +1447,15 @@ export interface WireRecipientPendingSummary {
   oldest_awaiting_daemon_age_ms?: number | null;
 }
 
+export interface WireDeliveryObservation {
+  message_id: string;
+  recipient_id: string;
+  observed_at: string;
+  reason: "awaiting_hosted_route" | "delivery_uncertain";
+}
+
 export interface WireStatusResponse {
+  delivery_observations?: WireDeliveryObservation[];
   daemon: WireDaemonState;
   dispatch_diagnostics: WireDispatchDiagnostics | null;
   registration_diagnostics?: WireRouteRegistrationDiagnostic[];

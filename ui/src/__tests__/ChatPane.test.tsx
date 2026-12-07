@@ -60,8 +60,10 @@ describe("ChatPane", () => {
       };
       const queue: QueuedOperatorPrompt[] = [
         { ...prompt, id: "pending", prompt: "First: keep this text" },
-        { ...prompt, id: "later", prompt: "Second: wait here", created_at: "unknown" },
-        { ...prompt, id: "held", prompt: "Third: retained for retry", hold_reason: "composer_occupied" },
+        { ...prompt, id: "later", prompt: "Second: wait here", created_at: "unknown",
+          admission_wait_reason: "awaiting_confirmed_idle" },
+        { ...prompt, id: "held", prompt: "Third: retained for retry", hold_reason: "composer_occupied",
+          admission_wait_reason: "awaiting_confirmed_idle" },
         { ...prompt, id: "refused", prompt: "Fourth: rejected", delivery_state: "refused", delivery_error: "Route changed" },
         { ...prompt, id: "unconfirmed", prompt: "Fifth: outcome unclear", delivery_state: "unconfirmed", created_at: "2026-12-06T03:00:00Z" },
         { ...prompt, id: "sending", prompt: "Sixth: dispatching", delivery_state: "sending" },
@@ -73,12 +75,15 @@ describe("ChatPane", () => {
         expect(row(item.id).getByText(item.prompt)).toHaveAttribute("title", item.prompt);
       }
       expect(row("pending").getByText("Queued for less than 1m")).toHaveAttribute("datetime", prompt.created_at);
-      expect(row("pending").getByRole("status")).toHaveTextContent("Waiting for the Hub to confirm the session is idle.");
+      expect(row("pending").getByRole("status")).toHaveTextContent("Wait reason unavailable.");
       expect(row("later").getByText("Queue age unavailable")).toBeVisible();
-      expect(row("later").getByRole("status")).toHaveTextContent("Waiting for earlier queued messages.");
+      expect(row("later").getByRole("status")).toHaveTextContent("Last observed admission: waiting for the Hub to confirm the session is idle.");
       expect(row("held").getByRole("status")).toHaveTextContent(/Held: the session composer is occupied/);
       expect(row("refused").getByText(/Delivery refused/)).toBeVisible();
-      expect(row("refused").getByText("Route changed")).toBeVisible();
+      expect(row("refused").queryByText("Route changed")).not.toBeInTheDocument();
+      const diagnostics = screen.getByTestId("queued-diagnostics-refused");
+      expect(diagnostics).toHaveTextContent("Prompt queue ID refused");
+      expect(diagnostics).not.toHaveTextContent("Fourth: rejected");
       expect(row("unconfirmed").getByText("Queued for 2h 15m")).toBeVisible();
       expect(row("unconfirmed").getByRole("status")).toHaveTextContent(/Delivery unconfirmed/);
       expect(row("unconfirmed").getByRole("button", { name: "Send Now" })).toBeDisabled();
@@ -89,6 +94,48 @@ describe("ChatPane", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps a last known queue stage only for the same row, session and queue epoch", () => {
+    const item: QueuedOperatorPrompt = {
+      id: "opaque-queue-id", session_id: "diagnostics", prompt: "Private input", by: "owner",
+      created_at: "2026-12-06T03:00:00Z", delivery_state: "unconfirmed",
+    };
+    const view = (queue: QueuedOperatorPrompt[], queueEpoch: string | undefined, scope: string, current = true) =>
+      <ChatPane agentName="ferris" sessionId="diagnostics" turns={[]} queue={queue} queueEpoch={queueEpoch}
+        queueObservationCurrent={current} queueDiagnosticScope={scope} />;
+    const { rerender } = render(view([item], "epoch-a", "route-a"));
+    const diagnostics = () => screen.getByTestId("queued-diagnostics-opaque-queue-id");
+    expect(diagnostics()).toHaveTextContent("Delivery unconfirmed.");
+    rerender(view([item], undefined, "route-a", false));
+    expect(diagnostics()).toHaveTextContent("Last known: Delivery unconfirmed.");
+    rerender(view([{ ...item, prompt: "Edited private input", delivery_state: "pending" }], "epoch-a", "route-a"));
+    expect(diagnostics()).toHaveTextContent("Last known: Delivery unconfirmed.");
+    expect(diagnostics()).not.toHaveTextContent("private input");
+    rerender(view([{ ...item, delivery_state: "pending" }], "epoch-b", "route-a"));
+    expect(diagnostics()).toHaveTextContent("Wait reason unavailable.");
+    rerender(view([item], "epoch-b", "route-a"));
+    rerender(view([item], "epoch-b", "route-b", false));
+    expect(diagnostics()).not.toHaveTextContent("Delivery unconfirmed.");
+    rerender(view([], "epoch-b", "route-b"));
+    expect(screen.queryByTestId("queued-diagnostics-opaque-queue-id")).toBeNull();
+  });
+
+  it("shows the opaque prompt ID on its accepted receipt only in the same route scope", async () => {
+    const send = vi.fn().mockResolvedValue({
+      session_id: "prompt-id-route", delivered: true, delivery_stage: "transport_accepted", prompt_id: "opaque-submit-id",
+    });
+    const view = (scope: string) => (
+      <ChatPane agentName="ferris" sessionId="prompt-id-route" turns={[]} onSendPrompt={send} queueDiagnosticScope={scope} />
+    );
+    const { rerender } = render(view("route-first"));
+    fireEvent.change(screen.getByPlaceholderText(/Send a message/), { target: { value: "Private input" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send Message" }));
+    const receipt = await screen.findByText("opaque-submit-id");
+    expect(receipt.parentElement).toHaveTextContent("Prompt ID opaque-submit-id");
+    expect(receipt.parentElement).not.toHaveTextContent("Private input");
+    rerender(view("route-replacement"));
+    expect(screen.queryByText("opaque-submit-id")).not.toBeInTheDocument();
   });
 
   it.each([
