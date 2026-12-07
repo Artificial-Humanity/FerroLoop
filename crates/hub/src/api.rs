@@ -6510,6 +6510,8 @@ enum OperatorPromptError {
     Push(PushError),
     #[error("{0}")]
     Steer(CodexSteerError),
+    #[error("{0}")]
+    CodexQueueUnconfirmed(String),
     #[error("Claude terminal delivery refused: {}; re-register and resubmit", .0.trim_end_matches("; re-register and resubmit"))]
     ClaudeRefused(String),
     #[error("Claude delivery is unconfirmed. Check the session before resending.")]
@@ -6866,6 +6868,11 @@ fn dispatch_operator_prompt_with_intent_for_session(
                 })
                 .map_err(|e| match e {
                     WireOperatorPromptError::Push(e) => e,
+                    WireOperatorPromptError::CodexQueueUnconfirmed(message) => {
+                        terminal_error =
+                            Some(OperatorPromptError::CodexQueueUnconfirmed(message.clone()));
+                        PushError::Failed(message)
+                    }
                     WireOperatorPromptError::Steer(e) => {
                         let message = e.to_string();
                         terminal_error = Some(OperatorPromptError::Steer(e));
@@ -7060,9 +7067,10 @@ fn complete_operator_queue_item(
         Err(error @ OperatorPromptError::ClaudeRefused(_)) => {
             state.hold_refused_queued_prompt(key, id, error.to_string(), Some("target_unverified"))
         }
-        Err(error @ OperatorPromptError::ClaudeUnconfirmed) => {
-            state.finish_unconfirmed_queued_prompt(key, id, error.to_string())
-        }
+        Err(
+            error @ (OperatorPromptError::ClaudeUnconfirmed
+            | OperatorPromptError::CodexQueueUnconfirmed(_)),
+        ) => state.finish_unconfirmed_queued_prompt(key, id, error.to_string()),
         Err(OperatorPromptError::Push(
             PushError::NotConnected(message) | PushError::Failed(message),
         )) if message.contains("re-register and resubmit") => {
@@ -7377,21 +7385,31 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                         | OperatorPromptError::Push(PushError::NotConnected(_)))
                 )
             {
-                let after = if matches!(delivery_res, Err(OperatorPromptError::ClaudeUnconfirmed)) {
-                    None
-                } else {
-                    transcript_observation_from_sessions(
-                        &canonical_id,
-                        &sessions,
-                        &snap,
-                        home,
-                        &mut files,
-                    )
-                };
-                state.mark_session_in_flight_from_observation(&canonical_id, after.as_deref());
+                match delivery_res {
+                    Err(OperatorPromptError::CodexQueueUnconfirmed(_)) => {
+                        state.mark_codex_dispatch_unconfirmed(&canonical_id);
+                    }
+                    Err(OperatorPromptError::ClaudeUnconfirmed) => {
+                        state.mark_session_in_flight_from_observation(&canonical_id, None);
+                    }
+                    _ => {
+                        let after = transcript_observation_from_sessions(
+                            &canonical_id,
+                            &sessions,
+                            &snap,
+                            home,
+                            &mut files,
+                        );
+                        state.mark_session_in_flight_from_observation(
+                            &canonical_id,
+                            after.as_deref(),
+                        );
+                    }
+                }
                 if matches!(
                     delivery_res,
                     Err(OperatorPromptError::ClaudeUnconfirmed
+                        | OperatorPromptError::CodexQueueUnconfirmed(_)
                         | OperatorPromptError::Push(PushError::Failed(_)))
                 ) {
                     state.associate_unconfirmed_queue(&canonical_id, &session_id, &item.id);
@@ -7619,8 +7637,11 @@ fn handle_post_queued_prompt_send_now(
         )
     {
         match delivery_res {
-            Err(OperatorPromptError::Steer(CodexSteerError::Unconfirmed { .. })) => {
-                state.mark_codex_steer_unconfirmed(&canonical_id);
+            Err(
+                OperatorPromptError::Steer(CodexSteerError::Unconfirmed { .. })
+                | OperatorPromptError::CodexQueueUnconfirmed(_),
+            ) => {
+                state.mark_codex_dispatch_unconfirmed(&canonical_id);
             }
             Err(OperatorPromptError::ClaudeUnconfirmed) => {
                 state.mark_session_in_flight_from_observation(&canonical_id, None);
@@ -8358,8 +8379,11 @@ fn handle_post_session_prompt(
         }
         Err(OperatorPromptError::Push(PushError::NotConnected(_))) if retained_target.is_some() => {
         }
-        Err(OperatorPromptError::Steer(CodexSteerError::Unconfirmed { .. })) => {
-            state.mark_codex_steer_unconfirmed(&canonical_session_id);
+        Err(
+            OperatorPromptError::Steer(CodexSteerError::Unconfirmed { .. })
+            | OperatorPromptError::CodexQueueUnconfirmed(_),
+        ) => {
+            state.mark_codex_dispatch_unconfirmed(&canonical_session_id);
         }
         Err(OperatorPromptError::ClaudeUnconfirmed) => {
             // A post-dispatch transcript cannot establish completion of an uncertain write.
@@ -8415,7 +8439,9 @@ fn handle_post_session_prompt(
     if (rejected && !legacy_not_connected)
         || matches!(
             delivery_res,
-            Err(OperatorPromptError::Steer(_) | OperatorPromptError::ClaudeUnconfirmed)
+            Err(OperatorPromptError::Steer(_)
+                | OperatorPromptError::ClaudeUnconfirmed
+                | OperatorPromptError::CodexQueueUnconfirmed(_))
         )
     {
         data["status"] = json!("delivery_failed");
