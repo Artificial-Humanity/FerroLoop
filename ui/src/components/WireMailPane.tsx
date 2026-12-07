@@ -1525,6 +1525,12 @@ export const WireMailPane: React.FC<WireMailPaneProps> = ({
                   </span>
                 ) : null}
 
+                {effectiveWireStatus.daemon === "active" && effectiveWireStatus.delivery_observations_complete === false && (
+                  <span className="fd-mono" style={{ color: "var(--text-muted)" }}>
+                    Delivery observations are partial.
+                  </span>
+                )}
+
                 {recoveryAttention.map(({ recipient, outcome, reason_label, exhausted, busy_since }) => (
                   <span
                     key={recipient}

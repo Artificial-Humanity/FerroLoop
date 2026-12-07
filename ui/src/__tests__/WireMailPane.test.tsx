@@ -199,17 +199,32 @@ describe("WireMailPane", () => {
       observed_at: "2026-10-27T04:15:02Z", reason: "awaiting_hosted_route" as const };
     const view = (wireStatus: WireStatusResponse | null, item: WireInboxItem = pending) =>
       <WireMailPane messages={[item]} selectedAgentName="ferris" wireStatus={wireStatus} />;
-    const { rerender } = render(view({ ...legacy, delivery_observations: [
-      { ...exact, message_id: "wrong-message", reason: "delivery_uncertain" },
-      { ...exact, recipient_id: "wrong-agent", reason: "delivery_uncertain" },
-      exact,
-    ] }));
+    const { rerender } = render(view({
+      ...legacy,
+      delivery_observations_complete: false,
+      delivery_observations: [
+        { ...exact, message_id: "wrong-message", reason: "delivery_uncertain" },
+        { ...exact, recipient_id: "wrong-agent", reason: "delivery_uncertain" },
+        exact,
+      ],
+    }));
     const row = () => screen.getByTestId("wire-delivery-diagnostics-msg-001");
+    const partial = "Delivery observations are partial.";
+    expect(screen.getByText(partial)).toBeVisible();
     expect(row()).toHaveTextContent("Waiting for a confirmed hosted route.");
+    expect(row()).not.toHaveTextContent("Last known:");
     expect(row()).not.toHaveTextContent("Delivery unconfirmed.");
+
+    rerender(view({ ...legacy, delivery_observations_complete: true, delivery_observations: [] }));
+    expect(screen.queryByText(partial)).not.toBeInTheDocument();
+    expect(row()).toHaveTextContent("Last known: Waiting for a confirmed hosted route.");
     rerender(view(null));
     expect(row()).toHaveTextContent("Last known: Waiting for a confirmed hosted route.");
+    rerender(view({ ...legacy, daemon: "unreachable", delivery_observations_complete: false }));
+    expect(screen.queryByText(partial)).not.toBeInTheDocument();
+    expect(row()).toHaveTextContent("Last known: Waiting for a confirmed hosted route.");
     rerender(view(legacy));
+    expect(screen.queryByText(partial)).not.toBeInTheDocument();
     expect(row()).toHaveTextContent("Last known: Waiting for a confirmed hosted route.");
     const uncertain: WireStatusResponse = { ...legacy, delivery_observations: [
       { ...exact, observed_at: "2026-10-27T04:15:03Z", reason: "delivery_uncertain" },

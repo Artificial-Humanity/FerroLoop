@@ -1456,6 +1456,7 @@ export interface WireDeliveryObservation {
 
 export interface WireStatusResponse {
   delivery_observations?: WireDeliveryObservation[];
+  delivery_observations_complete?: boolean;
   daemon: WireDaemonState;
   dispatch_diagnostics: WireDispatchDiagnostics | null;
   registration_diagnostics?: WireRouteRegistrationDiagnostic[];
