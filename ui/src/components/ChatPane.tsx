@@ -1566,7 +1566,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const metadataMatches = sameTranscriptOwner(metadataOwner, owner);
   const effectiveIsBusy = isBusy ?? (metadataMatches ? internalIsBusy : false);
   const effectiveInFlightUnconfirmed = inFlightUnconfirmed ?? (metadataMatches && internalInFlightUnconfirmed);
-  const isActivelyWorking = (isWorking ?? effectiveIsBusy) && !effectiveInFlightUnconfirmed;
+  const isActivelyWorking = isWorking ?? (effectiveIsBusy && !effectiveInFlightUnconfirmed);
   const activityLabel = isActivelyWorking ? "Busy · Working"
     : effectiveIsBusy ? "Busy · Waiting for confirmation" : "Idle";
   const observedQueue = queue ?? (metadataMatches ? internalQueue : []);

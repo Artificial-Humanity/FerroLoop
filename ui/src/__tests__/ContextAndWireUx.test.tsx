@@ -2083,6 +2083,13 @@ describe("App transcript observation ownership", () => {
     await screen.findByText("Waiting for the Hub to confirm the session is idle.");
     expect(within(screen.getByTestId("prompt-queue-bar")).getByText(queuedPrompt)).toBeInTheDocument();
 
+    observation = { ...observation, in_flight_unconfirmed: false };
+    h.refresh();
+    await waitFor(() => expect(screen.queryByText(/Previous send could not be confirmed/)).toBeNull());
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy · Waiting for confirmation");
+    expect(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+    expect(screen.getByTestId("prompt-queue-bar")).toBeInTheDocument();
+
     observation = { ...observation, is_busy: false, in_flight_unconfirmed: false };
     h.refresh();
     await waitFor(() => expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle"));
@@ -2091,12 +2098,39 @@ describe("App transcript observation ownership", () => {
     expect(screen.getByTestId("prompt-queue-bar")).toBeInTheDocument();
 
     const running = [...completed, turn({ index: 3, role: "user", content: queuedPrompt, created_at: startedAt })];
-    observation = { ...observation, turns: running, is_busy: true, queue: [] };
+    observation = { ...observation, turns: running, is_busy: true, in_flight_unconfirmed: true, queue: [] };
     h.refresh();
     await screen.findByTestId("live-thinking-indicator");
+    expect(screen.getByText(/Previous send could not be confirmed/)).toBeInTheDocument();
     expect(screen.queryByTestId("prompt-queue-bar")).toBeNull();
 
-    observation = { ...observation, is_busy: false, turns: [...running, turn({ index: 4, content: "The follow-up reply is complete" })] };
+    observation = { ...observation, is_working: false };
+    h.refresh();
+    await waitFor(() => expect(screen.queryByTestId("live-thinking-indicator")).toBeNull());
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy · Waiting for confirmation");
+    expect(screen.getByText(/Previous send could not be confirmed/)).toBeInTheDocument();
+    expect(screen.getByTestId("activity-tag-ferris")).not.toHaveAttribute("data-activity", "working");
+
+    observation = { ...observation, is_working: true, is_busy: false };
+    h.refresh();
+    await screen.findByTestId("live-thinking-indicator");
+    expect(screen.getByTestId("activity-tag-ferris")).toHaveAttribute("data-activity", "working");
+    expect(screen.getByText(/Previous send could not be confirmed/)).toBeInTheDocument();
+
+    h.setRead(async () => response({ ...observation, code: "transcript_unavailable" }, 503));
+    h.refresh();
+    await screen.findByText("History refresh unavailable; showing last loaded history");
+    expect(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+    expect(screen.getByTestId("activity-tag-ferris")).not.toHaveAttribute("data-activity", "working");
+
+    observation = { ...observation, is_working: undefined, in_flight_unconfirmed: false };
+    h.setRead(async () => response(observation));
+    h.refresh();
+    await waitFor(() => expect(screen.queryByText(/History refresh unavailable/)).toBeNull());
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+    expect(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+
+    observation = { ...observation, turns: [...running, turn({ index: 4, content: "The follow-up reply is complete" })] };
     h.refresh();
     await screen.findByText("The follow-up reply is complete");
     expect(screen.queryByTestId("live-thinking-indicator")).toBeNull();
@@ -3051,7 +3085,7 @@ describe("App transcript observation ownership", () => {
       backgroundRead++;
       return response({ session_id: "jarvis-session", turns: invalid
         ? [turn({ index: 1, content: "Good background" }), { index: 8, role: "assistant", content: "Malformed background", ...malformed }]
-        : [turn({ index: 1, content: "Good background" })], is_busy: invalid,
+        : [turn({ index: 1, content: "Good background" })], is_busy: invalid, is_working: true, in_flight_unconfirmed: true,
         context_usage: { used_tokens: invalid ? 199999 : 1000, max_tokens: 200000 } });
     });
     const main = { id: "session-a", source: "route", adapter: "claude", persona: "ferris", status: "active", updated_at: "t1" };
@@ -3059,15 +3093,18 @@ describe("App transcript observation ownership", () => {
     await screen.findByText("Last good history");
     await waitFor(() => expect(screen.getByTestId("unread-badge-jarvis")).toHaveTextContent("1"));
     expect(screen.getByTestId("context-ring-jarvis")).toHaveAttribute("data-percent", "1");
+    expect(screen.getByTestId("activity-tag-jarvis")).toHaveAttribute("data-activity", "working");
     invalid = true;
     h.setSessions([main, { ...main, id: "jarvis-session", persona: "jarvis", updated_at: "t2" }]); h.refresh();
     await waitFor(() => expect(backgroundRead).toBeGreaterThan(1));
     await act(async () => {});
     expect(screen.getByTestId("unread-badge-jarvis")).toHaveTextContent("1");
     expect(screen.getByTestId("context-ring-jarvis")).toHaveAttribute("data-percent", "1");
+    expect(screen.getByTestId("activity-tag-jarvis")).not.toHaveAttribute("data-activity", "working");
     // Invalid observations must not stamp the cache as successfully read: retry the same stamp.
     invalid = false; h.refresh();
     await waitFor(() => expect(backgroundRead).toBeGreaterThan(2));
+    expect(screen.getByTestId("activity-tag-jarvis")).toHaveAttribute("data-activity", "working");
     h.unmount();
   });
 

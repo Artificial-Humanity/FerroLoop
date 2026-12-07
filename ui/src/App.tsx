@@ -314,6 +314,11 @@ export const OPTIMISTIC_PROMPT_TTL_MS = 300_000;
 /** Hard ceiling for an optimistic prompt kept alive only because its session is still busy. */
 export const OPTIMISTIC_PROMPT_BUSY_MAX_MS = 1_800_000;
 
+function transcriptShowsWork({ is_working, is_busy, turns }: SessionTranscriptResponse): boolean {
+  if (typeof is_working === "boolean") return is_working;
+  return is_busy !== false && hasTrailingIncompleteWork(turns);
+}
+
 /** `claude-felix-2027881`: the placeholder id used before a session's canonical id resolves. */
 function isSyntheticSessionId(id: string): boolean {
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
@@ -1536,8 +1541,7 @@ export const App: React.FC<AppProps> = ({
         if (result.resolved_session_id && owner.sessionId && result.resolved_session_id !== owner.sessionId) {
           throw new Error("Transcript session changed");
         }
-        const isWorking = !result.in_flight_unconfirmed &&
-          (result.is_busy ?? hasTrailingIncompleteWork(result.turns));
+        const isWorking = transcriptShowsWork(result);
         recordTranscript(owner, result.turns);
         applyTranscriptTurns(owner, result.turns, isWorking);
         if (!sessionMetadataOwnerRef.current || !sameTranscriptOwner(sessionMetadataOwnerRef.current, owner)) {
@@ -1560,6 +1564,7 @@ export const App: React.FC<AppProps> = ({
         setSessionQuotaUsage(result.quota_usage ?? null);
       } catch (error) {
         if (!accepts()) return;
+        recordAgentBusy(owner.agentKey, false);
         const transient = isTransientTranscriptReadError(error);
         const denied = error instanceof HubApiError && (error.status === 401 || error.status === 403);
         if (denied) {
@@ -1780,11 +1785,9 @@ export const App: React.FC<AppProps> = ({
           if (bgRes.quota_usage !== undefined) {
             recordAgentQuotaUsage(persona, bgRes.quota_usage);
           }
-          const busy =
-            typeof bgRes.is_busy === "boolean"
-              ? bgRes.is_busy
-              : hasTrailingIncompleteWork(bgRes.turns ?? []);
-          recordAgentBusy(persona, busy && !bgRes.in_flight_unconfirmed);
+          recordAgentBusy(persona, transcriptShowsWork(bgRes));
+        } else {
+          recordAgentBusy(persona, false);
         }
       }
     },
@@ -2506,8 +2509,7 @@ export const App: React.FC<AppProps> = ({
   const isSessionBusy = metadataMatches ? rawIsSessionBusy : false;
   const inFlightUnconfirmed = unconfirmedBySession[activeSession?.id ?? selectedAgent?.name_key ?? ""] ?? false;
   // Send receipts can set the queue gate. Only an accepted transcript read supplies working evidence.
-  const isSessionWorking = isSessionBusy && !inFlightUnconfirmed &&
-    transcriptRefreshState === "ready" && transcriptSnapshot?.isWorking === true;
+  const isSessionWorking = transcriptRefreshState === "ready" && transcriptSnapshot?.isWorking === true;
   const activeSessionBusy = isSessionBusy ||
     (!!ownerRef.current.sessionId && !!unconfirmedBySession[ownerRef.current.sessionId]);
   useEffect(() => {
@@ -3588,14 +3590,14 @@ export const App: React.FC<AppProps> = ({
     const selectedKey = (selectedAgent?.name_key ?? selectedAgentName)
       .trim()
       .toLowerCase();
-    if (!selectedKey || (!isSessionBusy && !inFlightUnconfirmed)) {
+    if (!selectedKey) {
       return busyByAgent;
     }
     if (busyByAgent[selectedKey] === isSessionWorking) {
       return busyByAgent;
     }
     return { ...busyByAgent, [selectedKey]: isSessionWorking };
-  }, [busyByAgent, inFlightUnconfirmed, isSessionBusy, isSessionWorking, selectedAgent?.name_key, selectedAgentName]);
+  }, [busyByAgent, isSessionWorking, selectedAgent?.name_key, selectedAgentName]);
 
   const effectiveContextUsageByAgent = useMemo<
     Record<string, SessionContextUsage | null>
