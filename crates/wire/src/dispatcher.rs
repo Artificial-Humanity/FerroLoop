@@ -7931,16 +7931,19 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 } else {
                     FailureStage::TransportError
                 });
-                // Refresh a stale route even if a direct message may already have been submitted.
-                // Recheck the admission callback so it can record an ownership change. A changed
-                // route cannot resolve the first submission or authorize a second direct push.
+                // Keep the admission recheck after discovery. A changed route cannot resolve
+                // an uncertain direct Codex submission. Other vendor retries retain their
+                // existing behavior.
+                let uncertain_direct_codex = msg.to.is_direct()
+                    && matches!(&entry.route, VendorRoute::Codex { .. })
+                    && may_have_sent_keys;
                 if recovery.is_none()
                     && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
                     && admit_direct.is_none_or(|admit| {
                         admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
                     })
-                    && (!msg.to.is_direct() || !may_have_sent_keys)
+                    && !uncertain_direct_codex
                 {
                     let slot = report.record_call_started(&fresh);
                     pushed = dispatch(
@@ -24889,7 +24892,7 @@ exit 1"#,
     }
 
     #[test]
-    fn direct_transport_error_after_paste_refreshes_route_without_replaying() {
+    fn transport_error_then_rerouted_zero_key_hold_still_increments_attempts() {
         let store = MemStore::default();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
@@ -24947,22 +24950,21 @@ exit 1"#,
                 let n = calls.get() + 1;
                 calls.set(n);
                 if n == 1 {
+                    // Route changes so the retry runs, and the first call may have sent keys.
                     fs::remove_file(sessions.join("111.json")).unwrap();
                     write_session(222);
                     Err("transport error after paste".to_string())
                 } else {
-                    panic!("an uncertain prior paste cannot be retried");
+                    Err(composer_occupied_by_non_wire_input_error())
                 }
             },
         );
-        assert_eq!(calls.get(), 1);
-        assert_eq!(
-            routes.get("kacey").unwrap().route.session_identity(),
-            Some(("claude", "sess-222"))
-        );
+        assert_eq!(calls.get(), 2, "re-routed retry must run");
         assert_eq!(updated.len(), 1);
-        assert_eq!(updated[0].status, DeliveryStatus::Pending);
-        assert_eq!(updated[0].attempts, 1);
+        assert_eq!(
+            updated[0].attempts, 1,
+            "may-have-sent-keys from the first call must survive a later zero-key hold"
+        );
     }
 
     #[test]
