@@ -283,7 +283,11 @@ function receiptLabel(receipt: WireReceipt): string | null {
   return null;
 }
 
-const NO_DELIVERY_OBSERVATIONS: WireDeliveryObservation[] = [];
+interface WireObservationEvidence {
+  reason: WireDeliveryObservation["reason"];
+  observedAt: number;
+  current: boolean;
+}
 
 function WireDeliveryDiagnostics({
   item, selectedRecipient, deliveryObservations,
@@ -316,10 +320,29 @@ function WireDeliveryDiagnostics({
     setReceiptCache({ observed, receipts: [...byRecipient.values()] });
   }
 
-  const [lastObservations, setLastObservations] = useState(NO_DELIVERY_OBSERVATIONS);
-  React.useEffect(() => {
-    if (deliveryObservations) setLastObservations(deliveryObservations);
-  }, [deliveryObservations]);
+  const [observationCache, setObservationCache] = useState(() => ({
+    snapshot: null as WireDeliveryObservation[] | null,
+    receipts: receiptCache.receipts,
+    byRecipient: new Map<string, WireObservationEvidence>(),
+  }));
+  if (observationCache.snapshot !== deliveryObservations || observationCache.receipts !== receiptCache.receipts) {
+    const byRecipient = new Map<string, WireObservationEvidence>();
+    for (const [recipientId, evidence] of observationCache.byRecipient) {
+      byRecipient.set(recipientId, { ...evidence, current: false });
+    }
+    for (const entry of deliveryObservations ?? []) {
+      if (entry.message_id !== item.message.id) continue;
+      const observedAt = Date.parse(entry.observed_at);
+      const previous = byRecipient.get(entry.recipient_id);
+      if (!Number.isFinite(observedAt) || (previous && (observedAt < previous.observedAt ||
+        (observedAt === previous.observedAt && entry.reason !== previous.reason)))) continue;
+      byRecipient.set(entry.recipient_id, { reason: entry.reason, observedAt, current: true });
+    }
+    for (const receipt of receiptCache.receipts) {
+      if (receipt.status !== "pending" || receipt.acked_at) byRecipient.delete(receipt.recipient_id);
+    }
+    setObservationCache({ snapshot: deliveryObservations, receipts: receiptCache.receipts, byRecipient });
+  }
 
   return (
     <div
@@ -331,8 +354,7 @@ function WireDeliveryDiagnostics({
       {receiptCache.receipts.map((receipt) => {
         const lastKnown = !observed.includes(receipt);
         const pending = receipt.status === "pending" && !receipt.acked_at;
-        const observation = pending ? (deliveryObservations ?? lastObservations).find((entry) =>
-          entry.message_id === item.message.id && entry.recipient_id === receipt.recipient_id) : undefined;
+        const observation = pending ? observationCache.byRecipient.get(receipt.recipient_id) : undefined;
         const reason = observation?.reason === "awaiting_hosted_route" ? "Waiting for a confirmed hosted route."
           : observation?.reason === "delivery_uncertain" ? "Delivery unconfirmed." : null;
         return (
@@ -340,7 +362,7 @@ function WireDeliveryDiagnostics({
             <span>{receipt.recipient_name}: {lastKnown ? "Last known: " : ""}{receiptLabel(receipt)}</span>
             {pending && <QueueAge createdAt={item.message.created_at} />}
             {pending && <span>{reason
-              ? `${deliveryObservations ? "" : "Last known: "}${reason}`
+              ? `${observation?.current ? "" : "Last known: "}${reason}`
               : "Wait reason unavailable."}</span>}
           </span>
         );
@@ -373,7 +395,6 @@ export const WireMailPane: React.FC<WireMailPaneProps> = ({
     scope: string;
     routeScope?: string;
     status: WireStatusResponse;
-    available: boolean;
   } | null>(null);
   const [internalLoading, setInternalLoading] = useState(false);
   const [internalError, setInternalError] = useState<string | null>(null);
@@ -458,13 +479,11 @@ export const WireMailPane: React.FC<WireMailPaneProps> = ({
   }, []);
 
   const effectiveMessages = messages ?? internalMessages;
-  const effectiveWireStatus = wireStatus !== undefined ? wireStatus
-    : internalWireStatus?.scope === authScope ? internalWireStatus.status : null;
-  const observationsAvailable = wireStatus !== undefined ? Boolean(wireStatus)
-    : internalWireStatus?.scope === authScope && internalWireStatus.routeScope === diagnosticRouteScope
-      && internalWireStatus.available;
-  const deliveryObservations = observationsAvailable
-    ? effectiveWireStatus?.delivery_observations ?? NO_DELIVERY_OBSERVATIONS : null;
+  const scopedStatus = internalWireStatus?.scope === authScope &&
+    internalWireStatus.routeScope === diagnosticRouteScope ? internalWireStatus.status : null;
+  const effectiveWireStatus = wireStatus !== undefined ? wireStatus : scopedStatus;
+  const deliveryObservations = effectiveWireStatus?.daemon === "active"
+    ? effectiveWireStatus.delivery_observations ?? null : null;
   const effectiveLoading = loading || internalLoading;
   const effectiveError = error ?? internalError;
 
@@ -476,16 +495,18 @@ export const WireMailPane: React.FC<WireMailPaneProps> = ({
     ) {
       return;
     }
-    const routeScope = currentWireAuth.current.diagnosticRouteScope;
     const request = ++wireStatusRequest.current;
     const principal = apiClient.getPrincipalKey?.();
-    const accepts = () => request === wireStatusRequest.current && currentWireAuth.current.authScope === authScope &&
-      currentWireAuth.current.apiClient === apiClient && apiClient.getPrincipalKey?.() === principal;
+    const accepts = () => request === wireStatusRequest.current &&
+      currentWireAuth.current.authScope === authScope &&
+      currentWireAuth.current.apiClient === apiClient &&
+      currentWireAuth.current.diagnosticRouteScope === diagnosticRouteScope &&
+      apiClient.getPrincipalKey?.() === principal;
     try {
       const res = await apiClient.getWireStatus();
       if (!accepts()) return;
       if (res && typeof res === "object" && isValidWireDaemonState(res.daemon)) {
-        setInternalWireStatus({ scope: authScope, routeScope, available: true, status: {
+        setInternalWireStatus({ scope: authScope, routeScope: diagnosticRouteScope, status: {
           ...res,
           dispatch_diagnostics: res.dispatch_diagnostics ?? null,
           pending_recipients_available:
@@ -500,14 +521,14 @@ export const WireMailPane: React.FC<WireMailPaneProps> = ({
         } });
       }
     } catch {
-      if (accepts()) setInternalWireStatus({ scope: authScope, routeScope, available: false, status: {
+      if (accepts()) setInternalWireStatus({ scope: authScope, routeScope: diagnosticRouteScope, status: {
         daemon: "unreachable",
         dispatch_diagnostics: null,
         pending_recipients_available: false,
         pending_recipients: [],
       } });
     }
-  }, [apiClient, authScope, wireStatus]);
+  }, [apiClient, authScope, diagnosticRouteScope, wireStatus]);
 
   const fetchMessages = React.useCallback(async () => {
     if (!apiClient || messages !== undefined) {
