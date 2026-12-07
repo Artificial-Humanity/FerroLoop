@@ -283,6 +283,14 @@ function receiptLabel(receipt: WireReceipt): string | null {
   return null;
 }
 
+function receiptRank(receipt: WireReceipt): number {
+  // Match FerroWire's monotonic DeliveryStatus rank.
+  if (receipt.acked_at || receipt.status === "acked") return 3;
+  if (receipt.status === "expired") return 2;
+  if (receipt.status === "delivered") return 1;
+  return 0;
+}
+
 interface WireObservationEvidence {
   reason: WireDeliveryObservation["reason"];
   observedAt: number;
@@ -311,9 +319,11 @@ function WireDeliveryDiagnostics({
         }
       }
       const previous = byRecipient.get(receipt.recipient_id);
+      const rank = receiptRank(receipt);
+      const lastRank = previous ? receiptRank(previous) : -1;
       const at = Date.parse(receipt.updated_at);
       const lastAt = previous ? Date.parse(previous.updated_at) : NaN;
-      if (!previous || !Number.isFinite(lastAt) || at >= lastAt) {
+      if (rank > lastRank || (rank === lastRank && (!Number.isFinite(lastAt) || at >= lastAt))) {
         byRecipient.set(receipt.recipient_id, receipt);
       }
     }
@@ -1271,7 +1281,7 @@ export const WireMailPane: React.FC<WireMailPaneProps> = ({
               </div>
 
               <WireDeliveryDiagnostics
-                key={JSON.stringify([authScope, diagnosticRouteScope, scope, selectedAgentName, msg.id])}
+                key={JSON.stringify([authScope, scope, scope === "selected" ? selectedAgentName : null, msg.id])}
                 item={item}
                 selectedRecipient={scope === "selected" &&
                   selectedAgentName?.trim().toLowerCase() !== msg.sender_name.toLowerCase()
