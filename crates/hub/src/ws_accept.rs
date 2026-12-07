@@ -553,7 +553,7 @@ mod tests {
 
         let (entered, mut sweeps) = tokio::sync::mpsc::unbounded_channel();
         let (closed, listener_closed) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(srv.serve_with_queue_drain(
+        let serve = srv.serve_with_queue_drain(
             move |inner| ObservedListener(inner, Some(closed)),
             AcceptGuard::default(),
             move |_| {
@@ -562,39 +562,53 @@ mod tests {
                     let _ = wait.recv();
                 }
             },
-        ));
+        );
+        tokio::pin!(serve);
 
-        let first = tokio::time::timeout(Duration::from_secs(5), sweeps.recv())
-            .await
-            .expect("initial queue sweep did not start")
-            .unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(3), async {
-            let mut tcp = TcpStream::connect(addr).await?;
-            tcp.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        let while_draining = async {
+            let first = tokio::time::timeout(Duration::from_secs(5), sweeps.recv())
+                .await
+                .expect("initial queue sweep did not start")
+                .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut tcp = TcpStream::connect(addr).await?;
+                tcp.write_all(
+                    b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                )
                 .await?;
-            let mut out = String::new();
-            tcp.read_to_string(&mut out).await?;
-            Ok::<_, io::Error>(out)
-        })
-        .await;
-        // The queue remains populated and a full periodic tick elapses while the
-        // first worker is held. A second worker must not enter until it finishes.
-        let overlap = tokio::time::timeout(ms(1250), sweeps.recv()).await;
-        drop(first);
-        let second = tokio::time::timeout(Duration::from_secs(5), sweeps.recv())
-            .await
-            .expect("the next sweep did not start after release")
-            .unwrap();
-        shutdown.send(true).unwrap();
-        let closed_while_draining =
-            tokio::time::timeout(Duration::from_secs(3), listener_closed).await;
-        let waited_for_drain = !task.is_finished();
+                let mut out = String::new();
+                tcp.read_to_string(&mut out).await?;
+                Ok::<_, io::Error>(out)
+            })
+            .await;
+            // The queue remains populated and a full periodic tick elapses while the
+            // first worker is held. A second worker must not enter until it finishes.
+            let overlap = tokio::time::timeout(ms(1250), sweeps.recv()).await;
+            drop(first);
+            let second = tokio::time::timeout(Duration::from_secs(5), sweeps.recv())
+                .await
+                .expect("the next sweep did not start after release")
+                .unwrap();
+            shutdown.send(true).unwrap();
+            let closed_while_draining =
+                tokio::time::timeout(Duration::from_secs(3), listener_closed).await;
+            (reply, overlap, second, closed_while_draining)
+        };
+
+        // Poll serve directly so listener closure and an immediate return are
+        // observed in the same poll, before the fixture can release the sweep.
+        let (reply, overlap, second, closed_while_draining) = tokio::select! {
+            biased;
+            result = &mut serve => {
+                panic!("serve returned before the active sweep finished: {result:?}");
+            }
+            observed = while_draining => observed,
+        };
         drop(second);
         drop(sweeps);
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(5), serve)
             .await
             .expect("serve did not stop")
-            .unwrap()
             .unwrap();
 
         let reply = reply
@@ -605,10 +619,6 @@ mod tests {
         closed_while_draining
             .expect("shutdown did not close the accept loop while a sweep was active")
             .unwrap();
-        assert!(
-            waited_for_drain,
-            "serve returned before the active sweep finished"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
