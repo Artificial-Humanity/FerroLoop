@@ -14446,22 +14446,41 @@ mod tests {
 
     #[test]
     fn guarded_queue_status_requires_live_submission_evidence_and_exact_ack() {
+        queue_status_requires_live_submission_evidence_and_exact_ack(
+            "daemon::tests::guarded_queue_status_requires_live_submission_evidence_and_exact_ack",
+            true,
+        );
+    }
+
+    #[test]
+    fn ordinary_queue_status_requires_live_submission_evidence_and_exact_ack() {
+        queue_status_requires_live_submission_evidence_and_exact_ack(
+            "daemon::tests::ordinary_queue_status_requires_live_submission_evidence_and_exact_ack",
+            false,
+        );
+    }
+
+    fn queue_status_requires_live_submission_evidence_and_exact_ack(
+        test_name: &str,
+        guard_enabled: bool,
+    ) {
         use crate::test_isolation::PRE_UPGRADE_QUEUE_GUARD_FIXTURE;
+        use fl_store::{BackendKind, FerroStore, open_store_file};
         use std::os::unix::fs::PermissionsExt;
 
         if std::env::var_os(PRE_UPGRADE_QUEUE_GUARD_FIXTURE).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "daemon::tests::guarded_queue_status_requires_live_submission_evidence_and_exact_ack",
-                    "--test-threads=1",
-                ])
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", test_name, "--test-threads=1"])
                 .env(PRE_UPGRADE_QUEUE_GUARD_FIXTURE, "1")
-                .env("FL_WIRE_QUEUE_GUARD_ENABLE", "1")
                 .env_remove("FL_WIRE_CODEX_BIN")
-                .env_remove("FL_WIRE_CODEX_CONTROL_SOCK")
-                .output()
-                .unwrap();
+                .env_remove("FL_WIRE_CODEX_CONTROL_SOCK");
+            if guard_enabled {
+                child.env("FL_WIRE_QUEUE_GUARD_ENABLE", "1");
+            } else {
+                child.env_remove("FL_WIRE_QUEUE_GUARD_ENABLE");
+            }
+            let output = child.output().unwrap();
             assert!(
                 output.status.success()
                     && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
@@ -14478,13 +14497,29 @@ mod tests {
         let calls = executable.with_file_name("uncertainty-calls");
         for (spawned, exit_code, lost_write, early_ack, lost_final_read) in [
             (true, 1, false, false, false),
+            (true, 1, false, true, false),
+            (true, 1, true, true, true),
             (true, 0, true, false, false),
             (true, 0, true, true, false),
             (true, 0, true, true, true),
             (true, 0, false, false, false),
             (false, 1, false, false, false),
         ] {
-            let (_tmp, inner) = fault_rig();
+            if !guard_enabled && exit_code == 0 && lost_final_read {
+                continue;
+            }
+            let tmp = TempDir::new().unwrap();
+            let (path, backend) = if guard_enabled {
+                let path = tmp.path().join("fault.redb");
+                drop(RedbStore::open(&path).unwrap());
+                (path, BackendKind::Redb)
+            } else {
+                let path = tmp.path().join("fault.fls");
+                drop(FerroStore::open(&path).unwrap());
+                (path, BackendKind::Ferro)
+            };
+            let store = open_store_file(&path, backend).unwrap();
+            let inner = fault_rig_with_store(&tmp, store);
             fs::write(
                 &executable,
                 if spawned {
@@ -14513,6 +14548,29 @@ mod tests {
                     by: "test".into(),
                 })
                 .unwrap();
+            let (historical, _) = inner
+                .store
+                .send_wire(mail("held", "historical pending"))
+                .unwrap();
+            let pending = inner
+                .store
+                .inner
+                .update_wire_receipt(
+                    &historical.id,
+                    "held",
+                    DeliveryStatus::Pending,
+                    true,
+                    now_at(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (pending.status, pending.attempts),
+                (DeliveryStatus::Pending, 1)
+            );
+            let prior_format = inner.store.inner.format_version().unwrap();
+            assert!(prior_format < Some(fl_store::FORMAT_WITH_WIRE_QUEUE_GUARD));
+            assert_eq!(inner.wire_delivery_observations(), (Vec::new(), true));
 
             lock(&inner.routes).upsert_explicit(
                 "held",
@@ -14602,7 +14660,13 @@ mod tests {
 
             let (rows, complete) = inner.wire_delivery_observations();
             assert!(complete);
-            let expect_row = spawned && (exit_code != 0 || lost_write) && !early_ack;
+            let expect_row =
+                spawned && (exit_code != 0 || (guard_enabled && lost_write)) && !early_ack;
+            if !guard_enabled {
+                assert_eq!(inner.store.inner.format_version().unwrap(), prior_format);
+                let receipt = inner.store.list_wire_receipts(&head.id).unwrap().remove(0);
+                assert!(!inner.store.wire_queue_guarded(&receipt).unwrap());
+            }
             if expect_row {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].message_id, head.id);
@@ -14611,32 +14675,35 @@ mod tests {
                     rows[0].reason,
                     WireDeliveryObservationReason::DeliveryUncertain
                 );
-                let (other, receipts) = inner
-                    .store
-                    .send_wire(mail("held", "independent guard"))
-                    .unwrap();
-                assert_eq!(
-                    inner
+                let other = guard_enabled.then(|| {
+                    let (other, receipts) = inner
                         .store
-                        .arm_wire_queue_guard(&receipts[0], true)
-                        .unwrap(),
-                    fl_core::ferrowire::WireQueueGuardArm::Armed
-                );
-                let (unrelated, _) = inner
-                    .store
-                    .send_wire(mail("held", "unrelated ACK"))
-                    .unwrap();
-                ack(&unrelated.id);
+                        .send_wire(mail("held", "independent guard"))
+                        .unwrap();
+                    assert_eq!(
+                        inner
+                            .store
+                            .arm_wire_queue_guard(&receipts[0], true)
+                            .unwrap(),
+                        fl_core::ferrowire::WireQueueGuardArm::Armed
+                    );
+                    other
+                });
+                ack(&historical.id);
                 assert_eq!(inner.wire_delivery_observations(), (rows, true));
                 ack(&head.id);
                 assert_eq!(inner.wire_delivery_observations(), (Vec::new(), true));
-                assert_eq!(
-                    lock(&inner.fence_recoveries)["held"]
-                        .queue_guard_head
-                        .as_ref()
-                        .map(|receipt| &receipt.message_id),
-                    Some(&other.id)
-                );
+                if let Some(other) = other {
+                    assert_eq!(
+                        lock(&inner.fence_recoveries)["held"]
+                            .queue_guard_head
+                            .as_ref()
+                            .map(|receipt| &receipt.message_id),
+                        Some(&other.id)
+                    );
+                } else {
+                    assert!(!lock(&inner.fence_recoveries).contains_key("held"));
+                }
             } else {
                 assert!(rows.is_empty());
             }
