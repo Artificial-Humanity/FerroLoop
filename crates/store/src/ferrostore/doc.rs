@@ -2,12 +2,13 @@
 //! Collection names are the redb table names. A string key is the document
 //! id, a `u64` key is its decimal, and a pair joins with U+001F.
 
-use super::Txn;
+use super::{DocState, Txn};
 use crate::{backend, decode, mint};
 use fl_core::escalation::{Mark, Tombstone, escalate_command};
 use fl_core::ids::Kind;
 use fl_core::iri::Iri;
 use fl_core::store::StoreError;
+use fl_core::wire_queue_retention::WireQueueRetentionState;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -59,6 +60,9 @@ pub(super) const WIRE_AWAITING_DAEMON: &str = "wire_awaiting_daemon";
 pub(super) const WIRE_AWAITING_HOSTED: &str = "wire_awaiting_hosted";
 pub(super) const WIRE_CLAIMED_HOSTED: &str = "wire_claimed_hosted";
 pub(super) const WIRE_PEER_INBOX_ONLY: &str = "wire_peer_inbox_only";
+pub(super) const WIRE_QUEUE_RETENTION: &str = "__wire_queue_retention";
+pub(super) const WIRE_QUEUE_RETENTION_STATE: &str = "state";
+pub(super) const WIRE_QUEUE_GUARD: &str = "wire_queue_guard";
 pub(super) const WORKFLOW_DEFS: &str = "workflow_defs";
 pub(super) const WORKFLOW_SLUGS: &str = "workflow_slugs";
 pub(super) const WORKFLOW_RUNS: &str = "workflow_runs";
@@ -67,29 +71,32 @@ pub(super) const WORKFLOW_RUNS: &str = "workflow_runs";
 /// migration writes it from redb's `meta.format_version`, and the verifier
 /// checks it as its own entry.
 pub(super) const SCHEMA_COLLECTION: &str = "__meta";
-/// A collection whose name starts with this belongs to the store: only its own
-/// transactions write it. Public `put_doc` / `delete_doc` refuse it. Outbound
-/// sync batches carry its ops like any other; an inbound sync batch applies
-/// one only as a schema raise (`admit_inbound` in `mod.rs`) and drops the rest.
+/// A collection whose name starts with this belongs to the Store. Outbound
+/// sync batches carry its ops except local Wire reservations. Inbound sync applies schema raises and drops
+/// the other prefixed ops (`admit_inbound` in `mod.rs`).
 pub(super) const RESERVED_PREFIX: &str = "__";
 
-/// `true` for a collection only the store itself writes ([`RESERVED_PREFIX`]).
+/// Collections protected from public writes and individual sync cache fills.
 pub(super) fn is_reserved(collection: &str) -> bool {
-    collection.starts_with(RESERVED_PREFIX)
+    collection.starts_with(RESERVED_PREFIX) || collection == WIRE_QUEUE_GUARD
 }
 
 /// `Err` naming `collection` when it is reserved; `what` is the refused call.
 pub(super) fn refuse_reserved(collection: &str, what: &str) -> Result<(), StoreError> {
     if is_reserved(collection) {
+        let reason = if collection == WIRE_QUEUE_GUARD {
+            "queue guards are written only by Store transactions".into()
+        } else {
+            format!("a `{RESERVED_PREFIX}` collection is written only by the store itself")
+        };
         return Err(backend(format!(
-            "{what} refused: collection `{collection}` is reserved \
-             (a `{RESERVED_PREFIX}` collection is written only by the store itself)"
+            "{what} refused: collection `{collection}` is reserved ({reason})"
         )));
     }
     Ok(())
 }
 /// `(SCHEMA_COLLECTION, SCHEMA_KEY)` holds the schema version: the same ladder
-/// as `RedbStore` (`FORMAT_VERSION` … `FORMAT_WITH_AREA_PARENT`).
+/// as `RedbStore` (`FORMAT_VERSION` … `FORMAT_WITH_WIRE_QUEUE_GUARD`).
 pub(super) const SCHEMA_KEY: &str = "schema_version";
 /// redb's key for the schema version in `meta`. A FerroStore written before
 /// `__meta` existed may hold it in the `meta` collection.
@@ -552,4 +559,60 @@ pub(super) fn take_json<T: DeserializeOwned>(
     let parsed = serde_json::from_value(doc).map_err(decode)?;
     txn.delete(collection, id);
     Ok(Some(parsed))
+}
+
+pub(super) fn wire_retention_in(
+    state: &DocState,
+) -> Result<Option<WireQueueRetentionState>, StoreError> {
+    Ok(wire_retention_record(state)?.map(|(_, retention)| retention))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "the private scheduler transport is not yet provisioned"
+)]
+pub(super) fn wire_retention_matches_epoch(
+    state: &DocState,
+    term: &fl_core::ids::RevisionId,
+    active: bool,
+) -> Result<bool, StoreError> {
+    Ok(
+        wire_retention_record(state)?.is_some_and(|(raw, retention)| {
+            retention.is_active() == active
+                && raw.get("term").and_then(Value::as_str) == Some(term.as_str())
+        }),
+    )
+}
+
+fn wire_retention_record(
+    state: &DocState,
+) -> Result<Option<(&Value, WireQueueRetentionState)>, StoreError> {
+    let mut rows = state.docs.in_collection(WIRE_QUEUE_RETENTION);
+    let Some((key, raw)) = rows.next() else {
+        return Ok(None);
+    };
+    if key != WIRE_QUEUE_RETENTION_STATE
+        || rows.next().is_some()
+        || schema_version_in(|collection, id| state.docs.get(collection, id).cloned())?
+            < Some(crate::FORMAT_WITH_WIRE_QUEUE_GUARD)
+    {
+        return Err(decode("invalid Wire queue receipt reservation collection"));
+    }
+    let retained: WireQueueRetentionState = serde::Deserialize::deserialize(raw).map_err(decode)?;
+    retained.validate_shape()?;
+    Ok(Some((raw, retained)))
+}
+
+/// Check the forward journal and allocator for this local incarnation. The
+/// caller separately joins the receipt and its reverse sequence.
+pub(super) fn retained_wire_sequence_join<'a>(
+    message: &str,
+    sequence: u64,
+    get: impl Fn(&str, &str) -> Option<&'a Value>,
+) -> bool {
+    get(WIRE_MSG_LOG, &key_u64(sequence)).and_then(Value::as_str) == Some(message)
+        && get(META, NEXT_WIRE_MSG_SEQ)
+            .and_then(Value::as_u64)
+            .is_some_and(|counter| counter >= sequence)
 }

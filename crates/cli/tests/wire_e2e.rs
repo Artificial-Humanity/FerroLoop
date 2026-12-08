@@ -219,6 +219,8 @@ fn registry_authority_is_held_during_wire_route_publication() {
                 dispatch_diagnostics: None,
                 registration_diagnostics: vec![],
                 pending_recipients: vec![],
+                delivery_observations: vec![],
+                delivery_observations_complete: None,
                 codex_queues: vec![],
             });
             writeln!(stream, "{}", serde_json::to_string(&status).unwrap()).unwrap();

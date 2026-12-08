@@ -39,7 +39,7 @@ use fl_core::state::{
     StateSearchHit, UpsertStateArgs, is_hosted_version_state_slug,
 };
 use fl_core::store::{
-    AgentRegistry, Catalog, Handles, Ledger, MessageStore, StateStore, WorkflowStore,
+    AgentRegistry, Catalog, Handles, Ledger, MessageStore, StateStore, StoreError, WorkflowStore,
 };
 use fl_core::telemetry::{
     AttemptHeartbeat, DEFAULT_STALE_AFTER_MS, audit_transition_regret, evaluate_liveness,
@@ -61,12 +61,14 @@ use fl_gate::{
     verify_inbound_bridge_webhook,
 };
 use fl_store::AnyStore;
+use fl_store::registry_authority::RegistryAuthorityIdentity;
+use fl_wire::daemon::WorkspaceReceiptAck;
 use fl_wire::dispatcher::{
     ClaudeBoundError, CodexNativeQueueReceipt, CodexSteerError, MAX_DELIVER,
     OperatorPromptError as WireOperatorPromptError, OperatorPromptIntent, OperatorPromptOutcome,
     PushError, SessionResetMode, clear_or_reforge_session, deliver_to_live_grok_pane,
     preflight_session_reset, push_operator_prompt_to_route, push_operator_prompt_with_receipt,
-    push_to_route_for_recipient,
+    push_to_route_for_receipt,
 };
 use fl_wire::hosted_recovery_notice::NOTICE_STATE_SLUG_PREFIX;
 use fl_wire::identity::{
@@ -503,12 +505,7 @@ fn route_http_request(state: &HubState, req: &HttpRequest) -> HttpResponse {
             handle_get_wire_messages(&store, req)
         }
         ("POST", "/api/v1/wire/send") => handle_post_wire_send(state, &authority, req),
-        ("POST", "/api/v1/wire/ack") => {
-            let Ok(store) = open_store_response(state) else {
-                return store_open_failure();
-            };
-            handle_post_wire_ack(state, &store, &authority, req)
-        }
+        ("POST", "/api/v1/wire/ack") => handle_post_wire_ack(state, &authority, req),
         ("GET", "/api/v1/workflows") => {
             let Ok(store) = open_store_response(state) else {
                 return store_open_failure();
@@ -1727,6 +1724,11 @@ pub struct HubWireStatusResponse {
     pub pending_recipients_available: bool,
     pub pending_recipients: Vec<HubRecipientPendingSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery_observations: Vec<HubWireDeliveryObservation>,
+    /// Whether Wire supplied all supported observations in this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_observations_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub codex_queues: Vec<HubCodexRouteQueueStatus>,
 }
 
@@ -2091,6 +2093,37 @@ fn is_zero_usize(n: &usize) -> bool {
     *n == 0
 }
 
+/// Redacted evidence for one receipt. The inbox receipt and message provide state and age.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubWireDeliveryObservation {
+    pub message_id: MessageId,
+    pub recipient_id: fl_core::iri::Iri,
+    pub observed_at: fl_core::at::At,
+    pub reason: fl_wire::daemon::WireDeliveryObservationReason,
+}
+
+impl HubWireDeliveryObservation {
+    fn from_wire(observation: fl_wire::daemon::WireDeliveryObservation) -> Option<Self> {
+        if !observation.has_opaque_identity()
+            || observation.reason == fl_wire::daemon::WireDeliveryObservationReason::Unsupported
+        {
+            return None;
+        }
+        let fl_wire::daemon::WireDeliveryObservation {
+            message_id,
+            recipient_id,
+            observed_at,
+            reason,
+        } = observation;
+        Some(Self {
+            message_id,
+            recipient_id,
+            observed_at,
+            reason,
+        })
+    }
+}
+
 /// Allowlist projection of [`fl_wire::daemon::RecipientPendingSummary`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubRecipientPendingSummary {
@@ -2286,8 +2319,14 @@ impl HubWireStatusResponse {
             dispatch_diagnostics,
             registration_diagnostics,
             pending_recipients,
+            delivery_observations,
+            delivery_observations_complete,
             codex_queues,
         } = status;
+        let delivery_observations_complete = delivery_observations_complete.map(|complete| {
+            complete
+                && delivery_observations.len() <= fl_wire::daemon::MAX_WIRE_DELIVERY_OBSERVATIONS
+        });
         Self {
             daemon: WireDaemonState::Active,
             dispatch_diagnostics: dispatch_diagnostics.map(HubDispatchDiagnostics::from_wire),
@@ -2300,6 +2339,12 @@ impl HubWireStatusResponse {
                 .into_iter()
                 .map(HubRecipientPendingSummary::from_wire)
                 .collect(),
+            delivery_observations: delivery_observations
+                .into_iter()
+                .take(fl_wire::daemon::MAX_WIRE_DELIVERY_OBSERVATIONS)
+                .filter_map(HubWireDeliveryObservation::from_wire)
+                .collect(),
+            delivery_observations_complete,
             codex_queues: codex_queues
                 .into_iter()
                 .map(|row| HubCodexRouteQueueStatus::from_wire(row, Some(&socket_path)))
@@ -2398,6 +2443,8 @@ fn handle_get_wire_status(state: &HubState) -> HttpResponse {
                 registration_diagnostics,
                 pending_recipients_available,
                 pending_recipients,
+                delivery_observations: Vec::new(),
+                delivery_observations_complete: None,
                 codex_queues: Vec::new(),
             }
         }
@@ -2414,6 +2461,8 @@ fn handle_get_wire_status(state: &HubState) -> HttpResponse {
                 registration_diagnostics,
                 pending_recipients_available,
                 pending_recipients,
+                delivery_observations: Vec::new(),
+                delivery_observations_complete: None,
                 codex_queues: Vec::new(),
             }
         }
@@ -2440,7 +2489,12 @@ fn scan_routes_once(
 type BeforeWireDeliveryClaim = Box<dyn FnOnce(&AnyStore, &fl_core::ferrowire::WireMessage)>;
 
 #[cfg(test)]
+type BeforeWireDeliveryPush = Box<dyn FnOnce(&HubState, &DeliveryReceipt)>;
+
+#[cfg(test)]
 thread_local! {
+    pub(crate) static BEFORE_WIRE_DELIVERY_PUSH: std::cell::RefCell<Option<BeforeWireDeliveryPush>> =
+        const { std::cell::RefCell::new(None) };
     pub(crate) static BEFORE_WIRE_DELIVERY_CLAIM: std::cell::RefCell<Option<BeforeWireDeliveryClaim>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -2642,8 +2696,15 @@ fn handle_post_wire_send(
                 continue;
             }
         }
-        let mut pushed =
-            push_to_route_for_recipient(&entry.route, Some(rcpt.recipient_name.as_str()), &msg);
+        #[cfg(test)]
+        if let Some(before_push) = BEFORE_WIRE_DELIVERY_PUSH.take() {
+            before_push(state, rcpt);
+        }
+        let Some(mut pushed) =
+            push_to_route_for_receipt(|| state.open_store(), &entry.route, rcpt, &msg)
+        else {
+            continue;
+        };
         if scan_started.is_none() && matches!(pushed, Err(PushError::NotConnected(_))) {
             // The saved route's receiver was never reached, so nothing was delivered: scan once
             // and push on the route the scan found, when it is a different one.
@@ -2656,11 +2717,12 @@ fn handle_post_wire_send(
                         .open_store()
                         .is_ok_and(|store| external_at_delivery(&store, rcpt)))
             {
-                pushed = push_to_route_for_recipient(
-                    &fresh.route,
-                    Some(rcpt.recipient_name.as_str()),
-                    &msg,
-                );
+                let Some(retried) =
+                    push_to_route_for_receipt(|| state.open_store(), &fresh.route, rcpt, &msg)
+                else {
+                    continue;
+                };
+                pushed = retried;
             }
         }
         let target_status = match pushed {
@@ -2669,9 +2731,9 @@ fn handle_post_wire_send(
         };
         if let Ok(store) = state.open_store()
             && store
-                .update_wire_receipt(
+                .update_wire_receipt_for_recipient_id(
                     &msg.id,
-                    &rcpt.recipient_name,
+                    &rcpt.recipient_id,
                     target_status,
                     true,
                     now.clone(),
@@ -2696,25 +2758,110 @@ fn handle_post_wire_send(
     respond(msg, receipts)
 }
 
-fn resolve_message_id(store: &AnyStore, raw: &str) -> Result<MessageId, String> {
+fn resolve_message_id(state: &HubState, raw: &str) -> Result<MessageId, HttpResponse> {
+    let bad_id = |error| HttpResponse::json(400, json!({ "error": error }));
     let trimmed = raw.trim();
     if trimmed.starts_with("urn:uuid:") {
-        let iri = Iri::parse(trimmed).map_err(|e| e.to_string())?;
+        let iri = Iri::parse(trimmed).map_err(|e| bad_id(e.to_string()))?;
         return Ok(MessageId(iri));
     }
     if let Ok(handle) = trimmed.parse::<u64>() {
+        let store = open_store_response(state).map_err(|()| store_open_failure())?;
         let iri = store
             .resolve_handle(Kind::Message, handle)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("no wire message with handle {handle}"))?;
+            .map_err(|e| bad_id(e.to_string()))?
+            .ok_or_else(|| bad_id(format!("no wire message with handle {handle}")))?;
         return Ok(MessageId(iri));
     }
-    Err(format!("invalid message identifier `{raw}`"))
+    Err(bad_id(format!("invalid message identifier `{raw}`")))
+}
+
+fn acknowledge_wire_in_daemon(
+    socket_path: PathBuf,
+    registry: RegistryAuthorityIdentity,
+    message_id: MessageId,
+    recipient: String,
+) -> Option<WorkspaceReceiptAck> {
+    use fl_wire::daemon::LocalClient;
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let deadline = Instant::now() + TIMEOUT;
+    thread::spawn(move || {
+        let outcome = match LocalClient::connect(&socket_path, TIMEOUT) {
+            Ok(mut client) if Instant::now() < deadline => client
+                .acknowledge_workspace_receipt(registry, message_id, recipient)
+                .unwrap_or(Some(WorkspaceReceiptAck::Unconfirmed)),
+            Err(err)
+                if matches!(err.kind(), NotFound | ConnectionRefused)
+                    || fs::symlink_metadata(socket_path).is_err_and(|e| e.kind() == NotFound) =>
+            {
+                None
+            }
+            _ => Some(WorkspaceReceiptAck::Unconfirmed),
+        };
+        let _ = tx.send(outcome);
+    });
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(Some(WorkspaceReceiptAck::Unconfirmed))
+}
+
+fn acknowledge_wire_from_hub(
+    state: &HubState,
+    message_id: &MessageId,
+    recipient: &str,
+) -> Result<Option<DeliveryReceipt>, HttpResponse> {
+    let bad_ack = |error| HttpResponse::json(400, json!({ "error": error }));
+    let unconfirmed = || {
+        HttpResponse::json(
+            503,
+            json!({ "error": "could not confirm Wire daemon acknowledgement" }),
+        )
+    };
+    let mut store = open_store_response(state).map_err(|()| store_open_failure())?;
+    // A Redb handle stays on its original inode if its pathname is replaced.
+    if store.kind() == fl_store::BackendKind::Ferro
+        && let Ok(registry) = RegistryAuthorityIdentity::from_store(&store)
+    {
+        // The daemon can persist the ACK and observe it before a concurrent
+        // prune. Drop the Hub's handle before asking the daemon to mutate.
+        drop(store);
+        match acknowledge_wire_in_daemon(
+            state.resolve_wire_socket_path(),
+            registry.clone(),
+            message_id.clone(),
+            recipient.to_owned(),
+        ) {
+            Some(WorkspaceReceiptAck::Applied { receipt }) => return Ok(receipt.map(|r| *r)),
+            Some(WorkspaceReceiptAck::MessageNotFound) => {
+                return Err(bad_ack(
+                    StoreError::MessageNotFound(message_id.clone()).to_string(),
+                ));
+            }
+            Some(WorkspaceReceiptAck::Unconfirmed) => return Err(unconfirmed()),
+            Some(WorkspaceReceiptAck::StoreMismatch) | None => {
+                store = open_store_response(state).map_err(|()| store_open_failure())?;
+                if RegistryAuthorityIdentity::from_store(&store).as_ref().ok() != Some(&registry) {
+                    return Err(unconfirmed());
+                }
+            }
+        }
+    }
+
+    store
+        .update_wire_receipt(
+            message_id,
+            recipient,
+            DeliveryStatus::Acked,
+            false,
+            stamp::now(),
+        )
+        .map_err(|error| bad_ack(error.to_string()))
 }
 
 fn handle_post_wire_ack(
     state: &HubState,
-    store: &AnyStore,
     authority: &HubAuthority,
     req: &HttpRequest,
 ) -> HttpResponse {
@@ -2731,9 +2878,9 @@ fn handle_post_wire_ack(
         Err(e) => return HttpResponse::json(400, json!({ "error": e })),
     };
 
-    let msg_id = match resolve_message_id(store, &payload.id) {
+    let msg_id = match resolve_message_id(state, &payload.id) {
         Ok(id) => id,
-        Err(e) => return HttpResponse::json(400, json!({ "error": e })),
+        Err(response) => return response,
     };
 
     let by = payload
@@ -2744,18 +2891,13 @@ fn handle_post_wire_ack(
         .unwrap_or_else(|| authority.actor_name())
         .to_ascii_lowercase();
 
-    match store.update_wire_receipt(&msg_id, &by, DeliveryStatus::Acked, false, stamp::now()) {
-        Ok(receipt) => {
-            let data = json!({
-                "message_id": msg_id,
-                "by": by,
-                "receipt": receipt,
-            });
-            state.broadcast("wire", "message_acked", data.clone());
-            HttpResponse::json(200, data)
-        }
-        Err(e) => HttpResponse::json(400, json!({ "error": e.to_string() })),
-    }
+    let receipt = match acknowledge_wire_from_hub(state, &msg_id, &by) {
+        Ok(receipt) => receipt,
+        Err(response) => return response,
+    };
+    let data = json!({ "message_id": msg_id, "by": by, "receipt": receipt });
+    state.broadcast("wire", "message_acked", data.clone());
+    HttpResponse::json(200, data)
 }
 
 fn resolve_workflow_def_in_store(
@@ -7026,19 +7168,29 @@ fn with_operator_delivery(
     data
 }
 
-fn operator_prompt_rejected(data: &Value) -> bool {
-    let Some(stage @ ("held" | "refused" | "not_connected")) = data["delivery_stage"].as_str()
-    else {
-        return false;
+fn log_operator_prompt_delivery(data: &Value, fallback_stage: &str) {
+    let Some(prompt_id) = data["prompt_id"].as_str() else {
+        return;
     };
+    let stage = data["delivery_stage"].as_str().unwrap_or(fallback_stage);
     let reason = data["hold_reason"]
         .as_str()
         .or_else(|| data["refusal_reason"].as_str())
+        .or_else(|| data["queued_prompt"]["admission_wait_reason"].as_str())
         .unwrap_or(stage);
-    if let Some(session_id) = data["session_id"].as_str() {
-        operator_prompt_log(session_id, stage, reason);
-    }
-    true
+    operator_prompt_delivery_log(prompt_id, stage, reason);
+}
+
+pub(crate) fn operator_prompt_delivery_log(prompt_id: &str, stage: &str, reason: &str) {
+    // Callers pass server-issued IDs and closed stage/reason codes.
+    eprintln!("hub: operator prompt prompt_id={prompt_id:?} stage={stage:?} reason={reason:?}");
+}
+
+fn operator_prompt_rejected(data: &Value) -> bool {
+    matches!(
+        data["delivery_stage"].as_str(),
+        Some("held" | "refused" | "not_connected")
+    )
 }
 
 fn apply_queued_refusal(data: &mut Value, queue: &[crate::QueuedOperatorPrompt], prompt_id: &str) {
@@ -7147,7 +7299,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     "Queue destination is unverified; re-register and resubmit".into(),
                     Some("target_unverified"),
                 );
-                operator_prompt_log(&session_id, "refused", "target_unverified");
+                operator_prompt_delivery_log(&item.id, "refused", "target_unverified");
                 claim.finish();
                 state.broadcast(
                     "session",
@@ -7230,7 +7382,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     "Claude registration is unbound; re-register and resubmit".into(),
                     Some("target_unverified"),
                 );
-                operator_prompt_log(&canonical_id, "refused", "target_unverified");
+                operator_prompt_delivery_log(prompt_id, "refused", "target_unverified");
                 claim.finish();
                 state.broadcast(
                     "session",
@@ -7281,7 +7433,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                                 Some("session_replaced"),
                             );
                             claim.finish();
-                            operator_prompt_log(&canonical_id, "refused", "session_replaced");
+                            operator_prompt_delivery_log(prompt_id, "refused", "session_replaced");
                             state.broadcast(
                                 "session",
                                 "queue_updated",
@@ -7297,7 +7449,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                         reason_changed =
                             state.update_bound_hold_reason(&session_id, prompt_id, reason);
                         if reason_changed {
-                            operator_prompt_log(&canonical_id, "held", hold_reason);
+                            operator_prompt_delivery_log(prompt_id, "held", hold_reason);
                         }
                         None
                     }
@@ -7309,7 +7461,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             let exhausted =
                 ready != Some(true) && state.mark_hold_retries_exhausted(&session_id, prompt_id);
             if exhausted {
-                operator_prompt_log(&canonical_id, "held", "retries_exhausted");
+                operator_prompt_delivery_log(prompt_id, "held", "retries_exhausted");
             }
             if reason_changed || exhausted {
                 let paired =
@@ -7434,6 +7586,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     "queued": delivery_res.is_err(),
                     "is_busy": true,
                     "accepted_at": accepted_at,
+                    "queued_at": item.created_at,
                     "prompt_id": item.id,
                     "prompt": item.prompt,
                     "effective_body": item.effective_body,
@@ -7445,6 +7598,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
             );
             record_paired_queue_uncertainty(&mut sent_data, paired.as_ref());
             apply_queued_refusal(&mut sent_data, &completed_queue, &item.id);
+            log_operator_prompt_delivery(&sent_data, "unknown");
             if !operator_prompt_rejected(&sent_data) {
                 state.broadcast("session", "prompt_sent", sent_data);
             }
@@ -7672,6 +7826,7 @@ fn handle_post_queued_prompt_send_now(
             "queued": delivery_res.is_err(),
             "is_busy": true,
             "accepted_at": accepted_at,
+            "queued_at": item.created_at,
             "prompt_id": prompt_id,
             "prompt": item.prompt,
             "effective_body": item.effective_body,
@@ -7683,6 +7838,7 @@ fn handle_post_queued_prompt_send_now(
     );
     record_paired_queue_uncertainty(&mut data, paired.as_ref());
     apply_queued_refusal(&mut data, &completed_queue, prompt_id);
+    log_operator_prompt_delivery(&data, "unknown");
     if !operator_prompt_rejected(&data) {
         state.broadcast("session", "prompt_sent", data.clone());
     }
@@ -7893,7 +8049,7 @@ fn operator_prompt_queued(
     let queue = paired.as_ref().map_or(queue, |view| view.queue.as_slice());
     let mut data = json!({
         "session_id": item.session_id, "persona": item.persona, "status": "queued",
-        "queued": true, "is_busy": true, "queued_prompt": item, "queue": queue,
+        "queued": true, "is_busy": true, "prompt_id": item.id, "queued_prompt": item, "queue": queue,
         "queue_epoch": state.queue_epoch, "attachments": item.attachments,
     });
     record_paired_queue_uncertainty(&mut data, paired.as_ref());
@@ -7901,14 +8057,13 @@ fn operator_prompt_queued(
         data["delivery_stage"] = json!("held");
         data["delivered"] = json!(false);
         data["hold_reason"] = json!(reason);
-        operator_prompt_log(&item.session_id, "held", reason);
     } else if let Some(reason) = item.refusal_reason.as_deref() {
         data["delivery_stage"] = json!("refused");
         data["delivered"] = json!(false);
         data["refusal_reason"] = json!(reason);
         data["delivery_error"] = json!(item.delivery_error);
-        operator_prompt_log(&item.session_id, "refused", reason);
     }
+    log_operator_prompt_delivery(&data, "queued");
     let mut event = json!({
         "session_id": item.session_id, "persona": item.persona, "is_busy": true,
         "queue": queue.iter().filter(|item| !item.retained_as_draft).collect::<Vec<_>>(),
@@ -8231,11 +8386,13 @@ fn handle_post_session_prompt(
         });
     let codex_legacy = codex_legacy_key.as_deref();
     // `send_now` bypasses the transcript busy gate. Its dispatch can still take a Codex cursor.
-    let busy = !payload.send_now && {
-        let turns = if retained_target.is_some() {
-            None
+    let activity = if payload.send_now {
+        crate::DirectPromptActivity::Idle
+    } else {
+        let transcript = if retained_target.is_some() {
+            TranscriptObservation::Unavailable
         } else {
-            transcript_observation_from_sessions(
+            observe_transcript_from_sessions(
                 &canonical_session_id,
                 &sessions,
                 &snap,
@@ -8243,9 +8400,9 @@ fn handle_post_session_prompt(
                 &mut files,
             )
         };
-        state.is_session_busy_for_prompt(
+        state.observe_direct_prompt_activity(
             &canonical_session_id,
-            turns.as_deref(),
+            &transcript,
             codex_rollout,
             codex_legacy,
         )
@@ -8269,7 +8426,7 @@ fn handle_post_session_prompt(
         session_id,
         codex_legacy,
         payload.send_now,
-        busy,
+        activity,
         input.clone(),
     ) {
         crate::DirectPromptDecision::Dispatch(claim) => claim,
@@ -8424,6 +8581,7 @@ fn handle_post_session_prompt(
             "queued": false,
             "is_busy": true,
             "accepted_at": accepted_at,
+            "prompt_id": uuid::Uuid::now_v7().to_string(),
             "in_flight_unconfirmed": in_flight_unconfirmed,
             "prompt": prompt_text,
             "effective_body": effective_body,
@@ -8433,6 +8591,7 @@ fn handle_post_session_prompt(
         }),
         &delivery_res,
     );
+    log_operator_prompt_delivery(&data, "unknown");
     let rejected = operator_prompt_rejected(&data);
     let legacy_not_connected =
         claude_binding.is_none() && data["delivery_stage"] == "not_connected";
@@ -14962,6 +15121,321 @@ mod council_guidance_tests {
         )
     }
 
+    fn seed_wire_ack_receipt(state: &HubState) -> MessageId {
+        use fl_core::ferrowire::WireQueueGuardArm;
+
+        let store = state.open_store().unwrap();
+        let (message, receipts) = store
+            .send_wire(SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "sender".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("recipient".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: true,
+                subject: "Held mail".into(),
+                body: "Exact ACK".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: stamp::now(),
+            })
+            .unwrap();
+        assert_eq!(
+            store.arm_wire_queue_guard(&receipts[0], true).unwrap(),
+            WireQueueGuardArm::Armed,
+        );
+        message.id
+    }
+
+    fn wire_ack_fixture() -> (TempDir, HubState) {
+        let tmp = TempDir::new().unwrap();
+        let mut state = HubState::new(HubServerConfig {
+            store_path: tmp.path().join("store.redb"),
+            repo_root: tmp.path().into(),
+            home_override: Some(tmp.path().into()),
+            owner_token: Some("owner-secret".into()),
+            peer_token: Some("peer-secret".into()),
+            ..HubServerConfig::default()
+        });
+        state.store_backend = Some(fl_store::BackendKind::Ferro);
+        (tmp, state)
+    }
+
+    fn workspace_ack_daemon(
+        tmp: &TempDir,
+        state: &HubState,
+        store: std::sync::Arc<AnyStore>,
+    ) -> fl_wire::daemon::DaemonHandle {
+        let socket_path = tmp.path().join("wire-ack.sock");
+        let daemon = fl_wire::daemon::spawn_workspace_daemon(
+            store,
+            fl_wire::daemon::DaemonConfig {
+                node_id: "hub-ack-test".into(),
+                host: "hub-ack-test".into(),
+                socket_path: socket_path.clone(),
+                routes_path: crate::discovery::route_table_path(Some(tmp.path())),
+                home_override: Some(tmp.path().into()),
+                listen_addr: None,
+                peers: vec![],
+                psk: vec![],
+            },
+        )
+        .unwrap();
+        state.set_wire_socket(Some(socket_path));
+        daemon
+    }
+
+    fn wire_ack_post(id: impl serde::Serialize) -> HttpRequest {
+        HttpRequest::new("POST", "/api/v1/wire/ack")
+            .with_json_body(&json!({ "id": id, "recipient": " Recipient " }))
+    }
+
+    #[test]
+    fn wire_http_ack_reaches_matching_daemon_with_exact_receipt() {
+        use fl_wire::daemon::{LocalClient, LocalEvent};
+
+        let (tmp, state) = wire_ack_fixture();
+        let owner_id = seed_wire_ack_receipt(&state);
+        let peer_id = seed_wire_ack_receipt(&state);
+        let store = fl_store::open_store(&tmp.path().join("store.fls")).unwrap();
+        let daemon = workspace_ack_daemon(&tmp, &state, std::sync::Arc::new(store));
+        let mut subscriber =
+            LocalClient::connect(daemon.socket_path(), Duration::from_secs(2)).unwrap();
+        subscriber
+            .subscribe(Some("recipient".into()), None)
+            .unwrap();
+        assert_eq!(
+            crate::handle_http_request(&state, &wire_ack_post(&owner_id)).status,
+            401
+        );
+
+        let mut events = state.subscribe();
+        for (message_id, token) in [
+            (owner_id, "Bearer owner-secret"),
+            (peer_id, "Bearer peer-secret"),
+        ] {
+            let response = crate::handle_http_request(
+                &state,
+                &wire_ack_post(&message_id)
+                    .with_header("Authorization", token)
+                    .with_header("X-Fl-Agent", "recipient"),
+            );
+            assert_eq!(response.status, 200);
+            let body = response.json_value().unwrap();
+            let Some(LocalEvent::Receipt { receipt }) =
+                subscriber.wait_for_event(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("Wire daemon did not observe the exact Hub acknowledgement");
+            };
+            assert_eq!(receipt.message_id, message_id);
+            assert_eq!(receipt.status, DeliveryStatus::Acked);
+            assert_eq!(receipt.attempts, 0);
+            assert_eq!(
+                body,
+                json!({ "message_id": message_id, "by": "recipient", "receipt": receipt })
+            );
+            let event = events.try_recv().unwrap();
+            assert_eq!(
+                (event.channel.as_str(), event.event.as_str()),
+                ("wire", "message_acked")
+            );
+            assert_eq!(event.data, body);
+        }
+    }
+
+    #[test]
+    fn wire_http_ack_leaves_same_receipt_in_another_daemon_store_unattempted() {
+        let (tmp, state) = wire_ack_fixture();
+        let id = seed_wire_ack_receipt(&state);
+        let other =
+            std::sync::Arc::new(fl_store::open_store(&tmp.path().join("other.fls")).unwrap());
+        {
+            let store = state.open_store().unwrap();
+            let message = store.get_wire_message(&id).unwrap().unwrap();
+            let receipts = store.list_wire_receipts(&id).unwrap();
+            other.import_wire_batch(&[message], &receipts).unwrap();
+            assert_eq!(other.list_wire_receipts(&id).unwrap(), receipts);
+        }
+        let _daemon = workspace_ack_daemon(&tmp, &state, other.clone());
+
+        let response = crate::handle_http_request(
+            &state,
+            &wire_ack_post(&id).with_header("Authorization", "Bearer owner-secret"),
+        );
+        assert_eq!(response.status, 200);
+        assert!(other.list_wire_receipts(&id).unwrap()[0].is_unattempted());
+        let store = state.open_store().unwrap();
+        let receipt = &store.list_wire_receipts(&id).unwrap()[0];
+        assert_eq!(receipt.status, DeliveryStatus::Acked);
+        assert_eq!(response.json_value().unwrap()["receipt"], json!(receipt));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wire_http_ack_keeps_redb_on_hubs_current_file_after_replacement() {
+        use fl_store::BackendKind;
+        use fl_wire::daemon::LocalClient;
+
+        let (tmp, mut state) = wire_ack_fixture();
+        state.store_backend = Some(BackendKind::Redb);
+        let id = seed_wire_ack_receipt(&state);
+        let active = &state.config.store_path;
+        let replacement = tmp.path().join("replacement.redb");
+        fs::copy(active, &replacement).unwrap();
+
+        let detached =
+            std::sync::Arc::new(fl_store::open_store_file(active, BackendKind::Redb).unwrap());
+        let detached_binding = RegistryAuthorityIdentity::from_store(&detached).unwrap();
+        let daemon = workspace_ack_daemon(&tmp, &state, detached.clone());
+
+        fs::rename(active, tmp.path().join("detached.redb")).unwrap();
+        fs::rename(replacement, active).unwrap();
+        let current_binding = {
+            let store = state.open_store().unwrap();
+            assert!(store.list_wire_receipts(&id).unwrap()[0].is_unattempted());
+            RegistryAuthorityIdentity::from_store(&store).unwrap()
+        };
+        assert_eq!(current_binding, detached_binding);
+
+        let mut client =
+            LocalClient::connect(daemon.socket_path(), Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            client
+                .acknowledge_workspace_receipt(current_binding, id.clone(), "recipient".into())
+                .unwrap(),
+            Some(WorkspaceReceiptAck::StoreMismatch)
+        ));
+
+        let response = crate::handle_http_request(
+            &state,
+            &wire_ack_post(&id).with_header("Authorization", "Bearer owner-secret"),
+        );
+        assert_eq!(response.status, 200);
+        let store = state.open_store().unwrap();
+        let receipt = store.list_wire_receipts(&id).unwrap().remove(0);
+        assert_eq!(receipt.status, DeliveryStatus::Acked);
+        assert_eq!(receipt.attempts, 0);
+        assert_eq!(response.json_value().unwrap()["receipt"], json!(receipt));
+        assert!(detached.list_wire_receipts(&id).unwrap()[0].is_unattempted());
+    }
+
+    #[test]
+    fn wire_http_ack_preserves_pruned_message_error_on_active_and_inactive_daemon() {
+        let (tmp, state) = wire_ack_fixture();
+        let id = seed_wire_ack_receipt(&state);
+        let store =
+            std::sync::Arc::new(fl_store::open_store(&tmp.path().join("store.fls")).unwrap());
+        let now = stamp::now();
+        store
+            .update_wire_receipt(&id, "recipient", DeliveryStatus::Acked, false, now.clone())
+            .unwrap();
+        let before = fl_core::At::from_unix_millis(
+            now.unix_millis() + fl_core::ferrowire::DURABLE_WIRE_RETENTION_MS + 1,
+        );
+        assert_eq!(store.prune_wire(before).unwrap(), 1);
+        let _daemon = workspace_ack_daemon(&tmp, &state, store);
+
+        let req = wire_ack_post(&id).with_header("Authorization", "Bearer owner-secret");
+        let expected = json!({ "error": format!("no such wire message: {id}") });
+        let active = crate::handle_http_request(&state, &req);
+        assert_eq!(active.status, 400);
+        assert_eq!(active.json_value().unwrap(), expected);
+        state.set_wire_socket(Some(tmp.path().join("absent.sock")));
+        let inactive = crate::handle_http_request(&state, &req);
+        assert_eq!(inactive.status, 400);
+        assert_eq!(inactive.json_value().unwrap(), expected);
+    }
+
+    #[test]
+    fn wire_http_ack_legacy_rejection_falls_back_but_lost_response_never_writes_twice() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        for legacy in [true, false] {
+            let (tmp, state) = wire_ack_fixture();
+            let id = seed_wire_ack_receipt(&state);
+            let sock = tmp.path().join("fake-wire.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let _fixture = fl_wire::test_isolation::register_unix_socket(&sock).unwrap();
+            state.set_wire_socket(Some(sock));
+            let store = fl_store::open_store(&tmp.path().join("store.fls")).unwrap();
+            let before = store.wire_receipts_after(0).unwrap().len();
+            let daemon_id = id.clone();
+            let fake = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert!(matches!(
+                    serde_json::from_str(&line).unwrap(),
+                    fl_wire::daemon::LocalRequest::AckWorkspaceReceipt { message_id, .. }
+                        if message_id == daemon_id
+                ));
+                if legacy {
+                    stream
+                        .write_all(b"{\"status\":\"error\",\"message\":\"unknown operation\"}\n")
+                        .unwrap();
+                } else {
+                    store
+                        .update_wire_receipt(
+                            &daemon_id,
+                            "recipient",
+                            DeliveryStatus::Acked,
+                            false,
+                            stamp::now(),
+                        )
+                        .unwrap();
+                    // Disconnect after persistence, before the Hub receives a reply.
+                }
+            });
+            let response = crate::handle_http_request(
+                &state,
+                &wire_ack_post(&id).with_header("Authorization", "Bearer owner-secret"),
+            );
+            fake.join().unwrap();
+            assert_eq!(response.status, if legacy { 200 } else { 503 });
+            let store = state.open_store().unwrap();
+            assert_eq!(
+                store.list_wire_receipts(&id).unwrap()[0].status,
+                DeliveryStatus::Acked
+            );
+            assert_eq!(store.wire_receipts_after(0).unwrap().len(), before + 1);
+        }
+    }
+
+    #[test]
+    fn owner_wire_http_ack_falls_back_only_when_the_daemon_is_inactive() {
+        use std::os::unix::net::UnixListener;
+
+        let (tmp, state) = wire_ack_fixture();
+        let message_id = seed_wire_ack_receipt(&state);
+        let req = HttpRequest::new("POST", "/api/v1/wire/ack")
+            .with_header("Authorization", "Bearer owner-secret")
+            .with_json_body(&json!({ "message_id": message_id, "by": "recipient" }));
+
+        let socket_path = tmp.path().join("unavailable-wire-ack.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let _fixture = fl_wire::test_isolation::register_unix_socket(&socket_path).unwrap();
+        state.set_wire_socket(Some(socket_path));
+        let response = crate::handle_http_request(&state, &req);
+        assert_eq!(response.status, 503);
+        let store = state.open_store().unwrap();
+        assert!(store.list_wire_receipts(&message_id).unwrap()[0].is_unattempted());
+        drop(store);
+        drop(listener);
+
+        state.set_wire_socket(Some(tmp.path().join("missing-wire-ack.sock")));
+        let response = crate::handle_http_request(&state, &req);
+        assert_eq!(response.status, 200);
+        let store = state.open_store().unwrap();
+        let receipt = store.list_wire_receipts(&message_id).unwrap().remove(0);
+        assert_eq!(receipt.status, DeliveryStatus::Acked);
+        assert_eq!(receipt.attempts, 0);
+        assert_eq!(response.json_value().unwrap()["receipt"], json!(receipt));
+    }
+
     #[test]
     fn wire_status_requires_authentication() {
         let (_tmp, state) = wire_status_fixture();
@@ -15225,6 +15699,8 @@ mod council_guidance_tests {
                 }),
                 registration_diagnostics: vec![],
                 pending_recipients: vec![],
+                delivery_observations: vec![],
+                delivery_observations_complete: Some(true),
                 codex_queues: vec![],
             });
             writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
@@ -15244,6 +15720,8 @@ mod council_guidance_tests {
         assert_eq!(body["dispatch_diagnostics"]["records"], json!([]));
         assert_eq!(body["pending_recipients_available"], json!(true));
         assert_eq!(body["pending_recipients"], json!([]));
+        assert!(body.get("delivery_observations").is_none());
+        assert_eq!(body["delivery_observations_complete"], true);
         let _ = empty_handle.join();
 
         // 2. Unsupported state (`dispatch_diagnostics: None` from an older daemon).
@@ -15274,6 +15752,8 @@ mod council_guidance_tests {
                     oldest_awaiting_daemon_at: None,
                     oldest_awaiting_daemon_age_ms: None,
                 }],
+                delivery_observations: vec![],
+                delivery_observations_complete: None,
                 codex_queues: vec![],
             });
             writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
@@ -15290,12 +15770,17 @@ mod council_guidance_tests {
         assert_eq!(body["pending_recipients"][0]["recipient"], "felix");
         assert_eq!(body["pending_recipients"][0]["pending_count"], 2);
         assert_eq!(body["pending_recipients"][0]["oldest_pending_age_ms"], 1500);
+        assert!(body.get("delivery_observations").is_none());
+        assert!(body.get("delivery_observations_complete").is_none());
         let _ = legacy_handle.join();
     }
 
     #[test]
     fn wire_status_active_allowlist_strips_secret_bearing_routes_and_socket_paths() {
-        use fl_wire::daemon::{DaemonStatus, LocalResponse, RecipientPendingSummary};
+        use fl_wire::daemon::{
+            DaemonStatus, LocalResponse, RecipientPendingSummary, WireDeliveryObservation,
+            WireDeliveryObservationReason,
+        };
         use fl_wire::dispatch_diagnostics::{
             DiagnosticsScope, DispatchCallOutcome, DispatchDiagnostics, FailureStage,
             FenceDiagnostic, FenceReason, FenceRecoveryAttempt, FenceRecoveryAttention,
@@ -15488,13 +15973,40 @@ mod council_guidance_tests {
                 pending_recipients: vec![RecipientPendingSummary {
                     recipient: "felix".into(),
                     pending_count: 1,
-                    oldest_pending_at: Some(ts_for_status),
+                    oldest_pending_at: Some(ts_for_status.clone()),
                     oldest_pending_age_ms: Some(250),
                     hold_reason: Some(fl_wire::daemon::PendingHoldReason::DeadExplicitRoute),
                     awaiting_daemon_count: 0,
                     oldest_awaiting_daemon_at: None,
                     oldest_awaiting_daemon_age_ms: None,
                 }],
+                delivery_observations: vec![
+                    WireDeliveryObservation {
+                        message_id: MessageId(fl_core::ids::seq_iri(99)),
+                        recipient_id: fl_core::ids::seq_iri(42),
+                        observed_at: ts_for_status.clone(),
+                        reason: WireDeliveryObservationReason::AwaitingHostedRoute,
+                    },
+                    WireDeliveryObservation {
+                        message_id: MessageId(Iri::parse("file:/secret/wire-id").unwrap()),
+                        recipient_id: fl_core::ids::seq_iri(42),
+                        observed_at: ts_for_status.clone(),
+                        reason: WireDeliveryObservationReason::AwaitingHostedRoute,
+                    },
+                    WireDeliveryObservation {
+                        message_id: MessageId(fl_core::ids::seq_iri(101)),
+                        recipient_id: Iri::parse("https://secret.example/wire-id").unwrap(),
+                        observed_at: ts_for_status.clone(),
+                        reason: WireDeliveryObservationReason::DeliveryUncertain,
+                    },
+                    WireDeliveryObservation {
+                        message_id: MessageId(fl_core::ids::seq_iri(102)),
+                        recipient_id: fl_core::ids::seq_iri(42),
+                        observed_at: ts_for_status,
+                        reason: WireDeliveryObservationReason::Unsupported,
+                    },
+                ],
+                delivery_observations_complete: Some(false),
                 codex_queues: vec![
                     fl_wire::daemon::CodexRouteQueueStatus {
                         persona: "felix".into(),
@@ -15550,6 +16062,8 @@ mod council_guidance_tests {
             "/secret/key_path",
             "/secret/claude.sock",
             "/secret/recovery-diagnostic",
+            "/secret/wire-id",
+            "secret.example",
         ] {
             assert!(
                 !raw_json.contains(forbidden),
@@ -15559,6 +16073,16 @@ mod council_guidance_tests {
 
         let body = resp.json_value().unwrap();
         assert_eq!(body["daemon"], "active");
+        assert_eq!(body["delivery_observations_complete"], false);
+        assert_eq!(
+            body["delivery_observations"],
+            json!([{
+                "message_id": fl_core::ids::seq_iri(99),
+                "recipient_id": fl_core::ids::seq_iri(42),
+                "observed_at": ts,
+                "reason": "awaiting_hosted_route",
+            }])
+        );
         let rec = &body["dispatch_diagnostics"]["records"][0];
         assert_eq!(rec["recipient"], "felix");
         assert_eq!(rec["phase"], "retained_fence");
@@ -15963,12 +16487,18 @@ mod claude_registration_binding_tests {
         assert!(receipt["refusal_reason"].is_null());
         assert_eq!(receipt["delivery_error"], EXPECTED_CLAUDE_UNCONFIRMED);
         assert_eq!(receipt["in_flight_unconfirmed"], true);
+        assert!(uuid::Uuid::parse_str(receipt["prompt_id"].as_str().unwrap()).is_ok());
         let path = receipt["attachments"][0]["path"].as_str().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"hello");
         assert!(state.session_queue(&native).is_empty());
 
         let later = owner_post(&state, "later").json_value().unwrap();
         assert_eq!(later["queued"], true);
+        assert!(
+            later["queued_prompt"]
+                .get("admission_wait_reason")
+                .is_none()
+        );
         drain_ready_session_queues(&state);
         assert_eq!(state.session_queue(&native)[0].prompt, "later");
     }

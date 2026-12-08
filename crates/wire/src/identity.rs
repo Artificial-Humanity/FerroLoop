@@ -31,7 +31,8 @@ use ferrohost_muse_transcript_evidence::{identity_model_messages_text, is_accept
 use ferrohost_ollama_terminal as ollama_terminal;
 use fl_core::agent::{AgentRole, AgentStatus};
 use fl_core::at::At;
-use fl_core::ferrowire::WireDeliveryRuntime;
+use fl_core::ferrowire::{WireDeliveryRuntime, hosted_codex_runtime_slug};
+use fl_core::ids::RevisionId;
 use fl_core::state::{StateConcern, StatePayload, StateScope, validate_slug};
 use fl_core::store::{AgentRegistry, StateStore, StoreError};
 use serde::{Deserialize, Serialize};
@@ -521,10 +522,31 @@ impl RouteEntry {
 pub struct HostedCodexAssistantBinding {
     session_id: String,
     generation: Option<String>,
+    generation_is_untrimmed: bool,
+    observed_head_revision: Option<RevisionId>,
     native_thread: Option<String>,
 }
 
 impl HostedCodexAssistantBinding {
+    pub(crate) fn canonical_observed_generation(&self) -> Option<uuid::Uuid> {
+        let raw = self.generation.as_deref()?;
+        let generation = uuid::Uuid::parse_str(raw).ok()?;
+        (self.generation_is_untrimmed
+            && generation.get_version_num() == 7
+            && generation.get_variant() == uuid::Variant::RFC4122
+            && generation.hyphenated().to_string() == raw)
+            .then_some(generation)
+    }
+
+    pub(crate) fn matches_observed_runtime(
+        &self,
+        generation: uuid::Uuid,
+        runtime: &WireDeliveryRuntime,
+    ) -> bool {
+        self.observed_head_revision == runtime.head_revision
+            && self.canonical_observed_generation() == Some(generation)
+    }
+
     pub fn allows_route(&self, persona: &str, entry: Option<&RouteEntry>) -> bool {
         entry.is_some_and(|entry| {
             entry
@@ -573,11 +595,12 @@ pub fn hosted_codex_delivery_binding<S: StateStore>(
     let Some(persona) = normalize_persona(persona) else {
         return Ok((None, None));
     };
-    let slug = format!("hosted-session-codex-{persona}");
+    let slug = hosted_codex_runtime_slug(&persona);
     let state = store.get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)?;
+    let head_revision = state.as_ref().map(|row| row.head_revision.clone());
     let observed = Some(WireDeliveryRuntime {
         slug,
-        head_revision: state.as_ref().map(|row| row.head_revision.clone()),
+        head_revision: head_revision.clone(),
     });
     let Some(StatePayload::Runtime(runtime)) = state.map(|row| row.payload) else {
         return Ok((None, observed));
@@ -605,16 +628,18 @@ pub fn hosted_codex_delivery_binding<S: StateStore>(
     {
         return Ok((None, observed));
     }
+    let raw_generation = running
+        .then(|| value["hydration_generation"].as_str())
+        .flatten();
+    let generation = sanitize_generation_token(raw_generation);
     Ok((
         Some(HostedCodexAssistantBinding {
             session_id,
             // Backoff still owns the persona, but the departed launch cannot deliver
             // or register even if its native thread remains reachable.
-            generation: sanitize_generation_token(
-                running
-                    .then(|| value["hydration_generation"].as_str())
-                    .flatten(),
-            ),
+            generation_is_untrimmed: generation.as_deref() == raw_generation,
+            generation,
+            observed_head_revision: head_revision,
             native_thread: value["vendor_session_id"]
                 .as_str()
                 .filter(|thread| !thread.is_empty())
@@ -738,6 +763,11 @@ pub struct RouteTable {
     /// replacement needs new explicit evidence, and routes loaded from disk have none.
     #[serde(skip)]
     external_codex_registrations: BTreeMap<String, Arc<str>>,
+}
+
+pub(crate) struct LockedRouteSnapshot {
+    _primary: fs::File,
+    _legacy: Option<fs::File>,
 }
 
 pub(crate) fn validate_typed_route_entries(
@@ -2241,6 +2271,64 @@ impl RouteTable {
             .transpose()?
             .flatten()
             .unwrap_or_default())
+    }
+
+    /// Keep the selected snapshot locked through deferred admission. Missing primary
+    /// files need both locks so a new primary cannot supersede the legacy snapshot.
+    pub(crate) fn lock_snapshot_for_deferred_admission(
+        custom_path: Option<&Path>,
+        #[cfg(test)] legacy_override: Option<&Path>,
+        deadline: Instant,
+    ) -> io::Result<(LockedRouteSnapshot, Self)> {
+        #[cfg(test)]
+        refuse_default_route_path(custom_path, "lock_snapshot_for_deferred_admission");
+        let primary = resolve_routes_path(
+            custom_path,
+            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
+            None,
+        );
+        let legacy = Self::legacy_fallback_path(custom_path);
+        #[cfg(test)]
+        let legacy = legacy_override.map(Path::to_path_buf).or(legacy);
+        Self::lock_deferred_route_files(&primary, legacy.as_deref(), |path| {
+            Self::lock_registration_file_until(path, deadline)
+        })
+    }
+
+    fn lock_deferred_route_files(
+        primary: &Path,
+        legacy: Option<&Path>,
+        mut lock: impl FnMut(&Path) -> io::Result<fs::File>,
+    ) -> io::Result<(LockedRouteSnapshot, Self)> {
+        let mut guards = LockedRouteSnapshot {
+            _primary: lock(primary)?,
+            _legacy: None,
+        };
+        if let Some(table) = Self::read_writer_file(primary)? {
+            return Ok((guards, table));
+        }
+        let Some(legacy) = legacy.filter(|path| *path != primary) else {
+            return Ok((guards, Self::default()));
+        };
+        if legacy < primary {
+            // Hub supervisor transfer locks paths in sorted order. Release the
+            // primary before contending on the earlier legacy path, then recheck
+            // whether another writer published a primary during that gap.
+            drop(guards);
+            let legacy_guard = lock(legacy)?;
+            guards = LockedRouteSnapshot {
+                _primary: lock(primary)?,
+                _legacy: Some(legacy_guard),
+            };
+            if let Some(table) = Self::read_writer_file(primary)? {
+                guards._legacy = None;
+                return Ok((guards, table));
+            }
+        } else {
+            guards._legacy = Some(lock(legacy)?);
+        }
+        let table = Self::read_writer_file(legacy)?.unwrap_or_default();
+        Ok((guards, table))
     }
 
     fn read_writer_file(path: &Path) -> io::Result<Option<Self>> {
@@ -6877,6 +6965,54 @@ mod tests {
             primary.get("sonya").map(|e| &e.route),
             Some(VendorRoute::Claude { session_id, .. }) if session_id == "sess-newer"
         ));
+    }
+
+    #[test]
+    fn deferred_route_snapshot_yields_to_earlier_legacy_writer_and_rechecks_primary() {
+        for publish_primary in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let legacy = tmp.path().join("a-legacy.json");
+            let primary = tmp.path().join("z-primary.json");
+            fs::write(
+                &legacy,
+                r#"{"ada":{"vendor":"codex","session_id":"legacy"}}"#,
+            )
+            .unwrap();
+            let mut hub_legacy = Some(RouteTable::lock_registration_file(&legacy).unwrap());
+
+            let (guards, table) =
+                RouteTable::lock_deferred_route_files(&primary, Some(&legacy), |path| {
+                    if path == legacy.as_path() {
+                        // Reproduce Hub holding the first sorted lock. Wire must
+                        // yield primary before it can wait for the held legacy lock.
+                        let hub_primary = fs::File::options()
+                            .read(true)
+                            .write(true)
+                            .open(tmp.path().join("z-primary.json.registration.lock"))
+                            .unwrap();
+                        assert!(hub_primary.try_lock().is_ok(), "Wire kept primary locked");
+                        if publish_primary {
+                            fs::write(
+                                &primary,
+                                r#"{"ada":{"vendor":"codex","session_id":"primary"}}"#,
+                            )
+                            .unwrap();
+                        }
+                        drop(hub_primary);
+                        drop(hub_legacy.take().unwrap());
+                    }
+                    RouteTable::lock_registration_file(path)
+                })
+                .unwrap();
+
+            assert!(hub_legacy.is_none());
+            let expected = if publish_primary { "primary" } else { "legacy" };
+            assert_eq!(
+                table.get("ada").unwrap().route.session_identity(),
+                Some(("codex", expected))
+            );
+            assert_eq!(guards._legacy.is_none(), publish_primary);
+        }
     }
 
     #[test]
@@ -15348,6 +15484,8 @@ mod tests {
             Ok(Some(HostedCodexAssistantBinding {
                 session_id: "codex:ada".into(),
                 generation: Some(first_generation.into()),
+                generation_is_untrimmed: true,
+                observed_head_revision: None,
                 native_thread: Some("native-hosted".into()),
             }))
         };
@@ -15419,6 +15557,8 @@ mod tests {
             Ok(Some(HostedCodexAssistantBinding {
                 session_id: "codex:ada".into(),
                 generation: Some(next_generation.into()),
+                generation_is_untrimmed: true,
+                observed_head_revision: None,
                 native_thread: Some("native-replacement".into()),
             }))
         };

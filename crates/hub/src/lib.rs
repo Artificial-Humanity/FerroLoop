@@ -130,6 +130,13 @@ pub struct SavedPromptAttachment {
     pub url: String,
 }
 
+/// The gate that caused an ordinary prompt to queue at admission time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptAdmissionWaitReason {
+    AwaitingConfirmedIdle,
+}
+
 /// A queued operator chat prompt waiting for a busy session to become idle (or for "Send Now").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedOperatorPrompt {
@@ -164,6 +171,9 @@ pub struct QueuedOperatorPrompt {
     #[serde(default)]
     pub attachments: Vec<SavedPromptAttachment>,
     pub created_at: String,
+    /// An admission observation, independent of later delivery state and native activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_wait_reason: Option<PromptAdmissionWaitReason>,
     #[serde(default)]
     pub delivery_state: QueuedDeliveryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,7 +407,7 @@ impl SessionDispatchGuard<'_> {
             .prompt_queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .enqueue_direct_prompt(native, input, self.direct_admission_seq)
+            .enqueue_direct_prompt(native, input, self.direct_admission_seq, None)
     }
 
     pub(crate) fn park_claude_prompt(
@@ -504,6 +514,13 @@ impl DirectPromptInput {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectPromptActivity {
+    Idle,
+    ObservedBusy,
+    UnobservedBusy,
+}
+
 pub(crate) enum DirectPromptDecision<'a> {
     Dispatch(SessionDispatchGuard<'a>),
     Queued(Box<QueuedOperatorPrompt>, Vec<QueuedOperatorPrompt>),
@@ -543,7 +560,7 @@ impl QueuedOperatorPrompt {
         match self.delivery_state {
             QueuedDeliveryState::Pending => {
                 self.refuse(PARKED_PROMPT_REPLACED.into(), Some("session_replaced"));
-                api::operator_prompt_log(&self.session_id, "refused", "session_replaced");
+                api::operator_prompt_delivery_log(&self.id, "refused", "session_replaced");
                 true
             }
             QueuedDeliveryState::Sending => {
@@ -656,7 +673,7 @@ impl PromptQueueState {
         input: DirectPromptInput,
     ) -> (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>) {
         let admission_seq = self.next_admission_seq();
-        self.enqueue_at(session_key, input, admission_seq)
+        self.enqueue_at(session_key, input, admission_seq, None)
     }
 
     fn enqueue_direct_prompt(
@@ -664,6 +681,7 @@ impl PromptQueueState {
         session_key: &str,
         input: DirectPromptInput,
         admission_seq: Option<u64>,
+        wait_reason: Option<PromptAdmissionWaitReason>,
     ) -> Result<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>), DirectQueueRefusal> {
         if !self.has_room(session_key) {
             return Err(DirectQueueRefusal::Full {
@@ -674,7 +692,7 @@ impl PromptQueueState {
             return Err(DirectQueueRefusal::PromptTooLarge);
         }
         let admission_seq = admission_seq.unwrap_or_else(|| self.next_admission_seq());
-        Ok(self.enqueue_at(session_key, input, admission_seq))
+        Ok(self.enqueue_at(session_key, input, admission_seq, wait_reason))
     }
 
     fn enqueue_at(
@@ -682,8 +700,10 @@ impl PromptQueueState {
         session_key: &str,
         input: DirectPromptInput,
         admission_seq: u64,
+        wait_reason: Option<PromptAdmissionWaitReason>,
     ) -> (QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>) {
-        let item = self.make_item(session_key, input, admission_seq);
+        let mut item = self.make_item(session_key, input, admission_seq);
+        item.admission_wait_reason = wait_reason;
         let queue = self.queues.entry(session_key.to_string()).or_default();
         let index = queue.partition_point(|pending| pending.admission_seq < admission_seq);
         queue.insert(index, item.clone());
@@ -715,6 +735,7 @@ impl PromptQueueState {
             by: input.by,
             attachments: input.attachments,
             created_at: now.to_string(),
+            admission_wait_reason: None,
             delivery_state: QueuedDeliveryState::Pending,
             delivery_error: None,
             hold_reason: None,
@@ -1536,7 +1557,12 @@ impl HubState {
         observed_busy: bool,
         input: DirectPromptInput,
     ) -> DirectPromptDecision<'a> {
-        self.admit_direct_prompt_with_codex_alias(canonical, raw, None, force, observed_busy, input)
+        let activity = if observed_busy {
+            DirectPromptActivity::ObservedBusy
+        } else {
+            DirectPromptActivity::Idle
+        };
+        self.admit_direct_prompt_with_codex_alias(canonical, raw, None, force, activity, input)
     }
 
     pub(crate) fn admit_direct_prompt_with_codex_alias<'a>(
@@ -1545,7 +1571,7 @@ impl HubState {
         raw: &str,
         codex_legacy: Option<&str>,
         force: bool,
-        observed_busy: bool,
+        activity: DirectPromptActivity,
         input: DirectPromptInput,
     ) -> DirectPromptDecision<'a> {
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -1572,17 +1598,30 @@ impl HubState {
         if (force && active) || guard.active_claude_clears.contains(canonical) {
             return DirectPromptDecision::DispatchBusy;
         }
-        if !force
-            && (active
-                || observed_busy
-                || keys.into_iter().flatten().any(|key| {
-                    guard.in_flight.contains_key(key) || guard.queue_head(key).is_some()
-                }))
-        {
-            return match guard.enqueue_direct_prompt(canonical, input, None) {
-                Ok((item, queue)) => DirectPromptDecision::Queued(Box::new(item), queue),
-                Err(error) => DirectPromptDecision::QueueRefused(error),
-            };
+        if !force {
+            let prior_queue_or_claim = active
+                || keys
+                    .into_iter()
+                    .flatten()
+                    .any(|key| guard.queue_head(key).is_some());
+            let flights = keys.map(|key| key.and_then(|key| guard.in_flight.get(key)));
+            if prior_queue_or_claim
+                || activity != DirectPromptActivity::Idle
+                || flights.iter().any(Option::is_some)
+            {
+                let uncertain_flight = flights.into_iter().flatten().any(|flight| {
+                    flight.unknown_overridden
+                        || (flight.require_observed_completion && flight.codex_completion.is_none())
+                });
+                let wait_reason = (activity == DirectPromptActivity::ObservedBusy
+                    && !prior_queue_or_claim
+                    && !uncertain_flight)
+                    .then_some(PromptAdmissionWaitReason::AwaitingConfirmedIdle);
+                return match guard.enqueue_direct_prompt(canonical, input, None, wait_reason) {
+                    Ok((item, queue)) => DirectPromptDecision::Queued(Box::new(item), queue),
+                    Err(error) => DirectPromptDecision::QueueRefused(error),
+                };
+            }
         }
         if !force && let Some(binding) = &input.claude_binding {
             if !guard.has_room(canonical) {
@@ -2201,6 +2240,16 @@ impl HubState {
         observation: Option<&[TranscriptTurn]>,
         codex_rollout: Option<&str>,
     ) -> bool {
+        self.is_session_busy_for_prompt(session_id, observation, codex_rollout, None)
+    }
+
+    fn is_canonical_session_busy(
+        &self,
+        session_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        codex_rollout: Option<&str>,
+        native_queue_busy: impl FnOnce() -> Option<bool>,
+    ) -> bool {
         let Some(turns) = observation else {
             return true;
         };
@@ -2267,9 +2316,7 @@ impl HubState {
             return true;
         }
         drop(guard);
-        codex_rollout
-            .and_then(|path| prompt_completion::queue_busy(path, session_id))
-            .unwrap_or(transcript_busy)
+        native_queue_busy().unwrap_or(transcript_busy)
             || self
                 .prompt_queues
                 .lock()
@@ -2285,7 +2332,66 @@ impl HubState {
         codex_rollout: Option<&str>,
         codex_legacy: Option<&str>,
     ) -> bool {
-        if self.is_session_busy_from_transcript(session_id, observation, codex_rollout) {
+        self.is_session_busy_for_prompt_with_native_activity(
+            session_id,
+            observation,
+            codex_rollout,
+            codex_legacy,
+            || codex_rollout.and_then(|path| prompt_completion::queue_busy(path, session_id)),
+        )
+    }
+
+    pub(crate) fn observe_direct_prompt_activity(
+        &self,
+        session_id: &str,
+        observation: &discovery::TranscriptObservation,
+        codex_rollout: Option<&str>,
+        codex_legacy: Option<&str>,
+    ) -> DirectPromptActivity {
+        use discovery::TranscriptObservation;
+
+        let turns = match observation {
+            TranscriptObservation::Observed(turns) => Some(turns.as_slice()),
+            TranscriptObservation::Unavailable => None,
+            TranscriptObservation::NoSource => Some(&[][..]),
+        };
+        let native_sample = std::cell::OnceCell::new();
+        let native_queue_busy = || {
+            *native_sample.get_or_init(|| {
+                codex_rollout.and_then(|path| prompt_completion::queue_busy(path, session_id))
+            })
+        };
+        if !self.is_session_busy_for_prompt_with_native_activity(
+            session_id,
+            turns,
+            codex_rollout,
+            codex_legacy,
+            native_queue_busy,
+        ) {
+            return DirectPromptActivity::Idle;
+        }
+
+        // A previous send or an unavailable observation can hold admission without
+        // any evidence that the session is working.
+        if let TranscriptObservation::Observed(turns) = observation
+            && native_queue_busy().unwrap_or_else(|| is_transcript_busy(turns))
+        {
+            DirectPromptActivity::ObservedBusy
+        } else {
+            DirectPromptActivity::UnobservedBusy
+        }
+    }
+
+    fn is_session_busy_for_prompt_with_native_activity(
+        &self,
+        session_id: &str,
+        observation: Option<&[TranscriptTurn]>,
+        codex_rollout: Option<&str>,
+        codex_legacy: Option<&str>,
+        native_queue_busy: impl FnOnce() -> Option<bool>,
+    ) -> bool {
+        if self.is_canonical_session_busy(session_id, observation, codex_rollout, native_queue_busy)
+        {
             return true;
         }
         let Some(legacy) = codex_legacy else {
@@ -4842,6 +4948,133 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_prompt_wait_reason_requires_stable_transcript_evidence() {
+        for mutation in [None, Some("append"), Some("remove")] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            let logs_dir = tmp
+                .path()
+                .join(".gemini/antigravity-cli/brain/conv-ferris-1/.system_generated/logs");
+            fs::create_dir_all(&logs_dir).unwrap();
+            let transcript = logs_dir.join("transcript.jsonl");
+            let turn = json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "content": "You will take the name of Ferris. Run cargo test.",
+                "created_at": "2026-10-27T16:00:00Z"
+            });
+            fs::write(&transcript, format!("{turn}\n")).unwrap();
+            if let Some(mutation) = mutation {
+                discovery::after_next_transcript_read(move || {
+                    if mutation == "remove" {
+                        fs::remove_file(transcript).unwrap();
+                    } else {
+                        fs::write(transcript, format!("{turn}\n{turn}\n")).unwrap();
+                    }
+                });
+            }
+
+            let body = post_prompt(
+                &state,
+                "ferris",
+                OWNER,
+                None,
+                &json!({"prompt": "Ordinary queued prompt"}),
+            );
+            assert_eq!(body["queued"], true, "{mutation:?}: {body}");
+            assert_eq!(body["is_busy"], true, "{mutation:?}: {body}");
+            let reason = body["queued_prompt"].get("admission_wait_reason");
+            if mutation.is_some() {
+                assert!(reason.is_none(), "{mutation:?}: {body}");
+            } else {
+                assert_eq!(reason, Some(&json!("awaiting_confirmed_idle")), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn operator_prompt_wait_reason_distinguishes_activity_from_acceptance_and_uncertainty() {
+        use crate::prompt_completion::{Completion, Submission, test_turn};
+
+        #[derive(Clone, Copy, Debug)]
+        enum PreviousSend {
+            Tracked,
+            LegacyAccepted,
+            Unconfirmed,
+        }
+
+        let thread = "73000000-0000-4000-8000-000000000015";
+        let alias = format!("codex-{thread}");
+        for (previous, native_active) in [
+            (PreviousSend::Tracked, false),
+            (PreviousSend::LegacyAccepted, false),
+            (PreviousSend::Tracked, true),
+            (PreviousSend::Unconfirmed, true),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let state = test_hub_state(&tmp);
+            install_route(
+                tmp.path(),
+                "seat",
+                fl_wire::identity::VendorRoute::Codex {
+                    thread_id: thread.into(),
+                    cwd: Some(tmp.path().into()),
+                },
+            );
+            let sessions = tmp.path().join(".codex/sessions/2026/12/07");
+            fs::create_dir_all(&sessions).unwrap();
+            let rollout = sessions.join(format!("rollout-2026-12-07T01-00-00-{thread}.jsonl"));
+            let path = rollout.to_str().unwrap();
+            let header = json!({"type":"session_meta","payload":{"id":thread,"cwd":tmp.path()}});
+            let mut rows = test_turn(&stamp::now().to_string(), "other-turn", "earlier work");
+            let display_rows = if native_active {
+                rows[2]["payload"]["phase"] = json!("commentary");
+                &rows[..3]
+            } else {
+                &rows[..]
+            };
+            let contents = std::iter::once(&header)
+                .chain(display_rows)
+                .map(|row| format!("{row}\n"))
+                .collect::<String>();
+            fs::write(&rollout, &contents).unwrap();
+            let turns = discovery::parse_jsonl_transcript(&contents);
+            assert!(!turns.is_empty());
+            assert!(!is_transcript_busy(&turns));
+            assert_eq!(
+                crate::prompt_completion::queue_busy(path, thread),
+                Some(native_active)
+            );
+
+            match previous {
+                PreviousSend::Tracked => {
+                    let submission = Submission::capture(Some(path), thread);
+                    let completion =
+                        Completion::queued(Some(submission), "prior accepted prompt", None);
+                    assert!(completion.has_pre_submit_cursor());
+                    state.mark_codex_prompt_in_flight(thread, completion);
+                }
+                PreviousSend::LegacyAccepted => {
+                    state.mark_codex_accepted_without_submission(&alias)
+                }
+                PreviousSend::Unconfirmed => state.mark_codex_dispatch_unconfirmed(thread),
+            }
+            let body = post_prompt(&state, thread, OWNER, None, &json!({"prompt":"next"}));
+            assert_eq!(body["queued"], true, "{body}");
+            assert_eq!(body["is_busy"], true, "{body}");
+            let unconfirmed = matches!(previous, PreviousSend::Unconfirmed);
+            assert_eq!(body["in_flight_unconfirmed"], unconfirmed, "{body}");
+            assert_eq!(body["prompt_id"], body["queued_prompt"]["id"], "{body}");
+            let reason = body["queued_prompt"].get("admission_wait_reason");
+            if native_active && !unconfirmed {
+                assert_eq!(reason, Some(&json!("awaiting_confirmed_idle")), "{body}");
+            } else {
+                assert!(reason.is_none(), "{previous:?}: {body}");
+            }
+        }
+    }
+
+    #[test]
     fn operator_prompt_queue_send_now_cancel_and_auto_drain_lifecycle() {
         let _queued_delivery = crate::api::stub_queued_delivery_success();
         let tmp = TempDir::new().unwrap();
@@ -4871,6 +5104,7 @@ mod tests {
         fs::write(&transcript_path, format!("{turn0}\n")).unwrap();
 
         // 1. Sending a prompt with send_now=false when session is busy queues it
+        let mut frames = state.subscribe();
         let q1_resp = handle_http_request(
             &state,
             &HttpRequest::new("POST", "/api/v1/sessions/ferris/prompt")
@@ -4886,7 +5120,19 @@ mod tests {
         assert_eq!(q1_json["queued"], true);
         assert_eq!(q1_json["is_busy"], true);
         let qp1_id = q1_json["queued_prompt"]["id"].as_str().unwrap().to_string();
+        assert_eq!(q1_json["prompt_id"], qp1_id);
+        assert_eq!(
+            q1_json["queued_prompt"]["admission_wait_reason"],
+            "awaiting_confirmed_idle"
+        );
         assert_eq!(q1_json["queue"].as_array().unwrap().len(), 1);
+        let frame = frames.try_recv().unwrap();
+        assert_eq!(frame.event, "queue_updated");
+        assert_eq!(frame.data["queue"][0]["id"], qp1_id);
+        assert_eq!(
+            frame.data["queue"][0]["created_at"],
+            q1_json["queued_prompt"]["created_at"]
+        );
 
         // 2. Enqueue two more prompts (qp2 and qp3)
         let q2_resp = handle_http_request(
@@ -4897,10 +5143,14 @@ mod tests {
                     "prompt": "Second queued prompt"
                 })),
         );
-        let qp2_id = q2_resp.json_value().unwrap()["queued_prompt"]["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let q2_json = q2_resp.json_value().unwrap();
+        let qp2_id = q2_json["queued_prompt"]["id"].as_str().unwrap().to_string();
+        assert_eq!(q2_json["prompt_id"], qp2_id);
+        assert!(
+            q2_json["queued_prompt"]
+                .get("admission_wait_reason")
+                .is_none()
+        );
 
         let q3_resp = handle_http_request(
             &state,
@@ -4910,10 +5160,8 @@ mod tests {
                     "prompt": "Third queued prompt"
                 })),
         );
-        let qp3_id = q3_resp.json_value().unwrap()["queued_prompt"]["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let q3_json = q3_resp.json_value().unwrap();
+        let qp3_id = q3_json["queued_prompt"]["id"].as_str().unwrap().to_string();
 
         // Verify GET /api/v1/sessions/ferris/queue returns all 3 items
         let get_q_resp = handle_http_request(
@@ -4958,6 +5206,11 @@ mod tests {
             "Third queued prompt (edited)"
         );
         assert_eq!(patch_json["queue"].as_array().unwrap().len(), 2);
+        assert_eq!(patch_json["queued_prompt"]["id"], qp3_id);
+        assert_eq!(
+            patch_json["queued_prompt"]["created_at"],
+            q3_json["queued_prompt"]["created_at"]
+        );
 
         // 4. Send qp1 now via POST /api/v1/sessions/ferris/queue/:prompt_id/send-now
         let send_now_resp = handle_http_request(
@@ -4972,6 +5225,7 @@ mod tests {
         let sn_json = send_now_resp.json_value().unwrap();
         assert_eq!(sn_json["status"], "sent");
         assert_eq!(sn_json["prompt_id"], qp1_id);
+        assert_eq!(sn_json["queued_at"], q1_json["queued_prompt"]["created_at"]);
         assert_eq!(sn_json["queue"].as_array().unwrap().len(), 1);
         assert_eq!(sn_json["queue"][0]["id"], qp3_id);
 
@@ -4993,6 +5247,7 @@ mod tests {
 
         // 6. Update transcript on disk to end with an assistant turn (no tool calls)
         // and verify GET /api/v1/sessions/ferris/transcript auto-drains qp3!
+        let mut drain_frames = state.subscribe();
         let turn1 = json!({
             "step_index": 1,
             "type": "PLANNER_RESPONSE",
@@ -5018,6 +5273,14 @@ mod tests {
             "session should now be marked in_flight after draining qp3"
         );
         assert_eq!(tr_json["total_turns"], 2);
+        let drained = std::iter::from_fn(|| drain_frames.try_recv().ok())
+            .find(|frame| frame.event == "prompt_sent")
+            .unwrap();
+        assert_eq!(drained.data["prompt_id"], qp3_id);
+        assert_eq!(
+            drained.data["queued_at"],
+            q3_json["queued_prompt"]["created_at"]
+        );
 
         // 7. Verify ?limit=<N> and ?limit=all tail slicing on GET /api/v1/sessions/ferris/transcript
         let tr_limit_1 = handle_http_request(
@@ -11738,8 +12001,16 @@ mod tests {
             assert_eq!(first["delivery_stage"], "vendor_queued", "{first}");
             assert_eq!(first["session_id"], thread, "{first}");
         } else {
+            let mut frames = state.subscribe();
             let first = post_prompt(&state, target, OWNER, None, &json!({"prompt":"first"}));
             assert_eq!(first["delivery_stage"], "vendor_queued", "{first}");
+            let id = first["prompt_id"].as_str().unwrap();
+            assert!(uuid::Uuid::parse_str(id).is_ok());
+            let frame = std::iter::from_fn(|| frames.try_recv().ok())
+                .find(|frame| frame.event == "prompt_sent")
+                .unwrap();
+            assert_eq!(frame.data["prompt_id"], id);
+            assert_eq!(frame.data["accepted_at"], first["accepted_at"]);
             if !late {
                 assert_eq!(first["session_id"], thread, "{first}");
             }
@@ -11799,8 +12070,19 @@ mod tests {
         let second = post_prompt(&state, &alias, OWNER, None, &json!({"prompt":"second"}));
         assert_eq!(second["queued"], true, "{second}");
         assert_eq!(second["session_id"], thread);
+        assert!(
+            second["queued_prompt"]
+                .get("admission_wait_reason")
+                .is_none(),
+            "a changing transcript held admission without proving activity: {second}"
+        );
         let third = post_prompt(&state, thread, OWNER, None, &json!({"prompt":"third"}));
         assert_eq!(third["queued"], true, "{third}");
+        assert!(
+            third["queued_prompt"]
+                .get("admission_wait_reason")
+                .is_none()
+        );
         assert_eq!(state.session_queue(thread).len(), 2);
         assert!(
             !fs::read_to_string(&calls)
@@ -12464,7 +12746,7 @@ mod tests {
                         cwd: Some(tmp.path().into()),
                     },
                 );
-                let body = if queued {
+                let (body, queue_origin) = if queued {
                     let (item, _) = state.enqueue_session_prompt(
                         "codex-thread-fixture",
                         Some("freya".into()),
@@ -12473,7 +12755,7 @@ mod tests {
                         "ferris".into(),
                         vec![],
                     );
-                    call(
+                    let body = call(
                         &state,
                         "POST",
                         &format!(
@@ -12484,16 +12766,26 @@ mod tests {
                         &json!({}),
                     )
                     .json_value()
-                    .unwrap()
+                    .unwrap();
+                    (body, Some((item.id, item.created_at)))
                 } else {
-                    post_prompt(
+                    let body = post_prompt(
                         &state,
                         "codex-thread-fixture",
                         OWNER,
                         None,
                         &json!({"prompt":"fixture","send_now":true,"by":"ferris"}),
-                    )
+                    );
+                    (body, None)
                 };
+                if let Some((id, queued_at)) = queue_origin {
+                    assert_eq!(body["prompt_id"], id, "{body}");
+                    assert_eq!(body["queued_at"], queued_at, "{body}");
+                } else {
+                    let id = body["prompt_id"].as_str().unwrap();
+                    assert!(uuid::Uuid::parse_str(id).is_ok(), "{body}");
+                    assert!(body.get("queued_at").is_none(), "{body}");
+                }
                 assert_eq!(
                     body["delivery_stage"],
                     match outcome {
@@ -13104,6 +13396,84 @@ default_target = "connector:parity:get_thing"
         assert_eq!(hub_bad_json["error"], json!("executed_result_withheld"));
         assert!(!hub_bad_json.to_string().contains("PARITY_SENTINEL"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn wire_send_leaves_guarded_direct_and_group_receipts_pending_without_transport() {
+        use fl_core::agent::{AgentRole, RegisterAgentArgs};
+        use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireQueueGuardArm};
+        use fl_core::store::{AgentRegistry, MessageStore};
+
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let socket = tmp.path().join("guarded-wire.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let _socket_fixture = fl_wire::test_isolation::register_unix_socket(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        install_webhook_route(tmp.path(), "recipient", &socket);
+        state
+            .open_store()
+            .unwrap()
+            .register_agent(RegisterAgentArgs {
+                display_name: "recipient".into(),
+                email: None,
+                project: "fixture".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: stamp::now(),
+                by: "owner".into(),
+            })
+            .unwrap();
+        for to in ["recipient", "@all"] {
+            crate::api::BEFORE_WIRE_DELIVERY_PUSH.with(|hook| {
+                hook.replace(Some(Box::new(|state, receipt| {
+                    assert_eq!(
+                        state
+                            .open_store()
+                            .unwrap()
+                            .arm_wire_queue_guard(receipt, true)
+                            .unwrap(),
+                        WireQueueGuardArm::Armed,
+                    );
+                })));
+            });
+            let response = handle_http_request(
+                &state,
+                &authed(
+                    "POST",
+                    "/api/v1/wire/send",
+                    OWNER,
+                    &json!({
+                        "to": to, "subject": "guarded", "body": "no transport",
+                    }),
+                ),
+            );
+            assert_eq!(response.status, 200, "{}: {}", to, error_text(&response));
+            let result = response.json_value().unwrap();
+            let [receipt] = result["receipts"].as_array().unwrap().as_slice() else {
+                panic!("expected one fixture receipt");
+            };
+            let receipt: DeliveryReceipt = serde_json::from_value(receipt.clone()).unwrap();
+            let store = state.open_store().unwrap();
+            assert_eq!(
+                store
+                    .list_wire_receipts(&receipt.message_id)
+                    .unwrap()
+                    .as_slice(),
+                std::slice::from_ref(&receipt)
+            );
+            assert_eq!(
+                (receipt.status, receipt.attempts),
+                (DeliveryStatus::Pending, 0)
+            );
+            assert!(store.wire_queue_guarded(&receipt).unwrap());
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[test]

@@ -49,6 +49,7 @@ wire_awaiting_daemon                0           0  ok
 wire_awaiting_hosted                0           0  ok
 wire_claimed_hosted                 0           0  ok
 wire_peer_inbox_only                0           0  ok
+wire_queue_guard                    0           0  ok
 workflow_defs                       0           0  ok
 workflow_slugs                      0           0  ok
 workflow_runs                       0           0  ok

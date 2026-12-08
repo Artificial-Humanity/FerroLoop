@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use fl_core::{at::At, ids::MessageId};
+use fl_core::{at::At, ferrowire::DeliveryReceipt, ids::MessageId, iri::Iri};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -453,10 +453,36 @@ pub struct FenceDiagnostic {
     pub recognised_composer_payload: Option<String>,
 }
 
-/// Only safe, bounded projections enter this report: never route clones,
-/// arbitrary errors, panic payloads or message contents.
+/// Private scheduler input. Only the separately projected observations may
+/// appear in diagnostic output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueueGuardHold {
+    pub(crate) receipt: DeliveryReceipt,
+    pub(crate) attempted_route: Option<RouteEntry>,
+    /// This pass reached a guarded native queue submit without a confirmed receipt.
+    pub(crate) uncertain_submission: bool,
+}
+
+impl QueueGuardHold {
+    pub(crate) fn new(receipt: &DeliveryReceipt, attempted_route: Option<&RouteEntry>) -> Self {
+        Self {
+            receipt: receipt.clone(),
+            attempted_route: attempted_route.cloned(),
+            uncertain_submission: false,
+        }
+    }
+}
+
+/// Only the bounded observations, excluding private admission inputs and
+/// the queue guard hold, are projected into diagnostics.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DispatchReport {
+    #[cfg(test)]
+    pub(crate) allow_queue_guard_raise: Option<bool>,
+    pub(crate) required_receipt_id: Option<Iri>,
+    pub(crate) queue_guard_hold: Option<QueueGuardHold>,
+    pub(crate) queue_guard_deferred: Option<DeliveryReceipt>,
+    pub(crate) rechecking_queue_guard: bool,
     pub(crate) waiting_for_hosted_registration: bool,
     /// This pass was admitted as a first local direct delivery, without requiring a hosted route.
     pub(crate) observe_external_codex_refusal: bool,

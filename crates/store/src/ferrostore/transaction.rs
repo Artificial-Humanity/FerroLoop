@@ -41,6 +41,15 @@ impl Transaction<'_> {
     /// refused, as [`FerroStore::put_doc`] refuses it.
     pub fn put_doc(&mut self, collection: &str, id: &str, doc: &Value) -> Result<(), StoreError> {
         self.checked(doc::refuse_reserved(collection, "put_doc"))?;
+        if let super::Base::Local(state) = &self.txn.base {
+            self.checked(super::refuse_pinned_wire_key_write(
+                state,
+                Some(&self.txn.overlay),
+                collection,
+                id,
+                Some(doc),
+            ))?;
+        }
         self.txn.put(collection, id, doc.clone());
         Ok(())
     }
@@ -49,6 +58,15 @@ impl Transaction<'_> {
     /// collection is refused.
     pub fn delete_doc(&mut self, collection: &str, id: &str) -> Result<(), StoreError> {
         self.checked(doc::refuse_reserved(collection, "delete_doc"))?;
+        if let super::Base::Local(state) = &self.txn.base {
+            self.checked(super::refuse_pinned_wire_key_write(
+                state,
+                Some(&self.txn.overlay),
+                collection,
+                id,
+                None,
+            ))?;
+        }
         self.txn.delete(collection, id);
         Ok(())
     }

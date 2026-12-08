@@ -2682,6 +2682,1265 @@ pub fn message_store<S: MessageStore + StateStore + AgentRegistry + Catalog + Ha
     run_suite("message-store", MESSAGE_STORE_CASES, cases, make);
 }
 
+pub fn wire_queue_guard_store<S: MessageStore, G>(make: impl Fn() -> (S, G)) {
+    let (store, _guard) = make();
+    wire_queue_guard_is_exact_and_survives_receipt_updates(&store);
+    let (store, _guard) = make();
+    wire_queue_guard_inventory_is_bounded_by_recipient_heads(&store);
+}
+
+/// Run the Store-only retention contract against a local backend.
+pub fn wire_queue_retention_store<S: MessageStore + StateStore + AgentRegistry, G>(
+    make: impl Fn() -> (S, G),
+) {
+    use crate::ferrowire::{
+        DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress, WireQueueGuardArm,
+        WireQueueGuardEvidence,
+    };
+    use crate::ids::{RevisionId, seq_iri};
+    use crate::wire_queue_retention::{
+        WireQueueReceiptPin, WireQueueRetentionOp as Op, WireQueueRetentionResult as Result,
+    };
+
+    for peer_ack in [false, true] {
+        let (s, _guard) = make();
+        let original = RevisionId(seq_iri(50));
+        let next = RevisionId(seq_iri(51));
+        let begin = |previous, term: &RevisionId| Op::Begin {
+            previous,
+            term: term.clone(),
+        };
+        let operate = |op| s.wire_queue_retention(&op).unwrap();
+        let send = || {
+            s.send_wire(SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "jarvis".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("ferris".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: false,
+                subject: "Exact queue receipt".into(),
+                body: "One queue head".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: At::from_unix_millis(10),
+            })
+            .unwrap()
+        };
+
+        let (unrelated, mut receipts) = send();
+        let unrelated_rcpt = receipts.remove(0);
+        assert_eq!(operate(begin(None, &original)), Result::Inactive);
+        assert_eq!(
+            s.arm_wire_queue_guard(&unrelated_rcpt, true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+        let (head, mut receipts) = send();
+        let receipt = receipts.remove(0);
+        let proof = WireQueueGuardEvidence {
+            message_seq: s
+                .wire_messages_after(0)
+                .unwrap()
+                .into_iter()
+                .find_map(|(seq, row)| (row.id == head.id).then_some(seq))
+                .unwrap(),
+            receipt: receipt.clone(),
+        };
+        let pin = WireQueueReceiptPin::from_evidence("ferris".into(), &proof);
+        let pin_op = |term: &RevisionId, pin| Op::Pin {
+            term: term.clone(),
+            pin,
+            expected: receipt.clone(),
+        };
+        let observe = |term: &RevisionId, pin| Op::Observe {
+            term: term.clone(),
+            pin,
+        };
+        assert_eq!(operate(begin(None, &original)), Result::Applied);
+        assert_eq!(
+            operate(pin_op(&original, pin.clone())),
+            Result::ExactReceipt(proof.clone())
+        );
+        assert_eq!(operate(begin(None, &original)), Result::Applied);
+        assert!(!s.wire_queue_guarded(&receipt).unwrap());
+
+        let at = At::from_unix_millis(12);
+        s.update_wire_receipt_for_recipient_id(
+            &unrelated.id,
+            &unrelated_rcpt.recipient_id,
+            DeliveryStatus::Expired,
+            false,
+            at.clone(),
+        )
+        .unwrap()
+        .unwrap();
+        let ack = if peer_ack {
+            let expired = s
+                .update_wire_receipt_for_recipient_id(
+                    &head.id,
+                    &receipt.recipient_id,
+                    DeliveryStatus::Expired,
+                    false,
+                    At::from_unix_millis(11),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(expired.status, DeliveryStatus::Expired);
+            assert!(expired.acked_at.is_none());
+            assert_eq!(
+                operate(observe(&original, pin.clone())),
+                Result::ExactReceipt(WireQueueGuardEvidence {
+                    receipt: expired,
+                    message_seq: pin.message_seq,
+                }),
+            );
+
+            let mut peer = receipt.clone();
+            peer.recipient_name = "earlier-name".into();
+            peer.status = DeliveryStatus::Acked;
+            peer.updated_at = at.clone();
+            peer.acked_at = Some(at);
+            assert_eq!(
+                s.import_wire_batch(&[], std::slice::from_ref(&peer))
+                    .unwrap()
+                    .imported_receipts,
+                1
+            );
+            peer
+        } else {
+            s.update_wire_receipt_for_recipient_id(
+                &head.id,
+                &receipt.recipient_id,
+                DeliveryStatus::Acked,
+                false,
+                at,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let cutoff = At::from_unix_millis(20);
+        assert_eq!(s.prune_wire(cutoff.clone()).unwrap(), 1);
+        assert_eq!(s.list_wire_receipts(&head.id).unwrap(), vec![ack.clone()]);
+        assert!(s.get_wire_message(&unrelated.id).unwrap().is_none());
+        assert!(
+            s.wire_messages_after(0)
+                .unwrap()
+                .contains(&(pin.message_seq, head.clone()))
+        );
+        assert!(
+            s.wire_receipts_after(0)
+                .unwrap()
+                .iter()
+                .any(|(_, row)| row == &ack)
+        );
+        let retained = Result::ExactReceipt(WireQueueGuardEvidence {
+            receipt: ack,
+            message_seq: proof.message_seq,
+        });
+        assert_eq!(operate(observe(&original, pin.clone())), retained);
+        assert_eq!(operate(pin_op(&original, pin.clone())), retained);
+        let mut other_key = pin.clone();
+        other_key.recipient_id = seq_iri(42);
+        assert_eq!(operate(observe(&original, other_key)), Result::Missing);
+        assert_eq!(
+            operate(Op::Forget {
+                term: original.clone(),
+                pin: pin.clone()
+            }),
+            Result::Applied,
+        );
+        assert_eq!(s.prune_wire(cutoff).unwrap(), 1);
+        assert_eq!(
+            s.import_wire_batch(&[head], std::slice::from_ref(&receipt))
+                .unwrap()
+                .imported_messages,
+            1
+        );
+        assert_eq!(operate(pin_op(&original, pin.clone())), Result::Missing);
+
+        assert_eq!(
+            operate(begin(Some(original.clone()), &next)),
+            Result::Applied
+        );
+        assert_eq!(
+            operate(Op::Retire {
+                term: original.clone()
+            }),
+            Result::TermMismatch(Some(next.clone()))
+        );
+        assert_eq!(
+            operate(begin(None, &original)),
+            Result::TermMismatch(Some(next.clone()))
+        );
+        assert_eq!(operate(Op::Retire { term: next.clone() }), Result::Applied);
+        assert_eq!(
+            operate(begin(Some(original), &next)),
+            Result::TermMismatch(Some(next)),
+        );
+    }
+
+    let (store, _guard) = make();
+    wire_queue_startup_retention(&store);
+    let (store, _guard) = make();
+    wire_queue_startup_retention_refuses_incomplete_inventory(&store);
+    let (store, _guard) = make();
+    wire_queue_startup_retention_refuses_invalid_lane(&store);
+    for successor_acked_first in [false, true] {
+        let (store, _guard) = make();
+        wire_queue_retention_advance(&store, successor_acked_first);
+    }
+    let (store, _guard) = make();
+    wire_queue_retention_advance_refuses_invalid_inventory(&store);
+    let (store, _guard) = make();
+    wire_queue_claims_only_an_exact_ack_dependent_tail(&store);
+    let (store, _guard) = make();
+    wire_send_enrollment_keeps_original_incarnation(&store);
+}
+
+fn wire_queue_claims_only_an_exact_ack_dependent_tail<
+    S: MessageStore + StateStore + AgentRegistry,
+>(
+    store: &S,
+) {
+    use crate::ferrowire::{
+        DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress,
+        WireDeliveryRuntime, WireMessage, WireQueueGuardArm, WireQueueGuardQuery,
+    };
+    use crate::ids::{MessageId, RevisionId, seq_iri};
+    use crate::wire_queue_retention::{
+        WireQueueReceiptPin, WireQueueRetentionOp as Op, WireQueueRetentionResult as Retention,
+        WireQueueTailAdmission, WireQueueTailClaim as Claim,
+    };
+
+    let at = At::from_unix_millis(10);
+    let direct = WireAddress::AgentName("ferris".into());
+    let args = |id, to| SendWireArgs {
+        id: Some(MessageId(seq_iri(id))),
+        sender_id: None,
+        sender_name: "jarvis".into(),
+        sender_host: None,
+        to,
+        kind: MessageKind::Mail,
+        urgency: MessageUrgency::Normal,
+        durable: false,
+        subject: "Exact ACK-dependent delivery".into(),
+        body: "Fixture".into(),
+        reply_to: None,
+        thread_id: None,
+        deadline_at: None,
+        at: at.clone(),
+    };
+    let head = wire_queue_startup_receipt(store, "ferris", 110);
+    let (tail_message, mut receipts) = store
+        .send_wire_awaiting_daemon(args(120, direct.clone()))
+        .unwrap();
+    let tail = receipts.remove(0);
+    let sequence = |id: &MessageId| {
+        store
+            .wire_messages_after(0)
+            .unwrap()
+            .into_iter()
+            .find(|(_, message)| &message.id == id)
+            .unwrap()
+            .0
+    };
+    let term = RevisionId(seq_iri(45));
+    let tail_proof = |pin, message: &WireMessage| {
+        WireQueueTailAdmission::new(term.clone(), pin, sequence(&message.id), message).unwrap()
+    };
+    let proof = tail_proof(
+        WireQueueReceiptPin {
+            lane: "ferris".into(),
+            recipient_id: head.recipient_id.clone(),
+            message_id: head.message_id.clone(),
+            message_seq: sequence(&head.message_id),
+        },
+        &tail_message,
+    );
+    let runtime = WireDeliveryRuntime {
+        slug: "hosted-session-codex-ferris".into(),
+        head_revision: None,
+    };
+    let attempt = |selected: &WireMessage,
+                   receipt: &crate::ferrowire::DeliveryReceipt,
+                   runtime: &WireDeliveryRuntime,
+                   proof: &WireQueueTailAdmission,
+                   expected: Claim| {
+        let admissions = store.list_wire_delivery_admissions().unwrap();
+        let journals = store.wire_receipt_snapshot_after(0).unwrap();
+        assert_eq!(
+            store
+                .claim_wire_delivery_after_ack(selected, receipt, runtime, proof)
+                .unwrap(),
+            expected
+        );
+        if expected != Claim::Claimed {
+            assert_eq!(store.list_wire_delivery_admissions().unwrap(), admissions);
+        }
+        assert_eq!(store.wire_receipt_snapshot_after(0).unwrap(), journals);
+    };
+    attempt(&tail_message, &tail, &runtime, &proof, Claim::Held);
+    assert_eq!(
+        store.arm_wire_queue_guard(&head, true).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    let other = wire_queue_startup_receipt(store, "fiona", 100);
+    assert_eq!(
+        store.arm_wire_queue_guard(&other, false).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    let retention = |op| store.wire_queue_retention(&op).unwrap();
+    let Retention::StartupHeads(heads) = retention(Op::BeginWithHeads {
+        previous: None,
+        term: term.clone(),
+    }) else {
+        panic!("startup did not reserve guarded rows");
+    };
+    assert_eq!(heads.len(), 2);
+    let exact = store
+        .wire_queue_guard_evidence(&WireQueueGuardQuery::Exact {
+            recipient_id: head.recipient_id.clone(),
+            message_id: head.message_id.clone(),
+        })
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        proof.acknowledged,
+        WireQueueReceiptPin::from_evidence("ferris".into(), &exact)
+    );
+    attempt(&tail_message, &tail, &runtime, &proof, Claim::Held);
+    let ack = store
+        .update_wire_receipt_for_recipient_id(
+            &head.message_id,
+            &head.recipient_id,
+            DeliveryStatus::Acked,
+            false,
+            at.clone(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.prune_wire(At::from_unix_millis(20)).unwrap(), 0);
+    assert!(matches!(
+        retention(Op::Advance { term: term.clone(), pin: proof.acknowledged.clone() }),
+        Retention::AckHeld(evidence) if evidence.receipt == ack
+    ));
+
+    let mut stale_term = proof.clone();
+    stale_term.term = RevisionId(seq_iri(44));
+    let mut bad_ack = proof.clone();
+    bad_ack.acknowledged.message_seq += 1;
+    let mut wrong_key = proof.clone();
+    wrong_key.acknowledged.recipient_id = seq_iri(4);
+    let mut recycled_tail = proof.clone();
+    recycled_tail.tail_message_seq += 1;
+    for stale in [&stale_term, &bad_ack, &wrong_key, &recycled_tail] {
+        attempt(&tail_message, &tail, &runtime, stale, Claim::Held);
+    }
+    let mut wrong_tail = tail.clone();
+    wrong_tail.updated_at = At::from_unix_millis(21);
+    attempt(&tail_message, &wrong_tail, &runtime, &proof, Claim::Held);
+    wrong_tail = tail.clone();
+    wrong_tail.recipient_name = "fiona".into();
+    attempt(&tail_message, &wrong_tail, &runtime, &proof, Claim::Held);
+    wrong_tail = tail.clone();
+    wrong_tail.recipient_id = seq_iri(5);
+    attempt(&tail_message, &wrong_tail, &runtime, &proof, Claim::Held);
+
+    let mut wrong_selection = tail_message.clone();
+    wrong_selection.body = "A different envelope under the same key".into();
+    attempt(&wrong_selection, &tail, &runtime, &proof, Claim::Held);
+
+    // A guard written after the ACK observation must hold the dependent claim.
+    let late = wire_queue_startup_receipt(store, "ferris", 115);
+    assert_eq!(
+        store.arm_wire_queue_guard(&late, false).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    attempt(&tail_message, &tail, &runtime, &proof, Claim::Held);
+    assert!(store.clear_wire_queue_guard_after_no_spawn(&late).unwrap());
+    assert_eq!(
+        store.arm_wire_queue_guard(&tail, false).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    attempt(&tail_message, &tail, &runtime, &proof, Claim::Held);
+    assert!(store.clear_wire_queue_guard_after_no_spawn(&tail).unwrap());
+
+    // A matching vacant runtime revision is a real observation. The claim consumes
+    // only the directly admitted tail, so a repeat holds and A stays pinned.
+    attempt(&tail_message, &tail, &runtime, &proof, Claim::Claimed);
+    attempt(&tail_message, &tail, &runtime, &proof, Claim::Held);
+    assert!(matches!(
+        retention(Op::Observe { term: term.clone(), pin: proof.acknowledged.clone() }),
+        Retention::ExactReceipt(evidence) if evidence.receipt == ack
+    ));
+
+    let (next_message, mut receipts) = store
+        .send_wire_awaiting_daemon(args(130, direct.clone()))
+        .unwrap();
+    let next = receipts.remove(0);
+    let next_proof = tail_proof(proof.acknowledged.clone(), &next_message);
+    let observed = store
+        .upsert_state(crate::authority::authority_runtime_args(
+            runtime.slug.clone(),
+            serde_json::json!({"active": true}),
+            at.clone(),
+            "test",
+        ))
+        .unwrap();
+    let unrelated = WireDeliveryRuntime {
+        slug: "hosted-session-codex-fiona".into(),
+        head_revision: None,
+    };
+    attempt(&next_message, &next, &unrelated, &next_proof, Claim::Held);
+    attempt(
+        &next_message,
+        &next,
+        &runtime,
+        &next_proof,
+        Claim::RuntimeChanged,
+    );
+    let runtime = WireDeliveryRuntime {
+        head_revision: Some(observed.head_revision),
+        ..runtime
+    };
+    attempt(&next_message, &next, &runtime, &next_proof, Claim::Claimed);
+
+    let source = crate::mem::MemStore::default();
+    let (peer, peer_receipts) = source.send_wire(args(140, direct.clone())).unwrap();
+    store
+        .import_wire_batch_with_delivery(
+            std::slice::from_ref(&peer),
+            &peer_receipts,
+            Some(at.clone()),
+            &Default::default(),
+        )
+        .unwrap();
+    assert!(
+        store
+            .wire_peer_inbox_only_messages(&[&peer.id])
+            .unwrap()
+            .contains(&peer.id)
+    );
+    let peer_proof = tail_proof(proof.acknowledged.clone(), &peer);
+    attempt(&peer, &peer_receipts[0], &runtime, &peer_proof, Claim::Held);
+
+    store
+        .register_agent(crate::agent::RegisterAgentArgs {
+            display_name: "Ferris".into(),
+            email: None,
+            project: "ferroloop".into(),
+            role: crate::agent::AgentRole::Lead,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: at.clone(),
+            by: "owner".into(),
+        })
+        .unwrap();
+    let (group, group_receipts) = store
+        .send_wire_awaiting_daemon(args(150, WireAddress::All))
+        .unwrap();
+    let [group_receipt] = group_receipts.as_slice() else {
+        panic!("expected one group recipient");
+    };
+    assert_eq!(group_receipt.recipient_name, "ferris");
+    assert!(
+        store
+            .list_wire_delivery_admissions()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.message_id == group.id && entry.hosted.is_none())
+    );
+    let group_proof = tail_proof(proof.acknowledged.clone(), &group);
+    attempt(&group, group_receipt, &runtime, &group_proof, Claim::Held);
+
+    // Pre-arm holds can reserve A before the queue guard is ever written.
+    assert_eq!(
+        retention(Op::Forget {
+            term: term.clone(),
+            pin: proof.acknowledged.clone()
+        }),
+        Retention::Applied,
+    );
+    let prearm = wire_queue_startup_receipt(store, "ferris", 160);
+    let prearm_pin = WireQueueReceiptPin {
+        lane: "ferris".into(),
+        recipient_id: prearm.recipient_id.clone(),
+        message_id: prearm.message_id.clone(),
+        message_seq: sequence(&prearm.message_id),
+    };
+    assert!(!store.wire_queue_guarded(&prearm).unwrap());
+    assert!(matches!(
+        retention(Op::Pin {
+            term: term.clone(),
+            pin: prearm_pin.clone(),
+            expected: prearm.clone()
+        }),
+        Retention::ExactReceipt(_)
+    ));
+    let (last_message, mut receipts) = store.send_wire_awaiting_daemon(args(170, direct)).unwrap();
+    let last = receipts.remove(0);
+    let last_proof = tail_proof(prearm_pin.clone(), &last_message);
+    attempt(&last_message, &last, &runtime, &last_proof, Claim::Held);
+    store
+        .update_wire_receipt_for_recipient_id(
+            &prearm.message_id,
+            &prearm.recipient_id,
+            DeliveryStatus::Acked,
+            false,
+            at.clone(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!store.wire_queue_guarded(&prearm).unwrap());
+    assert!(matches!(
+        retention(Op::Advance {
+            term,
+            pin: prearm_pin
+        }),
+        Retention::AckHeld(_)
+    ));
+    attempt(&last_message, &last, &runtime, &last_proof, Claim::Claimed);
+}
+
+fn wire_send_enrollment_keeps_original_incarnation<S: MessageStore + AgentRegistry>(s: &S) {
+    use crate::agent::{AgentRole, RegisterAgentArgs};
+    use crate::ferrowire::{
+        DeliveryStatus, HostedDeliveryAdmission, MessageKind, MessageUrgency, SendWireArgs,
+        WireAddress, WireDeliveryAdmission, WireQueueGuardArm,
+    };
+    use crate::ids::{MessageId, RevisionId, seq_iri};
+    use crate::wire_queue_retention::{
+        WireQueueRetentionOp as Op, WireQueueRetentionResult as Result,
+    };
+
+    let send_at = At::from_unix_millis(20);
+    let queued_at = At::from_unix_millis(25);
+    let term = RevisionId(seq_iri(50));
+    let other_term = RevisionId(seq_iri(51));
+    let recipient = |name: &str| {
+        s.register_agent(RegisterAgentArgs {
+            display_name: name.into(),
+            email: None,
+            project: "ferroloop".into(),
+            role: AgentRole::Assistant,
+            extra_areas: vec![],
+            create_area: true,
+            replace: false,
+            at: At::from_unix_millis(1),
+            by: "owner".into(),
+        })
+        .unwrap()
+    };
+    let feira = recipient("Feira");
+    let fiona = recipient("Fiona");
+    let args = SendWireArgs {
+        id: Some(MessageId(seq_iri(500))),
+        sender_id: None,
+        sender_name: "ferris".into(),
+        sender_host: None,
+        to: WireAddress::AgentName("feira".into()),
+        kind: MessageKind::Mail,
+        urgency: MessageUrgency::Normal,
+        durable: false,
+        subject: "Fresh enrollment".into(),
+        body: "One scheduler message".into(),
+        reply_to: None,
+        thread_id: None,
+        deadline_at: None,
+        at: send_at.clone(),
+    };
+    let journal = || {
+        (
+            s.wire_messages_after(0).unwrap(),
+            s.wire_receipts_after(0).unwrap(),
+        )
+    };
+    let blank = journal();
+    assert!(
+        s.send_wire_enrolled(args.clone(), &term, queued_at.clone())
+            .is_err()
+    );
+    assert_eq!(journal(), blank);
+    let guard = wire_queue_startup_receipt(s, "feira", 501);
+    assert_eq!(
+        s.arm_wire_queue_guard(&guard, true).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    assert_eq!(
+        s.wire_queue_retention(&Op::Begin {
+            previous: None,
+            term: term.clone()
+        })
+        .unwrap(),
+        Result::Applied,
+    );
+
+    let before_direct = journal();
+    assert!(
+        s.send_wire_enrolled(args.clone(), &other_term, queued_at.clone())
+            .is_err()
+    );
+    assert_eq!(journal(), before_direct);
+    let direct = s
+        .send_wire_enrolled(args.clone(), &term, queued_at.clone())
+        .unwrap();
+    assert_eq!(direct.message_seq, before_direct.0[0].0 + 1);
+    let [direct_receipt] = direct.receipts.as_slice() else {
+        panic!("Expected one direct receipt");
+    };
+    assert_eq!(direct_receipt.recipient_id, feira.id.0);
+    assert_eq!(direct_receipt.status, DeliveryStatus::Pending);
+    assert_eq!(direct_receipt.attempts, 0);
+    assert_eq!(direct_receipt.updated_at, send_at);
+    assert_eq!(
+        s.wire_messages_after(before_direct.0[0].0).unwrap(),
+        vec![(direct.message_seq, direct.message.clone())]
+    );
+    assert_eq!(
+        s.list_wire_receipts(&direct.message.id).unwrap(),
+        direct.receipts
+    );
+    let [admission]: [WireDeliveryAdmission; 1] = s
+        .list_wire_delivery_admissions()
+        .unwrap()
+        .try_into()
+        .expect("one direct admission");
+    assert_eq!(admission.message_id, direct.message.id);
+    assert_eq!(admission.queued_at, queued_at);
+    assert_eq!(
+        admission.hosted,
+        Some(HostedDeliveryAdmission {
+            recipient_id: feira.id.0.clone(),
+            recipient_name: "feira".into(),
+            queued_at: queued_at.clone(),
+            allow_external: false,
+        })
+    );
+
+    let after_direct = journal();
+    let mut conflicting = args.clone();
+    conflicting.body = "Replacement body".into();
+    let mut invalid = args.clone();
+    invalid.id = None;
+    invalid.to = WireAddress::Group("missing".into());
+    for refused in [args.clone(), conflicting, invalid] {
+        assert!(
+            s.send_wire_enrolled(refused, &term, queued_at.clone())
+                .is_err()
+        );
+    }
+    assert_eq!(journal(), after_direct);
+    assert_eq!(s.list_wire_delivery_admissions().unwrap(), vec![admission]);
+
+    let mut group_args = args.clone();
+    group_args.id = None;
+    group_args.to = WireAddress::Area("ferroloop".into());
+    let group = s
+        .send_wire_enrolled(group_args.clone(), &term, queued_at.clone())
+        .unwrap();
+    assert_eq!(group.message_seq, direct.message_seq + 1);
+    assert_eq!(
+        group
+            .receipts
+            .iter()
+            .map(|receipt| (&receipt.recipient_id, receipt.recipient_name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(&feira.id.0, "feira"), (&fiona.id.0, "fiona")],
+    );
+    assert_eq!(s.list_wire_delivery_admissions().unwrap().len(), 1);
+    let (messages, receipts) = journal();
+    assert_eq!(
+        messages.last(),
+        Some(&(group.message_seq, group.message.clone()))
+    );
+    assert_eq!(
+        receipts[before_direct.1.len()..]
+            .iter()
+            .map(|(_, receipt)| receipt.clone())
+            .collect::<Vec<_>>(),
+        [direct.receipts.clone(), group.receipts].concat(),
+    );
+
+    s.update_wire_receipt_for_recipient_id(
+        &direct.message.id,
+        &direct_receipt.recipient_id,
+        DeliveryStatus::Acked,
+        false,
+        At::from_unix_millis(30),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.prune_wire(At::from_unix_millis(35)).unwrap(), 1);
+    s.import_wire_batch(std::slice::from_ref(&direct.message), &direct.receipts)
+        .unwrap();
+    assert_eq!(
+        s.list_wire_receipts(&direct.message.id).unwrap(),
+        direct.receipts
+    );
+    let recycled = s.wire_messages_after(group.message_seq).unwrap();
+    assert_eq!(recycled, vec![(group.message_seq + 1, direct.message)]);
+    assert!(recycled[0].0 > direct.message_seq);
+
+    assert_eq!(
+        s.wire_queue_retention(&Op::Retire { term: term.clone() })
+            .unwrap(),
+        Result::Applied
+    );
+    let retired = journal();
+    assert!(
+        s.send_wire_enrolled(group_args.clone(), &term, queued_at)
+            .is_err()
+    );
+    assert_eq!(journal(), retired);
+    assert!(s.send_wire(group_args).is_ok());
+}
+
+fn wire_queue_startup_receipt<S: MessageStore>(
+    store: &S,
+    recipient: &str,
+    id: u64,
+) -> crate::ferrowire::DeliveryReceipt {
+    use crate::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
+    use crate::ids::{MessageId, seq_iri};
+
+    let (_, mut receipts) = store
+        .send_wire(SendWireArgs {
+            id: Some(MessageId(seq_iri(id))),
+            sender_id: None,
+            sender_name: "jarvis".into(),
+            sender_host: None,
+            to: WireAddress::AgentName(recipient.into()),
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: false,
+            subject: "Wire startup reservation".into(),
+            body: "One guarded prompt".into(),
+            reply_to: None,
+            thread_id: None,
+            deadline_at: None,
+            at: At::from_unix_millis(10),
+        })
+        .unwrap();
+    receipts.remove(0)
+}
+
+fn wire_queue_startup_retention<S: MessageStore>(s: &S) {
+    use crate::ferrowire::{DeliveryStatus, WireQueueGuardArm, WireQueueGuardQuery};
+    use crate::ids::{RevisionId, seq_iri};
+    use crate::wire_queue_retention::{
+        WireQueueReceiptPin, WireQueueRetentionOp as Op, WireQueueRetentionResult as Result,
+        WireQueueStartupHead,
+    };
+
+    let ordinary = RevisionId(seq_iri(10));
+    let startup = RevisionId(seq_iri(11));
+    let next = RevisionId(seq_iri(12));
+    let begin = |previous, term: &RevisionId| Op::BeginWithHeads {
+        previous,
+        term: term.clone(),
+    };
+    let operate = |op| s.wire_queue_retention(&op).unwrap();
+    assert_eq!(operate(begin(None, &startup)), Result::Inactive);
+
+    let younger = wire_queue_startup_receipt(s, "ferris", 120);
+    let other_lane = wire_queue_startup_receipt(s, "fiona", 110);
+    let oldest = wire_queue_startup_receipt(s, "ferris", 100);
+    let unrelated = wire_queue_startup_receipt(s, "feira", 130);
+    for receipt in [&younger, &other_lane, &oldest] {
+        assert_eq!(
+            s.arm_wire_queue_guard(receipt, true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+    }
+    let ordinary_begin = Op::Begin {
+        previous: None,
+        term: ordinary.clone(),
+    };
+    assert_eq!(operate(ordinary_begin), Result::Applied);
+    assert_eq!(
+        operate(begin(None, &ordinary)),
+        Result::TermMismatch(Some(ordinary.clone()))
+    );
+    let expected = |receipt: &crate::ferrowire::DeliveryReceipt| {
+        let evidence = s
+            .wire_queue_guard_evidence(&WireQueueGuardQuery::Exact {
+                recipient_id: receipt.recipient_id.clone(),
+                message_id: receipt.message_id.clone(),
+            })
+            .unwrap()
+            .remove(0);
+        let pin = WireQueueReceiptPin::from_evidence(receipt.recipient_name.clone(), &evidence);
+        WireQueueStartupHead { pin, evidence }
+    };
+    let mut initial = vec![expected(&oldest), expected(&other_lane)];
+    assert_eq!(
+        operate(begin(Some(ordinary.clone()), &startup)),
+        Result::StartupHeads(initial.clone())
+    );
+    assert_eq!(
+        operate(Op::Begin {
+            previous: Some(ordinary.clone()),
+            term: startup.clone(),
+        }),
+        Result::TermMismatch(Some(startup.clone()))
+    );
+
+    // Commit the ACK and prune before startup installs any in-memory fence.
+    let ack = |receipt: &crate::ferrowire::DeliveryReceipt| {
+        s.update_wire_receipt_for_recipient_id(
+            &receipt.message_id,
+            &receipt.recipient_id,
+            DeliveryStatus::Acked,
+            false,
+            At::from_unix_millis(12),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    initial[0].evidence.receipt = ack(&oldest);
+    ack(&unrelated);
+    let cutoff = At::from_unix_millis(20);
+    assert_eq!(s.prune_wire(cutoff.clone()).unwrap(), 1);
+    assert!(s.get_wire_message(&unrelated.message_id).unwrap().is_none());
+    assert_eq!(
+        s.list_wire_receipts(&oldest.message_id).unwrap(),
+        vec![initial[0].evidence.receipt.clone()]
+    );
+    // The same term returns its original keys, with current ACK evidence. A
+    // new scan would instead choose the younger Pending receipt for Ferris.
+    assert_eq!(
+        operate(begin(Some(ordinary.clone()), &startup)),
+        Result::StartupHeads(initial)
+    );
+    assert_eq!(
+        operate(begin(Some(startup.clone()), &next)),
+        Result::StartupHeads(vec![expected(&other_lane), expected(&younger)])
+    );
+    assert_eq!(
+        operate(begin(Some(ordinary), &startup)),
+        Result::TermMismatch(Some(next)),
+    );
+    assert_eq!(s.prune_wire(cutoff).unwrap(), 1);
+    assert!(s.get_wire_message(&oldest.message_id).unwrap().is_none());
+}
+
+fn wire_queue_startup_retention_refuses_incomplete_inventory<S: MessageStore>(s: &S) {
+    use crate::ferrowire::{DeliveryStatus, WireQueueGuardArm};
+    use crate::ids::{RevisionId, seq_iri};
+    use crate::wire_queue_retention::{
+        WIRE_QUEUE_STARTUP_HEAD_LIMIT, WireQueueRetentionOp as Op,
+        WireQueueRetentionResult as Result,
+    };
+
+    let initial = RevisionId(seq_iri(20));
+    let startup = RevisionId(seq_iri(21));
+    for index in 0..WIRE_QUEUE_STARTUP_HEAD_LIMIT {
+        let receipt =
+            wire_queue_startup_receipt(s, &format!("startup-{index}"), index as u64 + 100);
+        assert_eq!(
+            s.arm_wire_queue_guard(&receipt, true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+    }
+    let existing = Op::BeginWithHeads {
+        previous: None,
+        term: initial.clone(),
+    };
+    let bounded = s.wire_queue_retention(&existing).unwrap();
+    assert!(matches!(&bounded, Result::StartupHeads(heads)
+        if heads.len() == WIRE_QUEUE_STARTUP_HEAD_LIMIT));
+    let extra = wire_queue_startup_receipt(s, "startup-extra", 1000);
+    assert_eq!(
+        s.arm_wire_queue_guard(&extra, true).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    assert!(matches!(
+        s.wire_queue_retention(&Op::BeginWithHeads {
+            previous: Some(initial.clone()),
+            term: startup.clone(),
+        }),
+        Err(StoreError::InvalidState(_))
+    ));
+    // The incomplete inventory must not consume the term CAS.
+    assert_eq!(
+        s.wire_queue_retention(&Op::Retire { term: startup })
+            .unwrap(),
+        Result::TermMismatch(Some(initial.clone()))
+    );
+    assert_eq!(s.wire_queue_retention(&existing).unwrap(), bounded);
+
+    // An existing lane can advance even while startup's global inventory
+    // cannot represent all guarded lanes.
+    let extra = wire_queue_startup_receipt(s, "startup-extra-2", 1001);
+    let successor = wire_queue_startup_receipt(s, "startup-0", 1002);
+    for receipt in [&extra, &successor] {
+        assert_eq!(
+            s.arm_wire_queue_guard(receipt, true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+    }
+    let Result::StartupHeads(heads) = bounded else {
+        panic!("expected the original bounded inventory");
+    };
+    let old = &heads[0].pin;
+    s.update_wire_receipt_for_recipient_id(
+        &old.message_id,
+        &old.recipient_id,
+        DeliveryStatus::Acked,
+        false,
+        At::from_unix_millis(12),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        s.wire_queue_retention(&Op::Advance { term: initial, pin: old.clone() }).unwrap(),
+        Result::Advanced { pin, evidence } if pin.message_id == successor.message_id && evidence.receipt == successor
+    ));
+}
+
+fn wire_queue_startup_retention_refuses_invalid_lane<S: MessageStore>(s: &S) {
+    use crate::ferrowire::WireQueueGuardArm;
+    use crate::ids::{RevisionId, seq_iri};
+    use crate::wire_queue_retention::{
+        WireQueueRetentionOp as Op, WireQueueRetentionResult as Result,
+    };
+
+    let mut receipt = wire_queue_startup_receipt(s, "ferris", 100);
+    assert_eq!(
+        s.arm_wire_queue_guard(&receipt, true).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    receipt.recipient_name = " ".into();
+    assert_eq!(
+        s.import_wire_batch(&[], &[receipt])
+            .unwrap()
+            .imported_receipts,
+        1
+    );
+    let term = RevisionId(seq_iri(30));
+    assert!(matches!(
+        s.wire_queue_retention(&Op::BeginWithHeads {
+            previous: None,
+            term: term.clone(),
+        }),
+        Err(StoreError::Decode(_))
+    ));
+    assert_eq!(
+        s.wire_queue_retention(&Op::Retire { term }).unwrap(),
+        Result::TermMismatch(None)
+    );
+}
+
+fn wire_queue_retention_advance<S: MessageStore>(s: &S, successor_acked_first: bool) {
+    use crate::ferrowire::{
+        DeliveryReceipt, DeliveryStatus, WireQueueGuardArm, WireQueueGuardQuery,
+    };
+    use crate::ids::{RevisionId, seq_iri};
+    use crate::wire_queue_retention::{
+        WireQueueReceiptPin, WireQueueRetentionOp as Op, WireQueueRetentionResult as Result,
+        WireQueueStartupHead,
+    };
+
+    let term = RevisionId(seq_iri(40));
+    let previous = RevisionId(seq_iri(39));
+    let operate = |op| s.wire_queue_retention(&op).unwrap();
+    let begin = Op::BeginWithHeads {
+        previous: None,
+        term: term.clone(),
+    };
+    let advance = |pin: &WireQueueReceiptPin| Op::Advance {
+        term: term.clone(),
+        pin: pin.clone(),
+    };
+    let observe = |pin: &WireQueueReceiptPin| Op::Observe {
+        term: term.clone(),
+        pin: pin.clone(),
+    };
+    let update = |receipt: &DeliveryReceipt, status| {
+        s.update_wire_receipt_for_recipient_id(
+            &receipt.message_id,
+            &receipt.recipient_id,
+            status,
+            false,
+            At::from_unix_millis(12),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let head = |receipt: &DeliveryReceipt, lane: &str| {
+        let evidence = s
+            .wire_queue_guard_evidence(&WireQueueGuardQuery::Exact {
+                recipient_id: receipt.recipient_id.clone(),
+                message_id: receipt.message_id.clone(),
+            })
+            .unwrap()
+            .remove(0);
+        let pin = WireQueueReceiptPin::from_evidence(lane.into(), &evidence);
+        WireQueueStartupHead { pin, evidence }
+    };
+
+    // Send in a different order than the scheduler's Inbox ordering.
+    let tail = wire_queue_startup_receipt(s, "ferris", 150);
+    let other = wire_queue_startup_receipt(s, "fiona", 140);
+    let successor = wire_queue_startup_receipt(s, "ferris", 130);
+    let oldest = wire_queue_startup_receipt(s, "ferris", 110);
+    let unrelated = wire_queue_startup_receipt(s, "feira", 100);
+    let unguarded = wire_queue_startup_receipt(s, "ferris", 120);
+    let other_first = wire_queue_startup_receipt(s, "wesley", 95);
+    let mut tied = successor.clone();
+    tied.recipient_id = seq_iri(11);
+    assert_eq!(
+        s.import_wire_batch(&[], std::slice::from_ref(&tied))
+            .unwrap()
+            .imported_receipts,
+        1
+    );
+    for receipt in [&tail, &other, &successor, &oldest, &tied, &other_first] {
+        assert_eq!(
+            s.arm_wire_queue_guard(receipt, true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+    }
+
+    let mut initial = head(&oldest, "ferris");
+    let other_head = head(&other, "fiona");
+    let other_first_head = head(&other_first, "wesley");
+    let oldest_message = s.get_wire_message(&oldest.message_id).unwrap().unwrap();
+    let first_pin = &initial.pin;
+    assert_eq!(
+        operate(begin.clone()),
+        Result::StartupHeads(vec![
+            other_first_head.clone(),
+            initial.clone(),
+            other_head.clone()
+        ])
+    );
+
+    let mut wrong_ack = oldest.clone();
+    wrong_ack.recipient_id = seq_iri(42);
+    wrong_ack.status = DeliveryStatus::Acked;
+    wrong_ack.updated_at = At::from_unix_millis(11);
+    wrong_ack.acked_at = Some(wrong_ack.updated_at.clone());
+    assert_eq!(
+        s.import_wire_batch(&[], &[wrong_ack])
+            .unwrap()
+            .imported_receipts,
+        1
+    );
+    assert_eq!(operate(advance(first_pin)), Result::Missing);
+    update(&oldest, DeliveryStatus::Expired);
+    assert_eq!(operate(advance(first_pin)), Result::Missing);
+
+    let mut renamed_ack = oldest.clone();
+    renamed_ack.recipient_name = "earlier-name".into();
+    renamed_ack.status = DeliveryStatus::Acked;
+    renamed_ack.updated_at = At::from_unix_millis(12);
+    renamed_ack.acked_at = Some(renamed_ack.updated_at.clone());
+    assert_eq!(
+        s.import_wire_batch(&[], std::slice::from_ref(&renamed_ack))
+            .unwrap()
+            .imported_receipts,
+        1
+    );
+    initial.evidence.receipt = renamed_ack;
+    for mismatch in [
+        WireQueueReceiptPin {
+            recipient_id: seq_iri(42),
+            ..first_pin.clone()
+        },
+        WireQueueReceiptPin {
+            message_id: successor.message_id.clone(),
+            ..first_pin.clone()
+        },
+        WireQueueReceiptPin {
+            message_seq: first_pin.message_seq + 1,
+            ..first_pin.clone()
+        },
+        WireQueueReceiptPin {
+            lane: "earlier-name".into(),
+            ..first_pin.clone()
+        },
+    ] {
+        assert_eq!(operate(advance(&mismatch)), Result::Missing);
+    }
+    assert_eq!(
+        operate(Op::Advance {
+            term: previous,
+            pin: first_pin.clone()
+        }),
+        Result::TermMismatch(Some(term.clone()))
+    );
+
+    update(&unrelated, DeliveryStatus::Acked);
+    if successor_acked_first {
+        update(&successor, DeliveryStatus::Acked);
+        update(&tied, DeliveryStatus::Acked);
+    }
+    let cutoff = At::from_unix_millis(20);
+    assert_eq!(
+        s.prune_wire(cutoff.clone()).unwrap(),
+        if successor_acked_first { 2 } else { 1 }
+    );
+    assert!(s.get_wire_message(&unrelated.message_id).unwrap().is_none());
+    assert_eq!(
+        operate(observe(first_pin)),
+        Result::ExactReceipt(initial.evidence.clone())
+    );
+    let selected = if successor_acked_first {
+        &tail
+    } else {
+        [&successor, &tied]
+            .into_iter()
+            .min_by(|left, right| left.recipient_id.cmp(&right.recipient_id))
+            .unwrap()
+    };
+    let mut next = head(selected, "ferris");
+    assert_eq!(
+        operate(advance(first_pin)),
+        Result::Advanced {
+            pin: next.pin.clone(),
+            evidence: next.evidence.clone()
+        }
+    );
+    // A retry after a lost response must not turn the old ACK into release evidence.
+    assert_eq!(operate(advance(first_pin)), Result::Missing);
+    assert_eq!(operate(observe(first_pin)), Result::Missing);
+    assert_eq!(
+        operate(begin),
+        Result::StartupHeads(vec![other_first_head, next.clone(), other_head.clone()])
+    );
+
+    next.evidence.receipt = update(selected, DeliveryStatus::Acked);
+    if !successor_acked_first {
+        let sibling = if selected == &successor {
+            &tied
+        } else {
+            &successor
+        };
+        update(sibling, DeliveryStatus::Acked);
+        // Leave the later lane receipt outside the guarded successor set.
+        assert!(s.clear_wire_queue_guard_after_no_spawn(&tail).unwrap());
+    }
+    // An ACK after promotion is protected across prune, even if every receipt
+    // for its envelope is now terminal.
+    assert_eq!(s.prune_wire(cutoff.clone()).unwrap(), 1);
+    assert!(s.get_wire_message(&oldest.message_id).unwrap().is_none());
+    assert_eq!(
+        operate(advance(&next.pin)),
+        Result::AckHeld(next.evidence.clone())
+    );
+    assert_eq!(
+        operate(advance(&next.pin)),
+        Result::AckHeld(next.evidence.clone())
+    );
+    assert_eq!(
+        operate(observe(&other_head.pin)),
+        Result::ExactReceipt(other_head.evidence)
+    );
+    assert_eq!(s.prune_wire(cutoff).unwrap(), 0);
+    assert!(s.get_wire_message(&selected.message_id).unwrap().is_some());
+    assert!(s.get_wire_message(&unguarded.message_id).unwrap().is_some());
+
+    // Reimporting A reuses its key, but never its local message incarnation.
+    assert_eq!(
+        operate(Op::Forget {
+            term: term.clone(),
+            pin: next.pin
+        }),
+        Result::Applied
+    );
+    assert_eq!(
+        s.import_wire_batch(&[oldest_message], std::slice::from_ref(&oldest))
+            .unwrap()
+            .imported_messages,
+        1
+    );
+    assert_eq!(
+        s.arm_wire_queue_guard(&oldest, true).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    let recycled = head(&oldest, "ferris");
+    assert_ne!(recycled.pin.message_seq, first_pin.message_seq);
+    assert_eq!(
+        operate(Op::Pin {
+            term: term.clone(),
+            pin: recycled.pin.clone(),
+            expected: oldest.clone(),
+        }),
+        Result::ExactReceipt(recycled.evidence)
+    );
+    let ack = update(&oldest, DeliveryStatus::Acked);
+    assert_eq!(operate(advance(first_pin)), Result::Missing);
+    assert!(matches!(operate(advance(&recycled.pin)), Result::AckHeld(row) if row.receipt == ack));
+    assert_eq!(operate(Op::Retire { term: term.clone() }), Result::Applied);
+    assert_eq!(
+        operate(advance(&recycled.pin)),
+        Result::TermMismatch(Some(term.clone()))
+    );
+}
+
+fn wire_queue_retention_advance_refuses_invalid_inventory<S: MessageStore>(s: &S) {
+    use crate::ferrowire::{DeliveryStatus, WireQueueGuardArm};
+    use crate::ids::{RevisionId, seq_iri};
+    use crate::wire_queue_retention::{
+        WireQueueRetentionOp as Op, WireQueueRetentionResult as Result,
+    };
+
+    let first = wire_queue_startup_receipt(s, "ferris", 100);
+    let mut later = wire_queue_startup_receipt(s, "ferris", 101);
+    for receipt in [&first, &later] {
+        assert_eq!(
+            s.arm_wire_queue_guard(receipt, true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+    }
+    let term = RevisionId(seq_iri(60));
+    let operate = |op| s.wire_queue_retention(&op).unwrap();
+    let Result::StartupHeads(mut heads) = operate(Op::BeginWithHeads {
+        previous: None,
+        term: term.clone(),
+    }) else {
+        panic!("expected exact startup reservation");
+    };
+    let mut head = heads.remove(0);
+    head.evidence.receipt = s
+        .update_wire_receipt_for_recipient_id(
+            &first.message_id,
+            &first.recipient_id,
+            DeliveryStatus::Acked,
+            false,
+            At::from_unix_millis(12),
+        )
+        .unwrap()
+        .unwrap();
+    later.recipient_name = " ".into();
+    assert_eq!(
+        s.import_wire_batch(&[], &[later])
+            .unwrap()
+            .imported_receipts,
+        1
+    );
+    assert!(matches!(
+        s.wire_queue_retention(&Op::Advance {
+            term: term.clone(),
+            pin: head.pin.clone()
+        }),
+        Err(StoreError::Decode(_))
+    ));
+    assert_eq!(s.prune_wire(At::from_unix_millis(20)).unwrap(), 0);
+    assert_eq!(
+        operate(Op::Observe {
+            term,
+            pin: head.pin
+        }),
+        Result::ExactReceipt(head.evidence)
+    );
+}
+
 /// A cursor at `u64::MAX` reads nothing from each of the four logs, whatever the
 /// store holds: it is "after the last", never an overflow of `cursor + 1`. The
 /// store is given one row in every log first, so a store that returns early
@@ -5931,6 +7190,314 @@ fn claim_only_unattempted_direct_wire_with_exact_runtime_and_recipient<
         .unwrap();
     assert!(!s.claim_wire_delivery(&pending_receipts[0]).unwrap());
     s.clear_wire_awaiting_daemon(&pending.id).unwrap();
+}
+
+fn wire_queue_guard_is_exact_and_survives_receipt_updates<S: MessageStore>(s: &S) {
+    use crate::ferrowire::{
+        DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs, WireAddress, WireQueueGuardArm,
+        WireQueueGuardEvidence, WireQueueGuardQuery,
+    };
+
+    let pending = WireQueueGuardQuery::Pending;
+    assert!(s.wire_queue_guard_evidence(&pending).unwrap().is_empty());
+    let at = At::from_unix_millis(10);
+    let (message, mut receipts) = s
+        .send_wire_recover_hosted(
+            SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "jarvis".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("ferris".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: false,
+                subject: "Exact queue guard".into(),
+                body: "Guard only one receipt".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: at.clone(),
+            },
+            at,
+        )
+        .unwrap();
+    let receipt = receipts.remove(0);
+    let exact = |receipt: &crate::ferrowire::DeliveryReceipt| WireQueueGuardQuery::Exact {
+        recipient_id: receipt.recipient_id.clone(),
+        message_id: receipt.message_id.clone(),
+    };
+    assert!(
+        s.wire_queue_guard_evidence(&exact(&receipt))
+            .unwrap()
+            .is_empty()
+    );
+    let message_ids = [&message.id];
+    assert_eq!(
+        s.wire_unattempted_delivery_proofs(&message_ids)
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&receipt)
+    );
+    assert!(!s.wire_queue_guarded(&receipt).unwrap());
+    assert_eq!(
+        s.arm_wire_queue_guard(&receipt, false).unwrap(),
+        WireQueueGuardArm::Inactive
+    );
+    let mut stale = receipt.clone();
+    stale.recipient_name = "other".into();
+    assert_eq!(
+        s.arm_wire_queue_guard(&stale, true).unwrap(),
+        WireQueueGuardArm::ReceiptChanged
+    );
+
+    // A peer may add another Inbox row for the same message. Guard only the
+    // row the pending native operation actually belongs to.
+    let mut other = receipt.clone();
+    other.recipient_id = crate::ids::seq_iri(12345);
+    assert_eq!(
+        s.import_wire_batch(&[], std::slice::from_ref(&other))
+            .unwrap()
+            .imported_receipts,
+        1
+    );
+    assert_eq!(
+        s.arm_wire_queue_guard(&receipt, true).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    assert_eq!(
+        s.arm_wire_queue_guard(&receipt, false).unwrap(),
+        WireQueueGuardArm::AlreadyGuarded
+    );
+    assert!(s.wire_queue_guarded(&receipt).unwrap());
+    assert!(!s.wire_queue_guarded(&other).unwrap());
+    let mut evidence = s.wire_queue_guard_evidence(&pending).unwrap();
+    assert_eq!(evidence.len(), 1);
+    let WireQueueGuardEvidence {
+        receipt: guarded,
+        message_seq,
+    } = evidence.remove(0);
+    assert_eq!(guarded, receipt);
+    assert!(message_seq > 0);
+    assert!(
+        s.wire_queue_guard_evidence(&exact(&other))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!s.claim_wire_delivery(&receipt).unwrap());
+    assert!(
+        s.wire_unattempted_delivery_proofs(&message_ids)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!s.clear_wire_queue_guard_after_no_spawn(&stale).unwrap());
+    assert!(s.clear_wire_queue_guard_after_no_spawn(&receipt).unwrap());
+    assert!(!s.clear_wire_queue_guard_after_no_spawn(&receipt).unwrap());
+    assert!(s.wire_queue_guard_evidence(&pending).unwrap().is_empty());
+    assert_eq!(
+        s.wire_unattempted_delivery_proofs(&message_ids)
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&receipt)
+    );
+
+    let attempted = s
+        .update_wire_receipt_for_recipient_id(
+            &message.id,
+            &receipt.recipient_id,
+            DeliveryStatus::Pending,
+            true,
+            At::from_unix_millis(11),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempted.attempts, 1);
+    assert_eq!(attempted.recipient_id, receipt.recipient_id);
+    assert!(s.list_wire_receipts(&message.id).unwrap().contains(&other));
+    assert_eq!(
+        s.arm_wire_queue_guard(&receipt, false).unwrap(),
+        WireQueueGuardArm::ReceiptChanged
+    );
+    assert_eq!(
+        s.arm_wire_queue_guard(&attempted, false).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    assert!(!s.clear_wire_queue_guard_after_no_spawn(&receipt).unwrap());
+    let expired = s
+        .update_wire_receipt_for_recipient_id(
+            &message.id,
+            &receipt.recipient_id,
+            DeliveryStatus::Expired,
+            false,
+            At::from_unix_millis(12),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(s.wire_queue_guard_evidence(&pending).unwrap().is_empty());
+    assert_eq!(
+        s.wire_queue_guard_evidence(&exact(&receipt)).unwrap(),
+        vec![WireQueueGuardEvidence {
+            receipt: expired,
+            message_seq,
+        }],
+    );
+    let acknowledged = s
+        .update_wire_receipt_for_recipient_id(
+            &message.id,
+            &receipt.recipient_id,
+            DeliveryStatus::Acked,
+            false,
+            At::from_unix_millis(13),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(s.wire_queue_guarded(&acknowledged).unwrap());
+    assert_eq!(
+        s.wire_queue_guard_evidence(&exact(&receipt)).unwrap(),
+        vec![WireQueueGuardEvidence {
+            receipt: acknowledged.clone(),
+            message_seq,
+        }],
+    );
+    assert!(!s.clear_wire_queue_guard_after_no_spawn(&attempted).unwrap());
+    assert_eq!(
+        s.arm_wire_queue_guard(&acknowledged, true).unwrap(),
+        WireQueueGuardArm::ReceiptChanged
+    );
+
+    other.status = DeliveryStatus::Acked;
+    other.acked_at = Some(other.updated_at.clone());
+    s.import_wire_batch(&[], &[other]).unwrap();
+    assert_eq!(s.prune_wire(At::from_unix_millis(14)).unwrap(), 1);
+    assert!(!s.wire_queue_guarded(&acknowledged).unwrap());
+    assert!(
+        s.wire_queue_guard_evidence(&exact(&receipt))
+            .unwrap()
+            .is_empty()
+    );
+
+    s.import_wire_batch(&[message], std::slice::from_ref(&receipt))
+        .unwrap();
+    assert_eq!(
+        s.arm_wire_queue_guard(&receipt, false).unwrap(),
+        WireQueueGuardArm::Armed
+    );
+    let mut reimported = s.wire_queue_guard_evidence(&exact(&receipt)).unwrap();
+    assert_eq!(reimported.len(), 1);
+    let reimported = reimported.remove(0);
+    assert_eq!(reimported.receipt, receipt);
+    assert!(reimported.message_seq > message_seq);
+}
+
+fn wire_queue_guard_inventory_is_bounded_by_recipient_heads<S: MessageStore>(s: &S) {
+    use crate::ferrowire::{
+        DeliveryReceipt, DeliveryStatus, MessageKind, MessageUrgency, SendWireArgs,
+        WIRE_QUEUE_GUARD_BATCH_LIMIT, WireAddress, WireQueueGuardArm, WireQueueGuardQuery,
+    };
+    use crate::ids::MessageId;
+
+    let at = At::from_unix_millis(10);
+    let (template, _) = s
+        .send_wire(SendWireArgs {
+            id: None,
+            sender_id: None,
+            sender_name: "jarvis".into(),
+            sender_host: None,
+            to: WireAddress::All,
+            kind: MessageKind::Mail,
+            urgency: MessageUrgency::Normal,
+            durable: false,
+            subject: "Guard inventory".into(),
+            body: "One head per scheduler name".into(),
+            reply_to: None,
+            thread_id: None,
+            deadline_at: None,
+            at: at.clone(),
+        })
+        .unwrap();
+    let limit = WIRE_QUEUE_GUARD_BATCH_LIMIT as u64;
+    // Import in reverse ID order so sequence and Inbox order disagree.
+    let messages: Vec<_> = (0..=limit + 4)
+        .rev()
+        .map(|index| {
+            let mut message = template.clone();
+            message.id = MessageId(seq_iri(0x7000 + index));
+            message.thread_id = message.id.clone();
+            message
+        })
+        .collect();
+    let receipt = |index, recipient, name: &str| DeliveryReceipt {
+        message_id: MessageId(seq_iri(0x7000 + index)),
+        recipient_id: seq_iri(recipient),
+        recipient_name: name.into(),
+        status: DeliveryStatus::Pending,
+        attempts: 0,
+        updated_at: at.clone(),
+        acked_at: None,
+    };
+    let expired = receipt(0, 5, "FeRRis");
+    let acked = receipt(1, 5, " ferris ");
+    let blank = receipt(2, 4, "  ");
+    let ferris = receipt(3, 7, " Ferris ");
+    let duplicate = receipt(3, 9, "FERRIS");
+    let jarvis = receipt(4, 1, "Jarvis");
+    let receipts = [
+        expired.clone(),
+        acked.clone(),
+        blank.clone(),
+        ferris.clone(),
+        duplicate.clone(),
+        jarvis.clone(),
+    ]
+    .into_iter()
+    .chain((5..=limit + 4).map(|index| receipt(index, 6, "ferris")))
+    .collect::<Vec<_>>();
+    let report = s.import_wire_batch(&messages, &receipts).unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(report.imported_receipts, receipts.len());
+    for row in &receipts {
+        assert_eq!(
+            s.arm_wire_queue_guard(row, true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+    }
+    let exact = |row: &DeliveryReceipt| {
+        let evidence = s
+            .wire_queue_guard_evidence(&WireQueueGuardQuery::Exact {
+                recipient_id: row.recipient_id.clone(),
+                message_id: row.message_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(evidence.len(), 1);
+        evidence.into_iter().next().unwrap()
+    };
+    for (row, status) in [
+        (expired, DeliveryStatus::Expired),
+        (acked, DeliveryStatus::Acked),
+    ] {
+        let advanced = s
+            .update_wire_receipt_for_recipient_id(
+                &row.message_id,
+                &row.recipient_id,
+                status,
+                false,
+                At::from_unix_millis(11),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact(&row).receipt, advanced);
+    }
+    let pending = || {
+        s.wire_queue_guard_evidence(&WireQueueGuardQuery::Pending)
+            .unwrap()
+    };
+    let first = exact(&ferris);
+    let other_name = exact(&jarvis);
+    assert!(first.message_seq > other_name.message_seq);
+    assert_eq!(pending(), vec![first, other_name.clone()]);
+    assert_eq!(exact(&blank).receipt, blank);
+    assert!(s.clear_wire_queue_guard_after_no_spawn(&ferris).unwrap());
+    assert_eq!(pending(), vec![exact(&duplicate), other_name]);
 }
 
 fn prune_wire_removes_only_acked_or_expired_transient_messages_before_cutoff<S: MessageStore>(

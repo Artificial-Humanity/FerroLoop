@@ -67,6 +67,7 @@ uuid.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+fl-wire = { path = "../wire", features = ["wire-test-isolation"] }
 fl-host-proto = { path = "../../submodules/FerroHost/proto", features = ["hub-test-isolation"] }
 # Real catalogs and host adapters for verifying the compiled launch plans in tests (#667).
 fl-vendor-adapter-compat = { path = "../vendor-adapter-compat" }

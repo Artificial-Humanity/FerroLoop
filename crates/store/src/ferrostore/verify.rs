@@ -32,7 +32,7 @@ use super::doc::{self, SCHEMA_COLLECTION, SCHEMA_KEY};
 use super::state::DocState;
 use super::{FerroStore, Inner};
 use crate::{RedbStore, backend, decode};
-use fl_core::ferrowire::{ThreadId, WireFilter};
+use fl_core::ferrowire::{DeliveryReceipt, ThreadId, WireFilter};
 use fl_core::ids::{GateId, MessageId, ProjectId, StateId};
 use fl_core::iri::Iri;
 use fl_core::split::{LedgerCache, Outbox};
@@ -42,7 +42,7 @@ use fl_core::store::{
 use redb::{
     MultimapTableHandle, ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,11 +122,13 @@ pub fn verify_redb_vs_ferrostore(
 /// 3. `fsync` the file; 4. move it to `fls_path`; 5. `fsync` the directory;
 /// 6. `chmod 0400` the `.redb`, which is kept.
 ///
-/// The `.redb` is held open, and so keeps redb's exclusive lock, from before
-/// the copy until after the `chmod`: no other process can write it once it is
-/// copied, so nothing written to it is missing from the published `.fls`.
+/// A read-only source check refuses a Redb with local Wire queue receipt
+/// reservations or a retired term. No migration currently transfers that state.
+/// A single read-only Redb handle holds the source's shared lock from that
+/// check through the copy, verification and `chmod`. Writers cannot open the
+/// source in that interval, so the published `.fls` includes all its writes.
 ///
-/// First, it removes this target's stale temp files: regular files beside
+/// Before the copy, it removes this target's stale temp files: regular files beside
 /// `fls_path`, not symlinks, whose names have the step 1 form for this
 /// `fls_path`, owned by this user and not modified for 24 hours (a crashed
 /// migration's leftovers). A sweep that fails is a warning on stderr.
@@ -441,7 +443,6 @@ fn migrate_verified_hooked(
     chmod: impl FnOnce(&Path) -> std::io::Result<()>,
     unlink: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<ParityReport, MigrateFailure> {
-    sweep_stale_temps(fls_path);
     if std::fs::symlink_metadata(fls_path).is_ok() {
         return Err(backend(format!(
             "{} already exists: a verified migration only creates a new store",
@@ -494,6 +495,11 @@ fn migrate_into(
     chmod: impl FnOnce(&Path) -> std::io::Result<()>,
     unlink: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<ParityReport, MigrateFailure> {
+    // Hold the read-only source lock through publication or cleanup. A writer
+    // cannot enter between the retention preflight and the copy.
+    let src = RedbStore::open_read_only(redb_path, 200)?;
+    super::migrate::preflight_wire_retention(&src)?;
+    sweep_stale_temps(fls_path);
     // `create_new` is `O_EXCL`: a taken name fails here and is not touched.
     let held = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -515,12 +521,6 @@ fn migrate_into(
         err
     };
 
-    // Invariant: `src` holds redb's exclusive lock on the `.redb` from before
-    // the copy until after the `chmod`, and is dropped only once the steps
-    // below (and any temp cleanup or unpublish on their error paths) are
-    // done, so no other process can write the `.redb` after it was copied
-    // while the `.fls` it was copied into is published.
-    let src = RedbStore::open(redb_path).map_err(cleanup)?;
     let result = (|| -> Result<ParityReport, MigrateFailure> {
         let report = {
             let dst = FerroStore::open(temp).map_err(cleanup)?;
@@ -850,7 +850,7 @@ fn redb_table(tx: &redb::ReadTransaction, name: &str) -> Result<Option<Rows>, St
         doc::WIRE_CLAIMED_HOSTED | doc::WIRE_PEER_INBOX_ONLY => {
             redb_rows!(tx, name, &str, (), |k, _v| Ok((k.to_string(), Value::Null)))
         }
-        doc::WIRE_THREADS | doc::WIRE_REPLIES => {
+        doc::WIRE_THREADS | doc::WIRE_REPLIES | doc::WIRE_QUEUE_GUARD => {
             redb_rows!(tx, name, (&str, &str), (), |k, _v| Ok((
                 pair(k.0, k.1),
                 Value::Null
@@ -878,7 +878,7 @@ fn redb_table(tx: &redb::ReadTransaction, name: &str) -> Result<Option<Rows>, St
 }
 
 /// Every redb table `migrate.rs` copies, in its order.
-const COPIED: [&str; 49] = [
+const COPIED: [&str; 50] = [
     doc::META,
     doc::IDS,
     doc::ALIASES,
@@ -925,6 +925,7 @@ const COPIED: [&str; 49] = [
     doc::WIRE_AWAITING_HOSTED,
     doc::WIRE_CLAIMED_HOSTED,
     doc::WIRE_PEER_INBOX_ONLY,
+    doc::WIRE_QUEUE_GUARD,
     doc::WORKFLOW_DEFS,
     doc::WORKFLOW_SLUGS,
     doc::WORKFLOW_RUNS,
@@ -968,6 +969,26 @@ fn table_parity(src: &RedbStore, state: &DocState) -> Result<Vec<TableParity>, S
                             "FerroStore inbox-only Wire message {id} has a {waiting} admission"
                         )));
                     }
+                }
+            }
+        }
+        if name == doc::WIRE_QUEUE_GUARD && !ferro.is_empty() {
+            let schema =
+                doc::schema_version_in(|collection, id| state.docs.get(collection, id).cloned())?;
+            if schema.is_none_or(|version| version < crate::FORMAT_WITH_WIRE_QUEUE_GUARD) {
+                return Err(decode("FerroStore Wire queue guard requires its schema"));
+            }
+            for (key, value) in &ferro {
+                let receipt = state.docs.get(doc::WIRE_INBOX, key).ok_or_else(|| {
+                    decode("FerroStore Wire queue guard is missing its inbox receipt")
+                })?;
+                let receipt = DeliveryReceipt::deserialize(receipt).map_err(decode)?;
+                if !value.is_null()
+                    || *key != pair(receipt.recipient_id.as_str(), receipt.message_id.as_str())
+                {
+                    return Err(decode(
+                        "FerroStore Wire queue guard requires a unit and its exact inbox receipt",
+                    ));
                 }
             }
         }

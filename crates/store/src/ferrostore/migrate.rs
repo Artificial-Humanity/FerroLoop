@@ -9,15 +9,16 @@
 //! has one version and it is the source's.
 
 use super::doc::{self, key_u64, pair, pair_u64, triple};
-use super::{FerroStore, Txn};
+use super::{FerroStore, Inner, Txn};
+use crate::ferrowire::WIRE_QUEUE_RETENTION;
 use crate::{RedbStore, backend, decode};
-use fl_core::StoreError;
-use redb::{ReadableTable, TableDefinition};
+use fl_core::{StoreError, ferrowire::DeliveryReceipt};
+use redb::{ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde_json::Value;
 
 macro_rules! copy_rows {
     ($tx:expr, $def:expr, |$key:ident, $value:ident| $body:expr) => {{
-        if let Some(table) = read_table(&$tx, $def)? {
+        if let Some(table) = read_table($tx, $def)? {
             for row in table.iter().map_err(backend)? {
                 let (key_guard, value_guard) = row.map_err(backend)?;
                 let $key = key_guard.value();
@@ -30,6 +31,9 @@ macro_rules! copy_rows {
 }
 
 pub fn migrate_redb_to_ferrostore(redb: &RedbStore, ferro: &FerroStore) -> Result<(), StoreError> {
+    let tx = redb.db.begin_read().map_err(backend)?;
+    refuse_wire_retention(&tx)?;
+    let remote = matches!(&ferro.inner, Inner::Remote(_));
     ferro.with_write(|txn| {
         // A new store's own schema document is not data: it is overwritten below.
         // The body has staged nothing yet, so the base is the whole view.
@@ -42,13 +46,29 @@ pub fn migrate_redb_to_ferrostore(redb: &RedbStore, ferro: &FerroStore) -> Resul
                 "refusing to migrate into a FerroStore that already holds a document, a column table, or a vector collection",
             ));
         }
-        copy_tables(redb, txn)
+        copy_tables(&tx, txn, remote)
     })
 }
 
-fn copy_tables(redb: &RedbStore, txn: &mut Txn) -> Result<(), StoreError> {
-    let tx = redb.db.begin_read().map_err(backend)?;
+/// Check the locked source before preparing the destination. The copy also
+/// checks its own source snapshot for callers using a writable handle.
+pub(super) fn preflight_wire_retention(source: &RedbStore) -> Result<(), StoreError> {
+    let tx = source.db.begin_read().map_err(backend)?;
+    refuse_wire_retention(&tx)
+}
 
+fn refuse_wire_retention(tx: &redb::ReadTransaction) -> Result<(), StoreError> {
+    if let Some(table) = read_table(tx, WIRE_QUEUE_RETENTION)?
+        && !table.is_empty().map_err(backend)?
+    {
+        return Err(backend(
+            "Redb migration refused: source holds local Wire queue receipt reservations or a retired term",
+        ));
+    }
+    Ok(())
+}
+
+fn copy_tables(tx: &redb::ReadTransaction, txn: &mut Txn, remote: bool) -> Result<(), StoreError> {
     let mut schema = None;
     copy_rows!(
         tx,
@@ -63,6 +83,11 @@ fn copy_tables(redb: &RedbStore, txn: &mut Txn) -> Result<(), StoreError> {
         }
     );
     match schema {
+        Some(version) if remote && version >= crate::FORMAT_WITH_WIRE_QUEUE_GUARD => {
+            return Err(backend(
+                "schema 11 Redb migration requires an offline embedded FerroStore destination",
+            ));
+        }
         Some(version) => doc::put_json(txn, doc::SCHEMA_COLLECTION, doc::SCHEMA_KEY, &version)?,
         None => {
             if txn.get(doc::SCHEMA_COLLECTION, doc::SCHEMA_KEY).is_some() {
@@ -327,6 +352,22 @@ fn copy_tables(redb: &RedbStore, txn: &mut Txn) -> Result<(), StoreError> {
             Ok(())
         }
     );
+    copy_rows!(tx, crate::ferrowire::WIRE_QUEUE_GUARD, |key, _value| {
+        let (recipient, message) = key;
+        let inbox_key = pair(recipient, message);
+        let receipt = doc::get_json::<DeliveryReceipt>(txn, doc::WIRE_INBOX, &inbox_key)?;
+        if schema.is_none_or(|version| version < crate::FORMAT_WITH_WIRE_QUEUE_GUARD)
+            || !receipt.is_some_and(|receipt| {
+                receipt.recipient_id.as_str() == recipient && receipt.message_id.as_str() == message
+            })
+        {
+            return Err(decode(
+                "redb Wire queue guard requires its exact inbox receipt and schema",
+            ));
+        }
+        doc::put_unit(txn, doc::WIRE_QUEUE_GUARD, &inbox_key);
+        Ok(())
+    });
     copy_rows!(
         tx,
         TableDefinition::<&str, &str>::new(doc::WORKFLOW_DEFS),

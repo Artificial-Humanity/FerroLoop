@@ -9,7 +9,8 @@ use crate::ferrowire::{
     DeliveryReceipt, DeliveryStatus, HostedDeliveryAdmission, MessageKind, SendWireArgs, ThreadId,
     WireDeliveryAdmission, WireDeliveryClaim, WireDeliveryClaimGuard, WireDeliveryRuntime,
     WireFilter, WireImportBatch, WireImportRejectReason, WireImportReport, WireInboxItem,
-    WireMessage, check_group_address, check_local_wire_address, resolve_recipients,
+    WireMessage, WireQueueGuardArm, WireQueueGuardEvidence, WireQueueGuardHeads,
+    WireQueueGuardQuery, check_group_address, check_local_wire_address, resolve_recipients,
     validate_sender_name, validate_subject, validate_wire_body, wire_import_hosted_recipient,
 };
 use crate::finding::{Finding, FindingState};
@@ -32,6 +33,10 @@ use crate::store::{
     AgentRegistry, Catalog, Handles, Ledger, MessageStore, RegistryImportDeferrals,
     RegistryImportReport, StateStore, StoreError, Tracker, WireReceiptSnapshot, WorkflowStore,
     check_state_revision_key, check_state_revision_relocation_source,
+};
+use crate::wire_queue_retention::{
+    WireQueueReceiptPin, WireQueueRetentionOp, WireQueueRetentionResult, WireQueueRetentionState,
+    WireQueueTailAdmission, WireQueueTailClaim, WireSendEnrollment,
 };
 use crate::workflow::{WorkflowDef, WorkflowRun, validate_workflow_def};
 use std::cell::RefCell;
@@ -120,6 +125,9 @@ struct Inner {
     wire_awaiting_hosted: BTreeMap<MessageId, HostedDeliveryAdmission>,
     wire_claimed_hosted: BTreeSet<MessageId>,
     wire_peer_inbox_only: BTreeSet<MessageId>,
+    wire_queue_retention: Option<WireQueueRetentionState>,
+    wire_queue_guard_active: bool,
+    wire_queue_guard: BTreeSet<(Iri, MessageId)>,
 
     delivery: ManagedMemory,
 
@@ -190,19 +198,23 @@ impl Inner {
         Ok(())
     }
 
-    fn append_wire_message(&mut self, msg: WireMessage) {
-        if !self.wire_msg_seq.contains_key(&msg.id) {
+    fn append_wire_message(&mut self, msg: WireMessage) -> u64 {
+        let seq = if let Some(&seq) = self.wire_msg_seq.get(&msg.id) {
+            seq
+        } else {
             self.next_wire_msg_seq += 1;
             let seq = self.next_wire_msg_seq;
             self.wire_msg_seq.insert(msg.id.clone(), seq);
             self.wire_msg_log.insert(seq, msg.id.clone());
-        }
+            seq
+        };
         self.wire_threads
             .insert((msg.thread_id.clone(), msg.id.clone()));
         if let Some(ref corr) = msg.correlation_id {
             self.wire_replies.insert((corr.clone(), msg.id.clone()));
         }
         self.wire_messages.insert(msg.id.clone(), msg);
+        seq
     }
 
     fn wire_receipt_rows(&self, after_seq: u64) -> Vec<(u64, DeliveryReceipt)> {
@@ -214,6 +226,20 @@ impl Inner {
             .filter(|(_, receipt)| self.wire_messages.contains_key(&receipt.message_id))
             .map(|(&sequence, receipt)| (sequence, receipt.clone()))
             .collect()
+    }
+
+    fn update_wire_receipt_at_key(
+        &mut self,
+        key: (Iri, MessageId),
+        status: DeliveryStatus,
+        increment_attempts: bool,
+        at: At,
+    ) -> Option<DeliveryReceipt> {
+        let existing = self.wire_inbox.get(&key)?;
+        let merged = existing.with_status_update(status, increment_attempts, at);
+        self.wire_inbox.insert(key, merged.clone());
+        self.append_wire_receipt(merged.clone());
+        Some(merged)
     }
 
     fn append_wire_receipt(&mut self, rcpt: DeliveryReceipt) {
@@ -2030,7 +2056,8 @@ impl MemStore {
         awaiting_daemon: bool,
         hosted_queued_at: Option<At>,
         once: bool,
-    ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
+        enrollment: Option<&RevisionId>,
+    ) -> Result<Option<WireSendEnrollment>, StoreError> {
         check_local_wire_address(&args.to)?;
         if once && args.id.is_none() {
             return Err(StoreError::InvalidState(
@@ -2045,6 +2072,9 @@ impl MemStore {
             .map_err(|e| StoreError::InvalidState(e.to_string()))?;
 
         let mut s = self.inner.borrow_mut();
+        if let Some(term) = enrollment {
+            WireQueueRetentionState::require_active_term(s.wire_queue_retention.as_ref(), term)?;
+        }
         if once && s.wire_messages.contains_key(args.id.as_ref().unwrap()) {
             return Ok(None);
         }
@@ -2075,6 +2105,7 @@ impl MemStore {
             }
         };
 
+        let mint_id = args.id.is_none();
         let msg_id = match args.id {
             Some(id) => {
                 // A message is immutable once sent: reusing its id must not
@@ -2082,10 +2113,16 @@ impl MemStore {
                 if s.wire_messages.contains_key(&id) {
                     return Err(StoreError::AlreadyExists(id.iri().clone()));
                 }
-                if !once {
+                if !once && enrollment.is_none() {
                     s.index_imported_unhanded(Kind::Message, id.iri())?;
                 }
                 id
+            }
+            None if enrollment.is_some() => {
+                let next = s.next_id.checked_add(1).ok_or_else(|| {
+                    StoreError::Backend("Wire message ID counter overflow".into())
+                })?;
+                MessageId(seq_iri(next))
             }
             None => MessageId(s.mint_unhanded(Kind::Message)),
         };
@@ -2133,11 +2170,6 @@ impl MemStore {
 
         let areas: Vec<AreaRecord> = s.areas.values().cloned().collect();
         check_group_address(&msg.to, &areas).map_err(StoreError::InvalidState)?;
-        // The send-once operation is atomic on refusal: ownership is its first
-        // mutation, after all validation that can return an error.
-        if once {
-            s.index_imported_unhanded(Kind::Message, msg.id.iri())?;
-        }
         let recipients = resolve_recipients(
             &msg.to,
             msg.sender_id.as_ref(),
@@ -2146,7 +2178,18 @@ impl MemStore {
             &areas,
         );
 
-        s.append_wire_message(msg.clone());
+        if enrollment.is_some() {
+            s.check_wire_send_enrollment(&msg.id, &recipients)?;
+        }
+        // Send-once and enrollment are atomic on refusal: ownership is
+        // their first mutation, after all validation that can return an error.
+        if once || enrollment.is_some() {
+            s.index_imported_unhanded(Kind::Message, msg.id.iri())?;
+            if enrollment.is_some() && mint_id {
+                s.next_id += 1;
+            }
+        }
+        let message_seq = s.append_wire_message(msg.clone());
 
         let mut receipts = Vec::with_capacity(recipients.len());
         for (recipient_id, recipient_name) in recipients {
@@ -2187,7 +2230,211 @@ impl MemStore {
                 .insert(msg.id.clone(), msg.created_at.clone());
         }
 
-        Ok(Some((msg, receipts)))
+        Ok(Some(WireSendEnrollment {
+            message: msg,
+            message_seq,
+            receipts,
+        }))
+    }
+}
+
+impl Inner {
+    fn check_wire_send_enrollment(
+        &self,
+        id: &MessageId,
+        recipients: &[(Iri, String)],
+    ) -> Result<(), StoreError> {
+        if self.owned.contains_key(id.iri())
+            || &self.resolve(id.iri()) != id.iri()
+            || self.wire_messages.contains_key(id)
+            || self.wire_msg_seq.contains_key(id)
+            || self.wire_awaiting_daemon.contains_key(id)
+            || self.wire_awaiting_hosted.contains_key(id)
+            || self.wire_claimed_hosted.contains(id)
+            || self.wire_peer_inbox_only.contains(id)
+        {
+            return Err(StoreError::AlreadyExists(id.iri().clone()));
+        }
+        let next_message = self
+            .next_wire_msg_seq
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Backend("Wire message sequence overflow".into()))?;
+        let receipt_count = u64::try_from(recipients.len())
+            .map_err(|_| StoreError::Backend("Wire receipt count overflow".into()))?;
+        self.next_wire_rcpt_seq
+            .checked_add(receipt_count)
+            .ok_or_else(|| StoreError::Backend("Wire receipt sequence overflow".into()))?;
+        if self.wire_msg_log.contains_key(&0)
+            || self.wire_rcpt_log.contains_key(&0)
+            || self
+                .wire_msg_log
+                .last_key_value()
+                .is_some_and(|(&max, _)| max >= next_message)
+            || self
+                .wire_rcpt_log
+                .last_key_value()
+                .is_some_and(|(&max, _)| max > self.next_wire_rcpt_seq)
+        {
+            return Err(StoreError::Decode(
+                "Wire send enrollment found a regressed journal sequence".into(),
+            ));
+        }
+        if self.wire_msg_log.values().any(|message| message == id)
+            || self
+                .wire_rcpt_log
+                .values()
+                .any(|receipt| &receipt.message_id == id)
+        {
+            return Err(StoreError::Decode(
+                "Wire send enrollment found a preexisting journal reference".into(),
+            ));
+        }
+        if self.wire_inbox.keys().any(|(_, message)| message == id) {
+            return Err(StoreError::Decode(
+                "Wire send enrollment found a preexisting Inbox receipt".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn retained_wire_receipt(
+    state: &Inner,
+    pin: &WireQueueReceiptPin,
+) -> Result<Option<WireQueueGuardEvidence>, StoreError> {
+    let key = (pin.recipient_id.clone(), pin.message_id.clone());
+    let Some(receipt) = state.wire_inbox.get(&key) else {
+        return Ok(None);
+    };
+    let evidence = WireQueueGuardEvidence::from_exact_inbox(
+        receipt.clone(),
+        pin.recipient_id.as_str(),
+        pin.message_id.as_str(),
+        state.wire_msg_seq.get(&pin.message_id).copied(),
+    )?;
+    if !state.wire_messages.contains_key(&pin.message_id)
+        || state.wire_msg_log.get(&evidence.message_seq) != Some(&pin.message_id)
+        || evidence.message_seq > state.next_wire_msg_seq
+    {
+        return Err(StoreError::Decode(
+            "Wire reservation lost its message envelope or sequence journal".into(),
+        ));
+    }
+    Ok(Some(evidence))
+}
+
+fn guarded_wire_receipt(
+    state: &Inner,
+    key: &(Iri, MessageId),
+) -> Result<DeliveryReceipt, StoreError> {
+    state
+        .wire_inbox
+        .get(key)
+        .cloned()
+        .ok_or_else(|| StoreError::Decode("Wire queue guard has no exact Inbox receipt".into()))
+}
+
+fn guarded_wire_heads(
+    state: &Inner,
+    mut pending: WireQueueGuardHeads,
+) -> Result<Vec<WireQueueGuardEvidence>, StoreError> {
+    for key in &state.wire_queue_guard {
+        let (recipient, message) = key;
+        pending.consider(
+            guarded_wire_receipt(state, key)?,
+            recipient.as_str(),
+            message.as_str(),
+            || Ok(state.wire_msg_seq.get(message).copied()),
+        )?;
+    }
+    Ok(pending.into_inbox_order())
+}
+
+impl MemStore {
+    fn claim_wire_delivery_with_dependency(
+        &self,
+        receipt: &DeliveryReceipt,
+        runtime: Option<&WireDeliveryRuntime>,
+        guard: WireDeliveryClaimGuard,
+        dependency: Option<(&WireMessage, &WireQueueTailAdmission)>,
+    ) -> Result<WireDeliveryClaim, StoreError> {
+        let legacy_claim = guard.legacy_external_claim();
+        let mut s = self.inner.borrow_mut();
+        let key = (receipt.recipient_id.clone(), receipt.message_id.clone());
+        if !receipt.is_unattempted()
+            || s.wire_peer_inbox_only.contains(&receipt.message_id)
+            || s.wire_queue_guard.contains(&key)
+            || !s.wire_inbox.get(&key).is_some_and(|current| {
+                current.recipient_id == receipt.recipient_id
+                    && current.recipient_name == receipt.recipient_name
+                    && current.is_unattempted()
+                    && (legacy_claim.is_none() || current == receipt)
+            })
+        {
+            return Ok(WireDeliveryClaim::Lost);
+        }
+        if let Some((selected, admission)) = dependency {
+            let Some(runtime) = runtime else {
+                return Ok(WireDeliveryClaim::Lost);
+            };
+            if !admission.matches_dispatch(selected, receipt, runtime)? {
+                return Ok(WireDeliveryClaim::Lost);
+            }
+            let Some(retention) = s.wire_queue_retention.as_ref() else {
+                return Ok(WireDeliveryClaim::Lost);
+            };
+            if !s.wire_queue_guard_active
+                || s.wire_messages.get(&receipt.message_id) != Some(selected)
+                || !retention.permits_tail_claim(
+                    admission,
+                    receipt,
+                    |pin| retained_wire_receipt(&s, pin),
+                    |selection| guarded_wire_heads(&s, selection),
+                )?
+            {
+                return Ok(WireDeliveryClaim::Lost);
+            }
+        }
+        if legacy_claim.is_some()
+            && (runtime.is_none()
+                || s.wire_awaiting_daemon.contains_key(&receipt.message_id)
+                || s.wire_awaiting_hosted.contains_key(&receipt.message_id))
+        {
+            return Ok(WireDeliveryClaim::Lost);
+        }
+        if s.wire_claimed_hosted.contains(&receipt.message_id) != legacy_claim.unwrap_or(false)
+            || s.wire_awaiting_hosted
+                .get(&receipt.message_id)
+                .is_some_and(|proof| !proof.matches(receipt))
+        {
+            return Ok(WireDeliveryClaim::Lost);
+        }
+        if let Some(runtime) = runtime {
+            let key = (
+                StateScope::Workspace.as_wire(),
+                StateConcern::Runtime.as_wire().to_owned(),
+                runtime.slug.clone(),
+            );
+            if s.state_at_key(key).map(|entry| entry.head_revision) != runtime.head_revision {
+                return Ok(WireDeliveryClaim::RuntimeChanged);
+            }
+        }
+        if let Some(claimed) = legacy_claim {
+            if !claimed {
+                s.wire_claimed_hosted.insert(receipt.message_id.clone());
+            }
+            return Ok(WireDeliveryClaim::Claimed);
+        }
+        let hosted = s.wire_awaiting_hosted.remove(&receipt.message_id).is_some();
+        if hosted {
+            s.wire_claimed_hosted.insert(receipt.message_id.clone());
+        }
+        let daemon = s.wire_awaiting_daemon.remove(&receipt.message_id).is_some();
+        Ok(if hosted || daemon {
+            WireDeliveryClaim::Claimed
+        } else {
+            WireDeliveryClaim::Lost
+        })
     }
 }
 
@@ -2196,16 +2443,26 @@ impl MessageStore for MemStore {
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, false, None, false)
-            .map(|value| value.expect("ordinary send always inserts"))
+        self.send_wire_inner(args, false, None, false, None)
+            .map(|value| value.expect("ordinary send always inserts").into_send())
+    }
+
+    fn send_wire_enrolled(
+        &self,
+        args: SendWireArgs,
+        term: &RevisionId,
+        queued_at: At,
+    ) -> Result<WireSendEnrollment, StoreError> {
+        self.send_wire_inner(args, false, Some(queued_at), false, Some(term))
+            .map(|value| value.expect("enrolled send always inserts"))
     }
 
     fn send_wire_awaiting_daemon(
         &self,
         args: SendWireArgs,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, true, None, false)
-            .map(|value| value.expect("ordinary send always inserts"))
+        self.send_wire_inner(args, true, None, false, None)
+            .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
     fn send_wire_recover_hosted(
@@ -2213,15 +2470,16 @@ impl MessageStore for MemStore {
         args: SendWireArgs,
         queued_at: At,
     ) -> Result<(WireMessage, Vec<DeliveryReceipt>), StoreError> {
-        self.send_wire_inner(args, false, Some(queued_at), false)
-            .map(|value| value.expect("ordinary send always inserts"))
+        self.send_wire_inner(args, false, Some(queued_at), false, None)
+            .map(|value| value.expect("ordinary send always inserts").into_send())
     }
 
     fn send_wire_once_awaiting_daemon(
         &self,
         args: SendWireArgs,
     ) -> Result<Option<(WireMessage, Vec<DeliveryReceipt>)>, StoreError> {
-        self.send_wire_inner(args, true, None, true)
+        self.send_wire_inner(args, true, None, true, None)
+            .map(|value| value.map(WireSendEnrollment::into_send))
     }
 
     fn mark_wire_awaiting_daemon(
@@ -2283,9 +2541,11 @@ impl MessageStore for MemStore {
             .filter(|id| !s.wire_peer_inbox_only.contains(**id))
             .filter_map(|id| {
                 let proof = s.wire_awaiting_hosted.get(*id)?;
-                let receipt = s
-                    .wire_inbox
-                    .get(&(proof.recipient_id.clone(), (*id).clone()))?;
+                let key = (proof.recipient_id.clone(), (*id).clone());
+                if s.wire_queue_guard.contains(&key) {
+                    return None;
+                }
+                let receipt = s.wire_inbox.get(&key)?;
                 (proof.matches(receipt) && receipt.is_unattempted()).then(|| receipt.clone())
             })
             .collect())
@@ -2319,66 +2579,123 @@ impl MessageStore for MemStore {
             .collect())
     }
 
+    fn arm_wire_queue_guard(
+        &self,
+        receipt: &DeliveryReceipt,
+        allow_format_raise: bool,
+    ) -> Result<WireQueueGuardArm, StoreError> {
+        let mut s = self.inner.borrow_mut();
+        let key = (receipt.recipient_id.clone(), receipt.message_id.clone());
+        if receipt.status != DeliveryStatus::Pending || s.wire_inbox.get(&key) != Some(receipt) {
+            return Ok(WireQueueGuardArm::ReceiptChanged);
+        }
+        if !s.wire_queue_guard_active && !allow_format_raise {
+            return Ok(WireQueueGuardArm::Inactive);
+        }
+        if !s.wire_queue_guard.insert(key) {
+            return Ok(WireQueueGuardArm::AlreadyGuarded);
+        }
+        s.wire_queue_guard_active = true;
+        Ok(WireQueueGuardArm::Armed)
+    }
+
+    fn wire_queue_guarded(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        let key = (receipt.recipient_id.clone(), receipt.message_id.clone());
+        Ok(self.inner.borrow().wire_queue_guard.contains(&key))
+    }
+
+    fn wire_queue_guarded_receipts(
+        &self,
+        receipts: &[DeliveryReceipt],
+    ) -> Result<BTreeSet<(Iri, MessageId)>, StoreError> {
+        crate::store::check_wire_queue_guard_batch(receipts.len())?;
+        let state = self.inner.borrow();
+        Ok(receipts
+            .iter()
+            .map(|receipt| (receipt.recipient_id.clone(), receipt.message_id.clone()))
+            .filter(|key| state.wire_queue_guard.contains(key))
+            .collect())
+    }
+
+    fn wire_queue_guard_evidence(
+        &self,
+        query: &WireQueueGuardQuery,
+    ) -> Result<Vec<WireQueueGuardEvidence>, StoreError> {
+        let state = self.inner.borrow();
+        match query {
+            WireQueueGuardQuery::Pending => {
+                guarded_wire_heads(&state, WireQueueGuardHeads::default())
+            }
+            WireQueueGuardQuery::Exact {
+                recipient_id,
+                message_id,
+            } => {
+                let key = (recipient_id.clone(), message_id.clone());
+                Ok(if state.wire_queue_guard.contains(&key) {
+                    vec![WireQueueGuardEvidence::from_exact_inbox(
+                        guarded_wire_receipt(&state, &key)?,
+                        recipient_id.as_str(),
+                        message_id.as_str(),
+                        state.wire_msg_seq.get(message_id).copied(),
+                    )?]
+                } else {
+                    Vec::new()
+                })
+            }
+        }
+    }
+
+    fn wire_queue_retention(
+        &self,
+        op: &WireQueueRetentionOp,
+    ) -> Result<WireQueueRetentionResult, StoreError> {
+        let mut state = self.inner.borrow_mut();
+        let mut pins = state.wire_queue_retention.clone();
+        let result = WireQueueRetentionState::apply(
+            &mut pins,
+            state.wire_queue_guard_active,
+            op,
+            |pin| retained_wire_receipt(&state, pin),
+            |selection| guarded_wire_heads(&state, selection),
+        )?;
+        state.wire_queue_retention = pins;
+        Ok(result)
+    }
+
+    fn clear_wire_queue_guard_after_no_spawn(
+        &self,
+        receipt: &DeliveryReceipt,
+    ) -> Result<bool, StoreError> {
+        let mut s = self.inner.borrow_mut();
+        let key = (receipt.recipient_id.clone(), receipt.message_id.clone());
+        Ok(receipt.status == DeliveryStatus::Pending
+            && s.wire_inbox.get(&key) == Some(receipt)
+            && s.wire_queue_guard.remove(&key))
+    }
+
     fn claim_wire_delivery_with_guard(
         &self,
         receipt: &DeliveryReceipt,
         runtime: Option<&WireDeliveryRuntime>,
         guard: WireDeliveryClaimGuard,
     ) -> Result<WireDeliveryClaim, StoreError> {
-        let legacy_claim = guard.legacy_external_claim();
-        let mut s = self.inner.borrow_mut();
-        let key = (receipt.recipient_id.clone(), receipt.message_id.clone());
-        if !receipt.is_unattempted()
-            || s.wire_peer_inbox_only.contains(&receipt.message_id)
-            || !s.wire_inbox.get(&key).is_some_and(|current| {
-                current.recipient_id == receipt.recipient_id
-                    && current.recipient_name == receipt.recipient_name
-                    && current.is_unattempted()
-                    && (legacy_claim.is_none() || current == receipt)
-            })
-        {
-            return Ok(WireDeliveryClaim::Lost);
-        }
-        if legacy_claim.is_some()
-            && (runtime.is_none()
-                || s.wire_awaiting_daemon.contains_key(&receipt.message_id)
-                || s.wire_awaiting_hosted.contains_key(&receipt.message_id))
-        {
-            return Ok(WireDeliveryClaim::Lost);
-        }
-        if s.wire_claimed_hosted.contains(&receipt.message_id) != legacy_claim.unwrap_or(false)
-            || s.wire_awaiting_hosted
-                .get(&receipt.message_id)
-                .is_some_and(|proof| !proof.matches(receipt))
-        {
-            return Ok(WireDeliveryClaim::Lost);
-        }
-        if let Some(runtime) = runtime {
-            let key = (
-                StateScope::Workspace.as_wire(),
-                StateConcern::Runtime.as_wire().to_owned(),
-                runtime.slug.clone(),
-            );
-            if s.state_at_key(key).map(|entry| entry.head_revision) != runtime.head_revision {
-                return Ok(WireDeliveryClaim::RuntimeChanged);
-            }
-        }
-        if let Some(claimed) = legacy_claim {
-            if !claimed {
-                s.wire_claimed_hosted.insert(receipt.message_id.clone());
-            }
-            return Ok(WireDeliveryClaim::Claimed);
-        }
-        let hosted = s.wire_awaiting_hosted.remove(&receipt.message_id).is_some();
-        if hosted {
-            s.wire_claimed_hosted.insert(receipt.message_id.clone());
-        }
-        let daemon = s.wire_awaiting_daemon.remove(&receipt.message_id).is_some();
-        Ok(if hosted || daemon {
-            WireDeliveryClaim::Claimed
-        } else {
-            WireDeliveryClaim::Lost
-        })
+        self.claim_wire_delivery_with_dependency(receipt, runtime, guard, None)
+    }
+
+    fn claim_wire_delivery_after_ack(
+        &self,
+        selected: &WireMessage,
+        receipt: &DeliveryReceipt,
+        runtime: &WireDeliveryRuntime,
+        admission: &WireQueueTailAdmission,
+    ) -> Result<WireQueueTailClaim, StoreError> {
+        self.claim_wire_delivery_with_dependency(
+            receipt,
+            Some(runtime),
+            WireDeliveryClaimGuard::AwaitingDaemon,
+            Some((selected, admission)),
+        )
+        .map(Into::into)
     }
 
     fn clear_wire_awaiting_daemon(&self, message_id: &MessageId) -> Result<(), StoreError> {
@@ -2505,29 +2822,23 @@ impl MessageStore for MemStore {
         let Some(key) = matching_key else {
             return Ok(None);
         };
-        let existing = s.wire_inbox.get(&key).cloned().unwrap();
-        let attempts = if increment_attempts {
-            existing.attempts.saturating_add(1)
-        } else {
-            existing.attempts
-        };
-        let incoming = DeliveryReceipt {
-            message_id: existing.message_id.clone(),
-            recipient_id: existing.recipient_id.clone(),
-            recipient_name: existing.recipient_name.clone(),
-            status,
-            attempts,
-            updated_at: at.clone(),
-            acked_at: if status == DeliveryStatus::Acked {
-                Some(at)
-            } else {
-                None
-            },
-        };
-        let merged = existing.merge(&incoming);
-        s.wire_inbox.insert(key, merged.clone());
-        s.append_wire_receipt(merged.clone());
-        Ok(Some(merged))
+        Ok(s.update_wire_receipt_at_key(key, status, increment_attempts, at))
+    }
+
+    fn update_wire_receipt_for_recipient_id(
+        &self,
+        message_id: &MessageId,
+        recipient_id: &Iri,
+        status: DeliveryStatus,
+        increment_attempts: bool,
+        at: At,
+    ) -> Result<Option<DeliveryReceipt>, StoreError> {
+        let mut s = self.inner.borrow_mut();
+        if !s.wire_messages.contains_key(message_id) {
+            return Err(StoreError::MessageNotFound(message_id.clone()));
+        }
+        let key = (recipient_id.clone(), message_id.clone());
+        Ok(s.update_wire_receipt_at_key(key, status, increment_attempts, at))
     }
 
     fn wire_messages_after(&self, after_seq: u64) -> Result<Vec<(u64, WireMessage)>, StoreError> {
@@ -2690,9 +3001,14 @@ impl MessageStore for MemStore {
 
     fn prune_wire(&self, before: At) -> Result<usize, StoreError> {
         let mut s = self.inner.borrow_mut();
+        let protected = match &s.wire_queue_retention {
+            Some(pins) => pins.protected_messages(|pin| retained_wire_receipt(&s, pin))?,
+            None => BTreeSet::new(),
+        };
         let to_prune: Vec<MessageId> = s
             .wire_messages
             .values()
+            .filter(|msg| !protected.contains(&msg.id))
             .filter(|msg| crate::ferrowire::wire_message_prune_eligible(msg, &before))
             .filter(|msg| {
                 s.wire_inbox
@@ -2720,6 +3036,7 @@ impl MessageStore for MemStore {
                 s.wire_awaiting_hosted.remove(&mid);
                 s.wire_claimed_hosted.remove(&mid);
                 s.wire_peer_inbox_only.remove(&mid);
+                s.wire_queue_guard.retain(|(_, m)| m != &mid);
             }
         }
         Ok(count)
@@ -2924,6 +3241,62 @@ impl WorkflowStore for MemStore {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wire_send_enrollment_rejects_orphan_inbox_for_an_unselected_recipient() {
+        let store = MemStore::default();
+        let (_, mut receipts) = store.send_wire(wire_args(None, "seed")).unwrap();
+        let seed = receipts.remove(0);
+        assert_eq!(
+            store.arm_wire_queue_guard(&seed, true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+        let term = RevisionId(seq_iri(42));
+        assert_eq!(
+            store
+                .wire_queue_retention(&WireQueueRetentionOp::Begin {
+                    previous: None,
+                    term: term.clone(),
+                })
+                .unwrap(),
+            WireQueueRetentionResult::Applied
+        );
+        let id = MessageId(seq_iri(100));
+        let args = wire_args(Some(id.clone()), "new message");
+        let recipient = seq_iri(200);
+        let orphan = DeliveryReceipt {
+            message_id: id.clone(),
+            recipient_id: recipient.clone(),
+            recipient_name: "unselected".into(),
+            ..seed
+        };
+        let key = (recipient, id.clone());
+        store
+            .inner
+            .borrow_mut()
+            .wire_inbox
+            .insert(key.clone(), orphan);
+
+        let messages = store.wire_messages_after(0).unwrap();
+        let receipts = store.wire_receipts_after(0).unwrap();
+        assert!(matches!(
+            store.send_wire_enrolled(args.clone(), &term, args.at.clone()),
+            Err(StoreError::Decode(detail)) if detail.contains("preexisting Inbox receipt")
+        ));
+        assert!(store.get_wire_message(&id).unwrap().is_none());
+        assert_eq!(store.wire_messages_after(0).unwrap(), messages);
+        assert_eq!(store.wire_receipts_after(0).unwrap(), receipts);
+        assert!(store.list_wire_delivery_admissions().unwrap().is_empty());
+
+        store.inner.borrow_mut().wire_inbox.remove(&key).unwrap();
+        let accepted = store
+            .send_wire_enrolled(args.clone(), &term, args.at)
+            .unwrap();
+        assert_eq!(accepted.message.id, id);
+        assert_eq!(accepted.message_seq, messages.last().unwrap().0 + 1);
+        assert_eq!(accepted.receipts, store.list_wire_receipts(&id).unwrap());
+        assert_eq!(accepted.receipts.len(), 1);
+    }
+
     fn wire_args(id: Option<MessageId>, body: &str) -> SendWireArgs {
         use crate::ferrowire::{MessageKind, MessageUrgency, WireAddress};
         SendWireArgs {
@@ -3018,6 +3391,8 @@ mod tests {
         crate::conformance::agent_registry(|| (MemStore::default(), ()));
         crate::conformance::state_store(|| (MemStore::default(), ()));
         crate::conformance::message_store(|| (MemStore::default(), ()));
+        crate::conformance::wire_queue_guard_store(|| (MemStore::default(), ()));
+        crate::conformance::wire_queue_retention_store(|| (MemStore::default(), ()));
         crate::conformance::workflow_store(|| (MemStore::default(), ()));
     }
 

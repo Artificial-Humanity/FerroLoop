@@ -30,6 +30,22 @@ pub struct RegistryAuthorityIdentity {
     store_kind: BackendKind,
 }
 
+impl RegistryAuthorityIdentity {
+    /// Read the binding from an already-open Store for a local control request.
+    /// A request without an unambiguous file binding must use its own Store.
+    pub fn from_store(store: &AnyStore) -> Result<Self, RegistryAuthorityError> {
+        let store_path = store.registry_path()?;
+        verify_registry_path(&store_path)?;
+        if store_path.to_str().is_none() {
+            return Err(RegistryAuthorityError::IdentityChanged);
+        }
+        Ok(Self {
+            store_path,
+            store_kind: store.kind(),
+        })
+    }
+}
+
 /// Hold from the final assignment check through the resulting effects. Owner assignment
 /// writers (Recast and Owner Git import) take it exclusively before their first write.
 /// Acquisition never waits, including when called with a store handle already open.

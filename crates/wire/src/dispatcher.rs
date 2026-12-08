@@ -56,13 +56,13 @@ use ferrohost_muse_transcript_evidence::accepted_user_intent_texts as muse_accep
 use sha2::{Digest, Sha256};
 
 use fl_core::at::At;
-use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireMessage};
-use fl_core::ids::MessageId;
+use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireMessage, WireQueueGuardArm};
 use fl_core::store::{MessageStore, StateStore, StoreError};
 use fl_core::telemetry::AdapterKind;
 
 use crate::dispatch_diagnostics::{
     DispatchCallOutcome, DispatchNativeRefusal, DispatchReport, FailureStage, FenceRecoveryOutcome,
+    QueueGuardHold,
 };
 use crate::identity::{RouteEntry, RouteTable, VendorRoute, normalize_persona, resolve_agy_exe};
 
@@ -178,7 +178,7 @@ pub fn dispatch_to_route_for_recipient_with_status(
     recipient_persona: Option<&str>,
     msg: &WireMessage,
 ) -> Result<DeliveryStatus, String> {
-    dispatch_to_route_observing_steer_error(route, recipient_persona, msg, |_| {})
+    dispatch_to_route_observing_steer_error(route, recipient_persona, msg, None, |_| {})
         .map_err(String::from)
 }
 
@@ -186,6 +186,7 @@ fn dispatch_to_route_observing_steer_error(
     route: &VendorRoute,
     recipient_persona: Option<&str>,
     msg: &WireMessage,
+    queue_guard: Option<&ReceiptQueueGuard<'_>>,
     observe_steer_error: impl FnOnce(&CodexSteerError),
 ) -> Result<DeliveryStatus, WirePushError> {
     let result = match route {
@@ -194,16 +195,18 @@ fn dispatch_to_route_observing_steer_error(
             session_id,
             socket_path,
             key_path,
-        } => dispatch_to_claude(
-            claude_route::DirectRouteBinding::new(
-                *pid,
-                session_id,
-                socket_path,
-                key_path.as_deref(),
-            ),
-            msg,
-        )
-        .map(|()| DeliveryStatus::Acked),
+        } => {
+            return dispatch_to_claude(
+                claude_route::DirectRouteBinding::new(
+                    *pid,
+                    session_id,
+                    socket_path,
+                    key_path.as_deref(),
+                ),
+                msg,
+            )
+            .map(|()| DeliveryStatus::Acked);
+        }
         VendorRoute::Agy {
             conversation_id,
             ls_address,
@@ -244,7 +247,12 @@ fn dispatch_to_route_observing_steer_error(
         VendorRoute::Codex { .. } => {
             let binding = route.codex_binding().expect("matched the Codex variant");
             let formatted = format_push_message(msg);
-            return dispatch_codex_wire_message(binding, &formatted, observe_steer_error);
+            return dispatch_codex_wire_message(
+                binding,
+                &formatted,
+                queue_guard,
+                observe_steer_error,
+            );
         }
         VendorRoute::Muse { .. } | VendorRoute::Grok { .. } => deliver_legacy_terminal_prompt(
             route,
@@ -287,6 +295,7 @@ fn dispatch_to_route_observing_steer_error(
 fn dispatch_codex_wire_message(
     binding: DirectRouteBinding<'_>,
     formatted: &str,
+    queue_guard: Option<&ReceiptQueueGuard<'_>>,
     observe_steer_error: impl FnOnce(&CodexSteerError),
 ) -> Result<DeliveryStatus, WirePushError> {
     let sock = crate::codex_control::resolve_control_socket_for_home(None)
@@ -315,15 +324,24 @@ fn dispatch_codex_wire_message(
             }
         }
     }
-    deliver_to_codex_route_classified(binding, formatted).map(|_| DeliveryStatus::Delivered)
+    deliver_to_codex_route_classified(binding, formatted, queue_guard)
+        .map(|_| DeliveryStatus::Delivered)
 }
 
 #[derive(Debug)]
 enum WirePushError {
     Push(PushError),
+    /// Direct Claude input evidence, retained even if a later operation refuses input.
+    ClaudeDirectInput {
+        detail: String,
+        may_have_written: bool,
+    },
     /// None of the CLI candidates spawned and the Host paste fallback was unused.
     CodexQueueNotSpawned(String),
     CodexQueueUnconfirmed(String),
+    QueueGuardBlocked,
+    QueueGuardUnavailable,
+    QueueReceiptChanged,
 }
 
 impl WirePushError {
@@ -334,7 +352,15 @@ impl WirePushError {
     fn as_str(&self) -> &str {
         match self {
             Self::Push(error) => error.as_str(),
+            Self::ClaudeDirectInput { detail, .. } => detail,
             Self::CodexQueueNotSpawned(error) | Self::CodexQueueUnconfirmed(error) => error,
+            Self::QueueGuardBlocked => {
+                "Codex queue receipt requires reconciliation before delivery"
+            }
+            Self::QueueGuardUnavailable => {
+                "Codex queue guard could not be verified before delivery"
+            }
+            Self::QueueReceiptChanged => "Codex queue receipt changed before delivery",
         }
     }
 
@@ -342,18 +368,33 @@ impl WirePushError {
         match self {
             Self::Push(PushError::NotConnected(_)) | Self::CodexQueueNotSpawned(_) => false,
             Self::Push(PushError::Failed(error)) => !is_composer_occupied_zero_keys_error(error),
+            Self::ClaudeDirectInput {
+                may_have_written, ..
+            } => *may_have_written,
             Self::CodexQueueUnconfirmed(_) => true,
+            Self::QueueGuardBlocked | Self::QueueGuardUnavailable | Self::QueueReceiptChanged => {
+                false
+            }
         }
+    }
+    fn queue_gate_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::QueueGuardBlocked | Self::QueueGuardUnavailable | Self::QueueReceiptChanged
+        )
+    }
+
+    fn requires_queue_reconciliation(&self) -> bool {
+        matches!(
+            self,
+            Self::QueueGuardBlocked | Self::CodexQueueUnconfirmed(_)
+        )
     }
 }
 
 impl From<WirePushError> for String {
     fn from(error: WirePushError) -> Self {
-        match error {
-            WirePushError::Push(error) => error.into(),
-            WirePushError::CodexQueueNotSpawned(error)
-            | WirePushError::CodexQueueUnconfirmed(error) => error,
-        }
+        error.as_str().to_owned()
     }
 }
 
@@ -408,6 +449,39 @@ pub fn push_to_route_for_recipient(
         VendorRoute::Webhook { socket_path } => push_webhook_message(socket_path, msg),
         _ => dispatch_to_route_for_recipient(route, recipient_persona, msg)
             .map_err(PushError::Failed),
+    }
+}
+
+/// Receipt-backed bridge for inline Wire sends that own their own receipt updates.
+/// `None` leaves the exact receipt pending without charging or trying another route.
+pub fn push_to_route_for_receipt<T>(
+    open_store: impl Fn() -> Result<T, StoreError>,
+    route: &VendorRoute,
+    receipt: &DeliveryReceipt,
+    msg: &WireMessage,
+) -> Option<Result<(), PushError>>
+where
+    T: std::ops::Deref,
+    T::Target: MessageStore,
+{
+    if receipt.message_id != msg.id || receipt.status != DeliveryStatus::Pending {
+        return None;
+    }
+    let store = ScopedQueueGuardStore(open_store);
+    let guard = ReceiptQueueGuard::new(&store, receipt, queue_guard_format_raise_enabled());
+    guard.check().ok()?;
+    let result = dispatch_to_route_observing_steer_error(
+        route,
+        Some(receipt.recipient_name.as_str()),
+        msg,
+        Some(&guard),
+        |_| {},
+    );
+    match result {
+        Ok(_) => Some(Ok(())),
+        Err(error) if error.queue_gate_refused() => None,
+        Err(WirePushError::Push(error)) => Some(Err(error)),
+        Err(error) => Some(Err(PushError::Failed(error.into()))),
     }
 }
 
@@ -568,11 +642,9 @@ fn push_webhook_line(socket_path: &Path, mut line: String) -> Result<(), PushErr
 
 /// Push `msg` to a live Claude Code session.
 ///
-/// The session's messaging socket is tried first. When it is not usable (no path, a socket file
-/// that is gone, a refused connection, a write error or no peer token), the message is pasted
-/// into the session's tmux pane instead, but only while the session reports itself idle, so a
-/// paste never lands in the middle of a turn. When neither works the error says why, the receipt
-/// stays `Pending`, and the next hook or retry delivers it.
+/// Try the session's messaging socket first and fall back to its tmux pane while idle.
+/// Once the peer socket or first terminal may have received direct input, preserve its
+/// failure for reconciliation. Group messages retain their existing fallback.
 ///
 /// Known limits: a successful socket write counts as delivered without reading any reply from the
 /// session, and a tmux paste into an idle prompt may merge with a half-typed draft the operator
@@ -580,29 +652,46 @@ fn push_webhook_line(socket_path: &Path, mut line: String) -> Result<(), PushErr
 fn dispatch_to_claude(
     binding: claude_route::DirectRouteBinding<'_>,
     msg: &WireMessage,
-) -> Result<(), String> {
+) -> Result<(), WirePushError> {
     let pid = binding.raw_pid();
     let session_id = binding.raw_session_id();
     let socket_path = binding.socket_path();
     let key_path = binding.key_path();
+    let progress = TerminalInputProgress::default();
+    let tracked_input = msg.to.is_direct().then_some(&progress);
+    let terminal_error = |detail| match tracked_input {
+        Some(progress) => WirePushError::ClaudeDirectInput {
+            detail,
+            may_have_written: progress.possibly_written(),
+        },
+        None => WirePushError::failed(detail),
+    };
     if pid != 0 && !Path::new(&format!("/proc/{pid}")).exists() {
-        return Err(format!("claude pid {pid} is no longer running"));
+        return Err(terminal_error(format!(
+            "claude pid {pid} is no longer running"
+        )));
     }
     let socket_err = match push_claude_socket(pid, socket_path, key_path, msg) {
         Ok(()) => return Ok(()),
+        Err(PushError::Failed(detail)) if msg.to.is_direct() => {
+            return Err(WirePushError::ClaudeDirectInput {
+                detail,
+                may_have_written: true,
+            });
+        }
         Err(e) => e,
     };
-    match push_claude_tmux(pid, session_id, socket_path, key_path, msg) {
+    match push_claude_tmux(pid, session_id, socket_path, key_path, msg, tracked_input) {
         Ok(()) => Ok(()),
-        Err(tmux_err) if is_composer_occupied_error(&tmux_err) => Err(tmux_err),
+        Err(tmux_err) if is_composer_occupied_error(&tmux_err) => Err(terminal_error(tmux_err)),
         Err(tmux_err) => {
-            if std::env::var_os("FL_WIRE_TMUX_BIN").is_none() {
+            if !progress.possibly_written() && std::env::var_os("FL_WIRE_TMUX_BIN").is_none() {
                 let host_target = (!session_id.trim().is_empty())
                     .then(|| session_id.trim().to_string())
                     .filter(|id| resolve_live_host_session(id).is_some())
                     .or_else(|| (pid != 0).then(|| tmux_pane_for_pid(pid)).flatten());
                 if let Some(target) = host_target {
-                    return deliver_via_tmux_paste_with_opts(
+                    return deliver_via_tmux_paste_with_resolved_host(
                         &target,
                         &sanitize_for_paste(&format_push_message(msg)),
                         TmuxPasteOptions {
@@ -613,10 +702,17 @@ fn dispatch_to_claude(
                             is_claude_route: true,
                             composer_style: ComposerStyle::Ruled,
                         },
-                    );
+                        None,
+                        None,
+                        None,
+                        tracked_input,
+                    )
+                    .map_err(terminal_error);
                 }
             }
-            Err(format!("{socket_err}; tmux fallback: {tmux_err}"))
+            Err(terminal_error(format!(
+                "{socket_err}; tmux fallback: {tmux_err}"
+            )))
         }
     }
 }
@@ -626,19 +722,23 @@ fn push_claude_socket(
     socket_path: &Path,
     key_path: Option<&Path>,
     msg: &WireMessage,
-) -> Result<(), String> {
+) -> Result<(), PushError> {
     if socket_path.as_os_str().is_empty() {
-        return Err("claude route has no messaging socket".to_string());
-    }
-    if !socket_path.exists() {
-        return Err(format!(
-            "claude socket {} does not exist",
-            socket_path.display()
+        return Err(PushError::NotConnected(
+            "claude route has no messaging socket".to_string(),
         ));
     }
-    let (kpath, key_json) = read_claude_key(pid, socket_path, key_path)?;
-    let peer_token = claude_route::peer_token(&key_json)
-        .ok_or_else(|| format!("missing `peerToken` in {}", kpath.display()))?;
+    if !socket_path.exists() {
+        return Err(PushError::NotConnected(format!(
+            "claude socket {} does not exist",
+            socket_path.display()
+        )));
+    }
+    let (kpath, key_json) =
+        read_claude_key(pid, socket_path, key_path).map_err(PushError::NotConnected)?;
+    let peer_token = claude_route::peer_token(&key_json).ok_or_else(|| {
+        PushError::NotConnected(format!("missing `peerToken` in {}", kpath.display()))
+    })?;
 
     send_claude_socket_prompt(
         socket_path,
@@ -653,18 +753,20 @@ fn send_claude_socket_prompt(
     token: &str,
     sender_name: &str,
     body: &str,
-) -> Result<(), String> {
+) -> Result<(), PushError> {
     #[cfg(feature = "wire-test-isolation")]
-    crate::test_isolation::ensure_socket(socket_path).map_err(|e| e.to_string())?;
-    claude_route::send_peer_prompt(socket_path, token, sender_name, body).map_err(|error| {
-        match error {
-            claude_route::PeerSocketError::Connect(e) => format!(
-                "failed to connect to claude socket {}: {e}",
-                socket_path.display()
-            ),
-            claude_route::PeerSocketError::Write(e) => {
-                format!("failed to write to claude socket: {e}")
-            }
+    crate::test_isolation::ensure_socket(socket_path)
+        .map_err(|e| PushError::NotConnected(e.to_string()))?;
+    let send = || claude_route::send_peer_prompt(socket_path, token, sender_name, body);
+    #[cfg(test)]
+    let send = || tests::claude_peer_write_failure(socket_path).unwrap_or_else(send);
+    send().map_err(|error| match error {
+        claude_route::PeerSocketError::Connect(e) => PushError::NotConnected(format!(
+            "failed to connect to claude socket {}: {e}",
+            socket_path.display()
+        )),
+        claude_route::PeerSocketError::Write(e) => {
+            PushError::Failed(format!("failed to write to claude socket: {e}"))
         }
     })
 }
@@ -827,6 +929,7 @@ fn push_claude_tmux(
     socket_path: &Path,
     key_path: Option<&Path>,
     msg: &WireMessage,
+    progress: Option<&TerminalInputProgress>,
 ) -> Result<(), String> {
     let record = read_claude_session_record(pid, key_path);
     let pane = claude_live_pane(pid, record.as_ref(), || {
@@ -848,7 +951,7 @@ fn push_claude_tmux(
             "session in pane {pane} is not idle; leaving the message pending"
         ));
     }
-    deliver_via_tmux_paste_with_opts(
+    deliver_via_tmux_paste_with_resolved_host(
         &pane,
         &sanitize_for_paste(&format_push_message(msg)),
         TmuxPasteOptions {
@@ -859,6 +962,10 @@ fn push_claude_tmux(
             is_claude_route: true,
             composer_style: ComposerStyle::Ruled,
         },
+        None,
+        None,
+        None,
+        progress,
     )
 }
 
@@ -1334,20 +1441,19 @@ fn deliver_to_codex_route(
     binding: DirectRouteBinding<'_>,
     text: &str,
 ) -> Result<Option<CodexNativeQueueReceipt>, OperatorPromptError> {
-    deliver_to_codex_route_classified(binding, text).map_err(|error| match error {
+    deliver_to_codex_route_classified(binding, text, None).map_err(|error| match error {
         WirePushError::Push(error) => OperatorPromptError::Push(error),
-        WirePushError::CodexQueueNotSpawned(error) => {
-            OperatorPromptError::Push(PushError::Failed(error))
+        WirePushError::CodexQueueUnconfirmed(detail) => {
+            OperatorPromptError::CodexQueueUnconfirmed(detail)
         }
-        WirePushError::CodexQueueUnconfirmed(error) => {
-            OperatorPromptError::CodexQueueUnconfirmed(error)
-        }
+        error => OperatorPromptError::Push(PushError::Failed(error.into())),
     })
 }
 
 fn deliver_to_codex_route_classified(
     binding: DirectRouteBinding<'_>,
     text: &str,
+    queue_guard: Option<&ReceiptQueueGuard<'_>>,
 ) -> Result<Option<CodexNativeQueueReceipt>, WirePushError> {
     let push_failed = WirePushError::failed;
     let thread_id = binding.raw_thread_id();
@@ -1380,14 +1486,31 @@ fn deliver_to_codex_route_classified(
     let bins = std::iter::once(primary).chain(fallback.filter(|bin| bin.is_file()));
 
     let mut last_err = String::new();
+    let mut armed = None;
     for bin in bins {
-        match run_codex_queue(&bin, thread_id, binding.cwd(), text) {
+        match run_codex_queue_with_guard(&bin, thread_id, binding.cwd(), text, || {
+            if armed.is_none() {
+                armed = Some(
+                    queue_guard
+                        .map(ReceiptQueueGuard::arm)
+                        .transpose()?
+                        .unwrap_or(false),
+                );
+            }
+            Ok(())
+        }) {
             Ok(receipt) => return Ok(receipt),
             Err(CodexQueueError::Spawn(e)) => last_err = e,
-            Err(CodexQueueError::Unconfirmed(e)) => {
-                return Err(WirePushError::CodexQueueUnconfirmed(e));
+            Err(CodexQueueError::Unconfirmed(detail)) => {
+                return Err(WirePushError::CodexQueueUnconfirmed(detail));
             }
+            Err(CodexQueueError::Guard(error)) => return Err(error),
         }
+    }
+    if armed == Some(true)
+        && let Some(guard) = queue_guard
+    {
+        guard.clear_after_no_spawn()?;
     }
     if std::env::var_os("FL_WIRE_TMUX_BIN").is_none()
         && resolve_live_host_session(thread_id).is_some()
@@ -1404,13 +1527,25 @@ fn deliver_to_codex_route_classified(
 enum CodexQueueError {
     Spawn(String),
     Unconfirmed(String),
+    Guard(WirePushError),
 }
 
+#[cfg(test)]
 fn run_codex_queue(
     bin: &Path,
     thread_id: &str,
     cwd: Option<&Path>,
     text: &str,
+) -> Result<Option<CodexNativeQueueReceipt>, CodexQueueError> {
+    run_codex_queue_with_guard(bin, thread_id, cwd, text, || Ok(()))
+}
+
+fn run_codex_queue_with_guard(
+    bin: &Path,
+    thread_id: &str,
+    cwd: Option<&Path>,
+    text: &str,
+    arm: impl FnOnce() -> Result<(), CodexQueueError>,
 ) -> Result<Option<CodexNativeQueueReceipt>, CodexQueueError> {
     #[cfg(feature = "wire-test-isolation")]
     crate::test_isolation::ensure_executable(bin)
@@ -1429,6 +1564,7 @@ fn run_codex_queue(
     let env = vendor_child_env(AdapterKind::Codex, &[]);
     let receipt = CodexNativeQueueReceipt::capture(thread_id, &env);
     cmd.env_clear().envs(env);
+    arm()?;
     let mut child = spawn_retrying_text_busy(&mut cmd)
         .map_err(|e| CodexQueueError::Spawn(format!("failed to spawn codex queue: {e}")))?;
     match wait_with_deadline(&mut child, cli_timeout(CliKind::Enqueue)) {
@@ -2405,6 +2541,7 @@ fn deliver_resolved_claude_host(
         text,
         opts,
         Some((host.client, host.stream, host.is_pty)),
+        None,
         None,
         None,
     )
@@ -3811,7 +3948,7 @@ fn deliver_via_tmux_paste_with_opts(
     text: &str,
     opts: TmuxPasteOptions<'_>,
 ) -> Result<(), String> {
-    deliver_via_tmux_paste_with_resolved_host(target, text, opts, None, None, None)
+    deliver_via_tmux_paste_with_resolved_host(target, text, opts, None, None, None, None)
 }
 
 #[cfg(test)]
@@ -4049,6 +4186,63 @@ fn bound_claude_fresh_capture_requires_phase_specific_ownership() {
     assert!(check_bound_claude_input(&dialog, &keys, payload, BoundInputPhase::Submit).is_err());
 }
 
+/// Evidence from the first direct terminal attempt, including recovery Enter
+/// before the payload. A later refusal cannot undo an earlier possible write.
+#[derive(Default)]
+struct TerminalInputProgress(std::cell::Cell<bool>);
+
+impl TerminalInputProgress {
+    fn record_possible_write(&self) {
+        self.0.set(true);
+    }
+
+    fn possibly_written(&self) -> bool {
+        self.0.get()
+    }
+}
+
+fn write_host_terminal_input(
+    client: &mut fl_host_proto::BlockingHostClient,
+    stream: &fl_host_proto::StreamId,
+    lease: fl_host_proto::ControllerLease,
+    bytes: Vec<u8>,
+    progress: Option<&TerminalInputProgress>,
+) -> Result<fl_host_proto::SendOutcome, fl_host_proto::HostError> {
+    use fl_host_proto::{HostError, SendOutcome};
+
+    // write_raw validates this bound before constructing or sending the RPC.
+    let can_reach_host = bytes.len() <= fl_host_proto::MAX_RAW_INPUT;
+    let result = client.write_raw(stream.clone(), lease, bytes);
+    if let Some(progress) = progress
+        && can_reach_host
+        && !matches!(&result, Ok(SendOutcome::NotWritten { .. }))
+        && !matches!(
+            &result,
+            Err(HostError::StaleEpoch { stream: rejected }
+                | HostError::PtyEpochEvicted { stream: rejected }) if rejected == stream
+        )
+    {
+        // The client flattens other refusals into protocol errors. Without
+        // typed no-write evidence, a failed reply cannot authorize fallback.
+        progress.record_possible_write();
+    }
+    result
+}
+
+fn tmux_terminal_input_status(
+    command: &mut Command,
+    progress: Option<&TerminalInputProgress>,
+) -> std::io::Result<std::process::ExitStatus> {
+    let Some(progress) = progress else {
+        return command.status();
+    };
+    let mut child = command.spawn()?;
+    // A launched paste-buffer or send-keys may have written before a failed
+    // exit/wait. Loading and deleting a tmux buffer never reaches this helper.
+    progress.record_possible_write();
+    child.wait()
+}
+
 fn deliver_via_tmux_paste_with_resolved_host(
     target: &str,
     text: &str,
@@ -4060,6 +4254,7 @@ fn deliver_via_tmux_paste_with_resolved_host(
     )>,
     bound_input: Option<&BoundClaudeInput<'_>>,
     recovery: Option<&RecoveryPasteGuard<'_>>,
+    progress: Option<&TerminalInputProgress>,
 ) -> Result<(), String> {
     let trimmed = text.trim();
     let raw_target = target;
@@ -4222,10 +4417,14 @@ fn deliver_via_tmux_paste_with_resolved_host(
                         recovery.authorize_write(screen.as_ref(), None)?;
                     }
                     keys_attempted.set(true);
-                    let outcome = client_cell
-                        .borrow_mut()
-                        .write_raw(stream.clone(), grant.lease, payload)
-                        .map_err(|e| format!("fl-host write_raw payload failed: {e}"))?;
+                    let outcome = write_host_terminal_input(
+                        &mut client_cell.borrow_mut(),
+                        &stream,
+                        grant.lease,
+                        payload,
+                        progress,
+                    )
+                    .map_err(|e| format!("fl-host write_raw payload failed: {e}"))?;
                     if !matches!(outcome, fl_host_proto::SendOutcome::Written) {
                         return Err(format!("fl-host write_raw payload returned {outcome:?}"));
                     }
@@ -4284,10 +4483,14 @@ fn deliver_via_tmux_paste_with_resolved_host(
                 }
                 keys_attempted.set(true);
                 enter_attempted.set(true);
-                let outcome = client_cell
-                    .borrow_mut()
-                    .write_raw(stream.clone(), grant.lease, b"\r".to_vec())
-                    .map_err(|e| format!("fl-host write_raw Enter failed: {e}"))?;
+                let outcome = write_host_terminal_input(
+                    &mut client_cell.borrow_mut(),
+                    &stream,
+                    grant.lease,
+                    b"\r".to_vec(),
+                    progress,
+                )
+                .map_err(|e| format!("fl-host write_raw Enter failed: {e}"))?;
                 if !matches!(outcome, fl_host_proto::SendOutcome::Written) {
                     return Err(format!("fl-host write_raw Enter returned {outcome:?}"));
                 }
@@ -4391,11 +4594,12 @@ fn deliver_via_tmux_paste_with_resolved_host(
                 paste_args.push("-p");
             }
             paste_args.extend(["-t", target_write.as_str()]);
-            let paste_status = crate::runtime_context::tmux_command(&tmux_write)?
+            let mut paste = crate::runtime_context::tmux_command(&tmux_write)?;
+            paste
                 .args(&paste_args)
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
+                .stderr(std::process::Stdio::null());
+            let paste_status = tmux_terminal_input_status(&mut paste, progress)
                 .map_err(|e| format!("failed to spawn tmux paste-buffer: {e}"))?;
             if !paste_status.success() {
                 let _ = crate::runtime_context::tmux_command(&tmux_write)?
@@ -4408,11 +4612,12 @@ fn deliver_via_tmux_paste_with_resolved_host(
             Ok(())
         },
         || {
-            let status = crate::runtime_context::tmux_command(&tmux_enter)?
+            let mut enter = crate::runtime_context::tmux_command(&tmux_enter)?;
+            enter
                 .args(["send-keys", "-t", &target_enter, "Enter"])
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
+                .stderr(std::process::Stdio::null());
+            let status = tmux_terminal_input_status(&mut enter, progress)
                 .map_err(|e| format!("failed to spawn tmux send-keys: {e}"))?;
             if !status.success() {
                 return Err(format!("tmux send-keys exited with {status}"));
@@ -6465,6 +6670,7 @@ impl RecoveryTarget {
             Some((client, stream, true)),
             None,
             Some(&guard),
+            None,
         );
         guard.finish(delivery)?;
         Ok(if vendor == CODEX_VENDOR_ID {
@@ -7298,6 +7504,7 @@ fn dispatch_bound_claude_prompt(
         Some((host.client, host.stream, host.is_pty)),
         Some(&input),
         None,
+        None,
     )
     .map_err(|error| {
         if let Some(verification) = input.zero_key_error.take() {
@@ -7386,6 +7593,7 @@ pub fn dispatch_operator_prompt_to_route(
                 .ok_or_else(|| format!("missing `peerToken` in {}", kpath.display()))?;
 
             send_claude_socket_prompt(socket_path, peer_token, sender_name, body)
+                .map_err(String::from)
         }
         VendorRoute::Agy {
             conversation_id,
@@ -7443,13 +7651,184 @@ pub fn dispatch_operator_prompt_to_route(
     }
 }
 
+trait QueueGuardStore {
+    fn queue_guarded(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError>;
+    fn queue_receipt_current(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError>;
+    fn arm_queue_guard(
+        &self,
+        receipt: &DeliveryReceipt,
+        allow_format_raise: bool,
+    ) -> Result<WireQueueGuardArm, StoreError>;
+    fn clear_queue_guard(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError>;
+}
+
+impl<S: MessageStore> QueueGuardStore for S {
+    fn queue_guarded(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        self.wire_queue_guarded(receipt)
+    }
+
+    fn queue_receipt_current(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        Ok(self
+            .list_wire_receipts(&receipt.message_id)?
+            .contains(receipt))
+    }
+
+    fn arm_queue_guard(
+        &self,
+        receipt: &DeliveryReceipt,
+        allow_format_raise: bool,
+    ) -> Result<WireQueueGuardArm, StoreError> {
+        self.arm_wire_queue_guard(receipt, allow_format_raise)
+    }
+
+    fn clear_queue_guard(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        self.clear_wire_queue_guard_after_no_spawn(receipt)
+    }
+}
+
+/// Hub opens the Store only for a single receipt operation. In particular, do
+/// not hold its Store lock across a child-process wait or terminal delivery.
+struct ScopedQueueGuardStore<F>(F);
+
+impl<F, T> QueueGuardStore for ScopedQueueGuardStore<F>
+where
+    F: Fn() -> Result<T, StoreError>,
+    T: std::ops::Deref,
+    T::Target: MessageStore,
+{
+    fn queue_guarded(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        (self.0)()?.wire_queue_guarded(receipt)
+    }
+
+    fn queue_receipt_current(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        Ok((self.0)()?
+            .list_wire_receipts(&receipt.message_id)?
+            .contains(receipt))
+    }
+
+    fn arm_queue_guard(
+        &self,
+        receipt: &DeliveryReceipt,
+        allow_format_raise: bool,
+    ) -> Result<WireQueueGuardArm, StoreError> {
+        (self.0)()?.arm_wire_queue_guard(receipt, allow_format_raise)
+    }
+
+    fn clear_queue_guard(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        (self.0)()?.clear_wire_queue_guard_after_no_spawn(receipt)
+    }
+}
+
+struct ReceiptQueueGuard<'a> {
+    store: &'a dyn QueueGuardStore,
+    receipt: &'a DeliveryReceipt,
+    allow_format_raise: bool,
+    armed: std::cell::Cell<bool>,
+}
+
+fn queue_guard_format_raise_enabled() -> bool {
+    std::env::var_os("FL_WIRE_QUEUE_GUARD_ENABLE").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+impl<'a> ReceiptQueueGuard<'a> {
+    fn new(
+        store: &'a dyn QueueGuardStore,
+        receipt: &'a DeliveryReceipt,
+        allow_format_raise: bool,
+    ) -> Self {
+        Self {
+            store,
+            receipt,
+            allow_format_raise,
+            armed: std::cell::Cell::new(false),
+        }
+    }
+
+    fn check(&self) -> Result<(), WirePushError> {
+        match self.store.queue_guarded(self.receipt) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(WirePushError::QueueGuardBlocked),
+            Err(_) => self.recheck_unwritten(),
+        }
+    }
+
+    fn recheck_unwritten(&self) -> Result<(), WirePushError> {
+        match self.store.queue_guarded(self.receipt) {
+            Ok(true) => Err(WirePushError::QueueGuardBlocked),
+            Ok(false) => match self.store.queue_receipt_current(self.receipt) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(WirePushError::QueueReceiptChanged),
+                Err(_) => Err(WirePushError::QueueGuardUnavailable),
+            },
+            Err(_) => Err(WirePushError::QueueGuardUnavailable),
+        }
+    }
+
+    fn arm(&self) -> Result<bool, CodexQueueError> {
+        let arm = || {
+            self.store
+                .arm_queue_guard(self.receipt, self.allow_format_raise)
+        };
+        let result = match arm() {
+            Ok(result) => result,
+            Err(_) => {
+                // A failed write response can conceal a committed guard.
+                // Retry once only after proving no guard and the same receipt.
+                self.recheck_unwritten().map_err(CodexQueueError::Guard)?;
+                match arm() {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let error = self
+                            .recheck_unwritten()
+                            .err()
+                            .unwrap_or(WirePushError::QueueGuardUnavailable);
+                        return Err(CodexQueueError::Guard(error));
+                    }
+                }
+            }
+        };
+        match result {
+            WireQueueGuardArm::Armed => {
+                self.armed.set(true);
+                Ok(true)
+            }
+            WireQueueGuardArm::Inactive => Ok(false),
+            WireQueueGuardArm::AlreadyGuarded => {
+                Err(CodexQueueError::Guard(WirePushError::QueueGuardBlocked))
+            }
+            WireQueueGuardArm::ReceiptChanged => {
+                Err(CodexQueueError::Guard(WirePushError::QueueReceiptChanged))
+            }
+        }
+    }
+
+    fn clear_after_no_spawn(&self) -> Result<(), WirePushError> {
+        match self.store.clear_queue_guard(self.receipt) {
+            Ok(true) => {
+                self.armed.set(false);
+                Ok(())
+            }
+            Ok(false) | Err(_) => {
+                let error = self
+                    .recheck_unwritten()
+                    .err()
+                    .unwrap_or(WirePushError::QueueGuardUnavailable);
+                Err(error)
+            }
+        }
+    }
+}
+
 fn dispatch_to_route_for_recipient_with_push_error(
     route: &VendorRoute,
     recipient_persona: Option<&str>,
     msg: &WireMessage,
+    guard: &ReceiptQueueGuard<'_>,
     native_refusal: &mut Option<DispatchNativeRefusal>,
 ) -> Result<DeliveryStatus, WirePushError> {
-    dispatch_to_route_observing_steer_error(route, recipient_persona, msg, |err| {
+    // Discovery or admission may have taken place after the selection check.
+    guard.check()?;
+    dispatch_to_route_observing_steer_error(route, recipient_persona, msg, Some(guard), |err| {
         if matches!(
             err,
             CodexSteerError::Refused {
@@ -7470,14 +7849,48 @@ fn dispatch_to_route_for_recipient_with_push_error(
     })
 }
 
-pub(crate) type DispatchReceiptWriter<'a> = dyn Fn(&MessageId, &str, DeliveryStatus, bool, At) -> Result<Option<DeliveryReceipt>, StoreError>
+pub(crate) type DispatchReceiptWriter<'a> = dyn Fn(
+        &DeliveryReceipt,
+        bool,
+        DeliveryStatus,
+        bool,
+        At,
+    ) -> Result<Option<DeliveryReceipt>, StoreError>
     + 'a;
+
+pub(crate) fn write_dispatch_receipt(
+    store: &impl MessageStore,
+    receipt: &DeliveryReceipt,
+    exact: bool,
+    status: DeliveryStatus,
+    increment: bool,
+    at: At,
+) -> Result<Option<DeliveryReceipt>, StoreError> {
+    if exact {
+        store.update_wire_receipt_for_recipient_id(
+            &receipt.message_id,
+            &receipt.recipient_id,
+            status,
+            increment,
+            at,
+        )
+    } else {
+        store.update_wire_receipt(
+            &receipt.message_id,
+            &receipt.recipient_name,
+            status,
+            increment,
+            at,
+        )
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectAdmission {
     Permit,
     Wait,
     Skip,
+    DeferQueueGuard,
 }
 
 pub(crate) type DirectRouteAdmission<'a> =
@@ -7504,12 +7917,15 @@ pub(crate) fn claim_direct_route(
         ),
         StoreError,
     >,
-    allows: impl Fn(Option<&crate::identity::HostedCodexAssistantBinding>) -> bool,
+    allows: impl Fn(
+        Option<&crate::identity::HostedCodexAssistantBinding>,
+        Option<&fl_core::ferrowire::WireDeliveryRuntime>,
+    ) -> bool,
 ) -> Result<DirectAdmission, StoreError> {
     use fl_core::ferrowire::WireDeliveryClaim;
     for _ in 0..2 {
         let (binding, runtime) = lookup()?;
-        if !allows(binding.as_ref()) {
+        if !allows(binding.as_ref(), runtime.as_ref()) {
             return Ok(DirectAdmission::Wait);
         }
         match store.claim_wire_delivery_if_runtime(receipt, runtime.as_ref())? {
@@ -7585,7 +8001,7 @@ pub fn dispatch_message_for_workspace_store<S: MessageStore + StateStore>(
                     }
                 })
             } else if entry.is_some() {
-                claim_direct_route(store, receipt, lookup, allows)
+                claim_direct_route(store, receipt, lookup, |binding, _| allows(binding))
             } else {
                 lookup().map(|(binding, _)| {
                     if allows(binding.as_ref()) {
@@ -7731,7 +8147,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
         None,
         write_receipt,
         admit_direct,
-        |route, _recipient, msg, _native_refusal| {
+        |route, _recipient, msg, _guard, _native_refusal| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
                 .map_err(WirePushError::failed)
@@ -7763,7 +8179,7 @@ fn dispatch_message_selected<S: MessageStore>(
         None,
         write_receipt,
         None,
-        |route, _recipient, msg, _native_refusal| {
+        |route, _recipient, msg, _guard, _native_refusal| {
             dispatch(route, msg)
                 .map(|()| DeliveryStatus::Acked)
                 .map_err(WirePushError::failed)
@@ -7795,11 +8211,12 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         &VendorRoute,
         Option<&str>,
         &WireMessage,
+        &ReceiptQueueGuard<'_>,
         &mut Option<DispatchNativeRefusal>,
     ) -> Result<DeliveryStatus, WirePushError>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
-    let store_receipt = |id: &MessageId, recipient: &str, status, increment, at| {
-        store.update_wire_receipt(id, recipient, status, increment, at)
+    let store_receipt = |receipt: &DeliveryReceipt, exact, status, increment, at| {
+        write_dispatch_receipt(store, receipt, exact, status, increment, at)
     };
     let write_receipt = write_receipt.unwrap_or(&store_receipt);
     let Ok(mut receipts) = store.list_wire_receipts(&msg.id) else {
@@ -7808,6 +8225,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     };
     if let Some(recipient) = recipient {
         receipts.retain(|receipt| receipt.recipient_name.eq_ignore_ascii_case(recipient));
+    }
+    if let Some(required) = &report.required_receipt_id {
+        receipts.retain(|receipt| &receipt.recipient_id == required);
     }
     if recovery.is_some() && receipts.len() != 1 {
         // Imports key receipts by recipient ID. Different IDs can share the
@@ -7819,6 +8239,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         });
         return (Vec::new(), None);
     }
+    let exact_direct_receipt = msg.to.is_direct() && receipts.len() == 1;
     let deliverable = |rcpt: &DeliveryReceipt| {
         !matches!(
             rcpt.status,
@@ -7842,9 +8263,15 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         routes.discover_routes(home_override, now.clone());
     }
     let allow_probes = crate::identity::host_probes_allowed(home_override);
-    let admit_direct = admit_direct.filter(|_| msg.to.is_direct());
+    let admit_direct = admit_direct.filter(|_| msg.to.is_direct() || report.rechecking_queue_guard);
     let mut updated = Vec::new();
     let mut attempted = false;
+    #[cfg(test)]
+    let allow_format_raise = report
+        .allow_queue_guard_raise
+        .unwrap_or_else(queue_guard_format_raise_enabled);
+    #[cfg(not(test))]
+    let allow_format_raise = queue_guard_format_raise_enabled();
     for rcpt in receipts {
         if !deliverable(&rcpt) {
             continue;
@@ -7854,6 +8281,16 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         } else {
             routes.get(&rcpt.recipient_name)
         };
+        let guard = ReceiptQueueGuard::new(store, &rcpt, allow_format_raise);
+        if let Err(error) = guard.check() {
+            report.record_failure(FailureStage::UnresolvedReceiptStatus);
+            if error.requires_queue_reconciliation() {
+                report.queue_guard_hold = Some(QueueGuardHold::new(&rcpt, entry));
+            } else {
+                report.queue_guard_deferred = Some(rcpt.clone());
+            }
+            continue;
+        }
         match admit_direct.map_or(DirectAdmission::Permit, |admit| admit(&rcpt, entry, false)) {
             DirectAdmission::Permit => (),
             DirectAdmission::Wait => {
@@ -7861,6 +8298,10 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 continue;
             }
             DirectAdmission::Skip => continue,
+            DirectAdmission::DeferQueueGuard => {
+                report.queue_guard_deferred = Some(rcpt.clone());
+                continue;
+            }
         }
         let Some(entry) = entry.cloned() else {
             continue;
@@ -7870,6 +8311,8 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         let mut may_have_sent_keys = false;
         let slot = report.record_call_started(&entry);
         let mut native_refusal = None;
+        let mut attempted_entry = &entry;
+        let fresh_entry;
         let mut pushed = if let Some(recovery) = &mut recovery {
             match (recovery.deliver)(msg) {
                 Ok(status) => Ok(status),
@@ -7892,6 +8335,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 &entry.route,
                 Some(rcpt.recipient_name.as_str()),
                 msg,
+                &guard,
                 &mut native_refusal,
             )
         };
@@ -7903,7 +8347,6 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         {
             observation.native_refusal = native_refusal;
         }
-        attempted = true;
         if let Err(ref e) = pushed {
             may_have_sent_keys |= e.may_have_submitted();
         }
@@ -7916,7 +8359,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             },
         );
         if let Err(ref err) = pushed {
-            if is_composer_occupied_error(err.as_str()) {
+            if err.queue_gate_refused() || err.requires_queue_reconciliation() {
+                report.record_failure(FailureStage::UnresolvedReceiptStatus);
+            } else if is_composer_occupied_error(err.as_str()) {
                 report.record_composer_occupied(err.as_str());
             } else {
                 let dead_explicit = entry.explicit
@@ -7931,25 +8376,33 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 } else {
                     FailureStage::TransportError
                 });
-                // Keep the admission recheck after discovery. A changed route cannot resolve
-                // an uncertain direct Codex submission. Other vendor retries retain their
-                // existing behavior.
-                let uncertain_direct_codex = msg.to.is_direct()
-                    && matches!(&entry.route, VendorRoute::Codex { .. })
-                    && may_have_sent_keys;
+                // Keep discovery and the admission recheck even when an uncertain direct Codex
+                // submission or possible direct Claude input rules out another push.
+                let uncertain_direct_submission = msg.to.is_direct()
+                    && ((may_have_sent_keys && matches!(&entry.route, VendorRoute::Codex { .. }))
+                        || matches!(
+                            err,
+                            WirePushError::ClaudeDirectInput {
+                                may_have_written: true,
+                                ..
+                            }
+                        ));
                 if recovery.is_none()
                     && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
                     && admit_direct.is_none_or(|admit| {
                         admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
                     })
-                    && !uncertain_direct_codex
+                    && !uncertain_direct_submission
                 {
                     let slot = report.record_call_started(&fresh);
+                    fresh_entry = fresh;
+                    attempted_entry = &fresh_entry;
                     pushed = dispatch(
-                        &fresh.route,
+                        &attempted_entry.route,
                         Some(rcpt.recipient_name.as_str()),
                         msg,
+                        &guard,
                         &mut None,
                     );
                     if let Err(ref e) = pushed {
@@ -7964,15 +8417,19 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                         },
                     );
                     if let Err(ref retry_err) = pushed {
-                        if is_composer_occupied_error(retry_err.as_str()) {
+                        if retry_err.queue_gate_refused()
+                            || retry_err.requires_queue_reconciliation()
+                        {
+                            report.record_failure(FailureStage::UnresolvedReceiptStatus);
+                        } else if is_composer_occupied_error(retry_err.as_str()) {
                             report.record_composer_occupied(retry_err.as_str());
                         } else {
-                            let retry_dead_explicit = fresh.explicit
+                            let retry_dead_explicit = attempted_entry.explicit
                                 && (matches!(
                                     retry_err,
                                     WirePushError::Push(PushError::NotConnected(_))
                                 ) || crate::identity::explicit_route_entry_is_dead(
-                                    &fresh,
+                                    attempted_entry,
                                     Some(&rcpt.recipient_name),
                                     allow_probes,
                                 ));
@@ -7986,6 +8443,17 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 }
             }
         }
+        if let Err(error) = &pushed {
+            if error.requires_queue_reconciliation() {
+                report.queue_guard_hold = Some(QueueGuardHold::new(&rcpt, Some(attempted_entry)));
+            } else if error.queue_gate_refused() && !may_have_sent_keys {
+                report.queue_guard_deferred = Some(rcpt.clone());
+            }
+            if error.queue_gate_refused() && !may_have_sent_keys {
+                continue;
+            }
+        }
+        attempted = true;
         let (target_status, increment_attempts) = match pushed {
             Ok(status) => (status, true),
             Err(ref err) => (
@@ -7993,13 +8461,31 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 may_have_sent_keys || !is_composer_occupied_zero_keys_error(err.as_str()),
             ),
         };
-        match write_receipt(
-            &msg.id,
-            &rcpt.recipient_name,
+        let receipt_update = write_receipt(
+            &rcpt,
+            guard.armed.get() || report.required_receipt_id.is_some(),
             target_status,
             increment_attempts,
             now.clone(),
-        ) {
+        );
+        if guard.armed.get()
+            && !matches!(&receipt_update, Ok(Some(updated)) if updated.recipient_id == rcpt.recipient_id
+                && matches!(updated.status, DeliveryStatus::Delivered | DeliveryStatus::Acked))
+        {
+            let mut hold = QueueGuardHold::new(&rcpt, Some(attempted_entry));
+            // Delivered with a live arm comes only from the native queue path.
+            // Proven no-spawn clears the arm before any terminal fallback.
+            hold.uncertain_submission = exact_direct_receipt
+                && rcpt.message_id == msg.id
+                && rcpt.status == DeliveryStatus::Pending
+                && rcpt.acked_at.is_none()
+                && matches!(
+                    pushed,
+                    Ok(DeliveryStatus::Delivered) | Err(WirePushError::CodexQueueUnconfirmed(_))
+                );
+            report.queue_guard_hold = Some(hold);
+        }
+        match receipt_update {
             Ok(Some(new_rcpt)) => {
                 report.composer_held_without_keys |= !increment_attempts;
                 updated.push(new_rcpt);
@@ -8787,6 +9273,41 @@ mod tests {
 
     // Forward every operation to a real store except explicitly scripted receipt faults.
     impl MessageStore for DiagnosticStore {
+        fn wire_queue_guarded(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+            self.inner.wire_queue_guarded(receipt)
+        }
+
+        fn arm_wire_queue_guard(
+            &self,
+            receipt: &DeliveryReceipt,
+            allow_format_raise: bool,
+        ) -> Result<fl_core::ferrowire::WireQueueGuardArm, StoreError> {
+            self.inner.arm_wire_queue_guard(receipt, allow_format_raise)
+        }
+
+        fn clear_wire_queue_guard_after_no_spawn(
+            &self,
+            receipt: &DeliveryReceipt,
+        ) -> Result<bool, StoreError> {
+            self.inner.clear_wire_queue_guard_after_no_spawn(receipt)
+        }
+
+        fn update_wire_receipt_for_recipient_id(
+            &self,
+            message_id: &MessageId,
+            recipient_id: &fl_core::iri::Iri,
+            status: DeliveryStatus,
+            increment_attempts: bool,
+            at: At,
+        ) -> Result<Option<DeliveryReceipt>, StoreError> {
+            self.update_wire_receipt(
+                message_id,
+                recipient_id.as_str(),
+                status,
+                increment_attempts,
+                at,
+            )
+        }
         fn send_wire(
             &self,
             args: SendWireArgs,
@@ -9326,7 +9847,7 @@ mod tests {
                 None,
                 None,
                 None,
-                |route, _, _, _| {
+                |route, _, _, _, _| {
                     calls.push(route.session_identity().unwrap().1.to_owned());
                     if calls.len() == 1 {
                         if changed {
@@ -10302,6 +10823,79 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static FAIL_CLAUDE_PEER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn claude_peer_write_failure(
+        socket: &Path,
+    ) -> Option<Result<(), claude_route::PeerSocketError>> {
+        use std::net::Shutdown;
+
+        FAIL_CLAUDE_PEER_WRITE.with(std::cell::Cell::take).then(|| {
+            let mut stream = UnixStream::connect(socket).expect("disposable peer should connect");
+            // Force a real write syscall to fail after connect without relying on peer timing.
+            stream.shutdown(Shutdown::Write).unwrap();
+            stream
+                .write_all(b"test peer frame")
+                .map_err(claude_route::PeerSocketError::Write)
+        })
+    }
+
+    fn refuse_claude_fixture_connections(listener: UnixListener, socket: &Path) -> std::io::Error {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+
+            // A concurrent fork can hold the listener open until exec.
+            // SAFETY: listener owns the descriptor throughout this call.
+            let result = unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        }
+        drop(listener);
+        let refused = UnixStream::connect(socket).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        refused
+    }
+
+    #[test]
+    fn claude_direct_peer_write_failure_does_not_fall_back_to_tmux() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        for postconnect in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let (tmux_bin, tmux_out, _) = write_fake_tmux(tmp.path(), true);
+            let _env = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
+            let socket = tmp.path().join("peer.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let _fixture = crate::test_isolation::register_unix_socket(&socket).unwrap();
+            let listener = if postconnect {
+                listener.set_nonblocking(true).unwrap();
+                FAIL_CLAUDE_PEER_WRITE.with(|fail| fail.set(true));
+                Some(listener)
+            } else {
+                let _refused = refuse_claude_fixture_connections(listener, &socket);
+                None
+            };
+            let route = claude_route_with_record(tmp.path(), socket, "idle", "Wendy:@6.%12");
+            let store = MemStore::default();
+            let msg = claude_fallback_msg(&store, "synthetic-recipient-c");
+
+            let receipt = dispatch_one(route, tmp.path(), &store, &msg);
+            let commands = fs::read_to_string(tmux_out).unwrap_or_default();
+            assert_eq!(receipt.attempts, 1);
+            if let Some(listener) = listener {
+                let _connected_peer = listener.accept().expect("the peer socket was reached");
+                assert!(!commands.contains("paste-buffer"), "{commands}");
+                assert!(!commands.contains("send-keys"), "{commands}");
+                assert_eq!(receipt.status, DeliveryStatus::Pending);
+            } else {
+                assert_eq!(commands.matches("paste-buffer").count(), 1, "{commands}");
+                assert_eq!(commands.matches("send-keys -t %12 Enter").count(), 1);
+                assert_eq!(receipt.status, DeliveryStatus::Acked);
+            }
+        }
+    }
+
     #[test]
     fn claude_fallback_leaves_the_message_pending_while_the_session_is_busy() {
         let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -10334,6 +10928,342 @@ mod tests {
             })
             .unwrap();
         assert_eq!(unread.len(), 1, "a pending message must stay unread");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claude_direct_host_write_uncertainty_cannot_reach_second_terminal() {
+        use fl_host_proto::{
+            ChildRecord, ChildState, ControllerLease, ExtensionLimits, ExtensionRefusal,
+            ExtensionRequest, ExtensionResponse, HostConfig, HostEndpoint, HostInstance,
+            HostListener, HostRequest, HostResponse, InputState, RENDERED_PTY_FEATURE,
+            RenderedScreen, SendBlock, SendOutcome, SessionEpoch, SessionId, SessionMode,
+            SessionSummary, SpawnKind, StreamId,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum FirstInput {
+            NotWritten,
+            NotWrittenThenOpaqueAlternate,
+            StaleEpoch,
+            OpaquePayload,
+            OpaqueRecoveryEnter,
+            WrittenPayloadThenRefusedEnter,
+        }
+
+        const FIRST: &str = "fixture-first.claude";
+        const SECOND: &str = "fixture-second.claude";
+        const EARLIER: &str = "Earlier wire mail pending at the composer";
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _no_tmux_override = EnvGuard::remove("FL_WIRE_TMUX_BIN");
+        let _no_transcript_discovery =
+            EnvGuard::set("FL_WIRE_DISABLE_HOST_DISCOVERY", Path::new("1"));
+        for first_input in [
+            FirstInput::NotWritten,
+            FirstInput::NotWrittenThenOpaqueAlternate,
+            FirstInput::StaleEpoch,
+            FirstInput::OpaquePayload,
+            FirstInput::OpaqueRecoveryEnter,
+            FirstInput::WrittenPayloadThenRefusedEnter,
+        ] {
+            let tmp = TempDir::new().unwrap();
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let endpoint = HostEndpoint::unix(tmp.path().join("fallback-host.sock")).unwrap();
+            let _runtime = crate::runtime_context::pin(endpoint.clone(), None);
+            let pid = std::process::id();
+            let summary = |name, pid| {
+                let session = SessionId::new(name).unwrap();
+                SessionSummary {
+                    stream: StreamId {
+                        host: HostInstance::new([5; 16]),
+                        session: session.clone(),
+                        epoch: SessionEpoch(3),
+                    },
+                    mode: SessionMode::Pty,
+                    input: InputState::Writable,
+                    state: ChildState::Running(ChildRecord {
+                        session,
+                        session_epoch: SessionEpoch(3),
+                        kind: SpawnKind::Pty,
+                        pid,
+                        input: InputState::Writable,
+                        started_at_ms: 1,
+                        exit: None,
+                        consumer_stalled: false,
+                    }),
+                    acked: 0,
+                    latest: 0,
+                }
+            };
+            let summaries = vec![summary(FIRST, pid), summary(SECOND, pid + 1)];
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let server_writes = Arc::clone(&writes);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        let mut config = HostConfig::new(endpoint);
+                        config.minor = 1;
+                        let mut listener = HostListener::bind(config).await.unwrap();
+                        let _fixture = crate::test_isolation::register_unix_socket(
+                            listener.endpoint().socket_path(),
+                        )
+                        .unwrap();
+                        ready_tx.send(()).unwrap();
+                        loop {
+                            let mut conn = tokio::select! {
+                                _ = &mut stop_rx => break,
+                                connection = listener.accept() => connection.unwrap(),
+                            };
+                            let summaries = summaries.clone();
+                            let writes = Arc::clone(&server_writes);
+                            tokio::spawn(async move {
+                                while let Ok(HostRequest::Extended { id, request }) =
+                                    conn.recv().await
+                                {
+                                    let response = match request {
+                                        ExtensionRequest::ListSessions => {
+                                            ExtensionResponse::Sessions {
+                                                records: summaries.clone(),
+                                            }
+                                        }
+                                        ExtensionRequest::Capabilities => {
+                                            ExtensionResponse::Capabilities {
+                                                host: summaries[0].stream.host.clone(),
+                                                features: RENDERED_PTY_FEATURE,
+                                                limits: ExtensionLimits::default(),
+                                            }
+                                        }
+                                        ExtensionRequest::ClaimController { .. } => {
+                                            ExtensionResponse::Controller {
+                                                lease: ControllerLease(7),
+                                                acked: 0,
+                                                latest: 0,
+                                            }
+                                        }
+                                        ExtensionRequest::CaptureRendered { stream } => {
+                                            let contents = if first_input
+                                                == FirstInput::OpaqueRecoveryEnter
+                                                && stream.session.as_str() == FIRST
+                                            {
+                                                format!(
+                                                    "────────────────────\n❯ {EARLIER}\n────────────────────\n"
+                                                )
+                                            } else {
+                                                String::new()
+                                            };
+                                            ExtensionResponse::RenderedCapture {
+                                                screen: RenderedScreen {
+                                                    schema: 1,
+                                                    stream,
+                                                    contents,
+                                                    cursor_row: 0,
+                                                    cursor_col: 0,
+                                                    rows: 24,
+                                                    cols: 80,
+                                                    generation: 1,
+                                                    output_seq: 0,
+                                                    output_bytes: 0,
+                                                },
+                                            }
+                                        }
+                                        ExtensionRequest::Write { stream, bytes, .. } => {
+                                            let session = stream.session.as_str().to_string();
+                                            let refusal = ExtensionResponse::Input {
+                                                outcome: SendOutcome::NotWritten {
+                                                    reason: SendBlock::Busy,
+                                                },
+                                            };
+                                            let written = ExtensionResponse::Input {
+                                                outcome: SendOutcome::Written,
+                                            };
+                                            let (input_observed, response) =
+                                                if session == FIRST {
+                                                    match first_input {
+                                                        FirstInput::NotWritten
+                                                        | FirstInput::NotWrittenThenOpaqueAlternate => {
+                                                            (false, refusal)
+                                                        }
+                                                        FirstInput::StaleEpoch => (
+                                                            false,
+                                                            ExtensionResponse::Refused {
+                                                                code: ExtensionRefusal::StaleEpoch,
+                                                            },
+                                                        ),
+                                                        FirstInput::OpaquePayload
+                                                        | FirstInput::OpaqueRecoveryEnter => (
+                                                            true,
+                                                            ExtensionResponse::Refused {
+                                                                code: ExtensionRefusal::Io,
+                                                            },
+                                                        ),
+                                                        FirstInput::WrittenPayloadThenRefusedEnter
+                                                            if bytes.as_slice() == b"\r" =>
+                                                        {
+                                                            (false, refusal)
+                                                        }
+                                                        FirstInput::WrittenPayloadThenRefusedEnter =>
+                                                            (true, written),
+                                                    }
+                                                } else if first_input
+                                                    == FirstInput::NotWrittenThenOpaqueAlternate
+                                                {
+                                                    (
+                                                        true,
+                                                        ExtensionResponse::Refused {
+                                                            code: ExtensionRefusal::Io,
+                                                        },
+                                                    )
+                                                } else {
+                                                    (true, written)
+                                                };
+                                            // The observed input is independent of its RPC reply.
+                                            writes.lock().unwrap().push((
+                                                session,
+                                                bytes.into_vec(),
+                                                input_observed,
+                                            ));
+                                            response
+                                        }
+                                        other => {
+                                            panic!("unexpected fallback Host request: {other:?}")
+                                        }
+                                    };
+                                    conn.respond(&HostResponse::Extended { id, response })
+                                        .await
+                                        .unwrap();
+                                }
+                            });
+                        }
+                    });
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            fs::write(
+                tmp.path().join(format!("{pid}.json")),
+                r#"{"status":"idle"}"#,
+            )
+            .unwrap();
+            // The live PID selects FIRST for the initial terminal path. The
+            // independent exact session name resolves SECOND for the fallback.
+            let route = VendorRoute::Claude {
+                pid,
+                session_id: SECOND.into(),
+                socket_path: tmp.path().join("no-peer.sock"),
+                key_path: Some(tmp.path().join("missing.key")),
+            };
+            let store = MemStore::default();
+            let msg = claude_fallback_msg(&store, "synthetic-recipient-c");
+            let keys = vec![format!("host:{FIRST}")];
+            if first_input == FirstInput::OpaqueRecoveryEnter {
+                record_unconfirmed_wire_delivery(&keys, "earlier-fixture", EARLIER);
+            }
+            let mut routes = RouteTable::default();
+            routes.upsert("synthetic-recipient-c", route, At::from_unix_millis(10));
+            let mut observed_possible_write = None;
+            let (updated, _) = dispatch_message_selected_with_status(
+                &store,
+                &mut routes,
+                Some(tmp.path()),
+                &msg,
+                At::from_unix_millis(20),
+                Some("synthetic-recipient-c"),
+                &mut DispatchReport::default(),
+                None,
+                None,
+                None,
+                |route, persona, msg, guard, native_refusal| {
+                    let result = dispatch_to_route_for_recipient_with_push_error(
+                        route,
+                        persona,
+                        msg,
+                        guard,
+                        native_refusal,
+                    );
+                    if let Err(WirePushError::ClaudeDirectInput {
+                        may_have_written, ..
+                    }) = &result
+                    {
+                        observed_possible_write = Some(*may_have_written);
+                    }
+                    result
+                },
+            );
+            assert_eq!(updated.len(), 1);
+            let receipt = &updated[0];
+            clear_unconfirmed_wire_deliveries(&keys);
+            stop_tx.send(()).unwrap();
+            server.join().unwrap();
+
+            let writes = writes.lock().unwrap();
+            let trace: Vec<_> = writes
+                .iter()
+                .map(|(session, _, input_observed)| (session.as_str(), *input_observed))
+                .collect();
+            assert_eq!(receipt.attempts, 1);
+            let expected_possible_write = match first_input {
+                FirstInput::NotWritten | FirstInput::StaleEpoch => None,
+                _ => Some(true),
+            };
+            assert_eq!(observed_possible_write, expected_possible_write);
+            match first_input {
+                FirstInput::NotWritten | FirstInput::StaleEpoch => {
+                    assert_eq!(trace, [(FIRST, false), (SECOND, true), (SECOND, true)]);
+                    assert_eq!(
+                        writes[0].1, writes[1].1,
+                        "fallback must carry the same payload"
+                    );
+                    assert_eq!(writes[2].1.as_slice(), b"\r");
+                    assert_eq!(receipt.status, DeliveryStatus::Acked);
+                }
+                FirstInput::NotWrittenThenOpaqueAlternate => {
+                    assert_eq!(trace, [(FIRST, false), (SECOND, true)]);
+                    assert_eq!(writes[0].1, writes[1].1);
+                    assert_eq!(receipt.status, DeliveryStatus::Pending);
+                }
+                FirstInput::OpaquePayload => {
+                    assert_eq!(trace, [(FIRST, true)]);
+                    assert!(writes[0].1.starts_with(b"\x1b[200~"));
+                    assert_eq!(receipt.status, DeliveryStatus::Pending);
+                }
+                FirstInput::OpaqueRecoveryEnter => {
+                    assert_eq!(trace, [(FIRST, true)]);
+                    assert_eq!(writes[0].1.as_slice(), b"\r");
+                    assert_eq!(receipt.status, DeliveryStatus::Pending);
+                }
+                FirstInput::WrittenPayloadThenRefusedEnter => {
+                    assert_eq!(trace, [(FIRST, true), (FIRST, false)]);
+                    assert!(writes[0].1.starts_with(b"\x1b[200~"));
+                    assert_eq!(writes[1].1.as_slice(), b"\r");
+                    assert_eq!(receipt.status, DeliveryStatus::Pending);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmux_terminal_input_marks_spawn_even_when_the_command_fails() {
+        let tmp = TempDir::new().unwrap();
+        let progress = TerminalInputProgress::default();
+        let mut absent = Command::new(tmp.path().join("missing-tmux"));
+        assert!(tmux_terminal_input_status(&mut absent, Some(&progress)).is_err());
+        assert!(!progress.possibly_written());
+
+        let mut launched = Command::new("/bin/sh");
+        launched.args(["-c", "exit 7"]);
+        let status = tmux_terminal_input_status(&mut launched, Some(&progress)).unwrap();
+        assert_eq!(status.code(), Some(7));
+        assert!(progress.possibly_written());
+
+        assert!(tmux_terminal_input_status(&mut absent, Some(&progress)).is_err());
+        assert!(progress.possibly_written());
     }
 
     #[test]
@@ -10671,18 +11601,7 @@ mod tests {
         fs::write(&key_path, r#"{"peerToken":"fixture-token"}"#).unwrap();
         let listener = UnixListener::bind(&socket_path).unwrap();
         let fixture = crate::test_isolation::register_unix_socket(&socket_path).unwrap();
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-
-            // A concurrent fork can hold the listener open until exec.
-            // SAFETY: listener owns the descriptor throughout this call.
-            let result = unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
-            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-        }
-        drop(listener);
-        let refused = UnixStream::connect(&socket_path).unwrap_err();
-        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        let refused = refuse_claude_fixture_connections(listener, &socket_path);
 
         let route = VendorRoute::Claude {
             pid: 0,
@@ -10697,7 +11616,7 @@ mod tests {
         );
         assert_eq!(
             push_claude_socket(0, &socket_path, Some(&key_path), &message).unwrap_err(),
-            expected
+            PushError::NotConnected(expected.clone())
         );
         assert_eq!(
             dispatch_operator_prompt_to_route(&route, "peer", "hello").unwrap_err(),
@@ -13369,7 +14288,7 @@ mod tests {
                 None,
                 None,
                 Some(&|_, _, _| DirectAdmission::Permit),
-                |route, _, _, _| {
+                |route, _, _, _, _| {
                     let (_, thread) = route.session_identity().unwrap();
                     targets.push(thread.to_string());
                     if thread == "discovered-thread" {
@@ -13409,6 +14328,243 @@ mod tests {
     }
 
     #[test]
+    fn queue_guard_rechecks_an_unconfirmed_arm_before_retrying_the_exact_receipt() {
+        use std::{cell::RefCell, collections::VecDeque};
+
+        struct GuardStore {
+            guarded: RefCell<VecDeque<Result<bool, StoreError>>>,
+            current: RefCell<VecDeque<Result<bool, StoreError>>>,
+            arms: RefCell<VecDeque<Result<WireQueueGuardArm, StoreError>>>,
+        }
+
+        impl QueueGuardStore for GuardStore {
+            fn queue_guarded(&self, _: &DeliveryReceipt) -> Result<bool, StoreError> {
+                self.guarded.borrow_mut().pop_front().expect("guard read")
+            }
+
+            fn queue_receipt_current(&self, _: &DeliveryReceipt) -> Result<bool, StoreError> {
+                self.current
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("exact receipt read")
+            }
+
+            fn arm_queue_guard(
+                &self,
+                _: &DeliveryReceipt,
+                _: bool,
+            ) -> Result<WireQueueGuardArm, StoreError> {
+                self.arms.borrow_mut().pop_front().expect("guard arm")
+            }
+
+            fn clear_queue_guard(&self, _: &DeliveryReceipt) -> Result<bool, StoreError> {
+                panic!("the test did not spawn a process")
+            }
+        }
+
+        let store = MemStore::default();
+        let msg = mail_to(&store, "synthetic-recipient-guard");
+        let receipt = store.list_wire_receipts(&msg.id).unwrap().remove(0);
+        let fault = || StoreError::Backend("guard reply lost".into());
+        let committed = GuardStore {
+            guarded: RefCell::new(VecDeque::from([Ok(true)])),
+            current: RefCell::default(),
+            arms: RefCell::new(VecDeque::from([Err(fault())])),
+        };
+        assert!(matches!(
+            ReceiptQueueGuard::new(&committed, &receipt, true).arm(),
+            Err(CodexQueueError::Guard(WirePushError::QueueGuardBlocked))
+        ));
+
+        let uncommitted = GuardStore {
+            guarded: RefCell::new(VecDeque::from([Ok(false)])),
+            current: RefCell::new(VecDeque::from([Ok(true)])),
+            arms: RefCell::new(VecDeque::from([Err(fault()), Ok(WireQueueGuardArm::Armed)])),
+        };
+        assert!(matches!(
+            ReceiptQueueGuard::new(&uncommitted, &receipt, true).arm(),
+            Ok(true)
+        ));
+
+        let stale = GuardStore {
+            guarded: RefCell::new(VecDeque::from([Ok(false)])),
+            current: RefCell::new(VecDeque::from([Ok(false)])),
+            arms: RefCell::new(VecDeque::from([Err(fault())])),
+        };
+        assert!(matches!(
+            ReceiptQueueGuard::new(&stale, &receipt, true).arm(),
+            Err(CodexQueueError::Guard(WirePushError::QueueReceiptChanged))
+        ));
+
+        let unavailable = GuardStore {
+            guarded: RefCell::new(VecDeque::from([Err(fault()), Err(fault())])),
+            current: RefCell::default(),
+            arms: RefCell::default(),
+        };
+        assert!(matches!(
+            ReceiptQueueGuard::new(&unavailable, &receipt, true).check(),
+            Err(WirePushError::QueueGuardUnavailable)
+        ));
+    }
+
+    #[test]
+    fn guarded_group_codex_queue_uncertainty_does_not_resend_or_charge_other_recipients() {
+        group_codex_queue_uncertainty_does_not_reroute(true);
+    }
+
+    #[test]
+    fn pre_upgrade_group_codex_spawned_uncertainty_does_not_redispatch_to_replacement() {
+        group_codex_queue_uncertainty_does_not_reroute(false);
+    }
+
+    fn group_codex_queue_uncertainty_does_not_reroute(guard_enabled: bool) {
+        use fl_core::agent::{AgentRole, RegisterAgentArgs};
+        use fl_core::store::AgentRegistry;
+
+        let _tmux = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _codex = CODEX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join(".codex");
+        fs::create_dir(&home).unwrap();
+        let _codex_home = EnvGuard::set("CODEX_HOME", &home);
+        let _no_sock = EnvGuard::remove("FL_WIRE_CODEX_CONTROL_SOCK");
+        let _disable_host = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmp.path().join("unused"));
+        let invocations = tmp.path().join("queue-invocations");
+        let bin = write_script(
+            tmp.path(),
+            "guarded-queue",
+            &format!(
+                "printf '%s\n' \"$3\" >> '{}'; [ \"$3\" != old-thread ]",
+                invocations.display()
+            ),
+        );
+        let _bin = EnvGuard::set(CODEX_BINARY_ENV_VAR, &bin);
+        let store = MemStore::default();
+        for name in ["resident", "bystander"] {
+            store
+                .register_agent(RegisterAgentArgs {
+                    display_name: name.into(),
+                    email: None,
+                    project: "fixture".into(),
+                    role: AgentRole::Assistant,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace: false,
+                    at: At::from_unix_millis(1),
+                    by: "fixture".into(),
+                })
+                .unwrap();
+        }
+        let (msg, receipts) = store
+            .send_wire(SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "fixture".into(),
+                sender_host: None,
+                to: WireAddress::All,
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: true,
+                subject: "guarded mail".into(),
+                body: "body".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: At::from_unix_millis(1),
+            })
+            .unwrap();
+        assert_eq!(receipts.len(), 2);
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "resident",
+            codex_route("old-thread"),
+            At::from_unix_millis(2),
+        );
+        routes.upsert_explicit(
+            "bystander",
+            codex_route("other-thread"),
+            At::from_unix_millis(2),
+        );
+        let mut report = DispatchReport {
+            allow_queue_guard_raise: Some(guard_enabled),
+            ..DispatchReport::default()
+        };
+        let (updated, attempted) = dispatch_message_selected_with_status(
+            &store,
+            &mut routes,
+            Some(tmp.path()),
+            &msg,
+            At::from_unix_millis(3),
+            None,
+            &mut report,
+            None,
+            None,
+            None,
+            |route, recipient, msg, guard, refusal| {
+                let result = dispatch_to_route_for_recipient_with_push_error(
+                    route, recipient, msg, guard, refusal,
+                );
+                if recipient == Some("resident") {
+                    fs::write(
+                        home.join("session_index.jsonl"),
+                        r#"{"id":"replacement-thread","persona":"resident"}"#,
+                    )
+                    .unwrap();
+                }
+                result
+            },
+        );
+        assert_eq!(attempted, Some(true));
+        assert_eq!(updated.len(), 2);
+        let held = updated
+            .iter()
+            .find(|r| r.recipient_name == "resident")
+            .unwrap();
+        let other = updated
+            .iter()
+            .find(|r| r.recipient_name == "bystander")
+            .unwrap();
+        assert_eq!((held.status, held.attempts), (DeliveryStatus::Pending, 1));
+        assert_eq!(
+            (other.status, other.attempts),
+            (DeliveryStatus::Delivered, 1)
+        );
+        assert_eq!(report.route_dispatch_calls, 2);
+        assert_eq!(store.wire_queue_guarded(held).unwrap(), guard_enabled);
+        assert!(report.queue_guard_hold.is_some());
+        if let Some(hold) = report.queue_guard_hold {
+            assert_eq!(
+                hold.attempted_route.unwrap().route.session_identity(),
+                Some(("codex", "old-thread")),
+            );
+        }
+        if guard_enabled {
+            routes.upsert_explicit(
+                "resident",
+                codex_route("replacement-thread"),
+                At::from_unix_millis(4),
+            );
+            assert!(
+                dispatch_message_for_store(
+                    &store,
+                    &mut routes,
+                    Some(tmp.path()),
+                    &msg,
+                    At::from_unix_millis(4),
+                )
+                .is_empty()
+            );
+        }
+        let mut args: Vec<_> = fs::read_to_string(invocations)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        args.sort();
+        assert_eq!(args, ["old-thread", "other-thread"]);
+    }
+
+    #[test]
     fn direct_codex_route_rediscovery_only_retries_when_no_queue_process_started() {
         let _tmux = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let _codex = CODEX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -13432,7 +14588,10 @@ mod tests {
                     &format!("printf '%s\\n' \"$3\" >> '{}'; exit 9", log.display()),
                 )
             } else {
-                tmp.path().join("missing-queue")
+                let file = write_script(tmp.path(), "unspawnable-queue", "exit 0");
+                // A registered executable with a nonexistent interpreter reaches spawn.
+                fs::write(&file, "#!/fixture/no-such-interpreter\n").unwrap();
+                file
             };
             let _disable_host = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmp.path().join("unused"));
             let msg = mail_to(&store, "resident");
@@ -13442,7 +14601,10 @@ mod tests {
                 codex_route("old-thread"),
                 At::from_unix_millis(1),
             );
-            let mut report = DispatchReport::default();
+            let mut report = DispatchReport {
+                allow_queue_guard_raise: Some(true),
+                ..DispatchReport::default()
+            };
             let (updated, attempted) = dispatch_message_selected_with_status(
                 &store,
                 &mut routes,
@@ -13454,7 +14616,7 @@ mod tests {
                 None,
                 None,
                 Some(&|_, _, _| DirectAdmission::Permit),
-                |route, recipient, msg, refusal| {
+                |route, recipient, msg, guard, refusal| {
                     let original_route = route.session_identity() == Some(("codex", "old-thread"));
                     let _bin = EnvGuard::set(
                         CODEX_BINARY_ENV_VAR,
@@ -13464,8 +14626,11 @@ mod tests {
                             &replacement
                         },
                     );
+                    if !original_route {
+                        assert!(!store.wire_queue_guarded(guard.receipt).unwrap());
+                    }
                     let result = dispatch_to_route_for_recipient_with_push_error(
-                        route, recipient, msg, refusal,
+                        route, recipient, msg, guard, refusal,
                     );
                     if original_route {
                         if spawned {
@@ -13501,7 +14666,14 @@ mod tests {
             assert_eq!(fs::read_to_string(log).unwrap(), dispatched);
             assert_eq!(
                 routes.get("resident").unwrap().route.session_identity(),
-                Some(("codex", "discovered-thread")),
+                Some((
+                    "codex",
+                    if spawned {
+                        "old-thread"
+                    } else {
+                        "discovered-thread"
+                    }
+                )),
             );
         }
     }
@@ -24150,6 +25322,7 @@ exit 1"#,
                 Some((client, stream.clone(), true)),
                 None,
                 Some(&guard),
+                None,
             );
             let outcome = guard.finish(delivery);
             let observed = counts.lock().unwrap();
@@ -24892,79 +26065,164 @@ exit 1"#,
     }
 
     #[test]
-    fn transport_error_then_rerouted_zero_key_hold_still_increments_attempts() {
+    fn direct_grok_route_rediscovery_preserves_retry_and_prior_attempt() {
         let store = MemStore::default();
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let sessions = home.join(".claude").join("sessions");
+        let tmp = TempDir::new().unwrap();
+        let sessions = grok_route::default_sessions_root(tmp.path());
         fs::create_dir_all(&sessions).unwrap();
-        let write_session = |pid: u32| {
+        let write_session = |session: &str, modified_seconds| {
+            let path = sessions.join(format!("{session}.jsonl"));
             fs::write(
-                sessions.join(format!("{pid}.json")),
-                serde_json::json!({
-                    "name": "Kacey",
-                    "nameSource": "user",
-                    "sessionId": format!("sess-{pid}"),
-                    "messagingSocketPath": home.join(format!("{pid}.sock")),
-                })
-                .to_string(),
+                &path,
+                serde_json::json!({ "sessionId": session, "agentName": "Resident" }).to_string(),
             )
             .unwrap();
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(modified_seconds))
+                .unwrap();
         };
-        write_session(111);
-        let routes_path = tmp.path().join("routes.json");
-        let mut routes = RouteTable::load(Some(&routes_path));
-        routes.discover_routes(Some(&home), At::from_unix_millis(10));
-        assert!(routes.get("kacey").is_some());
-        let (msg, _) = store
-            .send_wire(SendWireArgs {
-                id: None,
-                sender_id: None,
-                sender_name: "felix".into(),
-                sender_host: None,
-                to: WireAddress::AgentName("kacey".into()),
-                kind: MessageKind::Mail,
-                urgency: MessageUrgency::Normal,
-                durable: true,
-                subject: "reroute".into(),
-                body: "may have been pasted".into(),
-                reply_to: None,
-                thread_id: None,
-                deadline_at: None,
-                at: At::from_unix_millis(20),
-            })
-            .unwrap();
-        let calls = std::cell::Cell::new(0u32);
+        write_session("initial-session", 10);
+        let mut routes = RouteTable::default();
+        let msg = mail_to(&store, "resident");
+        let mut targets = Vec::new();
         let mut report = DispatchReport::default();
-        let (updated, _) = dispatch_message_for_recipient_with_test_dispatch(
+        let (updated, attempted) = dispatch_message_for_recipient_with_test_dispatch(
             &store,
             &mut routes,
-            Some(&home),
+            Some(tmp.path()),
             &msg,
-            At::from_unix_millis(30),
-            "kacey",
+            At::from_unix_millis(20),
+            "resident",
             &mut report,
             None,
             None,
-            |_, _| {
-                let n = calls.get() + 1;
-                calls.set(n);
-                if n == 1 {
-                    // Route changes so the retry runs, and the first call may have sent keys.
-                    fs::remove_file(sessions.join("111.json")).unwrap();
-                    write_session(222);
-                    Err("transport error after paste".to_string())
+            |route, _| {
+                let (vendor, session) = route.session_identity().unwrap();
+                assert_eq!(vendor, grok_route::VENDOR_ID);
+                targets.push(session.to_owned());
+                if session == "initial-session" {
+                    fs::remove_file(sessions.join("initial-session.jsonl")).unwrap();
+                    write_session("replacement-session", 20);
+                    Err("transport error after paste".into())
                 } else {
                     Err(composer_occupied_by_non_wire_input_error())
                 }
             },
         );
-        assert_eq!(calls.get(), 2, "re-routed retry must run");
+
+        assert_eq!(targets, ["initial-session", "replacement-session"]);
+        assert_eq!(report.route_dispatch_calls, 2);
+        assert_eq!(attempted, Some(true));
         assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].status, DeliveryStatus::Pending);
         assert_eq!(
             updated[0].attempts, 1,
-            "may-have-sent-keys from the first call must survive a later zero-key hold"
+            "a subsequent zero-key hold must preserve the first attempt"
         );
+        assert!(!report.composer_held_without_keys);
+    }
+
+    #[test]
+    fn direct_claude_rediscovery_retries_only_after_proven_no_input() {
+        let _tmux_lock = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        for postconnect in [true, false] {
+            let store = MemStore::default();
+            let tmp = TempDir::new().unwrap();
+            let (tmux_bin, tmux_out, _) = write_fake_tmux(tmp.path(), false);
+            let _tmux = EnvGuard::set("FL_WIRE_TMUX_BIN", &tmux_bin);
+            let sessions = claude_route::sessions_root(tmp.path());
+            fs::create_dir_all(&sessions).unwrap();
+            let pid = std::process::id();
+            fs::write(
+                sessions.join(format!("{pid}.fixture.key")),
+                r#"{"peerToken":"fixture-token"}"#,
+            )
+            .unwrap();
+            let write_session = |session: &str, socket: &Path| {
+                fs::write(
+                    sessions.join(format!("{pid}.json")),
+                    serde_json::json!({
+                        "name": "Resident",
+                        "nameSource": "user",
+                        "sessionId": session,
+                        "messagingSocketPath": socket,
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            };
+            let first_path = tmp.path().join("first.sock");
+            let first_listener = postconnect.then(|| {
+                let listener = crate::test_isolation::bind_unix_fixture(&first_path).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                FAIL_CLAUDE_PEER_WRITE.with(|fail| fail.set(true));
+                listener
+            });
+            let replacement_path = tmp.path().join("replacement.sock");
+            let replacement = crate::test_isolation::bind_unix_fixture(&replacement_path).unwrap();
+            replacement.set_nonblocking(true).unwrap();
+            write_session("initial-session", &first_path);
+
+            let msg = mail_to(&store, "resident");
+            let mut routes = RouteTable::default();
+            let mut report = DispatchReport::default();
+            let admissions = std::cell::RefCell::new(Vec::new());
+            let (updated, attempted) = dispatch_message_selected_with_status(
+                &store,
+                &mut routes,
+                Some(tmp.path()),
+                &msg,
+                At::from_unix_millis(20),
+                Some("resident"),
+                &mut report,
+                None,
+                None,
+                Some(&|_, _, may_have_sent_keys| {
+                    // The admission decision must be rechecked on the discovered route.
+                    admissions.borrow_mut().push(may_have_sent_keys);
+                    DirectAdmission::Permit
+                }),
+                |route, persona, msg, guard, native_refusal| {
+                    let result = dispatch_to_route_for_recipient_with_push_error(
+                        route,
+                        persona,
+                        msg,
+                        guard,
+                        native_refusal,
+                    );
+                    if route.session_identity() == Some(("claude", "initial-session")) {
+                        assert!(result.is_err());
+                        write_session("replacement-session", &replacement_path);
+                    }
+                    result
+                },
+            );
+            assert_eq!(
+                routes.get("resident").unwrap().route.session_identity(),
+                Some(("claude", "replacement-session"))
+            );
+            assert_eq!(attempted, Some(true));
+            assert_eq!(updated.len(), 1);
+            assert_eq!(updated[0].attempts, 1);
+            assert_eq!(admissions.into_inner(), [false, postconnect]);
+            let tmux_commands = fs::read_to_string(tmux_out).unwrap_or_default();
+            assert!(!tmux_commands.contains("paste-buffer"), "{tmux_commands}");
+            if let Some(first_listener) = first_listener {
+                first_listener.accept().expect("the first peer was reached");
+                let untouched = replacement.accept().expect_err("must not send twice");
+                assert_eq!(untouched.kind(), std::io::ErrorKind::WouldBlock);
+                assert_eq!(report.route_dispatch_calls, 1);
+                assert_eq!(updated[0].status, DeliveryStatus::Pending);
+            } else {
+                let (mut stream, _) = replacement.accept().expect("no prior input to reconcile");
+                let mut input = String::new();
+                stream.read_to_string(&mut input).unwrap();
+                assert!(input.contains(msg.id.as_str()));
+                assert_eq!(report.route_dispatch_calls, 2);
+                assert_eq!(updated[0].status, DeliveryStatus::Acked);
+            }
+        }
     }
 
     #[test]
