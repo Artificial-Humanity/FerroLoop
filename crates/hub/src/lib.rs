@@ -214,7 +214,7 @@ struct InFlightPrompt {
 enum ObservedPromptDispatch {
     Generic,
     CodexAccepted,
-    CodexSteerUnconfirmed,
+    CodexUnconfirmed,
 }
 
 /// Dispatch ownership only: this does not restore a route or establish discovery identity.
@@ -2372,11 +2372,11 @@ impl HubState {
         );
     }
 
-    pub(crate) fn mark_codex_steer_unconfirmed(&self, session_key: &str) {
+    pub(crate) fn mark_codex_dispatch_unconfirmed(&self, session_key: &str) {
         self.mark_observed_prompt_dispatch(
             session_key,
             None,
-            ObservedPromptDispatch::CodexSteerUnconfirmed,
+            ObservedPromptDispatch::CodexUnconfirmed,
         );
     }
 
@@ -2388,10 +2388,10 @@ impl HubState {
     ) {
         let now_ms = stamp::now().unix_millis() as i64;
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
-        let codex_steer_unconfirmed = dispatch == ObservedPromptDispatch::CodexSteerUnconfirmed;
+        let codex_dispatch_unconfirmed = dispatch == ObservedPromptDispatch::CodexUnconfirmed;
         let mut unknown_overridden = false;
         if let Some(flight) = guard.in_flight.get_mut(session_key) {
-            if codex_steer_unconfirmed {
+            if codex_dispatch_unconfirmed {
                 // Two unresolved dispatches cannot be attributed by transcript growth.
                 unknown_overridden =
                     flight.require_observed_completion || flight.codex_completion.is_some();
@@ -2399,7 +2399,7 @@ impl HubState {
                 if flight.unknown_overridden || flight.codex_completion.is_some() {
                     return;
                 }
-                if flight.dispatch == ObservedPromptDispatch::CodexSteerUnconfirmed
+                if flight.dispatch == ObservedPromptDispatch::CodexUnconfirmed
                     || (dispatch == ObservedPromptDispatch::CodexAccepted
                         && flight.require_observed_completion)
                 {
@@ -2478,7 +2478,7 @@ impl HubState {
             && let Some(flight) = guard.in_flight.get_mut(canonical)
             && flight.require_observed_completion
             && flight.codex_completion.is_none()
-            && !(flight.dispatch == ObservedPromptDispatch::CodexSteerUnconfirmed
+            && !(flight.dispatch == ObservedPromptDispatch::CodexUnconfirmed
                 && flight.unknown_overridden)
         {
             flight.unwind_queue_keys = Some((canonical.to_string(), raw.to_string()));
@@ -11071,7 +11071,7 @@ mod tests {
         assert_eq!(crate::api::queued_delivery_calls(), 2);
         assert!(state.session_queue(&alias).is_empty());
 
-        state.mark_codex_steer_unconfirmed(&alias);
+        state.mark_codex_dispatch_unconfirmed(&alias);
         let (unrelated, _) = state.enqueue_session_prompt(
             &alias,
             None,
@@ -11097,7 +11097,7 @@ mod tests {
         let state = test_hub_state(&tmp);
         let thread = "73000000-0000-4000-8000-000000000003";
         let alias = format!("codex-{thread}");
-        state.mark_codex_steer_unconfirmed(&alias);
+        state.mark_codex_dispatch_unconfirmed(&alias);
         install_route(
             tmp.path(),
             "seat",
@@ -11148,7 +11148,7 @@ mod tests {
         for (request, other) in [(thread, legacy.as_str()), (legacy.as_str(), thread)] {
             let tmp = TempDir::new().unwrap();
             let state = test_hub_state(&tmp);
-            state.mark_codex_steer_unconfirmed(other);
+            state.mark_codex_dispatch_unconfirmed(other);
             reveal_codex_route_before_prompt_delivery(tmp.path(), thread);
 
             let accepted = post_prompt(&state, request, OWNER, None, &json!({"prompt":"next"}));
@@ -11231,7 +11231,7 @@ mod tests {
         let state = test_hub_state(&tmp);
         let thread = "73000000-0000-4000-8000-000000000008";
         let legacy = format!("codex-{thread}");
-        state.mark_codex_steer_unconfirmed(thread);
+        state.mark_codex_dispatch_unconfirmed(thread);
         let (queued, _) = state.enqueue_session_prompt(
             &legacy,
             None,
@@ -12433,19 +12433,25 @@ mod tests {
             .map(|k| (k, std::env::var_os(k)))
             .collect());
         for queued in [false, true] {
-            for outcome in ["accepted", "idle", "unconfirmed"] {
+            for outcome in ["accepted", "idle", "unconfirmed", "queue_unconfirmed"] {
                 let tmp = TempDir::new().unwrap();
                 let state = test_hub_state(&tmp);
                 let bin = tmp.path().join("fake-codex");
                 let log = tmp.path().join("queue.log");
+                let queue_unconfirmed = outcome == "queue_unconfirmed";
+                let exits = if queue_unconfirmed { "exit 9\n" } else { "" };
                 fs::write(
                     &bin,
-                    format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n", log.display()),
+                    format!(
+                        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n{exits}",
+                        log.display()
+                    ),
                 )
                 .unwrap();
                 fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
                 let socket = tmp.path().join("control.sock");
-                let server = mock_codex_control(&socket, outcome);
+                let queues = outcome == "idle" || queue_unconfirmed;
+                let server = mock_codex_control(&socket, if queues { "idle" } else { outcome });
                 unsafe {
                     std::env::set_var("FL_WIRE_CODEX_BIN", &bin);
                     std::env::set_var("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
@@ -12497,17 +12503,21 @@ mod tests {
                     },
                     "{body}"
                 );
-                assert_eq!(body["delivered"], outcome != "unconfirmed");
-                assert_eq!(log.exists(), outcome == "idle");
+                let delivery_unconfirmed = outcome == "unconfirmed" || queue_unconfirmed;
+                assert_eq!(body["delivered"], !delivery_unconfirmed);
+                assert_eq!(log.exists(), queues);
+                if delivery_unconfirmed {
+                    assert!(state.session_in_flight_unconfirmed("codex-thread-fixture"));
+                }
                 if outcome == "accepted" {
                     assert_eq!(body["turn_id"], "turn-fixture");
                 }
                 if queued {
-                    if outcome == "unconfirmed" {
+                    if delivery_unconfirmed {
                         assert_eq!(body["queue"][0]["delivery_state"], "unconfirmed");
-                        assert!(state.session_in_flight_unconfirmed("codex-thread-fixture"));
+                        let before = fs::read(&log).ok();
                         crate::api::drain_ready_session_queues(&state);
-                        assert!(!log.exists());
+                        assert_eq!(fs::read(&log).ok(), before);
                     } else {
                         assert!(body["queue"].as_array().unwrap().is_empty());
                     }
@@ -12515,7 +12525,7 @@ mod tests {
                 let methods = server.join().unwrap();
                 assert_eq!(
                     methods.iter().filter(|m| *m == "turn/steer").count(),
-                    usize::from(outcome != "idle")
+                    usize::from(!queues)
                 );
             }
         }
