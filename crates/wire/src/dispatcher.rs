@@ -8487,7 +8487,8 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 );
             report.queue_guard_hold = Some(hold);
         } else if !guard.armed.get()
-            && report.first_local_direct_delivery
+            && (report.first_local_direct_delivery
+                || report.locally_delegated_receipt.as_ref() == Some(&rcpt))
             && singleton_receipt
             && exact_pending
             && matches!(pushed, Err(WirePushError::CodexQueueUnconfirmed(_)))

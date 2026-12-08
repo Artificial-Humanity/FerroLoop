@@ -1718,8 +1718,10 @@ fn recognised_payload_suffix(payload: Option<&'static str>) -> String {
 #[derive(Default)]
 struct AwaitingDaemonEntry {
     direct_singleton: bool,
-    // Volatile provenance for diagnostics. Peer imports and durable recovery leave it false.
+    // Volatile provenance for socket-only diagnostics.
     accepted_local_send: bool,
+    // Exact unattempted receipt selected by explicit local delegation.
+    locally_delegated_receipt: Option<DeliveryReceipt>,
     require_hosted: bool,
     transport_started: bool,
     queued_at: Option<At>,
@@ -2530,6 +2532,18 @@ where
             self.local_direct_delivery_requires_hosted(&msg.id, &direct.authorization.borrow());
         report.observe_external_codex_refusal = local_hosted_requirement == Some(false);
         report.first_local_direct_delivery = local_hosted_requirement.is_some();
+        if matches!(
+            *direct.authorization.borrow(),
+            DirectDispatch::FirstClaim { .. }
+        ) {
+            report.locally_delegated_receipt = lock(&self.awaiting_daemon_state)
+                .get(&msg.id)
+                .and_then(|entry| entry.locally_delegated_receipt.as_ref())
+                .filter(|receipt| {
+                    Some(&receipt.recipient_id) == report.required_receipt_id.as_ref()
+                })
+                .cloned();
+        }
         report.rechecking_queue_guard = direct.guard_retry.is_some();
         let admitted_recipient = std::cell::RefCell::new(None);
         let (updated, attempted) = dispatch(
@@ -7076,6 +7090,20 @@ where
             };
             let direct_singleton =
                 msg.to.is_direct() && (receipts.len() == 1 || marker.hosted.is_some());
+            // Local explicit delegation stores the exact receipt and the message's
+            // creation time. Peer import cannot set allow_external on its proof.
+            let locally_delegated_receipt = if msg.to.is_direct()
+                && let [receipt] = receipts.as_slice()
+                && receipt.is_unattempted()
+                && marker.hosted.as_ref().is_some_and(|proof| {
+                    proof.allow_external
+                        && proof.queued_at == msg.created_at
+                        && proof.matches(receipt)
+                }) {
+                Some(receipt.clone())
+            } else {
+                None
+            };
             let pending_receipts: Vec<DeliveryReceipt> = receipts
                 .into_iter()
                 .filter(|r| {
@@ -7119,6 +7147,9 @@ where
                     continue;
                 }
                 entry.direct_singleton = direct_singleton;
+                // A generic or peer marker must not inherit a previously observed
+                // explicit delegation on a subsequent drain.
+                entry.locally_delegated_receipt = locally_delegated_receipt;
                 entry.require_hosted &= initially_requires_hosted;
                 entry.queued_at.get_or_insert_with(|| queued_at.clone());
                 let should_notify = !entry.notified;

@@ -488,6 +488,8 @@ pub(crate) struct DispatchReport {
     pub(crate) observe_external_codex_refusal: bool,
     /// This is the first direct delivery of a live send accepted by this daemon.
     pub(crate) first_local_direct_delivery: bool,
+    /// This first-claim pass was scheduled from an exact local Store delegation.
+    pub(crate) locally_delegated_receipt: Option<DeliveryReceipt>,
     pub(crate) failure_stages: Vec<FailureStage>,
     pub(crate) omitted_failure_stages: u64,
     pub(crate) omitted_failure_stages_saturated: bool,
