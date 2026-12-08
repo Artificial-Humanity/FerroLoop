@@ -13,6 +13,8 @@ use std::str::FromStr;
 
 pub const MAX_SUBJECT_BYTES: usize = 512;
 pub const MAX_WIRE_BODY_BYTES: usize = 262_144;
+/// Maximum number of exact Inbox keys or scheduler heads in a queue guard read.
+pub const WIRE_QUEUE_GUARD_BATCH_LIMIT: usize = 512;
 /// Minimum age (`30` days in milliseconds) before a terminal (`Acked` or `Expired`)
 /// `durable == true` message becomes eligible for [`crate::store::MessageStore::prune_wire`].
 pub const DURABLE_WIRE_RETENTION_MS: u64 = 30 * 86_400 * 1000;
@@ -346,6 +348,21 @@ impl DeliveryReceipt {
         self.status == DeliveryStatus::Pending && self.attempts == 0 && self.acked_at.is_none()
     }
 
+    /// Fold a transport observation into this receipt without regressing status.
+    pub fn with_status_update(
+        &self,
+        status: DeliveryStatus,
+        increment_attempts: bool,
+        at: At,
+    ) -> Self {
+        let mut incoming = self.clone();
+        incoming.status = status;
+        incoming.attempts = self.attempts.saturating_add(u32::from(increment_attempts));
+        incoming.updated_at = at.clone();
+        incoming.acked_at = (status == DeliveryStatus::Acked).then_some(at);
+        self.merge(&incoming)
+    }
+
     /// Deterministic, commutative monotonic receipt merge (spec §1.3).
     pub fn merge(&self, incoming: &DeliveryReceipt) -> DeliveryReceipt {
         let status = if self.status.rank() >= incoming.status.rank() {
@@ -457,11 +474,191 @@ pub struct WireDeliveryRuntime {
     pub head_revision: Option<RevisionId>,
 }
 
+/// Render the workspace runtime key for a normalized Codex persona.
+pub fn hosted_codex_runtime_slug(persona: &str) -> String {
+    format!("hosted-session-codex-{persona}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireDeliveryClaim {
     Claimed,
     Lost,
     RuntimeChanged,
+}
+
+/// The result of atomically guarding an exact pending receipt before queue submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireQueueGuardArm {
+    Armed,
+    AlreadyGuarded,
+    ReceiptChanged,
+    Inactive,
+}
+
+/// Select scheduler heads or evidence for one raw Inbox key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireQueueGuardQuery {
+    /// The first pending guard per scheduler name, in Inbox order.
+    /// More than 512 distinct scheduler names fails the whole read.
+    Pending,
+    /// One raw Inbox key, including a receipt that has since advanced.
+    Exact {
+        recipient_id: Iri,
+        message_id: MessageId,
+    },
+}
+
+/// The current receipt and its local message incarnation in one Store view.
+/// The sequence can change when a pruned message ID is imported again and is
+/// meaningful only for the current Store history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireQueueGuardEvidence {
+    pub receipt: DeliveryReceipt,
+    pub message_seq: u64,
+}
+
+impl WireQueueGuardEvidence {
+    fn validate_inbox_key(
+        receipt: &DeliveryReceipt,
+        recipient: &str,
+        message: &str,
+    ) -> Result<(), crate::store::StoreError> {
+        if receipt.recipient_id.as_str() != recipient || receipt.message_id.as_str() != message {
+            return Err(crate::store::StoreError::Decode(
+                "Wire queue guard receipt does not match its Inbox key".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a durable guard's join against the raw Inbox key and message sequence.
+    pub fn from_exact_inbox(
+        receipt: DeliveryReceipt,
+        recipient: &str,
+        message: &str,
+        message_seq: Option<u64>,
+    ) -> Result<Self, crate::store::StoreError> {
+        Self::validate_inbox_key(&receipt, recipient, message)?;
+        Self::with_sequence(receipt, message_seq)
+    }
+
+    fn with_sequence(
+        receipt: DeliveryReceipt,
+        message_seq: Option<u64>,
+    ) -> Result<Self, crate::store::StoreError> {
+        use crate::store::StoreError;
+
+        let message_seq = message_seq.filter(|&seq| seq != 0).ok_or_else(|| {
+            StoreError::Decode("Wire queue guard has no valid local message sequence".into())
+        })?;
+        Ok(Self {
+            receipt,
+            message_seq,
+        })
+    }
+}
+
+/// Project pending durable guards to the heads that startup can seed. The raw
+/// Inbox identity remains on each head so later checks can use the exact key.
+#[derive(Default)]
+pub struct WireQueueGuardHeads {
+    heads: BTreeMap<String, WireQueueGuardEvidence>,
+    selection: WireQueueGuardSelection,
+}
+
+#[derive(Default)]
+enum WireQueueGuardSelection {
+    #[default]
+    Pending,
+    Startup,
+    RetainedLane(String),
+}
+
+impl WireQueueGuardHeads {
+    pub fn for_startup() -> Self {
+        Self {
+            selection: WireQueueGuardSelection::Startup,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn for_retained_lane(lane: &str) -> Self {
+        Self {
+            selection: WireQueueGuardSelection::RetainedLane(lane.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn consider(
+        &mut self,
+        receipt: DeliveryReceipt,
+        recipient: &str,
+        message: &str,
+        message_seq: impl FnOnce() -> Result<Option<u64>, crate::store::StoreError>,
+    ) -> Result<(), crate::store::StoreError> {
+        use crate::store::StoreError;
+
+        WireQueueGuardEvidence::validate_inbox_key(&receipt, recipient, message)?;
+        let strict = !matches!(self.selection, WireQueueGuardSelection::Pending);
+        if strict && (receipt.status == DeliveryStatus::Acked) != receipt.acked_at.is_some() {
+            return Err(StoreError::Decode(
+                "Wire queue guard has inconsistent acknowledgement evidence".into(),
+            ));
+        }
+        if receipt.status != DeliveryStatus::Pending {
+            return Ok(());
+        }
+        let name = receipt.recipient_name.trim().to_ascii_lowercase();
+        if strict && !crate::state::validate_slug(&name).is_ok_and(|lane| lane == name) {
+            let reason = match self.selection {
+                WireQueueGuardSelection::Startup => "Wire queue guard has an invalid startup lane",
+                _ => "Wire queue guard has an invalid lane during advance",
+            };
+            return Err(StoreError::Decode(reason.into()));
+        }
+        if name.is_empty()
+            || matches!(&self.selection, WireQueueGuardSelection::RetainedLane(lane) if lane != &name)
+        {
+            return Ok(());
+        }
+        let evidence = WireQueueGuardEvidence::with_sequence(receipt, message_seq()?)?;
+        let limit = match self.selection {
+            WireQueueGuardSelection::Pending => WIRE_QUEUE_GUARD_BATCH_LIMIT,
+            WireQueueGuardSelection::Startup => {
+                crate::wire_queue_retention::WIRE_QUEUE_STARTUP_HEAD_LIMIT
+            }
+            WireQueueGuardSelection::RetainedLane(_) => 1,
+        };
+        let at_capacity = self.heads.len() == limit;
+        match self.heads.entry(name) {
+            Entry::Occupied(mut head) => {
+                if Self::inbox_order(&evidence) < Self::inbox_order(head.get()) {
+                    head.insert(evidence);
+                }
+            }
+            Entry::Vacant(_) if at_capacity => {
+                return Err(StoreError::InvalidState(format!(
+                    "too many Wire queue guard recipients (limit {limit})"
+                )));
+            }
+            Entry::Vacant(head) => {
+                head.insert(evidence);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn into_inbox_order(self) -> Vec<WireQueueGuardEvidence> {
+        let mut heads: Vec<_> = self.heads.into_values().collect();
+        heads.sort_by(|left, right| Self::inbox_order(left).cmp(&Self::inbox_order(right)));
+        heads
+    }
+
+    fn inbox_order(evidence: &WireQueueGuardEvidence) -> (&MessageId, &Iri) {
+        (&evidence.receipt.message_id, &evidence.receipt.recipient_id)
+    }
 }
 
 /// The provenance authorizing a process to claim a direct delivery.
@@ -785,6 +982,18 @@ impl WireImportBatch {
         previous: Option<DeliveryReceipt>,
         incoming: &DeliveryReceipt,
     ) -> Option<DeliveryReceipt> {
+        if let Some(prior) = previous.as_ref()
+            && (prior.recipient_id != incoming.recipient_id
+                || prior.message_id != incoming.message_id)
+        {
+            self.report.reject(
+                &incoming.message_id,
+                true,
+                WireImportRejectReason::MismatchedReceipt,
+                "receipt does not match the exact stored Inbox identity",
+            );
+            return None;
+        }
         let merged = previous
             .as_ref()
             .map_or_else(|| incoming.clone(), |prior| prior.merge(incoming));
@@ -994,6 +1203,84 @@ pub struct WireFilter {
 mod tests {
     use super::*;
     use crate::ids::seq_iri;
+
+    #[test]
+    fn queue_guard_head_limit_refuses_a_new_name_at_capacity() {
+        use crate::store::StoreError;
+
+        let receipt = |name| DeliveryReceipt {
+            message_id: MessageId(seq_iri(1)),
+            recipient_id: seq_iri(2),
+            recipient_name: name,
+            status: DeliveryStatus::Pending,
+            attempts: 0,
+            updated_at: At::from_unix_millis(5),
+            acked_at: None,
+        };
+        let recipient = seq_iri(2);
+        let message = seq_iri(1);
+        let mut heads = WireQueueGuardHeads::default();
+        for index in 0..WIRE_QUEUE_GUARD_BATCH_LIMIT {
+            heads
+                .consider(
+                    receipt(format!("agent-{index}")),
+                    recipient.as_str(),
+                    message.as_str(),
+                    || Ok(Some(1)),
+                )
+                .unwrap();
+        }
+        heads
+            .consider(
+                receipt(" AGENT-0 ".into()),
+                recipient.as_str(),
+                message.as_str(),
+                || Ok(Some(1)),
+            )
+            .unwrap();
+        assert!(matches!(
+            heads.consider(
+                receipt("another".into()),
+                recipient.as_str(),
+                message.as_str(),
+                || Ok(Some(1))
+            ),
+            Err(StoreError::InvalidState(_))
+        ));
+    }
+
+    #[test]
+    fn queue_guard_head_validates_terminal_keys_without_reading_sequences() {
+        use crate::store::StoreError;
+
+        let message = MessageId(seq_iri(1));
+        let recipient = seq_iri(2);
+        let receipt = DeliveryReceipt {
+            message_id: message.clone(),
+            recipient_id: recipient.clone(),
+            recipient_name: "fiona".into(),
+            status: DeliveryStatus::Expired,
+            attempts: 0,
+            updated_at: At::from_unix_millis(5),
+            acked_at: None,
+        };
+        let mut heads = WireQueueGuardHeads::default();
+        assert!(matches!(
+            heads.consider(
+                receipt.clone(),
+                seq_iri(3).as_str(),
+                message.as_str(),
+                || { panic!("terminal sequence must not be read") }
+            ),
+            Err(StoreError::Decode(_))
+        ));
+        heads
+            .consider(receipt, recipient.as_str(), message.as_str(), || {
+                panic!("terminal sequence must not be read")
+            })
+            .unwrap();
+        assert!(heads.into_inbox_order().is_empty());
+    }
 
     #[test]
     fn receipt_merge_is_commutative_when_the_names_differ() {

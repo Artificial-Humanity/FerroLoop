@@ -290,6 +290,41 @@ impl fl_core::store::StateStore for FaultStore {
     }
 }
 impl MessageStore for FaultStore {
+    fn wire_queue_guarded(&self, receipt: &DeliveryReceipt) -> Result<bool, StoreError> {
+        self.inner.wire_queue_guarded(receipt)
+    }
+
+    fn arm_wire_queue_guard(
+        &self,
+        receipt: &DeliveryReceipt,
+        allow_format_raise: bool,
+    ) -> Result<fl_core::ferrowire::WireQueueGuardArm, StoreError> {
+        self.inner.arm_wire_queue_guard(receipt, allow_format_raise)
+    }
+
+    fn clear_wire_queue_guard_after_no_spawn(
+        &self,
+        receipt: &DeliveryReceipt,
+    ) -> Result<bool, StoreError> {
+        self.inner.clear_wire_queue_guard_after_no_spawn(receipt)
+    }
+
+    fn update_wire_receipt_for_recipient_id(
+        &self,
+        message_id: &MessageId,
+        recipient_id: &fl_core::iri::Iri,
+        status: DeliveryStatus,
+        increment_attempts: bool,
+        at: At,
+    ) -> Result<Option<DeliveryReceipt>, StoreError> {
+        self.update_wire_receipt(
+            message_id,
+            recipient_id.as_str(),
+            status,
+            increment_attempts,
+            at,
+        )
+    }
     fn send_wire(
         &self,
         args: SendWireArgs,

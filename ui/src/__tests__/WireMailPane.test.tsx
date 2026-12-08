@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { HubApiClient } from "../api/client";
 import { WireMailPane } from "../components/WireMailPane";
@@ -168,6 +168,249 @@ describe("WireMailPane", () => {
       );
     });
   });
+
+  it("scopes last-known Wire receipt stages by message, recipient and authentication", () => {
+    const original = SAMPLE_MESSAGES[0];
+    const pending = { ...original, receipt: { ...original.receipt!, status: "pending" } };
+    const view = (item: WireInboxItem, authEpoch: number) =>
+      <WireMailPane messages={[item]} selectedAgentName="ferris" authEpoch={authEpoch} />;
+    const { rerender } = render(view(pending, 1));
+    const row = () => screen.getByTestId("wire-delivery-diagnostics-msg-001");
+    expect(row()).toHaveTextContent("Wire message ID msg-001");
+    expect(row()).toHaveTextContent("ferris: Receipt pending.");
+    expect(row()).toHaveTextContent("Wait reason unavailable.");
+    expect(row()).not.toHaveTextContent(original.message.body);
+    rerender(view({ message: original.message, receipt: { ...original.receipt!, message_id: "unrelated" } }, 1));
+    expect(row()).toHaveTextContent("Last known: Receipt pending.");
+    expect(row()).not.toHaveTextContent("Receipt delivered.");
+    rerender(view({ ...original, receipt: { ...original.receipt!, recipient_id: "urn:fl:agent:ferris-replacement" } }, 1));
+    expect(row()).toHaveTextContent("Receipt delivered.");
+    expect(row()).not.toHaveTextContent("Receipt pending.");
+    rerender(view({ message: original.message }, 2));
+    expect(row()).toHaveTextContent("Receipt unavailable.");
+    expect(row()).not.toHaveTextContent("Last known:");
+  });
+
+  it("uses exact Wire delivery observations and retains their last known reason when a field is missing", () => {
+    const original = SAMPLE_MESSAGES[0];
+    const pending = { ...original, receipt: { ...original.receipt!, status: "pending" } };
+    const legacy: WireStatusResponse = { daemon: "active", dispatch_diagnostics: null, pending_recipients: [] };
+    const exact = { message_id: original.message.id, recipient_id: original.receipt!.recipient_id,
+      observed_at: "2026-10-27T04:15:02Z", reason: "awaiting_hosted_route" as const };
+    const view = (wireStatus: WireStatusResponse | null, item: WireInboxItem = pending) =>
+      <WireMailPane messages={[item]} selectedAgentName="ferris" wireStatus={wireStatus} />;
+    const { rerender } = render(view({
+      ...legacy,
+      delivery_observations_complete: false,
+      delivery_observations: [
+        { ...exact, message_id: "wrong-message", reason: "delivery_uncertain" },
+        { ...exact, recipient_id: "wrong-agent", reason: "delivery_uncertain" },
+        exact,
+      ],
+    }));
+    const row = () => screen.getByTestId("wire-delivery-diagnostics-msg-001");
+    const partial = "Delivery observations are partial.";
+    expect(screen.getByText(partial)).toBeVisible();
+    expect(row()).toHaveTextContent("Waiting for a confirmed hosted route.");
+    expect(row()).not.toHaveTextContent("Last known:");
+    expect(row()).not.toHaveTextContent("Delivery unconfirmed.");
+
+    rerender(view({ ...legacy, delivery_observations_complete: true, delivery_observations: [] }));
+    expect(screen.queryByText(partial)).not.toBeInTheDocument();
+    expect(row()).toHaveTextContent("Last known: Waiting for a confirmed hosted route.");
+    rerender(view(null));
+    expect(row()).toHaveTextContent("Last known: Waiting for a confirmed hosted route.");
+    rerender(view({ ...legacy, daemon: "unreachable", delivery_observations_complete: false }));
+    expect(screen.queryByText(partial)).not.toBeInTheDocument();
+    expect(row()).toHaveTextContent("Last known: Waiting for a confirmed hosted route.");
+    rerender(view(legacy));
+    expect(screen.queryByText(partial)).not.toBeInTheDocument();
+    expect(row()).toHaveTextContent("Last known: Waiting for a confirmed hosted route.");
+    const uncertain: WireStatusResponse = { ...legacy, delivery_observations: [
+      { ...exact, observed_at: "2026-10-27T04:15:03Z", reason: "delivery_uncertain" },
+    ] };
+    rerender(view(uncertain));
+    expect(row()).toHaveTextContent("Delivery unconfirmed.");
+    rerender(view(uncertain, original));
+    expect(row()).toHaveTextContent("Receipt delivered.");
+    expect(row()).not.toHaveTextContent("Delivery unconfirmed.");
+  });
+
+  it("keeps known delivery uncertainty until newer exact evidence or a terminal receipt", () => {
+    const original = SAMPLE_MESSAGES[0];
+    const pending = { ...original, receipt: { ...original.receipt!, status: "pending" } };
+    const legacy: WireStatusResponse = { daemon: "active", dispatch_diagnostics: null, pending_recipients: [] };
+    const exact = { message_id: original.message.id, recipient_id: original.receipt!.recipient_id,
+      observed_at: "2026-10-27T04:15:02Z", reason: "delivery_uncertain" as const };
+    const uncertain = { ...legacy, delivery_observations: [exact] };
+    const view = (wireStatus: WireStatusResponse, item: WireInboxItem = pending) =>
+      <WireMailPane messages={[item]} selectedAgentName="ferris" wireStatus={wireStatus} />;
+    const { rerender } = render(view(uncertain));
+    const row = () => screen.getByTestId("wire-delivery-diagnostics-msg-001");
+    expect(row()).toHaveTextContent("Delivery unconfirmed.");
+    expect(row()).not.toHaveTextContent("Last known:");
+
+    rerender(view(legacy));
+    expect(row()).toHaveTextContent("Last known: Delivery unconfirmed.");
+    rerender(view({ ...legacy, delivery_observations: [
+      { ...exact, observed_at: "2026-10-27T04:15:01Z", reason: "awaiting_hosted_route" },
+      { ...exact, recipient_id: "wrong-agent", observed_at: "2026-10-27T04:15:03Z", reason: "awaiting_hosted_route" },
+    ] }));
+    expect(row()).toHaveTextContent("Last known: Delivery unconfirmed.");
+    expect(row()).not.toHaveTextContent("Waiting for a confirmed hosted route.");
+
+    rerender(view({ ...legacy, delivery_observations: [
+      { ...exact, observed_at: "2026-10-27T04:15:03Z", reason: "awaiting_hosted_route" },
+    ] }));
+    expect(row()).toHaveTextContent("Waiting for a confirmed hosted route.");
+    expect(row()).not.toHaveTextContent("Delivery unconfirmed.");
+
+    rerender(view(uncertain, original));
+    expect(row()).toHaveTextContent("Receipt delivered.");
+    expect(row()).not.toHaveTextContent("Delivery unconfirmed.");
+  });
+
+  it.each(["acked", "delivered"] as const)(
+    "does not reopen an exact acknowledgement from %s receipt metadata",
+    (status) => {
+      const original = SAMPLE_MESSAGES[0];
+      const receipt = original.receipt!;
+      const acknowledged = {
+        ...original,
+        receipt: { ...receipt, status, acked_at: status === "delivered" ? receipt.updated_at : null },
+      };
+      const pending = { ...original, receipt: { ...receipt, status: "pending" } };
+      const legacy: WireStatusResponse = { daemon: "active", dispatch_diagnostics: null, pending_recipients: [] };
+      const uncertainty: WireStatusResponse = {
+        ...legacy,
+        delivery_observations: [{ message_id: receipt.message_id, recipient_id: receipt.recipient_id,
+          observed_at: "2026-10-27T04:15:02Z", reason: "delivery_uncertain" }],
+      };
+      const view = (item: WireInboxItem, wireStatus: WireStatusResponse) =>
+        <WireMailPane messages={[item]} selectedAgentName="ferris" wireStatus={wireStatus} />;
+      const { rerender } = render(view(pending, legacy));
+      const row = () => screen.getByTestId("wire-delivery-diagnostics-msg-001");
+      expect(row()).toHaveTextContent("Receipt pending.");
+      rerender(view(acknowledged, legacy));
+      expect(row()).toHaveTextContent("Receipt acknowledged.");
+
+      rerender(view(pending, uncertainty));
+      expect(row()).toHaveTextContent("Last known: Receipt acknowledged.");
+      expect(row()).not.toHaveTextContent("Receipt pending.");
+      expect(row()).not.toHaveTextContent("Delivery unconfirmed.");
+    },
+  );
+
+  it("discards a late Wire status response after re-pairing", async () => {
+    const original = SAMPLE_MESSAGES[0];
+    const pending = { ...original, receipt: { ...original.receipt!, status: "pending" } };
+    const legacy: WireStatusResponse = { daemon: "active", dispatch_diagnostics: null, pending_recipients: [] };
+    let releaseOld!: (response: WireStatusResponse) => void;
+    const oldResponse = new Promise<WireStatusResponse>((resolve) => { releaseOld = resolve; });
+    const getWireStatus = vi.fn()
+      .mockReturnValueOnce(oldResponse)
+      .mockResolvedValue(legacy);
+    let principal = "fixture-first";
+    const client = { getWireStatus, getPrincipalKey: () => principal } as unknown as HubApiClient;
+    const view = (authEpoch: number) =>
+      <WireMailPane messages={[pending]} selectedAgentName="ferris" apiClient={client} authEpoch={authEpoch} />;
+    const { rerender } = render(view(1));
+    await waitFor(() => expect(getWireStatus).toHaveBeenCalledTimes(1));
+    principal = "fixture-replacement";
+    rerender(view(2));
+    await waitFor(() => expect(getWireStatus).toHaveBeenCalledTimes(2));
+    await act(async () => releaseOld({
+      ...legacy,
+      delivery_observations: [{ message_id: original.message.id, recipient_id: original.receipt!.recipient_id,
+        observed_at: "2026-10-27T04:15:02Z", reason: "delivery_uncertain" }],
+    }));
+    const row = screen.getByTestId("wire-delivery-diagnostics-msg-001");
+    expect(row).toHaveTextContent("Wait reason unavailable.");
+    expect(row).not.toHaveTextContent("Delivery unconfirmed.");
+  });
+
+  it("refreshes Wire status for the replacement route and discards the old response", async () => {
+    const original = SAMPLE_MESSAGES[0];
+    const pending = { ...original, receipt: { ...original.receipt!, status: "pending" } };
+    const legacy: WireStatusResponse = { daemon: "active", dispatch_diagnostics: null, pending_recipients: [] };
+    const exact = { message_id: original.message.id, recipient_id: original.receipt!.recipient_id,
+      observed_at: "2026-10-27T04:15:02Z", reason: "awaiting_hosted_route" as const };
+    const oldStatus: WireStatusResponse = {
+      ...legacy,
+      pending_recipients: [{
+        recipient: "ferris", pending_count: 3, oldest_pending_at: exact.observed_at, oldest_pending_age_ms: 1_000,
+      }],
+      delivery_observations: [{ ...exact, reason: "delivery_uncertain" }],
+    };
+    let releaseOld!: (status: WireStatusResponse) => void;
+    const oldResponse = new Promise<WireStatusResponse>((resolve) => { releaseOld = resolve; });
+    const getWireStatus = vi.fn()
+      .mockResolvedValueOnce(oldStatus)
+      .mockReturnValueOnce(oldResponse)
+      .mockResolvedValueOnce({ ...legacy, delivery_observations_complete: true })
+      .mockResolvedValue({ ...legacy, delivery_observations: [
+        { ...exact, observed_at: "2026-10-27T04:15:03Z" },
+      ] });
+    const client = { getWireStatus, getPrincipalKey: () => "fixture" } as unknown as HubApiClient;
+    const view = (route: string, statusRefresh: number) =>
+      <WireMailPane messages={[pending]} selectedAgentName="ferris" apiClient={client}
+        authEpoch={1} diagnosticRouteScope={route} statusRefresh={statusRefresh} />;
+    const { rerender } = render(view("old-generation", 0));
+    const row = () => screen.getByTestId("wire-delivery-diagnostics-msg-001");
+    await screen.findByTestId("wire-pending-recipient-ferris");
+    expect(row()).toHaveTextContent("Delivery unconfirmed.");
+
+    rerender(view("old-generation", 1));
+    expect(getWireStatus).toHaveBeenCalledTimes(2);
+    rerender(view("new-generation", 1));
+    expect(screen.queryByTestId("wire-pending-recipient-ferris")).not.toBeInTheDocument();
+    expect(row()).toHaveTextContent("Last known: Delivery unconfirmed.");
+    await screen.findByTestId("wire-status-strip");
+    expect(getWireStatus).toHaveBeenCalledTimes(3);
+    expect(row()).toHaveTextContent("Last known: Delivery unconfirmed.");
+
+    rerender(view("new-generation", 2));
+    await waitFor(() => expect(row()).toHaveTextContent("Waiting for a confirmed hosted route."));
+    await act(async () => releaseOld({
+      ...oldStatus,
+      delivery_observations: [{ ...exact, observed_at: "2026-10-27T04:15:04Z", reason: "delivery_uncertain" }],
+    }));
+    expect(getWireStatus).toHaveBeenCalledTimes(4);
+    expect(row()).toHaveTextContent("Waiting for a confirmed hosted route.");
+    expect(row()).not.toHaveTextContent("Delivery unconfirmed.");
+    expect(screen.queryByTestId("wire-pending-recipient-ferris")).not.toBeInTheDocument();
+  });
+
+  it.each(["unreachable", "inactive"] as const)(
+    "retains the last exact observation when an HTTP-successful snapshot reports daemon %s",
+    async (daemon) => {
+      const original = SAMPLE_MESSAGES[0];
+      const pending = { ...original, receipt: { ...original.receipt!, status: "pending" } };
+      const legacy: WireStatusResponse = { daemon: "active", dispatch_diagnostics: null, pending_recipients: [] };
+      const getWireStatus = vi.fn()
+        .mockResolvedValueOnce({ ...legacy, delivery_observations: [{
+          message_id: original.message.id, recipient_id: original.receipt!.recipient_id,
+          observed_at: "2026-10-27T04:15:02Z", reason: "awaiting_hosted_route",
+        }] })
+        .mockResolvedValueOnce({ ...legacy, daemon })
+        .mockResolvedValueOnce(legacy);
+      const client = { getWireStatus, getPrincipalKey: () => "fixture" } as unknown as HubApiClient;
+      const view = (statusRefresh: number) =>
+        <WireMailPane messages={[pending]} selectedAgentName="ferris" apiClient={client}
+          authEpoch={1} diagnosticRouteScope="stable-generation" statusRefresh={statusRefresh} />;
+      const { rerender } = render(view(0));
+      const row = () => screen.getByTestId("wire-delivery-diagnostics-msg-001");
+      await waitFor(() => expect(row()).toHaveTextContent("Waiting for a confirmed hosted route."));
+      expect(row()).not.toHaveTextContent("Last known:");
+
+      rerender(view(1));
+      await waitFor(() => expect(row()).toHaveTextContent("Last known: Waiting for a confirmed hosted route."));
+
+      rerender(view(2));
+      await waitFor(() => expect(screen.getByTestId("wire-diagnostics-unavailable")).toHaveTextContent("unsupported daemon"));
+      expect(row()).toHaveTextContent("Last known: Waiting for a confirmed hosted route.");
+    },
+  );
 
   it("renders wire-diagnostics-unavailable for inactive daemon with pending recipients and never renders '0 holds'", () => {
     const wireStatus: WireStatusResponse = {

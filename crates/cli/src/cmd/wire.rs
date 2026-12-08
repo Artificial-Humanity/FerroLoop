@@ -5635,6 +5635,8 @@ pub(crate) mod tests {
                 dispatch_diagnostics: None,
                 registration_diagnostics: vec![],
                 pending_recipients: vec![],
+                delivery_observations: vec![],
+                delivery_observations_complete: None,
                 codex_queues: vec![],
             });
             writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
@@ -6165,6 +6167,8 @@ pub(crate) mod tests {
                             dispatch_diagnostics: None,
                             registration_diagnostics: vec![],
                             pending_recipients: vec![],
+                            delivery_observations: vec![],
+                            delivery_observations_complete: None,
                             codex_queues: vec![],
                         });
                         writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
@@ -7286,6 +7290,8 @@ pub(crate) mod tests {
                             dispatch_diagnostics: None,
                             registration_diagnostics: vec![],
                             pending_recipients: vec![],
+                            delivery_observations: vec![],
+                            delivery_observations_complete: None,
                             codex_queues: vec![],
                         });
                         writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).unwrap();

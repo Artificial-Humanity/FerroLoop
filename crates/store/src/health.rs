@@ -13,7 +13,7 @@
 
 use crate::any::{BackendKind, choose_backend, is_redb_busy, physical_path};
 use crate::ferrostore::{FerroStore, inspect_at};
-use crate::{BACKEND_ENV, FORMAT_WITH_AREA_PARENT, RedbStore, check_format};
+use crate::{BACKEND_ENV, FORMAT_WITH_WIRE_QUEUE_GUARD, RedbStore, check_format};
 use fl_core::doctor::StoreOutcome;
 use fl_core::state::{StateConcern, StateEntry, StateScope};
 use fl_core::{StateStore, StoreError};
@@ -158,14 +158,14 @@ fn format_outcome(engine: &str, found: Option<u64>) -> StoreOutcome {
         None if engine == "fls" => StoreOutcome::Verified {
             engine: engine.into(),
             format: None,
-            newest: FORMAT_WITH_AREA_PARENT,
+            newest: FORMAT_WITH_WIRE_QUEUE_GUARD,
             backup_beside: false,
         },
         found => match check_format(found) {
             Ok(()) => StoreOutcome::Verified {
                 engine: engine.into(),
                 format: found,
-                newest: FORMAT_WITH_AREA_PARENT,
+                newest: FORMAT_WITH_WIRE_QUEUE_GUARD,
                 backup_beside: false,
             },
             Err(e) => StoreOutcome::Unsupported {
@@ -248,7 +248,7 @@ mod tests {
             StoreOutcome::Unsupported { .. }
         ));
         assert!(matches!(
-            format_outcome("redb", Some(FORMAT_WITH_AREA_PARENT)),
+            format_outcome("redb", Some(FORMAT_WITH_WIRE_QUEUE_GUARD)),
             StoreOutcome::Verified { .. }
         ));
     }

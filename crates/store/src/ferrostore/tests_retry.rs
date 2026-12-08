@@ -227,6 +227,21 @@ const NOT_REMOTE: &[(&str, &str, &str)] = &[
         "let (_, commit) = self.with_write_outcome(|txn| {",
         "`ack_mq_with_detail`: only the local owner reaches this write; remote ACK returns through v2 or legacy RPC",
     ),
+    (
+        "traits_wire.rs",
+        "self.with_write(|txn| {\n            if !has_exact_pending_wire_receipt(txn, &key, receipt)? {",
+        "`arm_wire_queue_guard`: the owner RPC runs this write on the server; the legacy remote fallback only reads",
+    ),
+    (
+        "traits_wire.rs",
+        "self.with_write(|txn| {\n            if !has_exact_pending_wire_receipt(txn, &key, receipt)?\n",
+        "`clear_wire_queue_guard_after_no_spawn`: the owner RPC runs this write on the server",
+    ),
+    (
+        "traits_wire.rs",
+        "self.with_write(|txn| plan_wire_retention(txn, op)?.stage(txn))",
+        "`wire_queue_retention`: all remote handles return through the schema-checked read path",
+    ),
 ];
 
 /// The fewest write call sites the enumeration may find: it may grow, and a
@@ -249,6 +264,14 @@ const NOT_SCANNED: &[(&str, &str)] = &[
         "traits_wire_delivery.rs",
         "all write call sites are in its owning #[cfg(test)] module; production preparatory methods refuse before writes",
     ),
+    (
+        "durable_wire_lane.rs",
+        "production builds and queries an index over a read view; its inline fixtures write",
+    ),
+    (
+        "scheduler_protocol.rs",
+        "production delegates through server-owned protocol operations; its inline fixtures write",
+    ),
 ];
 
 /// A line that starts a write: a call of `with_write`, `with_write_outcome`
@@ -266,14 +289,16 @@ fn write_sites() -> BTreeSet<(&'static str, u32)> {
     let mut sites = BTreeSet::new();
     let mut excluded = vec![0; NOT_REMOTE.len()];
     for (file, text) in SOURCES {
-        for (index, line) in text.lines().enumerate() {
-            let code = line.trim_start();
-            if !starts_a_write(code) {
+        let mut remaining = *text;
+        for (index, line) in text.split_inclusive('\n').enumerate() {
+            let context = remaining;
+            remaining = &remaining[line.len()..];
+            if !starts_a_write(line) {
                 continue;
             }
             if let Some(at) = NOT_REMOTE
                 .iter()
-                .position(|(f, needle, _)| f == file && code.contains(needle))
+                .position(|(f, needle, _)| f == file && context.trim_start().starts_with(needle))
             {
                 excluded[at] += 1;
                 continue;
@@ -311,6 +336,25 @@ fn every_source_file_with_a_write_call_site_is_scanned() {
         !preparatory_production.lines().any(starts_a_write),
         "production preparatory write call sites must join SOURCES instead of the test-only exemption"
     );
+    for (name, text) in [
+        ("durable_wire_lane.rs", include_str!("durable_wire_lane.rs")),
+        (
+            "scheduler_protocol.rs",
+            include_str!("scheduler_protocol.rs"),
+        ),
+    ] {
+        let (before, fixtures) = text
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .unwrap_or_else(|| panic!("{name} keeps its fixture writes in an inline test module"));
+        // The module's closing brace is unindented in the rustfmt-checked source.
+        let (_, after) = fixtures
+            .split_once("\n}\n")
+            .unwrap_or_else(|| panic!("{name} has no inline test module closing brace"));
+        assert!(
+            !before.lines().chain(after.lines()).any(starts_a_write),
+            "{name} production write call sites must join SOURCES instead of the test-only exemption"
+        );
+    }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ferrostore");
     let mut with_writes = BTreeSet::new();
     let mut files = 0;
@@ -461,6 +505,53 @@ pub(super) fn fresh_remote() -> (FerroStore, Served) {
 /// The store contracts over a remote handle (a Unix socket).
 pub(super) fn run_contracts() {
     run_contracts_over(fresh_remote);
+    fl_core::conformance::wire_queue_guard_store(fresh_remote);
+}
+
+fn run_legacy_remote_receipt_updates_and_prune() {
+    use super::tests_auth::{Net, psk_auth};
+    use super::tests_wire::receipt_snapshot_args;
+    use fl_core::at::At;
+    use fl_core::ferrowire::DeliveryStatus;
+    use fl_core::ids::{RevisionId, seq_iri};
+    use fl_core::store::MessageStore;
+    use fl_core::wire_queue_retention::{WireQueueRetentionOp, WireQueueRetentionResult};
+
+    // TCP receipt updates and pre-format-11 pruning use retryable write bodies.
+    let server = Net::Ws.serve(FerroStore::in_memory(), psk_auth());
+    let client = Net::Ws.psk_client(server.local_addr());
+    assert_eq!(
+        client
+            .wire_queue_retention(&WireQueueRetentionOp::Begin {
+                previous: None,
+                term: RevisionId(seq_iri(17)),
+            })
+            .unwrap(),
+        WireQueueRetentionResult::Inactive
+    );
+    let (message, receipts) = client.send_wire(receipt_snapshot_args(1)).unwrap();
+    client
+        .update_wire_receipt_for_recipient_id(
+            &message.id,
+            &receipts[0].recipient_id,
+            DeliveryStatus::Delivered,
+            true,
+            At::from_unix_millis(2),
+        )
+        .unwrap()
+        .unwrap();
+    client
+        .update_wire_receipt(
+            &message.id,
+            &receipts[0].recipient_name,
+            DeliveryStatus::Acked,
+            false,
+            At::from_unix_millis(2),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.prune_wire(At::from_unix_millis(3)).unwrap(), 1);
+    assert!(client.get_wire_message(&message.id).unwrap().is_none());
 }
 
 /// The store contracts over the remote handles `fresh` makes (each with
@@ -670,6 +761,7 @@ fn every_remote_write_body_runs_twice_to_the_same_ops() {
     let (_hook, twice) = every_body_twice();
     run_contracts();
     run_public_writes();
+    run_legacy_remote_receipt_updates_and_prune();
     let twice = twice.borrow();
     assert!(
         twice.mismatches.is_empty(),

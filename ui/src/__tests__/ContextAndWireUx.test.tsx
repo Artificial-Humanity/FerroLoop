@@ -2020,12 +2020,15 @@ describe("App Wire snapshot ownership", () => {
     status,
     headers: { "Content-Type": "application/json" },
   });
-  const wireItem = (subject: string) => ({
-    message: { id: subject, thread_id: subject, sender_name: "jarvis", to: "ferris", kind: "mail",
-      urgency: "normal", durable: true, subject, body: "Fixture mail", created_at: "2026-12-07T06:00:00Z" },
-    receipt: { message_id: subject, recipient_id: "urn:fl:agent:ferris", recipient_name: "ferris",
-      status: "delivered", attempts: 1, updated_at: "2026-12-07T06:00:00Z", acked_at: null },
-  });
+  const wireItem = (subject: string) => {
+    const id = `wire-fixture-${subject.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+    return {
+      message: { id, thread_id: id, sender_name: "jarvis", to: "ferris", kind: "mail",
+        urgency: "normal", durable: true, subject, body: "Fixture mail", created_at: "2026-12-07T06:00:00Z" },
+      receipt: { message_id: id, recipient_id: "urn:fl:agent:ferris", recipient_name: "ferris",
+        status: "delivered", attempts: 1, updated_at: "2026-12-07T06:00:00Z", acked_at: null },
+    };
+  };
   const authority = { tier: "owner", login: "owner" };
   const selectedAgent = TEST_WORKSPACE_AGENTS.find((agent) => agent.name_key === "ferris")!;
 
@@ -2047,6 +2050,7 @@ describe("App Wire snapshot ownership", () => {
       if (path === "/api/v1/auth/pair") return pairResponse();
       if (path === "/api/v1/agents") return rosterResponse();
       if (path === "/api/v1/wire/messages") return wireResponse();
+      if (path === "/api/v1/wire/status") return json({ daemon: "active", dispatch_diagnostics: null, pending_recipients: [] });
       if (path.endsWith("/transcript")) return json({ session_id: "session-a", turns: [], queue: [], is_busy: false });
       return json({});
     });
@@ -2056,6 +2060,7 @@ describe("App Wire snapshot ownership", () => {
     return {
       ...view,
       wireCalls: () => fetchImpl.mock.calls.filter(([input]) => String(input).endsWith("/api/v1/wire/messages")),
+      wireStatusCalls: () => fetchImpl.mock.calls.filter(([input]) => String(input).endsWith("/api/v1/wire/status")),
       setWireResponse: (next: typeof wireResponse) => { wireResponse = next; },
       setRosterResponse: (next: typeof rosterResponse) => { rosterResponse = next; },
       open: () => act(() => socket().onopen?.(new Event("open"))),
@@ -2089,11 +2094,13 @@ describe("App Wire snapshot ownership", () => {
     await openWire();
     h.open();
     expect(h.wireCalls()).toHaveLength(1);
+    expect(h.wireStatusCalls()).toHaveLength(1);
     h.setWireResponse(async () => json({ messages: [wireItem("Mail delivered offline")] }));
     h.reopen();
     expect(await screen.findByText("Mail delivered offline")).toBeInTheDocument();
     h.open();
     expect(h.wireCalls()).toHaveLength(2);
+    expect(h.wireStatusCalls()).toHaveLength(2);
     expect(h.wireCalls()[1][1]?.cache).toBe("no-store");
   });
 
@@ -2265,7 +2272,7 @@ describe("App transcript observation ownership", () => {
     expect(firstPromptCards()).toHaveLength(1);
 
     sendOrdinary(queuedPrompt);
-    await screen.findByText("Waiting for the Hub to confirm the session is idle.");
+    await screen.findByText("Wait reason unavailable.");
     expect(within(screen.getByTestId("prompt-queue-bar")).getByText(queuedPrompt)).toBeInTheDocument();
 
     observation = { ...observation, in_flight_unconfirmed: false };

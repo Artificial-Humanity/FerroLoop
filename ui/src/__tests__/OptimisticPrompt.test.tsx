@@ -117,8 +117,10 @@ describe("optimistic prompt submission", () => {
   it("keeps unconfirmed queue evidence visible and blocks another send", () => {
     const handler = vi.fn();
     render(<ChatPane {...props(() => Promise.resolve())} inFlightUnconfirmed queue={[{ id: "q1", session_id: "a", prompt: "next", by: "owner", created_at: "now", delivery_state: "unconfirmed", delivery_error: "partial write" }]} onSendQueuedNow={handler} />);
-    expect(screen.getByText(/Delivery unconfirmed/)).toBeInTheDocument();
-    expect(screen.getByText("partial write")).toBeInTheDocument();
+    expect(screen.getByTestId("queued-diagnostics-q1")).toHaveTextContent(
+      "Delivery unconfirmed. Check the session before removing this item.",
+    );
+    expect(screen.queryByText("partial write")).not.toBeInTheDocument();
     expect(screen.getByTestId("queued-send-now-q1")).toBeDisabled();
     expect(screen.queryByText(/Send Now sends that item/)).toBeNull();
   });

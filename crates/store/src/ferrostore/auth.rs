@@ -149,6 +149,21 @@ const fn method(name: &'static str, scope: Scope, writes: bool) -> MethodRule {
 
 pub(super) const COMMIT_REGISTRY_IMPORT: &str = "commit_registry_import";
 pub(super) const REGISTRY_STORE_PATH_METHOD: &str = "registry_store_path";
+pub(super) const ARM_WIRE_QUEUE_GUARD: &str = "arm_wire_queue_guard";
+pub(super) const CLEAR_WIRE_QUEUE_GUARD: &str = "clear_wire_queue_guard_after_no_spawn";
+pub(super) const PRUNE_WIRE: &str = "prune_wire";
+pub(super) const UPDATE_WIRE_RECEIPT: &str = "update_wire_receipt";
+pub(super) const WIRE_QUEUE_GUARDED_KEYS: &str = "wire_queue_guarded_keys";
+pub(super) const WIRE_QUEUE_GUARD_EVIDENCE: &str = "wire_queue_guard_evidence";
+
+const fn local_owner_write(name: &'static str) -> MethodRule {
+    MethodRule {
+        name,
+        scope: Scope::Admin,
+        writes: true,
+        local_owner_only: true,
+    }
+}
 
 /// Every method the server answers, and the only place a method's scope is
 /// decided. A method not here is `no such method`, whatever the scope.
@@ -179,6 +194,13 @@ pub(super) const METHODS: &[MethodRule] = &[
     method("search_vectors", Scope::Read, false),
     method("search_hybrid", Scope::Read, false),
     method("search_knowledge", Scope::Read, false),
+    method(WIRE_QUEUE_GUARDED_KEYS, Scope::Read, false),
+    MethodRule {
+        name: WIRE_QUEUE_GUARD_EVIDENCE,
+        scope: Scope::Admin,
+        writes: false,
+        local_owner_only: true,
+    },
     method("commit_txn", Scope::Write, true),
     method(COMMIT_REGISTRY_IMPORT, Scope::Write, true),
     method("put_doc", Scope::Write, true),
@@ -194,6 +216,10 @@ pub(super) const METHODS: &[MethodRule] = &[
     method("create_vector_collection", Scope::Write, true),
     method("upsert_vector", Scope::Write, true),
     method("delete_vector", Scope::Write, true),
+    local_owner_write(ARM_WIRE_QUEUE_GUARD),
+    local_owner_write(CLEAR_WIRE_QUEUE_GUARD),
+    local_owner_write(PRUNE_WIRE),
+    local_owner_write(UPDATE_WIRE_RECEIPT),
     MethodRule {
         name: "recovery_start",
         scope: Scope::Admin,
@@ -246,10 +272,20 @@ pub(super) fn authorize_transport(
 ) -> Result<&'static MethodRule, StoreError> {
     let rule = authorize(scope, method)?;
     if rule.local_owner_only && !local_owner {
-        return Err(backend(if method == REGISTRY_STORE_PATH_METHOD {
-            "registry store path requires the local owner administrative principal"
-        } else {
-            "recovery control requires the local owner administrative principal"
+        return Err(backend(match method {
+            REGISTRY_STORE_PATH_METHOD => {
+                "registry store path requires the local owner administrative principal"
+            }
+            ARM_WIRE_QUEUE_GUARD
+            | CLEAR_WIRE_QUEUE_GUARD
+            | PRUNE_WIRE
+            | WIRE_QUEUE_GUARD_EVIDENCE => {
+                "Wire queue guard control requires the local owner administrative principal"
+            }
+            UPDATE_WIRE_RECEIPT => {
+                "Wire receipt updates require the local owner administrative principal"
+            }
+            _ => "recovery control requires the local owner administrative principal",
         }));
     }
     Ok(rule)

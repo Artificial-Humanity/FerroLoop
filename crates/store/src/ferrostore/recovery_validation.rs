@@ -699,6 +699,8 @@ fn known_collection(c: &str) -> bool {
             | doc::WIRE_AWAITING_HOSTED
             | doc::WIRE_CLAIMED_HOSTED
             | doc::WIRE_PEER_INBOX_ONLY
+            | doc::WIRE_QUEUE_GUARD
+            | doc::WIRE_QUEUE_RETENTION
             | doc::IDS
             | doc::ALIASES
             | doc::HANDLES
@@ -1036,7 +1038,12 @@ fn validate_domain(
             field!("/sender_id", doc::AGENTS);
         }
         doc::WIRE_RCPT_LOG | doc::WIRE_INBOX => {
-            let _ = parse!(DeliveryReceipt);
+            let receipt = parse!(DeliveryReceipt);
+            if c == doc::WIRE_INBOX
+                && doc::pair(receipt.recipient_id.as_str(), receipt.message_id.as_str()) != id
+            {
+                return Err(l.verification());
+            }
             field!("/message_id", doc::WIRE_MESSAGES);
             field!("/recipient_id", doc::AGENTS);
         }
@@ -1064,6 +1071,73 @@ fn validate_domain(
                 || state.docs.get(doc::WIRE_AWAITING_HOSTED, id).is_some()
             {
                 return Err(l.verification());
+            }
+        }
+        doc::WIRE_QUEUE_GUARD => {
+            l.charge_query_work(id.len() as u64 + 1)?;
+            let schema =
+                doc::schema_version_in(|collection, id| state.docs.get(collection, id).cloned())
+                    .map_err(|_| l.verification())?;
+            if !value.is_null()
+                || schema.is_none_or(|version| version < crate::FORMAT_WITH_WIRE_QUEUE_GUARD)
+            {
+                return Err(l.verification());
+            }
+            let receipt: DeliveryReceipt = typed(
+                state
+                    .docs
+                    .get(doc::WIRE_INBOX, id)
+                    .ok_or_else(|| l.verification())?,
+                l,
+            )?;
+            if doc::pair(receipt.recipient_id.as_str(), receipt.message_id.as_str()) != id {
+                return Err(l.verification());
+            }
+        }
+        doc::WIRE_QUEUE_RETENTION => {
+            use fl_core::ferrowire::WireQueueGuardEvidence;
+            use fl_core::wire_queue_retention::WireQueueRetentionState;
+
+            let row = parse!(WireQueueRetentionState);
+            if id != doc::WIRE_QUEUE_RETENTION_STATE
+                || doc::wire_retention_in(state)
+                    .map_err(|_| l.verification())?
+                    .is_none()
+            {
+                return Err(l.verification());
+            }
+            row.validate_shape().map_err(|_| l.verification())?;
+            for pin in row.pins() {
+                let message = pin.message_id.as_str();
+                let recipient = pin.recipient_id.as_str();
+                let key = doc::pair(recipient, message);
+                l.charge_query_work((key.len() as u64 + 1) * 3)?;
+                let receipt: DeliveryReceipt = typed(
+                    state
+                        .docs
+                        .get(doc::WIRE_INBOX, &key)
+                        .ok_or_else(|| l.verification())?,
+                    l,
+                )?;
+                let sequence = state
+                    .docs
+                    .get(doc::WIRE_MSG_SEQ, message)
+                    .and_then(Value::as_u64);
+                let evidence =
+                    WireQueueGuardEvidence::from_exact_inbox(receipt, recipient, message, sequence)
+                        .map_err(|_| l.verification())?;
+                if !pin.matches(&evidence)
+                    || (evidence.receipt.status == fl_core::ferrowire::DeliveryStatus::Acked)
+                        != evidence.receipt.acked_at.is_some()
+                    || state.docs.get(doc::WIRE_MESSAGES, message).is_none()
+                    || !doc::retained_wire_sequence_join(
+                        message,
+                        pin.message_seq,
+                        |collection, id| state.docs.get(collection, id),
+                    )
+                {
+                    return Err(l.verification());
+                }
             }
         }
         doc::WIRE_AWAITING_HOSTED => {
@@ -1762,6 +1836,175 @@ mod tests {
             Err(RecoveryError::Verification { .. })
         ));
     }
+    #[test]
+    fn wire_queue_guard_requires_unit_exact_inbox_and_schema_in_strict_recovery() {
+        use fl_core::store::WireQueueGuardArm;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FerroStore::open(dir.path().join("wire-queue-guard.fls")).unwrap();
+        let agent = store
+            .register_agent(RegisterAgentArgs {
+                display_name: "Recipient".into(),
+                email: None,
+                project: "fixture".into(),
+                role: AgentRole::Assistant,
+                extra_areas: vec![],
+                create_area: true,
+                replace: false,
+                at: At::from_unix_millis(1),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        let (message, receipts) = store
+            .send_wire(SendWireArgs {
+                id: None,
+                sender_id: Some(agent.id.clone()),
+                sender_name: "recipient".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("recipient".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: true,
+                subject: "fixture mail".into(),
+                body: "fixture body".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: At::from_unix_millis(2),
+            })
+            .unwrap();
+        let receipt = &receipts[0];
+        let key = doc::pair(receipt.recipient_id.as_str(), message.id.as_str());
+        store
+            .put_doc_unchecked(doc::WIRE_QUEUE_GUARD, &key, &Value::Null, false)
+            .unwrap();
+        let validate = || capture(&store).expectations(&profile(), &limits());
+        assert!(
+            matches!(validate(), Err(RecoveryError::Verification { .. })),
+            "a guard in an older format must fail even with an exact inbox row"
+        );
+
+        store
+            .delete_doc_unchecked(doc::WIRE_QUEUE_GUARD, &key)
+            .unwrap();
+        assert_eq!(
+            store.arm_wire_queue_guard(receipt, true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+        let accepted = validate().unwrap();
+        assert_eq!(accepted.descriptor.schema, Some(11));
+        store
+            .delete_doc_unchecked(doc::WIRE_QUEUE_GUARD, &key)
+            .unwrap();
+        let unguarded = validate().unwrap();
+        assert_eq!(accepted.known, unguarded.known + 1);
+        assert_ne!(accepted.collection_digests, unguarded.collection_digests);
+        assert_ne!(accepted.logical_sha256, unguarded.logical_sha256);
+
+        store
+            .put_doc_unchecked(doc::WIRE_QUEUE_GUARD, &key, &json!(false), false)
+            .unwrap();
+        assert!(matches!(
+            validate(),
+            Err(RecoveryError::Verification { .. })
+        ));
+        store
+            .put_doc_unchecked(doc::WIRE_QUEUE_GUARD, &key, &Value::Null, false)
+            .unwrap();
+
+        let mut wrong = receipt.clone();
+        wrong.recipient_id = message.id.iri().clone();
+        let wrong_key = doc::pair(wrong.recipient_id.as_str(), message.id.as_str());
+        store
+            .put_doc_unchecked(doc::WIRE_QUEUE_GUARD, &wrong_key, &Value::Null, false)
+            .unwrap();
+        assert!(matches!(
+            validate(),
+            Err(RecoveryError::Verification { .. })
+        ));
+        store
+            .delete_doc_unchecked(doc::WIRE_QUEUE_GUARD, &wrong_key)
+            .unwrap();
+
+        store.put_doc(doc::WIRE_INBOX, &key, &json!(wrong)).unwrap();
+        assert!(matches!(
+            validate(),
+            Err(RecoveryError::Verification { .. })
+        ));
+        store
+            .put_doc(doc::WIRE_INBOX, &key, &json!(receipt))
+            .unwrap();
+
+        use fl_core::ferrowire::WireQueueGuardEvidence;
+        use fl_core::ids::{RevisionId, seq_iri};
+        use fl_core::wire_queue_retention::{WireQueueReceiptPin, WireQueueRetentionOp};
+
+        let term = RevisionId(seq_iri(35));
+        let evidence = WireQueueGuardEvidence {
+            receipt: receipt.clone(),
+            message_seq: store.wire_messages_after(0).unwrap()[0].0,
+        };
+        let pin = WireQueueReceiptPin::from_evidence("recipient".into(), &evidence);
+        store
+            .wire_queue_retention(&WireQueueRetentionOp::Begin {
+                previous: None,
+                term: term.clone(),
+            })
+            .unwrap();
+        store
+            .wire_queue_retention(&WireQueueRetentionOp::Pin {
+                term: term.clone(),
+                pin: pin.clone(),
+                expected: receipt.clone(),
+            })
+            .unwrap();
+        let original = store
+            .get_doc(doc::WIRE_QUEUE_RETENTION, doc::WIRE_QUEUE_RETENTION_STATE)
+            .unwrap()
+            .unwrap();
+        let mut wrong = original.clone();
+        wrong["pins"][0]["message_seq"] = json!(evidence.message_seq + 1);
+        let plant_retention = |value: &Value| {
+            store
+                .put_doc_unchecked(
+                    doc::WIRE_QUEUE_RETENTION,
+                    doc::WIRE_QUEUE_RETENTION_STATE,
+                    value,
+                    false,
+                )
+                .unwrap()
+        };
+        validate().unwrap();
+        plant_retention(&wrong);
+        assert!(matches!(
+            validate(),
+            Err(RecoveryError::Verification { .. })
+        ));
+        assert!(store.prune_wire(At::from_unix_millis(10)).is_err());
+        plant_retention(&original);
+
+        let advanced = store
+            .update_wire_receipt(
+                &message.id,
+                "recipient",
+                DeliveryStatus::Acked,
+                false,
+                At::from_unix_millis(3),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(store.wire_queue_guarded(&advanced).unwrap());
+        validate().unwrap();
+        store
+            .wire_queue_retention(&WireQueueRetentionOp::Forget { term, pin })
+            .unwrap();
+        store.delete_doc(doc::WIRE_INBOX, &key).unwrap();
+        assert!(matches!(
+            validate(),
+            Err(RecoveryError::Verification { .. })
+        ));
+    }
+
     #[test]
     fn project_references_require_resolution_exception_or_dependency() {
         let dir = tempfile::tempdir().unwrap();

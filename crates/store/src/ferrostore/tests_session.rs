@@ -950,8 +950,11 @@ fn a_remote_commit_only_raises_the_schema_version_of_a_store_with_data() {
     // Off the ladder, or another reserved op: refused as reserved.
     for op in [
         put_schema(json!(999)),
+        put_schema(json!(crate::FORMAT_WITH_WIRE_QUEUE_GUARD)),
         json!({"op": "put", "collection": "__other", "id": "x", "doc": 1}),
         json!({"op": "delete", "collection": "__meta", "id": "other"}),
+        json!({"op": "put", "collection": super::doc::WIRE_QUEUE_GUARD, "id": "x", "doc": null}),
+        json!({"op": "delete", "collection": super::doc::WIRE_QUEUE_GUARD, "id": "x"}),
     ] {
         let err = commit_ops(&raw, json!([op])).unwrap_err();
         assert!(err.to_string().contains("reserved"), "{err}");

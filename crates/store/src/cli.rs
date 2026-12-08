@@ -1138,9 +1138,8 @@ pub fn migrate<S: Scratch>(
     } else {
         // Ask once, so a held redb is refused now and not after the
         // migration's own wait. Only "held" is refused here; a file that
-        // cannot be read for another reason is the migration's to report (it
-        // also repairs a file left by a crash). The guard is released before
-        // the migration opens the file.
+        // cannot be read for another reason is the migration's to report.
+        // The guard is released before the migration opens the file.
         if let Err(e) = RedbSharedLock::acquire(redb)
             && is_redb_busy(&e)
         {

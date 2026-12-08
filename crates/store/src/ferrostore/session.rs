@@ -135,6 +135,12 @@ impl ReadKey {
 /// validates it as it validates a value.
 pub(super) fn eval(state: &DocState, key: &ReadKey) -> Value {
     match key {
+        ReadKey::Get { collection, .. } if collection == doc::WIRE_QUEUE_RETENTION => Value::Null,
+        ReadKey::Scan { collection } | ReadKey::Query { collection, .. }
+            if collection == doc::WIRE_QUEUE_RETENTION =>
+        {
+            json!([])
+        }
         ReadKey::Get { collection, id } => match state.docs.get(collection, id) {
             Some(doc) => json!({ "doc": doc }),
             None => Value::Null,
@@ -175,7 +181,9 @@ pub(super) fn eval(state: &DocState, key: &ReadKey) -> Value {
             Err(err) => json!({ "err": err.to_string() }),
         },
         ReadKey::Inventory => json!({
-            "collections": state.docs.collections().collect::<Vec<_>>(),
+            "collections": state.docs.collections()
+                .filter(|collection| collection.as_str() != doc::WIRE_QUEUE_RETENTION)
+                .collect::<Vec<_>>(),
             "tables": state.tables.keys().collect::<Vec<_>>(),
             "vectors": state.vectors.keys().collect::<Vec<_>>(),
         }),
@@ -241,8 +249,9 @@ enum SchemaOp {
 }
 
 /// A reserved op a remote commit may carry: the schema version, which only
-/// the store's own bodies write (a raise to a version on this build's
-/// ladder, or the migration's copy or removal of it). Any other reserved op
+/// the store's own bodies write (a raise through format 10, or the
+/// migration's copy or removal of it). Format 11 starts at a typed guard
+/// transaction or trusted full sync. Any other reserved op
 /// is refused, as public `put_doc` and `delete_doc` refuse it. `Some` names
 /// a schema-version op, which [`admit_schema_op`] then checks against the
 /// committed state.
@@ -262,7 +271,10 @@ fn admit_remote_op(op: &Op) -> Result<Option<SchemaOp>, StoreError> {
     if collection == doc::SCHEMA_COLLECTION && id == doc::SCHEMA_KEY {
         match version {
             None => return Ok(Some(SchemaOp::Delete)),
-            Some(Some(to)) if crate::check_format(Some(to)).is_ok() => {
+            Some(Some(to))
+                if to < crate::FORMAT_WITH_WIRE_QUEUE_GUARD
+                    && crate::check_format(Some(to)).is_ok() =>
+            {
                 return Ok(Some(SchemaOp::Put(to)));
             }
             Some(_) => {}
@@ -368,8 +380,16 @@ pub(super) fn commit_txn(
         for op in &schema_ops {
             admit_schema_op(&current, *op)?;
         }
-        drop(current);
         for op in &ops {
+            if let Some((collection, id, replacement)) = super::document_write(op) {
+                super::refuse_pinned_wire_key_write(
+                    &current,
+                    Some(&txn.overlay),
+                    collection,
+                    id,
+                    replacement,
+                )?;
+            }
             txn.stage(op.clone())?;
         }
         Ok(true)

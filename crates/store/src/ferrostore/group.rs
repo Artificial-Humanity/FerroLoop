@@ -220,6 +220,16 @@ struct Running {
 }
 
 impl Running {
+    fn new(index: usize, base: Arc<DiskCache>) -> Self {
+        Self {
+            index,
+            base,
+            published: false,
+            first: None,
+            state: None,
+        }
+    }
+
     fn last_seq(&self) -> u64 {
         match (&self.first, &self.state) {
             (Some((_, seq)), _) => *seq,
@@ -254,6 +264,105 @@ impl Running {
             (None, None) => None,
         }
     }
+
+    fn frame(&self, staged: &Staged) -> Result<(u64, Vec<u8>), StoreError> {
+        let seq = self
+            .last_seq()
+            .checked_add(1)
+            .ok_or_else(|| backend("transaction sequence overflow"))?;
+        Ok((seq, encode_frame(seq, &staged.ops)?))
+    }
+
+    fn publish_state(
+        mut self,
+        disk: &Disk,
+        file: &dyn ContainerIo,
+        frames: &[Vec<u8>],
+    ) -> Result<Self, StoreError> {
+        if let Some(new_sb) = disk.publish_or_settle(file, self.index, &self.base, frames)? {
+            let change = self
+                .take_change()
+                .ok_or_else(|| backend("a publish with frames has no change"))?;
+            self.base = disk.install_commit(self.base, new_sb, change);
+            self.index ^= 1;
+            self.published = true;
+        }
+        Ok(self)
+    }
+}
+
+/// Publish a single retention row through the already locked scheduler descriptor.
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "the private scheduler transport is not yet provisioned"
+)]
+pub(super) fn publish_scheduler_retention(
+    disk: &Disk,
+    held: &super::HeldFlock,
+    (index, base): (usize, Arc<DiskCache>),
+    staged: Staged,
+    before_publish: impl FnOnce() -> Result<(), super::scheduler_lease::SchedulerLeaseError>,
+) -> Result<(), super::scheduler_lease::SchedulerLeaseError> {
+    if !matches!(
+        staged.ops.as_slice(),
+        [Op::Put { collection, id, .. }]
+            if collection == super::doc::WIRE_QUEUE_RETENTION
+                && id == super::doc::WIRE_QUEUE_RETENTION_STATE
+    ) {
+        return Err(backend("scheduler transaction can write only its retention row").into());
+    }
+    publish_scheduler_staged(disk, held, (index, base), staged, before_publish)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "the private scheduler transport is not yet provisioned"
+)]
+pub(super) fn publish_scheduler_enrolled_send(
+    disk: &Disk,
+    held: &super::HeldFlock,
+    (index, base): (usize, Arc<DiskCache>),
+    staged: Staged,
+    send: &super::traits_wire::SchedulerEnrolledSend,
+    before_publish: impl FnOnce() -> Result<(), super::scheduler_lease::SchedulerLeaseError>,
+) -> Result<(), super::scheduler_lease::SchedulerLeaseError> {
+    send.validate_staged(&staged)?;
+    publish_scheduler_staged(disk, held, (index, base), staged, before_publish)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "the private scheduler transport is not yet provisioned"
+)]
+pub(super) fn publish_scheduler_claim_after_ack(
+    disk: &Disk,
+    held: &super::HeldFlock,
+    (index, base): (usize, Arc<DiskCache>),
+    staged: Staged,
+    claim: &super::traits_wire::SchedulerClaimAfterAck,
+    before_publish: impl FnOnce() -> Result<(), super::scheduler_lease::SchedulerLeaseError>,
+) -> Result<(), super::scheduler_lease::SchedulerLeaseError> {
+    claim.validate_staged(&staged)?;
+    publish_scheduler_staged(disk, held, (index, base), staged, before_publish)
+}
+
+#[cfg(target_os = "linux")]
+fn publish_scheduler_staged(
+    disk: &Disk,
+    held: &super::HeldFlock,
+    (index, base): (usize, Arc<DiskCache>),
+    staged: Staged,
+    before_publish: impl FnOnce() -> Result<(), super::scheduler_lease::SchedulerLeaseError>,
+) -> Result<(), super::scheduler_lease::SchedulerLeaseError> {
+    let mut running = Running::new(index, base);
+    let (seq, frame) = running.frame(&staged)?;
+    running.add(staged.overlay, seq);
+    before_publish()?;
+    running.publish_state(disk, held.file(), &[frame])?;
+    Ok(())
 }
 
 /// The frames of the publish being gathered, and whose they are.
@@ -396,13 +505,7 @@ impl FerroStore {
                 false
             }
             Ok((flock, (index, base))) => {
-                let running = Running {
-                    index,
-                    base,
-                    published: false,
-                    first: None,
-                    state: None,
-                };
+                let running = Running::new(index, base);
                 // Spec §4.4: only whether the checkpoint is due is decided
                 // here. It runs outside this lock window, so no member's
                 // result waits for it.
@@ -443,11 +546,7 @@ impl FerroStore {
                     continue;
                 }
             };
-            let framed = running
-                .last_seq()
-                .checked_add(1)
-                .ok_or_else(|| backend("transaction sequence overflow"))
-                .and_then(|seq| Ok((seq, encode_frame(seq, &staged.ops)?)));
+            let framed = running.frame(&staged);
             let (seq, frame) = match framed {
                 Ok(framed) => framed,
                 Err(err) => {
@@ -490,20 +589,11 @@ impl FerroStore {
         &self,
         disk: &Disk,
         file: &dyn ContainerIo,
-        mut running: Running,
+        running: Running,
         pending: &mut Pending,
         lead: &mut Leadership<'_>,
     ) -> Result<Running, StoreError> {
-        let published =
-            disk.publish_or_settle(file, running.index, &running.base, &pending.frames)?;
-        if let Some(new_sb) = published {
-            let change = running
-                .take_change()
-                .ok_or_else(|| backend("a publish with frames has no change"))?;
-            running.base = disk.install_commit(running.base, new_sb, change);
-            running.index ^= 1;
-            running.published = true;
-        }
+        let running = running.publish_state(disk, file, &pending.frames)?;
         for (pos, committed) in pending.committed.drain(..) {
             let member = &lead.members[pos];
             let delivery = self.register_committed_for(&committed, member.silent, member.thread);

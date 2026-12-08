@@ -18,6 +18,12 @@ mod mq_tier;
 pub(crate) mod recovery;
 mod remote_txn;
 mod retry;
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "the private scheduler transport is not yet provisioned"
+)]
+mod scheduler_lease;
 mod server;
 mod session;
 mod state;
@@ -77,6 +83,7 @@ pub const CONTAINER_FORMAT_OLDEST: u32 = layout::FORMAT_V1;
 /// The newest container format this build reads, and the one it writes.
 pub const CONTAINER_FORMAT_NEWEST: u32 = layout::FORMAT_VERSION;
 
+use crate::decode;
 use container_io::{ContainerFs, ContainerIo, RealFs};
 use fl_core::StoreError;
 use fl_core::ids::{GateId, ProjectId};
@@ -175,6 +182,10 @@ struct Descriptor {
     /// it again. [`Disk::lock_current`] syncs the directory before the first
     /// write through such a description. A read description never needs it.
     name_durable: bool,
+    /// Set only on the writer admitted by the private scheduler. An external reopen
+    /// revokes this token. Only a compaction published by this handle carries it forward.
+    #[cfg(target_os = "linux")]
+    scheduler_lease: Option<Arc<AtomicBool>>,
 }
 
 impl Descriptor {
@@ -187,6 +198,8 @@ impl Descriptor {
             file,
             id,
             name_durable: false,
+            #[cfg(target_os = "linux")]
+            scheduler_lease: None,
         })
     }
 }
@@ -245,6 +258,8 @@ struct SyncSlot {
     notify_owner: Option<ThreadId>,
     /// An unadapted MQ operation is in flight; attaching an adapter must wait.
     mq_remote_flush_in_flight: bool,
+    /// Native operations that require an unadapted handle.
+    unadapted_remote_writes: usize,
 }
 
 impl SyncSlot {
@@ -252,7 +267,10 @@ impl SyncSlot {
     /// in neither `pending` nor `synced_seq` until the notify returns, so a check
     /// of `pending` alone would call that window idle.
     fn is_idle(&self) -> bool {
-        self.pending.is_empty() && !self.notify_in_flight && !self.mq_remote_flush_in_flight
+        self.pending.is_empty()
+            && !self.notify_in_flight
+            && !self.mq_remote_flush_in_flight
+            && self.unadapted_remote_writes == 0
     }
 }
 
@@ -593,24 +611,37 @@ impl Disk {
     fn lock_current(&self, write: &mut Descriptor) -> Result<HeldFlock, StoreError> {
         loop {
             let held = HeldFlock::acquire(write)?;
-            if self.stat_path()? == write.id {
-                if !write.name_durable {
-                    self.fs.sync_dir(&parent_dir(&self.path)).map_err(|err| {
-                        self.poison.mark();
-                        backend(format!(
-                            "{} was not written: its directory entry could not be made \
-                                 durable before the first write through this handle, so a \
-                                 crash could lose the write: {err}",
-                            self.path.display()
-                        ))
-                    })?;
-                    write.name_durable = true;
-                }
+            let at_path = self.stat_path();
+            #[cfg(target_os = "linux")]
+            if !matches!(&at_path, Ok(id) if *id == write.id)
+                && let Some(lease) = write.scheduler_lease.take()
+            {
+                lease.store(false, Ordering::Release);
+            }
+            if at_path? == write.id {
+                self.ensure_write_name_durable(write)?;
                 return Ok(held);
             }
             drop(held);
             self.reopen(write)?;
         }
+    }
+
+    /// Both the writer mutex and the flock must be held and the path must name this descriptor.
+    fn ensure_write_name_durable(&self, write: &mut Descriptor) -> Result<(), StoreError> {
+        if !write.name_durable {
+            self.fs.sync_dir(&parent_dir(&self.path)).map_err(|err| {
+                self.poison.mark();
+                backend(format!(
+                    "{} was not written: its directory entry could not be made \
+                         durable before the first write through this handle, so a \
+                         crash could lose the write: {err}",
+                    self.path.display()
+                ))
+            })?;
+            write.name_durable = true;
+        }
+        Ok(())
     }
 
     /// Open the path again for writes (into `write`) and reads (into the read
@@ -1332,6 +1363,11 @@ impl Txn {
         }
         Ok((self.ops, self.overlay))
     }
+
+    fn finish_disk(self) -> Result<Option<Staged>, StoreError> {
+        let (ops, overlay) = self.finish()?;
+        Ok((!ops.is_empty()).then_some(Staged { ops, overlay }))
+    }
 }
 
 /// Document store and FerroMQ log.
@@ -1394,6 +1430,15 @@ struct MqRemoteFlushGuard<'a>(&'a FerroStore);
 impl Drop for MqRemoteFlushGuard<'_> {
     fn drop(&mut self) {
         lock_mutex(&self.0.sync).mq_remote_flush_in_flight = false;
+        self.0.sync_cv.notify_all();
+    }
+}
+
+struct UnadaptedRemoteWrite<'a>(&'a FerroStore);
+
+impl Drop for UnadaptedRemoteWrite<'_> {
+    fn drop(&mut self) {
+        lock_mutex(&self.0.sync).unadapted_remote_writes -= 1;
         self.0.sync_cv.notify_all();
     }
 }
@@ -1504,6 +1549,16 @@ impl FerroStore {
         }
         sync.mq_remote_flush_in_flight = true;
         Ok(Some(MqRemoteFlushGuard(self)))
+    }
+
+    /// Fence adapter attachment for a native operation that cannot register a batch.
+    fn begin_unadapted_remote_write(&self) -> Option<UnadaptedRemoteWrite<'_>> {
+        let mut sync = lock_mutex(&self.sync);
+        if sync.adapter.is_some() {
+            return None;
+        }
+        sync.unadapted_remote_writes += 1;
+        Some(UnadaptedRemoteWrite(self))
     }
 
     fn mq_begin_inbound_sync(&self) -> Result<MqBusyGuard<'_>, StoreError> {
@@ -2229,7 +2284,7 @@ impl FerroStore {
     /// The schema version the store records, `None` for a store with no
     /// version document (a FerroStore written before schema versioning), the
     /// same meaning as [`crate::RedbStore::format_version`]. The value is on
-    /// the shared ladder `FORMAT_VERSION` … `FORMAT_WITH_AREA_PARENT`.
+    /// the shared ladder `FORMAT_VERSION` … `FORMAT_WITH_WIRE_QUEUE_GUARD`.
     pub fn format_version(&self) -> Result<Option<u64>, StoreError> {
         self.with_read(doc::schema_version)
     }
@@ -2375,9 +2430,8 @@ impl FerroStore {
         }
     }
 
-    /// Put one document. A reserved collection (a name starting `__`, such as
-    /// the schema version's `__meta`) is refused: only the store's own
-    /// transactions write it.
+    /// Put one document. Reserved collections, such as the schema version's
+    /// `__meta` and the Wire queue guard, require Store transactions.
     pub fn put_doc(&self, collection: &str, id: &str, doc: &Value) -> Result<(), StoreError> {
         self.put_doc_inner(collection, id, doc, false)
     }
@@ -3900,12 +3954,7 @@ impl FerroStore {
                     let _body = self.enter_body();
                     body(&mut txn)
                 }?;
-                // The overlay was checked op by op as it was staged: once the
-                // frame is published it is applied to the cached state, and
-                // nothing is re-read. `finish` drops the hold on the state.
-                let (ops, overlay) = txn.finish()?;
-                let staged = (!ops.is_empty()).then_some(Staged { ops, overlay });
-                Ok((result, staged))
+                Ok((result, txn.finish_disk()?))
             }),
         }
     }
@@ -4094,6 +4143,7 @@ impl FerroStore {
                     let (extra, committed) = {
                         let mut state = lock_mutex(slot);
                         let (op, extra) = build()?;
+                        refuse_pinned_wire_document_write(&state, &op)?;
                         apply_commit(&mut state, op.clone())?;
                         (
                             extra,
@@ -4113,6 +4163,7 @@ impl FerroStore {
                 crate::note_preparatory_write_attempt();
                 let (extra, _) = self.group_write(disk, silent, |state| {
                     let (op, extra) = build()?;
+                    refuse_pinned_wire_document_write(&state, &op)?;
                     let (overlay, _) = stage_ops(&state, std::slice::from_ref(&op))?;
                     let ops = vec![op];
                     Ok((extra, Some(Staged { ops, overlay })))
@@ -4204,6 +4255,7 @@ impl FerroStore {
                     id: key.1.clone(),
                     doc: fetched.clone(),
                 };
+                refuse_pinned_wire_document_write(&state, &op)?;
                 apply_commit(&mut state, op)?;
                 let seq = state.last_seq;
                 if sync.is_idle() && seq > sync.synced_seq {
@@ -4236,6 +4288,7 @@ impl FerroStore {
                         id: key.1.clone(),
                         doc: fetched.clone(),
                     };
+                    refuse_pinned_wire_document_write(state, &op)?;
                     let (overlay, seq) = stage_ops(state, std::slice::from_ref(&op))?;
                     let frame = encode_frame(seq, std::slice::from_ref(&op))?;
                     let published = disk.publish_or_settle(file, index, &base, &[frame])?;
@@ -4297,6 +4350,7 @@ impl FerroStore {
                             id: key.1.clone(),
                             doc: doc.clone(),
                         };
+                        refuse_pinned_wire_document_write(&state, &op)?;
                         apply_commit(&mut state, op.clone())?;
                         (state.last_seq, op)
                     };
@@ -4328,6 +4382,7 @@ impl FerroStore {
                         id: key.1,
                         doc: doc.clone(),
                     };
+                    refuse_pinned_wire_document_write(&state, &op)?;
                     let (overlay, _) = stage_ops(&state, std::slice::from_ref(&op))?;
                     let ops = vec![op];
                     Ok((None, Some(Staged { ops, overlay })))
@@ -4421,7 +4476,8 @@ impl FerroStore {
                     // judge, and a batch whose every op was dropped must not
                     // go out empty.
                     debug_assert_eq!(prepared.len(), batches.len());
-                    slot.pending.extend(batches);
+                    slot.pending
+                        .extend(batches.into_iter().map(redact_wire_retention));
                 }
                 (seq, flush, due)
             }
@@ -4475,10 +4531,21 @@ impl FerroStore {
         // members' under the gate, the write mutex and the `flock`. It is
         // built with the sync mutex released; the slot as the second lock
         // finds it decides where the batch goes.
-        let batch = SyncBatch {
-            seq: committed.seq,
-            ops: committed.ops.iter().map(SyncOp::from_op).collect(),
-        };
+        let batch = with_sync_sequence(
+            committed.seq,
+            committed
+                .ops
+                .iter()
+                .filter(|op| {
+                    !matches!(
+                        op,
+                        Op::Put { collection, .. } | Op::Delete { collection, .. }
+                            if collection == doc::WIRE_QUEUE_RETENTION
+                    )
+                })
+                .map(SyncOp::from_op)
+                .collect(),
+        );
         let mut slot = lock_mutex(&self.sync);
         let (Some(adapter), Some(mode)) = (slot.adapter.clone(), slot.mode) else {
             return Registered::Nothing;
@@ -4696,6 +4763,219 @@ fn mq_publish_ops(topic: &str, key: &str, payload: &Value, mq_seq: u64) -> Vec<O
     ]
 }
 
+/// Keep a sequence occupied when every op was local. Older peers discard
+/// this ordinary reserved delete and advance without teaching them a new op.
+fn with_sync_sequence(seq: u64, mut ops: Vec<SyncOp>) -> SyncBatch {
+    if ops.is_empty() {
+        ops.push(SyncOp::DeleteDoc {
+            collection: doc::SCHEMA_COLLECTION.into(),
+            id: "local_commit".into(),
+        });
+    }
+    SyncBatch { seq, ops }
+}
+
+fn redact_wire_retention(mut batch: SyncBatch) -> SyncBatch {
+    batch.ops.retain(|op| {
+        !matches!(
+            op,
+            SyncOp::PutDoc { collection, .. } | SyncOp::DeleteDoc { collection, .. }
+                if collection == doc::WIRE_QUEUE_RETENTION
+        )
+    });
+    with_sync_sequence(batch.seq, batch.ops)
+}
+
+fn pinned_wire_key(
+    retention: &fl_core::wire_queue_retention::WireQueueRetentionState,
+    collection: &str,
+    id: &str,
+) -> bool {
+    retention.pins().iter().any(|pin| match collection {
+        doc::WIRE_MESSAGES | doc::WIRE_MSG_SEQ => pin.message_id.as_str() == id,
+        doc::WIRE_MSG_LOG => id.parse::<u64>() == Ok(pin.message_seq),
+        doc::WIRE_INBOX | doc::WIRE_QUEUE_GUARD => {
+            doc::pair(pin.recipient_id.as_str(), pin.message_id.as_str()) == id
+        }
+        _ => false,
+    })
+}
+
+fn wire_message_counter(collection: &str, id: &str) -> bool {
+    collection == doc::META && id == doc::NEXT_WIRE_MSG_SEQ
+}
+
+fn can_touch_pinned_wire(collection: &str, id: &str) -> bool {
+    wire_message_counter(collection, id)
+        || matches!(
+            collection,
+            doc::WIRE_MESSAGES
+                | doc::WIRE_MSG_SEQ
+                | doc::WIRE_MSG_LOG
+                | doc::WIRE_INBOX
+                | doc::WIRE_QUEUE_GUARD
+        )
+}
+
+fn document_write(op: &Op) -> Option<(&str, &str, Option<&Value>)> {
+    match op {
+        Op::Put {
+            collection,
+            id,
+            doc,
+        } => Some((collection, id, Some(doc))),
+        Op::Delete { collection, id } => Some((collection, id, None)),
+        _ => None,
+    }
+}
+
+/// A later typed append or prune uses these sequence rows to address the
+/// forward log. The allocator cannot move backward and an unrelated reverse
+/// index cannot point at a held forward slot.
+fn check_retained_wire_sequence_write(
+    retention: &fl_core::wire_queue_retention::WireQueueRetentionState,
+    collection: &str,
+    id: &str,
+    prior: Option<&Value>,
+    replacement: Option<&Value>,
+) -> Result<(), StoreError> {
+    let next = replacement.and_then(Value::as_u64);
+    if wire_message_counter(collection, id)
+        && retention.is_active()
+        && !next.is_some_and(|next| {
+            prior.is_none_or(|prior| prior.as_u64().is_some_and(|prior| next >= prior))
+                && retention.pins().iter().all(|pin| next >= pin.message_seq)
+        })
+    {
+        return Err(backend(
+            "Wire message sequence allocator cannot move backward or be removed while retention is active",
+        ));
+    }
+    if collection == doc::WIRE_MSG_SEQ
+        && retention
+            .pins()
+            .iter()
+            .any(|pin| pin.message_id.as_str() != id && next == Some(pin.message_seq))
+    {
+        return Err(backend(
+            "Wire message sequence belongs to a retained Wire queue receipt",
+        ));
+    }
+    Ok(())
+}
+
+/// The generic payload cannot establish an ACK or replace any part of the
+/// exact retained join. Typed local updates and peer merges use their own
+/// receipt mutation path under this same Store write boundary.
+fn refuse_pinned_wire_document_write(state: &DocState, op: &Op) -> Result<(), StoreError> {
+    if let Some((collection, id, replacement)) = document_write(op) {
+        refuse_pinned_wire_key_write(state, None, collection, id, replacement)?;
+    }
+    Ok(())
+}
+
+fn refuse_pinned_wire_key_write(
+    state: &DocState,
+    overlay: Option<&Overlay>,
+    collection: &str,
+    id: &str,
+    replacement: Option<&Value>,
+) -> Result<(), StoreError> {
+    if can_touch_pinned_wire(collection, id)
+        && let Some(retention) = doc::wire_retention_in(state)?
+    {
+        if pinned_wire_key(&retention, collection, id) {
+            return Err(backend(
+                "generic write refused for a retained Wire queue receipt",
+            ));
+        }
+        let prior = match overlay {
+            Some(overlay) => overlay.doc(state, collection, id),
+            None => state.docs.get(collection, id),
+        };
+        check_retained_wire_sequence_write(&retention, collection, id, prior, replacement)?;
+    }
+    Ok(())
+}
+
+/// Trusted full Store sync may advance the exact raw Inbox row monotonically.
+/// A pruned or recycled incarnation and a regressed receipt never enter the
+/// snapshot. Check each pending op, then verify the joins in the final view.
+fn admit_pinned_wire_sync(
+    state: &DocState,
+    overlay: &Overlay,
+    retention: &fl_core::wire_queue_retention::WireQueueRetentionState,
+    op: &Op,
+) -> Result<bool, StoreError> {
+    use fl_core::ferrowire::DeliveryReceipt;
+
+    let Some((collection, id, replacement)) = document_write(op) else {
+        return Ok(false);
+    };
+    if !can_touch_pinned_wire(collection, id) {
+        return Ok(false);
+    }
+    let prior = overlay.doc(state, collection, id);
+    check_retained_wire_sequence_write(retention, collection, id, prior, replacement)?;
+    if !pinned_wire_key(retention, collection, id) {
+        return Ok(retention.is_active() && wire_message_counter(collection, id));
+    }
+    if prior == replacement {
+        return Ok(true);
+    }
+    if collection == doc::WIRE_INBOX
+        && let (Some(prior), Some(replacement)) = (prior, replacement)
+    {
+        let prior: DeliveryReceipt = serde::Deserialize::deserialize(prior).map_err(decode)?;
+        let receipt: DeliveryReceipt =
+            serde::Deserialize::deserialize(replacement).map_err(decode)?;
+        if doc::pair(receipt.recipient_id.as_str(), receipt.message_id.as_str()) == id
+            && prior.recipient_id == receipt.recipient_id
+            && prior.message_id == receipt.message_id
+            && prior.merge(&receipt) == receipt
+        {
+            return Ok(true);
+        }
+    }
+    Err(backend(
+        "Store sync would replace a retained Wire queue receipt join",
+    ))
+}
+
+fn validate_pinned_wire_sync(
+    overlay: &Overlay,
+    state: &DocState,
+    retention: &fl_core::wire_queue_retention::WireQueueRetentionState,
+) -> Result<(), StoreError> {
+    use fl_core::ferrowire::WireQueueGuardEvidence;
+
+    retention.protected_messages(|pin| {
+        let message = pin.message_id.as_str();
+        let recipient = pin.recipient_id.as_str();
+        let key = doc::pair(recipient, message);
+        let Some(value) = overlay.doc(state, doc::WIRE_INBOX, &key) else {
+            return Ok(None);
+        };
+        if overlay.doc(state, doc::WIRE_MESSAGES, message).is_none()
+            || !doc::retained_wire_sequence_join(message, pin.message_seq, |collection, id| {
+                overlay.doc(state, collection, id)
+            })
+        {
+            return Ok(None);
+        }
+        WireQueueGuardEvidence::from_exact_inbox(
+            serde::Deserialize::deserialize(value).map_err(decode)?,
+            recipient,
+            message,
+            overlay
+                .doc(state, doc::WIRE_MSG_SEQ, message)
+                .and_then(Value::as_u64),
+        )
+        .map(Some)
+    })?;
+    Ok(())
+}
+
 struct PreparedBatch {
     seq: u64,
     ops: Vec<Op>,
@@ -4709,6 +4989,7 @@ fn prepare_sync_batches(
 ) -> Result<(Overlay, u64, Vec<PreparedBatch>), StoreError> {
     let mut overlay = Overlay::default();
     let mut expect = state.last_seq;
+    let retention = doc::wire_retention_in(state)?;
     let mut prepared = Vec::with_capacity(batches.len());
     for batch in batches {
         let next = expect
@@ -4730,8 +5011,24 @@ fn prepare_sync_batches(
         }
         // Every op may have been dropped: the sequence still advances, as an
         // empty frame, so the next batch is still the next commit.
+        let mut touched_wire_keys = std::collections::BTreeSet::new();
+        let mut touched_retained = false;
         for op in &ops {
+            if let Some(retention) = retention.as_ref() {
+                touched_retained |= admit_pinned_wire_sync(state, &overlay, retention, op)?;
+            }
             overlay.stage(state, op)?;
+            if let Op::Put { collection, id, .. } | Op::Delete { collection, id } = op
+                && (collection == doc::WIRE_INBOX || collection == doc::WIRE_QUEUE_GUARD)
+            {
+                touched_wire_keys.insert(id.as_str());
+            }
+        }
+        for key in touched_wire_keys {
+            validate_synced_wire_queue_guard(&overlay, state, key, version)?;
+        }
+        if touched_retained && let Some(retention) = retention.as_ref() {
+            validate_pinned_wire_sync(&overlay, state, retention)?;
         }
         expect = next;
         prepared.push(PreparedBatch {
@@ -4742,12 +5039,40 @@ fn prepare_sync_batches(
     Ok((overlay, expect, prepared))
 }
 
+/// A partial sync can carry a guard without its Inbox row or replace an Inbox
+/// row while its guard remains. Check the final batch view so paired operations
+/// can arrive in either order and advanced receipts keep their exact guards.
+fn validate_synced_wire_queue_guard(
+    overlay: &Overlay,
+    state: &DocState,
+    key: &str,
+    version: Option<u64>,
+) -> Result<(), StoreError> {
+    let Some(guard) = overlay.doc(state, doc::WIRE_QUEUE_GUARD, key) else {
+        return Ok(());
+    };
+    if version < Some(crate::FORMAT_WITH_WIRE_QUEUE_GUARD) || !guard.is_null() {
+        return Err(backend("invalid Wire queue guard in Store sync"));
+    }
+    let inbox = overlay
+        .doc(state, doc::WIRE_INBOX, key)
+        .ok_or_else(|| backend("missing Wire queue guard Inbox row in Store sync"))?;
+    let receipt: fl_core::ferrowire::DeliveryReceipt = serde::Deserialize::deserialize(inbox)
+        .map_err(|_| backend("invalid Wire queue guard Inbox row in Store sync"))?;
+    if doc::pair(receipt.recipient_id.as_str(), receipt.message_id.as_str()) != key {
+        return Err(backend(
+            "mismatched Wire queue guard Inbox row in Store sync",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether an inbound sync op is applied. `version` is the schema version the
 /// batch has reached so far, and is raised when `op` raises it.
 ///
-/// An op on an ordinary collection is applied as it is. An op on a reserved
-/// collection is the peer's own bookkeeping and is never applied as it is:
-/// `("__meta", "schema_version")` put to a version on the ladder above
+/// An op on an ordinary collection is applied as it is. The Wire queue guard
+/// requires the corresponding schema raise before it can be replicated.
+/// For prefixed bookkeeping, a `("__meta", "schema_version")` put to a version on the ladder above
 /// `version` raises it; a version newer than this build is
 /// [`StoreError::FormatVersion`], the same refusal `open` gives, so the batch
 /// is refused whole; any other reserved op (an older, equal or off-ladder
@@ -4771,6 +5096,16 @@ fn admit_inbound<'a>(
         SyncOp::DeleteDoc { collection, .. } => (collection, None),
         _ => return Ok(Some(op)),
     };
+    if collection == doc::WIRE_QUEUE_RETENTION {
+        return Ok(None);
+    }
+    if collection == doc::WIRE_QUEUE_GUARD {
+        if *version < Some(crate::FORMAT_WITH_WIRE_QUEUE_GUARD) {
+            return Err(backend("Wire queue guard requires Store schema 11"));
+        }
+        crate::check_format(*version)?;
+        return Ok(Some(op));
+    }
     if !doc::is_reserved(collection) {
         return Ok(Some(op));
     }

@@ -9,6 +9,9 @@ static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
 #[cfg(test)]
 pub(crate) const INTERRUPTED_ACCEPTANCE_BACKEND: &str = "FL_WIRE_INTERRUPTED_ACCEPTANCE_BACKEND";
 
+#[cfg(test)]
+pub(crate) const PRE_UPGRADE_QUEUE_GUARD_FIXTURE: &str = "FL_WIRE_PRE_UPGRADE_QUEUE_GUARD_FIXTURE";
+
 /// Activate before any test starts; never called by production executables.
 #[doc(hidden)]
 pub fn enable() {
@@ -36,6 +39,12 @@ pub fn enable() {
                 "FL_WIRE_CODEX_BIN",
                 root.path().join("interrupted-codex.sh"),
             );
+        }
+        #[cfg(test)]
+        if std::env::var_os(PRE_UPGRADE_QUEUE_GUARD_FIXTURE).is_some() {
+            std::env::set_var("FL_WIRE_CODEX_BIN", root.path().join("group-codex.sh"));
+            std::env::set_var("CODEX_HOME", root.path().join("group-codex-home"));
+            std::env::set_var("FL_WIRE_TMUX_BIN", root.path().join("group-tmux-disabled"));
         }
         #[cfg(windows)]
         {

@@ -59,6 +59,7 @@ pub mod vendor;
 pub mod vendor_adapter;
 pub mod verdict;
 pub mod wire_delivery;
+pub mod wire_queue_retention;
 pub use wire_delivery::WireDeliveryStore;
 pub mod workflow;
 pub mod workspace;

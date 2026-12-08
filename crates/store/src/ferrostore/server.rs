@@ -8,15 +8,20 @@
 
 use super::auth::{self, Credential, MethodRule, Peer, Principal, Scope, ServerAuth};
 use super::bind;
-use super::columnar;
 use super::layout::{Op, backend};
 use super::retry;
 use super::session::{self, Claim, Dedup, ReadKey, Sessions};
+use super::traits_wire::{WireReceiptUpdate, WireReceiptUpdateResult};
 use super::vector;
 use super::{FerroStore, MqDurability, MqRecord, SyncBatch, lock_mutex};
+use super::{columnar, doc};
 use fl_core::StoreError;
-use fl_core::ids::{GateId, ProjectId};
+use fl_core::at::At;
+use fl_core::ferrowire::{DeliveryReceipt, WireQueueGuardQuery};
+use fl_core::ids::{GateId, MessageId, ProjectId};
 use fl_core::iri::Iri;
+use fl_core::store::MessageStore;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -103,6 +108,9 @@ struct ServerState {
     /// Writes refused because the exactly-once table was full.
     #[cfg(test)]
     dedup_refused: AtomicU64,
+    /// Simulate a receipt update error from an older Owner endpoint.
+    #[cfg(test)]
+    wire_receipt_update_error: Mutex<Option<&'static str>>,
 }
 
 struct ConnReg {
@@ -524,6 +532,8 @@ fn new_state(store: FerroStore, auth: ServerAuth) -> Arc<ServerState> {
         dispatched: AtomicU64::new(0),
         #[cfg(test)]
         dedup_refused: AtomicU64::new(0),
+        #[cfg(test)]
+        wire_receipt_update_error: Mutex::new(None),
     })
 }
 
@@ -592,6 +602,11 @@ impl FerroStoreServer {
 }
 
 impl FerroStoreServer {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn scheduler_process_fixture_store(&self) -> Arc<FerroStore> {
+        Arc::clone(&self.state.store)
+    }
+
     /// Stop accepting requests, join all connection handlers, then flush buffered Adaptive
     /// queue messages. An error is returned to the caller, including when flushing fails.
     /// Repeated calls can retry a failed flush after the handlers have been joined.
@@ -1063,7 +1078,20 @@ fn serve_connection(
                 let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
                 // A method the scope does not cover, or an unknown one, is an
                 // error response that ran nothing.
-                let reply = match auth::authorize_transport(scope, method, local_owner) {
+                let rule = auth::authorize_transport(scope, method, local_owner).and_then(|rule| {
+                    check_request_schema(&state.store, &frame)?;
+                    Ok(rule)
+                });
+                #[cfg(test)]
+                let rule = if local_owner
+                    && method == auth::UPDATE_WIRE_RECEIPT
+                    && let Some(detail) = *lock_mutex(&state.wire_receipt_update_error)
+                {
+                    Err(backend(detail))
+                } else {
+                    rule
+                };
+                let reply = match rule {
                     Err(err) => {
                         #[cfg(test)]
                         if matches!(method, "read_state" | "commit_ops" | "commit_if_seq") {
@@ -1102,6 +1130,25 @@ fn serve_connection(
     // Over TLS this sends close_notify first (best-effort, bounded), so the
     // peer reads a clean end, not a truncation.
     lock_mutex(&write).shutdown_both();
+}
+
+/// Old clients can authenticate normally, but cannot start a Store
+/// operation after the stored schema exceeds what they understand.
+fn check_request_schema(store: &FerroStore, frame: &Value) -> Result<(), StoreError> {
+    let newest =
+        session::optional_u64(frame, "schema_max")?.unwrap_or(crate::FORMAT_WITH_AREA_PARENT);
+    // Current clients need no snapshot read just to admit a request.
+    if newest < crate::FORMAT_WITH_WIRE_QUEUE_GUARD
+        && let Some(found) = store.recovery_schema_version()?
+        && found > newest
+    {
+        return Err(StoreError::FormatVersion {
+            found: Some(found),
+            oldest: crate::FORMAT_VERSION,
+            newest,
+        });
+    }
+    Ok(())
 }
 
 /// Authenticate the connection before anything is read from it as a
@@ -1342,6 +1389,39 @@ fn dispatch(
         }
         "commit_txn" => session::commit_txn(store, &state.sessions, conn, params, false),
         "commit_registry_import" => session::commit_txn(store, &state.sessions, conn, params, true),
+        "wire_queue_guarded_keys" => {
+            let keys: Vec<(Iri, MessageId)> = typed_param(params, "keys")?;
+            Ok(json!(store.wire_queue_guarded_keys(&keys)?))
+        }
+        "wire_queue_guard_evidence" => {
+            let query: WireQueueGuardQuery = typed_param(params, "query")?;
+            Ok(json!(store.wire_queue_guard_evidence(&query)?))
+        }
+        "arm_wire_queue_guard" => {
+            let receipt: DeliveryReceipt = typed_param(params, "receipt")?;
+            let allow_raise = optional_bool(params, "allow_format_raise")?;
+            Ok(json!(store.arm_wire_queue_guard(&receipt, allow_raise)?))
+        }
+        "clear_wire_queue_guard_after_no_spawn" => {
+            let receipt: DeliveryReceipt = typed_param(params, "receipt")?;
+            Ok(json!(
+                store.clear_wire_queue_guard_after_no_spawn(&receipt)?
+            ))
+        }
+        "prune_wire" => {
+            let before: At = typed_param(params, "before")?;
+            Ok(json!(store.prune_wire(before)?))
+        }
+        auth::UPDATE_WIRE_RECEIPT => {
+            let update: WireReceiptUpdate = typed_param(params, "update")?;
+            match store.apply_owner_wire_receipt_update(update) {
+                Ok(receipt) => Ok(json!(WireReceiptUpdateResult::Receipt(receipt))),
+                Err(StoreError::MessageNotFound(_)) => Ok(json!(
+                    WireReceiptUpdateResult::<DeliveryReceipt>::MessageNotFound
+                )),
+                Err(error) => Err(error),
+            }
+        }
         "put_doc" => {
             let collection = param_str(params, "collection")?;
             let id = param_str(params, "id")?;
@@ -1360,6 +1440,19 @@ fn dispatch(
                 store.put_doc_inner(collection, id, &doc, silent)?;
                 Ok(Value::Null)
             }
+        }
+        "get_doc" if param_str(params, "collection")? == doc::WIRE_QUEUE_RETENTION => {
+            Ok(Value::Null)
+        }
+        "query_by_field" | "search_bm25"
+            if param_str(params, "collection")? == doc::WIRE_QUEUE_RETENTION =>
+        {
+            Ok(json!([]))
+        }
+        "search_hybrid" | "search_knowledge"
+            if param_str(params, "doc_collection")? == doc::WIRE_QUEUE_RETENTION =>
+        {
+            Ok(json!([]))
         }
         "get_doc" => {
             // Null is a missing id. A stored value, including JSON null, is wrapped
@@ -1794,6 +1887,11 @@ fn param_value(params: &Value, key: &str) -> Result<Value, StoreError> {
         .ok_or_else(|| backend(format!("missing param `{key}`")))
 }
 
+fn typed_param<T: DeserializeOwned>(params: &Value, key: &str) -> Result<T, StoreError> {
+    serde_json::from_value(param_value(params, key)?)
+        .map_err(|err| backend(format!("param `{key}`: {err}")))
+}
+
 fn optional_project(params: &Value) -> Result<Option<ProjectId>, StoreError> {
     match params.get("project") {
         Some(Value::Null) => Ok(None),
@@ -2150,15 +2248,90 @@ impl JsonIo for WsIo {
     }
 }
 
+/// Check the full successful JSON reply before a native write stages any changes.
+pub(super) fn check_unix_reply_frame(result: impl serde::Serialize) -> Result<(), StoreError> {
+    check_unix_reply_budget(result, MAX_FRAME_BYTES as usize).map_err(|err| {
+        backend(format!(
+            "Wire receipt update reply exceeds Store frame limit: {err}"
+        ))
+    })
+}
+
+pub(super) fn check_unix_reply_budget(
+    result: impl serde::Serialize,
+    limit: usize,
+) -> Result<(), serde_json::Error> {
+    // A replay may carry a new frame ID. Budget for its largest representation.
+    check_unix_reply_for_id(u64::MAX, result, limit)
+}
+
+pub(super) fn check_unix_reply_for_id(
+    id: u64,
+    result: impl serde::Serialize,
+    limit: usize,
+) -> Result<(), serde_json::Error> {
+    serde_json::to_writer(
+        ReplyFrameBudget {
+            remaining: limit,
+            limit,
+        },
+        &unix_success_reply(id, result),
+    )
+}
+
+pub(super) fn unix_success_reply<T: serde::Serialize>(id: u64, result: T) -> impl serde::Serialize {
+    #[derive(serde::Serialize)]
+    struct Reply<T> {
+        id: u64,
+        ok: bool,
+        result: T,
+    }
+
+    Reply {
+        id,
+        ok: true,
+        result,
+    }
+}
+
+struct ReplyFrameBudget {
+    remaining: usize,
+    limit: usize,
+}
+
+impl Write for ReplyFrameBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.remaining = self.remaining.checked_sub(bytes.len()).ok_or_else(|| {
+            if self.limit == MAX_FRAME_BYTES as usize {
+                io::Error::other("frame length is outside 1..=16MiB")
+            } else {
+                io::Error::other(format!("frame length exceeds {} bytes", self.limit))
+            }
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Write one frame; the bytes it took, length prefix included.
 pub(super) fn write_frame(stream: &mut impl Write, value: &Value) -> Result<usize, StoreError> {
     let bytes = serde_json::to_vec(value).map_err(|err| backend(format!("encode frame: {err}")))?;
+    write_frame_bytes(stream, &bytes)
+}
+
+pub(super) fn write_frame_bytes(
+    stream: &mut impl Write,
+    bytes: &[u8],
+) -> Result<usize, StoreError> {
     let len = u32::try_from(bytes.len()).map_err(|_| backend("frame length exceeds u32"))?;
     if len == 0 || len > MAX_FRAME_BYTES {
         return Err(backend("frame length is outside 1..=16MiB"));
     }
     stream.write_all(&len.to_be_bytes()).map_err(backend)?;
-    stream.write_all(&bytes).map_err(backend)?;
+    stream.write_all(bytes).map_err(backend)?;
     Ok(bytes.len() + 4)
 }
 
@@ -2169,6 +2342,16 @@ pub(super) fn read_frame(
     stream: &mut impl Read,
     max_len: usize,
 ) -> Result<(Value, usize), StoreError> {
+    let buf = read_frame_bytes(stream, max_len)?;
+    let text = std::str::from_utf8(&buf).map_err(|_| backend("frame is not utf-8"))?;
+    let value = serde_json::from_str(text).map_err(|_| backend("frame is not json"))?;
+    Ok((value, buf.len() + 4))
+}
+
+pub(super) fn read_frame_bytes(
+    stream: &mut impl Read,
+    max_len: usize,
+) -> Result<Vec<u8>, StoreError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).map_err(backend)?;
     let len = u32::from_be_bytes(len_buf);
@@ -2180,9 +2363,7 @@ pub(super) fn read_frame(
     }
     let mut buf = vec![0u8; len as usize];
     stream.read_exact(&mut buf).map_err(backend)?;
-    let text = std::str::from_utf8(&buf).map_err(|_| backend("frame is not utf-8"))?;
-    let value = serde_json::from_str(text).map_err(|_| backend("frame is not json"))?;
-    Ok((value, buf.len() + 4))
+    Ok(buf)
 }
 
 /// One client connection, shared by the handle and its transactions.
@@ -2219,6 +2400,7 @@ impl RemoteShared {
         let request = json!({
             "id": id,
             "method": method,
+            "schema_max": crate::FORMAT_WITH_WIRE_QUEUE_GUARD,
             "params": params,
         });
         // Release the write lock before waiting. The reader must run, and a
@@ -2286,6 +2468,7 @@ impl RemoteShared {
         let request = json!({
             "id": id,
             "method": method,
+            "schema_max": crate::FORMAT_WITH_WIRE_QUEUE_GUARD,
             "params": params,
         });
         let _ = lock_mutex(&self.write).write_value(&request);
@@ -2736,7 +2919,12 @@ pub(super) fn recovery_owner_call(
     });
     auth::client_handshake(&mut read, &mut write, &auth::ClientCred::None)
         .map_err(|_| NotDispatched)?;
-    let value = json!({"id":1,"method":method,"params":request});
+    let value = json!({
+        "id": 1,
+        "method": method,
+        "schema_max": crate::FORMAT_WITH_WIRE_QUEUE_GUARD,
+        "params": request,
+    });
     // From this point a partial write can have reached the owner. No error
     // without an authoritative member report can release its reservation.
     write.write_value(&value).map_err(|_| OutcomeUnknown)?;
@@ -3016,6 +3204,373 @@ fn fail_pending(shared: &RemoteShared, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_wire_receipt_update_replays_once_and_matches_local_status_and_attempts() {
+        use fl_core::ferrowire::DeliveryStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("receipt.sock");
+        let server = FerroStoreServer::bind_unix(&socket, FerroStore::in_memory()).unwrap();
+        let local = server.store();
+        let (message, receipts) = local
+            .send_wire(super::super::tests_wire::receipt_snapshot_args(1))
+            .unwrap();
+        let initial = &receipts[0];
+        let id = &message.id;
+        let recipient = &initial.recipient_id;
+        let socket = socket.to_str().unwrap();
+        let owner = FerroStore::connect_uri(&format!("unix://{socket}")).unwrap();
+        let raw = connect_unix(socket).unwrap();
+        let at = At::from_unix_millis(2);
+        let request = json!({
+            "req": "01900000000070008000000000000001",
+            "update": {
+                "message_id": id,
+                "recipient": {"exact_iri": recipient},
+                "status": "delivered",
+                "increment_attempts": true,
+                "at": at
+            }
+        });
+        let first = raw.call("update_wire_receipt", request.clone()).unwrap();
+        let replay = connect_unix(socket).unwrap();
+        assert_eq!(replay.call("update_wire_receipt", request).unwrap(), first);
+        let expected = initial.with_status_update(DeliveryStatus::Delivered, true, at);
+        assert_eq!(
+            local.wire_receipts_after(1).unwrap(),
+            [(2, expected.clone())]
+        );
+
+        let at = At::from_unix_millis(3);
+        let expected = expected.with_status_update(DeliveryStatus::Acked, false, at.clone());
+        let before = server.dispatched();
+        assert_eq!(
+            owner
+                .update_wire_receipt(
+                    id,
+                    &initial.recipient_name,
+                    DeliveryStatus::Acked,
+                    false,
+                    at
+                )
+                .unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(server.dispatched(), before + 1);
+        assert_eq!(
+            local.wire_receipts_after(2).unwrap(),
+            [(3, expected.clone())]
+        );
+        let at = At::from_unix_millis(4);
+        let expected = expected.with_status_update(DeliveryStatus::Pending, true, at.clone());
+        let before = server.dispatched();
+        assert_eq!(
+            owner
+                .update_wire_receipt_for_recipient_id(
+                    id,
+                    recipient,
+                    DeliveryStatus::Pending,
+                    true,
+                    at,
+                )
+                .unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(server.dispatched(), before + 1);
+        assert_eq!(local.wire_receipts_after(3).unwrap(), [(4, expected)]);
+        let missing = MessageId(crate::mint().unwrap());
+        let at = At::from_unix_millis(5);
+        assert!(matches!(
+            owner.update_wire_receipt_for_recipient_id(
+                &missing, recipient, DeliveryStatus::Acked, false, at.clone(),
+            ),
+            Err(StoreError::MessageNotFound(id)) if id == missing
+        ));
+        assert_eq!(
+            owner
+                .update_wire_receipt_for_recipient_id(
+                    id,
+                    missing.iri(),
+                    DeliveryStatus::Acked,
+                    false,
+                    at,
+                )
+                .unwrap(),
+            None
+        );
+        assert!(local.wire_receipts_after(4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn old_owner_wire_receipt_update_falls_back_only_below_schema_eleven() {
+        use fl_core::ferrowire::{DeliveryStatus, WireQueueGuardArm};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("receipt.sock");
+        let mut server = FerroStoreServer::bind_unix(&socket, FerroStore::in_memory()).unwrap();
+        let owner = FerroStore::connect_uri(&format!("unix://{}", socket.display())).unwrap();
+        let local = server.store();
+        let (message, receipts) = local
+            .send_wire(super::super::tests_wire::receipt_snapshot_args(1))
+            .unwrap();
+        let receipt = &receipts[0];
+        let update_by_id = || {
+            owner.update_wire_receipt_for_recipient_id(
+                &message.id,
+                &receipt.recipient_id,
+                DeliveryStatus::Delivered,
+                true,
+                At::from_unix_millis(2),
+            )
+        };
+        *lock_mutex(&server.state.wire_receipt_update_error) = Some("receipt update refused");
+        assert!(matches!(
+            update_by_id(),
+            Err(StoreError::Backend(detail)) if detail == "receipt update refused"
+        ));
+        assert!(local.wire_receipts_after(1).unwrap().is_empty());
+
+        *lock_mutex(&server.state.wire_receipt_update_error) =
+            Some("no such method `update_wire_receipt`");
+        assert_eq!(
+            update_by_id().unwrap(),
+            Some(receipt.with_status_update(
+                DeliveryStatus::Delivered,
+                true,
+                At::from_unix_millis(2),
+            ))
+        );
+        let (_, pending) = local
+            .send_wire(super::super::tests_wire::receipt_snapshot_args(3))
+            .unwrap();
+        let pending = &pending[0];
+        let activator = FerroStore::connect_uri(&format!("unix://{}", socket.display())).unwrap();
+        let pre_commit = {
+            let pending = pending.clone();
+            super::super::retry::hook::install(
+                move |cas| {
+                    assert_eq!(cas.attempt, 1);
+                    assert_eq!(
+                        activator.arm_wire_queue_guard(&pending, true).unwrap(),
+                        WireQueueGuardArm::Armed
+                    );
+                    false
+                },
+                false,
+            )
+        };
+        // The first snapshot was pre-11. Activation invalidates its CAS and
+        // the retried legacy writer refuses the newly active schema.
+        assert!(matches!(
+            update_by_id(),
+            Err(StoreError::Backend(detail)) if detail.contains("schema 11 Wire receipt updates")
+        ));
+        drop(pre_commit);
+        assert!(matches!(
+            owner.update_wire_receipt(
+                &pending.message_id, &pending.recipient_name, DeliveryStatus::Acked, false,
+                At::from_unix_millis(4),
+            ),
+            Err(StoreError::Backend(detail)) if detail.contains("schema 11 Wire receipt updates")
+        ));
+        assert!(local.wire_receipts_after(3).unwrap().is_empty());
+        drop(owner);
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn adapted_owner_wire_receipt_update_delivers_legacy_batch_and_refuses_active_store() {
+        use super::super::{SyncMode, SyncOp, doc};
+        use fl_core::ferrowire::{DeliveryStatus, WireQueueGuardArm};
+
+        #[derive(Default)]
+        struct RefusingAdapter(Mutex<Vec<SyncBatch>>);
+        impl super::super::SyncAdapter for RefusingAdapter {
+            fn name(&self) -> &str {
+                "receipt-update-test"
+            }
+
+            fn on_commit(&self, batch: &SyncBatch) -> Result<(), StoreError> {
+                lock_mutex(&self.0).push(batch.clone());
+                Err(backend("test adapter refuses the receipt batch"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("receipt.sock");
+        let server = FerroStoreServer::bind_unix(&socket, FerroStore::in_memory()).unwrap();
+        let owner = FerroStore::connect_uri(&format!("unix://{}", socket.display())).unwrap();
+        let local = server.store();
+        let (message, receipts) = local
+            .send_wire(super::super::tests_wire::receipt_snapshot_args(1))
+            .unwrap();
+        let receipt = &receipts[0];
+        let adapter = Arc::new(RefusingAdapter::default());
+        owner
+            .attach_sync_adapter(SyncMode::WriteThrough, adapter.clone())
+            .unwrap();
+        let at = At::from_unix_millis(2);
+        let expected = receipt.with_status_update(DeliveryStatus::Delivered, true, at.clone());
+        let next = local.stats().unwrap().last_seq + 1;
+        assert!(matches!(
+            owner.update_wire_receipt_for_recipient_id(
+                &message.id, &receipt.recipient_id, DeliveryStatus::Delivered, true, at,
+            ),
+            Err(StoreError::Undelivered { seq, cause })
+                if seq == next && cause.to_string().contains("test adapter refuses the receipt batch")
+        ));
+        {
+            let batches = lock_mutex(&adapter.0);
+            let [batch] = batches.as_slice() else {
+                panic!("expected the receipt commit's exact batch");
+            };
+            assert_eq!(batch.seq, next);
+            let expected_doc = json!(expected);
+            assert_eq!(
+                batch
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op, SyncOp::PutDoc { collection, doc, .. }
+                    if matches!(collection.as_str(), doc::WIRE_INBOX | doc::WIRE_RCPT_LOG)
+                        && doc == &expected_doc))
+                    .count(),
+                2
+            );
+        }
+        assert_eq!(local.wire_receipts_after(1).unwrap(), [(2, expected)]);
+        let (_, pending) = local
+            .send_wire(super::super::tests_wire::receipt_snapshot_args(3))
+            .unwrap();
+        assert_eq!(
+            local.arm_wire_queue_guard(&pending[0], true).unwrap(),
+            WireQueueGuardArm::Armed
+        );
+        let before = local.stats().unwrap().last_seq;
+        assert!(matches!(
+            owner.update_wire_receipt(
+                &message.id, &receipt.recipient_name, DeliveryStatus::Acked, false,
+                At::from_unix_millis(4),
+            ),
+            Err(StoreError::Backend(detail)) if detail.contains("client SyncAdapter")
+        ));
+        assert_eq!(local.stats().unwrap().last_seq, before);
+        assert!(local.wire_receipts_after(3).unwrap().is_empty());
+        assert_eq!(lock_mutex(&adapter.0).len(), 1);
+    }
+
+    #[test]
+    fn owner_wire_receipt_update_refuses_an_oversize_reply_before_staging() {
+        use fl_core::ferrowire::DeliveryStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("receipt.sock");
+        let server = FerroStoreServer::bind_unix(&socket, FerroStore::in_memory()).unwrap();
+        let owner = FerroStore::connect_uri(&format!("unix://{}", socket.display())).unwrap();
+        let local = server.store();
+        let (message, receipts) = local
+            .send_wire(super::super::tests_wire::receipt_snapshot_args(1))
+            .unwrap();
+        let mut imported = receipts.into_iter().next().unwrap();
+        imported.recipient_id = Iri::parse("urn:fl:agent:imported").unwrap();
+        imported.recipient_name = "x".repeat(MAX_FRAME_BYTES as usize + 1);
+        assert_eq!(
+            local
+                .import_wire_batch(&[], std::slice::from_ref(&imported))
+                .unwrap()
+                .imported_receipts,
+            1
+        );
+        let before = local.stats().unwrap().last_seq;
+        assert!(matches!(
+            owner.update_wire_receipt_for_recipient_id(
+                &message.id, &imported.recipient_id, DeliveryStatus::Delivered, true,
+                At::from_unix_millis(2),
+            ),
+            Err(StoreError::Backend(detail)) if detail.contains("receipt update reply exceeds")
+        ));
+        assert_eq!(local.stats().unwrap().last_seq, before);
+        assert_eq!(local.wire_receipts_after(1).unwrap(), [(2, imported)]);
+        assert_eq!(
+            owner.format_version().unwrap(),
+            local.format_version().unwrap()
+        );
+    }
+
+    #[test]
+    fn wire_queue_guard_activation_refuses_old_requests_on_existing_and_new_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("guard.sock");
+        let server = FerroStoreServer::bind_unix(&socket, FerroStore::in_memory()).unwrap();
+        let old_connection = || {
+            let stream = UnixStream::connect(&socket).unwrap();
+            let mut reader = UnixIo::new(stream.try_clone().unwrap(), FrameCounter::default());
+            let mut writer = UnixIo::new(stream, FrameCounter::default());
+            auth::client_handshake(&mut reader, &mut writer, &auth::ClientCred::None).unwrap();
+            reader
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            (reader, writer)
+        };
+        let old_request = |io: &mut (UnixIo, UnixIo), method: &str, params: Value| {
+            // A pre-11 client uses the same handshake and omits schema_max.
+            io.1.write_value(&json!({"id": 1, "method": method, "params": params}))
+                .unwrap();
+            match io.0.read_value(ws::MAX_PAYLOAD).unwrap() {
+                Incoming::Value(reply) => reply,
+                _ => panic!("expected a Store response"),
+            }
+        };
+        let mut existing = old_connection();
+        let document = json!({"collection": "fixture", "id": "a"});
+        assert_eq!(
+            old_request(&mut existing, "get_doc", document.clone())["ok"],
+            true
+        );
+        let current = FerroStore::connect_uri(&format!("unix://{}", socket.display())).unwrap();
+        let (_, receipts) = current
+            .send_wire(fl_core::ferrowire::SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "sender".into(),
+                sender_host: None,
+                to: fl_core::ferrowire::WireAddress::AgentName("receiver".into()),
+                kind: fl_core::ferrowire::MessageKind::Mail,
+                urgency: fl_core::ferrowire::MessageUrgency::Normal,
+                durable: false,
+                subject: "Queue".into(),
+                body: "Guard".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: fl_core::at::At::from_unix_millis(1),
+            })
+            .unwrap();
+        assert_eq!(
+            current.arm_wire_queue_guard(&receipts[0], true).unwrap(),
+            fl_core::ferrowire::WireQueueGuardArm::Armed
+        );
+        let prior = server.dispatched();
+        for old in [&mut existing, &mut old_connection()] {
+            let read_refusal = old_request(old, "get_doc", document.clone());
+            let write_refusal = old_request(
+                old,
+                "put_doc",
+                json!({"collection": "fixture", "id": "a", "doc": 1}),
+            );
+            for refusal in [read_refusal, write_refusal] {
+                assert_eq!(refusal["ok"], false, "{refusal}");
+                let error = refusal["error"].as_str().unwrap();
+                assert!(
+                    error.contains("format 11") && error.contains("2 to 10"),
+                    "{error}"
+                );
+            }
+        }
+        assert_eq!(server.dispatched(), prior);
+        assert!(current.get_doc("fixture", "a").unwrap().is_none());
+        assert!(current.wire_queue_guarded(&receipts[0]).unwrap());
+    }
 
     #[test]
     fn stalled_maintenance_does_not_block_new_connections() {
