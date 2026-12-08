@@ -8223,6 +8223,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         report.record_failure(FailureStage::InitialReceiptReadError);
         return (Vec::new(), None);
     };
+    let singleton_receipt = receipts.len() == 1;
     if let Some(recipient) = recipient {
         receipts.retain(|receipt| receipt.recipient_name.eq_ignore_ascii_case(recipient));
     }
@@ -8468,6 +8469,10 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             increment_attempts,
             now.clone(),
         );
+        let exact_pending = exact_direct_receipt
+            && rcpt.message_id == msg.id
+            && rcpt.status == DeliveryStatus::Pending
+            && rcpt.acked_at.is_none();
         if guard.armed.get()
             && !matches!(&receipt_update, Ok(Some(updated)) if updated.recipient_id == rcpt.recipient_id
                 && matches!(updated.status, DeliveryStatus::Delivered | DeliveryStatus::Acked))
@@ -8475,15 +8480,24 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             let mut hold = QueueGuardHold::new(&rcpt, Some(attempted_entry));
             // Delivered with a live arm comes only from the native queue path.
             // Proven no-spawn clears the arm before any terminal fallback.
-            hold.uncertain_submission = exact_direct_receipt
-                && rcpt.message_id == msg.id
-                && rcpt.status == DeliveryStatus::Pending
-                && rcpt.acked_at.is_none()
+            hold.uncertain_submission = exact_pending
                 && matches!(
                     pushed,
                     Ok(DeliveryStatus::Delivered) | Err(WirePushError::CodexQueueUnconfirmed(_))
                 );
             report.queue_guard_hold = Some(hold);
+        } else if !guard.armed.get()
+            && report.first_local_direct_delivery
+            && singleton_receipt
+            && exact_pending
+            && matches!(pushed, Err(WirePushError::CodexQueueUnconfirmed(_)))
+            && !matches!(&receipt_update, Ok(Some(updated)) if updated.message_id == rcpt.message_id
+                && updated.recipient_id == rcpt.recipient_id
+                && (updated.status != DeliveryStatus::Pending || updated.acked_at.is_some()))
+            && let Some(hold) = &mut report.queue_guard_hold
+        {
+            // The inactive guard still has a native post-spawn result for this hold.
+            hold.uncertain_submission = true;
         }
         match receipt_update {
             Ok(Some(new_rcpt)) => {
@@ -14675,6 +14689,91 @@ mod tests {
                     }
                 )),
             );
+        }
+    }
+
+    #[test]
+    fn ordinary_queue_uncertainty_uses_the_final_native_result_and_exact_receipt() {
+        for (live_local, native, expired, expected) in [
+            (true, true, false, Some(true)),
+            (false, true, false, Some(false)),
+            (true, true, true, Some(false)),
+            (true, false, false, None),
+        ] {
+            let store = MemStore::default();
+            let tmp = TempDir::new().unwrap();
+            let codex_home = tmp.path().join(".codex");
+            fs::create_dir(&codex_home).unwrap();
+            let msg = mail_to(&store, "resident");
+            let receipt = store.list_wire_receipts(&msg.id).unwrap().remove(0);
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit(
+                "resident",
+                codex_route("original-thread"),
+                At::from_unix_millis(1),
+            );
+            let mut report = DispatchReport {
+                allow_queue_guard_raise: Some(false),
+                first_local_direct_delivery: live_local,
+                required_receipt_id: Some(receipt.recipient_id.clone()),
+                ..DispatchReport::default()
+            };
+            let (updated, attempted) = dispatch_message_selected_with_status(
+                &store,
+                &mut routes,
+                Some(tmp.path()),
+                &msg,
+                At::from_unix_millis(20),
+                Some("resident"),
+                &mut report,
+                None,
+                Some(&|receipt, exact, status, increment, at| {
+                    let status = if expired {
+                        DeliveryStatus::Expired
+                    } else {
+                        status
+                    };
+                    write_dispatch_receipt(&store, receipt, exact, status, increment, at)
+                }),
+                Some(&|_, _, _| DirectAdmission::Permit),
+                |route, _, _, _, _| match route.session_identity() {
+                    Some(("codex", "original-thread")) => {
+                        fs::write(
+                            codex_home.join("session_index.jsonl"),
+                            r#"{"id":"replacement-thread","persona":"resident"}"#,
+                        )
+                        .unwrap();
+                        Err(WirePushError::CodexQueueNotSpawned("fixture".into()))
+                    }
+                    Some(("codex", "replacement-thread")) => {
+                        let detail = "fixture queue exited before confirmation".into();
+                        Err(if native {
+                            WirePushError::CodexQueueUnconfirmed(detail)
+                        } else {
+                            WirePushError::failed(detail)
+                        })
+                    }
+                    target => panic!("unexpected dispatch target: {target:?}"),
+                },
+            );
+            assert_eq!(attempted, Some(true));
+            assert_eq!(report.route_dispatch_calls, 2);
+            assert_eq!(updated.len(), 1);
+            assert_eq!(updated[0].attempts, 1);
+            assert_eq!(
+                report
+                    .queue_guard_hold
+                    .as_ref()
+                    .map(|hold| hold.uncertain_submission),
+                expected
+            );
+            if let Some(hold) = report.queue_guard_hold {
+                assert_eq!(hold.receipt, receipt);
+                assert_eq!(
+                    hold.attempted_route.unwrap().route.session_identity(),
+                    Some(("codex", "replacement-thread"))
+                );
+            }
         }
     }
 

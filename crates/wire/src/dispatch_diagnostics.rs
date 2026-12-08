@@ -459,7 +459,7 @@ pub struct FenceDiagnostic {
 pub(crate) struct QueueGuardHold {
     pub(crate) receipt: DeliveryReceipt,
     pub(crate) attempted_route: Option<RouteEntry>,
-    /// This pass reached a guarded native queue submit without a confirmed receipt.
+    /// This pass saw a native queue submit without a confirmed receipt.
     pub(crate) uncertain_submission: bool,
 }
 
@@ -486,6 +486,8 @@ pub(crate) struct DispatchReport {
     pub(crate) waiting_for_hosted_registration: bool,
     /// This pass was admitted as a first local direct delivery, without requiring a hosted route.
     pub(crate) observe_external_codex_refusal: bool,
+    /// This is the first direct delivery of a live send accepted by this daemon.
+    pub(crate) first_local_direct_delivery: bool,
     pub(crate) failure_stages: Vec<FailureStage>,
     pub(crate) omitted_failure_stages: u64,
     pub(crate) omitted_failure_stages_saturated: bool,

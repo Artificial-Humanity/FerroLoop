@@ -2333,19 +2333,18 @@ where
             })
     }
 
-    fn observes_external_codex_refusal(
+    fn local_direct_delivery_requires_hosted(
         &self,
         id: &MessageId,
         authorization: &DirectDispatch,
-    ) -> bool {
-        matches!(
-            authorization,
-            DirectDispatch::FirstClaim {
-                require_hosted: false
-            }
-        ) && lock(&self.awaiting_daemon_state)
+    ) -> Option<bool> {
+        let DirectDispatch::FirstClaim { require_hosted } = *authorization else {
+            return None;
+        };
+        lock(&self.awaiting_daemon_state)
             .get(id)
-            .is_some_and(|entry| entry.accepted_local_send)
+            .filter(|entry| entry.accepted_local_send)
+            .map(|_| require_hosted)
     }
 
     // The caller holds enqueue_gate and retains the snapshot file guards
@@ -2527,8 +2526,10 @@ where
         let dispatch = tests::dispatch_with_test_transport;
         #[cfg(not(test))]
         let dispatch = dispatch_message_for_recipient_with_report;
-        report.observe_external_codex_refusal =
-            self.observes_external_codex_refusal(&msg.id, &direct.authorization.borrow());
+        let local_hosted_requirement =
+            self.local_direct_delivery_requires_hosted(&msg.id, &direct.authorization.borrow());
+        report.observe_external_codex_refusal = local_hosted_requirement == Some(false);
+        report.first_local_direct_delivery = local_hosted_requirement.is_some();
         report.rechecking_queue_guard = direct.guard_retry.is_some();
         let admitted_recipient = std::cell::RefCell::new(None);
         let (updated, attempted) = dispatch(
@@ -13511,9 +13512,13 @@ mod tests {
             require_hosted: false,
         };
         let recovered_authorization = inner.direct_dispatch(&recovered.id);
-        assert!(!inner.observes_external_codex_refusal(&recovered.id, &recovered_authorization));
-        assert!(
-            !inner.observes_external_codex_refusal(&recovered.id, &first_external_claim),
+        assert_eq!(
+            inner.local_direct_delivery_requires_hosted(&recovered.id, &recovered_authorization),
+            None
+        );
+        assert_eq!(
+            inner.local_direct_delivery_requires_hosted(&recovered.id, &first_external_claim),
+            None,
             "recovered admission must never supply local-send provenance"
         );
 
@@ -13569,9 +13574,19 @@ mod tests {
                 "{ingress} admission must qualify for an external claim"
             );
             assert_eq!(
-                inner.observes_external_codex_refusal(&message.id, &authorization),
-                expected,
+                inner.local_direct_delivery_requires_hosted(&message.id, &authorization),
+                expected.then_some(false),
                 "{ingress} admission diagnostic provenance"
+            );
+            assert_eq!(
+                inner.local_direct_delivery_requires_hosted(
+                    &message.id,
+                    &DirectDispatch::FirstClaim {
+                        require_hosted: true
+                    },
+                ),
+                expected.then_some(true),
+                "{ingress} hosted admission diagnostic provenance"
             );
         }
     }
