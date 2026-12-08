@@ -14475,13 +14475,152 @@ mod tests {
         );
     }
 
-    fn queue_status_requires_live_submission_evidence_and_exact_ack(
-        test_name: &str,
-        guard_enabled: bool,
-    ) {
-        use crate::test_isolation::PRE_UPGRADE_QUEUE_GUARD_FIXTURE;
+    #[test]
+    fn durable_queue_uncertainty_requires_local_delegation() {
         use fl_store::{BackendKind, FerroStore, open_store_file};
         use std::os::unix::fs::PermissionsExt;
+
+        if run_queue_status_test_in_isolation(
+            "daemon::tests::durable_queue_uncertainty_requires_local_delegation",
+            false,
+        ) {
+            return;
+        }
+
+        fs::create_dir(std::env::var_os("CODEX_HOME").unwrap()).unwrap();
+        let executable = PathBuf::from(std::env::var_os("FL_WIRE_CODEX_BIN").unwrap());
+        let calls = executable.with_file_name("durable-uncertainty-calls");
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf 'call\\n' >> '{}'\nexit 1\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let _fixture = crate::test_isolation::register_executable(&executable).unwrap();
+
+        for (backend, delegated) in [
+            (BackendKind::Redb, false),
+            (BackendKind::Ferro, false),
+            (BackendKind::Redb, true),
+            (BackendKind::Ferro, true),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let path = match backend {
+                BackendKind::Redb => {
+                    let path = tmp.path().join("fault.redb");
+                    drop(RedbStore::open(&path).unwrap());
+                    path
+                }
+                BackendKind::Ferro => {
+                    let path = tmp.path().join("fault.fls");
+                    drop(FerroStore::open(&path).unwrap());
+                    path
+                }
+            };
+            let mut inner = fault_rig_with_store(&tmp, open_store_file(&path, backend).unwrap());
+            let test = Arc::get_mut(&mut inner).unwrap();
+            test.hosted_codex_lookup =
+                |store, recipient| hosted_codex_assistant_binding(&store.inner, recipient);
+            test.hosted_codex_delivery_lookup =
+                |store, recipient| hosted_codex_delivery_binding(&store.inner, recipient);
+            let held = inner
+                .store
+                .register_agent(RegisterAgentArgs {
+                    display_name: "held".into(),
+                    email: None,
+                    project: "fixture".into(),
+                    role: AgentRole::Assistant,
+                    extra_areas: vec![],
+                    create_area: true,
+                    replace: false,
+                    at: now_at(),
+                    by: "test".into(),
+                })
+                .unwrap();
+            let native = "019b5a11-bc52-7000-8000-0000000000cc";
+            let generation = "019b5a11-bc52-7000-8000-0000000000cd";
+            set_hosted_codex_assistant(&inner.store.inner, "held", generation, Some(native));
+            lock(&inner.routes).upsert_explicit_with_meta(
+                "held",
+                VendorRoute::codex(native.into(), None),
+                now_at(),
+                Some("codex:held".into()),
+                Some(generation.into()),
+                true,
+            );
+
+            let mut args = mail("held", "uncertain deferred attempt");
+            args.at = now_at();
+            let (message, receipts) = if delegated {
+                inner.store.send_wire_awaiting_daemon(args).unwrap()
+            } else {
+                let (message, receipts) = inner.store.send_wire(args).unwrap();
+                inner
+                    .store
+                    .mark_wire_awaiting_daemon(&message.id, now_at())
+                    .unwrap();
+                (message, receipts)
+            };
+            let [receipt] = receipts.as_slice() else {
+                panic!("fixture requires one exact receipt");
+            };
+            assert_eq!(receipt.recipient_id, held.id.0);
+            assert!(receipt.is_unattempted());
+            let admissions = inner.store.list_wire_delivery_admissions().unwrap();
+            assert!(
+                matches!(admissions.as_slice(), [admission] if admission.message_id == message.id
+                && admission.hosted.as_ref().is_some_and(|proof| proof.allow_external && proof.matches(receipt)) == delegated)
+            );
+            assert_eq!(inner.wire_delivery_observations(), (Vec::new(), true));
+            let format = inner.store.inner.format_version().unwrap();
+            assert!(format < Some(fl_store::FORMAT_WITH_WIRE_QUEUE_GUARD));
+
+            inner.drain_awaiting_daemon_messages(true);
+            wait_on_recovery(|| lock(&inner.fence_recoveries).contains_key("held"));
+            assert_eq!(fs::read_to_string(&calls).unwrap(), "call\n");
+            fs::remove_file(&calls).unwrap();
+            let updated = inner
+                .store
+                .list_wire_receipts(&message.id)
+                .unwrap()
+                .remove(0);
+            assert_eq!(
+                (updated.status, updated.attempts),
+                (DeliveryStatus::Pending, 1)
+            );
+            assert_eq!(inner.store.inner.format_version().unwrap(), format);
+            assert!(!inner.store.wire_queue_guarded(&updated).unwrap());
+            assert!(
+                inner
+                    .store
+                    .list_wire_delivery_admissions()
+                    .unwrap()
+                    .is_empty()
+            );
+            let (rows, complete) = inner.wire_delivery_observations();
+            assert!(complete);
+            if delegated {
+                assert!(
+                    matches!(rows.as_slice(), [row] if row.message_id == message.id
+                    && row.recipient_id == held.id.0 && row.reason == WireDeliveryObservationReason::DeliveryUncertain),
+                    "missing uncertainty for the exact delegated receipt: {rows:?}"
+                );
+                assert!(matches!(inner.handle_local_request(LocalRequest::Ack {
+                    recipient: "held".into(), message_ids: vec![message.id.clone()],
+                }).0, LocalResponse::Acked { receipts } if receipts.len() == 1
+                    && receipts[0].status == DeliveryStatus::Acked));
+                assert_eq!(inner.wire_delivery_observations(), (Vec::new(), true));
+            } else {
+                assert!(rows.is_empty());
+            }
+        }
+    }
+
+    fn run_queue_status_test_in_isolation(test_name: &str, guard_enabled: bool) -> bool {
+        use crate::test_isolation::PRE_UPGRADE_QUEUE_GUARD_FIXTURE;
 
         if std::env::var_os(PRE_UPGRADE_QUEUE_GUARD_FIXTURE).is_none() {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -14504,6 +14643,20 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            return true;
+        }
+
+        false
+    }
+
+    fn queue_status_requires_live_submission_evidence_and_exact_ack(
+        test_name: &str,
+        guard_enabled: bool,
+    ) {
+        use fl_store::{BackendKind, FerroStore, open_store_file};
+        use std::os::unix::fs::PermissionsExt;
+
+        if run_queue_status_test_in_isolation(test_name, guard_enabled) {
             return;
         }
 
