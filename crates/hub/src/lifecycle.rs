@@ -7072,6 +7072,14 @@ pub(crate) fn lookup_route(
     home_override: Option<&Path>,
     query: RouteQuery<'_>,
 ) -> Option<RouteLookup> {
+    lookup_route_with_scan(home_override, query, RouteScan::Persist)
+}
+
+fn lookup_route_with_scan(
+    home_override: Option<&Path>,
+    query: RouteQuery<'_>,
+    scan: RouteScan,
+) -> Option<RouteLookup> {
     if crate::discovery::saved_routes_fresh(home_override, Instant::now()) {
         let saved = RouteTable::load(crate::discovery::route_table_path(home_override).as_deref());
         if let Some(route) = route_in(&saved, query.persona, query.fallback_session_id)
@@ -7085,7 +7093,7 @@ pub(crate) fn lookup_route(
             return Some(RouteLookup::Saved(route));
         }
     }
-    rescan_route(home_override, query).map(RouteLookup::Scanned)
+    scan.rescan(home_override, query).map(RouteLookup::Scanned)
 }
 
 /// Select a reset route without saving discovery or invalidating its cache. Unsupported saved
@@ -7122,8 +7130,23 @@ pub(crate) fn rescan_route(
     home_override: Option<&Path>,
     query: RouteQuery<'_>,
 ) -> Option<VendorRoute> {
-    let scanned = crate::discovery::scan_and_save_route_table(home_override);
-    route_in(&scanned, query.persona, query.fallback_session_id)
+    RouteScan::Persist.rescan(home_override, query)
+}
+
+#[derive(Clone, Copy)]
+enum RouteScan {
+    Persist,
+    ReadOnly,
+}
+
+impl RouteScan {
+    fn rescan(self, home_override: Option<&Path>, query: RouteQuery<'_>) -> Option<VendorRoute> {
+        let scanned = match self {
+            Self::Persist => crate::discovery::scan_and_save_route_table(home_override),
+            Self::ReadOnly => crate::discovery::scan_route_table(home_override),
+        };
+        route_in(&scanned, query.persona, query.fallback_session_id)
+    }
 }
 
 /// The live route for the query's session (see [`lookup_route`]).
@@ -7224,18 +7247,28 @@ fn tmux_target_exists(target: &str) -> bool {
 pub(crate) fn dispatch_with_rediscovery_typed<T>(
     home_override: Option<&Path>,
     query: RouteQuery<'_>,
+    send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+) -> Option<Result<T, PushError>> {
+    dispatch_with_route_scan(home_override, query, RouteScan::Persist, send)
+}
+
+fn dispatch_with_route_scan<T>(
+    home_override: Option<&Path>,
+    query: RouteQuery<'_>,
+    scan: RouteScan,
     mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Option<Result<T, PushError>> {
-    let (route, from_saved) = match lookup_route(home_override, query)? {
+    let rescan = || scan.rescan(home_override, query);
+    let (route, from_saved) = match lookup_route_with_scan(home_override, query, scan)? {
         RouteLookup::Saved(saved) if undeliverable(&saved).is_some() => {
-            (rescan_route(home_override, query).unwrap_or(saved), false)
+            (rescan().unwrap_or(saved), false)
         }
         RouteLookup::Saved(saved) => (saved, true),
         RouteLookup::Scanned(scanned) => (scanned, false),
     };
     Some(match send(&route) {
         Err(PushError::NotConnected(refused)) if from_saved => {
-            match rescan_route(home_override, query).filter(|fresh| *fresh != route) {
+            match rescan().filter(|fresh| *fresh != route) {
                 Some(fresh) => send(&fresh),
                 None => Err(PushError::NotConnected(refused)),
             }
@@ -7308,7 +7341,15 @@ fn deliver_prompt(
     by: &str,
     prompt: &str,
 ) -> HydrationOutcome {
-    deliver_prompt_matching(env, persona, session_id, by, prompt, |_| true)
+    deliver_prompt_matching(
+        env,
+        persona,
+        session_id,
+        by,
+        prompt,
+        RouteScan::Persist,
+        |_| true,
+    )
 }
 
 fn deliver_prompt_matching(
@@ -7317,11 +7358,13 @@ fn deliver_prompt_matching(
     session_id: &str,
     by: &str,
     prompt: &str,
+    scan: RouteScan,
     accepts: impl Fn(&VendorRoute) -> bool,
 ) -> HydrationOutcome {
-    HydrationOutcome::from_delivery(dispatch_with_rediscovery_typed(
+    HydrationOutcome::from_delivery(dispatch_with_route_scan(
         env.home_override,
         RouteQuery::persona(persona, session_id),
+        scan,
         |route| {
             if !accepts(route) {
                 return Err(PushError::NotConnected(
@@ -8113,6 +8156,7 @@ where
         session_history::preserve_outgoing(store, outgoing, env.home_override)?;
     }
     let route_records = list_hosted_sessions(store)?;
+    let mut retained_sibling_route = false;
     let mut resume_decision: Option<ClaudeResumeDecision> = None;
     if v.vendor == "claude"
         && has_runtime
@@ -8125,7 +8169,7 @@ where
     {
         env.runtime.preflight_spawn(&session_id)?;
         check_registration(store, &v, OwnAgent::AsIs, policy)?;
-        prepare_cross_vendor_routes(
+        retained_sibling_route = prepare_cross_vendor_routes(
             store,
             env.home_override,
             &route_records,
@@ -8356,7 +8400,7 @@ where
     let registration = check_registration(store, &v, OwnAgent::AsIs, policy)?;
     let scoped_transfer = native_supervisor && (allocated_supervisor.is_some() || !will_spawn);
     if !scoped_transfer && !routes_prepared {
-        prepare_cross_vendor_routes(
+        retained_sibling_route = prepare_cross_vendor_routes(
             store,
             env.home_override,
             &route_records,
@@ -8747,8 +8791,15 @@ where
             }
         }
     } else {
-        deliver_prompt_matching(env, &v.persona, &session_id, by, &prompt, |route| {
-            matches!(route, VendorRoute::Webhook { .. }) || route.matches_hosted_vendor(&v.vendor)
+        // Discovery can find a route eligible for hydration, but it must preserve the saved
+        // route that belongs to the running sibling.
+        let scan = if retained_sibling_route {
+            RouteScan::ReadOnly
+        } else {
+            RouteScan::Persist
+        };
+        deliver_prompt_matching(env, &v.persona, &session_id, by, &prompt, scan, |route| {
+            spin_up_accepts_hydration_route(&v.vendor, route)
         })
     };
     record.runtime_spawned = (record.runtime_spawned || spawned) && survived;
@@ -9373,6 +9424,7 @@ fn runtime_sharers<S: StateStore>(
 
 /// Capture stale routes before a launch can overwrite them. Ordinary spin-up also
 /// removes them before hydration, while a scoped transfer keeps them for rollback.
+/// Report whether a saved route belongs to a running sibling and was kept for it.
 fn prepare_cross_vendor_routes<S: StateStore>(
     store: &S,
     home_override: Option<&Path>,
@@ -9380,8 +9432,9 @@ fn prepare_cross_vendor_routes<S: StateStore>(
     persona: &str,
     vendor: &str,
     purge: bool,
-) -> Result<(), LifecycleError> {
+) -> Result<bool, LifecycleError> {
     edit_saved_routes(home_override, |files| {
+        let mut retained_sibling_route = false;
         for file in files {
             let Some((key, entry)) = file
                 .table
@@ -9391,7 +9444,11 @@ fn prepare_cross_vendor_routes<S: StateStore>(
             else {
                 continue;
             };
-            if spin_up_keeps_route(records, persona, vendor, &entry.route) {
+            if spin_up_accepts_hydration_route(vendor, &entry.route) {
+                continue;
+            }
+            if running_vendor_owns_route(records, persona, &entry.route) {
+                retained_sibling_route = true;
                 continue;
             }
             session_history::preserve_route_owner(store, records, entry).map_err(|err| {
@@ -9405,19 +9462,12 @@ fn prepare_cross_vendor_routes<S: StateStore>(
                 file.changed = true;
             }
         }
-        Ok(())
+        Ok(retained_sibling_route)
     })
 }
 
-fn spin_up_keeps_route(
-    records: &[HostedSessionRecord],
-    persona: &str,
-    vendor: &str,
-    route: &VendorRoute,
-) -> bool {
-    matches!(route, VendorRoute::Webhook { .. })
-        || route.matches_hosted_vendor(vendor)
-        || running_vendor_owns_route(records, persona, route)
+fn spin_up_accepts_hydration_route(vendor: &str, route: &VendorRoute) -> bool {
+    matches!(route, VendorRoute::Webhook { .. }) || route.matches_hosted_vendor(vendor)
 }
 
 /// `true` when a Running hosted record of `persona` uses the vendor `route` names.
@@ -25165,51 +25215,105 @@ mod tests {
 
     #[test]
     fn spin_up_keeps_running_sibling_route_without_delivering_hydration_to_it() {
-        let home = TempDir::new().unwrap();
-        let fake = FakeRuntime::running(&["Ada"]);
-        let env = LifecycleEnv {
-            spawn_runtime: false,
-            ..fake.env(home.path())
-        };
-        let store = MemStore::default();
-        let sibling = hosted_record("claude", "ada", STATUS_RUNNING, true);
-        persist_hosted_session(&store, &sibling, "owner").unwrap();
-        let socket = home.path().join("s.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let _fixture = fl_wire::test_isolation::register_unix_socket(&socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let key = home.path().join("0.key");
-        std::fs::write(&key, r#"{"peerToken":"fixture-token"}"#).unwrap();
-        let route = VendorRoute::Claude {
-            pid: 0,
-            session_id: "11111111-1111-4111-8111-111111111111".into(),
-            socket_path: socket,
-            key_path: Some(key),
-        };
-        let path = route_table_paths(env.home_override).remove(0);
-        let mut routes = RouteTable::default();
-        routes.upsert("ada", route, stamp::now());
-        routes.save(Some(&path)).unwrap();
-        crate::discovery::note_route_file_scan(env.home_override, Instant::now());
+        use std::os::unix::fs::PermissionsExt;
 
-        let response = spin_up(
-            &store,
-            &env,
-            &req("ada", "assistant", "grok"),
-            "fixture-actor",
-            Caller::Owner,
+        let Some((fixture_home, _host)) = route_snapshot_fixture(
+            "spin_up_keeps_running_sibling_route_without_delivering_hydration_to_it",
+        ) else {
+            return;
+        };
+        let codex_bin = fixture_home.join(".local/bin/codex");
+        std::fs::create_dir_all(codex_bin.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_bin,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > codex-queue.out\n",
         )
         .unwrap();
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-        assert!(!response.hydration_dispatched);
-        assert_eq!(response.hydration_status, HydrationStatus::Failed);
-        assert_eq!(
-            RouteTable::load_for_write(Some(&path)).unwrap().get("ada"),
-            routes.get("ada")
-        );
+        std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _codex_fixture = fl_wire::test_isolation::register_executable(&codex_bin).unwrap();
+        let codex_delivery = fixture_home.join("codex-queue.out");
+        let thread_id = "22222222-2222-4222-8222-222222222222";
+        let codex = VendorRoute::codex(thread_id.into(), None);
+
+        for (scan, fresh, pid) in [
+            ("retry", true, 0),
+            ("precheck", true, u32::MAX),
+            ("lookup", false, 0),
+        ] {
+            let home = TempDir::new().unwrap();
+            let fake = FakeRuntime::running(&["Ada"]);
+            let env = LifecycleEnv {
+                spawn_runtime: false,
+                ..fake.env(home.path())
+            };
+            let store = MemStore::default();
+            let sibling = hosted_record("claude", "ada", STATUS_RUNNING, true);
+            persist_hosted_session(&store, &sibling, "owner").unwrap();
+            let socket = home.path().join("s.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let _fixture = fl_wire::test_isolation::register_unix_socket(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let key = home.path().join("0.key");
+            std::fs::write(&key, r#"{"peerToken":"fixture-token"}"#).unwrap();
+            let claude = VendorRoute::Claude {
+                pid,
+                session_id: "11111111-1111-4111-8111-111111111111".into(),
+                socket_path: socket,
+                key_path: Some(key),
+            };
+            let path = route_table_paths(env.home_override).remove(0);
+            let mut routes = RouteTable::default();
+            routes.upsert("ada", claude, At::from_unix_millis(1));
+            routes.save(Some(&path)).unwrap();
+            if fresh {
+                crate::discovery::note_route_file_scan(env.home_override, Instant::now());
+            }
+
+            let codex_dir = home.path().join(".codex");
+            std::fs::create_dir(&codex_dir).unwrap();
+            std::fs::write(
+                codex_dir.join("session_index.jsonl"),
+                serde_json::json!({"id": thread_id, "persona": "ada", "updated_at": "1970-01-01T00:00:02Z"})
+                    .to_string(),
+            )
+            .unwrap();
+            let discovered = crate::discovery::scan_route_table(env.home_override);
+            assert_eq!(
+                discovered.get("ada").map(|entry| &entry.route),
+                Some(&codex)
+            );
+
+            // The same Codex route is eligible when spin-up requests Codex.
+            for (vendor, expected_status) in [
+                ("grok", HydrationStatus::Failed),
+                ("codex", HydrationStatus::Unconfirmed),
+            ] {
+                let response = spin_up(
+                    &store,
+                    &env,
+                    &req("ada", "assistant", vendor),
+                    "fixture-actor",
+                    Caller::Owner,
+                )
+                .unwrap();
+                assert_eq!(
+                    listener.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock,
+                    "{scan} scan for {vendor} delivered to Claude"
+                );
+                assert_eq!(response.hydration_dispatched, vendor == "codex");
+                assert_eq!(response.hydration_status, expected_status);
+                assert_eq!(codex_delivery.exists(), vendor == "codex");
+                assert_eq!(
+                    RouteTable::load_for_write(Some(&path)).unwrap().get("ada"),
+                    routes.get("ada"),
+                    "{scan} scan for {vendor} replaced the saved Claude route"
+                );
+            }
+            let delivery = std::fs::read_to_string(&codex_delivery).unwrap();
+            assert!(delivery.starts_with(&format!("queue\n--thread\n{thread_id}\n--message\n")));
+            std::fs::remove_file(&codex_delivery).unwrap();
+        }
     }
 
     #[test]
