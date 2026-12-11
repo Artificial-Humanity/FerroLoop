@@ -387,45 +387,38 @@ fn unchanged_source(progress: &SourceProgress, metadata: &std::fs::Metadata) -> 
         && progress.file_identity == file_identity(metadata)
 }
 fn refresh_identities(state: &crate::HubState) -> anyhow::Result<()> {
-    let (snap, hosted) = {
+    let home = state.config.home_override.as_deref();
+    let (snap, owners) = {
         let store = state.open_store()?;
         store
             .as_ferro()
             .ok_or_else(|| anyhow::anyhow!("usage unsupported on redb backend"))?;
+        let hosted = crate::lifecycle::list_hosted_sessions(&*store)?;
         (
-            crate::discovery::snapshot_discovery_store(&store),
-            crate::lifecycle::list_hosted_sessions(&*store).unwrap_or_default(),
+            crate::discovery::snapshot_discovery_names_with_records(&store, &hosted),
+            crate::lifecycle::session_history::refresh(&*store, &hosted, home)?,
         )
     };
-    let mut identities: Vec<_> =
-        crate::discovery::usage_route_claims(&snap, state.config.home_override.as_deref())
-            .into_iter()
-            .map(|(session_id, persona, vendor)| IdentityMappingDocument {
-                session_id,
-                persona: Some(persona.clone()),
-                parent_id: None,
-                launch_time_ms: None,
-                provenance: format!("route:{vendor}:{persona}"),
-            })
-            .collect();
-    for record in hosted {
-        let mut native_ids = crate::lifecycle::record_native_ids(&record);
-        if let Some(id) = record.vendor_session_id.as_deref()
-            && uuid::Uuid::parse_str(id).is_ok()
-            && !native_ids.iter().any(|old| old == id)
-        {
-            native_ids.push(id.to_owned());
-        }
-        for id in native_ids {
-            identities.push(IdentityMappingDocument {
-                session_id: id,
-                persona: Some(record.persona.clone()),
-                parent_id: None,
-                launch_time_ms: None,
-                provenance: format!("hosted:{}:{}", record.vendor, record.persona),
-            });
-        }
-    }
+    let mut identities: Vec<_> = crate::discovery::usage_route_claims(&snap, home)
+        .into_iter()
+        .map(|(session_id, persona, vendor)| IdentityMappingDocument {
+            session_id,
+            persona: Some(persona.clone()),
+            parent_id: None,
+            launch_time_ms: None,
+            provenance: format!("route:{vendor}:{persona}"),
+        })
+        .collect();
+    identities.extend(owners.into_iter().map(|owner| IdentityMappingDocument {
+        session_id: owner.native_id,
+        persona: Some(owner.persona.clone()),
+        parent_id: None,
+        launch_time_ms: None,
+        provenance: format!(
+            "hosted-native:{}:{}:{}",
+            owner.vendor, owner.persona, owner.project
+        ),
+    }));
     let store = state.open_store()?;
     for identity in &identities {
         put_identity(&store, identity)?;

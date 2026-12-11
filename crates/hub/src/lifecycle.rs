@@ -54,6 +54,7 @@ mod fence_tests;
 pub(crate) mod launch_versions;
 mod lock;
 mod recovery;
+pub(crate) mod session_history;
 mod supervisor_transfer;
 pub use launch_versions::{
     HostedVendorVersionChange, HostedVendorVersionComponent, HostedVendorVersions,
@@ -5705,6 +5706,17 @@ pub fn persist_hosted_session<S: StateStore>(
         serde_json::to_value(&normalized).map_err(|e| LifecycleError::Store(e.to_string()))?;
     // Never replace another session's record (see `check_slug_free`).
     check_slug_free(store, &record.session_id)?;
+    if let Some(previous) = get_hosted_session_record(store, &record.session_id)?
+        && (previous.vendor_session_id != normalized.vendor_session_id
+            || previous.hydration_generation != normalized.hydration_generation
+            || previous.project != normalized.project
+            || previous.persona != normalized.persona
+            || previous.vendor != normalized.vendor
+            || previous.hosted != normalized.hosted
+            || (!is_decommissioned(&previous) && is_decommissioned(&normalized)))
+    {
+        session_history::preserve_recorded(store, &previous)?;
+    }
     store.upsert_state(UpsertStateArgs {
         scope: StateScope::Workspace,
         slug: hosted_session_slug(&record.session_id),
@@ -7966,6 +7978,9 @@ where
         && env.spawn_runtime
         && (existing_gen.is_none() || unit_not_running);
 
+    if let Some(outgoing) = &previous {
+        session_history::preserve_outgoing(store, outgoing, env.home_override)?;
+    }
     let mut resume_decision: Option<ClaudeResumeDecision> = None;
     if v.vendor == "claude"
         && has_runtime
@@ -10149,6 +10164,10 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     if let Some(agent) = agent_to_retire {
         policy.check_retirement(agent)?;
     }
+    session_history::preserve_outgoing(store, &record, env.home_override)?;
+    for sibling in &same_vendor_siblings {
+        session_history::preserve_outgoing(store, sibling, env.home_override)?;
+    }
     if shared_runtime {
         // The runtime stays up for the other sessions, so ownership of it moves to them: the
         // last one torn down then stops it.
@@ -10665,6 +10684,7 @@ where
     }
     let prior_stop_reason = record.stop_reason.clone();
     let retry_prerequisite = prerequisite_retry_allowed(by, prior_stop_reason.as_deref());
+    let outgoing = record.clone();
     // Derive the same config home and working directory used by the hosted child. On an
     // explicit restart, reopen the store and resolve the settings again after probing.
     let launch = (|| -> Result<_, LifecycleError> {
@@ -10706,6 +10726,7 @@ where
         .warning(auth_target.as_ref())?
         .into_iter()
         .collect();
+    session_history::preserve_outgoing(store, &outgoing, env.home_override)?;
     let mut recast_staged = false;
     // Classify every preparation error under the same lock as its attempt reservation.
     let preparation = (|| {
@@ -24542,6 +24563,233 @@ mod tests {
                 "{id} should record runtime_gone"
             );
         }
+    }
+
+    #[test]
+    fn hosted_native_usage_survives_two_ordinary_codex_replacements() {
+        use crate::usage::collector::{CollectionScheduler, collect_hub, read_identities};
+        use fl_watch::usage::{
+            Attribution, UsageGroupBy, UsageReportQuery, aggregate_usage, resolve_persona,
+        };
+
+        let home = TempDir::new().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir(&cwd).unwrap();
+        let _trust = trusted_codex_home(home.path(), &cwd);
+        let state = crate::HubState::new(crate::HubServerConfig {
+            store_path: home.path().join("store.fls"),
+            home_override: Some(home.path().into()),
+            ..Default::default()
+        });
+        let fake = FakeRuntime::default();
+        let env = fake.env(home.path());
+        let routes_path = route_table_paths(env.home_override).remove(0);
+        let mut record = hosted_record("codex", "ada", STATUS_RUNNING, true);
+        record.cwd = Some(cwd.to_string_lossy().into_owned());
+        record.project = "original-project".into();
+        record.hydration_generation = Some(next_hydration_generation());
+        let slot = record.session_id.clone();
+        persist_hosted_session(&*state.open_store().unwrap(), &record, "owner").unwrap();
+
+        let ids = [
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+            "33333333-3333-4333-8333-333333333333",
+        ];
+        let transcript_root = home.path().join(".codex/sessions");
+        std::fs::create_dir_all(&transcript_root).unwrap();
+        let register =
+            |table: &mut RouteTable, persona: &str, generation: &str, native_id: &str| {
+                table
+                    .register_route_checked(fl_wire::identity::RegisterRouteCheckArgs {
+                        persona: persona.into(),
+                        route: VendorRoute::Codex {
+                            thread_id: native_id.into(),
+                            cwd: Some(cwd.clone()),
+                        },
+                        at: stamp::now(),
+                        explicit: true,
+                        replace: true,
+                        hosted_id: Some(format!("codex:{persona}")),
+                        hydration_generation: Some(generation.into()),
+                        hosted_session_verified: true,
+                        unverified_process: false,
+                        allow_host_probes: false,
+                        incumbent_dead_override: None,
+                    })
+                    .unwrap();
+            };
+        for (index, native_id) in ids.iter().enumerate() {
+            let generation = record.hydration_generation.as_ref().unwrap();
+            assert!(record.vendor_session_id.is_none());
+            let mut table = RouteTable::default();
+            register(&mut table, "ada", generation, native_id);
+            if index == ids.len() - 1 {
+                // An old registration for a slot that is no longer present is not a new claim.
+                register(&mut table, "bob", &next_hydration_generation(), ids[0]);
+            }
+            table.save(Some(&routes_path)).unwrap();
+            std::fs::write(transcript_root.join(format!("rollout-{native_id}.jsonl")),
+                concat!(r#"{"type":"event_msg","timestamp":"2026-11-10T12:31:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10}}}}"#, "\n"),
+            ).unwrap();
+            if index + 1 < ids.len() {
+                let generation = generation.clone();
+                fake.clear();
+                restart_hosted_session_with_store(
+                    state.open_store().unwrap(),
+                    || state.open_store().map_err(LifecycleError::from),
+                    &env,
+                    &slot,
+                    "owner",
+                )
+                .unwrap();
+                record = get_hosted_session_by_id(&*state.open_store().unwrap(), &slot)
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(record.hydration_generation.as_ref().unwrap(), &generation);
+            }
+        }
+
+        let saved_routes = std::fs::read(&routes_path).unwrap();
+        collect_hub(&state, &mut CollectionScheduler::default()).unwrap();
+        let store = state.open_store().unwrap();
+        let mappings = read_identities(&store).unwrap();
+        let owners =
+            session_history::refresh(&*store, std::slice::from_ref(&record), env.home_override)
+                .unwrap();
+        for id in ids {
+            assert_eq!(
+                resolve_persona(id, &mappings),
+                Attribution::Persona("ada".into()),
+                "{id}"
+            );
+            let owner = owners.iter().find(|owner| owner.native_id == id).unwrap();
+            assert_eq!(
+                (&*owner.persona, &*owner.vendor, &*owner.project),
+                ("ada", "codex", "original-project")
+            );
+        }
+        let report = aggregate_usage(
+            &store,
+            &UsageReportQuery {
+                since_ms: 1_794_312_000_000,
+                by: UsageGroupBy::Persona,
+            },
+            1_794_315_600_000,
+        )
+        .unwrap();
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].key, "ada");
+        assert_eq!(report.rows[0].input, Some(30));
+        assert_eq!(std::fs::read(&routes_path).unwrap(), saved_routes);
+        assert_eq!(record.restart_count, 2);
+        assert_eq!(record.status, STATUS_RUNNING);
+        assert!(record.tombstone_ids.is_empty());
+        assert!(fl_wire::identity::load_decommissioned_session_ids(env.home_override).is_empty());
+    }
+
+    #[test]
+    fn hosted_native_usage_backfills_distinct_legacy_claims_after_slots_disappear() {
+        use crate::usage::collector::{CollectionScheduler, collect_hub, read_identities};
+        use fl_watch::usage::{Attribution, resolve_persona};
+
+        let home = TempDir::new().unwrap();
+        let state = crate::HubState::new(crate::HubServerConfig {
+            store_path: home.path().join("store.fls"),
+            home_override: Some(home.path().into()),
+            ..Default::default()
+        });
+        let native_id = "Opaque.Native_Thread";
+        let unproven = "unproven.old.thread";
+        {
+            let store = state.open_store().unwrap();
+            let save_legacy = |record: &HostedSessionRecord| {
+                store
+                    .upsert_state(UpsertStateArgs {
+                        scope: StateScope::Workspace,
+                        slug: hosted_session_slug(&record.session_id),
+                        sensitivity: SensitivityPatch::Inherit,
+                        payload: StatePayload::Runtime(RuntimeEntry {
+                            value: serde_json::to_value(record).unwrap(),
+                            merge_mode: MergeMode::LastWriter,
+                        }),
+                        at: stamp::now(),
+                        by: "legacy-fixture".into(),
+                    })
+                    .unwrap();
+            };
+            let mut ada = hosted_record("agy", "ada", STATUS_RUNNING, true);
+            ada.project = "original-project".into();
+            ada.vendor_session_id = Some(native_id.into());
+            save_legacy(&ada);
+            ada.project = "reassigned-project".into();
+            save_legacy(&ada);
+
+            let mut bob = hosted_record("antigravity", "bob", STATUS_DECOMMISSIONED, false);
+            bob.project = "another-project".into();
+            bob.vendor_session_id = Some(native_id.into());
+            bob.tombstone_ids.push(unproven.into());
+            save_legacy(&bob);
+            for malformed in [
+                "",
+                "agy:bob",
+                "Bob.antigravity",
+                "agy-bob",
+                "../bad",
+                " old-id ",
+            ] {
+                bob.vendor_session_id = Some(malformed.into());
+                save_legacy(&bob);
+            }
+            for record in [ada, bob] {
+                assert!(
+                    store
+                        .delete_state_by_key(
+                            &StateScope::Workspace,
+                            StateConcern::Runtime,
+                            &hosted_session_slug(&record.session_id)
+                        )
+                        .unwrap()
+                );
+            }
+        }
+        for _ in 0..2 {
+            collect_hub(&state, &mut CollectionScheduler::default()).unwrap();
+        }
+        let store = state.open_store().unwrap();
+        let mappings = read_identities(&store).unwrap();
+        assert_eq!(
+            resolve_persona(native_id, &mappings),
+            Attribution::Ambiguous
+        );
+        assert_eq!(
+            resolve_persona(unproven, &mappings),
+            Attribution::Unattributed
+        );
+        assert_eq!(
+            resolve_persona(&native_id.to_ascii_lowercase(), &mappings),
+            Attribution::Unattributed
+        );
+        let owners = session_history::refresh(&*store, &[], Some(home.path())).unwrap();
+        let actual = owners
+            .iter()
+            .map(|owner| {
+                (
+                    &*owner.native_id,
+                    &*owner.persona,
+                    &*owner.vendor,
+                    &*owner.project,
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            actual,
+            BTreeSet::from([
+                (native_id, "ada", "agy", "original-project"),
+                (native_id, "bob", "antigravity", "another-project"),
+            ])
+        );
+        assert_eq!(mappings.len(), 2);
     }
 
     #[test]
