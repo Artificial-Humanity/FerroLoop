@@ -899,7 +899,8 @@ pub(crate) fn saved_reset_targets(
 
 /// Retain all route claims for usage attribution, including conflicting personas.
 /// Unlike session discovery, this deliberately does not deduplicate native IDs.
-/// Hosted registrations are joined against their exact slot and generation by the collector.
+/// Entries with a native launch stamp are joined against their exact slot and generation
+/// by the collector. Older route entries can have hosted metadata without that stamp.
 pub(crate) fn usage_route_claims(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
@@ -910,8 +911,7 @@ pub(crate) fn usage_route_claims(
         .entries
         .into_iter()
         .filter_map(|(persona, entry)| {
-            if entry.hosted_id.is_some()
-                || entry.hydration_generation.is_some()
+            if entry.registered_hosted_native_id.is_some()
                 || (!entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()))
                 || route_was_decommissioned(&snap.decommissioned_session_ids, &entry.route)
                 || route_was_decommissioned(&file_decommissioned, &entry.route)

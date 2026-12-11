@@ -8319,9 +8319,8 @@ where
     // tombstone before hydration, or discovery would hide the new session.
     refresh_decommission_tombstones_dropping(store, env.home_override, &dropped_ids);
     // A route left by another vendor would take the hydration prompt.
-    if !scoped_transfer {
-        purge_cross_vendor_routes(store, env.home_override, &v.persona, &v.vendor);
-    }
+    let can_deliver_hydration = scoped_transfer
+        || purge_cross_vendor_routes(store, env.home_override, &v.persona, &v.vendor);
 
     let resume_launch_started_ms = now_ms();
     let mut raw_spawned = has_runtime
@@ -8588,8 +8587,10 @@ where
                 status: previous.hydration_status,
             }
         }
-    } else {
+    } else if can_deliver_hydration {
         deliver_prompt(env, &v.persona, &session_id, by, &prompt)
+    } else {
+        HydrationOutcome::from_delivery(None)
     };
     record.runtime_spawned = (record.runtime_spawned || spawned) && survived;
     record.hydration_dispatched = hydration.dispatched;
@@ -8995,6 +8996,15 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
         &project,
         &reforge_role_label(&agent_role_from_label(&role)),
     );
+    // Save the binding before ordinary prepare invalidates its generation. A failed
+    // history write must also leave the handoff prompt undispatched for a retry.
+    if let Some(record) = target
+        .hosted
+        .as_ref()
+        .filter(|r| !r.supervisor_transfer && r.hydration_generation.is_some())
+    {
+        session_history::preserve_outgoing(store, record, env.home_override)?;
+    }
     let handshake_dispatched =
         if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
             supervisor_transfer::prepare_handshake(store, env, record, by, &prompt)?
@@ -9206,15 +9216,23 @@ fn runtime_sharers<S: StateStore>(
 /// and that vendor has no other Running hosted record of the persona.
 /// A webhook route stays. A route of `vendor` stays. A decommissioned or
 /// decommissioning sibling does not protect the route.
+/// On a history failure, keep the route and refuse fallback hydration through it.
 fn purge_cross_vendor_routes<S: StateStore>(
     store: &S,
     home_override: Option<&Path>,
     persona: &str,
     vendor: &str,
-) {
-    let records = list_hosted_sessions(store).unwrap_or_default();
+) -> bool {
+    let records = match list_hosted_sessions(store) {
+        Ok(records) => records,
+        Err(error) => {
+            eprintln!("hub: cannot prune old hosted routes: {error}");
+            return false;
+        }
+    };
     crate::discovery::with_route_file_lock(|| {
-        let mut dropped_personas = BTreeSet::new();
+        let mut dropped = false;
+        let mut capture_failed = false;
         for path in route_table_paths(home_override) {
             if !path.is_file() {
                 continue;
@@ -9229,29 +9247,40 @@ fn purge_cross_vendor_routes<S: StateStore>(
                     continue;
                 }
             };
-            let Some(key) = table
+            let Some((key, entry)) = table
                 .entries
-                .keys()
-                .find(|key| key.eq_ignore_ascii_case(persona))
-                .cloned()
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(persona))
             else {
                 continue;
             };
-            let keep = table.entries.get(&key).is_some_and(|entry| {
-                matches!(entry.route, VendorRoute::Webhook { .. })
-                    || entry.route.matches_hosted_vendor(vendor)
-                    || running_vendor_owns_route(&records, persona, &entry.route)
-            });
+            let keep = matches!(entry.route, VendorRoute::Webhook { .. })
+                || entry.route.matches_hosted_vendor(vendor)
+                || running_vendor_owns_route(&records, persona, &entry.route);
             if keep {
                 continue;
             }
-            if table.entries.remove(&key).is_some() {
-                dropped_personas.insert(key.to_ascii_lowercase());
+            let capture = records
+                .iter()
+                .filter(|record| record.persona.eq_ignore_ascii_case(persona))
+                .try_for_each(|record| session_history::preserve_registered(store, record, entry));
+            if let Err(error) = capture {
+                eprintln!("hub: cannot preserve old hosted route for `{persona}`: {error}");
+                capture_failed = true;
+                continue;
             }
-            let _ = table.save(Some(&path));
+            let key = key.clone();
+            table.entries.remove(&key);
+            match table.save(Some(&path)) {
+                Ok(()) => dropped = true,
+                Err(error) => eprintln!("hub: cannot prune old hosted routes: {error}"),
+            }
         }
-        unregister_routes_in_daemon(home_override, dropped_personas.iter().map(String::as_str));
-    });
+        if dropped && !capture_failed {
+            unregister_routes_in_daemon(home_override, [persona]);
+        }
+        !capture_failed
+    })
 }
 
 /// `true` when a Running hosted record of `persona` uses the vendor `route` names.
@@ -24565,6 +24594,268 @@ mod tests {
         }
     }
 
+    fn register_codex_usage_route(
+        table: &mut RouteTable,
+        cwd: &Path,
+        persona: &str,
+        generation: &str,
+        native_id: &str,
+    ) {
+        table
+            .register_route_checked(fl_wire::identity::RegisterRouteCheckArgs {
+                persona: persona.into(),
+                route: VendorRoute::Codex {
+                    thread_id: native_id.into(),
+                    cwd: Some(cwd.into()),
+                },
+                at: stamp::now(),
+                explicit: true,
+                replace: true,
+                hosted_id: Some(format!("codex:{persona}")),
+                hydration_generation: Some(generation.into()),
+                hosted_session_verified: true,
+                unverified_process: false,
+                allow_host_probes: false,
+                incumbent_dead_override: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn hosted_native_usage_survives_prepare_teardown_and_respin_after_route_repair() {
+        use crate::usage::collector::{CollectionScheduler, collect_hub, read_identities};
+        use fl_watch::usage::{UsageGroupBy, UsageReportQuery, aggregate_usage};
+
+        let home = TempDir::new().unwrap();
+        let state = crate::HubState::new(crate::HubServerConfig {
+            store_path: home.path().join("store.fls"),
+            home_override: Some(home.path().into()),
+            ..Default::default()
+        });
+        let fake = FakeRuntime::default();
+        let env = LifecycleEnv {
+            spawn_runtime: false,
+            ..fake.env(home.path())
+        };
+        let mut record = hosted_record("codex", "ada", STATUS_RUNNING, false);
+        record.project = "original-project".into();
+        let generation = next_hydration_generation();
+        record.hydration_generation = Some(generation.clone());
+        assert!(record.vendor_session_id.is_none());
+        persist_hosted_session(&*state.open_store().unwrap(), &record, "owner").unwrap();
+
+        let native_id = "11111111-1111-4111-8111-111111111111";
+        let routes_path = route_table_paths(env.home_override).remove(0);
+        let mut routes = RouteTable::default();
+        register_codex_usage_route(&mut routes, home.path(), "ada", &generation, native_id);
+        routes.save(Some(&routes_path)).unwrap();
+        std::fs::write(&routes_path, "{malformed").unwrap();
+
+        let prepare = || {
+            with_lifecycle_fence(&env, "ada", "prepare", |env| {
+                let store = state.open_store()?;
+                let target = SessionTarget::resolve(&*store, &record.session_id, None)?;
+                prepare_decommission(&*store, env, &target, "owner", Caller::Owner)
+            })
+        };
+        let error = prepare().unwrap_err();
+        assert!(
+            matches!(error, LifecycleError::Store(ref msg) if msg.contains("invalid route snapshot"))
+        );
+        let current = get_hosted_session_by_id(&*state.open_store().unwrap(), &record.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.status, STATUS_RUNNING);
+        assert_eq!(current.hydration_generation.as_ref(), Some(&generation));
+        assert!(current.decommission_prepared_at_ms.is_none());
+        assert_eq!(std::fs::read_to_string(&routes_path).unwrap(), "{malformed");
+
+        routes.save(Some(&routes_path)).unwrap();
+        let prepared = prepare().unwrap();
+        assert_eq!(prepared.status, STATUS_DECOMMISSIONING);
+        assert!(!prepared.runtime_stopped && !prepared.unregistered);
+        let saved = RouteTable::load_for_write(Some(&routes_path)).unwrap();
+        assert_eq!(saved.get("ada"), routes.get("ada"));
+        with_lifecycle_fence(&env, "ada", "teardown", |env| {
+            let store = state.open_store()?;
+            let target = SessionTarget::resolve(&*store, &record.session_id, None)?;
+            let current = target.hosted.as_ref().unwrap();
+            assert!(current.hydration_generation.is_none());
+            assert!(current.vendor_session_id.is_none());
+            teardown_session(&*store, env, &target, "owner", Caller::Owner, |_| {})
+        })
+        .unwrap();
+        assert!(
+            RouteTable::load_for_write(Some(&routes_path))
+                .unwrap()
+                .get("ada")
+                .is_none()
+        );
+        spin_up_with_store(
+            state.open_store().unwrap(),
+            || state.open_store().map_err(LifecycleError::from),
+            &env,
+            &req("ada", "assistant", "codex"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+
+        let transcript_root = home.path().join(".codex/sessions");
+        std::fs::create_dir_all(&transcript_root).unwrap();
+        std::fs::write(
+            transcript_root.join(format!("rollout-{native_id}.jsonl")),
+            concat!(
+                r#"{"type":"event_msg","timestamp":"2026-11-10T12:31:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10}}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        collect_hub(&state, &mut CollectionScheduler::default()).unwrap();
+        let store = state.open_store().unwrap();
+        assert!(read_identities(&store).unwrap().iter().any(|mapping| {
+            mapping.session_id == native_id
+                && mapping.persona.as_deref() == Some("ada")
+                && mapping.provenance == "hosted-native:codex:ada:original-project"
+        }));
+        let report = aggregate_usage(
+            &store,
+            &UsageReportQuery {
+                since_ms: 1_794_312_000_000,
+                by: UsageGroupBy::Persona,
+            },
+            1_794_315_600_000,
+        )
+        .unwrap();
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].key, "ada");
+        assert_eq!(report.rows[0].input, Some(10));
+    }
+
+    #[test]
+    fn hosted_native_usage_survives_cross_vendor_route_purge() {
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        let store = MemStore::default();
+        let mut record = hosted_record("codex", "ada", STATUS_STOPPED, false);
+        let generation = next_hydration_generation();
+        record.hydration_generation = Some(generation.clone());
+        persist_hosted_session(&store, &record, "owner").unwrap();
+
+        let native_id = "11111111-1111-4111-8111-111111111111";
+        let path = route_table_paths(env.home_override).remove(0);
+        let mut routes = RouteTable::default();
+        register_codex_usage_route(&mut routes, home.path(), "ada", &generation, native_id);
+        routes.save(Some(&path)).unwrap();
+        session_history::TEST_FAIL_OWNER_PRESERVATION.set(true);
+        let response = spin_up(
+            &store,
+            &env,
+            &req("ada", "assistant", "grok"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        assert!(!response.hydration_dispatched);
+        assert_eq!(
+            RouteTable::load_for_write(Some(&path)).unwrap().get("ada"),
+            routes.get("ada")
+        );
+        assert!(
+            session_history::refresh(&store, &[], env.home_override)
+                .unwrap()
+                .is_empty()
+        );
+
+        spin_up(
+            &store,
+            &env,
+            &req("ada", "assistant", "grok"),
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        assert!(
+            RouteTable::load_for_write(Some(&path))
+                .unwrap()
+                .get("ada")
+                .is_none()
+        );
+        let owners = session_history::refresh(&store, &[], env.home_override).unwrap();
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].native_id, native_id);
+        assert_eq!(owners[0].persona, "ada");
+        assert_eq!(owners[0].vendor, "codex");
+        assert_eq!(owners[0].project, record.project);
+    }
+
+    #[test]
+    fn hosted_native_usage_keeps_legacy_current_claims_without_backfilling_aliases() {
+        use crate::usage::collector::{CollectionScheduler, collect_hub, read_identities};
+        use fl_watch::usage::{Attribution, resolve_persona};
+
+        let home = TempDir::new().unwrap();
+        let state = crate::HubState::new(crate::HubServerConfig {
+            store_path: home.path().join("store.fls"),
+            home_override: Some(home.path().into()),
+            ..Default::default()
+        });
+        let tombstone = "11111111-1111-4111-8111-111111111111";
+        let legacy_route = "22222222-2222-4222-8222-222222222222";
+        let stale_exact_route = "33333333-3333-4333-8333-333333333333";
+        let mut record = hosted_record("codex", "ada", STATUS_DECOMMISSIONED, false);
+        record.persona = "Ada".into();
+        record.tombstone_ids.push(tombstone.into());
+        persist_hosted_session(&*state.open_store().unwrap(), &record, "legacy").unwrap();
+        let mut routes = RouteTable::default();
+        let generation = next_hydration_generation();
+        register_codex_usage_route(&mut routes, home.path(), "bea", &generation, legacy_route);
+        routes
+            .entries
+            .get_mut("bea")
+            .unwrap()
+            .registered_hosted_native_id = None;
+        register_codex_usage_route(
+            &mut routes,
+            home.path(),
+            "cy",
+            &generation,
+            stale_exact_route,
+        );
+        let path = route_table_paths(Some(home.path())).remove(0);
+        routes.save(Some(&path)).unwrap();
+
+        collect_hub(&state, &mut CollectionScheduler::default()).unwrap();
+        {
+            let store = state.open_store().unwrap();
+            let mappings = read_identities(&store).unwrap();
+            assert_eq!(
+                resolve_persona(tombstone, &mappings),
+                Attribution::Persona("Ada".into())
+            );
+            assert_eq!(
+                resolve_persona(legacy_route, &mappings),
+                Attribution::Persona("bea".into())
+            );
+            assert_eq!(
+                resolve_persona(stale_exact_route, &mappings),
+                Attribution::Unattributed
+            );
+            record.status = STATUS_RUNNING.into();
+            record.tombstone_ids.clear();
+            persist_hosted_session(&*store, &record, "owner").unwrap();
+        }
+        collect_hub(&state, &mut CollectionScheduler::default()).unwrap();
+        let store = state.open_store().unwrap();
+        let mappings = read_identities(&store).unwrap();
+        assert_eq!(
+            resolve_persona(tombstone, &mappings),
+            Attribution::Persona("Ada".into())
+        );
+        let owners = session_history::refresh(&*store, &[], Some(home.path())).unwrap();
+        assert!(owners.is_empty(), "{owners:?}");
+    }
+
     #[test]
     fn hosted_native_usage_survives_two_ordinary_codex_replacements() {
         use crate::usage::collector::{CollectionScheduler, collect_hub, read_identities};
@@ -24598,35 +24889,20 @@ mod tests {
         ];
         let transcript_root = home.path().join(".codex/sessions");
         std::fs::create_dir_all(&transcript_root).unwrap();
-        let register =
-            |table: &mut RouteTable, persona: &str, generation: &str, native_id: &str| {
-                table
-                    .register_route_checked(fl_wire::identity::RegisterRouteCheckArgs {
-                        persona: persona.into(),
-                        route: VendorRoute::Codex {
-                            thread_id: native_id.into(),
-                            cwd: Some(cwd.clone()),
-                        },
-                        at: stamp::now(),
-                        explicit: true,
-                        replace: true,
-                        hosted_id: Some(format!("codex:{persona}")),
-                        hydration_generation: Some(generation.into()),
-                        hosted_session_verified: true,
-                        unverified_process: false,
-                        allow_host_probes: false,
-                        incumbent_dead_override: None,
-                    })
-                    .unwrap();
-            };
         for (index, native_id) in ids.iter().enumerate() {
             let generation = record.hydration_generation.as_ref().unwrap();
             assert!(record.vendor_session_id.is_none());
             let mut table = RouteTable::default();
-            register(&mut table, "ada", generation, native_id);
+            register_codex_usage_route(&mut table, &cwd, "ada", generation, native_id);
             if index == ids.len() - 1 {
                 // An old registration for a slot that is no longer present is not a new claim.
-                register(&mut table, "bob", &next_hydration_generation(), ids[0]);
+                register_codex_usage_route(
+                    &mut table,
+                    &cwd,
+                    "bob",
+                    &next_hydration_generation(),
+                    ids[0],
+                );
             }
             table.save(Some(&routes_path)).unwrap();
             std::fs::write(transcript_root.join(format!("rollout-{native_id}.jsonl")),

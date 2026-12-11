@@ -3983,16 +3983,21 @@ mod tests {
     }
 
     #[test]
-    fn hosted_version_state_is_private_to_the_hub() {
+    fn hosted_internal_state_is_private_to_the_hub() {
         use fl_core::state::{
-            HOSTED_VERSION_STATE_SLUG_PREFIXES, MergeMode, RuntimeEntry, SensitivityPatch,
-            StateConcern, StatePayload, StateScope, UpsertStateArgs,
+            HOSTED_NATIVE_STATE_SLUG_PREFIX, HOSTED_VERSION_STATE_SLUG_PREFIXES, MergeMode,
+            RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
+            UpsertStateArgs,
         };
         use fl_core::store::StateStore;
 
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
-        let keys = HOSTED_VERSION_STATE_SLUG_PREFIXES.map(|prefix| format!("{prefix}fixture"));
+        let keys: Vec<_> = HOSTED_VERSION_STATE_SLUG_PREFIXES
+            .into_iter()
+            .chain([HOSTED_NATIVE_STATE_SLUG_PREFIX])
+            .map(|prefix| format!("{prefix}fixture"))
+            .collect();
         let request = |method: &str, path: &str, token: &str| {
             HttpRequest::new(method, path).with_header("Authorization", format!("Bearer {token}"))
         };
@@ -4287,6 +4292,7 @@ mod tests {
             (json!({ "slug": "hub-pairing-forged" }), 403),
             (json!({ "slug": "hub-session-forged" }), 403),
             (json!({ "slug": "hub-node-forged" }), 403),
+            (json!({ "slug": " HOSTED-NATIVE-forged " }), 403),
         ] {
             let resp = handle_http_request(
                 &state,

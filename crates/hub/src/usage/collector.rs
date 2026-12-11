@@ -388,16 +388,15 @@ fn unchanged_source(progress: &SourceProgress, metadata: &std::fs::Metadata) -> 
 }
 fn refresh_identities(state: &crate::HubState) -> anyhow::Result<()> {
     let home = state.config.home_override.as_deref();
-    let (snap, owners) = {
+    let (snap, hosted, owners) = {
         let store = state.open_store()?;
         store
             .as_ferro()
             .ok_or_else(|| anyhow::anyhow!("usage unsupported on redb backend"))?;
         let hosted = crate::lifecycle::list_hosted_sessions(&*store)?;
-        (
-            crate::discovery::snapshot_discovery_names_with_records(&store, &hosted),
-            crate::lifecycle::session_history::refresh(&*store, &hosted, home)?,
-        )
+        let snap = crate::discovery::snapshot_discovery_names_with_records(&store, &hosted);
+        let owners = crate::lifecycle::session_history::refresh(&*store, &hosted, home)?;
+        (snap, hosted, owners)
     };
     let mut identities: Vec<_> = crate::discovery::usage_route_claims(&snap, home)
         .into_iter()
@@ -409,6 +408,28 @@ fn refresh_identities(state: &crate::HubState) -> anyhow::Result<()> {
             provenance: format!("route:{vendor}:{persona}"),
         })
         .collect();
+    // Keep the legacy usage fallback for current records. Tombstones are discovery aliases,
+    // so only independently proven ownership belongs in session history.
+    for record in hosted {
+        let mut native_ids = crate::lifecycle::record_native_ids(&record);
+        if let Some(id) = record.vendor_session_id.as_deref()
+            && uuid::Uuid::parse_str(id).is_ok()
+            && !native_ids.iter().any(|old| old == id)
+        {
+            native_ids.push(id.to_owned());
+        }
+        identities.extend(
+            native_ids
+                .into_iter()
+                .map(|session_id| IdentityMappingDocument {
+                    session_id,
+                    persona: Some(record.persona.clone()),
+                    parent_id: None,
+                    launch_time_ms: None,
+                    provenance: format!("hosted:{}:{}", record.vendor, record.persona),
+                }),
+        );
+    }
     identities.extend(owners.into_iter().map(|owner| IdentityMappingDocument {
         session_id: owner.native_id,
         persona: Some(owner.persona.clone()),

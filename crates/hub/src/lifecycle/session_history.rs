@@ -3,14 +3,20 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use ferrohost_codex_route_evidence::VENDOR_ID as CODEX_VENDOR_ID;
 use fl_core::state::HOSTED_NATIVE_STATE_SLUG_PREFIX;
-use fl_wire::identity::{canonical_vendor_id, parse_hosted_identity};
+use fl_wire::identity::{RouteEntry, canonical_vendor_id, parse_hosted_identity};
 use sha2::{Digest, Sha256};
 
 use super::*;
 
 const BACKFILL_SLUG: &str = "hosted-native-backfill-v1";
 const ACTOR: &str = "hosted-session-history";
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_FAIL_OWNER_PRESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NativeSessionOwner {
@@ -36,7 +42,7 @@ impl NativeSessionOwner {
             && !matches!(native_id, "." | "..")
             && !native_id.contains(['/', '\\'])
             && !native_id.chars().any(char::is_control)
-            && (vendor != "codex" || native_uuid(native_id));
+            && (vendor != CODEX_VENDOR_ID || native_uuid(native_id));
         valid.then(|| Self {
             native_id: native_id.into(),
             persona,
@@ -61,13 +67,9 @@ impl NativeSessionOwner {
             })
     }
 
-    fn registered(record: &HostedSessionRecord, routes: &RouteTable) -> Option<Self> {
-        let generation = record.hydration_generation.as_deref()?;
-        if !record.hosted || !is_valid_hydration_generation(generation) {
-            return None;
-        }
+    fn registered(record: &HostedSessionRecord, entry: &RouteEntry) -> Option<Self> {
+        let generation = registration_generation(record)?;
         let persona = record.persona.to_ascii_lowercase();
-        let entry = routes.get(&persona)?;
         let (registered_id, registered_generation) = entry.registered_hosted_launch(&persona)?;
         if registered_generation != generation
             || parse_hosted_identity(registered_id).ok()?
@@ -79,6 +81,14 @@ impl NativeSessionOwner {
         let (_, id) = entry.route.session_identity()?;
         Self::from_record(record, id)
     }
+}
+
+fn registration_generation(record: &HostedSessionRecord) -> Option<&str> {
+    record.hydration_generation.as_deref().filter(|generation| {
+        record.hosted
+            && SUBSCRIPTION_CLI_VENDORS.contains(&canonical_vendor_id(&record.vendor))
+            && is_valid_hydration_generation(generation)
+    })
 }
 
 fn native_uuid(id: &str) -> bool {
@@ -165,7 +175,20 @@ pub(super) fn preserve_recorded<S: StateStore>(
     store: &S,
     record: &HostedSessionRecord,
 ) -> Result<(), LifecycleError> {
-    if let Some(owner) = NativeSessionOwner::recorded(record) {
+    preserve_owner(store, NativeSessionOwner::recorded(record))
+}
+
+fn preserve_owner<S: StateStore>(
+    store: &S,
+    owner: Option<NativeSessionOwner>,
+) -> Result<(), LifecycleError> {
+    if let Some(owner) = owner {
+        #[cfg(test)]
+        if TEST_FAIL_OWNER_PRESERVATION.take() {
+            return Err(LifecycleError::Store(
+                "injected session history write failure".into(),
+            ));
+        }
         backfill(store)?;
         insert_owner(store, &owner)?;
     }
@@ -185,16 +208,28 @@ pub(super) fn preserve_outgoing<S: StateStore>(
     record: &HostedSessionRecord,
     home_override: Option<&Path>,
 ) -> Result<(), LifecycleError> {
-    let owner = NativeSessionOwner::recorded(record).or_else(|| {
-        (record.hosted && record.hydration_generation.is_some())
-            .then(|| NativeSessionOwner::registered(record, &saved_routes(home_override)))
-            .flatten()
-    });
-    if let Some(owner) = owner {
-        backfill(store)?;
-        insert_owner(store, &owner)?;
+    if let Some(owner) = NativeSessionOwner::recorded(record) {
+        return preserve_owner(store, Some(owner));
+    }
+    if registration_generation(record).is_some()
+        && let Some(path) = route_table_paths(home_override).into_iter().next()
+    {
+        let routes = RouteTable::load_for_write(Some(&path))
+            .map_err(|error| LifecycleError::Store(error.to_string()))?;
+        if let Some(entry) = routes.get(&record.persona) {
+            preserve_registered(store, record, entry)?;
+        }
     }
     Ok(())
+}
+
+/// Preserve the exact registration from the caller's locked route snapshot.
+pub(super) fn preserve_registered<S: StateStore>(
+    store: &S,
+    record: &HostedSessionRecord,
+    entry: &RouteEntry,
+) -> Result<(), LifecycleError> {
+    preserve_owner(store, NativeSessionOwner::registered(record, entry))
 }
 
 /// Materialize current exact bindings alongside the compact ownership index. Usage refreshes
@@ -207,9 +242,11 @@ pub(crate) fn refresh<S: StateStore>(
     backfill(store)?;
     let routes = saved_routes(home_override);
     for record in hosted {
-        if let Some(owner) = NativeSessionOwner::recorded(record)
-            .or_else(|| NativeSessionOwner::registered(record, &routes))
-        {
+        if let Some(owner) = NativeSessionOwner::recorded(record).or_else(|| {
+            routes
+                .get(&record.persona)
+                .and_then(|entry| NativeSessionOwner::registered(record, entry))
+        }) {
             insert_owner(store, &owner)?;
         }
     }
