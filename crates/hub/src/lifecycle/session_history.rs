@@ -195,25 +195,24 @@ fn preserve_owner<S: StateStore>(
     Ok(())
 }
 
-fn saved_routes(home_override: Option<&Path>) -> RouteTable {
-    route_table_paths(home_override)
-        .into_iter()
-        .next()
-        .map_or_else(RouteTable::default, |path| RouteTable::load(Some(&path)))
-}
-
 /// Call with the outgoing record while its saved Wire generation is still available.
 pub(super) fn preserve_outgoing<S: StateStore>(
     store: &S,
     record: &HostedSessionRecord,
     home_override: Option<&Path>,
 ) -> Result<(), LifecycleError> {
-    if let Some(owner) = NativeSessionOwner::recorded(record) {
-        return preserve_owner(store, Some(owner));
+    preserve_recorded(store, record)?;
+    if registration_generation(record).is_none() {
+        return Ok(());
     }
-    if registration_generation(record).is_some()
-        && let Some(path) = route_table_paths(home_override).into_iter().next()
-    {
+    for path in route_table_paths(home_override) {
+        // Read each snapshot where it was actually saved, including legacy
+        // registrations that never made it into the primary.
+        match path.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(route_file_error("read", &path, error)),
+        }
         let routes = RouteTable::load_for_write(Some(&path))
             .map_err(|error| LifecycleError::Store(error.to_string()))?;
         if let Some(entry) = routes.get(&record.persona) {
@@ -242,13 +241,20 @@ pub(crate) fn refresh<S: StateStore>(
     home_override: Option<&Path>,
 ) -> Result<Vec<NativeSessionOwner>, LifecycleError> {
     backfill(store)?;
-    let routes = saved_routes(home_override);
+    let routes: Vec<_> = route_table_paths(home_override)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .map(|path| RouteTable::load(Some(&path)))
+        .collect();
     for record in hosted {
-        if let Some(owner) = NativeSessionOwner::recorded(record).or_else(|| {
-            routes
-                .get(&record.persona)
-                .and_then(|entry| NativeSessionOwner::registered(record, entry))
-        }) {
+        for owner in
+            NativeSessionOwner::recorded(record)
+                .into_iter()
+                .chain(routes.iter().filter_map(|table| {
+                    let entry = table.get(&record.persona)?;
+                    NativeSessionOwner::registered(record, entry)
+                }))
+        {
             insert_owner(store, &owner)?;
         }
     }
