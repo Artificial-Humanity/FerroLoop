@@ -748,11 +748,10 @@ fn decommissioned_session_ids(store: &AnyStore) -> BTreeSet<String> {
     let Ok(records) = crate::lifecycle::list_hosted_sessions(store) else {
         return BTreeSet::new();
     };
-    let mut ids = BTreeSet::new();
-    for record in records {
-        ids.extend(crate::lifecycle::record_native_ids(&record));
-    }
-    ids
+    records
+        .iter()
+        .flat_map(crate::lifecycle::record_native_ids)
+        .collect()
 }
 
 /// The route ordering needs agent names, but not attempt history.
@@ -763,6 +762,22 @@ pub(crate) fn snapshot_discovery_names(store: &AnyStore) -> DiscoveryStoreSnapsh
         retired_names,
         attempts: Vec::new(),
         decommissioned_session_ids: decommissioned_session_ids(store),
+    }
+}
+
+pub(crate) fn snapshot_discovery_names_with_records(
+    store: &AnyStore,
+    hosted: &[crate::lifecycle::HostedSessionRecord],
+) -> DiscoveryStoreSnapshot {
+    let (registered_names, retired_names) = snapshot_agent_name_sets(store);
+    DiscoveryStoreSnapshot {
+        registered_names,
+        retired_names,
+        attempts: Vec::new(),
+        decommissioned_session_ids: hosted
+            .iter()
+            .flat_map(crate::lifecycle::record_native_ids)
+            .collect(),
     }
 }
 
@@ -884,6 +899,8 @@ pub(crate) fn saved_reset_targets(
 
 /// Retain all route claims for usage attribution, including conflicting personas.
 /// Unlike session discovery, this deliberately does not deduplicate native IDs.
+/// Entries with a native launch stamp are joined against their exact slot and generation
+/// by the collector. Older route entries can have hosted metadata without that stamp.
 pub(crate) fn usage_route_claims(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
@@ -894,7 +911,8 @@ pub(crate) fn usage_route_claims(
         .entries
         .into_iter()
         .filter_map(|(persona, entry)| {
-            if (!entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()))
+            if entry.registered_hosted_native_id.is_some()
+                || (!entry.explicit && snap.retired_names.contains(&persona.to_ascii_lowercase()))
                 || route_was_decommissioned(&snap.decommissioned_session_ids, &entry.route)
                 || route_was_decommissioned(&file_decommissioned, &entry.route)
             {

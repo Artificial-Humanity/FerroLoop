@@ -6,6 +6,9 @@ pub use report::*;
 
 pub const USAGE_PARSER_REVISION: u32 = 2;
 
+/// Provenance namespace for exact ownership projected from hosted session history.
+pub const HOSTED_NATIVE_PROVENANCE_PREFIX: &str = "hosted-native:";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageVendor {
@@ -295,6 +298,50 @@ pub enum Attribution {
     Ambiguous,
 }
 
+struct SessionIdentity<'a> {
+    persona: Option<&'a str>,
+    parent: Option<&'a str>,
+}
+
+fn session_identity<'a>(
+    mappings: impl IntoIterator<Item = &'a IdentityMappingDocument>,
+) -> Option<SessionIdentity<'a>> {
+    let mut legacy = None;
+    let mut history = None;
+    let mut parent = None;
+    for mapping in mappings {
+        if let Some(persona) = mapping.persona.as_deref() {
+            let label = if mapping
+                .provenance
+                .starts_with(HOSTED_NATIVE_PROVENANCE_PREFIX)
+            {
+                &mut history
+            } else {
+                &mut legacy
+            };
+            if *label.get_or_insert(persona) != persona {
+                return None;
+            }
+        }
+        if let Some(id) = mapping.parent_id.as_deref()
+            && *parent.get_or_insert(id) != id
+        {
+            return None;
+        }
+    }
+    // Exact hosted history stores the canonical spelling. Existing mappings can retain the
+    // display spelling for this native ID as long as the claims name the same persona.
+    if let (Some(legacy), Some(history)) = (legacy, history)
+        && !legacy.eq_ignore_ascii_case(history)
+    {
+        return None;
+    }
+    Some(SessionIdentity {
+        persona: legacy.or(history),
+        parent,
+    })
+}
+
 pub fn resolve_persona(session: &str, mappings: &[IdentityMappingDocument]) -> Attribution {
     use std::collections::HashSet;
     let mut current = session;
@@ -304,34 +351,20 @@ pub fn resolve_persona(session: &str, mappings: &[IdentityMappingDocument]) -> A
         if !seen.insert(current.to_owned()) {
             return Attribution::Ambiguous;
         }
-        let mut persona = None;
-        let mut parent = None;
-        let mut found = false;
-        for entry in mappings.iter().filter(|m| m.session_id == current) {
-            found = true;
-            if let Some(p) = entry.persona.as_deref() {
-                if persona.is_some_and(|old| old != p) {
-                    return Attribution::Ambiguous;
-                }
-                persona = Some(p);
-            }
-            if let Some(p) = entry.parent_id.as_deref() {
-                if parent.is_some_and(|old| old != p) {
-                    return Attribution::Ambiguous;
-                }
-                parent = Some(p);
-            }
-        }
-        if let Some(p) = persona {
+        let Some(identity) = session_identity(mappings.iter().filter(|m| m.session_id == current))
+        else {
+            return Attribution::Ambiguous;
+        };
+        if let Some(p) = identity.persona {
             if resolved.as_deref().is_some_and(|old| old != p) {
                 return Attribution::Ambiguous;
             }
             resolved = Some(p.to_owned());
         }
-        if !found || parent.is_none() {
+        let Some(parent) = identity.parent else {
             return resolved.map_or(Attribution::Unattributed, Attribution::Persona);
-        }
-        current = parent.unwrap();
+        };
+        current = parent;
     }
 }
 

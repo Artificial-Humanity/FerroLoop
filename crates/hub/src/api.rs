@@ -36,7 +36,7 @@ use fl_core::log::{AttemptStatus, GateRun};
 use fl_core::state::{
     HandoffEntry, MemoryBasis, MemoryCategory, MemoryEntry, MemoryLifecycle, MergeMode,
     RuntimeEntry, SensitivityPatch, StateConcern, StateEntry, StatePayload, StateScope,
-    StateSearchHit, UpsertStateArgs, is_hosted_version_state_slug,
+    StateSearchHit, UpsertStateArgs, is_internal_hosted_runtime_key,
 };
 use fl_core::store::{
     AgentRegistry, Catalog, Handles, Ledger, MessageStore, StateStore, StoreError, WorkflowStore,
@@ -70,7 +70,6 @@ use fl_wire::dispatcher::{
     preflight_session_reset, push_operator_prompt_to_route, push_operator_prompt_with_receipt,
     push_to_route_for_receipt,
 };
-use fl_wire::hosted_recovery_notice::NOTICE_STATE_SLUG_PREFIX;
 use fl_wire::identity::{
     RouteTable, hosted_codex_assistant_binding, hosted_codex_delivery_binding, normalize_persona,
 };
@@ -3061,10 +3060,7 @@ fn is_reserved_hub_slug(slug: &str) -> bool {
     slug.starts_with("hub-pairing-")
         || slug.starts_with("hub-session-")
         || slug.starts_with("hub-node-")
-        || slug.starts_with(crate::lifecycle::HOSTED_RESPAWN_STATE_SLUG_PREFIX)
-        || slug.starts_with(NOTICE_STATE_SLUG_PREFIX)
-        || is_hosted_version_state_slug(slug)
-        || fl_core::authority::is_reserved_authority_slug(slug)
+        || is_internal_hosted_runtime_key(&StateScope::Workspace, StateConcern::Runtime, slug)
 }
 
 fn is_internal_hub_entry(entry: &StateEntry) -> bool {
@@ -3429,6 +3425,15 @@ fn handle_post_state(
             }
         }
     };
+
+    // Hosted session records feed lifecycle and durable usage history. Reserve writes to their
+    // workspace runtime keys while keeping generic reads and other state concerns available.
+    if scope == StateScope::Workspace
+        && payload.concern() == StateConcern::Runtime
+        && normalized_slug.starts_with("hosted-session-")
+    {
+        return HttpResponse::json(403, json!({ "error": "reserved internal hub slug prefix" }));
+    }
 
     // Also block Peer from overwriting an already-sensitive entry.
     if !authority.is_owner()

@@ -386,6 +386,7 @@ pub(super) fn teardown<S: AgentRegistry + StateStore>(
         if let Some(active) = to_retire {
             policy.check_retirement(active)?;
         }
+        session_history::preserve_recorded(store, &record)?;
         if record.status != STATUS_DECOMMISSIONING {
             record.status = STATUS_DECOMMISSIONING.into();
             record.updated_at_ms = now_ms();

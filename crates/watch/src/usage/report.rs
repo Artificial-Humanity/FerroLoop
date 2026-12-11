@@ -246,24 +246,12 @@ impl<'a> IdentityIndex<'a> {
             let Some(entries) = self.by_session.get(current) else {
                 break Attribution::Unattributed;
             };
-            let mut persona = None;
-            let mut parent = None;
-            let mut conflict = false;
-            for entry in entries {
-                if let Some(p) = entry.persona.as_deref() {
-                    conflict |= persona.is_some_and(|old| old != p);
-                    persona = Some(p);
-                }
-                if let Some(p) = entry.parent_id.as_deref() {
-                    conflict |= parent.is_some_and(|old| old != p);
-                    parent = Some(p);
-                }
-            }
-            path.push((current, persona));
-            if conflict {
+            let Some(identity) = super::session_identity(entries.iter().copied()) else {
+                self.resolved.insert(current, Attribution::Ambiguous);
                 break Attribution::Ambiguous;
-            }
-            match parent {
+            };
+            path.push((current, identity.persona));
+            match identity.parent {
                 Some(p) => current = p,
                 None => break Attribution::Unattributed,
             }
@@ -666,6 +654,24 @@ mod indexed_attribution_tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn exact_hosted_history_keeps_conflicting_personas_ambiguous() {
+        let mut history = mapping("native", Some("bea"), None);
+        history.provenance = format!(
+            "{}claude:bea:project",
+            super::super::HOSTED_NATIVE_PROVENANCE_PREFIX
+        );
+        let mappings = [mapping("native", Some("Ada"), None), history];
+        assert_eq!(
+            super::super::resolve_persona("native", &mappings),
+            Attribution::Ambiguous
+        );
+        assert_eq!(
+            IdentityIndex::new(&mappings).resolve("native"),
+            Attribution::Ambiguous
+        );
     }
 }
 
