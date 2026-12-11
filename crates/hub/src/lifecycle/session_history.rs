@@ -217,19 +217,21 @@ pub(super) fn preserve_outgoing<S: StateStore>(
         let routes = RouteTable::load_for_write(Some(&path))
             .map_err(|error| LifecycleError::Store(error.to_string()))?;
         if let Some(entry) = routes.get(&record.persona) {
-            preserve_registered(store, record, entry)?;
+            preserve_route_owner(store, [record], entry)?;
         }
     }
     Ok(())
 }
 
-/// Preserve the exact registration from the caller's locked route snapshot.
-pub(super) fn preserve_registered<S: StateStore>(
+/// Preserve exact ownership of an entry before its snapshot or generation is replaced.
+pub(super) fn preserve_route_owner<'a, S: StateStore>(
     store: &S,
-    record: &HostedSessionRecord,
+    records: impl IntoIterator<Item = &'a HostedSessionRecord>,
     entry: &RouteEntry,
 ) -> Result<(), LifecycleError> {
-    preserve_owner(store, NativeSessionOwner::registered(record, entry))
+    records
+        .into_iter()
+        .try_for_each(|record| preserve_owner(store, NativeSessionOwner::registered(record, entry)))
 }
 
 /// Materialize current exact bindings alongside the compact ownership index. Usage refreshes

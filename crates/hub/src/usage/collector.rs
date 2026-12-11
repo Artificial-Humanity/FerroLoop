@@ -5,7 +5,9 @@ use ferrohost_codex_route_evidence as codex;
 use ferrohost_grok_route_evidence as grok;
 use ferrohost_muse_route_evidence as muse;
 use fl_store::AnyStore;
-use fl_watch::usage::{IdentityMappingDocument, SourceUsageDocument, UsageVendor};
+use fl_watch::usage::{
+    HOSTED_NATIVE_PROVENANCE_PREFIX, IdentityMappingDocument, SourceUsageDocument, UsageVendor,
+};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
@@ -436,7 +438,7 @@ fn refresh_identities(state: &crate::HubState) -> anyhow::Result<()> {
         parent_id: None,
         launch_time_ms: None,
         provenance: format!(
-            "hosted-native:{}:{}:{}",
+            "{HOSTED_NATIVE_PROVENANCE_PREFIX}{}:{}:{}",
             owner.vendor, owner.persona, owner.project
         ),
     }));
@@ -2236,6 +2238,88 @@ mod tests {
             fl_watch::usage::resolve_persona("shared-session", &mappings),
             fl_watch::usage::Attribution::Ambiguous
         );
+    }
+
+    #[test]
+    fn retained_legacy_spelling_agrees_with_exact_hosted_history() {
+        use crate::lifecycle::{HostedSessionRecord, persist_hosted_session};
+        use fl_watch::usage::{Attribution, UsageGroupBy, UsageReportQuery, aggregate_usage};
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let state = crate::HubState::new(crate::HubServerConfig {
+            store_path: home.path().join("store.fls"),
+            home_override: Some(home.path().into()),
+            ..Default::default()
+        });
+        let native_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let record: HostedSessionRecord = serde_json::from_value(json!({
+            "session_id": "claude:ada",
+            "persona": "Ada",
+            "vendor": "claude",
+            "project": "project",
+            "role": "assistant",
+            "node_id": "local",
+            "status": "running",
+            "hosted": true,
+            "restart_policy": "never",
+            "restart_count": 0,
+            "hydration_dispatched": false,
+            "vendor_session_id": native_id,
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+        }))
+        .unwrap();
+        let legacy = IdentityMappingDocument {
+            session_id: native_id.into(),
+            persona: Some("Ada".into()),
+            parent_id: None,
+            launch_time_ms: None,
+            provenance: "hosted:claude:Ada".into(),
+        };
+        {
+            let store = state.open_store().unwrap();
+            put_identity(&store, &legacy).unwrap();
+            persist_hosted_session(&*store, &record, "legacy").unwrap();
+        }
+        let logs = home.path().join(".claude/projects/p");
+        std::fs::create_dir_all(&logs).unwrap();
+        writeln!(
+            std::fs::File::create(logs.join(format!("{native_id}.jsonl"))).unwrap(),
+            "{}",
+            json!({
+                "type": "assistant", "timestamp": "2026-11-10T12:30:00Z",
+                "message": { "id": "msg1", "usage": { "input_tokens": 42 } }
+            }),
+        )
+        .unwrap();
+
+        collect_hub(&state, &mut CollectionScheduler::default()).unwrap();
+        let store = state.open_store().unwrap();
+        let mappings = read_identities(&store).unwrap();
+        assert!(mappings.contains(&legacy));
+        assert!(mappings.iter().any(|mapping| {
+            mapping.session_id == native_id
+                && mapping.persona.as_deref() == Some("ada")
+                && mapping.provenance == "hosted-native:claude:ada:project"
+        }));
+        assert_eq!(
+            fl_watch::usage::resolve_persona(native_id, &mappings),
+            Attribution::Persona("Ada".into())
+        );
+        let report = aggregate_usage(
+            &store,
+            &UsageReportQuery {
+                since_ms: 0,
+                by: UsageGroupBy::Persona,
+            },
+            1_800_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(report.coverage.ambiguous_sources, 0);
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].key, "Ada");
+        assert_eq!(report.rows[0].input, Some(42));
     }
 
     #[test]

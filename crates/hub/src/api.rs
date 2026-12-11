@@ -3426,6 +3426,15 @@ fn handle_post_state(
         }
     };
 
+    // Hosted session records feed lifecycle and durable usage history. Reserve writes to their
+    // workspace runtime keys while keeping generic reads and other state concerns available.
+    if scope == StateScope::Workspace
+        && payload.concern() == StateConcern::Runtime
+        && normalized_slug.starts_with("hosted-session-")
+    {
+        return HttpResponse::json(403, json!({ "error": "reserved internal hub slug prefix" }));
+    }
+
     // Also block Peer from overwriting an already-sensitive entry.
     if !authority.is_owner()
         && let Ok(Some(existing)) = store.get_state_by_key(&scope, payload.concern(), slug)

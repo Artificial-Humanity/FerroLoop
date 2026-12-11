@@ -4061,11 +4061,91 @@ mod tests {
     }
 
     #[test]
+    fn hosted_session_state_is_visible_but_generic_runtime_writes_are_refused() {
+        use fl_core::state::{
+            MergeMode, RuntimeEntry, SensitivityPatch, StateConcern, StatePayload, StateScope,
+            UpsertStateArgs,
+        };
+        use fl_core::store::StateStore;
+
+        let tmp = TempDir::new().unwrap();
+        let state = test_hub_state(&tmp);
+        let slug = crate::lifecycle::hosted_session_slug("claude:fixture");
+        let runtime = |value| {
+            StatePayload::Runtime(RuntimeEntry {
+                value,
+                merge_mode: MergeMode::LastWriter,
+            })
+        };
+        let original = state
+            .open_store()
+            .unwrap()
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: slug.clone(),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: runtime(json!("hosted fixture")),
+                at: stamp::now(),
+                by: "test".into(),
+            })
+            .unwrap();
+
+        for token in ["peer-tok-secret", "owner-tok-secret"] {
+            let request = |method, path| {
+                HttpRequest::new(method, path)
+                    .with_header("Authorization", format!("Bearer {token}"))
+            };
+            let response = handle_http_request(
+                &state,
+                &request("POST", "/api/v1/state").with_json_body(&json!({
+                    "key": slug.to_ascii_uppercase(),
+                    "value": "replacement",
+                })),
+            );
+            assert_eq!(response.status, 403, "{token}");
+            let new_slug = crate::lifecycle::hosted_session_slug("claude:new-fixture");
+            let response = handle_http_request(
+                &state,
+                &request("POST", "/api/v1/state").with_json_body(&json!({
+                    "scope": "workspace",
+                    "slug": new_slug,
+                    "payload": runtime(json!("new fixture")),
+                })),
+            );
+            assert_eq!(response.status, 403, "{token}");
+
+            let list = handle_http_request(
+                &state,
+                &request("GET", "/api/v1/state?scope=workspace&concern=runtime"),
+            );
+            assert_eq!(list.status, 200);
+            let entries = list.json_value().unwrap();
+            assert!(
+                entries["entries"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(original))
+            );
+            let store = state.open_store().unwrap();
+            assert!(
+                store
+                    .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &new_slug)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn state_import_workspace_is_owner_only_with_exact_three_field_shape() {
+        use fl_core::state::{StateConcern, StateScope};
+        use fl_core::store::StateStore;
+
         let tmp = TempDir::new().unwrap();
         let state = test_hub_state(&tmp);
         let root = tmp.path();
-        let mem = root.join(".agents/memory/keep-this.md");
+        let slug = crate::lifecycle::hosted_session_slug("claude:fixture");
+        let mem = root.join(".agents/memory").join(format!("{slug}.md"));
         fs::create_dir_all(mem.parent().unwrap()).unwrap();
         fs::write(
             &mem,
@@ -4114,6 +4194,21 @@ mod tests {
         assert_eq!(obj["imported_handoffs"], 1);
         assert_eq!(obj["scopes"], json!(["project:demo-io", "workspace"]));
         assert!(!obj.contains_key("skipped"));
+        {
+            let store = state.open_store().unwrap();
+            assert!(
+                store
+                    .get_state_by_key(&StateScope::Workspace, StateConcern::Memory, &slug)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                store
+                    .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, &slug)
+                    .unwrap()
+                    .is_none()
+            );
+        }
 
         // Wrong-typed fields and non-object bodies are 400s (owner).
         for bad in [
