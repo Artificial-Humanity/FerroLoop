@@ -8159,6 +8159,41 @@ fn operator_prompt_queued(
     HttpResponse::json(200, data)
 }
 
+fn legacy_codex_rebind_persona(
+    files: RouteFiles<'_>,
+    primary: &Path,
+    intent: &str,
+) -> Option<String> {
+    let intent = intent.trim();
+    let successor = uuid::Uuid::parse_str(intent).ok()?;
+    let legacy = files.durable_fallback(primary)?;
+    let primary_missing = || matches!(primary.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    if !primary_missing() || !legacy.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let table = RouteTable::read_writer_file(&legacy).ok()??;
+    let names_successor = |id: &str| uuid::Uuid::parse_str(id.trim()).ok() == Some(successor);
+    let mut matches = table.entries.iter().filter(|(persona, entry)| {
+        persona.eq_ignore_ascii_case(intent)
+            || entry
+                .route
+                .session_identity()
+                .is_some_and(|(_, id)| names_successor(id))
+            || entry
+                .registered_hosted_native_id
+                .as_deref()
+                .is_some_and(names_successor)
+    });
+    let (persona, entry) = matches.next()?;
+    (matches.next().is_none()
+        && entry.external_codex_thread_id() == Some(intent)
+        && entry
+            .external_rebind_from
+            .is_some_and(|old| old != successor)
+        && primary_missing())
+    .then(|| persona.clone())
+}
+
 fn handle_post_session_prompt(
     state: &HubState,
     authority: &HubAuthority,
@@ -8201,13 +8236,14 @@ fn handle_post_session_prompt(
         );
     }
 
-    // Classify from the selected primary before discovery, attachment writes, or any
-    // route scan. Bare/opaque intent is unclassified if that source cannot be read.
+    // Classify before discovery or attachment writes. Claude requires the primary;
+    // only an exact published Codex successor can be classified from the effective fallback.
     let home = state.config.home_override.as_deref();
     let intended_vendor = fl_wire::identity::parse_hosted_identity(session_id)
         .ok()
         .map(|(vendor, _)| vendor);
-    let source = state.route_files().primary();
+    let files = state.route_files();
+    let source = files.primary();
     use fl_wire::vendor_adapter::{ClaudeRegistrationBinding, ClaudeRegistrationError};
     let refuse = |error: &dyn std::fmt::Display| {
         operator_prompt_refusal(
@@ -8217,14 +8253,22 @@ fn handle_post_session_prompt(
             &error.to_string(),
         )
     };
+    let mut legacy_codex_persona = None;
     let claude_binding = if authority.is_owner() {
-        let binding = match ClaudeRegistrationBinding::from_intent(source, session_id) {
+        let binding = match ClaudeRegistrationBinding::from_intent(source.clone(), session_id) {
             Ok(binding) => binding,
             Err(ClaudeRegistrationError::Source(_))
                 if intended_vendor
                     .as_deref()
                     .is_some_and(|vendor| vendor != "claude") =>
             {
+                None
+            }
+            Err(error @ ClaudeRegistrationError::Source(_)) if intended_vendor.is_none() => {
+                legacy_codex_persona = legacy_codex_rebind_persona(files, &source, session_id);
+                if legacy_codex_persona.is_none() {
+                    return refuse(&error);
+                }
                 None
             }
             Err(error) => return refuse(&error),
@@ -8243,6 +8287,10 @@ fn handle_post_session_prompt(
         }
         None
     };
+    let intended_vendor = legacy_codex_persona
+        .as_ref()
+        .map(|_| codex_route::VENDOR_ID.to_owned())
+        .or(intended_vendor);
 
     let request_target = claude_binding
         .as_ref()
@@ -8392,6 +8440,16 @@ fn handle_post_session_prompt(
         (snap, sessions, false)
     };
     let observed_target = discovered_session_target(&sessions, lookup_target.trim());
+    if let Some(persona) = legacy_codex_persona.as_deref()
+        && !observed_target.is_some_and(|session| {
+            session.id == request_target
+                && session.adapter == codex_route::VENDOR_ID
+                && session.persona.as_deref() == Some(persona)
+        })
+    {
+        cleanup_undelivered_attachments();
+        return refuse(&"Codex registration changed; re-register and resubmit");
+    }
     if authority.is_owner()
         && claude_binding.is_none()
         && observed_target.is_some_and(|s| s.adapter == "claude")
@@ -11838,6 +11896,143 @@ mod tests {
     use super::*;
     use fl_core::at::At;
     use fl_core::ids::{RevisionId, StateId, seq_iri};
+
+    #[test]
+    fn deck_prompt_classifies_only_the_exact_effective_legacy_codex_rebind() {
+        const CHILD: &str = "FL_TEST_DECK_LEGACY_CODEX_REBIND";
+        const OLD: &str = "10000000-0000-4000-8000-000000000001";
+        const NEW: &str = "10000000-0000-4000-8000-00000000000a";
+        let tmp = tempfile::tempdir().unwrap();
+        if std::env::var_os(CHILD).is_none() {
+            let runtime = tmp.path().join("runtime");
+            fs::create_dir(&runtime).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(
+                &runtime,
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api::tests::deck_prompt_classifies_only_the_exact_effective_legacy_codex_rebind",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOME", tmp.path())
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let mut state = crate::tests::test_hub_state_at(&tmp, tmp.path(), &home);
+        state.config.home_override = None;
+        let primary = state.route_files().primary();
+        let legacy = state.route_files().durable_fallback(&primary).unwrap();
+        assert!(!primary.exists());
+        let mut table = RouteTable::default();
+        table.upsert_external_rebind(
+            "ada",
+            OLD.parse().unwrap(),
+            NEW.parse().unwrap(),
+            tmp.path().to_path_buf(),
+            stamp::now(),
+        );
+        table.publish_external_rebind_fallback(&legacy).unwrap();
+        let rebind_bytes = fs::read(&legacy).unwrap();
+
+        let post = |state: &HubState, target: &str, body: Value| {
+            handle_http_request(
+                state,
+                &HttpRequest::new("POST", &format!("/api/v1/sessions/{target}/prompt"))
+                    .with_header("authorization", "Bearer owner-tok-secret")
+                    .with_json_body(&body),
+            )
+        };
+        before_next_prompt_dispatch(|| panic!("classification test must not dispatch"));
+        let refused = |state: &HubState, target: &str| {
+            let response = post(
+                state,
+                target,
+                json!({"prompt": "hello", "attachments": [{"name": "note.txt", "data_base64": "YQ=="}]}),
+            );
+            assert_eq!(
+                response.status,
+                409,
+                "{target}: {:?}",
+                response.json_value()
+            );
+            assert_eq!(
+                response.json_value().unwrap()["refusal_reason"],
+                "registration_unverified"
+            );
+            assert!(!attachments_dir(state).exists());
+        };
+
+        for target in [OLD, "ada", "claude:ada", &NEW.to_uppercase()] {
+            refused(&state, target);
+        }
+        fs::write(&primary, b"malformed").unwrap();
+        refused(&state, NEW);
+        fs::remove_file(&primary).unwrap();
+        state.wire_routes_path = Some(tmp.path().join("custom-routes.json"));
+        refused(&state, NEW);
+        state.wire_routes_path = None;
+
+        let save = |table: &RouteTable| table.save(Some(&legacy)).unwrap();
+        let mut unproved = table.clone();
+        unproved
+            .entries
+            .get_mut("ada")
+            .unwrap()
+            .external_rebind_from = None;
+        save(&unproved);
+        refused(&state, NEW);
+        let mut hosted = table.clone();
+        hosted.entries.get_mut("ada").unwrap().hosted_id = Some("codex:ada".into());
+        save(&hosted);
+        refused(&state, NEW);
+        let mut ambiguous = table;
+        ambiguous.upsert_explicit(
+            "other",
+            fl_wire::identity::VendorRoute::Claude {
+                pid: 0,
+                session_id: NEW.into(),
+                socket_path: tmp.path().join("claude.sock"),
+                key_path: None,
+            },
+            stamp::now(),
+        );
+        save(&ambiguous);
+        refused(&state, NEW);
+        fs::write(&legacy, b"malformed").unwrap();
+        refused(&state, NEW);
+        fs::write(&legacy, &rebind_bytes).unwrap();
+
+        // Exercise ordinary Deck admission without calling a vendor transport.
+        state.mark_codex_dispatch_unconfirmed(NEW);
+        let response = post(&state, NEW, json!({"prompt": "hello"}));
+        assert_eq!(response.status, 200, "{:?}", response.json_value());
+        let body = response.json_value().unwrap();
+        assert_eq!(body["status"], "queued");
+        assert_eq!(body["session_id"], NEW);
+        assert_eq!(body["persona"], "ada");
+        let queued = state.session_queue(NEW);
+        assert_eq!(queued[0].intended_vendor.as_deref(), Some("codex"));
+        assert_eq!(queued[0].intended_codex_thread_id.as_deref(), Some(NEW));
+        assert!(!primary.exists());
+        assert_eq!(fs::read(&legacy).unwrap(), rebind_bytes);
+    }
 
     #[test]
     fn store_files_are_forbidden_artifact_paths_whatever_the_engine() {

@@ -2249,6 +2249,21 @@ where
         live
     }
 
+    fn routes_for_status(&self) -> RouteTable {
+        let (mut live, previous_disk) = {
+            let live = lock(&self.routes);
+            (live.clone(), lock(&self.routes_disk).clone())
+        };
+        // Hub can publish a rebind between dispatches. Reflect the checked file
+        // in this response without mutating routes or waking delivery workers.
+        if let Ok(latest) = RouteTable::load_for_write(self.config.routes_path.as_deref()) {
+            live.apply_persisted_delta(&previous_disk, &latest, |name| {
+                (self.hosted_codex_lookup)(self.store.as_ref(), name)
+            });
+        }
+        live
+    }
+
     /// The caller holds the writer file and the live table. Write the change
     /// to the latest disk snapshot without persisting unrelated cached routes.
     fn persist_route_change(&self, before: RouteTable, live: &mut RouteTable) -> io::Result<()> {
@@ -6206,7 +6221,7 @@ where
                     .values()
                     .map(|peer| peer.label.clone())
                     .collect();
-                let routes_table = lock(&self.routes).clone();
+                let routes_table = self.routes_for_status();
                 let routes: Vec<RouteEntry> = routes_table.entries.values().cloned().collect();
                 let registration_diagnostics = routes_table.registration_diagnostics.clone();
                 let mut pending_recipients = self.pending_recipients_snapshot(&now);
@@ -11795,6 +11810,89 @@ mod tests {
             serde_json::from_value::<OldStatus>(old_json).unwrap(),
             old_client
         );
+    }
+
+    #[test]
+    fn status_reads_committed_external_codex_rebind_without_waking_parked_delivery() {
+        let (_tmp, inner) = fault_rig();
+        let path = inner.config.routes_path.as_deref().unwrap();
+        let old = uuid::Uuid::from_u128(1);
+        let new = uuid::Uuid::from_u128(2);
+        let mut disk = RouteTable::default();
+        disk.upsert_explicit(
+            "ada",
+            VendorRoute::codex(old.to_string(), None),
+            At::from_unix_millis(1),
+        );
+        disk.save(Some(path)).unwrap();
+        let read_status = || {
+            let (LocalResponse::Status(status), _) =
+                inner.handle_local_request(LocalRequest::Status {
+                    include_codex_queues: false,
+                })
+            else {
+                panic!("expected Status");
+            };
+            status
+        };
+        drop(inner.apply_route_snapshot(disk.clone()));
+        let ada = |status: DaemonStatus| {
+            status
+                .routes
+                .into_iter()
+                .find(|row| row.persona == "ada")
+                .unwrap()
+        };
+        assert_eq!(
+            ada(read_status()).external_codex_thread_id(),
+            Some(old.to_string().as_str())
+        );
+
+        lock(&inner.dispatch_queues).insert(
+            "parked".into(),
+            RecipientDispatchQueue {
+                pending: VecDeque::from([QueuedDelivery::new(
+                    MessageId(fl_core::ids::seq_iri(999)),
+                    At::from_unix_millis(1),
+                )]),
+                waiting_for_hosted_registration: true,
+                ..Default::default()
+            },
+        );
+        disk.upsert(
+            "parked",
+            VendorRoute::codex("parked-thread".into(), None),
+            At::from_unix_millis(2),
+        );
+        disk.upsert_external_rebind(
+            "ada",
+            old,
+            new,
+            _tmp.path().to_path_buf(),
+            At::from_unix_millis(2),
+        );
+        disk.prepare_external_rebind(path, None)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let bytes = fs::read(path).unwrap();
+
+        let current = ada(read_status());
+        assert_eq!(
+            current.external_codex_thread_id(),
+            Some(new.to_string().as_str())
+        );
+        assert_eq!(current.external_rebind_from, Some(old));
+        assert_eq!(
+            lock(&inner.routes).get("ada").unwrap().route,
+            VendorRoute::codex(old.to_string(), None)
+        );
+        let queues = lock(&inner.dispatch_queues);
+        let parked = queues.get("parked").unwrap();
+        assert!(parked.waiting_for_hosted_registration);
+        assert!(!parked.worker_active);
+        assert_eq!(parked.pending.len(), 1);
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]
