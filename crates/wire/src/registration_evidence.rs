@@ -243,6 +243,7 @@ mod tests {
             hosted_id: Some("claude:ada".into()),
             hydration_generation: Some("generation".into()),
             registered_hosted_native_id: None,
+            external_rebind_from: None,
             pid_start_time: proc_start_time_ticks(pid),
         };
         (dir, source, entry)

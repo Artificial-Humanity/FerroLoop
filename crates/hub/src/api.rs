@@ -5787,6 +5787,27 @@ fn handle_dynamic_api_routes(
         return crate::agents::handle_post_agent_recast(state, authority, req, segments[3]);
     }
 
+    if method == "POST"
+        && segments.len() == 5
+        && segments[..3] == ["api", "v1", "agents"]
+        && segments[4] == "rebind-external-codex"
+    {
+        if !authority.is_owner() {
+            return HttpResponse::json(
+                403,
+                json!({ "error": "only Owner authority may rebind an external Codex supervisor" }),
+            );
+        }
+        let payload = match req.json() {
+            Ok(payload) => payload,
+            Err(error) => return HttpResponse::json(400, json!({ "error": error })),
+        };
+        return match lifecycle::external_rebind::rebind(state, segments[3], payload) {
+            Ok(result) => HttpResponse::json(200, result),
+            Err(error) => lifecycle_error_response(&error),
+        };
+    }
+
     // /api/v1/records/:id/move
     if method == "POST"
         && segments.len() == 5
@@ -15899,6 +15920,7 @@ mod council_guidance_tests {
                         hosted_id: Some("antigravity:felix".into()),
                         hydration_generation: Some("gen-1".into()),
                         registered_hosted_native_id: None,
+                        external_rebind_from: None,
                         pid_start_time: None,
                     },
                     RouteEntry {
@@ -15915,6 +15937,7 @@ mod council_guidance_tests {
                         hosted_id: None,
                         hydration_generation: None,
                         registered_hosted_native_id: None,
+                        external_rebind_from: None,
                         pid_start_time: None,
                     },
                 ],
@@ -16460,6 +16483,7 @@ mod claude_registration_binding_tests {
             hosted_id: Some("claude:ada".into()),
             hydration_generation: Some("one".into()),
             registered_hosted_native_id: None,
+            external_rebind_from: None,
             pid_start_time: proc_start_time_ticks(pid),
         };
         write(&path, &entry);
@@ -17164,6 +17188,7 @@ mod claude_registration_binding_tests {
             hosted_id: None,
             hydration_generation: None,
             registered_hosted_native_id: None,
+            external_rebind_from: None,
             pid_start_time: None,
         };
         write(&tmp.path().join(".cache/agent-bus/routes.json"), &route);
