@@ -13,6 +13,8 @@ use ferrohost_codex_terminal::delivery::{
     CodexControlSocketError, resolve_codex_control_socket_path,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use serde_json::{Value, json};
 
 pub use client::{
     CODEX_QUEUE_LIST_LIMIT, CodexExactQueueIdle, CodexQueueInspection, CodexSteerAck,
@@ -56,6 +58,128 @@ pub(crate) fn resolve_control_socket_for_home(
         env::var_os(CODEX_HOME_ENV).as_deref(),
         env::var_os("HOME").as_deref(),
     )
+}
+
+/// Confirm an archived incumbent and a loaded successor on the local Codex control server.
+/// The caller supplies a vetted cwd allowlist for each end of the rebind.
+#[cfg(unix)]
+pub fn verify_codex_external_rebind(
+    home_override: Option<&Path>,
+    incumbent: &str,
+    incumbent_cwds: &[&str],
+    successor: &str,
+    successor_cwd: &str,
+) -> Result<(), String> {
+    let socket = resolve_control_socket_for_home(home_override)
+        .map_err(|error| error.to_string())?
+        .ok_or("Codex control socket is unavailable")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut ws = crate::ws::WsStream::connect_unix(&socket, deadline)
+        .map_err(|error| format!("Codex control socket: {error}"))?;
+    let mut id = 0;
+    let mut rpc = |ws: &mut crate::ws::WsStream, method: &str, params: Value| {
+        id += 1;
+        ws.send_json(&json!({"id": id, "method": method, "params": params}))
+            .map_err(|_| format!("could not send Codex {method}"))?;
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("Codex {method} timed out"));
+            }
+            let reply: Value = ws
+                .recv_json()
+                .map_err(|_| format!("could not read Codex {method}"))?;
+            if reply.get("id").is_none() && reply["method"].is_string() {
+                continue; // Unsolicited notification.
+            }
+            if reply["id"].as_u64() != Some(id) || reply.get("error").is_some() {
+                return Err(format!(
+                    "Codex {method} refused or returned a mismatched response"
+                ));
+            }
+            return reply
+                .get("result")
+                .cloned()
+                .ok_or_else(|| format!("missing Codex {method} result"));
+        }
+    };
+    rpc(
+        &mut ws,
+        "initialize",
+        json!({
+            "clientInfo": {"name": "ferroloop", "version": "0.1.0"},
+            "capabilities": {"experimentalApi": true}
+        }),
+    )?;
+    ws.send_json(&json!({"method": "initialized", "params": {}}))
+        .map_err(|_| "could not initialize Codex control session")?;
+
+    let old = rpc(
+        &mut ws,
+        "thread/read",
+        json!({"threadId": incumbent, "includeTurns": false}),
+    )?;
+    let old = &old["thread"];
+    let old_cwd = old["cwd"]
+        .as_str()
+        .filter(|cwd| incumbent_cwds.contains(cwd))
+        .ok_or("Codex incumbent cwd does not match the registered binding")?;
+    if old["id"].as_str() != Some(incumbent) || old["status"]["type"].as_str() != Some("notLoaded")
+    {
+        return Err("Codex did not return the exact unloaded incumbent".into());
+    }
+    let mut cursor = None;
+    let mut archived = false;
+    for _ in 0..10 {
+        let mut params = json!({"archived": true, "limit": 100, "cwd": old_cwd});
+        if let Some(previous) = &cursor {
+            params["cursor"] = json!(previous);
+        }
+        let page = rpc(&mut ws, "thread/list", params)?;
+        let data = page["data"]
+            .as_array()
+            .ok_or("missing Codex archived thread list")?;
+        if data.iter().any(|thread| {
+            thread["id"].as_str() == Some(incumbent) && thread["cwd"].as_str() == Some(old_cwd)
+        }) {
+            archived = true;
+            break;
+        }
+        match &page["nextCursor"] {
+            Value::Null => break,
+            Value::String(next) if !next.is_empty() && cursor.as_ref() != Some(next) => {
+                cursor = Some(next.clone());
+            }
+            _ => return Err("invalid Codex archive cursor".into()),
+        }
+    }
+    if !archived {
+        return Err("Codex archived thread list did not confirm the incumbent".into());
+    }
+
+    let new = rpc(
+        &mut ws,
+        "thread/read",
+        json!({"threadId": successor, "includeTurns": false}),
+    )?;
+    let new = &new["thread"];
+    if new["id"].as_str() != Some(successor) || new["cwd"].as_str() != Some(successor_cwd) {
+        return Err("Codex successor ID or cwd does not match the requested binding".into());
+    }
+    if !matches!(new["status"]["type"].as_str(), Some("idle" | "active")) {
+        return Err("Codex successor is not loaded".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn verify_codex_external_rebind(
+    _: Option<&Path>,
+    _: &str,
+    _: &[&str],
+    _: &str,
+    _: &str,
+) -> Result<(), String> {
+    Err("Codex control socket is unavailable on this platform".into())
 }
 
 /// Queue status can expose the failure reason without disclosing a configured home path.

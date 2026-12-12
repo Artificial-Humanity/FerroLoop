@@ -3645,7 +3645,7 @@ mod tests {
         test_hub_state_at(tmp, tmp.path(), &home)
     }
 
-    fn test_hub_state_at(
+    pub(crate) fn test_hub_state_at(
         tmp: &TempDir,
         repo_root: &std::path::Path,
         home: &std::path::Path,
@@ -12293,7 +12293,7 @@ mod tests {
         })
     }
 
-    fn serve_mock_codex_control(
+    pub(crate) fn serve_mock_codex_control(
         mut stream: std::os::unix::net::UnixStream,
         mut response: impl FnMut(&Value) -> Option<Value>,
     ) -> Vec<String> {

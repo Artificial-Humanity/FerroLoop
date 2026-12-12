@@ -430,7 +430,8 @@ impl RouteEntry {
             && self.pid_start_time == other.pid_start_time
     }
 
-    fn external_codex_thread_id(&self) -> Option<&str> {
+    /// The exact native ID of an explicit Codex route without hosted provenance.
+    pub fn external_codex_thread_id(&self) -> Option<&str> {
         if !self.explicit
             || self.hosted_id.is_some()
             || self.hydration_generation.is_some()
@@ -2679,7 +2680,7 @@ impl RouteTable {
     /// `base` and went through `discover_routes`, which both adds routes and prunes dead ones.
     /// A route that `base` held but `working` dropped is removed here too, unless the live table
     /// changed it meanwhile (a concurrent `RegisterRoute`), in which case the live entry wins.
-    /// A concurrent change involving an exact hosted Codex registration also wins over
+    /// A concurrent change involving an exact hosted or explicit external Codex registration wins over
     /// scanned candidates for that persona or either session. Other routes merge as in
     /// [`RouteTable::merge_newer`].
     pub fn merge_dispatch_result(&mut self, base: &Self, mut working: Self) {
@@ -2700,10 +2701,10 @@ impl RouteTable {
             let after = self.entries.get(key);
             let entries = [before, after];
             if !same_opt_registration_identity(before, after)
-                && entries
-                    .iter()
-                    .flatten()
-                    .any(|entry| entry.registered_codex_generation().is_some())
+                && entries.iter().flatten().any(|entry| {
+                    entry.registered_codex_generation().is_some()
+                        || entry.external_codex_thread_id().is_some()
+                })
             {
                 protected_personas.insert(key);
                 protected_sessions.extend(

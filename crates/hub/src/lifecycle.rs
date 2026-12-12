@@ -48,6 +48,7 @@ use crate::api::{reforge_role_label, synthesize_decommission_prompt};
 
 pub(crate) mod blockers;
 mod exit_evidence;
+pub(crate) mod external_rebind;
 pub use exit_evidence::HostedExitIncident;
 #[cfg(test)]
 mod fence_tests;
