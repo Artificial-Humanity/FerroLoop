@@ -671,6 +671,9 @@ fn parse_frame(
             return Ok(None);
         }
         len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+        if fragmented_message_limit.is_some() && len < 126 {
+            return Err(WsError::Protocol("non-minimal frame payload length".into()));
+        }
         pos += 2;
     } else if len == 127 {
         if buf.len() < pos + 8 {
@@ -678,7 +681,13 @@ fn parse_frame(
         }
         let mut ext = [0u8; 8];
         ext.copy_from_slice(&buf[pos..pos + 8]);
-        len = usize::try_from(u64::from_be_bytes(ext))
+        let extended = u64::from_be_bytes(ext);
+        if fragmented_message_limit.is_some() && (extended < 65_536 || extended >> 63 != 0) {
+            return Err(WsError::Protocol(
+                "invalid 64-bit frame payload length".into(),
+            ));
+        }
+        len = usize::try_from(extended)
             .map_err(|_| WsError::Protocol("frame payload too large".into()))?;
         pos += 8;
     }

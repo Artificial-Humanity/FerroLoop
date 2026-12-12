@@ -512,6 +512,30 @@ mod tests {
     }
 
     #[test]
+    fn native_rpc_rejects_non_minimal_continuation_lengths() {
+        let mut length_64 = vec![0x80, 127];
+        length_64.extend_from_slice(&126_u64.to_be_bytes());
+        length_64.push(b'}');
+        length_64.extend_from_slice(&[b' '; 125]);
+        for frame in [vec![0x80, 126, 0, 1, b'}'], length_64] {
+            let dir = TempDir::new().unwrap();
+            let (socket, server) = fake_server::spawn(dir.path(), move |connection| {
+                connection.handshake();
+                assert_eq!(connection.expect_json()["method"], "initialize");
+                connection.send_frame(false, 1, br#"{"id":1,"result":{}"#);
+                connection.write_raw(&frame);
+                connection.drain_until_eof();
+            });
+            let error = CodexReadSession::connect(&socket, SHORT).err();
+            server.join().unwrap();
+            assert_eq!(
+                error.as_deref(),
+                Some("could not read unambiguous Codex initialize evidence")
+            );
+        }
+    }
+
+    #[test]
     fn native_rpc_rejects_fragments_over_the_cumulative_limit() {
         let dir = TempDir::new().unwrap();
         let (socket, server) = fake_server::spawn(dir.path(), |connection| {

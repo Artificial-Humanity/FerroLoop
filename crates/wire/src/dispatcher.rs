@@ -1508,12 +1508,13 @@ fn deliver_to_codex_route(
     deliver_to_codex_route_classified(binding, text, None).map_err(|error| match error {
         WirePushError::Push(error) => OperatorPromptError::Push(error),
         WirePushError::CodexQueueNotSpawned { message, endpoint } => {
-            let diagnosis = endpoint
-                .filter(|endpoint| observe_refusals && endpoint.is_current())
-                .and_then(|endpoint| {
-                    crate::codex_control::diagnose_unloaded_codex_thread(&endpoint.socket, binding)
-                        .filter(|_| endpoint.is_current())
-                });
+            let can_observe = |endpoint: &CodexQueueEndpoint| {
+                observe_refusals && binding.cwd().is_some_and(Path::is_dir) && endpoint.is_current()
+            };
+            let diagnosis = endpoint.filter(can_observe).and_then(|endpoint| {
+                crate::codex_control::diagnose_unloaded_codex_thread(&endpoint.socket, binding)
+                    .filter(|_| can_observe(&endpoint))
+            });
             OperatorPromptError::CodexQueueNotSpawned { message, diagnosis }
         }
         WirePushError::CodexQueueUnconfirmed(detail) => {
@@ -1650,12 +1651,16 @@ fn run_codex_queue_with_guard(
     let endpoint = CodexQueueEndpoint::capture(&env);
     cmd.env_clear().envs(env);
     arm()?;
+    // A command with no explicit cwd inherits the daemon's cwd and cannot prove this route.
+    let uses_route_cwd = cmd
+        .get_current_dir()
+        .is_some_and(|dir| Some(dir) == cwd && dir.is_absolute() && dir.is_dir());
     let mut child = match spawn_retrying_text_busy(&mut cmd) {
         Ok(child) => child,
         Err(error) => {
             return Err(CodexQueueError::Spawn {
                 message: format!("failed to spawn codex queue: {error}"),
-                endpoint,
+                endpoint: endpoint.filter(|_| uses_route_cwd),
             });
         }
     };

@@ -12907,6 +12907,7 @@ mod tests {
             (false, None, "duplicate_read_cwd", None),
             (false, None, "text_only", None),
             (false, None, "missing_child_endpoint", None),
+            (false, None, "missing_route_cwd", None),
             (true, None, "relative_child_home", None),
             (true, None, "archived", Some("archived")),
             (true, None, "unloaded", Some("unloaded")),
@@ -12921,7 +12922,9 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             let state = test_hub_state(&tmp);
             let cwd = tmp.path().join("private-project");
-            fs::create_dir(&cwd).unwrap();
+            if proof != "missing_route_cwd" {
+                fs::create_dir(&cwd).unwrap();
+            }
             install_route(
                 tmp.path(),
                 "freya",
@@ -12981,7 +12984,10 @@ mod tests {
                 fs::write(rollout, rows).unwrap();
             }
             let (probe_finished, wait_for_probe) = std::sync::mpsc::channel();
-            let server = (!spawned && (send_now || child_listener.is_some())).then(|| {
+            let server = (!spawned
+                && proof != "missing_route_cwd"
+                && (send_now || child_listener.is_some()))
+            .then(|| {
                 let steer_listener = listener.try_clone().unwrap();
                 let queue_listener = child_listener.as_ref().map(|listener| listener.try_clone().unwrap());
                 std::thread::spawn(move || {
