@@ -3,6 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -203,6 +204,13 @@ impl HubServer {
     #[must_use]
     pub fn with_limits(mut self, limits: ConnectionLimits) -> Self {
         self.gates = ConnectionGates::new(limits);
+        self
+    }
+
+    /// Use the route path resolved by the launcher for its Wire daemon.
+    #[must_use]
+    pub fn with_wire_routes_path(mut self, path: PathBuf) -> Self {
+        self.state.wire_routes_path = Some(path);
         self
     }
 

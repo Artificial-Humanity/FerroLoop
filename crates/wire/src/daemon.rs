@@ -1495,6 +1495,7 @@ struct RecipientDispatchQueue {
     queue_guard_retry: Option<QueueGuardRetry>,
     overflowed: bool,
     waiting_for_route: bool,
+    waiting_for_route_refresh: bool,
     waiting_for_hosted_registration: bool,
     /// The exact current head observed waiting, for status only.
     hosted_wait_observation: Option<HostedRouteWait>,
@@ -1534,6 +1535,7 @@ enum DispatchOutcome {
     RecoverySubmitted,
     ComposerBusy,
     QueueGuardDeferred,
+    RouteRefreshDeferred,
     NoRoute,
     Unconfirmed,
 }
@@ -1979,6 +1981,7 @@ where
         report: &mut DispatchReport,
     ) -> Result<(DispatchOutcome, Option<RouteEntry>), FenceRecoveryOutcome> {
         let pinned_replay = recovery.is_some();
+        let mut route_refresh_failed = false;
         let (updated, attempted, route) = if let Some((entry, target, binding)) = recovery {
             let gate_read_failure = std::cell::Cell::new(None);
             let required_receipt_id = report.required_receipt_id.clone();
@@ -2064,7 +2067,14 @@ where
             let (updated, attempted) = result?;
             (updated, attempted, Some(entry.clone()))
         } else {
-            self.dispatch_and_refresh_route(msg, recipient, now.clone(), direct, report)
+            match self.dispatch_and_refresh_route(msg, recipient, now.clone(), direct, report) {
+                Ok(dispatch) => dispatch,
+                Err(error) => {
+                    warn(&format!("cannot refresh routes before dispatch: {error}"));
+                    route_refresh_failed = true;
+                    (Vec::new(), None, None)
+                }
+            }
         };
         // The pinned path selects one recipient. A declined submission observes
         // ReturnedOk for AlreadyResolved but leaves attempted false.
@@ -2166,6 +2176,7 @@ where
             {
                 DispatchOutcome::Resolved
             }
+            _ if route_refresh_failed => DispatchOutcome::RouteRefreshDeferred,
             _ if report.queue_guard_hold.is_some() => DispatchOutcome::Unconfirmed,
             _ if report.queue_guard_deferred.is_some() => DispatchOutcome::QueueGuardDeferred,
             Some(_)
@@ -2521,20 +2532,16 @@ where
         now: At,
         direct: &DirectDispatchAttempt,
         report: &mut DispatchReport,
-    ) -> (Vec<DeliveryReceipt>, Option<bool>, Option<RouteEntry>) {
+    ) -> io::Result<(Vec<DeliveryReceipt>, Option<bool>, Option<RouteEntry>)> {
         let base = if direct.guard_retry.is_some() {
             // Deferred admission checks its pinned snapshot under the writer locks.
             lock(&self.routes).clone()
         } else {
             // An Owner can publish a route outside this process. Refresh before selecting
             // a transport, keeping the normal receipt/binding gates and replay policy.
-            match self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE) {
-                Ok((_writer, live)) => live.clone(),
-                Err(error) => {
-                    warn(&format!("cannot refresh routes before dispatch: {error}"));
-                    return (Vec::new(), None, None);
-                }
-            }
+            let (_writer, live) =
+                self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE)?;
+            live.clone()
         };
         let mut working = base.clone();
         #[cfg(test)]
@@ -2638,7 +2645,7 @@ where
                 Ok(writer) => writer,
                 Err(error) => {
                     warn(&format!("cannot update route discovery: {error}"));
-                    return (updated, attempted, attempted_route);
+                    return Ok((updated, attempted, attempted_route));
                 }
             };
         let before = live.clone();
@@ -2667,7 +2674,7 @@ where
                 );
             }
         }
-        (updated, attempted, attempted_route)
+        Ok((updated, attempted, attempted_route))
     }
 
     fn admit_pending_receipts(&self, msg: &WireMessage, receipts: &[DeliveryReceipt]) {
@@ -2823,6 +2830,7 @@ where
         }
         queue.waiting_for_capacity = false;
         queue.waiting_for_route = false;
+        queue.waiting_for_route_refresh = false;
         queue.waiting_for_hosted_registration = false;
         queue.hosted_wait_observation = None;
         queue.composer_retry_at = None;
@@ -2891,10 +2899,11 @@ where
             !queue.pending.is_empty()
                 && (queue.waiting_for_capacity
                     || now.is_some_and(|now| {
-                        queue
-                            .composer_retry_at
-                            .as_ref()
-                            .is_some_and(|retry_at| now.unix_millis() >= retry_at.unix_millis())
+                        queue.waiting_for_route_refresh
+                            || queue
+                                .composer_retry_at
+                                .as_ref()
+                                .is_some_and(|retry_at| now.unix_millis() >= retry_at.unix_millis())
                     }))
         };
         let candidates: Vec<_> = lock(&self.dispatch_queues)
@@ -3417,7 +3426,7 @@ where
                 }
             }
             let mut evicted_no_route = false;
-            let mut parked_no_route = false;
+            let mut parked_dispatch = false;
             let mut parked_composer = false;
             let mut unresolved = false;
             let mut replay_stop = recovery.as_ref().and_then(|_| replay_stop_outcome(&report));
@@ -3435,7 +3444,11 @@ where
             if let Some(queue) = queues.get_mut(&recipient) {
                 queue.in_flight = None;
                 in_flight_ack = queue.in_flight_ack.take();
-                if recovery.is_none() && released_route.is_some() && queue.overflowed {
+                if recovery.is_none()
+                    && released_route.is_some()
+                    && queue.overflowed
+                    && !matches!(outcome, DispatchOutcome::RouteRefreshDeferred)
+                {
                     replay_stop = replay_stop_outcome(&report);
                     // An ACK can resolve the receipt while the push's receipt
                     // write is failing. The overflow fence still needs that fault.
@@ -3509,6 +3522,14 @@ where
                         queue.worker_active = false;
                         parked_composer = true;
                     }
+                    DispatchOutcome::RouteRefreshDeferred => {
+                        // The route snapshot failed before admission or transport. Keep
+                        // the exact head and let the next scheduler poll retry it.
+                        queue.pending.push_front(delivery.clone());
+                        queue.waiting_for_route_refresh = true;
+                        queue.worker_active = false;
+                        parked_dispatch = true;
+                    }
                     DispatchOutcome::QueueGuardDeferred => {
                         let deferred = deferred_guard.expect("deferred receipt");
                         if !in_flight_ack
@@ -3518,7 +3539,7 @@ where
                             queue.pending.push_front(delivery.clone());
                             queue.queue_guard_deferred = Some(deferred);
                             queue.worker_active = false;
-                            parked_no_route = true;
+                            parked_dispatch = true;
                         }
                     }
                     DispatchOutcome::NoRoute => {
@@ -3552,7 +3573,7 @@ where
                                         denial: Arc::new(denial),
                                     });
                                 queue.worker_active = false;
-                                parked_no_route = true;
+                                parked_dispatch = true;
                             } else {
                                 // No route and no concurrent wake: leave messages in the inbox.
                                 evicted_no_route = true;
@@ -3730,7 +3751,7 @@ where
                 lock(&self.composer_occupied_reprobes).remove(&recipient);
             }
             log_first_holds(first_hold.into_iter().collect());
-            if evicted_no_route || parked_no_route || parked_composer {
+            if evicted_no_route || parked_dispatch || parked_composer {
                 self.wake_capacity_waiters();
                 return;
             }
@@ -15665,7 +15686,9 @@ mod tests {
 
         let mut report = DispatchReport::default();
         with_transport(Ok(()), || {
-            inner.dispatch_and_refresh_route(&message, "held", now_at(), &direct, &mut report);
+            inner
+                .dispatch_and_refresh_route(&message, "held", now_at(), &direct, &mut report)
+                .unwrap();
         });
         if unregister_before_admission {
             assert_eq!(report.route_dispatch_calls, 0);
@@ -15689,6 +15712,41 @@ mod tests {
                 inner.store.list_wire_awaiting_daemon().unwrap().is_empty(),
                 !unregister_before_admission
             );
+        }
+    }
+
+    #[test]
+    fn ordinary_dispatch_retries_failed_route_refresh_in_fifo_order() {
+        for lock_timeout in [false, true] {
+            let (tmp, inner) = fault_rig();
+            let listener = register_queue_guard_test_route(&tmp, &inner);
+            let path = inner.config.routes_path.as_deref().unwrap();
+            let original = fs::read(path).unwrap();
+            let writer = if lock_timeout {
+                Some(RouteTable::lock_registration_file(path).unwrap())
+            } else {
+                fs::write(path, b"invalid route snapshot").unwrap();
+                None
+            };
+
+            let head = send_queue_guard_test_mail(&inner, "route refresh head");
+            wait_on_recovery(|| {
+                lock(&inner.dispatch_queues)
+                    .get("held")
+                    .is_some_and(|queue| queue.waiting_for_route_refresh && !queue.worker_active)
+            });
+            let tail = send_queue_guard_test_mail(&inner, "route refresh tail");
+            assert_queue_guard_test_pending(&inner, &listener, &[&head, &tail]);
+            assert!(!lock(&inner.overflow_recipients).contains("held"));
+
+            if lock_timeout {
+                drop(writer);
+            } else {
+                fs::write(path, original).unwrap();
+            }
+            // The ordinary poll restarts the head even with no route registration.
+            inner.poll_retained_fences(now_at());
+            assert_queue_guard_test_fifo(&inner, &listener, &[&head, &tail]);
         }
     }
 
@@ -15721,21 +15779,24 @@ mod tests {
         let mut report = DispatchReport::default();
         let direct = DirectDispatchAttempt::new(DirectDispatch::Existing);
         with_transport(Ok(()), || {
-            let (receipts, attempted, route) =
-                inner.dispatch_and_refresh_route(&message, "held", now_at(), &direct, &mut report);
+            let (receipts, attempted, route) = inner
+                .dispatch_and_refresh_route(&message, "held", now_at(), &direct, &mut report)
+                .unwrap();
             assert_eq!(attempted, Some(true));
             assert_eq!(receipts[0].status, DeliveryStatus::Acked);
             assert_eq!(route.as_ref(), table.get("held"));
             assert_eq!(TRANSPORT_CALLS.with(std::cell::Cell::get), 1);
         });
         assert_no_ordinary_transport(|| {
-            inner.dispatch_and_refresh_route(
-                &message,
-                "held",
-                now_at(),
-                &direct,
-                &mut DispatchReport::default(),
-            );
+            inner
+                .dispatch_and_refresh_route(
+                    &message,
+                    "held",
+                    now_at(),
+                    &direct,
+                    &mut DispatchReport::default(),
+                )
+                .unwrap();
         });
     }
 

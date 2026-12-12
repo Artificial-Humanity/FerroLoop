@@ -1322,6 +1322,15 @@ pub fn legacy_routes_path() -> Option<PathBuf> {
     }
 }
 
+fn select_legacy_fallback(
+    primary: &Path,
+    default_primary: &Path,
+    legacy: Option<PathBuf>,
+    discovery_enabled: bool,
+) -> Option<PathBuf> {
+    legacy.filter(|path| discovery_enabled && primary == default_primary && path != primary)
+}
+
 fn preserve_muse_tmux_fields(target_route: &mut VendorRoute, fallback_route: &VendorRoute) {
     match (target_route, fallback_route) {
         (
@@ -2332,20 +2341,20 @@ impl RouteTable {
             None,
         );
         let legacy = (!primary.exists())
-            .then(|| Self::legacy_fallback_path(custom_path))
+            .then(|| Self::durable_fallback_path(&primary))
             .flatten();
         Self::load_with_legacy(&primary, legacy.as_deref())
     }
 
-    fn legacy_fallback_path(custom_path: Option<&Path>) -> Option<PathBuf> {
-        if !cfg!(test)
-            && (custom_path.is_none() || custom_path == Some(default_routes_path().as_path()))
-            && std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() != Ok("1")
-        {
-            legacy_routes_path()
-        } else {
-            None
-        }
+    /// Legacy storage is a fallback for the resolved default table only.
+    /// Writers that maintain a durable copy use the same policy as readers.
+    pub fn durable_fallback_path(primary: &Path) -> Option<PathBuf> {
+        select_legacy_fallback(
+            primary,
+            &default_routes_path(),
+            legacy_routes_path(),
+            !cfg!(test) && std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref() != Ok("1"),
+        )
     }
 
     /// Read a checked writer snapshot. Missing files can start a new table, but an existing
@@ -2362,7 +2371,7 @@ impl RouteTable {
         if let Some(table) = Self::read_writer_file(&primary)? {
             return Ok(table);
         }
-        let legacy = Self::legacy_fallback_path(custom_path);
+        let legacy = Self::durable_fallback_path(&primary);
         Ok(legacy
             .as_deref()
             .map(Self::read_writer_file)
@@ -2385,7 +2394,7 @@ impl RouteTable {
             std::env::var_os("FL_WIRE_ROUTES").as_deref(),
             None,
         );
-        let legacy = Self::legacy_fallback_path(custom_path);
+        let legacy = Self::durable_fallback_path(&primary);
         #[cfg(test)]
         let legacy = legacy_override.map(Path::to_path_buf).or(legacy);
         Self::lock_deferred_route_files(&primary, legacy.as_deref(), |path| {
@@ -6518,6 +6527,29 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[test]
+    fn durable_fallback_follows_the_effective_primary_and_discovery_policy() {
+        let default = Path::new("/runtime/fl-wire-routes.json");
+        let legacy = PathBuf::from("/home/fixture/.cache/agent-bus/routes.json");
+        let custom = resolve_routes_path(
+            None,
+            Some(Path::new("/custom/routes.json").as_os_str()),
+            None,
+        );
+        assert_eq!(
+            select_legacy_fallback(default, default, Some(legacy.clone()), true),
+            Some(legacy.clone())
+        );
+        assert_eq!(
+            select_legacy_fallback(&custom, default, Some(legacy.clone()), true),
+            None
+        );
+        assert_eq!(
+            select_legacy_fallback(default, default, Some(legacy), false),
+            None
+        );
+    }
 
     #[test]
     fn claude_cmdline_uses_the_first_selector_with_transcript_persona_evidence() {

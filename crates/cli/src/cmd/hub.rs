@@ -498,6 +498,7 @@ fn cmd_serve(
         let server = HubServer::bind(server_config)
             .await
             .map_err(|e| (2, format!("failed to bind Hub server: {e}")))?
+            .with_wire_routes_path(crate::cmd::wire::resolve_routes_path_for(env))
             .with_boot_reconcile();
         server
             .state()

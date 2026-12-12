@@ -847,6 +847,8 @@ pub struct HubState {
     pub(crate) vault_consumers: Arc<Mutex<Option<Arc<VaultConsumerConfig>>>>,
     /// Configured wire daemon socket path (from `fl hub serve`), if any.
     pub(crate) wire_socket: Arc<Mutex<Option<PathBuf>>>,
+    /// Route table selected by the Wire CLI's daemon path policy.
+    pub(crate) wire_routes_path: Option<PathBuf>,
     /// The ONE persistent gate-governor store shared by every hub governed
     /// gate path, built lazily on first use (see [`GateGovernorStoreCache`]).
     pub(crate) gate_governor_store: GateGovernorStoreCache,
@@ -1006,6 +1008,7 @@ impl HubState {
             mcp: Arc::default(),
             vault_consumers: Arc::default(),
             wire_socket: Arc::new(Mutex::new(None)),
+            wire_routes_path: None,
             gate_governor_store: GateGovernorStoreCache::default(),
             hosted_blocker_evidence: Arc::default(),
             vendor_catalogs: Arc::default(),

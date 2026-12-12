@@ -7430,7 +7430,14 @@ fn resolve_project_cwd<S: AgentRegistry + Catalog>(
     home_override: Option<&Path>,
 ) -> Result<Option<String>, LifecycleError> {
     let area = store.get_area(project)?;
-    resolve_project_cwd_for_area(store, project, area.as_ref(), workspace_root, home_override)
+    resolve_project_cwd_for_area(
+        store,
+        project,
+        area.as_ref(),
+        workspace_root,
+        home_override,
+        false,
+    )
 }
 
 fn resolve_project_cwd_for_area<S: Catalog>(
@@ -7439,6 +7446,7 @@ fn resolve_project_cwd_for_area<S: Catalog>(
     area: Option<&AreaRecord>,
     workspace_root: Option<&Path>,
     home_override: Option<&Path>,
+    require_anchored_binding: bool,
 ) -> Result<Option<String>, LifecycleError> {
     use crate::hydration::{anchored_registered_dir, same_registered_path};
     use crate::project_init::{
@@ -7468,6 +7476,15 @@ fn resolve_project_cwd_for_area<S: Catalog>(
                     .slug()
                     .is_some_and(|slug| slug.eq_ignore_ascii_case(project))
             });
+            if require_anchored_binding
+                && bindings.clone().any(|entry| {
+                    anchored_registered_dir(Path::new(&entry.root)).as_ref() != Some(&root)
+                })
+            {
+                return Err(LifecycleError::Conflict(
+                    "assigned project root redirects from its registered path".into(),
+                ));
+            }
             let linked_exact = if let Some(path) = linked_path {
                 let matches_registered = anchored_registered_dir(path).as_ref() == Some(&root);
                 // A policy chooses the launch directory within a valid binding. A
@@ -7549,6 +7566,7 @@ fn resolve_spin_up_cwd<S: AgentRegistry + Catalog>(
             area.as_ref(),
             workspace_root,
             env.home_override,
+            false,
         )
         .map(|cwd| {
             cwd.or_else(|| {
