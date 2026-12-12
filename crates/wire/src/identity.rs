@@ -818,19 +818,6 @@ impl<'a> PreparedRouteSave<'a> {
         Ok(prepared)
     }
 
-    fn publish_effective_fallback(
-        self,
-        sync: impl FnOnce(&fs::File) -> io::Result<()>,
-    ) -> io::Result<ExternalRebindOutcome> {
-        let directory = fs::File::open(self.target.parent().unwrap_or_else(|| Path::new(".")))?;
-        // Lock-free readers see this rename immediately. Never restore the predecessor.
-        self.publish()?;
-        Ok(match sync(&directory) {
-            Ok(()) => ExternalRebindOutcome::Published,
-            Err(error) => ExternalRebindOutcome::PublishedDurabilityUncertain(error),
-        })
-    }
-
     fn publish(self) -> io::Result<()> {
         fs::rename(&self.temporary, self.target)
     }
@@ -848,6 +835,30 @@ impl Drop for PreparedRouteSave<'_> {
 pub enum ExternalRebindOutcome {
     Published,
     PublishedDurabilityUncertain(io::Error),
+}
+
+/// A staged fallback that will become effective at rename. The caller retains both route writer locks.
+pub struct ExternalRebindFallbackPublication<'a> {
+    fallback: PreparedRouteSave<'a>,
+    directory: fs::File,
+}
+
+impl ExternalRebindFallbackPublication<'_> {
+    pub fn publish(self) -> io::Result<ExternalRebindOutcome> {
+        self.publish_with_sync(fs::File::sync_all)
+    }
+
+    fn publish_with_sync(
+        self,
+        sync: impl FnOnce(&fs::File) -> io::Result<()>,
+    ) -> io::Result<ExternalRebindOutcome> {
+        // Lock-free readers see this rename immediately. Never restore the predecessor.
+        self.fallback.publish()?;
+        Ok(match sync(&self.directory) {
+            Ok(()) => ExternalRebindOutcome::Published,
+            Err(error) => ExternalRebindOutcome::PublishedDurabilityUncertain(error),
+        })
+    }
 }
 
 /// Staged route images for one rebind. The caller retains both route writer locks.
@@ -3423,8 +3434,20 @@ impl RouteTable {
         &self,
         path: &Path,
     ) -> io::Result<ExternalRebindOutcome> {
-        PreparedRouteSave::new(path, &self.serialized()?)?
-            .publish_effective_fallback(fs::File::sync_all)
+        self.prepare_external_rebind_fallback(path)?.publish()
+    }
+
+    /// With both writer locks held and no primary, stage the replacement for the effective table.
+    pub fn prepare_external_rebind_fallback<'a>(
+        &self,
+        path: &'a Path,
+    ) -> io::Result<ExternalRebindFallbackPublication<'a>> {
+        let fallback = PreparedRouteSave::new(path, &self.serialized()?)?;
+        let directory = fs::File::open(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        Ok(ExternalRebindFallbackPublication {
+            fallback,
+            directory,
+        })
     }
 
     /// With a primary incumbent, stage both images and exact fallback rollback bytes.
@@ -10624,14 +10647,11 @@ mod tests {
         table.save(Some(&legacy)).unwrap();
         let before = fs::read(&legacy).unwrap();
         table.upsert_external_rebind("ada", old, new, tmp.path().into(), at);
-        let stage = || PreparedRouteSave::new(&legacy, &table.serialized().unwrap()).unwrap();
+        let stage = || table.prepare_external_rebind_fallback(&legacy).unwrap();
         let failed = stage();
-        fs::remove_file(&failed.temporary).unwrap();
-        assert!(
-            failed
-                .publish_effective_fallback(fs::File::sync_all)
-                .is_err()
-        );
+        assert_eq!(fs::read(&legacy).unwrap(), before);
+        fs::remove_file(&failed.fallback.temporary).unwrap();
+        assert!(failed.publish().is_err());
         assert_eq!(fs::read(&legacy).unwrap(), before);
 
         let observe = || {
@@ -10644,7 +10664,7 @@ mod tests {
             assert_eq!(live.get("ada").unwrap().external_rebind_from, Some(old));
         };
         let outcome = stage()
-            .publish_effective_fallback(|_| {
+            .publish_with_sync(|_| {
                 observe();
                 Err(io::Error::other("injected directory sync failure"))
             })
