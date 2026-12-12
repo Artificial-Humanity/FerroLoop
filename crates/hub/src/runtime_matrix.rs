@@ -48,9 +48,8 @@ use crate::auth::HubAuthority;
 use crate::direct_quota::AgyQuotaTarget;
 use crate::discovery::{
     DiscoveredSessionSummary, SessionQuotaUsage, codex_account_quota,
-    codex_reading_matches_account, discover_route_sessions_without_model_info,
-    quota_for_resolved_route, quota_for_resolved_route_at, quota_richness,
-    snapshot_discovery_store,
+    codex_reading_matches_account, lookup_sessions, quota_for_resolved_route,
+    quota_for_resolved_route_at, quota_richness, snapshot_discovery_store,
 };
 use crate::runtime_update::update_command;
 
@@ -1250,10 +1249,7 @@ pub(crate) fn gather_inputs(state: &HubState) -> Result<ProbeInputs, HttpRespons
         }
     };
     let (path_env, home) = cli_search_paths(state);
-    let sessions = discover_route_sessions_without_model_info(
-        &snapshot,
-        state.config.home_override.as_deref(),
-    );
+    let sessions = lookup_sessions(&snapshot, state.route_files());
     let vault = vault_metadata(state.config.home_override.as_deref());
     Ok(ProbeInputs {
         path_env,

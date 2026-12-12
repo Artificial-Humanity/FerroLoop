@@ -78,8 +78,7 @@ use crate::api::{
 use crate::auth::HubAuthority;
 use crate::direct_quota::AgyQuotaTarget;
 use crate::discovery::{
-    DiscoveredSessionSummary, SessionQuotaUsage, discover_route_sessions_without_model_info,
-    quota_for_resolved_route_at,
+    DiscoveredSessionSummary, SessionQuotaUsage, lookup_sessions, quota_for_resolved_route_at,
 };
 use crate::lifecycle::{
     self, Caller, HostedSessionRecord, LaunchAuthObservations, LaunchAuthTarget, LifecycleEnv,
@@ -447,11 +446,9 @@ fn handle_plan(state: &HubState, authority: &HubAuthority, req: &HttpRequest) ->
         Err(resp) => return resp,
     };
     // Discovery and probes first: both may open the store, so no guard may be held yet.
-    let home = state.config.home_override.as_deref();
     let vendors = candidate_vendors();
     let live = live_readings(state, &vendors);
-    let sessions =
-        discover_route_sessions_without_model_info(&load_discovery_snapshot(state), home);
+    let sessions = lookup_sessions(&load_discovery_snapshot(state), state.route_files());
     let env = crate::api::lifecycle_env(state);
     let result = checked_plan_with_auth(
         state,
@@ -602,8 +599,7 @@ fn handle_apply(state: &HubState, authority: &HubAuthority, req: &HttpRequest) -
     // fresh discovery snapshot, as every request that acts on a session uses.
     let vendors = candidate_vendors();
     let live = live_readings(state, &vendors);
-    let sessions =
-        discover_route_sessions_without_model_info(&load_discovery_snapshot(state), home);
+    let sessions = lookup_sessions(&load_discovery_snapshot(state), state.route_files());
     let env = crate::api::lifecycle_env(state);
 
     let now_ms = stamp::now().unix_millis();
@@ -648,7 +644,7 @@ fn handle_apply(state: &HubState, authority: &HubAuthority, req: &HttpRequest) -
                     assignments,
                 )
             };
-            let sessions = discover_route_sessions_without_model_info(&snap, home);
+            let sessions = lookup_sessions(&snap, state.route_files());
             let store = match state.reopen_registry_store(&assignments) {
                 Ok(store) => store,
                 Err(failure) => return error(failure.status(), failure.to_string()),

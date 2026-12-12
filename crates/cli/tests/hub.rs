@@ -1102,6 +1102,92 @@ fn hub_get(base: &str, path: &str) -> Value {
     resp.body_mut().read_json().unwrap()
 }
 
+#[test]
+fn explicit_db_shares_saved_and_discovered_routes_between_deck_and_wire() {
+    use fl_wire::identity::{RouteTable, VendorRoute};
+
+    let env = TestEnv::new();
+    env.write_repo_root_config("");
+    let custom = env.root.join("custom");
+    fs::create_dir(&custom).unwrap();
+    let db = custom.join("workspace.fls");
+    let custom_routes = custom.join("fl-wire-routes.json");
+    let default_routes = env.root.join("fl-wire-routes.json");
+    let write_route = |path: &Path, persona, thread: &str| {
+        let mut table = RouteTable::default();
+        table.upsert_explicit(
+            persona,
+            VendorRoute::codex(thread.into(), Some(env.work_dir.clone())),
+            fl_exec::stamp::now(),
+        );
+        table.save(Some(path)).unwrap();
+    };
+    let registered = "10000000-0000-4000-8000-000000000001";
+    let discovered = "10000000-0000-4000-8000-000000000002";
+    write_route(&custom_routes, "ferris", registered);
+    write_route(
+        &default_routes,
+        "default-route",
+        "10000000-0000-4000-8000-000000000003",
+    );
+    let default_before = fs::read(&default_routes).unwrap();
+
+    let codex = env.root.join(".codex");
+    fs::create_dir(&codex).unwrap();
+    fs::write(
+        codex.join("session_index.jsonl"),
+        json!({"id": discovered, "agentName": "scanned-agent", "cwd": env.work_dir}).to_string(),
+    )
+    .unwrap();
+    let fl = || {
+        let mut cmd = env.fl();
+        cmd.arg("--db")
+            .arg(&db)
+            .env_remove("FL_WIRE_ROUTES")
+            .env_remove("FL_WIRE_DISABLE_HOST_DISCOVERY")
+            .env_remove("CODEX_HOME");
+        cmd
+    };
+    let (_hub, base) = serve_test_hub(fl(), &[]);
+    let sessions = hub_get(&base, "/api/v1/sessions");
+    let sessions = sessions["sessions"].as_array().unwrap();
+    for id in [registered, discovered] {
+        assert!(
+            sessions.iter().any(|session| session["id"] == id),
+            "{sessions:?}"
+        );
+    }
+    assert!(
+        sessions
+            .iter()
+            .all(|session| session["persona"] != "default-route")
+    );
+
+    // Boot reconciliation must save the scan in the same file the Wire CLI reads.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while RouteTable::load(Some(&custom_routes))
+        .get("scanned-agent")
+        .is_none()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Hub did not save its discovery scan to the custom route file"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut wire = fl();
+    wire.args(["wire", "status", "--json"]);
+    let status = run_json(wire);
+    let routes = status["routes"].as_array().unwrap();
+    for persona in ["ferris", "scanned-agent"] {
+        assert!(
+            routes.iter().any(|route| route["persona"] == persona),
+            "{status}"
+        );
+    }
+    assert_eq!(fs::read(default_routes).unwrap(), default_before);
+}
+
 #[cfg(unix)]
 #[test]
 fn runtime_account_probes_suppress_updates_in_their_vendor_launchers() {

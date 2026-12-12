@@ -1015,6 +1015,14 @@ impl HubState {
         }
     }
 
+    pub(crate) fn route_files(&self) -> discovery::RouteFiles<'_> {
+        discovery::RouteFiles {
+            home_override: self.config.home_override.as_deref(),
+            primary_override: self.wire_routes_path.as_deref(),
+            socket: Some(&self.wire_socket),
+        }
+    }
+
     pub fn set_wire_socket(&self, socket: Option<PathBuf>) {
         *self.wire_socket.lock().unwrap_or_else(|e| e.into_inner()) = socket;
     }
@@ -1305,9 +1313,10 @@ impl HubState {
 
     /// Account quota for `session_id`, including the 60-second direct vendor probe cache.
     pub fn session_quota_usage(&self, session_id: &str) -> Option<SessionQuotaUsage> {
-        discovery::read_session_quota_usage_with_home(
+        discovery::read_session_quota_usage_with_reads(
             session_id,
-            self.config.home_override.as_deref(),
+            self.route_files(),
+            &mut discovery::TranscriptReads::default(),
         )
     }
 
@@ -1355,7 +1364,7 @@ impl HubState {
     ) -> Option<(QueuedOperatorPrompt, Vec<QueuedOperatorPrompt>)> {
         let observed = discovery::lookup_one_route_session(
             &discovery::DiscoveryStoreSnapshot::default(),
-            self.config.home_override.as_deref(),
+            self.route_files(),
             session_key,
         );
         let intended_codex_thread_id = match &observed {
@@ -2430,7 +2439,7 @@ impl HubState {
         snap: &discovery::DiscoveryStoreSnapshot,
     ) -> bool {
         let home = self.config.home_override.as_deref();
-        let sessions = discovery::lookup_sessions(snap, home);
+        let sessions = discovery::lookup_sessions(snap, self.route_files());
         let turns = discovery::transcript_observation_from_sessions(
             session_id,
             &sessions,
@@ -2450,7 +2459,7 @@ impl HubState {
         let turns = discovery::read_session_transcript_observation_from_snapshot(
             session_key,
             &snap,
-            self.config.home_override.as_deref(),
+            self.route_files(),
         );
         self.mark_session_in_flight_from_observation(session_key, turns.as_deref());
     }
@@ -2604,7 +2613,7 @@ impl HubState {
         let turns = discovery::read_session_transcript_observation_from_snapshot(
             session_key,
             &snap,
-            self.config.home_override.as_deref(),
+            self.route_files(),
         );
         self.mark_session_in_flight_from_observation(session_key, turns.as_deref());
     }
@@ -11403,7 +11412,10 @@ mod tests {
                     cwd: Some(home.clone()),
                 },
             );
-            discovery::note_route_file_scan(Some(&home), Instant::now());
+            discovery::note_route_file_scan(
+                crate::discovery::RouteFiles::for_home(Some(&home)),
+                Instant::now(),
+            );
         });
     }
 
@@ -11468,7 +11480,10 @@ mod tests {
                     cwd: Some(home.clone()),
                 },
             );
-            discovery::note_route_file_scan(Some(&home), Instant::now());
+            discovery::note_route_file_scan(
+                crate::discovery::RouteFiles::for_home(Some(&home)),
+                Instant::now(),
+            );
         });
 
         let accepted = post_prompt(
@@ -11923,7 +11938,10 @@ mod tests {
                     }
                 }
                 install(&home);
-                discovery::note_route_file_scan(Some(&home), Instant::now());
+                discovery::note_route_file_scan(
+                    crate::discovery::RouteFiles::for_home(Some(&home)),
+                    Instant::now(),
+                );
             });
         }
         if late_active {
