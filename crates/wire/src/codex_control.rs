@@ -126,7 +126,7 @@ impl CodexReadSession {
             }
             let crate::unique_json::UniqueJson(mut reply) = self
                 .ws
-                .recv_json()
+                .recv_native_json(self.deadline)
                 .map_err(|_| format!("could not read unambiguous Codex {method} evidence"))?;
             if std::time::Instant::now() >= self.deadline {
                 return Err(format!("Codex {method} timed out"));
@@ -176,9 +176,11 @@ impl CodexReadSession {
             let data = page["data"]
                 .as_array()
                 .ok_or("missing Codex archived thread list")?;
-            cursor = match &page["nextCursor"] {
-                Value::Null => None,
-                Value::String(next) if !next.is_empty() && seen_cursors.insert(next.clone()) => {
+            cursor = match page.get("nextCursor") {
+                Some(Value::Null) => None,
+                Some(Value::String(next))
+                    if !next.is_empty() && seen_cursors.insert(next.clone()) =>
+                {
                     Some(next.clone())
                 }
                 _ => return Err("invalid Codex archive cursor".into()),
@@ -199,7 +201,8 @@ impl CodexReadSession {
 /// Read-only diagnostics after a typed NotLoaded refusal or a queue that could not spawn.
 /// Archive proof requires unambiguous evidence from both requests within one deadline.
 #[cfg(unix)]
-pub fn diagnose_unloaded_codex_thread(
+pub(crate) fn diagnose_unloaded_codex_thread(
+    socket: &Path,
     binding: DirectRouteBinding<'_>,
 ) -> Option<CodexThreadUnavailable> {
     const ARCHIVE_LOOKUP_TIMEOUT: Duration = Duration::from_millis(750);
@@ -211,8 +214,7 @@ pub fn diagnose_unloaded_codex_thread(
         .cwd()
         .filter(|cwd| cwd.is_absolute())
         .and_then(Path::to_str)?;
-    let socket = resolve_control_socket_for_home(None).ok().flatten()?;
-    let mut session = CodexReadSession::connect(&socket, ARCHIVE_LOOKUP_TIMEOUT).ok()?;
+    let mut session = CodexReadSession::connect(socket, ARCHIVE_LOOKUP_TIMEOUT).ok()?;
     let thread = session.read_thread(thread_id).ok()?;
     if thread["id"].as_str() != Some(thread_id)
         || thread["cwd"].as_str() != Some(cwd)
@@ -228,7 +230,10 @@ pub fn diagnose_unloaded_codex_thread(
 }
 
 #[cfg(not(unix))]
-pub fn diagnose_unloaded_codex_thread(_: DirectRouteBinding<'_>) -> Option<CodexThreadUnavailable> {
+pub(crate) fn diagnose_unloaded_codex_thread(
+    _: &Path,
+    _: DirectRouteBinding<'_>,
+) -> Option<CodexThreadUnavailable> {
     None
 }
 
@@ -447,9 +452,10 @@ mod tests {
     fn archive_page_validates_cursor_before_accepting_exact_match() {
         let dir = TempDir::new().unwrap();
         for (cursor, expected) in [
-            (Value::Null, Ok(true)),
-            (json!("next-page"), Ok(true)),
-            (json!(42), Err("invalid Codex archive cursor".into())),
+            (Some(Value::Null), Ok(true)),
+            (Some(json!("next-page")), Ok(true)),
+            (Some(json!(42)), Err("invalid Codex archive cursor".into())),
+            (None, Err("invalid Codex archive cursor".into())),
         ] {
             let (socket, server) = fake_server::spawn(dir.path(), move |connection| {
                 connection.handshake();
@@ -459,16 +465,11 @@ mod tests {
                 let request = connection.expect_json();
                 assert_eq!(request["method"], "thread/list");
                 assert_eq!(request["params"]["archived"], true);
-                connection.send_text(
-                    &json!({
-                        "id": request["id"],
-                        "result": {
-                            "data": [{"id": "thread-fixture", "cwd": "/fixture"}],
-                            "nextCursor": cursor
-                        }
-                    })
-                    .to_string(),
-                );
+                let mut page = json!({"data": [{"id": "thread-fixture", "cwd": "/fixture"}]});
+                if let Some(cursor) = cursor {
+                    page["nextCursor"] = cursor;
+                }
+                connection.send_text(&json!({"id": request["id"], "result": page}).to_string());
             });
             let mut session = CodexReadSession::connect(&socket, SHORT).unwrap();
             assert_eq!(
@@ -479,6 +480,56 @@ mod tests {
             server.join().unwrap();
             std::fs::remove_file(socket).unwrap();
         }
+    }
+
+    #[test]
+    fn native_rpc_skips_binary_and_reassembles_fragmented_text_with_control_frames() {
+        let dir = TempDir::new().unwrap();
+        let (socket, server) = fake_server::spawn(dir.path(), |connection| {
+            connection.handshake();
+            assert_eq!(connection.expect_json()["method"], "initialize");
+            connection.send_text(r#"{"id":1,"result":{}}"#);
+            assert_eq!(connection.expect_json()["method"], "initialized");
+            assert_eq!(connection.expect_json()["method"], "thread/read");
+            connection.send_frame(true, 2, br#"{"id":2,"result":{"thread":{"id":"forged"}}}"#);
+            connection.send_frame(false, 2, b"ignored");
+            connection.send_frame(true, 0, b" binary");
+            connection.send_frame(false, 1, br#"{"id":2,"result":{"thread":{"id":"exact"#);
+            connection.send_frame(true, 9, b"fixture ping");
+            connection.send_frame(false, 0, b"-");
+            connection.send_frame(true, 0, br#"thread"}}}"#);
+            let pong = connection.read_client_frame().expect("pong");
+            assert_eq!(pong.opcode, 10);
+            assert_eq!(pong.payload, b"fixture ping");
+        });
+        let mut session = CodexReadSession::connect(&socket, CODEX_QUEUE_INSPECT_TIMEOUT).unwrap();
+        assert_eq!(
+            session.read_thread("exact-thread").unwrap()["id"],
+            "exact-thread"
+        );
+        drop(session);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn native_rpc_rejects_fragments_over_the_cumulative_limit() {
+        let dir = TempDir::new().unwrap();
+        let (socket, server) = fake_server::spawn(dir.path(), |connection| {
+            connection.handshake();
+            assert_eq!(connection.expect_json()["method"], "initialize");
+            let start = br#"{"id":1,"result":{"padding":""#;
+            let mut part = vec![b'x'; 512 * 1024];
+            part[..start.len()].copy_from_slice(start);
+            connection.send_frame(false, 1, &part);
+            connection.send_frame(false, 0, &vec![b'x'; 512 * 1024]);
+            connection.send_frame(true, 0, br#""}}"#);
+        });
+        let error = CodexReadSession::connect(&socket, SHORT).err().unwrap();
+        assert_eq!(
+            error,
+            "could not read unambiguous Codex initialize evidence"
+        );
+        server.join().unwrap();
     }
 
     #[test]

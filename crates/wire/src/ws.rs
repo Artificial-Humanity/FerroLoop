@@ -389,39 +389,47 @@ impl WsStream {
     /// Read one frame. A read timeout or `WouldBlock` can surface part-way through a frame; the
     /// bytes already read are kept, and calling `read_frame` again resumes the same frame.
     pub fn read_frame(&mut self) -> Result<WsFrame, WsError> {
-        self.read_frame_with(Transport::read)
+        self.read_frame_with(Transport::read, None)
+            .map(|(frame, _)| frame)
     }
 
     pub(crate) fn read_peer_frame(&mut self) -> Result<WsFrame, WsError> {
-        self.read_frame_with(|transport, buf| match transport {
-            Transport::Plain(socket) => socket.read(buf),
-            #[cfg(unix)]
-            Transport::Unix(..) => Err(io::ErrorKind::Unsupported.into()),
-            // StreamOwned::read tries to flush queued output first. In peer mode inbound
-            // TLS records must remain readable while the socket cannot accept writes.
-            Transport::Tls(stream) => loop {
-                match stream.conn.reader().read(buf) {
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    result => break result,
-                }
-                stream.conn.read_tls(&mut stream.sock)?;
-                stream
-                    .conn
-                    .process_new_packets()
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        self.read_frame_with(
+            |transport, buf| match transport {
+                Transport::Plain(socket) => socket.read(buf),
+                #[cfg(unix)]
+                Transport::Unix(..) => Err(io::ErrorKind::Unsupported.into()),
+                // StreamOwned::read tries to flush queued output first. In peer mode inbound
+                // TLS records must remain readable while the socket cannot accept writes.
+                Transport::Tls(stream) => loop {
+                    match stream.conn.reader().read(buf) {
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        result => break result,
+                    }
+                    stream.conn.read_tls(&mut stream.sock)?;
+                    stream
+                        .conn
+                        .process_new_packets()
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                },
             },
-        })
+            None,
+        )
+        .map(|(frame, _)| frame)
     }
 
     fn read_frame_with(
         &mut self,
         read: impl Fn(&mut Transport, &mut [u8]) -> io::Result<usize>,
-    ) -> Result<WsFrame, WsError> {
+        fragmented_message_limit: Option<usize>,
+    ) -> Result<(WsFrame, bool), WsError> {
         loop {
-            if let Some((frame, used)) = parse_frame(&self.rbuf, self.is_client)? {
+            if let Some((frame, fin, used)) =
+                parse_frame(&self.rbuf, self.is_client, fragmented_message_limit)?
+            {
                 self.rbuf.drain(..used);
                 self.last_rx = Instant::now();
-                return Ok(frame);
+                return Ok((frame, fin));
             }
             let mut chunk = [0u8; 8192];
             let n = match read(&mut self.transport, &mut chunk) {
@@ -573,6 +581,52 @@ impl WsStream {
         }
     }
 
+    /// Native control RPCs accept only complete text messages as JSON evidence.
+    #[cfg(unix)]
+    pub(crate) fn recv_native_json<T: DeserializeOwned>(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<T, WsError> {
+        // Match the native Codex client's limit for a single message, including its fragments.
+        const MAX_MESSAGE: usize = 1024 * 1024;
+        let mut partial: Option<WsFrame> = None;
+        loop {
+            time_remaining(deadline)?;
+            let (frame, fin) = self.read_frame_with(Transport::read, Some(MAX_MESSAGE))?;
+            let complete = match frame.opcode {
+                WsOpcode::Ping => {
+                    self.write_frame(WsOpcode::Pong, &frame.payload)?;
+                    continue;
+                }
+                WsOpcode::Pong => continue,
+                WsOpcode::Close => return Err(WsError::Closed),
+                WsOpcode::Text | WsOpcode::Binary => {
+                    if partial.is_some() {
+                        return Err(WsError::Protocol(
+                            "new data frame inside a fragmented message".into(),
+                        ));
+                    }
+                    frame
+                }
+                WsOpcode::Continuation => {
+                    let Some(mut message) = partial.take() else {
+                        return Err(WsError::Protocol("stray continuation frame".into()));
+                    };
+                    if message.payload.len() + frame.payload.len() > MAX_MESSAGE {
+                        return Err(WsError::Protocol("native message exceeds 1 MiB".into()));
+                    }
+                    message.payload.extend_from_slice(&frame.payload);
+                    message
+                }
+            };
+            if !fin {
+                partial = Some(complete);
+            } else if complete.opcode == WsOpcode::Text {
+                return Ok(serde_json::from_slice(&complete.payload)?);
+            }
+        }
+    }
+
     pub fn send_ping(&mut self, payload: &[u8]) -> Result<(), WsError> {
         self.write_frame(WsOpcode::Ping, payload)
     }
@@ -585,7 +639,11 @@ impl WsStream {
 /// Parse the frame at the start of `buf`: `Ok(None)` when more bytes are needed, else the frame
 /// and how many bytes it used. Everything that can be refused from the header alone is refused
 /// before the payload is waited for.
-fn parse_frame(buf: &[u8], is_client: bool) -> Result<Option<(WsFrame, usize)>, WsError> {
+fn parse_frame(
+    buf: &[u8],
+    is_client: bool,
+    fragmented_message_limit: Option<usize>,
+) -> Result<Option<(WsFrame, bool, usize)>, WsError> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -629,14 +687,15 @@ fn parse_frame(buf: &[u8], is_client: bool) -> Result<Option<(WsFrame, usize)>, 
             "control frame is fragmented or longer than 125 bytes".into(),
         ));
     }
-    if !is_control && !fin {
+    if !is_control && !fin && fragmented_message_limit.is_none() {
         return Err(WsError::Protocol(
             "fragmented messages are not supported".into(),
         ));
     }
-    if len > MAX_FRAME_PAYLOAD {
+    let limit = fragmented_message_limit.unwrap_or(MAX_FRAME_PAYLOAD);
+    if len > limit {
         return Err(WsError::Protocol(format!(
-            "frame payload {len} exceeds maximum ({MAX_FRAME_PAYLOAD})"
+            "frame payload {len} exceeds maximum ({limit})"
         )));
     }
     let mut mask = [0u8; 4];
@@ -656,7 +715,7 @@ fn parse_frame(buf: &[u8], is_client: bool) -> Result<Option<(WsFrame, usize)>, 
             *b ^= mask[i & 3];
         }
     }
-    Ok(Some((WsFrame { opcode, payload }, pos + len)))
+    Ok(Some((WsFrame { opcode, payload }, fin, pos + len)))
 }
 
 fn split_host_port(host_port: &str, default_port: u16) -> Option<(&str, u16)> {
@@ -1101,7 +1160,7 @@ mod tests {
                 wait_to_read.recv_timeout(timeout).unwrap();
                 let mut encoded = vec![0; frame_len];
                 stream.read_exact(&mut encoded).unwrap();
-                let (received, used) = parse_frame(&encoded, false).unwrap().unwrap();
+                let (received, _, used) = parse_frame(&encoded, false, None).unwrap().unwrap();
                 assert_eq!(used, frame_len);
                 assert_eq!(received.opcode, WsOpcode::Binary);
                 assert_eq!(&received.payload, expected);

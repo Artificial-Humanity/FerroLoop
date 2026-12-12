@@ -12872,6 +12872,7 @@ mod tests {
             "FL_WIRE_CODEX_BIN",
             "FL_WIRE_CODEX_CONTROL_SOCK",
             "FL_WIRE_TMUX_BIN",
+            "CODEX_HOME",
         ]
         .map(|key| RestoreEnv(key, std::env::var_os(key)));
         let thread = "73000000-0000-4000-8000-000000000001";
@@ -12894,13 +12895,19 @@ mod tests {
             (false, not_loaded, "duplicate_result", Some("unloaded")),
             (false, not_loaded, "duplicate_rpc_id", Some("unloaded")),
             (false, not_loaded, "archive_timeout", Some("unloaded")),
+            (false, not_loaded, "missing_cursor", Some("unloaded")),
+            (false, not_loaded, "wrong_thread", None),
+            (true, not_loaded, "duplicate_read_cwd", None),
             (false, idle, "archived", Some("archived")),
             (true, idle, "unloaded", Some("unloaded")),
             (true, idle, "wrong_thread", None),
+            (true, idle, "missing_child_endpoint", None),
             (false, None, "archived", Some("archived")),
             (false, None, "wrong_thread", None),
             (false, None, "duplicate_read_cwd", None),
             (false, None, "text_only", None),
+            (false, None, "missing_child_endpoint", None),
+            (true, None, "relative_child_home", None),
             (true, None, "archived", Some("archived")),
             (true, None, "unloaded", Some("unloaded")),
             (true, None, "wrong_thread", None),
@@ -12938,7 +12945,21 @@ mod tests {
             let socket = tmp.path().join("control.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             listener.set_nonblocking(true).unwrap();
+            let child_home = tmp.path().join("cli-codex-home");
+            let child_endpoint = child_home.join("app-server-control/app-server-control.sock");
+            let child_listener =
+                (!matches!(proof, "missing_child_endpoint" | "relative_child_home")).then(|| {
+                    fs::create_dir_all(child_endpoint.parent().unwrap()).unwrap();
+                    let listener = UnixListener::bind(&child_endpoint).unwrap();
+                    listener.set_nonblocking(true).unwrap();
+                    listener
+                });
             unsafe {
+                if proof == "relative_child_home" {
+                    std::env::set_var("CODEX_HOME", "cli-codex-home");
+                } else {
+                    std::env::set_var("CODEX_HOME", &child_home);
+                }
                 std::env::set_var("FL_WIRE_CODEX_BIN", &binary);
                 std::env::set_var("FL_WIRE_CODEX_CONTROL_SOCK", &socket);
                 std::env::set_var("FL_WIRE_TMUX_BIN", tmp.path().join("no-tmux-process"));
@@ -12960,13 +12981,14 @@ mod tests {
                 fs::write(rollout, rows).unwrap();
             }
             let (probe_finished, wait_for_probe) = std::sync::mpsc::channel();
-            let server = (!spawned).then(|| {
-                let server_listener = listener.try_clone().unwrap();
+            let server = (!spawned && (send_now || child_listener.is_some())).then(|| {
+                let steer_listener = listener.try_clone().unwrap();
+                let queue_listener = child_listener.as_ref().map(|listener| listener.try_clone().unwrap());
                 std::thread::spawn(move || {
-                    let accept = || {
+                    let accept = |listener: &UnixListener| {
                         let deadline = Instant::now() + Duration::from_secs(5);
                         loop {
-                            match server_listener.accept() {
+                            match listener.accept() {
                                 Ok((stream, _)) => break stream,
                                 Err(error)
                                     if error.kind() == std::io::ErrorKind::WouldBlock
@@ -12983,7 +13005,7 @@ mod tests {
                         "id":thread,"cwd":cwd,"status":{"type":"notLoaded"}
                     }});
                     if let Some(status) = steer_status {
-                        let methods = serve_mock_codex_control(accept(), |request| {
+                        let methods = serve_mock_codex_control(accept(&steer_listener), |request| {
                             Some(match request["method"].as_str().unwrap() {
                                 "initialize" => json!({}),
                                 "thread/read" => {
@@ -12998,7 +13020,14 @@ mod tests {
                         });
                         assert_eq!(methods, ["initialize", "initialized", "thread/read"]);
                     }
-                    let methods = serve_mock_codex_control_raw(accept(), |request| {
+                    let probe_listener = if steer_refused {
+                        &steer_listener
+                    } else if let Some(listener) = &queue_listener {
+                        listener
+                    } else {
+                        return;
+                    };
+                    let methods = serve_mock_codex_control_raw(accept(probe_listener), |request| {
                         let id = &request["id"];
                         let matching_list = json!({"data":[{"id":thread,"cwd":cwd}],"nextCursor":null});
                         let result = match request["method"].as_str().unwrap() {
@@ -13038,6 +13067,7 @@ mod tests {
                                         page
                                     }
                                     ("unloaded", None) => json!({"data":[],"nextCursor":null}),
+                                    ("missing_cursor", None) => json!({"data":[{"id":thread,"cwd":cwd}]}),
                                     ("archive_timeout", None) => {
                                         // Keep the connection open until the client times out.
                                         wait_for_probe.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -13054,13 +13084,13 @@ mod tests {
                                     ("duplicate_list_cwd", None) => {
                                         let cwd = json!(cwd);
                                         return Some(format!(
-                                            r#"{{"id":{id},"result":{{"data":[{{"id":"{thread}","cwd":"/private/conflict","cwd":{cwd}}}]}}}}"#
+                                            r#"{{"id":{id},"result":{{"data":[{{"id":"{thread}","cwd":"/private/conflict","cwd":{cwd}}}],"nextCursor":null}}}}"#
                                         ).into_bytes());
                                     }
                                     ("duplicate_list_id", None) => {
                                         let cwd = json!(cwd);
                                         return Some(format!(
-                                            r#"{{"id":{id},"result":{{"data":[{{"id":"{other_thread}","id":"{thread}","cwd":{cwd}}}]}}}}"#
+                                            r#"{{"id":{id},"result":{{"data":[{{"id":"{other_thread}","id":"{thread}","cwd":{cwd}}}],"nextCursor":null}}}}"#
                                         ).into_bytes());
                                     }
                                     ("duplicate_result", None) => return Some(format!(
@@ -13137,10 +13167,11 @@ mod tests {
                 if steer_refused {
                     assert_eq!(
                         error,
-                        if expected == Some("archived") {
-                            archived_error
-                        } else {
-                            unloaded_error
+                        match expected {
+                            Some("archived") => archived_error,
+                            Some("unloaded") => unloaded_error,
+                            _ =>
+                                "Codex steering refused at ThreadRead: thread/read did not prove an active thread accepting direct input",
                         }
                     );
                 } else {
@@ -13254,10 +13285,13 @@ mod tests {
                     1,
                 );
             }
-            assert_eq!(
-                listener.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
+            for listener in std::iter::once(&listener).chain(child_listener.iter()) {
+                assert_eq!(
+                    listener.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock,
+                    "{proof}"
+                );
+            }
         }
     }
 

@@ -65,11 +65,11 @@ use fl_store::registry_authority::RegistryAuthorityIdentity;
 use fl_wire::CodexThreadUnavailable;
 use fl_wire::daemon::WorkspaceReceiptAck;
 use fl_wire::dispatcher::{
-    ClaudeBoundError, CodexNativeQueueReceipt, CodexSteerError, CodexSteerRefusalReason,
-    CodexSteerStage, MAX_DELIVER, OperatorPromptError as WireOperatorPromptError,
-    OperatorPromptIntent, OperatorPromptOutcome, PushError, SessionResetMode,
-    clear_or_reforge_session, deliver_to_live_grok_pane, preflight_session_reset,
-    push_operator_prompt_to_route, push_operator_prompt_with_receipt, push_to_route_for_receipt,
+    ClaudeBoundError, CodexNativeQueueReceipt, CodexSteerError, MAX_DELIVER,
+    OperatorPromptError as WireOperatorPromptError, OperatorPromptIntent, OperatorPromptOutcome,
+    PushError, SessionResetMode, clear_or_reforge_session, deliver_to_live_grok_pane,
+    preflight_session_reset, push_operator_prompt_to_route, push_operator_prompt_with_receipt,
+    push_to_route_for_receipt,
 };
 use fl_wire::hosted_recovery_notice::NOTICE_STATE_SLUG_PREFIX;
 use fl_wire::identity::{
@@ -6654,10 +6654,10 @@ enum OperatorPromptError {
     Push(PushError),
     #[error("{0}")]
     Steer(CodexSteerError),
-    #[error("{diagnosis}")]
+    #[error("{}", diagnosis.map(|detail| detail.to_string()).unwrap_or_else(|| refusal.to_string()))]
     CodexSteerNotLoaded {
         refusal: CodexSteerError,
-        diagnosis: CodexThreadUnavailable,
+        diagnosis: Option<CodexThreadUnavailable>,
     },
     #[error("{message}")]
     CodexQueueNotSpawned {
@@ -7021,32 +7021,17 @@ fn dispatch_operator_prompt_with_intent_for_session(
                     outcome
                 })
                 .map_err(|error| {
-                    let diagnose = || {
-                        route
-                            .codex_binding()
-                            .and_then(fl_wire::diagnose_unloaded_codex_thread)
-                    };
                     let error = match error {
                         WireOperatorPromptError::Push(error) => return error,
-                        WireOperatorPromptError::CodexQueueNotSpawned(message) => {
-                            OperatorPromptError::CodexQueueNotSpawned {
-                                message,
-                                diagnosis: diagnose(),
-                            }
+                        WireOperatorPromptError::CodexQueueNotSpawned { message, diagnosis } => {
+                            OperatorPromptError::CodexQueueNotSpawned { message, diagnosis }
                         }
                         WireOperatorPromptError::CodexQueueUnconfirmed(message) => {
                             OperatorPromptError::CodexQueueUnconfirmed(message)
                         }
-                        WireOperatorPromptError::Steer(
-                            refusal @ CodexSteerError::Refused {
-                                stage: CodexSteerStage::ThreadRead,
-                                reason: CodexSteerRefusalReason::NotLoaded,
-                                ..
-                            },
-                        ) => OperatorPromptError::CodexSteerNotLoaded {
-                            refusal,
-                            diagnosis: diagnose().unwrap_or(CodexThreadUnavailable::Unloaded),
-                        },
+                        WireOperatorPromptError::CodexSteerNotLoaded { refusal, diagnosis } => {
+                            OperatorPromptError::CodexSteerNotLoaded { refusal, diagnosis }
+                        }
                         WireOperatorPromptError::Steer(error) => OperatorPromptError::Steer(error),
                     };
                     let message = error.to_string();
@@ -7194,7 +7179,11 @@ fn with_operator_delivery(
                         .refusal_reason()
                         .map(|r| json!(format!("{r:?}")))
                         .unwrap_or(Value::Null);
-                    if let OperatorPromptError::CodexSteerNotLoaded { diagnosis, .. } = error {
+                    if let OperatorPromptError::CodexSteerNotLoaded {
+                        diagnosis: Some(diagnosis),
+                        ..
+                    } = error
+                    {
                         fields["codex_thread_unavailable"] = json!(diagnosis);
                     }
                 }
@@ -7285,8 +7274,9 @@ fn complete_operator_queue_item(
             None,
             None,
         ),
-        Err(error @ OperatorPromptError::CodexSteerNotLoaded { diagnosis, .. }) => state
-            .hold_refused_queued_prompt(key, id, error.to_string(), None, None, Some(*diagnosis)),
+        Err(error @ OperatorPromptError::CodexSteerNotLoaded { diagnosis, .. }) => {
+            state.hold_refused_queued_prompt(key, id, error.to_string(), None, None, *diagnosis)
+        }
         Err(error @ OperatorPromptError::CodexQueueNotSpawned { diagnosis, .. }) => state
             .hold_refused_queued_prompt(
                 key,
