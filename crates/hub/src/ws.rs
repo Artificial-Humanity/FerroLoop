@@ -207,7 +207,7 @@ impl HubServer {
         self
     }
 
-    /// Use the route path resolved by the launcher for its Wire daemon.
+    /// Use the launcher’s Wire route file for Hub lookups, discovery and route writes.
     #[must_use]
     pub fn with_wire_routes_path(mut self, path: PathBuf) -> Self {
         self.state.wire_routes_path = Some(path);

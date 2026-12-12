@@ -1268,7 +1268,7 @@ fn a_spun_up_muse_resolves_to_its_tmux_window_before_it_has_a_transcript() {
         // The window the launch opened, as tmux lists it. No transcript exists yet.
         let query = RouteQuery::persona("muselaunch", &out.session_id);
         let _tmux = FakeTmuxWindows::install(home.path(), &["muse:muselaunch", "Other:zsh"]);
-        let route = lookup_route(Some(home.path()), query)
+        let route = lookup_route(RouteFiles::for_home(Some(home.path())), query)
             .expect("the window makes a route")
             .into_route();
 
@@ -1296,7 +1296,10 @@ fn without_the_window_a_muse_with_no_transcript_has_no_route() {
         let out = spin(&store, &fake.env(home.path()), "museabsent", "muse");
         let query = RouteQuery::persona("museabsent", &out.session_id);
         let _tmux = FakeTmuxWindows::install(home.path(), &["Other:muse"]);
-        assert_eq!(lookup_route(Some(home.path()), query), None);
+        assert_eq!(
+            lookup_route(RouteFiles::for_home(Some(home.path())), query),
+            None
+        );
     });
 }
 

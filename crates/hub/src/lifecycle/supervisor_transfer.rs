@@ -44,7 +44,7 @@ impl SupervisorTransfer {
             .and_then(|config| config.daemon.clone())
             .ok_or_else(|| LifecycleError::Conflict("missing native daemon evidence".into()))?;
         let mut prior_routes = BTreeMap::new();
-        for path in route_table_paths(env.home_override) {
+        for path in env.route_files().cleanup_paths() {
             let routes = RouteTable::load_for_write(Some(&path))
                 .map_err(|e| LifecycleError::Store(e.to_string()))?;
             if let Some(entry) = routes.get(persona) {
@@ -211,8 +211,8 @@ type LockedRoutes = Vec<(std::fs::File, PathBuf, RouteTable)>;
 fn locked_routes(env: &LifecycleEnv<'_>) -> Result<LockedRoutes, LifecycleError> {
     // Default and legacy paths can coincide. Keep every writer locked through the
     // assignment decision and file updates so a replacement cannot be retired in between.
-    route_table_paths(env.home_override)
-        .into_iter()
+    env.route_files()
+        .cleanup_paths()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|path| {
@@ -307,8 +307,9 @@ pub(super) fn prepare_handshake<S: StateStore>(
 ) -> Result<bool, LifecycleError> {
     let state = load_hosted_respawn_state(store, &record.session_id)?;
     let transfer = allocation(record, &state)?;
-    let route = route_table_paths(env.home_override)
-        .into_iter()
+    let route = env
+        .route_files()
+        .cleanup_paths()
         .next()
         .and_then(|path| RouteTable::load(Some(&path)).get(&record.persona).cloned())
         .filter(|entry| transfer.owns_route(record, entry));

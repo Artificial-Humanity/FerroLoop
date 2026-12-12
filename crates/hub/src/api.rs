@@ -87,12 +87,12 @@ use crate::auth::{
 };
 use crate::cloud_adapters;
 use crate::discovery::{
-    DiscoveredSessionSummary, DiscoveryStoreSnapshot, TranscriptObservation, TranscriptReads,
-    context_usage_from_sessions, discover_route_sessions_without_model_info,
-    discover_sessions_from_snapshot, list_git_worktrees, lookup_one_route_session, lookup_sessions,
-    observe_transcript_from_sessions, read_session_quota_usage_with_reads,
-    read_session_transcript_from_snapshot, read_worktree_diff, scan_cargo_architecture_conformance,
-    snapshot_discovery_names, snapshot_discovery_store, transcript_observation_from_sessions,
+    DiscoveredSessionSummary, DiscoveryStoreSnapshot, RouteFiles, TranscriptObservation,
+    TranscriptReads, context_usage_from_sessions, discover_sessions_impl, list_git_worktrees,
+    lookup_one_route_session, lookup_sessions, observe_transcript_from_sessions,
+    read_session_quota_usage_with_reads, read_transcript_from_route_files, read_worktree_diff,
+    scan_cargo_architecture_conformance, snapshot_discovery_names, snapshot_discovery_store,
+    transcript_observation_from_sessions,
 };
 use crate::github_pr;
 use crate::lifecycle::{
@@ -1379,10 +1379,8 @@ fn handle_get_sessions(state: &HubState) -> HttpResponse {
     let Ok(snap) = state.cached_discovery_snapshot() else {
         return store_open_failure();
     };
-    let sessions = state.with_model_overrides(discover_sessions_from_snapshot(
-        &snap,
-        state.config.home_override.as_deref(),
-    ));
+    let sessions =
+        state.with_model_overrides(discover_sessions_impl(&snap, state.route_files(), true));
     HttpResponse::json(200, json!({ "sessions": sessions }))
 }
 
@@ -1526,10 +1524,8 @@ fn handle_get_agents(state: &HubState, req: &HttpRequest) -> HttpResponse {
     let Ok(snap) = state.cached_discovery_snapshot() else {
         return store_open_failure();
     };
-    let routes = state.with_model_overrides(discover_sessions_from_snapshot(
-        &snap,
-        state.config.home_override.as_deref(),
-    ));
+    let routes =
+        state.with_model_overrides(discover_sessions_impl(&snap, state.route_files(), true));
     HttpResponse::json(
         200,
         json!({
@@ -1582,8 +1578,7 @@ fn handle_get_agents_liveness(state: &HubState, req: &HttpRequest) -> HttpRespon
         return store_open_failure();
     };
     // Liveness reads only `source`, `persona` and `adapter`: no model discovery.
-    let sessions =
-        discover_route_sessions_without_model_info(&snap, state.config.home_override.as_deref());
+    let sessions = lookup_sessions(&snap, state.route_files());
 
     let mut items = Vec::with_capacity(agents.len());
     for (ag, hb) in agents.iter().zip(heartbeats.iter()) {
@@ -2390,12 +2385,13 @@ fn probe_wire_daemon(socket_path: PathBuf, timeout: Duration) -> WireDaemonProbe
 }
 
 fn load_hub_wire_route_table(state: &HubState) -> RouteTable {
-    if let Some(path) = crate::discovery::route_table_path(state.config.home_override.as_deref()) {
-        RouteTable::load(Some(&path))
-    } else if cfg!(test) {
+    if cfg!(test)
+        && state.wire_routes_path.is_none()
+        && crate::discovery::route_table_path(state.config.home_override.as_deref()).is_none()
+    {
         RouteTable::default()
     } else {
-        RouteTable::load(None)
+        state.route_files().load()
     }
 }
 
@@ -2631,7 +2627,8 @@ fn handle_post_wire_send(
     // reached its receiver (`PushError::NotConnected`): nothing was delivered, so it goes to the
     // route a scan finds instead, when that route is different.
     let home = state.config.home_override.as_deref();
-    let saved = RouteTable::load(crate::discovery::route_table_path(home).as_deref());
+    let files = state.route_files();
+    let saved = files.load();
     let mut routes = saved.clone();
     let mut scan_started: Option<Instant> = None;
     let deliverable = |rcpt: &DeliveryReceipt| {
@@ -2646,7 +2643,7 @@ fn handle_post_wire_send(
         .iter()
         .any(|rcpt| routes.get(&rcpt.recipient_name).is_none());
     if !to_deliver.is_empty()
-        && (missing_route || !crate::discovery::saved_routes_fresh(home, Instant::now()))
+        && (missing_route || !crate::discovery::saved_routes_fresh(files, Instant::now()))
     {
         scan_routes_once(&mut routes, home, &mut scan_started);
     }
@@ -2748,7 +2745,7 @@ fn handle_post_wire_send(
         }
     }
     if let Some(started) = scan_started {
-        crate::discovery::save_route_scan(home, &saved, &routes, started);
+        crate::discovery::save_route_scan(files, &saved, &routes, started);
     }
     if any_updated
         && let Ok(store) = state.open_store()
@@ -4220,11 +4217,7 @@ fn discover_session_artifact_candidates_from_snapshot(
         }
     }
 
-    let turns = read_session_transcript_from_snapshot(
-        session_id,
-        snap,
-        state.config.home_override.as_deref(),
-    );
+    let turns = read_transcript_from_route_files(session_id, snap, state.route_files());
     for turn in turns.iter().rev().take(60) {
         let mut remainder = turn.content.as_str();
         while let Some(pos) = remainder.find("file:///") {
@@ -5832,7 +5825,7 @@ fn handle_dynamic_api_routes(
                 let snap = state.cached_discovery_snapshot().unwrap_or_default();
                 let home = state.config.home_override.as_deref();
                 // One route lookup and one read and parse per transcript file serve every step.
-                let sessions = lookup_sessions(&snap, home);
+                let sessions = lookup_sessions(&snap, state.route_files());
                 let mut files = TranscriptReads::default();
                 let (canonical_id, persona) = resolve_session_target_in(&sessions, &session_id);
                 let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical_id);
@@ -5939,16 +5932,22 @@ fn handle_dynamic_api_routes(
                 };
                 let context_usage =
                     context_usage_from_sessions(transcript_target, &sessions, home, &mut files);
-                let quota_usage =
-                    read_session_quota_usage_with_reads(&canonical_id, home, &mut files).or_else(
-                        || {
-                            if canonical_id == session_id {
-                                None
-                            } else {
-                                read_session_quota_usage_with_reads(&session_id, home, &mut files)
-                            }
-                        },
-                    );
+                let quota_usage = read_session_quota_usage_with_reads(
+                    &canonical_id,
+                    state.route_files(),
+                    &mut files,
+                )
+                .or_else(|| {
+                    if canonical_id == session_id {
+                        None
+                    } else {
+                        read_session_quota_usage_with_reads(
+                            &session_id,
+                            state.route_files(),
+                            &mut files,
+                        )
+                    }
+                });
                 let mut body = json!({
                     "session_id": session_id,
                     "turns": turns,
@@ -5977,7 +5976,7 @@ fn handle_dynamic_api_routes(
                 drain_ready_session_queues(state);
                 let snap = load_discovery_snapshot(state);
                 let home = state.config.home_override.as_deref();
-                let sessions = discover_route_sessions_without_model_info(&snap, home);
+                let sessions = lookup_sessions(&snap, state.route_files());
                 let (resolved_id, persona) = resolve_session_target_in(&sessions, &session_id);
                 let draft_persona = queue_view_persona(&session_id, persona.as_deref());
                 if let Some(legacy) = exact_codex_legacy_queue_key(state, &sessions, &resolved_id) {
@@ -6334,8 +6333,7 @@ fn resolve_session_target_from_snapshot(
     raw_session_id: &str,
 ) -> (String, Option<String>) {
     // Only `id` and `persona` are read, so skip model discovery.
-    let sessions =
-        discover_route_sessions_without_model_info(snap, state.config.home_override.as_deref());
+    let sessions = lookup_sessions(snap, state.route_files());
     resolve_session_target_in(&sessions, raw_session_id)
 }
 
@@ -6408,8 +6406,7 @@ fn resolve_queued_prompt_target(
     requested: &str,
 ) -> (String, Option<String>, Option<String>) {
     let snap = load_discovery_snapshot(state);
-    let sessions =
-        discover_route_sessions_without_model_info(&snap, state.config.home_override.as_deref());
+    let sessions = lookup_sessions(&snap, state.route_files());
     let (canonical, persona) = resolve_session_target_in(&sessions, requested);
     let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical);
     (canonical, persona, legacy)
@@ -6453,7 +6450,7 @@ fn vendor_route_for_session(
     canonical_id: &str,
 ) -> Result<fl_wire::identity::VendorRoute, String> {
     crate::lifecycle::find_route(
-        state.config.home_override.as_deref(),
+        state.route_files(),
         session_route_query(persona, canonical_id),
     )
     .ok_or_else(|| no_route_error(persona, canonical_id))
@@ -6476,7 +6473,7 @@ fn dispatch_to_session_route<T>(
     send: impl FnMut(&fl_wire::identity::VendorRoute) -> Result<T, PushError>,
 ) -> Result<Result<T, String>, String> {
     crate::lifecycle::dispatch_with_rediscovery(
-        state.config.home_override.as_deref(),
+        state.route_files(),
         session_route_query(persona, canonical_id),
         send,
     )
@@ -6596,7 +6593,7 @@ fn legacy_owner_unclassified(item: &crate::QueuedOperatorPrompt) -> bool {
 }
 
 fn drain_composer_probe(
-    home: Option<&std::path::Path>,
+    files: RouteFiles<'_>,
     item: &crate::QueuedOperatorPrompt,
     canonical_id: &str,
 ) -> Option<bool> {
@@ -6613,7 +6610,7 @@ fn drain_composer_probe(
         return None;
     }
     crate::lifecycle::find_route(
-        home,
+        files,
         session_route_query(item.persona.as_deref(), canonical_id),
     )
     .and_then(|route| fl_wire::dispatcher::probe_route_composer_ready(&route))
@@ -6807,7 +6804,7 @@ fn claim_rediscovered_codex_peer(
         .map(|store| snapshot_discovery_names(&store))
         .unwrap_or_default();
     let home = state.config.home_override.as_deref();
-    if lookup_one_route_session(&names, home, &legacy)
+    if lookup_one_route_session(&names, state.route_files(), &legacy)
         .is_some_and(|session| session.id != thread || session.adapter != codex_route::VENDOR_ID)
     {
         return CodexPeerClaim::Unchanged;
@@ -6906,7 +6903,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
     let mut terminal_error = None;
     let mut rediscovered = None;
     let result = crate::lifecycle::dispatch_with_rediscovery_typed(
-        state.config.home_override.as_deref(),
+        state.route_files(),
         session_route_query(persona, session_id),
         |route| {
             match state.prompt_queue_target(session_id) {
@@ -6920,7 +6917,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
                     // at the push boundary, including each rediscovery retry.
                     if !state.session_queue(session_id).is_empty()
                         && crate::lifecycle::rescan_route(
-                            state.config.home_override.as_deref(),
+                            state.route_files(),
                             session_route_query(persona, session_id),
                         )
                         .as_ref()
@@ -7397,7 +7394,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         let sessions = if pinned.is_some() {
             Vec::new()
         } else {
-            lookup_sessions(&snap, home)
+            lookup_sessions(&snap, state.route_files())
         };
         let canonical_id = if let Some(binding) = pinned {
             binding.native_session().to_string()
@@ -7541,7 +7538,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     Err(ClaudeBoundError::Delivery(_)) => None,
                 }
             } else {
-                drain_composer_probe(home, held, &canonical_id)
+                drain_composer_probe(state.route_files(), held, &canonical_id)
             };
             let exhausted =
                 ready != Some(true) && state.mark_hold_retries_exhausted(&session_id, prompt_id);
@@ -7765,7 +7762,7 @@ fn handle_post_queued_prompt_send_now(
             Ok(Some(target)) => (target.session_id, target.persona, None),
             Ok(None) => {
                 let snap = load_discovery_snapshot(state);
-                let sessions = lookup_sessions(&snap, state.config.home_override.as_deref());
+                let sessions = lookup_sessions(&snap, state.route_files());
                 let (canonical, persona) = resolve_session_target_in(&sessions, raw_session_id);
                 let legacy = exact_codex_legacy_queue_key(state, &sessions, &canonical);
                 (canonical, persona, legacy)
@@ -7828,7 +7825,7 @@ fn handle_post_queued_prompt_send_now(
     let codex_session = intended_codex_thread_id.and_then(|thread| {
         lookup_one_route_session(
             &DiscoveryStoreSnapshot::default(),
-            state.config.home_override.as_deref(),
+            state.route_files(),
             thread,
         )
     });
@@ -8210,13 +8207,7 @@ fn handle_post_session_prompt(
     let intended_vendor = fl_wire::identity::parse_hosted_identity(session_id)
         .ok()
         .map(|(vendor, _)| vendor);
-    let source = crate::discovery::route_table_path(home).unwrap_or_else(|| {
-        fl_wire::identity::resolve_routes_path(
-            None,
-            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
-            None,
-        )
-    });
+    let source = state.route_files().primary();
     use fl_wire::vendor_adapter::{ClaudeRegistrationBinding, ClaudeRegistrationError};
     let refuse = |error: &dyn std::fmt::Display| {
         operator_prompt_refusal(
@@ -8391,11 +8382,13 @@ fn handle_post_session_prompt(
         // Transcript lookup can use the pinned native UUID directly. Do not merge
         // passive/legacy route discoveries into this authority path.
         (names, Vec::new(), false)
-    } else if let Some(session) = lookup_one_route_session(&names, home, lookup_target) {
+    } else if let Some(session) =
+        lookup_one_route_session(&names, state.route_files(), lookup_target)
+    {
         (names, vec![session], true)
     } else {
         let snap = load_discovery_snapshot(state);
-        let sessions = lookup_sessions(&snap, home);
+        let sessions = lookup_sessions(&snap, state.route_files());
         (snap, sessions, false)
     };
     let observed_target = discovered_session_target(&sessions, lookup_target.trim());
@@ -8469,9 +8462,12 @@ fn handle_post_session_prompt(
             // that might own the prefixed key.
             !one_route
                 || lookup_target.trim() == legacy.as_str()
-                || lookup_one_route_session(&snap, home, legacy).is_none_or(|session| {
-                    session.id == canonical_session_id && session.adapter == codex_route::VENDOR_ID
-                })
+                || lookup_one_route_session(&snap, state.route_files(), legacy).is_none_or(
+                    |session| {
+                        session.id == canonical_session_id
+                            && session.adapter == codex_route::VENDOR_ID
+                    },
+                )
         });
     let codex_legacy = codex_legacy_key.as_deref();
     // `send_now` bypasses the transcript busy gate. Its dispatch can still take a Codex cursor.
@@ -8865,8 +8861,7 @@ fn handle_post_session_clear(
     // Reset target resolution reads saved metadata only. General discovery can probe
     // terminals, including an unsupported route that is about to refuse the request.
     let snap = load_discovery_snapshot(state);
-    let targets =
-        crate::discovery::saved_reset_targets(&snap, state.config.home_override.as_deref());
+    let targets = crate::discovery::saved_reset_targets(&snap, state.route_files());
     let requested = session_id.trim();
     let Some((canonical_id, persona, route)) = targets.iter().find(|(id, persona, route)| {
         id == requested
@@ -8949,7 +8944,7 @@ fn reset_session_with_prompt(
     prepare_prompt: impl FnOnce() -> Result<String, LifecycleError>,
 ) -> Result<Value, (u16, Value)> {
     let route = match crate::lifecycle::lookup_reset_route_read_only(
-        state.config.home_override.as_deref(),
+        state.route_files(),
         session_route_query(persona, canonical_id),
     ) {
         Some(route) => route,
@@ -9407,8 +9402,7 @@ pub(crate) fn handle_post_session_model_with(
 
     let snap = load_discovery_snapshot(state);
     // Only `id`, `persona` and `adapter` are read, so skip model discovery.
-    let sessions =
-        discover_route_sessions_without_model_info(&snap, state.config.home_override.as_deref());
+    let sessions = lookup_sessions(&snap, state.route_files());
     let trimmed = session_id.trim();
     let matched = sessions
         .iter()
@@ -9666,8 +9660,7 @@ fn handle_post_session_context_window(
 
     let snap = load_discovery_snapshot(state);
     // Only `id`, `persona` and `adapter` are read, so skip model discovery.
-    let sessions =
-        discover_route_sessions_without_model_info(&snap, state.config.home_override.as_deref());
+    let sessions = lookup_sessions(&snap, state.route_files());
     let trimmed = session_id.trim();
     let matched = sessions
         .iter()
@@ -9811,7 +9804,7 @@ fn handle_post_session_bulk_action(
 
     let snap = load_discovery_snapshot(state);
     let targets: Vec<(String, Option<String>)> = if action == "compact" {
-        discover_route_sessions_without_model_info(&snap, state.config.home_override.as_deref())
+        lookup_sessions(&snap, state.route_files())
             .into_iter()
             .filter(|s| s.source == "route")
             .map(|s| (s.id, s.persona))
@@ -9819,7 +9812,7 @@ fn handle_post_session_bulk_action(
     } else {
         // Clear/Reforge enumerate saved routes only; do not probe unsupported sessions
         // merely to discover that their reset cannot be confirmed.
-        crate::discovery::saved_reset_targets(&snap, state.config.home_override.as_deref())
+        crate::discovery::saved_reset_targets(&snap, state.route_files())
             .into_iter()
             .map(|(id, persona, _)| (id, Some(persona)))
             .collect()
@@ -9891,6 +9884,7 @@ fn lifecycle_error_response(err: &LifecycleError) -> HttpResponse {
 pub(crate) fn lifecycle_env(state: &HubState) -> LifecycleEnv<'_> {
     let mut env = LifecycleEnv::new(state.config.home_override.as_deref());
     env.workspace_root = state.config.repo_root.parent();
+    env.hub_route_files = Some(state.route_files());
     env.hydration_start = Some(&state.config.repo_root);
     env.blocker_evidence = Some(&state.hosted_blocker_evidence);
     env.vendor_catalogs = Some(&state.vendor_catalogs);
@@ -14470,7 +14464,7 @@ mod council_guidance_tests {
                 routes.save(Some(&path)).unwrap();
                 // No scan has ever been saved for this fixture: the saved route is stale.
                 assert!(!crate::discovery::saved_routes_fresh(
-                    Some(tmp.path()),
+                    RouteFiles::for_home(Some(tmp.path())),
                     std::time::Instant::now()
                 ));
                 let keys = [id.as_str(), "raw-alias", "ada"];
@@ -14998,7 +14992,7 @@ mod council_guidance_tests {
         let invalidations =
             crate::discovery::cost_counters::ROUTE_CACHE_INVALIDATIONS.with(Cell::get);
         let route = crate::lifecycle::lookup_reset_route_read_only(
-            Some(tmp.path()),
+            RouteFiles::for_home(Some(tmp.path())),
             session_route_query(Some("ada"), "wanted-session"),
         );
         assert!(
@@ -17192,7 +17186,10 @@ mod claude_registration_binding_tests {
             pid_start_time: None,
         };
         write(&tmp.path().join(".cache/agent-bus/routes.json"), &route);
-        crate::discovery::note_route_file_scan(Some(tmp.path()), std::time::Instant::now());
+        crate::discovery::note_route_file_scan(
+            RouteFiles::for_home(Some(tmp.path())),
+            std::time::Instant::now(),
+        );
         let sessions = tmp.path().join(".codex/sessions/2026/12/07");
         fs::create_dir_all(&sessions).unwrap();
         let rollout = sessions.join(format!("rollout-2026-12-07T01-00-00-{native}.jsonl"));
@@ -17435,7 +17432,10 @@ mod claude_registration_binding_tests {
         let primary = tmp.path().join(".cache/agent-bus/routes.json");
         std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
         write(&primary, &entry);
-        crate::discovery::note_route_file_scan(Some(tmp.path()), std::time::Instant::now());
+        crate::discovery::note_route_file_scan(
+            RouteFiles::for_home(Some(tmp.path())),
+            std::time::Instant::now(),
+        );
         let _stub = stub_queued_delivery_success();
         reset_queued_delivery_calls();
 
@@ -17498,7 +17498,10 @@ mod claude_registration_binding_tests {
             cwd: None,
         };
         write(&primary, &entry);
-        crate::discovery::note_route_file_scan(Some(tmp.path()), std::time::Instant::now());
+        crate::discovery::note_route_file_scan(
+            RouteFiles::for_home(Some(tmp.path())),
+            std::time::Instant::now(),
+        );
         let _stub = stub_queued_delivery_success();
         reset_queued_delivery_calls();
 
@@ -17611,7 +17614,10 @@ mod claude_registration_binding_tests {
         let listener = UnixListener::bind(socket_path).unwrap();
         listener.set_nonblocking(true).unwrap();
         write(&primary, &entry);
-        crate::discovery::note_route_file_scan(Some(tmp.path()), Instant::now());
+        crate::discovery::note_route_file_scan(
+            RouteFiles::for_home(Some(tmp.path())),
+            Instant::now(),
+        );
         let request = HttpRequest::new("POST", "/unused")
             .with_json_body(&json!({"prompt":"hello", "send_now":true}));
         let owner = HubAuthority::Owner {

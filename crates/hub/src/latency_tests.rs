@@ -11,6 +11,7 @@ use fl_core::store::{Catalog, Ledger};
 use serde_json::json;
 use tempfile::TempDir;
 
+use crate::discovery::RouteFiles;
 use crate::discovery::cost_counters::{Costs, measure};
 use crate::{HttpRequest, HttpResponse, HubServerConfig, HubState, handle_http_request};
 
@@ -412,9 +413,13 @@ fn a_home_override_always_scans_fresh_and_never_shares_a_scan() {
         routes.save(Some(&path)).unwrap();
     };
     write("first");
-    let (one, costs_one) = measure(|| crate::discovery::discovered_route_table(Some(tmp.path())));
+    let (one, costs_one) = measure(|| {
+        crate::discovery::discovered_route_table(RouteFiles::for_home(Some(tmp.path())))
+    });
     write("second");
-    let (two, costs_two) = measure(|| crate::discovery::discovered_route_table(Some(tmp.path())));
+    let (two, costs_two) = measure(|| {
+        crate::discovery::discovered_route_table(RouteFiles::for_home(Some(tmp.path())))
+    });
     assert!(one.get("first").is_some());
     assert!(
         two.get("second").is_some() && two.get("first").is_none(),
@@ -1058,7 +1063,7 @@ fn replacement_session_cannot_overtake_fenced_queue_via_persona_alias() {
         assert_eq!(second.json_value().unwrap()["status"], "queued");
         let replacement = write_agy_identity(tmp.path(), "conv-ferris-2", "Ferris");
         fs::write(replacement, transcript).unwrap();
-        crate::discovery::scan_and_save_route_table(Some(tmp.path()));
+        crate::discovery::scan_and_save_route_table(RouteFiles::for_home(Some(tmp.path())));
         let calls = tmp.path().join(".local/bin/agy.calls");
         assert_eq!(fs::read_to_string(&calls).unwrap(), "conv-ferris-1\n");
         let mut refused_events = state.subscribe();
@@ -1102,7 +1107,7 @@ fn replacement_admission_checks_queue_created_after_its_discovery() {
     let state = hub_with_ferris(&tmp, 3);
     let original = crate::discovery::lookup_one_route_session(
         &crate::discovery::DiscoveryStoreSnapshot::default(),
-        Some(tmp.path()),
+        RouteFiles::for_home(Some(tmp.path())),
         "ferris",
     )
     .unwrap();
@@ -1182,7 +1187,7 @@ fn ambiguous_queued_alias_records_delivery_error_without_push() {
     let state = hub_with_ferris(&tmp, 3);
     let original = crate::discovery::lookup_one_route_session(
         &crate::discovery::DiscoveryStoreSnapshot::default(),
-        Some(tmp.path()),
+        RouteFiles::for_home(Some(tmp.path())),
         "ferris",
     )
     .unwrap();
@@ -1299,7 +1304,7 @@ fn retained_queue_refuses_source_removed_immediately_before_push() {
     let home = tmp.path().to_path_buf();
     crate::api::before_next_prompt_dispatch(move || {
         // The production fast path can use a route table scanned moments earlier.
-        crate::discovery::scan_and_save_route_table(Some(&home));
+        crate::discovery::scan_and_save_route_table(RouteFiles::for_home(Some(&home)));
         fs::remove_file(path).unwrap();
     });
     crate::api::drain_ready_session_queues(&state);
@@ -1326,7 +1331,7 @@ fn retained_queue_refuses_a_replacement_discovered_on_connect_retry() {
         "owner".into(),
         vec![],
     );
-    crate::discovery::scan_and_save_route_table(Some(tmp.path()));
+    crate::discovery::scan_and_save_route_table(RouteFiles::for_home(Some(tmp.path())));
     let home = tmp.path().to_path_buf();
     let attempted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let signal = attempted.clone();
@@ -1375,7 +1380,7 @@ fn retained_alias_is_ambiguous_until_its_original_queue_and_flight_are_gone() {
     let state = hub_with_ferris(&tmp, 3);
     let original = crate::discovery::lookup_one_route_session(
         &crate::discovery::DiscoveryStoreSnapshot::default(),
-        Some(tmp.path()),
+        RouteFiles::for_home(Some(tmp.path())),
         "ferris",
     )
     .unwrap();
@@ -1781,17 +1786,24 @@ fn single_route_lookup_does_not_search_unrelated_transcripts() {
     routes.save(Some(&path)).unwrap();
     let snapshot = crate::discovery::DiscoveryStoreSnapshot::default();
     let (found, costs) = measure(|| {
-        crate::discovery::lookup_one_route_session(&snapshot, Some(tmp.path()), "thread-12")
+        crate::discovery::lookup_one_route_session(
+            &snapshot,
+            RouteFiles::for_home(Some(tmp.path())),
+            "thread-12",
+        )
     });
     assert_eq!(found.unwrap().persona.as_deref(), Some("agent12"));
     assert_eq!(
         costs.transcript_finds, 1,
         "only the selected route is searched"
     );
-    let full = crate::discovery::lookup_sessions(&snapshot, Some(tmp.path()));
+    let full = crate::discovery::lookup_sessions(&snapshot, RouteFiles::for_home(Some(tmp.path())));
     for requested in ["thread-12", "agent12", "missing"] {
-        let fast =
-            crate::discovery::lookup_one_route_session(&snapshot, Some(tmp.path()), requested);
+        let fast = crate::discovery::lookup_one_route_session(
+            &snapshot,
+            RouteFiles::for_home(Some(tmp.path())),
+            requested,
+        );
         let full_match = full
             .iter()
             .find(|s| s.id == requested || s.persona.as_deref() == Some(requested));
@@ -1818,10 +1830,13 @@ fn fast_lookup_preserves_full_discoverys_deduplicated_route_order() {
     }
     routes.save(Some(&path)).unwrap();
     let snapshot = crate::discovery::DiscoveryStoreSnapshot::default();
-    let full = crate::discovery::lookup_sessions(&snapshot, Some(tmp.path()));
+    let full = crate::discovery::lookup_sessions(&snapshot, RouteFiles::for_home(Some(tmp.path())));
     for requested in ["alice", "bob", "shared-thread"] {
-        let fast =
-            crate::discovery::lookup_one_route_session(&snapshot, Some(tmp.path()), requested);
+        let fast = crate::discovery::lookup_one_route_session(
+            &snapshot,
+            RouteFiles::for_home(Some(tmp.path())),
+            requested,
+        );
         let full_match = full
             .iter()
             .find(|s| s.id == requested || s.persona.as_deref() == Some(requested));
@@ -1845,7 +1860,7 @@ mod route_lookup {
     use tempfile::TempDir;
 
     use crate::discovery::cost_counters::measure;
-    use crate::discovery::{note_route_file_scan, route_table_path};
+    use crate::discovery::{RouteFiles, note_route_file_scan, route_table_path};
     use crate::lifecycle::{
         RouteLookup, RouteQuery, Undeliverable, dispatch_once, dispatch_with_rediscovery,
         lookup_route, undeliverable,
@@ -1864,7 +1879,7 @@ mod route_lookup {
 
     /// The hub scanned the host and saved the scan to `home`'s route file just now.
     pub(super) fn scanned_just_now(home: &Path) {
-        note_route_file_scan(Some(home), Instant::now());
+        note_route_file_scan(RouteFiles::for_home(Some(home)), Instant::now());
     }
 
     /// Wait for a closed listener to stop accepting connections. A concurrently forked test
@@ -2019,11 +2034,13 @@ mod route_lookup {
             fallback_session_id: "conv-ada",
             session_id: Some("conv-ada"),
         };
-        let (found, costs) = measure(|| lookup_route(Some(home.path()), query));
+        let (found, costs) =
+            measure(|| lookup_route(RouteFiles::for_home(Some(home.path())), query));
         assert_eq!(found, Some(RouteLookup::Saved(agy("conv-ada"))));
         assert_eq!(costs.route_scans, 0);
         // By persona alone too.
-        let (found, costs) = measure(|| lookup_route(Some(home.path()), by_persona("ada")));
+        let (found, costs) =
+            measure(|| lookup_route(RouteFiles::for_home(Some(home.path())), by_persona("ada")));
         assert_eq!(found, Some(RouteLookup::Saved(agy("conv-ada"))));
         assert_eq!(costs.route_scans, 0);
         // A route that names no session (a webhook) serves any session id.
@@ -2034,7 +2051,8 @@ mod route_lookup {
             fallback_session_id: "webhook-bob",
             session_id: Some("webhook-bob"),
         };
-        let (found, costs) = measure(|| lookup_route(Some(home.path()), query));
+        let (found, costs) =
+            measure(|| lookup_route(RouteFiles::for_home(Some(home.path())), query));
         assert_eq!(
             (found, costs.route_scans),
             (Some(RouteLookup::Saved(hook)), 0)
@@ -2053,14 +2071,16 @@ mod route_lookup {
             fallback_session_id: "new-sid",
             session_id: Some("new-sid"),
         };
-        let (found, costs) = measure(|| lookup_route(Some(home.path()), query));
+        let (found, costs) =
+            measure(|| lookup_route(RouteFiles::for_home(Some(home.path())), query));
         let Some(RouteLookup::Scanned(route)) = found else {
             panic!("expected a scanned route, got {found:?}");
         };
         assert_eq!(claude_session_id(&route), "new-sid");
         assert_eq!(costs.route_scans, 1);
         // The scan was saved: the next lookup for the new session needs none.
-        let (again, costs) = measure(|| lookup_route(Some(home.path()), query));
+        let (again, costs) =
+            measure(|| lookup_route(RouteFiles::for_home(Some(home.path())), query));
         assert!(
             matches!(again, Some(RouteLookup::Saved(ref r)) if claude_session_id(r) == "new-sid")
         );
@@ -2073,7 +2093,8 @@ mod route_lookup {
         super::write_agy_identity(home.path(), "conv-ada", "ada");
         save_route(home.path(), "ada", agy("conv-ada"));
         // Never scanned in this process: the saved table may be any age.
-        let (found, costs) = measure(|| lookup_route(Some(home.path()), by_persona("ada")));
+        let (found, costs) =
+            measure(|| lookup_route(RouteFiles::for_home(Some(home.path())), by_persona("ada")));
         assert_eq!(conversation(&found), Some((true, "conv-ada".into())));
         assert_eq!(costs.route_scans, 1);
 
@@ -2083,12 +2104,14 @@ mod route_lookup {
         let long_ago = Instant::now()
             .checked_sub(ROUTE_REDISCOVERY_INTERVAL + Duration::from_secs(1))
             .unwrap();
-        note_route_file_scan(Some(other.path()), long_ago);
-        let (found, costs) = measure(|| lookup_route(Some(other.path()), by_persona("ada")));
+        note_route_file_scan(RouteFiles::for_home(Some(other.path())), long_ago);
+        let (found, costs) =
+            measure(|| lookup_route(RouteFiles::for_home(Some(other.path())), by_persona("ada")));
         assert_eq!(conversation(&found), Some((true, "conv-ada".into())));
         assert_eq!(costs.route_scans, 1, "older than the interval: scanned");
         // That scan made the table fresh again.
-        let (found, costs) = measure(|| lookup_route(Some(other.path()), by_persona("ada")));
+        let (found, costs) =
+            measure(|| lookup_route(RouteFiles::for_home(Some(other.path())), by_persona("ada")));
         assert_eq!(conversation(&found), Some((false, "conv-ada".into())));
         assert_eq!(costs.route_scans, 0);
     }
@@ -2097,18 +2120,28 @@ mod route_lookup {
     fn a_miss_scans_once_and_saves_so_the_next_lookup_needs_no_scan() {
         let home = TempDir::new().unwrap();
         super::write_ferris_transcript(home.path(), 2);
-        let (first, cold) = measure(|| lookup_route(Some(home.path()), by_persona("ferris")));
+        let (first, cold) = measure(|| {
+            lookup_route(
+                RouteFiles::for_home(Some(home.path())),
+                by_persona("ferris"),
+            )
+        });
         assert_eq!(conversation(&first), Some((true, "conv-ferris-1".into())));
         assert_eq!(cold.route_scans, 1);
         let saved = RouteTable::load(Some(&routes_file(home.path())));
         assert!(saved.get("ferris").is_some(), "the scan was saved");
-        let (second, warm) = measure(|| lookup_route(Some(home.path()), by_persona("ferris")));
+        let (second, warm) = measure(|| {
+            lookup_route(
+                RouteFiles::for_home(Some(home.path())),
+                by_persona("ferris"),
+            )
+        });
         assert_eq!(conversation(&second), Some((false, "conv-ferris-1".into())));
         assert_eq!(warm.route_scans, 0);
         // By session id too, when no persona has a route.
         let (by_id, costs) = measure(|| {
             lookup_route(
-                Some(home.path()),
+                RouteFiles::for_home(Some(home.path())),
                 RouteQuery {
                     persona: None,
                     fallback_session_id: "conv-x",
@@ -2128,7 +2161,8 @@ mod route_lookup {
         };
         save_route(home.path(), "ada", dead.clone());
         scanned_just_now(home.path());
-        let (found, costs) = measure(|| lookup_route(Some(home.path()), by_persona("ada")));
+        let (found, costs) =
+            measure(|| lookup_route(RouteFiles::for_home(Some(home.path())), by_persona("ada")));
         // Discovery keeps a webhook route, so the scan finds the same one.
         assert_eq!(found, Some(RouteLookup::Scanned(dead)));
         assert_eq!(costs.route_scans, 1);
@@ -2181,10 +2215,14 @@ mod route_lookup {
         scanned_just_now(home.path());
         let tried = RefCell::new(Vec::new());
         let (outcome, costs) = measure(|| {
-            dispatch_with_rediscovery(Some(home.path()), by_persona("ada"), |route| {
-                tried.borrow_mut().push(route.clone());
-                Ok("delivered")
-            })
+            dispatch_with_rediscovery(
+                RouteFiles::for_home(Some(home.path())),
+                by_persona("ada"),
+                |route| {
+                    tried.borrow_mut().push(route.clone());
+                    Ok("delivered")
+                },
+            )
         });
         assert_eq!(outcome, Some(Ok("delivered")));
         let tried = tried.into_inner();
@@ -2207,16 +2245,20 @@ mod route_lookup {
         scanned_just_now(home.path());
         let tried = RefCell::new(Vec::new());
         let (outcome, costs) = measure(|| {
-            dispatch_with_rediscovery(Some(home.path()), by_persona("ada"), |route| {
-                tried.borrow_mut().push(route.clone());
-                match route {
-                    // The real push: the refused connect delivered nothing.
-                    VendorRoute::Webhook { .. } => {
-                        push_operator_prompt_to_route(route, "owner", "hi").map(|()| "webhook")
+            dispatch_with_rediscovery(
+                RouteFiles::for_home(Some(home.path())),
+                by_persona("ada"),
+                |route| {
+                    tried.borrow_mut().push(route.clone());
+                    match route {
+                        // The real push: the refused connect delivered nothing.
+                        VendorRoute::Webhook { .. } => {
+                            push_operator_prompt_to_route(route, "owner", "hi").map(|()| "webhook")
+                        }
+                        _ => Ok("delivered"),
                     }
-                    _ => Ok("delivered"),
-                }
-            })
+                },
+            )
         });
         assert_eq!(outcome, Some(Ok("delivered")));
         let tried = tried.into_inner();
@@ -2232,9 +2274,11 @@ mod route_lookup {
         let (hook, listener) = listening_webhook(home.path(), "ada.sock");
         save_route(home.path(), "ada", hook);
         scanned_just_now(home.path());
-        let outcome = dispatch_with_rediscovery(Some(home.path()), by_persona("ada"), |route| {
-            push_operator_prompt_to_route(route, "owner", "hi")
-        });
+        let outcome = dispatch_with_rediscovery(
+            RouteFiles::for_home(Some(home.path())),
+            by_persona("ada"),
+            |route| push_operator_prompt_to_route(route, "owner", "hi"),
+        );
         assert_eq!(outcome, Some(Ok(())));
         let carried = connections(&listener);
         assert_eq!(carried.len(), 1, "one connection per push: {carried:?}");
@@ -2252,12 +2296,16 @@ mod route_lookup {
         scanned_just_now(home.path());
         let tried = RefCell::new(Vec::new());
         let (outcome, costs) = measure(|| {
-            dispatch_with_rediscovery(Some(home.path()), by_persona("ada"), |route| {
-                tried.borrow_mut().push(route.clone());
-                Err::<(), _>(PushError::Failed(
-                    "connection reset after the write".to_string(),
-                ))
-            })
+            dispatch_with_rediscovery(
+                RouteFiles::for_home(Some(home.path())),
+                by_persona("ada"),
+                |route| {
+                    tried.borrow_mut().push(route.clone());
+                    Err::<(), _>(PushError::Failed(
+                        "connection reset after the write".to_string(),
+                    ))
+                },
+            )
         });
         assert_eq!(
             outcome,
@@ -2275,10 +2323,14 @@ mod route_lookup {
         scanned_just_now(home.path());
         let tried = RefCell::new(Vec::new());
         let (outcome, costs) = measure(|| {
-            dispatch_with_rediscovery(Some(home.path()), by_persona("ada"), |route| {
-                tried.borrow_mut().push(route.clone());
-                Err::<(), _>(PushError::NotConnected("refused".to_string()))
-            })
+            dispatch_with_rediscovery(
+                RouteFiles::for_home(Some(home.path())),
+                by_persona("ada"),
+                |route| {
+                    tried.borrow_mut().push(route.clone());
+                    Err::<(), _>(PushError::NotConnected("refused".to_string()))
+                },
+            )
         });
         assert_eq!(outcome, Some(Err("refused".to_string())));
         assert_eq!(
@@ -2293,10 +2345,14 @@ mod route_lookup {
         super::write_ferris_transcript(fresh.path(), 2);
         let sends = RefCell::new(0);
         let (_, costs) = measure(|| {
-            dispatch_with_rediscovery(Some(fresh.path()), by_persona("ferris"), |_| {
-                *sends.borrow_mut() += 1;
-                Err::<(), _>(PushError::NotConnected("refused".to_string()))
-            })
+            dispatch_with_rediscovery(
+                RouteFiles::for_home(Some(fresh.path())),
+                by_persona("ferris"),
+                |_| {
+                    *sends.borrow_mut() += 1;
+                    Err::<(), _>(PushError::NotConnected("refused".to_string()))
+                },
+            )
         });
         assert_eq!((*sends.borrow(), costs.route_scans), (1, 1));
     }
@@ -2311,12 +2367,16 @@ mod route_lookup {
         scanned_just_now(home.path());
         let tried = RefCell::new(Vec::new());
         let (outcome, costs) = measure(|| {
-            dispatch_once(Some(home.path()), by_persona("ada"), |route| {
-                tried
-                    .borrow_mut()
-                    .push(claude_session_id(route).to_string());
-                Err::<(), _>("/clear landed; the reforge prompt failed".to_string())
-            })
+            dispatch_once(
+                RouteFiles::for_home(Some(home.path())),
+                by_persona("ada"),
+                |route| {
+                    tried
+                        .borrow_mut()
+                        .push(claude_session_id(route).to_string());
+                    Err::<(), _>("/clear landed; the reforge prompt failed".to_string())
+                },
+            )
         });
         assert_eq!(
             outcome,
@@ -2336,7 +2396,12 @@ mod route_lookup {
         scanned.upsert("found", agy("conv-found"), At::from_unix_millis(5));
         // The daemon registers a route after the scan started.
         save_route(home.path(), "registered", agy("conv-registered"));
-        crate::discovery::save_route_scan(Some(home.path()), &base, &scanned, Instant::now());
+        crate::discovery::save_route_scan(
+            RouteFiles::for_home(Some(home.path())),
+            &base,
+            &scanned,
+            Instant::now(),
+        );
         let saved = RouteTable::load(Some(&path));
         for persona in ["old", "found", "registered"] {
             assert!(saved.get(persona).is_some(), "{persona} kept");
@@ -2396,7 +2461,12 @@ mod route_lookup {
             live.upsert_explicit("ada", external, At::from_unix_millis(20));
             live.save(Some(&path)).unwrap();
 
-            crate::discovery::save_route_scan(Some(home.path()), &base, &scanned, Instant::now());
+            crate::discovery::save_route_scan(
+                RouteFiles::for_home(Some(home.path())),
+                &base,
+                &scanned,
+                Instant::now(),
+            );
             let saved = RouteTable::load(Some(&path));
             assert_eq!(saved.get("ada"), live.get("ada"));
             assert_eq!(saved.get("stale-alias"), live.get("stale-alias"));
@@ -2416,10 +2486,15 @@ mod route_lookup {
         scanned.upsert("found", agy("conv-found"), At::from_unix_millis(5));
         // A teardown removes `ada` while the scan runs.
         assert_eq!(
-            crate::lifecycle::remove_routes(Some(home.path()), &["ada"], &[]),
+            crate::lifecycle::remove_routes(RouteFiles::for_home(Some(home.path())), &["ada"], &[]),
             1
         );
-        crate::discovery::save_route_scan(Some(home.path()), &base, &scanned, Instant::now());
+        crate::discovery::save_route_scan(
+            RouteFiles::for_home(Some(home.path())),
+            &base,
+            &scanned,
+            Instant::now(),
+        );
         let saved = RouteTable::load(Some(&path));
         assert!(saved.get("ada").is_none(), "the removal is not undone");
         assert!(saved.get("bob").is_some() && saved.get("found").is_some());
@@ -2434,8 +2509,13 @@ mod route_lookup {
         let mut scanned = base.clone();
         // The scan found ada's new conversation: that is news, not a stale copy.
         scanned.upsert("ada", agy("conv-new"), At::from_unix_millis(9));
-        crate::lifecycle::remove_routes(Some(home.path()), &["ada"], &[]);
-        crate::discovery::save_route_scan(Some(home.path()), &base, &scanned, Instant::now());
+        crate::lifecycle::remove_routes(RouteFiles::for_home(Some(home.path())), &["ada"], &[]);
+        crate::discovery::save_route_scan(
+            RouteFiles::for_home(Some(home.path())),
+            &base,
+            &scanned,
+            Instant::now(),
+        );
         let saved = RouteTable::load(Some(&path));
         assert_eq!(saved.get("ada").map(|e| &e.route), Some(&agy("conv-new")));
     }
@@ -2450,7 +2530,7 @@ mod route_lookup {
             let home = home.path().to_path_buf();
             let remover = std::thread::spawn(move || {
                 started_tx.send(()).unwrap();
-                crate::lifecycle::remove_routes(Some(&home), &["ada"], &[])
+                crate::lifecycle::remove_routes(RouteFiles::for_home(Some(&home)), &["ada"], &[])
             });
             started_rx.recv().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2539,7 +2619,7 @@ mod route_lookup {
                 }
 
                 crate::discovery::save_route_scan(
-                    Some(home.path()),
+                    RouteFiles::for_home(Some(home.path())),
                     &base,
                     &scanned,
                     Instant::now(),
@@ -2586,11 +2666,21 @@ mod route_lookup {
         let damaged =
             br#"{"unrelated":{"vendor":"codex","thread_id":"before-scan"},"missing":null}"#;
         std::fs::write(&path, damaged).unwrap();
-        crate::discovery::save_route_scan(Some(home.path()), &base, &scanned, Instant::now());
+        crate::discovery::save_route_scan(
+            RouteFiles::for_home(Some(home.path())),
+            &base,
+            &scanned,
+            Instant::now(),
+        );
         assert_eq!(std::fs::read(&path).unwrap(), damaged);
 
         base.save(Some(&path)).unwrap();
-        crate::discovery::save_route_scan(Some(home.path()), &base, &scanned, Instant::now());
+        crate::discovery::save_route_scan(
+            RouteFiles::for_home(Some(home.path())),
+            &base,
+            &scanned,
+            Instant::now(),
+        );
         let saved = RouteTable::load(Some(&path));
         assert_eq!(saved.get("unrelated"), base.get("unrelated"));
         assert_eq!(saved.get("other"), scanned.get("other"));
@@ -2647,7 +2737,12 @@ mod route_lookup {
         let empty = RouteTable::default();
         let mut initial_scan = empty.clone();
         initial_scan.discover_routes(Some(home.path()), At::from_unix_millis(1000));
-        crate::discovery::save_route_scan(Some(home.path()), &empty, &initial_scan, Instant::now());
+        crate::discovery::save_route_scan(
+            RouteFiles::for_home(Some(home.path())),
+            &empty,
+            &initial_scan,
+            Instant::now(),
+        );
         let saved_bytes = std::fs::read(&path).unwrap();
 
         // Over N = 5 scans with advancing active mtimes on the same sessions, `scanned` refreshes
@@ -2677,7 +2772,12 @@ mod route_lookup {
                 Some(At::from_unix_millis(mtime))
             );
             assert!(scanned.same_routes(&base));
-            crate::discovery::save_route_scan(Some(home.path()), &base, &scanned, Instant::now());
+            crate::discovery::save_route_scan(
+                RouteFiles::for_home(Some(home.path())),
+                &base,
+                &scanned,
+                Instant::now(),
+            );
         }
         let inv_after = ROUTE_CACHE_INVALIDATIONS.with(std::cell::Cell::get);
         assert_eq!(
@@ -2704,7 +2804,7 @@ mod wire_send {
 
     use super::{OWNER, hub_with_ferris};
     use crate::discovery::cost_counters::{Costs, measure};
-    use crate::discovery::route_table_path;
+    use crate::discovery::{RouteFiles, route_table_path};
     use crate::{HttpRequest, HubState, handle_http_request};
 
     const RECOVERY_GENERATION: &str = "01900000-0000-7000-8000-000000000002";
@@ -3074,7 +3174,7 @@ mod wire_send {
                 fl_wire::dispatcher::ROUTE_REDISCOVERY_INTERVAL + std::time::Duration::from_secs(1),
             )
             .unwrap();
-        crate::discovery::note_route_file_scan(Some(tmp.path()), long_ago);
+        crate::discovery::note_route_file_scan(RouteFiles::for_home(Some(tmp.path())), long_ago);
         let (body, costs) = send(&state, "ada");
         assert!(reader.join().unwrap().contains("\"b\""));
         assert_eq!(body["receipts"][0]["status"], "acked");
@@ -3153,7 +3253,7 @@ mod wire_send {
         // Never scanned in this process, so the saved table is not fresh: a send with a
         // recipient to deliver would scan. A send with no receipt to deliver must not.
         assert!(!crate::discovery::saved_routes_fresh(
-            Some(tmp.path()),
+            RouteFiles::for_home(Some(tmp.path())),
             std::time::Instant::now()
         ));
         let (body, costs) = send(&state, "@area:no-such-area");

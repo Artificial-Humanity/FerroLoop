@@ -217,6 +217,7 @@ fn teardown_that_stops_nothing_leaves_the_restore_source_alone() {
     let dir = resurrect_dir(&home);
     // Runtime calls off: the session (if any) keeps running and keeps being saved.
     let off = LifecycleEnv {
+        hub_route_files: None,
         log_hydration_warnings: true,
         lifecycle_fence: None,
         blocker_evidence: None,

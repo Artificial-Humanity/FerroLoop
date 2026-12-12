@@ -62,16 +62,9 @@ pub(crate) fn rebind(
     persona: &str,
     request: RebindRequest,
 ) -> Result<Value, LifecycleError> {
-    let home = state.config.home_override.as_deref();
-    let primary = state
-        .wire_routes_path
-        .clone()
-        .or_else(|| discovery::route_table_path(home))
-        .unwrap_or_else(fl_wire::identity::default_routes_path);
-    let legacy = home
-        .is_none()
-        .then(|| RouteTable::durable_fallback_path(&primary))
-        .flatten();
+    let files = state.route_files();
+    let primary = files.primary();
+    let legacy = files.durable_fallback(&primary);
     rebind_at_paths(state, persona, request, &primary, legacy.as_deref())
 }
 
@@ -127,21 +120,30 @@ fn rebind_at_paths(
                 &request.successor_cwd,
             )
             .map_err(LifecycleError::Conflict)?;
-        let store = state.try_open_lifecycle_store()?;
-        let publication = protect_hosted_launch(&store)?;
-        if publication.identity() != &assignments
-            || external_supervisor(&store, env, &persona, &request)? != agent
-            || project_cwds(&store, env, &agent.project)? != allowed_cwds
-        {
-            return Err(LifecycleError::Conflict(
-                "supervisor assignment or project roots changed during verification".into(),
-            ));
-        }
-        drop(store);
-
         let outcome = {
-            // Every route writer uses the sidecar locks. Take them in the same order as
-            // Wire deferred admission and keep them through revalidation and publication.
+            // Topology writers take this fence before opening the store. Hold it through
+            // the final root and claim checks and publication, after all native I/O.
+            let _topology = crate::project_config_lock::acquire_topology(&state.config.store_path)
+                .map_err(|error| match error {
+                    crate::project_init::InitError::Conflict(message) => {
+                        LifecycleError::Conflict(message)
+                    }
+                    error => LifecycleError::Store(error.to_string()),
+                })?;
+            let store = state.try_open_lifecycle_store()?;
+            let publication = protect_hosted_launch(&store)?;
+            if publication.identity() != &assignments
+                || external_supervisor(&store, env, &persona, &request)? != agent
+                || project_cwds(&store, env, &agent.project)? != allowed_cwds
+            {
+                return Err(LifecycleError::Conflict(
+                    "supervisor assignment or project roots changed during verification".into(),
+                ));
+            }
+            drop(store);
+
+            // Take the sidecar locks in path order, as Wire deferred admission
+            // and hosted supervisor transfer do.
             let _route_locks = std::iter::once(primary)
                 .chain(legacy)
                 .collect::<BTreeSet<_>>()
@@ -298,46 +300,43 @@ fn project_cwds(
         .as_ref()
         == Some(&hub_root);
     let unavailable = || LifecycleError::Conflict("assigned project root is unavailable".into());
-    let (project, workspace) = if headless {
-        // The installed service starts at HOME. Only an assigned, locally
-        // resolved project path can supply a different workspace anchor.
-        let area = store.get_area(project)?;
-        let candidate = resolve_project_cwd_for_area(
-            store,
-            project,
-            area.as_ref(),
-            None,
-            env.home_override,
-            true,
-        )?
-        .ok_or_else(unavailable)?;
-        let project =
-            crate::hydration::anchored_registered_dir(Path::new(&candidate)).ok_or_else(|| {
-                LifecycleError::Conflict(
-                    "assigned project root redirects from its registered path".into(),
-                )
-            })?;
+    let workspace = (!headless)
+        .then(|| fl_core::find_workspace_root(&hub_root))
+        .flatten();
+    let scope = workspace.as_ref().unwrap_or(&hub_root);
+    let area = store.get_area(project)?;
+    let hub_is_project = !headless
+        && hub_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(project));
+    let candidate = resolve_project_cwd_for_area(
+        store,
+        project,
+        area.as_ref(),
+        (!headless).then_some(scope.as_path()),
+        env.home_override,
+        true,
+    )?
+    .or_else(|| hub_is_project.then(|| hub_root.display().to_string()))
+    .ok_or_else(unavailable)?;
+    let project =
+        crate::hydration::anchored_registered_dir(Path::new(&candidate)).ok_or_else(|| {
+            LifecycleError::Conflict(
+                "assigned project root is unavailable or redirects from its registered path".into(),
+            )
+        })?;
+    let workspace = if headless {
+        // The installed service starts at HOME. Only the anchored assignment can
+        // establish its workbench, which may also be a native supervisor's cwd.
         let workspace = project
             .parent()
             .and_then(fl_core::find_workspace_root)
             .ok_or_else(|| {
                 LifecycleError::Conflict("assigned project has no marked workspace ancestor".into())
             })?;
-        (project, Some(workspace))
+        Some(workspace)
     } else {
-        let workspace = fl_core::find_workspace_root(&hub_root);
-        let scope = workspace.as_ref().unwrap_or(&hub_root);
-        let hub_is_project = hub_root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case(project));
-        let project = resolve_project_cwd(store, project, Some(scope), env.home_override)?
-            .map(PathBuf::from)
-            .or_else(|| hub_is_project.then(|| hub_root.clone()))
-            .filter(|path| path.is_absolute())
-            .and_then(|path| path.canonicalize().ok())
-            .filter(|path| path.is_dir())
-            .ok_or_else(unavailable)?;
         if !project.starts_with(scope)
             || (project == *scope && (workspace.is_some() || !hub_is_project))
         {
@@ -345,7 +344,7 @@ fn project_cwds(
                 "assigned project root is outside the trusted Hub workspace".into(),
             ));
         }
-        (project, workspace)
+        workspace
     };
     std::iter::once(project)
         .chain(workspace)
@@ -939,9 +938,62 @@ mod tests {
                 response.json_value().unwrap()["error"]
                     .as_str()
                     .unwrap()
-                    .contains("trusted Hub workspace")
+                    .contains("redirects")
             );
         }
+        assert_eq!(fs::read(&fixture.routes).unwrap(), before);
+    }
+
+    #[test]
+    fn external_rebind_rejects_a_project_symlink_to_a_workspace_sibling() {
+        let mut fixture = Fixture::new();
+        let sibling = fixture.workspace.join("Sibling");
+        fs::create_dir(&sibling).unwrap();
+        fixture.hub.config.repo_root = fixture.workspace.clone();
+        fs::remove_dir(&fixture.project).unwrap();
+        std::os::unix::fs::symlink(&sibling, &fixture.project).unwrap();
+        let before = fs::read(&fixture.routes).unwrap();
+
+        // Both the redirected sibling and the otherwise valid workbench root require an
+        // anchored assignment. Reject before attempting to connect to Codex.
+        for cwd in [&sibling, &fixture.workspace] {
+            let mut payload = fixture.payload();
+            payload["successor_cwd"] = json!(cwd);
+            let response = fixture.post(OWNER, &payload);
+            assert_eq!(response.status, 409);
+            assert!(
+                response.json_value().unwrap()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("redirects")
+            );
+        }
+        assert_eq!(fs::read(&fixture.routes).unwrap(), before);
+    }
+
+    #[test]
+    fn external_rebind_refuses_topology_contention_after_native_proof() {
+        let fixture = Fixture::new();
+        let store_path = fixture.hub.config.store_path.clone();
+        let before = fs::read(&fixture.routes).unwrap();
+        let (hold, held) = std::sync::mpsc::channel();
+        let server = fixture.native(true, NEW, false, "idle", move || {
+            // A topology writer can start while native proof is in progress. Keep the
+            // actual project-edit fence held until after the publication attempt.
+            hold.send(crate::project_config_lock::acquire_topology(&store_path).unwrap())
+                .unwrap();
+        });
+
+        let response = fixture.post(OWNER, &fixture.payload());
+        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+        let _topology = held.recv().unwrap();
+        assert_eq!(response.status, 409);
+        assert!(
+            response.json_value().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("project configuration is busy")
+        );
         assert_eq!(fs::read(&fixture.routes).unwrap(), before);
     }
 
