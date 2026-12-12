@@ -92,6 +92,17 @@ fn rebind_at_paths(
             }
             (assignments.identity().clone(), agent, allowed_cwds)
         };
+        #[cfg(unix)]
+        let cwd_identities = allowed_cwds
+            .iter()
+            .map(|cwd| anchored_cwd_identity(cwd))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                LifecycleError::Conflict(
+                    "assigned project or workspace root is unavailable or redirects from its registered path"
+                        .into(),
+                )
+            })?;
 
         let (table, fallback) = load_layout(primary, legacy)?;
         let incumbent =
@@ -175,20 +186,38 @@ fn rebind_at_paths(
                     at.clone(),
                 );
             }
+            // Directories can be replaced while waiting for sidecar locks, even under the topology fence.
+            #[cfg(unix)]
+            let recheck_cwds = || {
+                if allowed_cwds
+                    .iter()
+                    .zip(&cwd_identities)
+                    .any(|(cwd, &identity)| anchored_cwd_identity(cwd) != Some(identity))
+                {
+                    return Err(LifecycleError::Conflict(
+                        "assigned project or workspace roots changed during verification".into(),
+                    ));
+                }
+                Ok(())
+            };
             if let Some(table) = live_primary {
-                table
+                let prepared = table
                     .prepare_external_rebind(primary, legacy.zip(live_fallback.as_ref()))
-                    .map_err(route_io)?
-                    .publish()
                     .map_err(route_io)?;
+                #[cfg(unix)]
+                recheck_cwds()?;
+                prepared.publish().map_err(route_io)?;
                 ExternalRebindOutcome::Published
             } else {
                 let (path, table) = legacy
                     .zip(live_fallback)
                     .expect("validated effective fallback");
-                table
-                    .publish_external_rebind_fallback(path)
-                    .map_err(route_io)?
+                let prepared = table
+                    .prepare_external_rebind_fallback(path)
+                    .map_err(route_io)?;
+                #[cfg(unix)]
+                recheck_cwds()?;
+                prepared.publish().map_err(route_io)?
             }
         };
         discovery::invalidate_route_discovery_cache();
@@ -356,6 +385,15 @@ fn project_cwds(
         .collect()
 }
 
+#[cfg(unix)]
+fn anchored_cwd_identity(cwd: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = crate::hydration::anchored_registered_dir(Path::new(cwd))?;
+    let metadata = path.symlink_metadata().ok()?;
+    metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
+}
+
 fn load_layout(
     primary: &Path,
     legacy: Option<&Path>,
@@ -497,10 +535,20 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::at_project("FixtureProject")
+        }
+
+        fn with_nested_binding() -> Self {
+            let fixture = Self::at_project("group/checkout");
+            write_named_binding(&fixture.home, &fixture.project);
+            fixture
+        }
+
+        fn at_project(path: &str) -> Self {
             let temp = TempDir::new().unwrap();
             let home = temp.path().join("home");
             let workspace = temp.path().join("workspace");
-            let project = workspace.join("FixtureProject");
+            let project = workspace.join(path);
             fs::create_dir_all(workspace.join("Notes")).unwrap();
             fs::create_dir_all(&project).unwrap();
             let hub = test_hub_state_at(&temp, &project, &home);
@@ -651,6 +699,16 @@ mod tests {
                 })
             })
         }
+    }
+
+    fn write_named_binding(home: &Path, root: &Path) {
+        let config = crate::project_init::user_config_path(Some(home)).unwrap();
+        let root = toml_edit::Value::from(root.to_str().unwrap());
+        crate::project_init::write_atomic(
+            &config,
+            &format!("[[project]]\nname = 'fixtureproject'\nroot = {root}\ncwd = 'workspace'\n"),
+        )
+        .unwrap();
     }
 
     fn add_route(routes: &Path, persona: &str, thread: &str, cwd: &Path) {
@@ -972,6 +1030,70 @@ mod tests {
     }
 
     #[test]
+    fn external_rebind_allows_the_nested_binding_root_and_refuses_its_group() {
+        let fixture = Fixture::with_nested_binding();
+        let before = fs::read(&fixture.routes).unwrap();
+        let mut payload = fixture.payload();
+        payload["successor_cwd"] = json!(fixture.project.parent().unwrap());
+        let response = fixture.post(OWNER, &payload);
+        assert_eq!(response.status, 409);
+        assert!(
+            response.json_value().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("outside the assigned project's allowed roots")
+        );
+        assert_eq!(fs::read(&fixture.routes).unwrap(), before);
+
+        payload["successor_cwd"] = json!(fixture.project);
+        let server = fixture.native(true, NEW, true, "idle", || {});
+        let response = fixture.post(OWNER, &payload);
+        assert_eq!(response.status, 200, "{:?}", response.json_value());
+        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+        let route = fixture.route(PERSONA);
+        assert_eq!(route.external_codex_thread_id(), Some(NEW));
+        assert_eq!(
+            route.route.codex_binding().unwrap().cwd(),
+            Some(fixture.project.as_path())
+        );
+    }
+
+    #[test]
+    fn external_rebind_refuses_a_nested_binding_move_after_native_proof() {
+        let fixture = Fixture::with_nested_binding();
+        let before = fs::read(&fixture.routes).unwrap();
+        let store_path = fixture.hub.config.store_path.clone();
+        let home = fixture.home.clone();
+        let relinked = fixture.project.with_file_name("other-checkout");
+        fs::create_dir(&relinked).unwrap();
+        let server = fixture.native(true, NEW, false, "idle", move || {
+            let _topology = crate::project_config_lock::acquire_topology(&store_path).unwrap();
+            write_named_binding(&home, &relinked);
+        });
+
+        // The workspace remains valid across the move. Publication compares both roots.
+        let response = fixture.post(OWNER, &fixture.payload());
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "initialize",
+                "initialized",
+                "thread/read",
+                "thread/list",
+                "thread/read"
+            ]
+        );
+        assert_eq!(response.status, 409);
+        assert!(
+            response.json_value().unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("project roots changed during verification")
+        );
+        assert_eq!(fs::read(&fixture.routes).unwrap(), before);
+    }
+
+    #[test]
     fn external_rebind_refuses_topology_contention_after_native_proof() {
         let fixture = Fixture::new();
         let store_path = fixture.hub.config.store_path.clone();
@@ -995,6 +1117,65 @@ mod tests {
                 .contains("project configuration is busy")
         );
         assert_eq!(fs::read(&fixture.routes).unwrap(), before);
+    }
+
+    #[test]
+    fn external_rebind_refuses_a_root_replaced_during_the_sidecar_wait() {
+        let fixture = Fixture::new();
+        let legacy = fixture.routes.with_file_name("zz-legacy-routes.json");
+        assert!(fixture.routes < legacy);
+        add_route(&legacy, "unrelated", OTHER, &fixture.project);
+        let before = fs::read(&fixture.routes).unwrap();
+        let legacy_before = fs::read(&legacy).unwrap();
+        let mut primary_lock = fixture.routes.as_os_str().to_owned();
+        primary_lock.push(".registration.lock");
+        let primary_lock = fl_store::private::open_private_lock(Path::new(&primary_lock)).unwrap();
+        let server = fixture.native(true, NEW, false, "idle", || {});
+        let request = serde_json::from_value(fixture.payload()).unwrap();
+
+        let result = std::thread::scope(|scope| {
+            let legacy_lock = RouteTable::lock_registration_file(&legacy).unwrap();
+            let rebind = scope.spawn(|| {
+                rebind_at_paths(
+                    &fixture.hub,
+                    PERSONA,
+                    request,
+                    &fixture.routes,
+                    Some(&legacy),
+                )
+            });
+
+            // The primary lock is taken only after the final topology and store checks.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match primary_lock.try_lock() {
+                    Err(fs::TryLockError::WouldBlock) => break,
+                    Err(error) => panic!("could not probe primary sidecar: {error}"),
+                    Ok(()) => primary_lock.unlock().unwrap(),
+                }
+                assert!(
+                    Instant::now() < deadline && !rebind.is_finished(),
+                    "rebind did not lock the primary sidecar"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            fs::rename(
+                &fixture.project,
+                fixture.project.with_file_name("original-project"),
+            )
+            .unwrap();
+            fs::create_dir(&fixture.project).unwrap();
+            drop(legacy_lock);
+            rebind.join().unwrap()
+        });
+
+        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+        assert!(matches!(
+            result,
+            Err(LifecycleError::Conflict(text)) if text.contains("roots changed during verification")
+        ));
+        assert_eq!(fs::read(&fixture.routes).unwrap(), before);
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
     }
 
     #[test]

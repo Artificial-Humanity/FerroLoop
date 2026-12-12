@@ -7480,7 +7480,8 @@ fn resolve_project_cwd_for_area<S: Catalog>(
             } else {
                 false
             };
-            let cwd = if exact || linked_exact {
+            // Rebind checks the registered root itself. Launch policy may select an ancestor.
+            let cwd = if require_anchored_binding || exact || linked_exact {
                 root
             } else {
                 workspace_root
