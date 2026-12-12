@@ -11957,7 +11957,7 @@ mod tests {
         let post = |state: &HubState, target: &str, body: Value| {
             handle_http_request(
                 state,
-                &HttpRequest::new("POST", &format!("/api/v1/sessions/{target}/prompt"))
+                &HttpRequest::new("POST", format!("/api/v1/sessions/{target}/prompt"))
                     .with_header("authorization", "Bearer owner-tok-secret")
                     .with_json_body(&body),
             )
