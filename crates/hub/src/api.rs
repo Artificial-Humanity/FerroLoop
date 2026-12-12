@@ -11948,7 +11948,10 @@ mod tests {
             tmp.path().to_path_buf(),
             stamp::now(),
         );
-        table.publish_external_rebind_fallback(&legacy).unwrap();
+        assert!(matches!(
+            table.publish_external_rebind_fallback(&legacy).unwrap(),
+            fl_wire::identity::ExternalRebindOutcome::Published
+        ));
         let rebind_bytes = fs::read(&legacy).unwrap();
 
         let post = |state: &HubState, target: &str, body: Value| {
