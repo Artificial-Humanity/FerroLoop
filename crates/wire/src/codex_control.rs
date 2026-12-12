@@ -1,5 +1,7 @@
 //! Wire selection and caller budgets for the local Codex control socket.
 
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
 use std::io;
@@ -8,11 +10,14 @@ use std::time::Duration;
 
 use ferrohost_codex_app_server_client as client;
 use ferrohost_codex_config_syntax::HOME_ENV as CODEX_HOME_ENV;
+use ferrohost_codex_route_evidence::DirectRouteBinding;
 use ferrohost_codex_terminal::CODEX_BINARY_ENV_VAR;
 use ferrohost_codex_terminal::delivery::{
     CodexControlSocketError, resolve_codex_control_socket_path,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use serde_json::{Value, json};
 
 pub use client::{
     CODEX_QUEUE_LIST_LIMIT, CodexExactQueueIdle, CodexQueueInspection, CodexSteerAck,
@@ -26,6 +31,23 @@ pub(crate) const COMPACT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const STEER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connect, handshake, `initialize`, and `thread/queue/list` budget per control socket session.
 pub const CODEX_QUEUE_INSPECT_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// Display diagnosis of archive or unloaded state for an exact Codex thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexThreadUnavailable {
+    Archived,
+    Unloaded,
+}
+
+impl std::fmt::Display for CodexThreadUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Archived => "The target Codex chat is archived.",
+            Self::Unloaded => "The target Codex chat is currently unloaded or unavailable.",
+        })
+    }
+}
 
 /// Where `/compact` goes. `Ok(None)` means "use `codex queue`" (the `FL_WIRE_CODEX_BIN` test
 /// override is set and there is no control-socket override). Empty values count as unset,
@@ -56,6 +78,158 @@ pub(crate) fn resolve_control_socket_for_home(
         env::var_os(CODEX_HOME_ENV).as_deref(),
         env::var_os("HOME").as_deref(),
     )
+}
+
+#[cfg(unix)]
+struct CodexReadSession {
+    ws: crate::ws::WsStream,
+    deadline: std::time::Instant,
+    id: u64,
+}
+
+#[cfg(unix)]
+impl CodexReadSession {
+    fn connect(socket: &Path, timeout: Duration) -> Result<Self, String> {
+        let deadline = std::time::Instant::now() + timeout;
+        let ws = crate::ws::WsStream::connect_unix(socket, deadline)
+            .map_err(|error| format!("Codex control socket: {error}"))?;
+        let mut session = Self {
+            ws,
+            deadline,
+            id: 0,
+        };
+        session.rpc(
+            "initialize",
+            json!({
+                "clientInfo": {"name": "ferroloop", "version": "0.1.0"},
+                "capabilities": {"experimentalApi": true}
+            }),
+        )?;
+        session
+            .ws
+            .send_json(&json!({"method": "initialized", "params": {}}))
+            .map_err(|_| "could not initialize Codex control session")?;
+        Ok(session)
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if std::time::Instant::now() >= self.deadline {
+            return Err(format!("Codex {method} timed out"));
+        }
+        self.id += 1;
+        self.ws
+            .send_json(&json!({"id": self.id, "method": method, "params": params}))
+            .map_err(|_| format!("could not send Codex {method}"))?;
+        loop {
+            if std::time::Instant::now() >= self.deadline {
+                return Err(format!("Codex {method} timed out"));
+            }
+            let crate::unique_json::UniqueJson(mut reply) = self
+                .ws
+                .recv_json()
+                .map_err(|_| format!("could not read unambiguous Codex {method} evidence"))?;
+            if std::time::Instant::now() >= self.deadline {
+                return Err(format!("Codex {method} timed out"));
+            }
+            if reply.get("id").is_none()
+                && reply["method"].is_string()
+                && reply.get("result").is_none()
+                && reply.get("error").is_none()
+            {
+                continue; // Unsolicited notification.
+            }
+            if reply["id"].as_u64() != Some(self.id)
+                || reply.get("error").is_some()
+                || reply.get("method").is_some()
+            {
+                return Err(format!(
+                    "Codex {method} refused or returned a mismatched response"
+                ));
+            }
+            return reply
+                .get_mut("result")
+                .map(Value::take)
+                .ok_or_else(|| format!("missing Codex {method} result"));
+        }
+    }
+
+    fn read_thread(&mut self, thread_id: &str) -> Result<Value, String> {
+        let mut result = self.rpc(
+            "thread/read",
+            json!({"threadId": thread_id, "includeTurns": false}),
+        )?;
+        Ok(result
+            .get_mut("thread")
+            .map(Value::take)
+            .unwrap_or_default())
+    }
+
+    fn archived_thread_exists(&mut self, thread_id: &str, cwd: &str) -> Result<bool, String> {
+        let mut cursor = None;
+        let mut seen_cursors = HashSet::new();
+        for _ in 0..10 {
+            let mut params = json!({"archived": true, "limit": 100, "cwd": cwd});
+            if let Some(previous) = &cursor {
+                params["cursor"] = json!(previous);
+            }
+            let page = self.rpc("thread/list", params)?;
+            let data = page["data"]
+                .as_array()
+                .ok_or("missing Codex archived thread list")?;
+            cursor = match &page["nextCursor"] {
+                Value::Null => None,
+                Value::String(next) if !next.is_empty() && seen_cursors.insert(next.clone()) => {
+                    Some(next.clone())
+                }
+                _ => return Err("invalid Codex archive cursor".into()),
+            };
+            if data.iter().any(|thread| {
+                thread["id"].as_str() == Some(thread_id) && thread["cwd"].as_str() == Some(cwd)
+            }) {
+                return Ok(true);
+            }
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Read-only diagnostics after a typed NotLoaded refusal or a queue that could not spawn.
+/// Archive proof requires unambiguous evidence from both requests within one deadline.
+#[cfg(unix)]
+pub fn diagnose_unloaded_codex_thread(
+    binding: DirectRouteBinding<'_>,
+) -> Option<CodexThreadUnavailable> {
+    const ARCHIVE_LOOKUP_TIMEOUT: Duration = Duration::from_millis(750);
+    let thread_id = binding.raw_thread_id();
+    if !uuid::Uuid::parse_str(thread_id).is_ok_and(|id| id.hyphenated().to_string() == thread_id) {
+        return None;
+    }
+    let cwd = binding
+        .cwd()
+        .filter(|cwd| cwd.is_absolute())
+        .and_then(Path::to_str)?;
+    let socket = resolve_control_socket_for_home(None).ok().flatten()?;
+    let mut session = CodexReadSession::connect(&socket, ARCHIVE_LOOKUP_TIMEOUT).ok()?;
+    let thread = session.read_thread(thread_id).ok()?;
+    if thread["id"].as_str() != Some(thread_id)
+        || thread["cwd"].as_str() != Some(cwd)
+        || thread["status"]["type"].as_str() != Some("notLoaded")
+    {
+        return None;
+    }
+    // Native replies, paths and lookup errors stay private.
+    Some(match session.archived_thread_exists(thread_id, cwd) {
+        Ok(true) => CodexThreadUnavailable::Archived,
+        _ => CodexThreadUnavailable::Unloaded,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn diagnose_unloaded_codex_thread(_: DirectRouteBinding<'_>) -> Option<CodexThreadUnavailable> {
+    None
 }
 
 /// Queue status can expose the failure reason without disclosing a configured home path.
@@ -267,6 +441,44 @@ mod tests {
             queue_status_socket_diagnostic(missing),
             "cannot locate the Codex app-server control socket: set FL_WIRE_CODEX_CONTROL_SOCK, CODEX_HOME or HOME"
         );
+    }
+
+    #[test]
+    fn archive_page_validates_cursor_before_accepting_exact_match() {
+        let dir = TempDir::new().unwrap();
+        for (cursor, expected) in [
+            (Value::Null, Ok(true)),
+            (json!("next-page"), Ok(true)),
+            (json!(42), Err("invalid Codex archive cursor".into())),
+        ] {
+            let (socket, server) = fake_server::spawn(dir.path(), move |connection| {
+                connection.handshake();
+                assert_eq!(connection.expect_json()["method"], "initialize");
+                connection.send_text(r#"{"id":1,"result":{}}"#);
+                assert_eq!(connection.expect_json()["method"], "initialized");
+                let request = connection.expect_json();
+                assert_eq!(request["method"], "thread/list");
+                assert_eq!(request["params"]["archived"], true);
+                connection.send_text(
+                    &json!({
+                        "id": request["id"],
+                        "result": {
+                            "data": [{"id": "thread-fixture", "cwd": "/fixture"}],
+                            "nextCursor": cursor
+                        }
+                    })
+                    .to_string(),
+                );
+            });
+            let mut session = CodexReadSession::connect(&socket, SHORT).unwrap();
+            assert_eq!(
+                session.archived_thread_exists("thread-fixture", "/fixture"),
+                expected
+            );
+            drop(session);
+            server.join().unwrap();
+            std::fs::remove_file(socket).unwrap();
+        }
     }
 
     #[test]

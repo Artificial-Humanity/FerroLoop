@@ -1,7 +1,11 @@
-//! Minimal RFC 6455 WebSocket framing and client/server upgrade over TCP (`ws://`) and TLS (`wss://`).
+//! Minimal RFC 6455 WebSocket framing over TCP, TLS, and local Unix sockets.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -67,6 +71,17 @@ pub struct WsFrame {
 enum Transport {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    #[cfg(unix)]
+    Unix(UnixStream, Instant),
+}
+
+#[cfg(unix)]
+fn time_remaining(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(remaining)
 }
 
 impl Read for Transport {
@@ -74,6 +89,11 @@ impl Read for Transport {
         match self {
             Self::Plain(s) => s.read(buf),
             Self::Tls(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s, deadline) => {
+                s.set_read_timeout(Some(time_remaining(*deadline)?))?;
+                s.read(buf)
+            }
         }
     }
 }
@@ -83,6 +103,11 @@ impl Write for Transport {
         match self {
             Self::Plain(s) => s.write(buf),
             Self::Tls(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s, deadline) => {
+                s.set_write_timeout(Some(time_remaining(*deadline)?))?;
+                s.write(buf)
+            }
         }
     }
 
@@ -90,6 +115,8 @@ impl Write for Transport {
         match self {
             Self::Plain(s) => s.flush(),
             Self::Tls(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s, _) => s.flush(),
         }
     }
 }
@@ -130,7 +157,7 @@ fn write_nonblocking(result: io::Result<usize>) -> io::Result<usize> {
 impl WsStream {
     #[cfg(test)]
     pub(crate) fn limit_test_socket_buffers(&self, bytes: usize) -> usize {
-        let socket = socket2::SockRef::from(self.socket());
+        let socket = self.socket();
         socket.set_send_buffer_size(bytes).unwrap();
         socket.set_recv_buffer_size(bytes).unwrap();
         socket.send_buffer_size().unwrap() + socket.recv_buffer_size().unwrap()
@@ -149,14 +176,20 @@ impl WsStream {
         self.socket().set_write_timeout(dur)
     }
 
-    fn socket(&self) -> &TcpStream {
+    fn socket(&self) -> socket2::SockRef<'_> {
         match &self.transport {
-            Transport::Plain(socket) => socket,
-            Transport::Tls(stream) => stream.get_ref(),
+            Transport::Plain(socket) => socket2::SockRef::from(socket),
+            Transport::Tls(stream) => socket2::SockRef::from(stream.get_ref()),
+            #[cfg(unix)]
+            Transport::Unix(socket, _) => socket2::SockRef::from(socket),
         }
     }
 
     pub(crate) fn enter_peer_mode(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if matches!(self.transport, Transport::Unix(..)) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         self.socket().set_nonblocking(true)
     }
 
@@ -239,7 +272,24 @@ impl WsStream {
         } else {
             Transport::Plain(tcp)
         };
+        Self::upgrade_client(transport, host_port, path)
+    }
 
+    /// Connect to a local Unix socket with one deadline covering upgrade and subsequent I/O.
+    #[cfg(unix)]
+    pub(crate) fn connect_unix(path: &Path, deadline: Instant) -> Result<Self, WsError> {
+        #[cfg(feature = "wire-test-isolation")]
+        crate::test_isolation::ensure_socket(path)?;
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        socket.connect_timeout(&socket2::SockAddr::unix(path)?, time_remaining(deadline)?)?;
+        if let Some(error) = socket.take_error()? {
+            return Err(error.into());
+        }
+        socket.peer_addr()?;
+        Self::upgrade_client(Transport::Unix(socket.into(), deadline), "localhost", "/")
+    }
+
+    fn upgrade_client(transport: Transport, host_port: &str, path: &str) -> Result<Self, WsError> {
         let rng = SystemRandom::new();
         let mut key_bytes = [0u8; 16];
         rng.fill(&mut key_bytes)
@@ -345,6 +395,8 @@ impl WsStream {
     pub(crate) fn read_peer_frame(&mut self) -> Result<WsFrame, WsError> {
         self.read_frame_with(|transport, buf| match transport {
             Transport::Plain(socket) => socket.read(buf),
+            #[cfg(unix)]
+            Transport::Unix(..) => Err(io::ErrorKind::Unsupported.into()),
             // StreamOwned::read tries to flush queued output first. In peer mode inbound
             // TLS records must remain readable while the socket cannot accept writes.
             Transport::Tls(stream) => loop {
@@ -460,6 +512,8 @@ impl WsStream {
                 (write_nonblocking(socket.write(bytes))?, 0, true)
             }
             Transport::Plain(_) => (0, 0, true),
+            #[cfg(unix)]
+            Transport::Unix(..) => return Err(WsError::Io(io::ErrorKind::Unsupported.into())),
             Transport::Tls(stream) => {
                 let accepted = if !bytes.is_empty() && !stream.conn.wants_write() {
                     // Feed one TLS record at a time so the pump can alternate with reads.

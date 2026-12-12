@@ -7302,7 +7302,8 @@ fn deliver_prompt(
             push_operator_prompt_with_intent(route, by, prompt, OperatorPromptIntent::Ordinary)
                 .map_err(|error| match error {
                     OperatorPromptError::Push(error) => error,
-                    OperatorPromptError::CodexQueueUnconfirmed(error) => PushError::Failed(error),
+                    OperatorPromptError::CodexQueueNotSpawned(error)
+                    | OperatorPromptError::CodexQueueUnconfirmed(error) => PushError::Failed(error),
                     // Ordinary delivery does not steer. If it ever returns such an error,
                     // conservatively treat it as ambiguous and never retry another route.
                     OperatorPromptError::Steer(error) => PushError::Failed(error.to_string()),

@@ -522,6 +522,8 @@ pub enum OperatorPromptOutcome {
 pub enum OperatorPromptError {
     Push(PushError),
     Steer(CodexSteerError),
+    /// No vendor queue process started and no terminal fallback was attempted.
+    CodexQueueNotSpawned(String),
     /// A spawned queue had an unknown outcome and must not be retried automatically.
     CodexQueueUnconfirmed(String),
 }
@@ -531,7 +533,7 @@ impl std::fmt::Display for OperatorPromptError {
         match self {
             Self::Push(e) => e.fmt(f),
             Self::Steer(e) => e.fmt(f),
-            Self::CodexQueueUnconfirmed(e) => f.write_str(e),
+            Self::CodexQueueNotSpawned(e) | Self::CodexQueueUnconfirmed(e) => f.write_str(e),
         }
     }
 }
@@ -1443,6 +1445,9 @@ fn deliver_to_codex_route(
 ) -> Result<Option<CodexNativeQueueReceipt>, OperatorPromptError> {
     deliver_to_codex_route_classified(binding, text, None).map_err(|error| match error {
         WirePushError::Push(error) => OperatorPromptError::Push(error),
+        WirePushError::CodexQueueNotSpawned(detail) => {
+            OperatorPromptError::CodexQueueNotSpawned(detail)
+        }
         WirePushError::CodexQueueUnconfirmed(detail) => {
             OperatorPromptError::CodexQueueUnconfirmed(detail)
         }
