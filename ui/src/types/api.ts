@@ -707,12 +707,16 @@ export interface SavedPromptAttachment {
   url: string;
 }
 
+export type CodexThreadUnavailable = "archived" | "unloaded";
+
 export interface QueuedOperatorPrompt {
   admission_wait_reason?: "awaiting_confirmed_idle";
   delivery_state?: "pending" | "sending" | "unconfirmed" | "refused";
   delivery_error?: string | null;
   hold_reason?: string | null;
   refusal_reason?: string | null;
+  failure_stage?: "QueueSpawn";
+  codex_thread_unavailable?: CodexThreadUnavailable;
   retained_as_draft?: boolean;
   claude_terminal?: boolean;
   retries_exhausted?: boolean;
@@ -1039,6 +1043,7 @@ export interface PromptResponse {
   turn_id?: string;
   failure_stage?: string;
   refusal_reason?: string | null;
+  codex_thread_unavailable?: CodexThreadUnavailable;
   hold_reason?: string | null;
   delivery_error?: string | null;
   prompt_id?: string;

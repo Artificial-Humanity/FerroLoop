@@ -62,6 +62,7 @@ use fl_gate::{
 };
 use fl_store::AnyStore;
 use fl_store::registry_authority::RegistryAuthorityIdentity;
+use fl_wire::CodexThreadUnavailable;
 use fl_wire::daemon::WorkspaceReceiptAck;
 use fl_wire::dispatcher::{
     ClaudeBoundError, CodexNativeQueueReceipt, CodexSteerError, MAX_DELIVER,
@@ -78,6 +79,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::HubStoreGuard;
+use crate::QueuedPromptFailureStage;
 use crate::artifacts::{self, ArtifactEntry};
 use crate::auth::{
     HubAuthority, constant_time_eq, extract_bearer_token, extract_session_cookie,
@@ -6652,6 +6654,16 @@ enum OperatorPromptError {
     Push(PushError),
     #[error("{0}")]
     Steer(CodexSteerError),
+    #[error("{}", diagnosis.map(|detail| detail.to_string()).unwrap_or_else(|| refusal.to_string()))]
+    CodexSteerNotLoaded {
+        refusal: CodexSteerError,
+        diagnosis: Option<CodexThreadUnavailable>,
+    },
+    #[error("{message}")]
+    CodexQueueNotSpawned {
+        message: String,
+        diagnosis: Option<CodexThreadUnavailable>,
+    },
     #[error("{0}")]
     CodexQueueUnconfirmed(String),
     #[error("Claude terminal delivery refused: {}; re-register and resubmit", .0.trim_end_matches("; re-register and resubmit"))]
@@ -7008,18 +7020,23 @@ fn dispatch_operator_prompt_with_intent_for_session(
                         receipt.filter(|_| codex_evidence.submission.is_some());
                     outcome
                 })
-                .map_err(|e| match e {
-                    WireOperatorPromptError::Push(e) => e,
-                    WireOperatorPromptError::CodexQueueUnconfirmed(message) => {
-                        terminal_error =
-                            Some(OperatorPromptError::CodexQueueUnconfirmed(message.clone()));
-                        PushError::Failed(message)
-                    }
-                    WireOperatorPromptError::Steer(e) => {
-                        let message = e.to_string();
-                        terminal_error = Some(OperatorPromptError::Steer(e));
-                        PushError::Failed(message)
-                    }
+                .map_err(|error| {
+                    let error = match error {
+                        WireOperatorPromptError::Push(error) => return error,
+                        WireOperatorPromptError::CodexQueueNotSpawned { message, diagnosis } => {
+                            OperatorPromptError::CodexQueueNotSpawned { message, diagnosis }
+                        }
+                        WireOperatorPromptError::CodexQueueUnconfirmed(message) => {
+                            OperatorPromptError::CodexQueueUnconfirmed(message)
+                        }
+                        WireOperatorPromptError::CodexSteerNotLoaded { refusal, diagnosis } => {
+                            OperatorPromptError::CodexSteerNotLoaded { refusal, diagnosis }
+                        }
+                        WireOperatorPromptError::Steer(error) => OperatorPromptError::Steer(error),
+                    };
+                    let message = error.to_string();
+                    terminal_error = Some(error);
+                    PushError::Failed(message)
                 })
         },
     )
@@ -7121,6 +7138,8 @@ fn with_operator_delivery(
         Err(error) => {
             let stage = match error {
                 OperatorPromptError::Steer(CodexSteerError::Refused { .. })
+                | OperatorPromptError::CodexSteerNotLoaded { .. }
+                | OperatorPromptError::CodexQueueNotSpawned { .. }
                 | OperatorPromptError::ClaudeRefused(_) => "refused",
                 OperatorPromptError::Push(PushError::NotConnected(message))
                     if message.contains("re-register and resubmit") =>
@@ -7152,12 +7171,29 @@ fn with_operator_delivery(
             {
                 fields["refusal_reason"] = json!("target_unverified");
             }
-            if let OperatorPromptError::Steer(error) = error {
-                fields["failure_stage"] = json!(format!("{:?}", error.stage()));
-                fields["refusal_reason"] = error
-                    .refusal_reason()
-                    .map(|r| json!(format!("{r:?}")))
-                    .unwrap_or(Value::Null);
+            match error {
+                OperatorPromptError::Steer(refusal)
+                | OperatorPromptError::CodexSteerNotLoaded { refusal, .. } => {
+                    fields["failure_stage"] = json!(format!("{:?}", refusal.stage()));
+                    fields["refusal_reason"] = refusal
+                        .refusal_reason()
+                        .map(|r| json!(format!("{r:?}")))
+                        .unwrap_or(Value::Null);
+                    if let OperatorPromptError::CodexSteerNotLoaded {
+                        diagnosis: Some(diagnosis),
+                        ..
+                    } = error
+                    {
+                        fields["codex_thread_unavailable"] = json!(diagnosis);
+                    }
+                }
+                OperatorPromptError::CodexQueueNotSpawned { diagnosis, .. } => {
+                    fields["failure_stage"] = json!(QueuedPromptFailureStage::QueueSpawn);
+                    if let Some(diagnosis) = diagnosis {
+                        fields["codex_thread_unavailable"] = json!(diagnosis);
+                    }
+                }
+                _ => {}
             }
             fields
         }
@@ -7216,20 +7252,42 @@ fn complete_operator_queue_item(
         Err(OperatorPromptError::Held { reason, stream }) => {
             state.finish_bound_claude_hold(key, id, reason.clone(), stream.clone())
         }
-        Err(error @ OperatorPromptError::ClaudeRefused(_)) => {
-            state.hold_refused_queued_prompt(key, id, error.to_string(), Some("target_unverified"))
-        }
+        Err(error @ OperatorPromptError::ClaudeRefused(_)) => state.hold_refused_queued_prompt(
+            key,
+            id,
+            error.to_string(),
+            Some("target_unverified"),
+            None,
+            None,
+        ),
         Err(
             error @ (OperatorPromptError::ClaudeUnconfirmed
             | OperatorPromptError::CodexQueueUnconfirmed(_)),
         ) => state.finish_unconfirmed_queued_prompt(key, id, error.to_string()),
         Err(OperatorPromptError::Push(
             PushError::NotConnected(message) | PushError::Failed(message),
-        )) if message.contains("re-register and resubmit") => {
-            state.hold_refused_queued_prompt(key, id, message.clone(), Some("target_unverified"))
+        )) if message.contains("re-register and resubmit") => state.hold_refused_queued_prompt(
+            key,
+            id,
+            message.clone(),
+            Some("target_unverified"),
+            None,
+            None,
+        ),
+        Err(error @ OperatorPromptError::CodexSteerNotLoaded { diagnosis, .. }) => {
+            state.hold_refused_queued_prompt(key, id, error.to_string(), None, None, *diagnosis)
         }
+        Err(error @ OperatorPromptError::CodexQueueNotSpawned { diagnosis, .. }) => state
+            .hold_refused_queued_prompt(
+                key,
+                id,
+                error.to_string(),
+                None,
+                Some(QueuedPromptFailureStage::QueueSpawn),
+                *diagnosis,
+            ),
         Err(OperatorPromptError::Steer(error @ CodexSteerError::Refused { .. })) => {
-            state.hold_refused_queued_prompt(key, id, error.to_string(), None)
+            state.hold_refused_queued_prompt(key, id, error.to_string(), None, None, None)
         }
         _ => state.finish_queued_prompt(
             key,
@@ -7298,6 +7356,8 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     &item.id,
                     "Queue destination is unverified; re-register and resubmit".into(),
                     Some("target_unverified"),
+                    None,
+                    None,
                 );
                 operator_prompt_delivery_log(&item.id, "refused", "target_unverified");
                 claim.finish();
@@ -7381,6 +7441,8 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     prompt_id,
                     "Claude registration is unbound; re-register and resubmit".into(),
                     Some("target_unverified"),
+                    None,
+                    None,
                 );
                 operator_prompt_delivery_log(prompt_id, "refused", "target_unverified");
                 claim.finish();
@@ -7431,6 +7493,8 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                                 prompt_id,
                                 crate::PARKED_PROMPT_REPLACED.into(),
                                 Some("session_replaced"),
+                                None,
+                                None,
                             );
                             claim.finish();
                             operator_prompt_delivery_log(prompt_id, "refused", "session_replaced");
@@ -7534,6 +7598,8 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                 && !matches!(
                     delivery_res,
                     Err(OperatorPromptError::ClaudeRefused(_)
+                        | OperatorPromptError::CodexSteerNotLoaded { .. }
+                        | OperatorPromptError::CodexQueueNotSpawned { .. }
                         | OperatorPromptError::Push(PushError::NotConnected(_)))
                 )
             {
@@ -7773,6 +7839,8 @@ fn handle_post_queued_prompt_send_now(
     let refused = matches!(
         delivery_res,
         Err(OperatorPromptError::ClaudeRefused(_)
+            | OperatorPromptError::CodexSteerNotLoaded { .. }
+            | OperatorPromptError::CodexQueueNotSpawned { .. }
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }))
     ) || matches!(&delivery_res, Err(OperatorPromptError::Push(PushError::NotConnected(message) | PushError::Failed(message))) if message.contains("re-register and resubmit"));
     let completed_queue = complete_operator_queue_item(state, &item, &delivery_res);
@@ -8521,6 +8589,8 @@ fn handle_post_session_prompt(
         Err(
             OperatorPromptError::Held { .. }
             | OperatorPromptError::ClaudeRefused(_)
+            | OperatorPromptError::CodexSteerNotLoaded { .. }
+            | OperatorPromptError::CodexQueueNotSpawned { .. }
             | OperatorPromptError::Steer(CodexSteerError::Refused { .. }),
         ) => {
             cleanup_undelivered_attachments();

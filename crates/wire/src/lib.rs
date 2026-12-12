@@ -22,6 +22,7 @@ mod unique_json;
 pub mod vendor_adapter;
 pub mod ws;
 
+pub use codex_control::CodexThreadUnavailable;
 pub use dispatcher::is_composer_occupied_zero_keys_error;
 
 // Activate the shared host test guard before libtest starts; dependencies do not
