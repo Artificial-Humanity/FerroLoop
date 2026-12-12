@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::{HubState, api, discovery};
-use fl_wire::identity::{RouteEntry, load_decommissioned_session_ids, load_retired_personas};
+use fl_wire::identity::{
+    ExternalRebindOutcome, RouteEntry, load_decommissioned_session_ids, load_retired_personas,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -113,9 +115,17 @@ fn rebind_at_paths(
             allowed_cwds.iter().map(String::as_str).collect()
         };
 
-        // The persona fence covers the whole operation. Socket setup and initialization do not
-        // need the workspace-wide assignment or route writer fences.
+        // Keep the persona fence, but finish all native I/O before taking publication
+        // locks. Codex remains independently mutable after proof, even under those locks.
         let proof = fl_wire::CodexExternalRebindProof::connect(env.home_override)
+            .map_err(LifecycleError::Conflict)?;
+        proof
+            .verify(
+                request.expected_incumbent_thread_id,
+                &incumbent_cwds,
+                request.successor_thread_id,
+                &request.successor_cwd,
+            )
             .map_err(LifecycleError::Conflict)?;
         let store = state.try_open_lifecycle_store()?;
         let publication = protect_hosted_launch(&store)?;
@@ -129,16 +139,16 @@ fn rebind_at_paths(
         }
         drop(store);
 
-        {
+        let outcome = {
             // Every route writer uses the sidecar locks. Take them in the same order as
-            // Wire deferred admission and keep them through the fresh native proof and publish.
+            // Wire deferred admission and keep them through revalidation and publication.
             let _route_locks = std::iter::once(primary)
                 .chain(legacy)
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .map(|path| RouteTable::lock_registration_file(path).map_err(route_io))
                 .collect::<Result<Vec<_>, _>>()?;
-            let (live_primary, mut live_fallback) = load_layout(primary, legacy)?;
+            let (mut live_primary, mut live_fallback) = load_layout(primary, legacy)?;
             if table.is_some() != live_primary.is_some()
                 || external_route(
                     live_primary.as_ref(),
@@ -153,16 +163,8 @@ fn rebind_at_paths(
                     "external Codex route changed during verification".into(),
                 ));
             }
-            // A missing primary reads the entire fallback table. Preserve its other
-            // routes when recreating the primary, as ordinary Wire writers do.
-            let mut table = live_primary.unwrap_or_else(|| {
-                live_fallback
-                    .as_ref()
-                    .expect("validated fallback route")
-                    .clone()
-            });
             let at = stamp::now();
-            for table in std::iter::once(&mut table).chain(live_fallback.as_mut()) {
+            for table in live_primary.iter_mut().chain(live_fallback.iter_mut()) {
                 table.upsert_external_rebind(
                     &persona,
                     request.expected_incumbent_thread_id,
@@ -171,29 +173,35 @@ fn rebind_at_paths(
                     at.clone(),
                 );
             }
-            let staged = table
-                .prepare_external_rebind(primary, legacy.zip(live_fallback.as_ref()))
-                .map_err(route_io)?;
-            // Take both native proofs under the publication fences, with the successor read
-            // last. Codex has no cross-service transaction: its state can still change after
-            // either read, independently of the FerroLoop locks and the route file rename.
-            proof
-                .verify(
-                    request.expected_incumbent_thread_id,
-                    &incumbent_cwds,
-                    request.successor_thread_id,
-                    &request.successor_cwd,
-                )
-                .map_err(LifecycleError::Conflict)?;
-            staged.publish().map_err(route_io)?;
-        }
+            if let Some(table) = live_primary {
+                table
+                    .prepare_external_rebind(primary, legacy.zip(live_fallback.as_ref()))
+                    .map_err(route_io)?
+                    .publish()
+                    .map_err(route_io)?;
+                ExternalRebindOutcome::Published
+            } else {
+                let (path, table) = legacy
+                    .zip(live_fallback)
+                    .expect("validated effective fallback");
+                table
+                    .publish_external_rebind_fallback(path)
+                    .map_err(route_io)?
+            }
+        };
         discovery::invalidate_route_discovery_cache();
-        Ok(json!({
+        let mut result = json!({
             "persona": persona,
             "previous_thread_id": request.expected_incumbent_thread_id,
             "thread_id": request.successor_thread_id,
             "cwd": request.successor_cwd
-        }))
+        });
+        if let ExternalRebindOutcome::PublishedDurabilityUncertain(error) = outcome {
+            result["warning"] = json!(format!(
+                "Route published with uncertain durability: {error}"
+            ));
+        }
+        Ok(result)
     })
 }
 
@@ -836,22 +844,15 @@ mod tests {
     }
 
     #[test]
-    fn external_rebind_checks_the_route_again_after_control_setup() {
+    fn external_rebind_checks_the_route_again_after_successor_read() {
         let fixture = Fixture::new();
         let routes = fixture.routes.clone();
         let project = fixture.project.clone();
-        let server = fixture.native_with_init(
-            true,
-            NEW,
-            false,
-            "active",
-            move || {
-                add_route(&routes, PERSONA, STALE, &project);
-            },
-            || panic!("changed route must refuse before reading the native thread"),
-        );
+        let server = fixture.native(true, NEW, false, "idle", move || {
+            add_route(&routes, PERSONA, STALE, &project);
+        });
         assert_eq!(fixture.post(OWNER, &fixture.payload()).status, 409);
-        assert_eq!(server.join().unwrap(), ["initialize", "initialized"]);
+        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
         assert_eq!(
             fixture.route(PERSONA).external_codex_thread_id(),
             Some(STALE)
@@ -945,12 +946,11 @@ mod tests {
     }
 
     #[test]
-    fn external_rebind_pins_the_legacy_fallback_and_fences_the_final_native_reads() {
+    fn external_rebind_preserves_sidecar_cleanup_during_final_native_read() {
         let fixture = Fixture::new();
         let legacy = fixture._temp.path().join("legacy/routes.json");
         fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        // Match the runtime/cache layout with an existing, empty legacy table.
-        fs::write(&legacy, b"{}").unwrap();
+        add_route(&legacy, "unrelated", OTHER, &fixture.project);
         let paths = [fixture.routes.clone(), legacy.clone()];
         let store = fixture.hub.open_store().unwrap();
         let store_path = store.registry_path().unwrap();
@@ -979,16 +979,18 @@ mod tests {
                 });
                 received.recv_timeout(Duration::from_secs(1)).unwrap();
                 writer.join().unwrap();
-                assert!(matches!(
-                    RegistryAuthorityGuard::acquire_for_bound_file(store_path, store_kind, true),
-                    Err(fl_store::registry_authority::RegistryAuthorityError::Busy)
-                ));
+                let _registry =
+                    RegistryAuthorityGuard::acquire_for_bound_file(store_path, store_kind, true)
+                        .unwrap();
                 for path in paths {
-                    let result = RouteTable::lock_registration_file_until(
+                    let _writer = RouteTable::lock_registration_file_until(
                         &path,
                         Instant::now() + Duration::from_millis(20),
-                    );
-                    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+                    )
+                    .unwrap();
+                    let mut table = RouteTable::load_for_write(Some(&path)).unwrap();
+                    assert!(table.entries.remove("unrelated").is_some());
+                    table.save(Some(&path)).unwrap();
                 }
             },
         );
@@ -1003,6 +1005,12 @@ mod tests {
         .unwrap();
         assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
         let rebound = fixture.route(PERSONA);
+        assert_eq!(rebound.external_codex_thread_id(), Some(NEW));
+        assert!(
+            RouteTable::load(Some(&fixture.routes))
+                .get("unrelated")
+                .is_none()
+        );
         fs::remove_file(&fixture.routes).unwrap();
         let fallback = RouteTable::load(Some(&legacy));
         assert_eq!(fallback.get(PERSONA), Some(&rebound));
@@ -1066,54 +1074,62 @@ mod tests {
             .insert("unrelated".into(), fixture.route("unrelated"));
         fallback.save(Some(&legacy)).unwrap();
         fs::remove_file(&fixture.routes).unwrap();
-        let project = fixture.project.clone();
-        let workspace = fixture.workspace.clone();
-        let server = fixture.serve(move |request| {
-            let params = &request["params"];
-            Some(match request["method"].as_str().unwrap() {
-                "initialize" => json!({}),
-                "thread/read" if params["threadId"] == NEW => {
-                    json!({"thread": {"id": NEW, "cwd": project, "status": {"type": "notLoaded"}}})
-                }
-                "thread/list" => {
-                    assert_eq!(
-                        params,
-                        &json!({"archived": true, "limit": 100, "cwd": project})
-                    );
-                    json!({"data": [{"id": NEW, "cwd": project}]})
-                }
-                "thread/read" => {
-                    assert_eq!(params, &json!({"threadId": STALE, "includeTurns": false}));
-                    json!({"thread": {"id": STALE, "cwd": workspace, "status": {"type": "idle"}}})
-                }
-                other => panic!("unexpected native method {other}"),
-            })
-        });
-        let request = serde_json::from_value(json!({
-            "expected_incumbent_thread_id": NEW,
-            "successor_thread_id": STALE,
-            "successor_cwd": fixture.workspace,
-        }))
-        .unwrap();
-        rebind_at_paths(
-            &fixture.hub,
-            PERSONA,
-            request,
-            &fixture.routes,
-            Some(&legacy),
-        )
-        .unwrap();
-        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
-
-        let primary = RouteTable::read_writer_file(&fixture.routes)
-            .unwrap()
+        let next = "10000000-0000-4000-8000-000000000005";
+        for (incumbent, successor, from, to) in [
+            (NEW, STALE, &fixture.project, &fixture.workspace),
+            (STALE, next, &fixture.workspace, &fixture.project),
+        ] {
+            let old_cwd = from.clone();
+            let new_cwd = to.clone();
+            let server = fixture.serve(move |request| {
+                let params = &request["params"];
+                Some(match request["method"].as_str().unwrap() {
+                    "initialize" => json!({}),
+                    "thread/read" if params["threadId"] == incumbent => {
+                        json!({"thread": {"id": incumbent, "cwd": old_cwd, "status": {"type": "notLoaded"}}})
+                    }
+                    "thread/list" => {
+                        assert_eq!(
+                            params,
+                            &json!({"archived": true, "limit": 100, "cwd": old_cwd})
+                        );
+                        json!({"data": [{"id": incumbent, "cwd": old_cwd}]})
+                    }
+                    "thread/read" => {
+                        assert_eq!(params, &json!({"threadId": successor, "includeTurns": false}));
+                        json!({"thread": {"id": successor, "cwd": new_cwd, "status": {"type": "idle"}}})
+                    }
+                    other => panic!("unexpected native method {other}"),
+                })
+            });
+            let request = serde_json::from_value(json!({
+                "expected_incumbent_thread_id": incumbent,
+                "successor_thread_id": successor,
+                "successor_cwd": to,
+            }))
             .unwrap();
-        let live_fallback = RouteTable::read_writer_file(&legacy).unwrap().unwrap();
-        for table in [primary, live_fallback] {
+            rebind_at_paths(
+                &fixture.hub,
+                PERSONA,
+                request,
+                &fixture.routes,
+                Some(&legacy),
+            )
+            .unwrap();
+            assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+
+            assert!(!fixture.routes.exists());
+            let table = RouteTable::read_writer_file(&legacy).unwrap().unwrap();
             let route = table.get(PERSONA).unwrap();
-            assert_eq!(route.external_codex_thread_id(), Some(STALE));
-            assert_eq!(route.external_rebind_from, Some(NEW.parse().unwrap()));
+            assert_eq!(route.external_codex_thread_id(), Some(successor));
+            assert_eq!(route.external_rebind_from, Some(incumbent.parse().unwrap()));
             assert_eq!(table.get("unrelated"), fallback.get("unrelated"));
+            fs::remove_file(
+                fixture
+                    .home
+                    .join(".codex/app-server-control/app-server-control.sock"),
+            )
+            .unwrap();
         }
     }
 
@@ -1126,22 +1142,15 @@ mod tests {
         let original = fs::read(&legacy).unwrap();
         let primary = fixture.routes.clone();
         let fallback = legacy.clone();
-        let server = fixture.native_with_init(
-            true,
-            NEW,
-            false,
-            "idle",
-            move || {
-                fs::copy(fallback, primary).unwrap();
-            },
-            || panic!("a different effective source must refuse before native proof"),
-        );
+        let server = fixture.native(true, NEW, false, "idle", move || {
+            fs::copy(fallback, primary).unwrap();
+        });
         let request = serde_json::from_value(fixture.payload()).unwrap();
         assert!(matches!(
             rebind_at_paths(&fixture.hub, PERSONA, request, &fixture.routes, Some(&legacy)),
             Err(LifecycleError::Conflict(text)) if text.contains("route changed")
         ));
-        assert_eq!(server.join().unwrap(), ["initialize", "initialized"]);
+        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
         assert_eq!(fs::read(&fixture.routes).unwrap(), original);
         assert_eq!(fs::read(&legacy).unwrap(), original);
     }

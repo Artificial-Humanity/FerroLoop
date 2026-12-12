@@ -818,6 +818,19 @@ impl<'a> PreparedRouteSave<'a> {
         Ok(prepared)
     }
 
+    fn publish_effective_fallback(
+        self,
+        sync: impl FnOnce(&fs::File) -> io::Result<()>,
+    ) -> io::Result<ExternalRebindOutcome> {
+        let directory = fs::File::open(self.target.parent().unwrap_or_else(|| Path::new(".")))?;
+        // Lock-free readers see this rename immediately. Never restore the predecessor.
+        self.publish()?;
+        Ok(match sync(&directory) {
+            Ok(()) => ExternalRebindOutcome::Published,
+            Err(error) => ExternalRebindOutcome::PublishedDurabilityUncertain(error),
+        })
+    }
+
     fn publish(self) -> io::Result<()> {
         fs::rename(&self.temporary, self.target)
     }
@@ -827,6 +840,14 @@ impl Drop for PreparedRouteSave<'_> {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.temporary);
     }
+}
+
+/// Both outcomes have already changed the effective route.
+#[derive(Debug)]
+#[must_use]
+pub enum ExternalRebindOutcome {
+    Published,
+    PublishedDurabilityUncertain(io::Error),
 }
 
 /// Staged route images for one rebind. The caller retains both route writer locks.
@@ -3397,7 +3418,16 @@ impl RouteTable {
         serde_json::to_vec_pretty(self).map_err(io::Error::other)
     }
 
-    /// Stage all writes and exact rollback bytes before taking the final native proof.
+    /// With both writer locks held and no primary, replace only the effective table.
+    pub fn publish_external_rebind_fallback(
+        &self,
+        path: &Path,
+    ) -> io::Result<ExternalRebindOutcome> {
+        PreparedRouteSave::new(path, &self.serialized()?)?
+            .publish_effective_fallback(fs::File::sync_all)
+    }
+
+    /// With a primary incumbent, stage both images and exact fallback rollback bytes.
     pub fn prepare_external_rebind<'a>(
         &self,
         primary: &'a Path,
@@ -3430,8 +3460,8 @@ impl RouteTable {
         self.upsert_inner_with_meta(persona, route, at, None, true, None, None, false, false);
     }
 
-    /// Record an Owner-authorized rebind after the caller verifies the predecessor,
-    /// successor, and conflicting claims under the route writer locks.
+    /// Record an Owner-authorized rebind after native proof and revalidation of
+    /// the incumbent and conflicting claims under the route writer locks.
     pub fn upsert_external_rebind(
         &mut self,
         persona: &str,
@@ -10575,6 +10605,55 @@ mod tests {
             held.registered_hosted_launch("ada"),
             Some(("codex:ada", "new-generation"))
         );
+    }
+
+    #[test]
+    fn external_rebind_fallback_rename_commits_even_if_directory_sync_fails() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("primary.json");
+        let legacy = tmp.path().join("legacy.json");
+        let old = uuid::Uuid::from_u128(1);
+        let new = uuid::Uuid::from_u128(2);
+        let at = At::from_unix_millis(100);
+        let mut table = RouteTable::default();
+        table.upsert_explicit(
+            "ada",
+            VendorRoute::codex(old.to_string(), Some(tmp.path().into())),
+            at.clone(),
+        );
+        table.save(Some(&legacy)).unwrap();
+        let before = fs::read(&legacy).unwrap();
+        table.upsert_external_rebind("ada", old, new, tmp.path().into(), at);
+        let stage = || PreparedRouteSave::new(&legacy, &table.serialized().unwrap()).unwrap();
+        let failed = stage();
+        fs::remove_file(&failed.temporary).unwrap();
+        assert!(
+            failed
+                .publish_effective_fallback(fs::File::sync_all)
+                .is_err()
+        );
+        assert_eq!(fs::read(&legacy).unwrap(), before);
+
+        let observe = || {
+            assert!(!primary.exists());
+            let live = RouteTable::load_with_legacy(&primary, Some(&legacy));
+            assert_eq!(
+                live.get("ada").unwrap().route,
+                VendorRoute::codex(new.to_string(), Some(tmp.path().into()))
+            );
+            assert_eq!(live.get("ada").unwrap().external_rebind_from, Some(old));
+        };
+        let outcome = stage()
+            .publish_effective_fallback(|_| {
+                observe();
+                Err(io::Error::other("injected directory sync failure"))
+            })
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ExternalRebindOutcome::PublishedDurabilityUncertain(_)
+        ));
+        observe();
     }
 
     #[test]

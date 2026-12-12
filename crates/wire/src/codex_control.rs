@@ -136,7 +136,7 @@ impl CodexExternalRebindProof {
     }
 
     /// Confirm the archived incumbent followed by the loaded successor. The caller
-    /// supplies the vetted cwd allowlist and holds the FerroLoop publication fences.
+    /// supplies the vetted cwd allowlist and revalidates it under publication locks afterward.
     #[cfg(unix)]
     pub fn verify(
         mut self,
