@@ -1829,6 +1829,7 @@ mod tests {
             hosted_id: Some("codex:ada".into()),
             hydration_generation: Some("fixture-generation".into()),
             registered_hosted_native_id: Some("fixture-thread".into()),
+            external_rebind_from: None,
             pid_start_time: Some(1),
         };
         for adapter in [&native, &embedded] {
@@ -2018,6 +2019,7 @@ mod tests {
             hosted_id: Some("antigravity:ada".into()),
             hydration_generation: Some("fixture-generation".into()),
             registered_hosted_native_id: Some("native-id".into()),
+            external_rebind_from: None,
             pid_start_time: Some(1),
         };
         for adapter in [&native, &embedded] {
@@ -2147,6 +2149,7 @@ mod tests {
             hosted_id: Some("grok:ada".into()),
             hydration_generation: Some("fixture-generation".into()),
             registered_hosted_native_id: Some("fixture-native".into()),
+            external_rebind_from: None,
             pid_start_time: Some(1),
         };
         for adapter in [&native, &embedded] {

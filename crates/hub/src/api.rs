@@ -15850,6 +15850,7 @@ mod council_guidance_tests {
                         hosted_id: Some("antigravity:felix".into()),
                         hydration_generation: Some("gen-1".into()),
                         registered_hosted_native_id: None,
+                        external_rebind_from: None,
                         pid_start_time: None,
                     },
                     RouteEntry {
@@ -15866,6 +15867,7 @@ mod council_guidance_tests {
                         hosted_id: None,
                         hydration_generation: None,
                         registered_hosted_native_id: None,
+                        external_rebind_from: None,
                         pid_start_time: None,
                     },
                 ],
@@ -16411,6 +16413,7 @@ mod claude_registration_binding_tests {
             hosted_id: Some("claude:ada".into()),
             hydration_generation: Some("one".into()),
             registered_hosted_native_id: None,
+            external_rebind_from: None,
             pid_start_time: proc_start_time_ticks(pid),
         };
         write(&path, &entry);
@@ -17115,6 +17118,7 @@ mod claude_registration_binding_tests {
             hosted_id: None,
             hydration_generation: None,
             registered_hosted_native_id: None,
+            external_rebind_from: None,
             pid_start_time: None,
         };
         write(&tmp.path().join(".cache/agent-bus/routes.json"), &route);

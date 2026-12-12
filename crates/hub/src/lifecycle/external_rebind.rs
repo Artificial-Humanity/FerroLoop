@@ -4,26 +4,33 @@ use super::*;
 use crate::{HubState, api, discovery};
 use fl_wire::identity::{RouteEntry, load_decommissioned_session_ids, load_retired_personas};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RebindRequest {
-    expected_incumbent_thread_id: String,
-    successor_thread_id: String,
+    #[serde(deserialize_with = "canonical_thread_id")]
+    expected_incumbent_thread_id: Uuid,
+    #[serde(deserialize_with = "canonical_thread_id")]
+    successor_thread_id: Uuid,
     successor_cwd: String,
+}
+
+fn canonical_thread_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Uuid, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    Uuid::parse_str(&raw)
+        .ok()
+        .filter(|id| id.hyphenated().to_string() == raw)
+        .ok_or_else(|| serde::de::Error::custom("expected a canonical Codex thread ID"))
 }
 
 impl RebindRequest {
     fn validate(&self) -> Result<(), LifecycleError> {
-        let native_id = |id: &str| {
-            uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
-        };
-        if !native_id(&self.expected_incumbent_thread_id)
-            || !native_id(&self.successor_thread_id)
-            || self.expected_incumbent_thread_id == self.successor_thread_id
-        {
+        if self.expected_incumbent_thread_id == self.successor_thread_id {
             return Err(LifecycleError::Invalid(
-                "expected distinct canonical Codex thread IDs".into(),
+                "expected distinct Codex thread IDs".into(),
             ));
         }
         if !Path::new(&self.successor_cwd).is_absolute() {
@@ -35,7 +42,16 @@ impl RebindRequest {
     }
 
     fn names_thread(&self, id: &str) -> bool {
-        self.expected_incumbent_thread_id == id || self.successor_thread_id == id
+        Uuid::parse_str(id.trim()).is_ok_and(|id| {
+            id == self.expected_incumbent_thread_id || id == self.successor_thread_id
+        })
+    }
+
+    fn successor_route(&self) -> VendorRoute {
+        VendorRoute::codex(
+            self.successor_thread_id.to_string(),
+            Some(PathBuf::from(&self.successor_cwd)),
+        )
     }
 }
 
@@ -44,27 +60,47 @@ pub(crate) fn rebind(
     persona: &str,
     request: RebindRequest,
 ) -> Result<Value, LifecycleError> {
+    let paths = route_table_paths(state.config.home_override.as_deref());
+    let (primary, legacy) = paths.split_first().expect("at least one route table");
+    rebind_at_paths(
+        state,
+        persona,
+        request,
+        primary,
+        legacy
+            .first()
+            .filter(|path| *path != primary)
+            .map(PathBuf::as_path),
+    )
+}
+
+fn rebind_at_paths(
+    state: &HubState,
+    persona: &str,
+    request: RebindRequest,
+    primary: &Path,
+    legacy: Option<&Path>,
+) -> Result<Value, LifecycleError> {
     request.validate()?;
     let persona =
         validate_slug(persona).map_err(|error| LifecycleError::Invalid(error.to_string()))?;
     let env = api::lifecycle_env(state);
     with_lifecycle_fence(&env, &persona, "rebind-external-codex", |env| {
-        let store = state.try_open_lifecycle_store()?;
-        let assignments = protect_hosted_launch(&store)?;
-        let agent = external_supervisor(&store, env, &persona, &request)?;
-        let allowed_cwds = project_cwds(&store, env, &agent.project)?;
-        if !allowed_cwds.iter().any(|cwd| cwd == &request.successor_cwd) {
-            return Err(LifecycleError::Conflict(
-                "successor cwd is outside the assigned project's allowed roots".into(),
-            ));
-        }
-        drop(store);
+        let (assignments, agent, allowed_cwds) = {
+            let store = state.try_open_lifecycle_store()?;
+            let assignments = protect_hosted_launch(&store)?;
+            let agent = external_supervisor(&store, env, &persona, &request)?;
+            let allowed_cwds = project_cwds(&store, env, &agent.project)?;
+            if !allowed_cwds.contains(&request.successor_cwd) {
+                return Err(LifecycleError::Conflict(
+                    "successor cwd is outside the assigned project's allowed roots".into(),
+                ));
+            }
+            (assignments.identity().clone(), agent, allowed_cwds)
+        };
 
-        let paths = route_table_paths(env.home_override);
-        let (path, legacy) = paths.split_first().expect("at least one route table");
-        let snapshot = RouteTable::load_for_write(Some(path)).map_err(route_io)?;
-        let legacy_snapshots = load_legacy(legacy, path)?;
-        let incumbent = external_route(&snapshot, &legacy_snapshots, &persona, &request)?.clone();
+        let (table, fallback) = load_layout(primary, legacy)?;
+        let incumbent = external_route(&table, fallback.as_ref(), &persona, &request)?.clone();
         let binding = incumbent
             .route
             .codex_binding()
@@ -77,53 +113,64 @@ pub(crate) fn rebind(
             allowed_cwds.iter().map(String::as_str).collect()
         };
 
-        fl_wire::verify_codex_external_rebind(
-            env.home_override,
-            &request.expected_incumbent_thread_id,
-            &incumbent_cwds,
-            &request.successor_thread_id,
-            &request.successor_cwd,
-        )
-        .map_err(LifecycleError::Conflict)?;
-
-        let store = state.reopen_registry_store(&assignments)?;
-        if external_supervisor(&store, env, &persona, &request)? != agent
+        // The persona fence covers the whole operation. Socket setup and initialization do not
+        // need the workspace-wide assignment or route writer fences.
+        let proof = fl_wire::CodexExternalRebindProof::connect(env.home_override)
+            .map_err(LifecycleError::Conflict)?;
+        let store = state.try_open_lifecycle_store()?;
+        let publication = protect_hosted_launch(&store)?;
+        if publication.identity() != &assignments
+            || external_supervisor(&store, env, &persona, &request)? != agent
             || project_cwds(&store, env, &agent.project)? != allowed_cwds
         {
             return Err(LifecycleError::Conflict(
                 "supervisor assignment or project roots changed during verification".into(),
             ));
         }
+        drop(store);
+
         discovery::with_route_file_lock(|| {
-            // Lock the same files as the other route writers, in path order. Read from the
-            // selected table again and publish only there, including on legacy fallback.
-            let _locks = paths
-                .iter()
+            // Match the lock order used by Hub route writers and Wire deferred admission.
+            let _locks = std::iter::once(primary)
+                .chain(legacy)
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .map(|path| RouteTable::lock_registration_file(path).map_err(route_io))
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut snapshot = RouteTable::load_for_write(Some(path)).map_err(route_io)?;
-            let live_legacy = load_legacy(legacy, path)?;
-            if external_route(&snapshot, &live_legacy, &persona, &request)? != &incumbent
-                || !legacy_snapshots
-                    .iter()
-                    .map(|table| table.get(&persona))
-                    .eq(live_legacy.iter().map(|table| table.get(&persona)))
+            let (mut table, mut live_fallback) = load_layout(primary, legacy)?;
+            if external_route(&table, live_fallback.as_ref(), &persona, &request)? != &incumbent
+                || fallback.as_ref().and_then(|table| table.get(&persona))
+                    != live_fallback.as_ref().and_then(|table| table.get(&persona))
             {
                 return Err(LifecycleError::Conflict(
                     "external Codex route changed during verification".into(),
                 ));
             }
-            snapshot.upsert_explicit(
-                &persona,
-                VendorRoute::codex(
-                    request.successor_thread_id.clone(),
-                    Some(PathBuf::from(&request.successor_cwd)),
-                ),
-                stamp::now(),
-            );
-            snapshot.save(Some(path)).map_err(route_io)
+            let at = stamp::now();
+            for table in std::iter::once(&mut table).chain(live_fallback.as_mut()) {
+                table.upsert_external_rebind(
+                    &persona,
+                    request.expected_incumbent_thread_id,
+                    request.successor_thread_id,
+                    PathBuf::from(&request.successor_cwd),
+                    at.clone(),
+                );
+            }
+            let staged = table
+                .prepare_external_rebind(primary, legacy.zip(live_fallback.as_ref()))
+                .map_err(route_io)?;
+            // Take both native proofs under the publication fences, with the successor read
+            // last. Codex has no cross-service transaction: its state can still change after
+            // either read, independently of the FerroLoop locks and the route file rename.
+            proof
+                .verify(
+                    request.expected_incumbent_thread_id,
+                    &incumbent_cwds,
+                    request.successor_thread_id,
+                    &request.successor_cwd,
+                )
+                .map_err(LifecycleError::Conflict)?;
+            staged.publish().map_err(route_io)
         })?;
         discovery::invalidate_route_discovery_cache();
         Ok(json!({
@@ -192,7 +239,9 @@ fn external_supervisor(
         }
     }
     if load_retired_personas(env.home_override).contains(persona)
-        || load_decommissioned_session_ids(env.home_override).contains(&request.successor_thread_id)
+        || load_decommissioned_session_ids(env.home_override)
+            .iter()
+            .any(|id| Uuid::parse_str(id.trim()).ok() == Some(request.successor_thread_id))
     {
         return Err(LifecycleError::Conflict(
             "operation conflicts with a decommissioned binding".into(),
@@ -206,20 +255,43 @@ fn project_cwds(
     env: &LifecycleEnv<'_>,
     project: &str,
 ) -> Result<Vec<String>, LifecycleError> {
-    let workspace = env.hydration_start.and_then(fl_core::find_workspace_root);
-    let project = resolve_project_cwd(
-        store,
-        project,
-        workspace.as_deref().or(env.workspace_root),
-        env.home_override,
-    )?
-    .and_then(|path| Path::new(&path).canonicalize().ok())
-    .filter(|path| path.is_dir())
-    .ok_or_else(|| LifecycleError::Conflict("assigned project root is unavailable".into()))?;
-    let workspace = fl_core::find_workspace_root(&project);
-    [Some(project), workspace]
-        .into_iter()
-        .flatten()
+    let hub_root = env
+        .hydration_start
+        .or(env.workspace_root)
+        .filter(|path| path.is_absolute())
+        .and_then(|path| path.canonicalize().ok())
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| LifecycleError::Conflict("Hub root is unavailable".into()))?;
+    if let Some(parent) = env.workspace_root.filter(|_| env.hydration_start.is_some()) {
+        let parent = parent.canonicalize().map_err(route_io)?;
+        if hub_root == parent || !hub_root.starts_with(&parent) {
+            return Err(LifecycleError::Conflict(
+                "configured Hub root is outside its workspace anchor".into(),
+            ));
+        }
+    }
+    let workspace = fl_core::find_workspace_root(&hub_root);
+    let scope = workspace.as_ref().unwrap_or(&hub_root);
+    let hub_is_project = hub_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(project));
+    let project = resolve_project_cwd(store, project, Some(scope), env.home_override)?
+        .map(PathBuf::from)
+        .or_else(|| hub_is_project.then(|| hub_root.clone()))
+        .filter(|path| path.is_absolute())
+        .and_then(|path| path.canonicalize().ok())
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| LifecycleError::Conflict("assigned project root is unavailable".into()))?;
+    if !project.starts_with(scope)
+        || (project == *scope && (workspace.is_some() || !hub_is_project))
+    {
+        return Err(LifecycleError::Conflict(
+            "assigned project root is outside the trusted Hub workspace".into(),
+        ));
+    }
+    std::iter::once(project)
+        .chain(workspace)
         .map(|path| {
             path.into_os_string().into_string().map_err(|_| {
                 LifecycleError::Conflict("assigned project or workspace root is not UTF-8".into())
@@ -228,17 +300,45 @@ fn project_cwds(
         .collect()
 }
 
-fn load_legacy(paths: &[PathBuf], primary: &Path) -> Result<Vec<RouteTable>, LifecycleError> {
-    paths
-        .iter()
-        .filter(|path| *path != primary)
-        .map(|path| RouteTable::load_for_write(Some(path)).map_err(route_io))
-        .collect()
+fn load_layout(
+    primary: &Path,
+    legacy: Option<&Path>,
+) -> Result<(RouteTable, Option<RouteTable>), LifecycleError> {
+    let check_file = |path: &Path| match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(route_io(error)),
+        Ok(_) => Err(LifecycleError::Conflict(
+            "rebind requires regular route files".into(),
+        )),
+    };
+    check_file(primary)?;
+    let table = RouteTable::read_writer_file(primary)
+        .map_err(route_io)?
+        .ok_or_else(|| {
+            LifecycleError::Conflict("rebind requires an existing primary route file".into())
+        })?;
+    let fallback = legacy
+        .map(|path| {
+            check_file(path)?;
+            if path.canonicalize().ok().as_deref()
+                == Some(&primary.canonicalize().map_err(route_io)?)
+            {
+                return Err(LifecycleError::Conflict(
+                    "primary and legacy route files resolve to the same path".into(),
+                ));
+            }
+            Ok(RouteTable::read_writer_file(path)
+                .map_err(route_io)?
+                .unwrap_or_default())
+        })
+        .transpose()?;
+    Ok((table, fallback))
 }
 
 fn external_route<'a>(
     primary: &'a RouteTable,
-    legacy: &[RouteTable],
+    legacy: Option<&RouteTable>,
     persona: &str,
     request: &RebindRequest,
 ) -> Result<&'a RouteEntry, LifecycleError> {
@@ -268,20 +368,40 @@ fn external_route<'a>(
             ));
         }
     }
-    if incumbent.external_codex_thread_id() != Some(&request.expected_incumbent_thread_id) {
-        let successor = VendorRoute::codex(
-            request.successor_thread_id.clone(),
-            Some(PathBuf::from(&request.successor_cwd)),
-        );
-        if incumbent.route == successor {
-            return Err(LifecycleError::Conflict(
-                "successor is already bound at that cwd; expected incumbent no longer matches"
-                    .into(),
-            ));
-        }
+    if incumbent
+        .external_codex_thread_id()
+        .and_then(|id| Uuid::parse_str(id.trim()).ok())
+        != Some(request.expected_incumbent_thread_id)
+    {
         return Err(LifecycleError::Conflict(
             "expected incumbent Codex thread no longer matches".into(),
         ));
+    }
+    if let Some(fallback) = legacy.and_then(|table| table.get(persona)) {
+        let matches_predecessor = fallback.route.codex_binding().is_some_and(|binding| {
+            binding
+                .normalized_thread_id()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                == Some(request.expected_incumbent_thread_id)
+                && binding.cwd().is_none_or(|cwd| {
+                    incumbent
+                        .route
+                        .codex_binding()
+                        .and_then(|route| route.cwd())
+                        == Some(cwd)
+                })
+        });
+        // A process can crash between publishing the fallback and the primary. A
+        // new request must prove the same transition again before finishing it.
+        let exact_staged_successor = fallback.external_rebind_from
+            == Some(request.expected_incumbent_thread_id)
+            && fallback.external_codex_thread_id().is_some()
+            && fallback.route == request.successor_route();
+        if !matches_predecessor && !exact_staged_successor {
+            return Err(LifecycleError::Conflict(
+                "legacy route conflicts with the external Codex rebind".into(),
+            ));
+        }
     }
     Ok(incumbent)
 }
@@ -424,17 +544,39 @@ mod tests {
             successor_status: &'static str,
             on_successor_read: impl FnOnce() + Send + 'static,
         ) -> JoinHandle<Vec<String>> {
+            self.native_with_init(
+                archive,
+                successor_id,
+                successor_at_project,
+                successor_status,
+                || {},
+                on_successor_read,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn native_with_init(
+            &self,
+            archive: bool,
+            successor_id: &'static str,
+            successor_at_project: bool,
+            successor_status: &'static str,
+            on_initialize: impl FnOnce() + Send + 'static,
+            on_successor_read: impl FnOnce() + Send + 'static,
+        ) -> JoinHandle<Vec<String>> {
             let old_cwd = self.project.clone();
             let new_cwd = if successor_at_project {
                 self.project.clone()
             } else {
                 self.workspace.clone()
             };
+            let mut on_initialize = Some(on_initialize);
             let mut on_successor_read = Some(on_successor_read);
             self.serve(move |request| {
                 let params = &request["params"];
                 Some(match request["method"].as_str().unwrap() {
                     "initialize" => {
+                        on_initialize.take().unwrap()();
                         assert_eq!(params["capabilities"]["experimentalApi"], true);
                         json!({})
                     }
@@ -516,7 +658,13 @@ mod tests {
     #[test]
     fn external_rebind_refuses_foreign_and_hosted_claims() {
         let fixture = Fixture::new();
-        add_route(&fixture.routes, "other-persona", NEW, &fixture.workspace);
+        let successor_alias = NEW.replace('-', "");
+        add_route(
+            &fixture.routes,
+            "other-persona",
+            &successor_alias,
+            &fixture.workspace,
+        );
         let before = fs::read(&fixture.routes).unwrap();
         let response = fixture.post(OWNER, &fixture.payload());
         assert_eq!(response.status, 409);
@@ -535,7 +683,7 @@ mod tests {
             "role": "lead", "vendor": "codex", "node_id": "test", "hosted": true,
             "status": "running", "restart_policy": "never", "restart_count": 0,
             "hydration_dispatched": false, "created_at_ms": 1, "updated_at_ms": 1,
-            "vendor_session_id": NEW,
+            "vendor_session_id": format!("urn:uuid:{NEW}"),
         })).unwrap();
         persist_hosted_session(&*store, &record, "test").unwrap();
         drop(store);
@@ -554,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn external_rebind_updates_only_the_route_and_an_exact_retry_does_not_write() {
+    fn external_rebind_updates_only_the_route_and_a_stale_request_does_not_write() {
         let fixture = Fixture::new();
         let unrelated = fixture.route("unrelated");
         let base = RouteTable::load_for_write(Some(&fixture.routes)).unwrap();
@@ -596,6 +744,19 @@ mod tests {
         discovery::merge_route_scan(&mut live, &base, &stale_scan);
         assert_eq!(live.get(PERSONA), Some(&route));
 
+        // A scan starting after HTTP 200 still sees fresh passive evidence for the old thread.
+        fs::write(
+            fixture.home.join(".codex/session_index.jsonl"),
+            json!({"id": OLD, "agentName": PERSONA, "cwd": fixture.project, "updated_at": "2099-01-01T00:00:00Z"}).to_string(),
+        ).unwrap();
+        let base = RouteTable::load_for_write(Some(&fixture.routes)).unwrap();
+        let mut scanned = base.clone();
+        discovery::discover_routes_into(&mut scanned, Some(&fixture.home));
+        assert_eq!(scanned.get(PERSONA), Some(&route));
+        discovery::merge_route_scan(&mut live, &base, &scanned);
+        assert_eq!(live.get(PERSONA), Some(&route));
+        assert_eq!(route.external_rebind_from, Some(OLD.parse().unwrap()));
+
         let before_retry = fs::read(&fixture.routes).unwrap();
         let response = fixture.post(OWNER, &fixture.payload());
         assert_eq!(response.status, 409);
@@ -603,25 +764,187 @@ mod tests {
             response.json_value().unwrap()["error"]
                 .as_str()
                 .unwrap()
-                .contains("already bound")
+                .contains("expected incumbent")
         );
         assert_eq!(fs::read(&fixture.routes).unwrap(), before_retry);
     }
 
     #[test]
-    fn external_rebind_checks_the_route_again_after_native_evidence() {
+    fn external_rebind_checks_the_route_again_after_control_setup() {
         let fixture = Fixture::new();
         let routes = fixture.routes.clone();
         let project = fixture.project.clone();
-        let server = fixture.native(true, NEW, false, "active", move || {
-            add_route(&routes, PERSONA, STALE, &project);
-        });
+        let server = fixture.native_with_init(
+            true,
+            NEW,
+            false,
+            "active",
+            move || {
+                add_route(&routes, PERSONA, STALE, &project);
+            },
+            || panic!("changed route must refuse before reading the native thread"),
+        );
         assert_eq!(fixture.post(OWNER, &fixture.payload()).status, 409);
-        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+        assert_eq!(server.join().unwrap(), ["initialize", "initialized"]);
         assert_eq!(
             fixture.route(PERSONA).external_codex_thread_id(),
             Some(STALE)
         );
+    }
+
+    #[test]
+    fn external_rebind_rejects_project_symlink_outside_hub_workspace() {
+        let fixture = Fixture::new();
+        let outside = fixture._temp.path().join("outside");
+        fs::create_dir_all(outside.join("Notes")).unwrap();
+        let project = outside.join("FixtureProject");
+        fs::create_dir(&project).unwrap();
+        // Keep Hub's anchor in the trusted workspace; redirect the assigned project lookup.
+        let hub_project = fixture.workspace.join("hub");
+        fs::create_dir(&hub_project).unwrap();
+        let mut fixture = fixture;
+        fixture.hub.config.repo_root = hub_project;
+        fs::remove_dir(&fixture.project).unwrap();
+        std::os::unix::fs::symlink(&project, &fixture.project).unwrap();
+        let before = fs::read(&fixture.routes).unwrap();
+        for cwd in [&project, &outside] {
+            let mut payload = fixture.payload();
+            payload["successor_cwd"] = json!(cwd);
+            let response = fixture.post(OWNER, &payload);
+            assert_eq!(response.status, 409);
+            assert!(
+                response.json_value().unwrap()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("trusted Hub workspace")
+            );
+        }
+        assert_eq!(fs::read(&fixture.routes).unwrap(), before);
+    }
+
+    #[test]
+    fn external_rebind_pins_the_legacy_fallback_and_fences_the_final_native_reads() {
+        let fixture = Fixture::new();
+        let legacy = fixture._temp.path().join("legacy/routes.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        // Match the runtime/cache layout with an existing, empty legacy table.
+        fs::write(&legacy, b"{}").unwrap();
+        let paths = [fixture.routes.clone(), legacy.clone()];
+        let store = fixture.hub.open_store().unwrap();
+        let store_path = store.registry_path().unwrap();
+        let store_kind = store.kind();
+        drop(store);
+        let server = fixture.native_with_init(
+            true,
+            NEW,
+            false,
+            "idle",
+            {
+                let store_path = store_path.clone();
+                move || {
+                    assert!(
+                        RegistryAuthorityGuard::acquire_for_bound_file(
+                            store_path, store_kind, true
+                        )
+                        .is_ok()
+                    );
+                }
+            },
+            move || {
+                assert!(matches!(
+                    RegistryAuthorityGuard::acquire_for_bound_file(store_path, store_kind, true),
+                    Err(fl_store::registry_authority::RegistryAuthorityError::Busy)
+                ));
+                for path in paths {
+                    let result = RouteTable::lock_registration_file_until(
+                        &path,
+                        Instant::now() + Duration::from_millis(20),
+                    );
+                    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+                }
+            },
+        );
+        let request = serde_json::from_value(fixture.payload()).unwrap();
+        rebind_at_paths(
+            &fixture.hub,
+            PERSONA,
+            request,
+            &fixture.routes,
+            Some(&legacy),
+        )
+        .unwrap();
+        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+        let rebound = fixture.route(PERSONA);
+        fs::remove_file(&fixture.routes).unwrap();
+        let fallback = RouteTable::load(Some(&legacy));
+        assert_eq!(fallback.get(PERSONA), Some(&rebound));
+        assert_eq!(fallback.entries.len(), 1);
+    }
+
+    #[test]
+    fn external_rebind_replaces_a_legacy_predecessor_without_touching_unrelated_rows() {
+        let fixture = Fixture::new();
+        let legacy = fixture._temp.path().join("legacy/routes.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(
+            &legacy,
+            json!({
+                PERSONA: {"vendor": "codex", "thread_id": OLD.replace('-', "")},
+                "legacy-only": {"vendor": "codex", "thread_id": OTHER, "cwd": fixture.project}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let original = RouteTable::load(Some(&legacy));
+        let server = fixture.native(
+            true,
+            "10000000000040008000000000000002",
+            false,
+            "active",
+            || {},
+        );
+        let request = serde_json::from_value(fixture.payload()).unwrap();
+        rebind_at_paths(
+            &fixture.hub,
+            PERSONA,
+            request,
+            &fixture.routes,
+            Some(&legacy),
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        let rebound = fixture.route(PERSONA);
+        fs::remove_file(&fixture.routes).unwrap();
+        let fallback = RouteTable::load(Some(&legacy));
+        assert_eq!(fallback.get(PERSONA), Some(&rebound));
+        assert_eq!(fallback.get("legacy-only"), original.get("legacy-only"));
+    }
+
+    #[test]
+    fn external_rebind_refuses_legacy_only_or_conflicting_sources() {
+        let fixture = Fixture::new();
+        let legacy = fixture._temp.path().join("legacy/routes.json");
+        add_route(&legacy, PERSONA, STALE, &fixture.project);
+        let before = fs::read(&legacy).unwrap();
+        let post = || {
+            let request = serde_json::from_value(fixture.payload()).unwrap();
+            rebind_at_paths(
+                &fixture.hub,
+                PERSONA,
+                request,
+                &fixture.routes,
+                Some(&legacy),
+            )
+        };
+        assert!(
+            matches!(post(), Err(LifecycleError::Conflict(text)) if text.contains("legacy route"))
+        );
+        fs::remove_file(&fixture.routes).unwrap();
+        assert!(
+            matches!(post(), Err(LifecycleError::Conflict(text)) if text.contains("primary route"))
+        );
+        assert_eq!(fs::read(&legacy).unwrap(), before);
     }
 
     #[test]

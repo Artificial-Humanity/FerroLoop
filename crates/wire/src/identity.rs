@@ -364,6 +364,10 @@ pub struct RouteEntry {
     /// the native session. Transcript attribution requires this additional exact binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered_hosted_native_id: Option<String>,
+    /// Predecessor of an Owner-authorized external Codex rebind. This pins the
+    /// whole route against passive discovery until an explicit change replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_rebind_from: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_start_time: Option<u64>,
 }
@@ -387,6 +391,8 @@ struct RouteEntryInput<R> {
     #[serde(default)]
     registered_hosted_native_id: Option<String>,
     #[serde(default)]
+    external_rebind_from: Option<uuid::Uuid>,
+    #[serde(default)]
     pid_start_time: Option<u64>,
 }
 
@@ -401,6 +407,7 @@ impl<R> RouteEntryInput<R> {
             hosted_id: self.hosted_id,
             hydration_generation: self.hydration_generation,
             registered_hosted_native_id: self.registered_hosted_native_id,
+            external_rebind_from: self.external_rebind_from,
             pid_start_time: self.pid_start_time,
         }
     }
@@ -419,7 +426,7 @@ impl RouteEntry {
     }
 
     /// True when two route entries represent the same registration identity
-    /// (`route`, `explicit`, `hosted_id`, `hydration_generation`, `pid_start_time`),
+    /// (route and registration provenance),
     /// ignoring timestamp restamps (`updated_at`, `identity_at`).
     pub fn same_registration_identity(&self, other: &Self) -> bool {
         self.route == other.route
@@ -427,6 +434,7 @@ impl RouteEntry {
             && self.hosted_id == other.hosted_id
             && self.hydration_generation == other.hydration_generation
             && self.registered_hosted_native_id == other.registered_hosted_native_id
+            && self.external_rebind_from == other.external_rebind_from
             && self.pid_start_time == other.pid_start_time
     }
 
@@ -442,6 +450,20 @@ impl RouteEntry {
         self.route
             .codex_binding()
             .map(|binding| binding.raw_thread_id())
+    }
+
+    fn is_external_rebind(&self) -> bool {
+        self.external_rebind_from.is_some() && self.external_codex_thread_id().is_some()
+    }
+
+    fn pins_session(&self, route: &VendorRoute) -> bool {
+        if !self.is_external_rebind() {
+            return false;
+        }
+        let thread_uuid = |route: &VendorRoute| {
+            uuid::Uuid::parse_str(route.codex_binding()?.normalized_thread_id()?).ok()
+        };
+        thread_uuid(&self.route).is_some_and(|id| thread_uuid(route) == Some(id))
     }
 
     /// Hosted launch explicitly bound to this exact native session and persona.
@@ -766,6 +788,80 @@ pub struct RouteTable {
     external_codex_registrations: BTreeMap<String, Arc<str>>,
 }
 
+/// A private, complete route snapshot ready for an atomic rename on its own filesystem.
+struct PreparedRouteSave<'a> {
+    target: &'a Path,
+    temporary: PathBuf,
+}
+
+impl<'a> PreparedRouteSave<'a> {
+    fn new(target: &'a Path, bytes: &[u8]) -> io::Result<Self> {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // A name of our own per call: no two writers can share a half-written file.
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = target.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // The table holds CSRF tokens. Create the file private.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temporary)?;
+        let prepared = Self { target, temporary };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(prepared)
+    }
+
+    fn publish(self) -> io::Result<()> {
+        fs::rename(&self.temporary, self.target)
+    }
+}
+
+impl Drop for PreparedRouteSave<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.temporary);
+    }
+}
+
+/// Staged route images for one rebind. The caller retains both route writer locks.
+pub struct ExternalRebindPublication<'a> {
+    primary: PreparedRouteSave<'a>,
+    fallback: Option<(PreparedRouteSave<'a>, Option<PreparedRouteSave<'a>>)>,
+}
+
+impl ExternalRebindPublication<'_> {
+    /// Publish the fallback first. Readers prefer the primary until this transaction commits,
+    /// and a primary lost after the commit cannot expose the predecessor from the fallback.
+    pub fn publish(self) -> io::Result<()> {
+        let Some((fallback, rollback)) = self.fallback else {
+            return self.primary.publish();
+        };
+        let path = fallback.target;
+        // The legacy file can outlive a reboot that clears the runtime directory.
+        let directory = fs::File::open(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        fallback.publish()?;
+        if let Err(error) = directory.sync_all().and_then(|()| self.primary.publish()) {
+            let restored = match rollback {
+                Some(previous) => previous.publish(),
+                None => fs::remove_file(path),
+            };
+            if let Err(rollback_error) = restored.and_then(|()| directory.sync_all()) {
+                return Err(io::Error::other(format!(
+                    "route publication failed ({error}); legacy route rollback failed ({rollback_error})"
+                )));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct LockedRouteSnapshot {
     _primary: fs::File,
     _legacy: Option<fs::File>,
@@ -828,6 +924,7 @@ fn writer_entry_fields_known(entry: &serde_json::Map<String, Value>) -> bool {
                 | "hosted_id"
                 | "hydration_generation"
                 | "registered_hosted_native_id"
+                | "external_rebind_from"
                 | "pid_start_time"
         )
     })
@@ -2332,7 +2429,8 @@ impl RouteTable {
         Ok((guards, table))
     }
 
-    fn read_writer_file(path: &Path) -> io::Result<Option<Self>> {
+    /// Read exactly this snapshot. Missing files never select a fallback here.
+    pub fn read_writer_file(path: &Path) -> io::Result<Option<Self>> {
         let read_error = |error: io::Error| {
             io::Error::new(
                 error.kind(),
@@ -2495,6 +2593,17 @@ impl RouteTable {
                 .is_none_or(|result| result.normalize_or_reject(entry))
         });
         for (k, mut v) in other.entries {
+            if self
+                .entries
+                .get(&k)
+                .is_some_and(RouteEntry::is_external_rebind)
+                || self
+                    .entries
+                    .iter()
+                    .any(|(key, entry)| key != &k && entry.pins_session(&v.route))
+            {
+                continue;
+            }
             if self.entries.get(&k).is_some_and(|existing| {
                 existing.rejects_codex_hosted_update(
                     &v.route,
@@ -2846,6 +2955,7 @@ impl RouteTable {
             hosted_id: None,
             hydration_generation: None,
             registered_hosted_native_id: None,
+            external_rebind_from: None,
         }
     }
 
@@ -3271,37 +3381,34 @@ impl RouteTable {
             std::env::var_os("FL_WIRE_ROUTES").as_deref(),
             None,
         );
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // A name of our own per call: two savers (the daemon and the hub, or two threads) must
-        // not truncate and rename each other's half-written file.
-        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = target.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        let written = (|| -> std::io::Result<()> {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            // The table holds CSRF tokens: the file is created private, not chmod-ed afterwards.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()
-        })();
-        if let Err(err) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&tmp, &target) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+        PreparedRouteSave::new(&target, &self.serialized()?)?.publish()
+    }
+
+    fn serialized(&self) -> io::Result<Vec<u8>> {
+        serde_json::to_vec_pretty(self).map_err(io::Error::other)
+    }
+
+    /// Stage all writes and exact rollback bytes before taking the final native proof.
+    pub fn prepare_external_rebind<'a>(
+        &self,
+        primary: &'a Path,
+        fallback: Option<(&'a Path, &Self)>,
+    ) -> io::Result<ExternalRebindPublication<'a>> {
+        let primary = PreparedRouteSave::new(primary, &self.serialized()?)?;
+        let fallback = fallback
+            .map(|(path, table)| {
+                let rollback = match fs::read(path) {
+                    Ok(bytes) => Some(PreparedRouteSave::new(path, &bytes)?),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                };
+                Ok((
+                    PreparedRouteSave::new(path, &table.serialized()?)?,
+                    rollback,
+                ))
+            })
+            .transpose()?;
+        Ok(ExternalRebindPublication { primary, fallback })
     }
 
     pub fn upsert(&mut self, persona: &str, route: VendorRoute, at: At) {
@@ -3312,6 +3419,26 @@ impl RouteTable {
     /// Register a route selected by the caller rather than discovered by a passive scan.
     pub fn upsert_explicit(&mut self, persona: &str, route: VendorRoute, at: At) {
         self.upsert_inner_with_meta(persona, route, at, None, true, None, None, false, false);
+    }
+
+    /// Record an Owner-authorized rebind after the caller verifies the predecessor,
+    /// successor, and conflicting claims under the route writer locks.
+    pub fn upsert_external_rebind(
+        &mut self,
+        persona: &str,
+        predecessor: uuid::Uuid,
+        successor: uuid::Uuid,
+        cwd: PathBuf,
+        at: At,
+    ) {
+        let successor = successor.to_string();
+        let route = VendorRoute::codex(successor.clone(), Some(cwd));
+        self.upsert_explicit(persona, route, at);
+        if let Some(entry) = normalize_persona(persona).and_then(|key| self.entries.get_mut(&key))
+            && entry.external_codex_thread_id() == Some(successor.as_str())
+        {
+            entry.external_rebind_from = Some(predecessor);
+        }
     }
 
     pub fn upsert_explicit_with_meta(
@@ -3385,7 +3512,8 @@ impl RouteTable {
                     self.entries.iter().any(|(name, entry)| {
                         name != &norm
                             && entry.explicit
-                            && entry.route.session_identity() == Some(identity)
+                            && (entry.route.session_identity() == Some(identity)
+                                || entry.pins_session(&route))
                     })
                 })
             {
@@ -3394,7 +3522,9 @@ impl RouteTable {
             let explicit = if let Some(existing) = self.entries.get(&norm) {
                 if !requested_explicit
                     && existing.explicit
-                    && std::mem::discriminant(&existing.route) != std::mem::discriminant(&route)
+                    && (existing.is_external_rebind()
+                        || std::mem::discriminant(&existing.route)
+                            != std::mem::discriminant(&route))
                 {
                     return;
                 }
@@ -3469,6 +3599,7 @@ impl RouteTable {
                 hosted_id: normalized_hosted_id.filter(|_| explicit),
                 hydration_generation: normalized_generation.filter(|_| explicit),
                 registered_hosted_native_id,
+                external_rebind_from: None,
                 pid_start_time,
             };
             if !clear_existing_meta
@@ -3478,6 +3609,12 @@ impl RouteTable {
                 && std::mem::discriminant(&existing.route) == std::mem::discriminant(&entry.route)
             {
                 entry.inherit_hosted_metadata(existing);
+            }
+            if entry.external_codex_thread_id().is_some()
+                && let Some(existing) = self.entries.get(&norm)
+                && entry.route == existing.route
+            {
+                entry.external_rebind_from = existing.external_rebind_from;
             }
             self.insert_route_entry(norm, entry);
         }
@@ -3547,7 +3684,8 @@ impl RouteTable {
         if let Some(incumbent) = self.entries.get(&norm)
             && incumbent.explicit
         {
-            if matches!(incumbent.route, VendorRoute::Agy { .. })
+            if incumbent.is_external_rebind()
+                || matches!(incumbent.route, VendorRoute::Agy { .. })
                 || std::mem::discriminant(&incumbent.route) != std::mem::discriminant(&route)
             {
                 return;
@@ -10360,6 +10498,82 @@ mod tests {
     }
 
     #[test]
+    fn external_rebind_survives_fallback_and_allows_explicit_managed_override() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("primary.json");
+        let legacy = tmp.path().join("legacy.json");
+        let at = At::from_unix_millis(100);
+        let old = uuid::Uuid::from_u128(1);
+        let new = uuid::Uuid::from_u128(2);
+        let new_route = VendorRoute::codex(new.to_string(), Some(tmp.path().into()));
+        let mut table = RouteTable::default();
+        table.upsert_external_rebind("ada", old, new, tmp.path().into(), at.clone());
+        table
+            .prepare_external_rebind(&primary, Some((&legacy, &table)))
+            .unwrap()
+            .publish()
+            .unwrap();
+        fs::remove_file(&primary).unwrap();
+        let mut table = RouteTable::load_with_legacy(&primary, Some(&legacy));
+        assert_eq!(table.get("ada").unwrap().external_rebind_from, Some(old));
+        table.upsert_explicit("ada", new_route.clone(), at.clone());
+        assert_eq!(table.get("ada").unwrap().external_rebind_from, Some(old));
+        table.upsert_discovered("ada", VendorRoute::codex(new.to_string(), None), 200, &at);
+        table.upsert_discovered(
+            "alias",
+            VendorRoute::codex(new.simple().to_string(), None),
+            200,
+            &at,
+        );
+        assert_eq!(table.get("ada").unwrap().route, new_route);
+        assert!(table.get("alias").is_none());
+        let managed = VendorRoute::codex(uuid::Uuid::from_u128(3).to_string(), None);
+        table.upsert_explicit_with_meta(
+            "ada",
+            managed.clone(),
+            at,
+            Some("codex:ada".into()),
+            Some("new-generation".into()),
+            true,
+        );
+        let held = table.get("ada").unwrap();
+        assert_eq!(held.route, managed);
+        assert_eq!(held.external_rebind_from, None);
+        assert_eq!(
+            held.registered_hosted_launch("ada"),
+            Some(("codex:ada", "new-generation"))
+        );
+    }
+
+    #[test]
+    fn external_rebind_restores_exact_legacy_bytes_if_primary_publication_fails() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("primary.json");
+        let legacy = tmp.path().join("legacy.json");
+        let old = b"{  }
+";
+        let table = RouteTable::default();
+        for existing in [true, false] {
+            if existing {
+                fs::write(&legacy, old).unwrap();
+            } else {
+                fs::remove_file(&legacy).unwrap();
+            }
+            let staged = table
+                .prepare_external_rebind(&primary, Some((&legacy, &table)))
+                .unwrap();
+            fs::create_dir(&primary).unwrap();
+            assert!(staged.publish().is_err());
+            fs::remove_dir(&primary).unwrap();
+            if existing {
+                assert_eq!(fs::read(&legacy).unwrap(), old);
+            } else {
+                assert!(!legacy.exists());
+            }
+        }
+    }
+
+    #[test]
     fn merge_newer_keeps_the_newer_entry_and_ties_keep_the_existing_one() {
         let codex = |t: &str| VendorRoute::Codex {
             thread_id: t.into(),
@@ -12503,6 +12717,7 @@ mod tests {
                 hosted_id: None,
                 hydration_generation: None,
                 registered_hosted_native_id: None,
+                external_rebind_from: None,
                 pid_start_time: None,
             },
         );
@@ -12517,6 +12732,7 @@ mod tests {
                 hosted_id: None,
                 hydration_generation: None,
                 registered_hosted_native_id: None,
+                external_rebind_from: None,
                 pid_start_time: None,
             },
         );
@@ -13937,6 +14153,7 @@ mod tests {
                         hosted_id: None,
                         hydration_generation: None,
                         registered_hosted_native_id: None,
+                        external_rebind_from: None,
                         pid_start_time: None,
                     },
                 );
@@ -14016,6 +14233,7 @@ mod tests {
                             hosted_id: None,
                             hydration_generation: None,
                             registered_hosted_native_id: None,
+                            external_rebind_from: None,
                             pid_start_time: None,
                         },
                     );
@@ -14108,6 +14326,7 @@ mod tests {
                 hosted_id: None,
                 hydration_generation: None,
                 registered_hosted_native_id: None,
+                external_rebind_from: None,
                 pid_start_time: None,
             },
         );
@@ -14122,6 +14341,7 @@ mod tests {
                 hosted_id: None,
                 hydration_generation: None,
                 registered_hosted_native_id: None,
+                external_rebind_from: None,
                 pid_start_time: None,
             },
         );
@@ -14137,6 +14357,7 @@ mod tests {
                 hosted_id: None,
                 hydration_generation: None,
                 registered_hosted_native_id: None,
+                external_rebind_from: None,
                 pid_start_time: None,
             },
         );
@@ -14180,6 +14401,7 @@ mod tests {
                     hosted_id: None,
                     hydration_generation: None,
                     registered_hosted_native_id: None,
+                    external_rebind_from: None,
                     pid_start_time: None,
                 },
             );
@@ -14195,6 +14417,7 @@ mod tests {
                     hosted_id: None,
                     hydration_generation: None,
                     registered_hosted_native_id: None,
+                    external_rebind_from: None,
                     pid_start_time: None,
                 },
             );
@@ -14229,6 +14452,7 @@ mod tests {
                     hosted_id: None,
                     hydration_generation: None,
                     registered_hosted_native_id: None,
+                    external_rebind_from: None,
                     pid_start_time: None,
                 },
             );
@@ -14360,6 +14584,7 @@ mod tests {
             hosted_id: None,
             hydration_generation: None,
             registered_hosted_native_id: None,
+            external_rebind_from: None,
             pid_start_time: None,
         };
         let mut merge_unknown_inc = RouteTable::default();
@@ -14420,6 +14645,7 @@ mod tests {
                 hosted_id: None,
                 hydration_generation: None,
                 registered_hosted_native_id: None,
+                external_rebind_from: None,
                 pid_start_time: None,
             },
         );
@@ -14621,6 +14847,7 @@ mod tests {
                             hosted_id: None,
                             hydration_generation: None,
                             registered_hosted_native_id: None,
+                            external_rebind_from: None,
                             pid_start_time: None,
                         },
                     );
@@ -14713,6 +14940,7 @@ mod tests {
                             hosted_id: None,
                             hydration_generation: None,
                             registered_hosted_native_id: None,
+                            external_rebind_from: None,
                             pid_start_time: None,
                         },
                     );
@@ -14768,6 +14996,7 @@ mod tests {
                             hosted_id: None,
                             hydration_generation: None,
                             registered_hosted_native_id: None,
+                            external_rebind_from: None,
                             pid_start_time: None,
                         },
                     );
@@ -14846,6 +15075,7 @@ mod tests {
                 hosted_id: None,
                 hydration_generation: None,
                 registered_hosted_native_id: None,
+                external_rebind_from: None,
                 pid_start_time: None,
             },
         );
@@ -14861,6 +15091,7 @@ mod tests {
                 hosted_id: None,
                 hydration_generation: None,
                 registered_hosted_native_id: None,
+                external_rebind_from: None,
                 pid_start_time: None,
             },
         );
@@ -14930,6 +15161,7 @@ mod tests {
                     hosted_id: None,
                     hydration_generation: None,
                     registered_hosted_native_id: None,
+                    external_rebind_from: None,
                     pid_start_time: None,
                 },
             );
@@ -15056,6 +15288,7 @@ mod tests {
                 hosted_id: None,
                 hydration_generation: None,
                 registered_hosted_native_id: None,
+                external_rebind_from: None,
                 pid_start_time: None,
             },
         );
@@ -15897,6 +16130,7 @@ mod tests {
             hosted_id: Some("claude:fiona".to_string()),
             hydration_generation: None,
             registered_hosted_native_id: None,
+            external_rebind_from: None,
             pid_start_time: Some(self_st),
         };
         assert!(route_entry_proven_live(&claude_entry, None, None));
@@ -15938,6 +16172,7 @@ mod tests {
             hosted_id: Some("codex:fiona".to_string()),
             hydration_generation: None,
             registered_hosted_native_id: None,
+            external_rebind_from: None,
             pid_start_time: None,
         };
         assert!(!route_entry_proven_live(&codex_entry, None, None));

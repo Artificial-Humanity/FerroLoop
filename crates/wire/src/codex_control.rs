@@ -60,38 +60,70 @@ pub(crate) fn resolve_control_socket_for_home(
     )
 }
 
-/// Confirm an archived incumbent and a loaded successor on the local Codex control server.
-/// The caller supplies a vetted cwd allowlist for each end of the rebind.
-#[cfg(unix)]
-pub fn verify_codex_external_rebind(
-    home_override: Option<&Path>,
-    incumbent: &str,
-    incumbent_cwds: &[&str],
-    successor: &str,
-    successor_cwd: &str,
-) -> Result<(), String> {
-    let socket = resolve_control_socket_for_home(home_override)
-        .map_err(|error| error.to_string())?
-        .ok_or("Codex control socket is unavailable")?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    let mut ws = crate::ws::WsStream::connect_unix(&socket, deadline)
-        .map_err(|error| format!("Codex control socket: {error}"))?;
-    let mut id = 0;
-    let mut rpc = |ws: &mut crate::ws::WsStream, method: &str, params: Value| {
-        id += 1;
-        ws.send_json(&json!({"id": id, "method": method, "params": params}))
+/// A read-only Codex control connection. Prepare it before acquiring publication locks.
+pub struct CodexExternalRebindProof {
+    #[cfg(unix)]
+    ws: crate::ws::WsStream,
+    #[cfg(unix)]
+    deadline: std::time::Instant,
+    #[cfg(unix)]
+    id: u64,
+}
+
+impl CodexExternalRebindProof {
+    #[cfg(not(unix))]
+    pub fn connect(_: Option<&Path>) -> Result<Self, String> {
+        Err("Codex control socket is unavailable on this platform".into())
+    }
+
+    #[cfg(unix)]
+    pub fn connect(home_override: Option<&Path>) -> Result<Self, String> {
+        let socket = resolve_control_socket_for_home(home_override)
+            .map_err(|error| error.to_string())?
+            .ok_or("Codex control socket is unavailable")?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let ws = crate::ws::WsStream::connect_unix(&socket, deadline)
+            .map_err(|error| format!("Codex control socket: {error}"))?;
+        let mut proof = Self {
+            ws,
+            deadline,
+            id: 0,
+        };
+        proof.rpc(
+            "initialize",
+            json!({
+                "clientInfo": {"name": "ferroloop", "version": "0.1.0"},
+                "capabilities": {"experimentalApi": true}
+            }),
+        )?;
+        proof
+            .ws
+            .send_json(&json!({"method": "initialized", "params": {}}))
+            .map_err(|_| "could not initialize Codex control session")?;
+        Ok(proof)
+    }
+
+    #[cfg(unix)]
+    fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if std::time::Instant::now() >= self.deadline {
+            return Err(format!("Codex {method} timed out"));
+        }
+        self.id += 1;
+        self.ws
+            .send_json(&json!({"id": self.id, "method": method, "params": params}))
             .map_err(|_| format!("could not send Codex {method}"))?;
         loop {
-            if std::time::Instant::now() >= deadline {
+            if std::time::Instant::now() >= self.deadline {
                 return Err(format!("Codex {method} timed out"));
             }
-            let reply: Value = ws
+            let crate::unique_json::UniqueJson(reply) = self
+                .ws
                 .recv_json()
-                .map_err(|_| format!("could not read Codex {method}"))?;
+                .map_err(|_| format!("could not read unambiguous Codex {method} evidence"))?;
             if reply.get("id").is_none() && reply["method"].is_string() {
                 continue; // Unsolicited notification.
             }
-            if reply["id"].as_u64() != Some(id) || reply.get("error").is_some() {
+            if reply["id"].as_u64() != Some(self.id) || reply.get("error").is_some() {
                 return Err(format!(
                     "Codex {method} refused or returned a mismatched response"
                 ));
@@ -101,85 +133,82 @@ pub fn verify_codex_external_rebind(
                 .cloned()
                 .ok_or_else(|| format!("missing Codex {method} result"));
         }
-    };
-    rpc(
-        &mut ws,
-        "initialize",
-        json!({
-            "clientInfo": {"name": "ferroloop", "version": "0.1.0"},
-            "capabilities": {"experimentalApi": true}
-        }),
-    )?;
-    ws.send_json(&json!({"method": "initialized", "params": {}}))
-        .map_err(|_| "could not initialize Codex control session")?;
-
-    let old = rpc(
-        &mut ws,
-        "thread/read",
-        json!({"threadId": incumbent, "includeTurns": false}),
-    )?;
-    let old = &old["thread"];
-    let old_cwd = old["cwd"]
-        .as_str()
-        .filter(|cwd| incumbent_cwds.contains(cwd))
-        .ok_or("Codex incumbent cwd does not match the registered binding")?;
-    if old["id"].as_str() != Some(incumbent) || old["status"]["type"].as_str() != Some("notLoaded")
-    {
-        return Err("Codex did not return the exact unloaded incumbent".into());
     }
-    let mut cursor = None;
-    let mut archived = false;
-    for _ in 0..10 {
-        let mut params = json!({"archived": true, "limit": 100, "cwd": old_cwd});
-        if let Some(previous) = &cursor {
-            params["cursor"] = json!(previous);
+
+    /// Confirm the archived incumbent followed by the loaded successor. The caller
+    /// supplies the vetted cwd allowlist and holds the FerroLoop publication fences.
+    #[cfg(unix)]
+    pub fn verify(
+        mut self,
+        incumbent: uuid::Uuid,
+        incumbent_cwds: &[&str],
+        successor: uuid::Uuid,
+        successor_cwd: &str,
+    ) -> Result<(), String> {
+        let matches_thread = |value: &Value, expected| {
+            value.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) == Some(expected)
+        };
+        let old = self.rpc(
+            "thread/read",
+            json!({"threadId": incumbent, "includeTurns": false}),
+        )?;
+        let old = &old["thread"];
+        let old_cwd = old["cwd"]
+            .as_str()
+            .filter(|cwd| incumbent_cwds.contains(cwd))
+            .ok_or("Codex incumbent cwd does not match the registered binding")?;
+        if !matches_thread(&old["id"], incumbent)
+            || old["status"]["type"].as_str() != Some("notLoaded")
+        {
+            return Err("Codex did not return the exact unloaded incumbent".into());
         }
-        let page = rpc(&mut ws, "thread/list", params)?;
-        let data = page["data"]
-            .as_array()
-            .ok_or("missing Codex archived thread list")?;
-        if data.iter().any(|thread| {
-            thread["id"].as_str() == Some(incumbent) && thread["cwd"].as_str() == Some(old_cwd)
-        }) {
-            archived = true;
-            break;
-        }
-        match &page["nextCursor"] {
-            Value::Null => break,
-            Value::String(next) if !next.is_empty() && cursor.as_ref() != Some(next) => {
-                cursor = Some(next.clone());
+        let mut cursor = None;
+        let mut archived = false;
+        for _ in 0..10 {
+            let mut params = json!({"archived": true, "limit": 100, "cwd": old_cwd});
+            if let Some(previous) = &cursor {
+                params["cursor"] = json!(previous);
             }
-            _ => return Err("invalid Codex archive cursor".into()),
+            let page = self.rpc("thread/list", params)?;
+            let data = page["data"]
+                .as_array()
+                .ok_or("missing Codex archived thread list")?;
+            if data.iter().any(|thread| {
+                matches_thread(&thread["id"], incumbent) && thread["cwd"].as_str() == Some(old_cwd)
+            }) {
+                archived = true;
+                break;
+            }
+            match &page["nextCursor"] {
+                Value::Null => break,
+                Value::String(next) if !next.is_empty() && cursor.as_ref() != Some(next) => {
+                    cursor = Some(next.clone());
+                }
+                _ => return Err("invalid Codex archive cursor".into()),
+            }
         }
-    }
-    if !archived {
-        return Err("Codex archived thread list did not confirm the incumbent".into());
+        if !archived {
+            return Err("Codex archived thread list did not confirm the incumbent".into());
+        }
+
+        let new = self.rpc(
+            "thread/read",
+            json!({"threadId": successor, "includeTurns": false}),
+        )?;
+        let new = &new["thread"];
+        if !matches_thread(&new["id"], successor) || new["cwd"].as_str() != Some(successor_cwd) {
+            return Err("Codex successor ID or cwd does not match the requested binding".into());
+        }
+        if !matches!(new["status"]["type"].as_str(), Some("idle" | "active")) {
+            return Err("Codex successor is not loaded".into());
+        }
+        Ok(())
     }
 
-    let new = rpc(
-        &mut ws,
-        "thread/read",
-        json!({"threadId": successor, "includeTurns": false}),
-    )?;
-    let new = &new["thread"];
-    if new["id"].as_str() != Some(successor) || new["cwd"].as_str() != Some(successor_cwd) {
-        return Err("Codex successor ID or cwd does not match the requested binding".into());
+    #[cfg(not(unix))]
+    pub fn verify(self, _: uuid::Uuid, _: &[&str], _: uuid::Uuid, _: &str) -> Result<(), String> {
+        Err("Codex control socket is unavailable on this platform".into())
     }
-    if !matches!(new["status"]["type"].as_str(), Some("idle" | "active")) {
-        return Err("Codex successor is not loaded".into());
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub fn verify_codex_external_rebind(
-    _: Option<&Path>,
-    _: &str,
-    _: &[&str],
-    _: &str,
-    _: &str,
-) -> Result<(), String> {
-    Err("Codex control socket is unavailable on this platform".into())
 }
 
 /// Queue status can expose the failure reason without disclosing a configured home path.
@@ -391,6 +420,44 @@ mod tests {
             queue_status_socket_diagnostic(missing),
             "cannot locate the Codex app-server control socket: set FL_WIRE_CODEX_CONTROL_SOCK, CODEX_HOME or HOME"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_rebind_refuses_duplicate_keys_in_archive_evidence() {
+        let dir = TempDir::new().unwrap();
+        let old = uuid::Uuid::from_u128(1);
+        let new = uuid::Uuid::from_u128(2);
+        let server = fake_server::spawn_at(
+            &dir.path()
+                .join(".codex/app-server-control/app-server-control.sock"),
+            move |conn| {
+                conn.handshake();
+                let initialize = conn.expect_json();
+                assert_eq!(initialize["method"], "initialize");
+                conn.send_text(&json!({"id":initialize["id"],"result":{}}).to_string());
+                assert_eq!(conn.expect_json()["method"], "initialized");
+                let read = conn.expect_json();
+                assert_eq!(read["method"], "thread/read");
+                conn.send_text(&json!({
+                    "id":read["id"],
+                    "result":{"thread":{"id":old, "cwd":"/project", "status":{"type":"notLoaded"}}}
+                }).to_string());
+                let archive = conn.expect_json();
+                assert_eq!(archive["method"], "thread/list");
+                conn.send_text(&format!(
+                    r#"{{"id":{},"result":{{"data":[{{"id":"{new}","id":"{old}","cwd":"/project"}}]}}}}"#,
+                    archive["id"]
+                ));
+                assert!(conn.read_client_frame().is_none());
+            },
+        );
+        let proof = CodexExternalRebindProof::connect(Some(dir.path())).unwrap();
+        let error = proof
+            .verify(old, &["/project"], new, "/project")
+            .unwrap_err();
+        assert!(error.contains("unambiguous Codex thread/list"), "{error}");
+        server.join().unwrap();
     }
 
     #[test]

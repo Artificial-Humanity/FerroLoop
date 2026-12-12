@@ -2522,7 +2522,20 @@ where
         direct: &DirectDispatchAttempt,
         report: &mut DispatchReport,
     ) -> (Vec<DeliveryReceipt>, Option<bool>, Option<RouteEntry>) {
-        let base = lock(&self.routes).clone();
+        let base = if direct.guard_retry.is_some() {
+            // Deferred admission checks its pinned snapshot under the writer locks.
+            lock(&self.routes).clone()
+        } else {
+            // An Owner can publish a route outside this process. Refresh before selecting
+            // a transport, keeping the normal receipt/binding gates and replay policy.
+            match self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE) {
+                Ok((_writer, live)) => live.clone(),
+                Err(error) => {
+                    warn(&format!("cannot refresh routes before dispatch: {error}"));
+                    return (Vec::new(), None, None);
+                }
+            }
+        };
         let mut working = base.clone();
         #[cfg(test)]
         let dispatch = tests::dispatch_with_test_transport;
@@ -11101,6 +11114,7 @@ mod tests {
             hosted_id: Some("codex:held".into()),
             hydration_generation: Some("gen-2".into()),
             registered_hosted_native_id: None,
+            external_rebind_from: None,
             pid_start_time: None,
         };
         let write_record = |at, generation, hydration| {
@@ -15676,6 +15690,53 @@ mod tests {
                 !unregister_before_admission
             );
         }
+    }
+
+    #[test]
+    fn ordinary_dispatch_observes_external_rebind_before_first_transport() {
+        let (tmp, inner) = fault_rig();
+        let path = inner.config.routes_path.as_deref().unwrap();
+        let old = uuid::Uuid::from_u128(1);
+        let new = uuid::Uuid::from_u128(2);
+        let mut table = RouteTable::default();
+        table.upsert_explicit("held", VendorRoute::codex(old.to_string(), None), now_at());
+        table.save(Some(path)).unwrap();
+        drop(inner.apply_route_snapshot(table.clone()));
+        {
+            let _writer = RouteTable::lock_registration_file(path).unwrap();
+            table.upsert_external_rebind("held", old, new, tmp.path().into(), now_at());
+            table.save(Some(path)).unwrap();
+        }
+        assert_eq!(
+            lock(&inner.routes)
+                .get("held")
+                .unwrap()
+                .external_codex_thread_id(),
+            Some(old.to_string().as_str())
+        );
+        let (message, _) = inner
+            .store
+            .send_wire(mail("held", "ordinary after rebind"))
+            .unwrap();
+        let mut report = DispatchReport::default();
+        let direct = DirectDispatchAttempt::new(DirectDispatch::Existing);
+        with_transport(Ok(()), || {
+            let (receipts, attempted, route) =
+                inner.dispatch_and_refresh_route(&message, "held", now_at(), &direct, &mut report);
+            assert_eq!(attempted, Some(true));
+            assert_eq!(receipts[0].status, DeliveryStatus::Acked);
+            assert_eq!(route.as_ref(), table.get("held"));
+            assert_eq!(TRANSPORT_CALLS.with(std::cell::Cell::get), 1);
+        });
+        assert_no_ordinary_transport(|| {
+            inner.dispatch_and_refresh_route(
+                &message,
+                "held",
+                now_at(),
+                &direct,
+                &mut DispatchReport::default(),
+            );
+        });
     }
 
     #[test]
