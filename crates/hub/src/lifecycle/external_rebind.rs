@@ -1,7 +1,7 @@
 //! Owner-authorized repair of an existing external Codex supervisor route.
 
 use super::*;
-use crate::{HubState, api, discovery};
+use crate::{HubState, api, codex_route, discovery};
 use fl_wire::identity::{
     ExternalRebindOutcome, RouteEntry, load_decommissioned_session_ids, load_retired_personas,
 };
@@ -292,7 +292,7 @@ fn external_supervisor(
             && is_live_hosted(&record)
             && (record.hosted || record.status == STATUS_DECOMMISSIONING);
         let claimed_thread = (record.hosted || !own_persona)
-            && record.vendor.eq_ignore_ascii_case("codex")
+            && record.vendor.eq_ignore_ascii_case(codex_route::VENDOR_ID)
             && std::iter::once(record.session_id.as_str())
                 .chain(record.vendor_session_id.as_deref())
                 .chain(record.tombstone_ids.iter().map(String::as_str))
@@ -462,7 +462,7 @@ fn external_route<'a>(
         })?;
     for table in primary.into_iter().chain(legacy) {
         if table.entries.iter().any(|(key, entry)| {
-            let matches_thread = entry.route.canonical_vendor() == "codex"
+            let matches_thread = entry.route.canonical_vendor() == codex_route::VENDOR_ID
                 && entry
                     .route
                     .session_identity()
