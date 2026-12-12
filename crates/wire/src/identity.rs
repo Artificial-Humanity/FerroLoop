@@ -871,14 +871,25 @@ impl ExternalRebindPublication<'_> {
     /// Publish the fallback first. Readers prefer the primary until this transaction commits,
     /// and a primary lost after the commit cannot expose the predecessor from the fallback.
     pub fn publish(self) -> io::Result<()> {
+        self.publish_with_check(|| Ok(()))
+    }
+
+    /// Run the final check immediately before the primary rename, after syncing any
+    /// fallback. A failed check restores the fallback just like a failed primary rename.
+    pub fn publish_with_check(self, check: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let Some((fallback, rollback)) = self.fallback else {
+            check()?;
             return self.primary.publish();
         };
         let path = fallback.target;
         // The legacy file can outlive a reboot that clears the runtime directory.
         let directory = fs::File::open(path.parent().unwrap_or_else(|| Path::new(".")))?;
         fallback.publish()?;
-        if let Err(error) = directory.sync_all().and_then(|()| self.primary.publish()) {
+        if let Err(error) = directory
+            .sync_all()
+            .and_then(|()| check())
+            .and_then(|()| self.primary.publish())
+        {
             let restored = match rollback {
                 Some(previous) => previous.publish(),
                 None => fs::remove_file(path),
@@ -10698,6 +10709,47 @@ mod tests {
             fs::remove_dir(&primary).unwrap();
             if existing {
                 assert_eq!(fs::read(&legacy).unwrap(), old);
+            } else {
+                assert!(!legacy.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn external_rebind_checks_before_primary_rename_and_rolls_back_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("primary.json");
+        let legacy = tmp.path().join("legacy.json");
+        let primary_before = b"{}\n";
+        let legacy_before = b"{  }\n";
+        let table = RouteTable::default();
+        let replacement = table.serialized().unwrap();
+        fs::write(&primary, primary_before).unwrap();
+
+        for (with_fallback, existing_fallback) in [(false, false), (true, false), (true, true)] {
+            if existing_fallback {
+                fs::write(&legacy, legacy_before).unwrap();
+            }
+            let error = table
+                .prepare_external_rebind(
+                    &primary,
+                    with_fallback.then_some((legacy.as_path(), &table)),
+                )
+                .unwrap()
+                .publish_with_check(|| {
+                    assert_eq!(fs::read(&primary).unwrap(), primary_before);
+                    if with_fallback {
+                        assert_eq!(fs::read(&legacy).unwrap(), replacement);
+                    } else {
+                        assert!(!legacy.exists());
+                    }
+                    Err(io::Error::other("injected root conflict"))
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "injected root conflict");
+            assert_eq!(fs::read(&primary).unwrap(), primary_before);
+            if existing_fallback {
+                assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
             } else {
                 assert!(!legacy.exists());
             }

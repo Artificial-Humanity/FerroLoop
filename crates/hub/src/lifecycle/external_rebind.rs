@@ -80,18 +80,19 @@ fn rebind_at_paths(
         validate_slug(persona).map_err(|error| LifecycleError::Invalid(error.to_string()))?;
     let env = api::lifecycle_env(state);
     with_lifecycle_fence(&env, &persona, "rebind-external-codex", |env| {
-        let (assignments, agent, allowed_cwds) = {
+        let (assignments, agent, roots) = {
             let store = state.try_open_lifecycle_store()?;
             let assignments = protect_hosted_launch(&store)?;
             let agent = external_supervisor(&store, env, &persona, &request)?;
-            let allowed_cwds = project_cwds(&store, env, &agent.project)?;
-            if !allowed_cwds.contains(&request.successor_cwd) {
+            let roots = project_cwds(&store, env, &agent.project)?;
+            if !roots.allowed_cwds.contains(&request.successor_cwd) {
                 return Err(LifecycleError::Conflict(
                     "successor cwd is outside the assigned project's allowed roots".into(),
                 ));
             }
-            (assignments.identity().clone(), agent, allowed_cwds)
+            (assignments.identity().clone(), agent, roots)
         };
+        let allowed_cwds = &roots.allowed_cwds;
         #[cfg(unix)]
         let cwd_identities = allowed_cwds
             .iter()
@@ -145,7 +146,7 @@ fn rebind_at_paths(
             let publication = protect_hosted_launch(&store)?;
             if publication.identity() != &assignments
                 || external_supervisor(&store, env, &persona, &request)? != agent
-                || project_cwds(&store, env, &agent.project)? != allowed_cwds
+                || project_cwds(&store, env, &agent.project)? != roots
             {
                 return Err(LifecycleError::Conflict(
                     "supervisor assignment or project roots changed during verification".into(),
@@ -186,27 +187,38 @@ fn rebind_at_paths(
                     at.clone(),
                 );
             }
-            // Directories can be replaced while waiting for sidecar locks, even under the topology fence.
-            #[cfg(unix)]
-            let recheck_cwds = || {
+            // Markers and directories can change while waiting for sidecar locks,
+            // even under the topology fence.
+            let recheck_roots = || {
+                let changed = || {
+                    std::io::Error::other(LifecycleError::Conflict(
+                        "assigned project or workspace roots changed during verification".into(),
+                    ))
+                };
+                if fl_core::find_workspace_root(&roots.workspace_anchor) != roots.workspace {
+                    return Err(changed());
+                }
+                #[cfg(unix)]
                 if allowed_cwds
                     .iter()
                     .zip(&cwd_identities)
                     .any(|(cwd, &identity)| anchored_cwd_identity(cwd) != Some(identity))
                 {
-                    return Err(LifecycleError::Conflict(
-                        "assigned project or workspace roots changed during verification".into(),
-                    ));
+                    return Err(changed());
                 }
                 Ok(())
             };
             if let Some(table) = live_primary {
+                let fallback = legacy.zip(live_fallback.as_ref());
                 let prepared = table
-                    .prepare_external_rebind(primary, legacy.zip(live_fallback.as_ref()))
+                    .prepare_external_rebind(primary, fallback)
                     .map_err(route_io)?;
-                #[cfg(unix)]
-                recheck_cwds()?;
-                prepared.publish().map_err(route_io)?;
+                if fallback.is_some() {
+                    recheck_roots().map_err(route_io)?;
+                }
+                prepared
+                    .publish_with_check(recheck_roots)
+                    .map_err(route_io)?;
                 ExternalRebindOutcome::Published
             } else {
                 let (path, table) = legacy
@@ -215,8 +227,7 @@ fn rebind_at_paths(
                 let prepared = table
                     .prepare_external_rebind_fallback(path)
                     .map_err(route_io)?;
-                #[cfg(unix)]
-                recheck_cwds()?;
+                recheck_roots().map_err(route_io)?;
                 prepared.publish().map_err(route_io)?
             }
         };
@@ -304,11 +315,18 @@ fn external_supervisor(
     Ok(agent)
 }
 
+#[derive(PartialEq, Eq)]
+struct ProjectCwds {
+    allowed_cwds: Vec<String>,
+    workspace_anchor: PathBuf,
+    workspace: Option<PathBuf>,
+}
+
 fn project_cwds(
     store: &fl_store::AnyStore,
     env: &LifecycleEnv<'_>,
     project: &str,
-) -> Result<Vec<String>, LifecycleError> {
+) -> Result<ProjectCwds, LifecycleError> {
     let hub_root = env
         .hydration_start
         .or(env.workspace_root)
@@ -355,16 +373,14 @@ fn project_cwds(
                 "assigned project root is unavailable or redirects from its registered path".into(),
             )
         })?;
-    let workspace = if headless {
+    let (workspace_anchor, workspace) = if headless {
         // The installed service starts at HOME. Only the anchored assignment can
         // establish its workbench, which may also be a native supervisor's cwd.
-        let workspace = project
-            .parent()
-            .and_then(fl_core::find_workspace_root)
-            .ok_or_else(|| {
-                LifecycleError::Conflict("assigned project has no marked workspace ancestor".into())
-            })?;
-        Some(workspace)
+        let unmarked =
+            || LifecycleError::Conflict("assigned project has no marked workspace ancestor".into());
+        let anchor = project.parent().ok_or_else(unmarked)?;
+        let workspace = fl_core::find_workspace_root(anchor).ok_or_else(unmarked)?;
+        (anchor.to_path_buf(), Some(workspace))
     } else {
         if !project.starts_with(scope)
             || (project == *scope && (workspace.is_some() || !hub_is_project))
@@ -373,16 +389,21 @@ fn project_cwds(
                 "assigned project root is outside the trusted Hub workspace".into(),
             ));
         }
-        workspace
+        (hub_root, workspace)
     };
-    std::iter::once(project)
-        .chain(workspace)
+    let allowed_cwds = std::iter::once(project.as_path())
+        .chain(workspace.as_deref())
         .map(|path| {
-            path.into_os_string().into_string().map_err(|_| {
+            path.to_str().map(str::to_owned).ok_or_else(|| {
                 LifecycleError::Conflict("assigned project or workspace root is not UTF-8".into())
             })
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok(ProjectCwds {
+        allowed_cwds,
+        workspace_anchor,
+        workspace,
+    })
 }
 
 #[cfg(unix)]
@@ -498,6 +519,12 @@ fn external_route<'a>(
 }
 
 fn route_io(error: std::io::Error) -> LifecycleError {
+    if let Some(conflict @ LifecycleError::Conflict(_)) = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<LifecycleError>())
+    {
+        return conflict.clone();
+    }
     if error.kind() == std::io::ErrorKind::TimedOut {
         LifecycleError::Conflict(error.to_string())
     } else {
@@ -1120,7 +1147,25 @@ mod tests {
     }
 
     #[test]
-    fn external_rebind_refuses_a_root_replaced_during_the_sidecar_wait() {
+    fn external_rebind_refuses_roots_changed_during_the_sidecar_wait() {
+        let changes: [fn(&Fixture); 3] = [
+            |fixture| {
+                fs::rename(
+                    &fixture.project,
+                    fixture.project.with_file_name("original-project"),
+                )
+                .unwrap();
+                fs::create_dir(&fixture.project).unwrap();
+            },
+            |fixture| fs::remove_dir(fixture.workspace.join("Notes")).unwrap(),
+            |fixture| fs::create_dir(fixture.project.join("Notes")).unwrap(),
+        ];
+        for change in changes {
+            assert_external_rebind_refuses_sidecar_root_change(change);
+        }
+    }
+
+    fn assert_external_rebind_refuses_sidecar_root_change(change: impl FnOnce(&Fixture)) {
         let fixture = Fixture::new();
         let legacy = fixture.routes.with_file_name("zz-legacy-routes.json");
         assert!(fixture.routes < legacy);
@@ -1159,20 +1204,17 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
-            fs::rename(
-                &fixture.project,
-                fixture.project.with_file_name("original-project"),
-            )
-            .unwrap();
-            fs::create_dir(&fixture.project).unwrap();
+            change(&fixture);
             drop(legacy_lock);
             rebind.join().unwrap()
         });
 
         assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+        let error = result.unwrap_err();
+        assert_eq!(error.status(), 409);
         assert!(matches!(
-            result,
-            Err(LifecycleError::Conflict(text)) if text.contains("roots changed during verification")
+            error,
+            LifecycleError::Conflict(text) if text.contains("roots changed during verification")
         ));
         assert_eq!(fs::read(&fixture.routes).unwrap(), before);
         assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
