@@ -8,6 +8,9 @@ const ACTOR: &str = "owner:codex-handback";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedHandback {
     generation: String,
+    /// Earlier exact handbacks remain fenced after a new generation is released.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    prior_generations: BTreeSet<String>,
     predecessor: Uuid,
     successor: Uuid,
     successor_route: VendorRoute,
@@ -32,6 +35,10 @@ pub struct HostedHandback {
 impl HostedHandback {
     pub(in crate::lifecycle) fn generation(&self) -> &str {
         &self.generation
+    }
+
+    pub(in crate::lifecycle) fn fences_generation(&self, generation: &str) -> bool {
+        self.generation() == generation || self.prior_generations.contains(generation)
     }
 
     pub(in crate::lifecycle) fn archives(&self, id: &str) -> bool {
@@ -94,7 +101,6 @@ pub(super) fn allows_stopped_claude_sibling(
     store: &fl_store::AnyStore,
     env: &LifecycleEnv<'_>,
     agent: &AgentRecord,
-    request: &RebindRequest,
     slug: &str,
     sibling: &HostedSessionRecord,
 ) -> Result<bool, LifecycleError> {
@@ -109,11 +115,10 @@ pub(super) fn allows_stopped_claude_sibling(
 
     let id = hosted_id(persona);
     let recovery = load_hosted_respawn_state(store, &id)?;
-    let Some(receipt) = recovery.handback.filter(|receipt| {
-        receipt.published
-            && receipt.assignment == agent.id
-            && receipt.successor == request.expected_incumbent_thread_id
-    }) else {
+    let Some(receipt) = recovery
+        .handback
+        .filter(|receipt| receipt.published && receipt.assignment == agent.id)
+    else {
         return Ok(false);
     };
     if recovery.transfer.is_some() {
@@ -138,9 +143,9 @@ pub(super) fn allows_stopped_claude_sibling(
     }
 
     let recovery = load_hosted_respawn_state(store, &sibling.session_id)?;
+    // The scheduler skips clean exits even when an earlier backoff deadline remains.
     if has_pending_allocation(&recovery)
         || recovery.recovery_started_at_ms.is_some()
-        || recovery.next_allowed_at_ms.is_some()
         || recovery.recovery_attention.is_some()
     {
         return Ok(false);
@@ -595,21 +600,22 @@ impl HandbackState {
                         return Err(route_io(error));
                     }
                 }
-                if let Some(receipt) = &self.recovery.handback {
+                let prior_generations = if let Some(receipt) = &self.recovery.handback {
                     // Older lifecycle releases could have dropped this fence on spin-up.
                     fl_wire::identity::ensure_decommissioned_session_id(
                         env.home_override,
                         &receipt.predecessor.to_string(),
                     )
                     .map_err(route_io)?;
-                }
-                // Keep the exact prior fallback across the transfer-clear and rename boundary.
-                let prior_external_fallback = fallback.as_ref().and_then(|(path, table)| {
-                    let saved = self.prior_external_fallback(path, request)?;
-                    (table.get(&self.record.persona) == Some(saved)).then(|| saved.clone())
-                });
+                    let mut generations = receipt.prior_generations.clone();
+                    generations.insert(receipt.generation.clone());
+                    generations
+                } else {
+                    BTreeSet::new()
+                };
                 self.recovery.handback = Some(HostedHandback {
                     generation: generation.into(),
+                    prior_generations,
                     predecessor: request.expected_incumbent_thread_id,
                     successor: request.successor_thread_id,
                     successor_route: request.successor_route(),
@@ -617,7 +623,7 @@ impl HandbackState {
                     predecessor_route: predecessor.clone(),
                     primary: primary.into(),
                     fallback: fallback.as_ref().map(|(path, _)| path.to_path_buf()),
-                    prior_external_fallback,
+                    prior_external_fallback: None,
                     stop_boot_id: boot_id,
                     runtime_released: false,
                     published: false,
@@ -682,7 +688,18 @@ impl HandbackState {
             .map_err(route_io)?;
         #[cfg(test)]
         fail_at(HandbackFailure::ClearTransfer)?;
-        if self.recovery.transfer.take().is_some() {
+        if self.recovery.transfer.is_some() {
+            // Retain the currently verified fallback when dropping its allocation proof.
+            let prior_external_fallback = fallback.as_ref().and_then(|(path, table)| {
+                let saved = self.prior_external_fallback(path, request)?;
+                (table.get(&self.record.persona) == Some(saved)).then(|| saved.clone())
+            });
+            self.recovery
+                .handback
+                .as_mut()
+                .expect("recorded stop intent")
+                .prior_external_fallback = prior_external_fallback;
+            self.recovery.transfer = None;
             self.recovery.exit_evidence.clear_launch();
             save_hosted_respawn_state(store, id, &self.recovery, ACTOR)?;
         }

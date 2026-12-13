@@ -5418,7 +5418,7 @@ pub fn fence_hydration_register<S: StateStore>(
     let persona_lower = persona.trim().to_ascii_lowercase();
     if external_rebind::handback_for_persona(store, &persona_lower)
         .map_err(|error| error.to_string())?
-        .is_some_and(|handback| handback.generation() == g_caller)
+        .is_some_and(|handback| handback.fences_generation(g_caller))
     {
         return Err(format!(
             "registration refused for `{persona_lower}`: launch generation `{g_caller}` was handed back"

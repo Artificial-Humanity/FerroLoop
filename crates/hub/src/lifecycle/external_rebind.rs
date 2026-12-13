@@ -507,7 +507,7 @@ fn external_supervisor(
         if claimed_thread
             || (active_persona
                 && !hosted_handback::allows_stopped_claude_sibling(
-                    store, env, &agent, request, &row.slug, &record,
+                    store, env, &agent, &row.slug, &record,
                 )?)
         {
             return Err(LifecycleError::Conflict(
@@ -2013,6 +2013,24 @@ mod tests {
         fixture.handback(&next_runtime, request, None).unwrap();
         server.join().unwrap();
         assert_eq!(next_runtime.exact_stop_calls.get(), 1);
+        let store = fixture.hub.open_store().unwrap();
+        let sibling_id = format!("claude:{PERSONA}");
+        let mut sibling = get_hosted_session_by_id(&*store, &sibling_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sibling.stop_reason.as_deref(), Some(STOP_REASON_CLEAN_EXIT));
+        let sibling_generation = "10000000-0000-7000-8000-000000000000";
+        sibling.hydration_generation = Some(sibling_generation.into());
+        persist_hosted_session(&*store, &sibling, "fixture").unwrap();
+        for generation in [GENERATION, next_generation] {
+            assert!(
+                fence_hydration_register(&*store, PERSONA, Some(generation))
+                    .unwrap_err()
+                    .contains("was handed back")
+            );
+        }
+        fence_hydration_register(&*store, PERSONA, Some(sibling_generation)).unwrap();
+        drop(store);
         assert_eq!(
             fixture.route(PERSONA).external_rebind_from,
             Some(STALE.parse().unwrap())
@@ -2075,6 +2093,25 @@ mod tests {
         ));
         server.join().unwrap();
         assert_eq!(runtime.exact_stop_calls.get(), 0);
+
+        // Record an intent while the fallback still carries the hosted predecessor.
+        fs::copy(&fixture.routes, &fallback).unwrap();
+        TEST_HANDBACK_FAILURE.with(|fail| fail.set(Some(HandbackFailure::ClearTransfer)));
+        let server = fixture.prove_handback_from(STALE, NEW, vec![(true, "active"); 2]);
+        assert!(matches!(
+            fixture.handback(&runtime, request(), Some(&fallback)),
+            Err(LifecycleError::Store(message)) if message.contains("injected handback write failure")
+        ));
+        server.join().unwrap();
+        let store = fixture.hub.open_store().unwrap();
+        let recovery = load_hosted_respawn_state(&*store, &hosted_fixture_id()).unwrap();
+        assert!(recovery.transfer.is_some());
+        let intent = serde_json::to_value(recovery.handback.unwrap()).unwrap();
+        assert_eq!(intent["published"], false);
+        assert!(intent.get("prior_external_fallback").is_none());
+        drop(store);
+
+        // An exact fallback from the allocation reappears before the next attempt.
         saved.save(Some(&fallback)).unwrap();
 
         let server = fixture.prove_handback_from(
@@ -2231,6 +2268,12 @@ mod tests {
     fn external_rebind_after_handback_allows_only_the_inert_claude_sibling() {
         let fixture = Fixture::new();
         let runtime = fixture.seed_handback();
+        let store = fixture.hub.open_store().unwrap();
+        let transfer = load_hosted_respawn_state(&*store, &hosted_fixture_id())
+            .unwrap()
+            .transfer
+            .unwrap();
+        drop(store);
         let server = fixture.prove_handback(true);
         fixture
             .handback(&runtime, fixture.handback_request(), None)
@@ -2257,12 +2300,18 @@ mod tests {
         let store = fixture.hub.open_store().unwrap();
         let sibling = get_hosted_session_by_id(&*store, &id).unwrap().unwrap();
         drop(store);
-        let mut unrelated = request();
-        unrelated.expected_incumbent_thread_id = OTHER.parse().unwrap();
-        assert!(matches!(
-            fixture.handback(&runtime, unrelated, None),
-            Err(LifecycleError::Conflict(message)) if message.contains("hosted binding")
-        ));
+        let next = "10000000-0000-4000-8000-000000000007";
+        for (incumbent, refusal) in [
+            (OTHER, "bound to another persona"),
+            (next, "expected incumbent"),
+        ] {
+            let mut wrong = request();
+            wrong.expected_incumbent_thread_id = incumbent.parse().unwrap();
+            assert!(matches!(
+                fixture.handback(&runtime, wrong, None),
+                Err(LifecycleError::Conflict(message)) if message.contains(refusal)
+            ));
+        }
 
         runtime.sibling_slot_occupied.set(true);
         blocked();
@@ -2277,6 +2326,14 @@ mod tests {
         let store = fixture.hub.open_store().unwrap();
         persist_hosted_session(&*store, &sibling, "fixture").unwrap();
         let pending = HostedRespawnState {
+            transfer: Some(transfer),
+            ..Default::default()
+        };
+        save_hosted_respawn_state(&*store, &id, &pending, "fixture").unwrap();
+        drop(store);
+        blocked();
+        let store = fixture.hub.open_store().unwrap();
+        let pending = HostedRespawnState {
             recovery_started_at_ms: Some(1),
             ..Default::default()
         };
@@ -2284,41 +2341,47 @@ mod tests {
         drop(store);
         blocked();
         let store = fixture.hub.open_store().unwrap();
-        save_hosted_respawn_state(&*store, &id, &HostedRespawnState::default(), "fixture").unwrap();
+        let historical_backoff = HostedRespawnState {
+            next_allowed_at_ms: Some(now_ms() + 60_000),
+            ..Default::default()
+        };
+        save_hosted_respawn_state(&*store, &id, &historical_backoff, "fixture").unwrap();
         drop(store);
         assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
 
-        fs::remove_file(
-            fixture
-                .home
-                .join(".codex/app-server-control/app-server-control.sock"),
-        )
-        .unwrap();
-        let cwd = fixture.workspace.clone();
-        let server = fixture.serve(move |request| {
-            let params = &request["params"];
-            Some(match request["method"].as_str().unwrap() {
-                "initialize" => json!({}),
-                "thread/list" => json!({"data":[{"id":NEW,"cwd":cwd}], "nextCursor":null}),
-                "thread/read" if params["threadId"] == NEW => {
-                    json!({"thread":{"id":NEW,"cwd":cwd,"status":{"type":"notLoaded"}}})
-                }
-                "thread/read" if params["threadId"] == STALE => {
-                    json!({"thread":{"id":STALE,"cwd":cwd,"status":{"type":"active"}}})
-                }
-                other => panic!("unexpected native method {other}"),
-            })
-        });
-        rebind().unwrap();
-        server.join().unwrap();
-        assert_eq!(
-            fixture.route(PERSONA).external_rebind_from,
-            Some(NEW.parse().unwrap())
-        );
-        assert_eq!(
-            fixture.route(PERSONA).external_codex_thread_id(),
-            Some(STALE)
-        );
+        for (incumbent, successor) in [(NEW, STALE), (STALE, next)] {
+            fs::remove_file(
+                fixture
+                    .home
+                    .join(".codex/app-server-control/app-server-control.sock"),
+            )
+            .unwrap();
+            let cwd = fixture.workspace.clone();
+            let server = fixture.serve(move |request| {
+                let params = &request["params"];
+                Some(match request["method"].as_str().unwrap() {
+                    "initialize" => json!({}),
+                    "thread/list" => {
+                        json!({"data":[{"id":incumbent,"cwd":cwd}], "nextCursor":null})
+                    }
+                    "thread/read" if params["threadId"] == incumbent => {
+                        json!({"thread":{"id":incumbent,"cwd":cwd,"status":{"type":"notLoaded"}}})
+                    }
+                    "thread/read" if params["threadId"] == successor => {
+                        json!({"thread":{"id":successor,"cwd":cwd,"status":{"type":"active"}}})
+                    }
+                    other => panic!("unexpected native method {other}"),
+                })
+            });
+            let mut rebind = request();
+            rebind.expected_incumbent_thread_id = incumbent.parse().unwrap();
+            rebind.successor_thread_id = successor.parse().unwrap();
+            fixture.handback(&runtime, rebind, None).unwrap();
+            server.join().unwrap();
+            let route = fixture.route(PERSONA);
+            assert_eq!(route.external_rebind_from, Some(incumbent.parse().unwrap()));
+            assert_eq!(route.external_codex_thread_id(), Some(successor));
+        }
         assert_eq!(runtime.exact_stop_calls.get(), 1);
         let store = fixture.hub.open_store().unwrap();
         assert_eq!(
