@@ -560,6 +560,7 @@ impl HandbackState {
                 .ok_or_else(|| conflict("recorded supervisor Host instance is unavailable"))?;
             let boot_id = local_boot_id();
             let pending = self.active_intent();
+            let retrying = pending.is_some();
             let runtime_released = pending.is_some_and(|intent| intent.runtime_released);
             let rebooted = pending
                 .and_then(|intent| intent.stop_boot_id)
@@ -569,13 +570,13 @@ impl HandbackState {
             if needs_exact_stop && host != stream.host {
                 return Err(conflict("recorded supervisor Host instance is unavailable"));
             }
-            if pending.is_none() && !env.runtime.owns_host_stream(&stream, id) {
+            if !retrying && !env.runtime.owns_host_stream(&stream, id) {
                 return Err(conflict(
                     "cannot prove live ownership of the recorded supervisor stream",
                 ));
             }
             refresh_bindings()?;
-            if pending.is_none() {
+            if !retrying {
                 // A volatile primary may vanish on reboot. Preserve its verified incumbent
                 // in an empty durable slot before recording the intent or stopping Host.
                 if let Some((path, table)) = fallback.as_mut()
@@ -639,7 +640,14 @@ impl HandbackState {
                 save_hosted_respawn_state(store, id, &self.recovery, ACTOR)?;
             }
 
-            if needs_exact_stop {
+            // A stop can succeed before its release is saved in the journal.
+            let already_vacant = needs_exact_stop
+                && retrying
+                && env
+                    .runtime
+                    .stop_transfer_stream(Some(&host), None, id)
+                    .is_ok();
+            if needs_exact_stop && !already_vacant {
                 let cwd = self
                     .record
                     .cwd

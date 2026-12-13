@@ -142,3 +142,47 @@ fn hosted_handback_requires_launch_daemon_archive_only_while_exact_stop_is_neede
     assert!(runtime.vacancy_checked.load(Ordering::SeqCst));
     assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
 }
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux daemon credentials")]
+fn hosted_handback_retries_same_host_after_stop_journal_write_fails() {
+    let fixture = Fixture::new();
+    let runtime = fixture.seed_handback();
+    let original_route = fs::read(&fixture.routes).unwrap();
+    runtime.fail_stop_stage_write.set(true);
+    let wire = fixture.prove_handback_from(OLD, NEW, vec![(true, "active"); 2]);
+    let result = fixture.handback(&runtime, fixture.handback_request(), None);
+    TEST_RESPAWN_SAVE_FAILURE.with(|flag| flag.set(false));
+    assert!(matches!(
+        result,
+        Err(LifecycleError::Store(message)) if message.contains("injected respawn-state save failure")
+    ));
+    assert_eq!(wire.join().unwrap().len(), 10);
+    assert_eq!(runtime.exact_stop_calls.get(), 1);
+    assert!(!runtime.running.get());
+    assert_eq!(fs::read(&fixture.routes).unwrap(), original_route);
+
+    runtime.launch_daemon.unlink();
+    runtime.running.set(true);
+    let wire = fixture.prove_handback_from(OLD, NEW, vec![(true, "active"); 2]);
+    assert!(matches!(
+        fixture.handback(&runtime, fixture.handback_request(), None),
+        Err(LifecycleError::Conflict(message)) if message.contains("recorded Codex launch daemon is unavailable")
+    ));
+    assert_eq!(wire.join().unwrap().len(), 10);
+    assert_eq!(runtime.exact_stop_calls.get(), 1);
+    assert!(runtime.running.get());
+    assert_eq!(fs::read(&fixture.routes).unwrap(), original_route);
+
+    runtime.running.set(false);
+    runtime.vacancy_checked.store(false, Ordering::SeqCst);
+    let wire = fixture.prove_handback(true);
+    fixture
+        .handback(&runtime, fixture.handback_request(), None)
+        .unwrap();
+    assert_eq!(wire.join().unwrap().len(), 15);
+    assert_eq!(runtime.exact_stop_calls.get(), 1);
+    assert!(runtime.vacancy_checked.load(Ordering::SeqCst));
+    assert!(load_decommissioned_session_ids(Some(&fixture.home)).contains(OLD));
+    assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
+}
