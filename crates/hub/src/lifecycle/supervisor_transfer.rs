@@ -29,6 +29,10 @@ enum CleanupProgress {
 }
 
 impl SupervisorTransfer {
+    pub(super) fn prior_route(&self, path: &Path) -> Option<&RouteEntry> {
+        self.prior_routes.get(path)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn capture(
         env: &LifecycleEnv<'_>,

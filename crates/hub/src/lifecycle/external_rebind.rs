@@ -504,7 +504,12 @@ fn external_supervisor(
                 .chain(record.vendor_session_id.as_deref())
                 .chain(record.tombstone_ids.iter().map(String::as_str))
                 .any(|id| request.names_thread(id));
-        if active_persona || claimed_thread {
+        if claimed_thread
+            || (active_persona
+                && !hosted_handback::allows_stopped_claude_sibling(
+                    store, env, &agent, request, &row.slug, &record,
+                )?)
+        {
             return Err(LifecycleError::Conflict(
                 "operation conflicts with a hosted binding".into(),
             ));
@@ -988,6 +993,7 @@ mod tests {
         exact_stop_calls: std::cell::Cell<usize>,
         fail_stop_stage_write: std::cell::Cell<bool>,
         sibling_alive: std::cell::Cell<bool>,
+        sibling_slot_occupied: std::cell::Cell<bool>,
         vacancy_checked: Arc<AtomicBool>,
     }
 
@@ -1037,11 +1043,16 @@ mod tests {
             &self,
             target: &str,
         ) -> Result<NativeSpawnAdmission, LifecycleError> {
-            Ok(if self.exists(target) {
-                NativeSpawnAdmission::NativeOccupied
-            } else {
-                NativeSpawnAdmission::NativeVacant
-            })
+            Ok(
+                if self.exists(target)
+                    || (target != hosted_tmux_target(codex_route::VENDOR_ID, PERSONA)
+                        && self.sibling_slot_occupied.get())
+                {
+                    NativeSpawnAdmission::NativeOccupied
+                } else {
+                    NativeSpawnAdmission::NativeVacant
+                },
+            )
         }
 
         fn native_host_instance(&self) -> Option<fl_host_proto::HostInstance> {
@@ -1227,6 +1238,7 @@ mod tests {
                 exact_stop_calls: std::cell::Cell::new(0),
                 fail_stop_stage_write: std::cell::Cell::new(false),
                 sibling_alive: std::cell::Cell::new(false),
+                sibling_slot_occupied: std::cell::Cell::new(false),
                 vacancy_checked: Arc::new(AtomicBool::new(false)),
             }
         }
@@ -2008,6 +2020,310 @@ mod tests {
         assert_eq!(
             load_decommissioned_session_ids(Some(&fixture.home)),
             BTreeSet::from([OLD.into(), STALE.into(), ANTIGRAVITY_TOMBSTONE.into()])
+        );
+    }
+
+    #[test]
+    fn hosted_handback_reuses_only_the_saved_external_fallback_across_release() {
+        let fixture = Fixture::new();
+        let fallback = fixture._temp.path().join("durable-routes.json");
+        let mut saved = RouteTable::default();
+        saved.upsert_external_rebind(
+            PERSONA,
+            OLD.parse().unwrap(),
+            NEW.parse().unwrap(),
+            fixture.workspace.clone(),
+            stamp::now(),
+        );
+        saved.save(Some(&fallback)).unwrap();
+        let runtime = fixture.seed_hosted_launch(STALE, GENERATION);
+        {
+            // The isolated route layout uses a custom path, whereas production capture
+            // visits the default primary and legacy files.
+            let store = fixture.hub.open_store().unwrap();
+            let id = hosted_fixture_id();
+            let mut recovery = load_hosted_respawn_state(&*store, &id).unwrap();
+            let mut transfer = serde_json::to_value(recovery.transfer.take().unwrap()).unwrap();
+            transfer["prior_routes"][fallback.to_str().unwrap()] = json!(saved.get(PERSONA));
+            recovery.transfer = Some(serde_json::from_value(transfer).unwrap());
+            save_hosted_respawn_state(&*store, &id, &recovery, "fixture").unwrap();
+        }
+        let request = || {
+            let mut request = fixture.handback_request();
+            request.expected_incumbent_thread_id = STALE.parse().unwrap();
+            request
+        };
+        let wrong_path = fallback.with_extension("other");
+        saved.save(Some(&wrong_path)).unwrap();
+        assert!(matches!(
+            fixture.handback(&runtime, request(), Some(&wrong_path)),
+            Err(LifecycleError::Conflict(message)) if message.contains("disagree")
+        ));
+
+        let mut changed = saved.clone();
+        changed.entries.get_mut(PERSONA).unwrap().updated_at = fl_core::At::from_unix_millis(1);
+        let replacement = changed.clone();
+        let path = fallback.clone();
+        let server = fixture.serve_handback_proofs(STALE, NEW, 1, move |_| {
+            let _lock = RouteTable::lock_registration_file(&path).unwrap();
+            replacement.save(Some(&path)).unwrap();
+            (true, "active")
+        });
+        assert!(matches!(
+            fixture.handback(&runtime, request(), Some(&fallback)),
+            Err(LifecycleError::Conflict(message)) if message.contains("changed during verification")
+        ));
+        server.join().unwrap();
+        assert_eq!(runtime.exact_stop_calls.get(), 0);
+        saved.save(Some(&fallback)).unwrap();
+
+        let server = fixture.prove_handback_from(
+            STALE,
+            NEW,
+            vec![(true, "active"), (true, "active"), (true, "notLoaded")],
+        );
+        assert!(matches!(
+            fixture.handback(&runtime, request(), Some(&fallback)),
+            Err(LifecycleError::Conflict(message)) if message.contains("successor is not loaded")
+        ));
+        server.join().unwrap();
+        assert_eq!(runtime.exact_stop_calls.get(), 1);
+        let store = fixture.hub.open_store().unwrap();
+        let recovery = load_hosted_respawn_state(&*store, &hosted_fixture_id()).unwrap();
+        assert!(recovery.transfer.is_none());
+        assert_eq!(
+            serde_json::to_value(recovery.handback.unwrap()).unwrap()["prior_external_fallback"],
+            json!(saved.get(PERSONA))
+        );
+        drop(store);
+
+        // After release, a lost primary still leaves the original fallback. A new
+        // registration of the same destination must not assume its authority.
+        fs::remove_file(&fixture.routes).unwrap();
+        changed.save(Some(&fallback)).unwrap();
+        assert!(matches!(
+            fixture.handback(&runtime, request(), Some(&fallback)),
+            Err(LifecycleError::Conflict(message)) if message.contains("effective route")
+        ));
+        assert!(!fixture.routes.exists());
+        saved.save(Some(&fallback)).unwrap();
+        let server = fixture.prove_handback_from(STALE, NEW, vec![(true, "active"); 3]);
+        fixture
+            .handback(&runtime, request(), Some(&fallback))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(runtime.exact_stop_calls.get(), 1);
+        let routes = RouteTable::read_writer_file(&fallback).unwrap().unwrap();
+        assert_eq!(
+            routes.get(PERSONA).unwrap().external_rebind_from,
+            Some(STALE.parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn hosted_handback_promotes_only_a_passive_exact_route_after_release() {
+        let fixture = Fixture::new();
+        let runtime = fixture.seed_handback();
+        let original = fs::read(&fixture.routes).unwrap();
+        let index = fixture.home.join(".codex/session_index.jsonl");
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(
+            &index,
+            json!({"id": NEW, "agentName": PERSONA, "cwd": fixture.workspace}).to_string(),
+        )
+        .unwrap();
+        let rediscover = || {
+            fs::remove_file(&fixture.routes).unwrap();
+            discovery::scan_and_save_route_table(fixture.hub.route_files());
+            let saved = RouteTable::read_writer_file(&fixture.routes)
+                .unwrap()
+                .unwrap();
+            let entry = saved.get(PERSONA).unwrap();
+            assert!(!entry.explicit);
+            assert_eq!(entry.route, fixture.handback_request().successor_route());
+            saved
+        };
+
+        rediscover();
+        assert!(matches!(
+            fixture.handback(&runtime, fixture.handback_request(), None),
+            Err(LifecycleError::Conflict(message)) if message.contains("predecessor route")
+        ));
+        fs::write(&fixture.routes, original).unwrap();
+        let server = fixture.prove_handback_from(
+            OLD,
+            NEW,
+            vec![(true, "active"), (true, "active"), (true, "notLoaded")],
+        );
+        assert!(
+            fixture
+                .handback(&runtime, fixture.handback_request(), None)
+                .is_err()
+        );
+        server.join().unwrap();
+
+        let passive = rediscover();
+        let changes: [fn(&mut RouteEntry); 4] = [
+            |row| row.explicit = true,
+            |row| row.external_rebind_from = Some(STALE.parse().unwrap()),
+            |row| row.hosted_id = Some(hosted_fixture_id()),
+            |row| row.route = VendorRoute::codex(NEW.into(), Some(PathBuf::from("/another-cwd"))),
+        ];
+        for change in changes {
+            let mut conflicting = passive.clone();
+            change(conflicting.entries.get_mut(PERSONA).unwrap());
+            conflicting.save(Some(&fixture.routes)).unwrap();
+            let before = fs::read(&fixture.routes).unwrap();
+            assert!(matches!(
+                fixture.handback(&runtime, fixture.handback_request(), None),
+                Err(LifecycleError::Conflict(_))
+            ));
+            assert_eq!(fs::read(&fixture.routes).unwrap(), before);
+        }
+        passive.save(Some(&fixture.routes)).unwrap();
+        let mut foreign = passive.get(PERSONA).unwrap().clone();
+        foreign.persona = "someone-else".into();
+        let path = fixture.routes.clone();
+        let server = fixture.serve_handback_proofs(OLD, NEW, 1, move |_| {
+            let _lock = RouteTable::lock_registration_file(&path).unwrap();
+            let mut routes = RouteTable::read_writer_file(&path).unwrap().unwrap();
+            routes
+                .entries
+                .insert(foreign.persona.clone(), foreign.clone());
+            routes.save(Some(&path)).unwrap();
+            (true, "active")
+        });
+        assert!(matches!(
+            fixture.handback(&runtime, fixture.handback_request(), None),
+            Err(LifecycleError::Conflict(message)) if message.contains("another route claim")
+        ));
+        server.join().unwrap();
+        passive.save(Some(&fixture.routes)).unwrap();
+
+        runtime.running.set(true);
+        let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active")]);
+        assert!(matches!(
+            fixture.handback(&runtime, fixture.handback_request(), None),
+            Err(LifecycleError::Conflict(message)) if message.contains("slot is occupied")
+        ));
+        server.join().unwrap();
+        assert_eq!(fixture.route(PERSONA), *passive.get(PERSONA).unwrap());
+
+        runtime.running.set(false);
+        let server = fixture.prove_handback(true);
+        fixture
+            .handback(&runtime, fixture.handback_request(), None)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(runtime.exact_stop_calls.get(), 1);
+        assert_eq!(
+            fixture.route(PERSONA).external_rebind_from,
+            Some(OLD.parse().unwrap())
+        );
+        rediscover();
+        assert!(matches!(
+            fixture.handback(&runtime, fixture.handback_request(), None),
+            Err(LifecycleError::Conflict(message)) if message.contains("effective route")
+        ));
+    }
+
+    #[test]
+    fn external_rebind_after_handback_allows_only_the_inert_claude_sibling() {
+        let fixture = Fixture::new();
+        let runtime = fixture.seed_handback();
+        let server = fixture.prove_handback(true);
+        fixture
+            .handback(&runtime, fixture.handback_request(), None)
+            .unwrap();
+        server.join().unwrap();
+        let request = || {
+            let mut request = fixture.handback_request();
+            request.expected_hosted_hydration_generation = None;
+            request.expected_incumbent_thread_id = NEW.parse().unwrap();
+            request.successor_thread_id = STALE.parse().unwrap();
+            request
+        };
+        let rebind = || fixture.handback(&runtime, request(), None);
+        let blocked = || {
+            assert!(matches!(
+                rebind(),
+                Err(LifecycleError::Conflict(message)) if message.contains("hosted")
+            ));
+        };
+        let id = format!(
+            "{}:{PERSONA}",
+            fl_core::permissions::Vendor::Claude.as_str()
+        );
+        let store = fixture.hub.open_store().unwrap();
+        let sibling = get_hosted_session_by_id(&*store, &id).unwrap().unwrap();
+        drop(store);
+        let mut unrelated = request();
+        unrelated.expected_incumbent_thread_id = OTHER.parse().unwrap();
+        assert!(matches!(
+            fixture.handback(&runtime, unrelated, None),
+            Err(LifecycleError::Conflict(message)) if message.contains("hosted binding")
+        ));
+
+        runtime.sibling_slot_occupied.set(true);
+        blocked();
+        runtime.sibling_slot_occupied.set(false);
+        let store = fixture.hub.open_store().unwrap();
+        let mut live = sibling.clone();
+        live.pid = Some(std::process::id());
+        live.pid_start_time = live.pid.and_then(fl_wire::identity::proc_start_time_ticks);
+        persist_hosted_session(&*store, &live, "fixture").unwrap();
+        drop(store);
+        blocked();
+        let store = fixture.hub.open_store().unwrap();
+        persist_hosted_session(&*store, &sibling, "fixture").unwrap();
+        let pending = HostedRespawnState {
+            recovery_started_at_ms: Some(1),
+            ..Default::default()
+        };
+        save_hosted_respawn_state(&*store, &id, &pending, "fixture").unwrap();
+        drop(store);
+        blocked();
+        let store = fixture.hub.open_store().unwrap();
+        save_hosted_respawn_state(&*store, &id, &HostedRespawnState::default(), "fixture").unwrap();
+        drop(store);
+        assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
+
+        fs::remove_file(
+            fixture
+                .home
+                .join(".codex/app-server-control/app-server-control.sock"),
+        )
+        .unwrap();
+        let cwd = fixture.workspace.clone();
+        let server = fixture.serve(move |request| {
+            let params = &request["params"];
+            Some(match request["method"].as_str().unwrap() {
+                "initialize" => json!({}),
+                "thread/list" => json!({"data":[{"id":NEW,"cwd":cwd}], "nextCursor":null}),
+                "thread/read" if params["threadId"] == NEW => {
+                    json!({"thread":{"id":NEW,"cwd":cwd,"status":{"type":"notLoaded"}}})
+                }
+                "thread/read" if params["threadId"] == STALE => {
+                    json!({"thread":{"id":STALE,"cwd":cwd,"status":{"type":"active"}}})
+                }
+                other => panic!("unexpected native method {other}"),
+            })
+        });
+        rebind().unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            fixture.route(PERSONA).external_rebind_from,
+            Some(NEW.parse().unwrap())
+        );
+        assert_eq!(
+            fixture.route(PERSONA).external_codex_thread_id(),
+            Some(STALE)
+        );
+        assert_eq!(runtime.exact_stop_calls.get(), 1);
+        let store = fixture.hub.open_store().unwrap();
+        assert_eq!(
+            get_hosted_session_by_id(&*store, &id).unwrap(),
+            Some(sibling)
         );
     }
 

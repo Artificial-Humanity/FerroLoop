@@ -15,6 +15,9 @@ pub struct HostedHandback {
     predecessor_route: VendorRoute,
     primary: PathBuf,
     fallback: Option<PathBuf>,
+    /// Exact prior external entry at `fallback`, retained while publication is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_external_fallback: Option<RouteEntry>,
     /// Local kernel boot at which the exact supervisor stream was admitted for stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop_boot_id: Option<Uuid>,
@@ -87,6 +90,64 @@ pub(in crate::lifecycle) fn reject_pending_handback<S: StateStore>(
     Ok(())
 }
 
+pub(super) fn allows_stopped_claude_sibling(
+    store: &fl_store::AnyStore,
+    env: &LifecycleEnv<'_>,
+    agent: &AgentRecord,
+    request: &RebindRequest,
+    slug: &str,
+    sibling: &HostedSessionRecord,
+) -> Result<bool, LifecycleError> {
+    let persona = &agent.name_key;
+    if sibling.vendor != fl_core::permissions::Vendor::Claude.as_str()
+        || slug != hosted_session_slug(&sibling.session_id)
+        || !canonical_sibling(sibling, persona)
+        || !cleanly_stopped_sibling(sibling)
+    {
+        return Ok(false);
+    }
+
+    let id = hosted_id(persona);
+    let recovery = load_hosted_respawn_state(store, &id)?;
+    let Some(receipt) = recovery.handback.filter(|receipt| {
+        receipt.published
+            && receipt.assignment == agent.id
+            && receipt.successor == request.expected_incumbent_thread_id
+    }) else {
+        return Ok(false);
+    };
+    if recovery.transfer.is_some() {
+        return Ok(false);
+    }
+    let Some(predecessor) = get_hosted_session_record(store, &id)? else {
+        return Ok(false);
+    };
+    let archived = receipt.predecessor.to_string();
+    if !is_decommissioned(&predecessor)
+        || !predecessor.hosted
+        || !predecessor.supervisor_transfer
+        || predecessor.vendor != codex_route::VENDOR_ID
+        || predecessor.persona != *persona
+        || predecessor.runtime_spawned
+        || predecessor.hydration_generation.is_some()
+        || predecessor.vendor_session_id.as_deref() != Some(&archived)
+        || !predecessor.tombstone_ids.contains(&archived)
+        || !load_decommissioned_session_ids(env.home_override).contains(&archived)
+    {
+        return Ok(false);
+    }
+
+    let recovery = load_hosted_respawn_state(store, &sibling.session_id)?;
+    if has_pending_allocation(&recovery)
+        || recovery.recovery_started_at_ms.is_some()
+        || recovery.next_allowed_at_ms.is_some()
+        || recovery.recovery_attention.is_some()
+    {
+        return Ok(false);
+    }
+    Ok(hosted_slot_is_inert(env, sibling)? && hosted_slot_is_inert(env, &predecessor)?)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HandbackState {
     record: HostedSessionRecord,
@@ -134,9 +195,7 @@ impl HandbackState {
                     .is_some_and(|other| other.names_request_thread(request))
                 {
                     return Err(conflict("operation conflicts with another hosted transfer"));
-                } else if candidate.transfer.is_some()
-                    || candidate.handback.is_some_and(|other| !other.published)
-                {
+                } else if has_pending_allocation(&candidate) {
                     other_transfers.insert(row.slug);
                 }
             } else if row.slug.starts_with(HOSTED_SLUG_PREFIX) {
@@ -250,23 +309,7 @@ impl HandbackState {
             }
         }
         for sibling in &siblings {
-            let canonical_sibling = fl_wire::identity::parse_hosted_identity(&sibling.session_id)
-                .is_ok_and(|(vendor, persona)| {
-                    vendor == sibling.vendor && persona == sibling.persona
-                });
-            let target = hosted_tmux_target(&sibling.vendor, &sibling.persona);
-            if !canonical_sibling
-                || sibling.vendor == codex_route::VENDOR_ID
-                || sibling.persona != agent.name_key
-                || sibling.session_id != format!("{}:{}", sibling.vendor, sibling.persona)
-                || sibling
-                    .tmux_target
-                    .as_ref()
-                    .is_some_and(|unit| unit != &target)
-                || sibling.host_session_id.as_ref().is_some_and(|id| {
-                    host_session_id_for_target(Some(&target)).as_ref() != Some(id)
-                })
-                || sibling.supervisor_transfer
+            if !canonical_sibling(sibling, &agent.name_key)
                 || other_transfers.contains(&hosted_respawn_state_slug(&sibling.session_id))
             {
                 return Err(conflict(
@@ -274,8 +317,7 @@ impl HandbackState {
                 ));
             }
             match sibling.status.as_str() {
-                STATUS_STOPPED
-                    if sibling.stop_reason.as_deref() == Some(STOP_REASON_CLEAN_EXIT) => {}
+                STATUS_STOPPED if cleanly_stopped_sibling(sibling) => {}
                 STATUS_DECOMMISSIONED
                     if !sibling.runtime_spawned
                         && sibling.hydration_generation.is_none()
@@ -325,6 +367,22 @@ impl HandbackState {
             && entry.external_rebind_from.is_none()
     }
 
+    fn prior_external_fallback(&self, path: &Path, request: &RebindRequest) -> Option<&RouteEntry> {
+        let entry = match &self.recovery.transfer {
+            Some(transfer) => transfer.prior_route(path),
+            None => self.active_intent().and_then(|intent| {
+                intent
+                    .prior_external_fallback
+                    .as_ref()
+                    .filter(|_| !intent.published && intent.fallback.as_deref() == Some(path))
+            }),
+        }?;
+        (entry.persona == self.record.persona
+            && entry.external_codex_thread_id().is_some()
+            && entry.route == request.successor_route())
+        .then_some(entry)
+    }
+
     pub(super) fn predecessor(
         &self,
         primary_path: &Path,
@@ -364,9 +422,26 @@ impl HandbackState {
         let decommissioned = is_decommissioned(&self.record);
         let released = decommissioned && self.recovery.transfer.is_none();
         let published = intent.is_some_and(|intent| intent.published);
+        let recovering_released_route = decommissioned
+            && self.predecessor_tombstoned
+            && intent
+                .is_some_and(|intent| !intent.published && (released || intent.runtime_released));
+        let prior_fallback =
+            fallback_path.and_then(|path| self.prior_external_fallback(path, request));
+        let successor_route = request.successor_route();
         let compatible = |entry: &RouteEntry| {
             (released && request.is_exact_successor(entry, persona))
                 || (!published && self.owns_route(entry, request) && &entry.route == predecessor)
+                // Discovery can recreate the successor after a route file disappears.
+                || (recovering_released_route
+                    && entry.persona == *persona
+                    && entry.route == successor_route
+                    && !entry.explicit
+                    && entry.hosted_id.is_none()
+                    && entry.hydration_generation.is_none()
+                    && entry.registered_hosted_native_id.is_none()
+                    && entry.external_rebind_from.is_none()
+                    && entry.pid_start_time.is_none())
         };
         // Discovery can prune the old route after an interrupted release. If the
         // sole table disappeared after Host cleanup, the durable stop and exact
@@ -382,18 +457,28 @@ impl HandbackState {
                 || (decommissioned
                     && self.predecessor_tombstoned
                     && (layout.is_some() || released)));
-        if !effective.map_or(absent_from_pending_stage, compatible) {
+        if !effective.map_or(absent_from_pending_stage, |entry| {
+            compatible(entry)
+                // A volatile primary can disappear after the exact intent was saved.
+                || (primary.is_none()
+                    && intent.is_some_and(|intent| !intent.published)
+                    && prior_fallback == Some(entry))
+        }) {
             return Err(conflict(
                 "effective route does not match the hosted handback",
             ));
         }
-        for table in primary.into_iter().chain(fallback) {
+        for (table, is_fallback) in primary
+            .map(|table| (table, false))
+            .into_iter()
+            .chain(fallback.map(|table| (table, true)))
+        {
             if published && !table.get(persona).is_some_and(compatible) {
                 return Err(conflict("a published handback route changed"));
             }
             for (key, entry) in &table.entries {
                 if key == persona {
-                    if !compatible(entry) {
+                    if !(compatible(entry) || is_fallback && prior_fallback == Some(entry)) {
                         return Err(conflict(
                             "primary and fallback disagree on hosted handback ownership",
                         ));
@@ -442,12 +527,7 @@ impl HandbackState {
             .iter()
             .filter(|row| row.status == STATUS_STOPPED)
         {
-            let target = hosted_tmux_target(&sibling.vendor, &sibling.persona);
-            if sibling_has_live_pid(sibling)
-                || env.runtime.presence(&target) != RuntimePresence::Gone
-                || env.runtime.preflight_implicit_spawn(&target)?
-                    != NativeSpawnAdmission::NativeVacant
-            {
+            if !hosted_slot_is_inert(env, sibling)? {
                 return Err(conflict(
                     "cannot prove the stopped sibling's runtime slot is released",
                 ));
@@ -523,6 +603,11 @@ impl HandbackState {
                     )
                     .map_err(route_io)?;
                 }
+                // Keep the exact prior fallback across the transfer-clear and rename boundary.
+                let prior_external_fallback = fallback.as_ref().and_then(|(path, table)| {
+                    let saved = self.prior_external_fallback(path, request)?;
+                    (table.get(&self.record.persona) == Some(saved)).then(|| saved.clone())
+                });
                 self.recovery.handback = Some(HostedHandback {
                     generation: generation.into(),
                     predecessor: request.expected_incumbent_thread_id,
@@ -532,6 +617,7 @@ impl HandbackState {
                     predecessor_route: predecessor.clone(),
                     primary: primary.into(),
                     fallback: fallback.as_ref().map(|(path, _)| path.to_path_buf()),
+                    prior_external_fallback,
                     stop_boot_id: boot_id,
                     runtime_released: false,
                     published: false,
@@ -607,10 +693,53 @@ impl HandbackState {
         let receipt = self.recovery.handback.as_mut().expect("released handback");
         if !receipt.published {
             receipt.published = true;
+            receipt.prior_external_fallback = None;
             save_hosted_respawn_state(store, &self.record.session_id, &self.recovery, ACTOR)?;
         }
         Ok(())
     }
+}
+
+fn canonical_sibling(sibling: &HostedSessionRecord, persona: &str) -> bool {
+    let target = hosted_tmux_target(&sibling.vendor, &sibling.persona);
+    fl_wire::identity::parse_hosted_identity(&sibling.session_id)
+        .is_ok_and(|(vendor, owner)| vendor == sibling.vendor && owner == sibling.persona)
+        && sibling.vendor != codex_route::VENDOR_ID
+        && sibling.persona == persona
+        && sibling.session_id == format!("{}:{persona}", sibling.vendor)
+        && sibling
+            .tmux_target
+            .as_ref()
+            .is_none_or(|unit| unit == &target)
+        && sibling
+            .host_session_id
+            .as_ref()
+            .is_none_or(|id| host_session_id_for_target(Some(&target)).as_ref() == Some(id))
+        && !sibling.supervisor_transfer
+}
+
+fn cleanly_stopped_sibling(sibling: &HostedSessionRecord) -> bool {
+    sibling.status == STATUS_STOPPED
+        && sibling.stop_reason.as_deref() == Some(STOP_REASON_CLEAN_EXIT)
+}
+
+fn has_pending_allocation(recovery: &HostedRespawnState) -> bool {
+    recovery.transfer.is_some()
+        || recovery
+            .handback
+            .as_ref()
+            .is_some_and(|intent| !intent.published)
+}
+
+fn hosted_slot_is_inert(
+    env: &LifecycleEnv<'_>,
+    record: &HostedSessionRecord,
+) -> Result<bool, LifecycleError> {
+    let target = hosted_tmux_target(&record.vendor, &record.persona);
+    Ok(env.spawn_runtime
+        && !sibling_has_live_pid(record)
+        && env.runtime.presence(&target) == RuntimePresence::Gone
+        && env.runtime.preflight_implicit_spawn(&target)? == NativeSpawnAdmission::NativeVacant)
 }
 
 fn sibling_has_live_pid(record: &HostedSessionRecord) -> bool {
