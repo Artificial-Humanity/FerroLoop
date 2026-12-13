@@ -12355,7 +12355,12 @@ mod tests {
         let mut header = Vec::new();
         while !header.ends_with(b"\r\n\r\n") {
             let mut byte = [0];
-            stream.read_exact(&mut byte).unwrap();
+            if let Err(error) = stream.read_exact(&mut byte) {
+                if header.is_empty() && error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    return Vec::new(); // A peer identity probe does not upgrade.
+                }
+                panic!("mock Codex WebSocket request: {error}");
+            }
             header.push(byte[0]);
         }
         let header = String::from_utf8(header).unwrap();

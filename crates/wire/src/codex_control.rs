@@ -15,6 +15,7 @@ use ferrohost_codex_terminal::CODEX_BINARY_ENV_VAR;
 use ferrohost_codex_terminal::delivery::{
     CodexControlSocketError, resolve_codex_control_socket_path,
 };
+use fl_core::vendor_adapter::VendorDaemonLaunchEvidence;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use serde_json::{Value, json};
@@ -90,8 +91,16 @@ struct CodexReadSession {
 #[cfg(unix)]
 impl CodexReadSession {
     fn connect(socket: &Path, timeout: Duration) -> Result<Self, String> {
+        Self::connect_with_peer(socket, timeout, None)
+    }
+
+    fn connect_with_peer(
+        socket: &Path,
+        timeout: Duration,
+        expected_peer_pid: Option<u32>,
+    ) -> Result<Self, String> {
         let deadline = std::time::Instant::now() + timeout;
-        let ws = crate::ws::WsStream::connect_unix(socket, deadline)
+        let ws = crate::ws::WsStream::connect_unix(socket, deadline, expected_peer_pid)
             .map_err(|error| format!("Codex control socket: {error}"))?;
         let mut session = Self {
             ws,
@@ -201,6 +210,56 @@ impl CodexReadSession {
         }
         Ok(false)
     }
+
+    fn verify_archived_thread(
+        &mut self,
+        thread_id: uuid::Uuid,
+        allowed_cwds: &[&str],
+    ) -> Result<(), String> {
+        let thread = self.read_thread(&thread_id.to_string())?;
+        let cwd = thread["cwd"]
+            .as_str()
+            .filter(|cwd| allowed_cwds.contains(cwd))
+            .ok_or("Codex incumbent cwd does not match the registered binding")?;
+        if !matches_thread(&thread["id"], thread_id)
+            || thread["status"]["type"].as_str() != Some("notLoaded")
+        {
+            return Err("Codex did not return the exact unloaded incumbent".into());
+        }
+        if !self.archived_thread_exists(cwd, |id| matches_thread(id, thread_id))? {
+            return Err("Codex archived thread list did not confirm the incumbent".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn matches_thread(value: &Value, expected: uuid::Uuid) -> bool {
+    value.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) == Some(expected)
+}
+
+/// Read archive evidence from the allocation's explicit launch socket. The caller
+/// must verify the recorded daemon instance before and after this read.
+#[cfg(unix)]
+pub fn verify_hosted_predecessor_archive(
+    endpoint: &VendorDaemonLaunchEvidence,
+    predecessor: uuid::Uuid,
+    cwd: &str,
+) -> Result<(), String> {
+    let peer = endpoint
+        .peer_pid
+        .ok_or("Codex launch daemon peer is unavailable")?;
+    CodexReadSession::connect_with_peer(&endpoint.socket, Duration::from_secs(3), Some(peer))?
+        .verify_archived_thread(predecessor, &[cwd])
+}
+
+#[cfg(not(unix))]
+pub fn verify_hosted_predecessor_archive(
+    _: &VendorDaemonLaunchEvidence,
+    _: uuid::Uuid,
+    _: &str,
+) -> Result<(), String> {
+    Err("Codex control socket is unavailable on this platform".into())
 }
 
 /// Read-only diagnostics after a typed NotLoaded refusal or a queue that could not spawn.
@@ -275,26 +334,8 @@ impl CodexExternalRebindProof {
         successor: uuid::Uuid,
         successor_cwd: &str,
     ) -> Result<(), String> {
-        let matches_thread = |value: &Value, expected| {
-            value.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) == Some(expected)
-        };
-        let old = self.session.read_thread(&incumbent.to_string())?;
-        let old_cwd = old["cwd"]
-            .as_str()
-            .filter(|cwd| incumbent_cwds.contains(cwd))
-            .ok_or("Codex incumbent cwd does not match the registered binding")?;
-        if !matches_thread(&old["id"], incumbent)
-            || old["status"]["type"].as_str() != Some("notLoaded")
-        {
-            return Err("Codex did not return the exact unloaded incumbent".into());
-        }
-        if !self
-            .session
-            .archived_thread_exists(old_cwd, |id| matches_thread(id, incumbent))?
-        {
-            return Err("Codex archived thread list did not confirm the incumbent".into());
-        }
-
+        self.session
+            .verify_archived_thread(incumbent, incumbent_cwds)?;
         let new = self.session.read_thread(&successor.to_string())?;
         if !matches_thread(&new["id"], successor) || new["cwd"].as_str() != Some(successor_cwd) {
             return Err("Codex successor ID or cwd does not match the requested binding".into());

@@ -746,6 +746,8 @@ fn route_io(error: std::io::Error) -> LifecycleError {
 
 #[cfg(all(test, unix))]
 mod tests {
+    mod launch_daemon;
+
     use super::*;
     use crate::api::{HttpRequest, HttpResponse, handle_http_request};
     use crate::tests::{serve_mock_codex_control, test_hub_state_at};
@@ -988,6 +990,7 @@ mod tests {
     struct HandbackRuntime {
         stream: fl_host_proto::StreamId,
         current_host: fl_host_proto::HostInstance,
+        launch_daemon: launch_daemon::FixtureDaemon,
         running: std::cell::Cell<bool>,
         stops: std::cell::Cell<usize>,
         exact_stop_calls: std::cell::Cell<usize>,
@@ -1181,6 +1184,7 @@ mod tests {
                 session: exact_host_unit(&target, &id).unwrap(),
                 epoch: fl_host_proto::SessionEpoch(7),
             };
+            let launch_daemon = launch_daemon::FixtureDaemon::start(thread, &self.project);
             let mut transfer = SupervisorTransfer::capture(
                 &api::lifecycle_env(&self.hub),
                 PERSONA,
@@ -1193,12 +1197,7 @@ mod tests {
                     home: self.home.clone(),
                     daemon_expected: true,
                     daemon: Some(launch_versions::DaemonEvidence::capture(
-                        fl_core::vendor_adapter::VendorDaemonLaunchEvidence {
-                            config_home: self.home.clone(),
-                            socket: self.home.join("unused.sock"),
-                            socket_identity: None,
-                            peer_pid: None,
-                        },
+                        launch_daemon.endpoint(),
                     )),
                 }),
                 Some(&self.assigned),
@@ -1233,6 +1232,7 @@ mod tests {
             HandbackRuntime {
                 stream,
                 current_host: host,
+                launch_daemon,
                 running: std::cell::Cell::new(true),
                 stops: std::cell::Cell::new(0),
                 exact_stop_calls: std::cell::Cell::new(0),
@@ -1339,6 +1339,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux daemon credentials")]
     fn hosted_handback_preserves_assignment_and_all_in_memory_prompt_intents() {
         let fixture = Fixture::new();
         let runtime = fixture.seed_handback();
@@ -1494,11 +1495,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux daemon credentials")]
     fn hosted_handback_resumes_after_stop_and_discovery_prune() {
         retry_interrupted_handback(false);
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux daemon credentials")]
     fn hosted_handback_resumes_after_staging_fallback() {
         retry_interrupted_handback(true);
     }
@@ -1686,6 +1689,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux daemon credentials")]
     fn hosted_handback_rechecks_successor_after_host_cleanup_before_publishing() {
         let fixture = Fixture::new();
         let runtime = fixture.seed_handback();
@@ -1735,6 +1739,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux daemon credentials")]
     fn hosted_handback_recovers_missing_sole_table_after_released_record_write_fails() {
         let mut fixture = Fixture::new();
         let mut runtime = fixture.seed_handback();
@@ -1870,6 +1875,7 @@ mod tests {
         assert_eq!(runtime.exact_stop_calls.get(), 1);
 
         runtime.current_host = fl_host_proto::HostInstance::new([9; 16]);
+        runtime.launch_daemon.unlink();
         let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active")]);
         assert!(matches!(
             fixture.handback(&runtime, fixture.handback_request(), None),
@@ -1904,6 +1910,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux daemon credentials")]
     fn hosted_handback_recovers_missing_custom_primary_only_with_pending_release_and_tombstone() {
         let mut fixture = Fixture::new();
         let runtime = fixture.seed_handback();
@@ -1953,6 +1960,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux daemon credentials")]
     fn hosted_handback_can_advance_to_a_fresh_generation_after_a_completed_receipt() {
         let fixture = Fixture::new();
         let runtime = fixture.seed_handback();
@@ -2042,6 +2050,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux daemon credentials")]
     fn hosted_handback_reuses_only_the_saved_external_fallback_across_release() {
         let fixture = Fixture::new();
         let fallback = fixture._temp.path().join("durable-routes.json");
@@ -2158,6 +2167,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux daemon credentials")]
     fn hosted_handback_promotes_only_a_passive_exact_route_after_release() {
         let fixture = Fixture::new();
         let runtime = fixture.seed_handback();
@@ -2265,6 +2275,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux daemon credentials")]
     fn external_rebind_after_handback_allows_only_the_inert_claude_sibling() {
         let fixture = Fixture::new();
         let runtime = fixture.seed_handback();

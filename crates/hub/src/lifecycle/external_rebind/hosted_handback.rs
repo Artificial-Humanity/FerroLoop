@@ -640,6 +640,30 @@ impl HandbackState {
             }
 
             if needs_exact_stop {
+                let cwd = self
+                    .record
+                    .cwd
+                    .as_deref()
+                    .filter(|cwd| Path::new(cwd).is_absolute())
+                    .ok_or_else(|| conflict("hosted predecessor launch cwd is unavailable"))?;
+                if predecessor
+                    .codex_binding()
+                    .and_then(|binding| binding.cwd())
+                    .is_some_and(|route_cwd| route_cwd != Path::new(cwd))
+                {
+                    return Err(conflict("hosted predecessor route and launch cwd differ"));
+                }
+                let unavailable = || conflict("recorded Codex launch daemon is unavailable");
+                let endpoint = transfer.daemon.current_endpoint().ok_or_else(unavailable)?;
+                fl_wire::verify_hosted_predecessor_archive(
+                    endpoint,
+                    request.expected_incumbent_thread_id,
+                    cwd,
+                )
+                .map_err(|error| conflict(&format!("Codex launch daemon: {error}")))?;
+                if transfer.daemon.current_endpoint() != Some(endpoint) {
+                    return Err(unavailable());
+                }
                 env.runtime
                     .stop_transfer_stream(Some(&host), Some(&stream), id)?;
             }
