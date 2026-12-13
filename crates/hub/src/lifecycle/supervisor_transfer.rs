@@ -87,6 +87,23 @@ impl SupervisorTransfer {
             && record.vendor_session_id.as_deref() == Some(self.thread.as_str())
     }
 
+    pub(super) fn handback_stream(
+        &self,
+        record: &HostedSessionRecord,
+        generation: &str,
+        assignment: &fl_core::AgentId,
+    ) -> Option<&fl_host_proto::StreamId> {
+        let stream = self.stream.as_ref()?;
+        let target = hosted_tmux_target(&record.vendor, &record.persona);
+        (self.generation == generation
+            && record.vendor_session_id.as_deref() == Some(self.thread.as_str())
+            && &self.assignment == assignment
+            && self.cleanup == CleanupProgress::Pending
+            && self.host_instance.as_ref() == Some(&stream.host)
+            && exact_host_unit(&target, &record.session_id).as_ref() == Some(&stream.session))
+        .then_some(stream)
+    }
+
     pub(super) fn admitted_host(&self) -> Option<&fl_host_proto::HostInstance> {
         self.host_instance.as_ref()
     }

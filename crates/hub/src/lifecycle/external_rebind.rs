@@ -1,4 +1,9 @@
-//! Owner-authorized repair of an existing external Codex supervisor route.
+//! Owner-authorized repair of a Codex supervisor route.
+
+mod hosted_handback;
+
+use hosted_handback::HandbackState;
+pub(super) use hosted_handback::{HostedHandback, handback_for_persona, reject_pending_handback};
 
 use super::*;
 use crate::{HubState, api, codex_route, discovery};
@@ -16,6 +21,7 @@ pub(crate) struct RebindRequest {
     #[serde(deserialize_with = "canonical_thread_id")]
     successor_thread_id: Uuid,
     successor_cwd: String,
+    expected_hosted_hydration_generation: Option<String>,
 }
 
 fn canonical_thread_id<'de, D: serde::Deserializer<'de>>(
@@ -40,6 +46,15 @@ impl RebindRequest {
                 "successor cwd must be absolute".into(),
             ));
         }
+        if self
+            .expected_hosted_hydration_generation
+            .as_deref()
+            .is_some_and(|generation| !is_valid_hydration_generation(generation))
+        {
+            return Err(LifecycleError::Invalid(
+                "expected a canonical hosted hydration generation".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -47,6 +62,13 @@ impl RebindRequest {
         Uuid::parse_str(id.trim()).is_ok_and(|id| {
             id == self.expected_incumbent_thread_id || id == self.successor_thread_id
         })
+    }
+
+    fn is_exact_successor(&self, entry: &RouteEntry, persona: &str) -> bool {
+        entry.persona == persona
+            && entry.external_rebind_from == Some(self.expected_incumbent_thread_id)
+            && entry.external_codex_thread_id().is_some()
+            && entry.route == self.successor_route()
     }
 
     fn successor_route(&self) -> VendorRoute {
@@ -75,22 +97,39 @@ fn rebind_at_paths(
     primary: &Path,
     legacy: Option<&Path>,
 ) -> Result<Value, LifecycleError> {
+    rebind_with_runtime(
+        state,
+        &api::lifecycle_env(state),
+        persona,
+        request,
+        primary,
+        legacy,
+    )
+}
+
+fn rebind_with_runtime(
+    state: &HubState,
+    env: &LifecycleEnv<'_>,
+    persona: &str,
+    request: RebindRequest,
+    primary: &Path,
+    legacy: Option<&Path>,
+) -> Result<Value, LifecycleError> {
     request.validate()?;
     let persona =
         validate_slug(persona).map_err(|error| LifecycleError::Invalid(error.to_string()))?;
-    let env = api::lifecycle_env(state);
-    with_lifecycle_fence(&env, &persona, "rebind-external-codex", |env| {
-        let (assignments, agent, roots) = {
+    with_lifecycle_fence(env, &persona, "rebind-external-codex", |env| {
+        let (assignments, agent, handback, roots) = {
             let store = state.try_open_lifecycle_store()?;
             let assignments = protect_hosted_launch(&store)?;
-            let agent = external_supervisor(&store, env, &persona, &request)?;
+            let (agent, handback) = supervisor(&store, env, &persona, &request)?;
             let roots = project_cwds(&store, env, &agent.project)?;
             if !roots.allowed_cwds.contains(&request.successor_cwd) {
                 return Err(LifecycleError::Conflict(
                     "successor cwd is outside the assigned project's allowed roots".into(),
                 ));
             }
-            (assignments.identity().clone(), agent, roots)
+            (assignments.identity().clone(), agent, handback, roots)
         };
         let allowed_cwds = &roots.allowed_cwds;
         #[cfg(unix)]
@@ -106,12 +145,19 @@ fn rebind_at_paths(
             })?;
 
         let (table, fallback) = load_layout(primary, legacy)?;
-        let incumbent =
-            external_route(table.as_ref(), fallback.as_ref(), &persona, &request)?.clone();
-        let binding = incumbent
-            .route
-            .codex_binding()
-            .expect("validated Codex route");
+        let incumbent = match &handback {
+            Some(handback) => handback.predecessor(
+                primary,
+                legacy,
+                table.as_ref(),
+                fallback.as_ref(),
+                &request,
+            )?,
+            None => external_route(table.as_ref(), fallback.as_ref(), &persona, &request)?
+                .route
+                .clone(),
+        };
+        let binding = incumbent.codex_binding().expect("validated Codex route");
         let incumbent_cwds = if let Some(cwd) = binding.cwd() {
             vec![cwd.to_str().ok_or_else(|| {
                 LifecycleError::Conflict("incumbent route cwd is not UTF-8".into())
@@ -120,8 +166,18 @@ fn rebind_at_paths(
             allowed_cwds.iter().map(String::as_str).collect()
         };
 
-        // Keep the persona fence, but finish all native I/O before taking publication
-        // locks. Codex remains independently mutable after proof, even under those locks.
+        if handback.is_some()
+            && incumbent_cwds
+                .iter()
+                .any(|cwd| !allowed_cwds.iter().any(|root| root == cwd))
+        {
+            return Err(LifecycleError::Conflict(
+                "hosted predecessor cwd is outside the assigned project's allowed roots".into(),
+            ));
+        }
+
+        // Keep the persona fence during Codex proof. Codex remains independently
+        // mutable after proof, even under the publication locks.
         let proof = fl_wire::CodexExternalRebindProof::connect(env.home_override)
             .map_err(LifecycleError::Conflict)?;
         proof
@@ -144,15 +200,19 @@ fn rebind_at_paths(
                 })?;
             let store = state.try_open_lifecycle_store()?;
             let publication = protect_hosted_launch(&store)?;
+            let (current_agent, current_handback) = supervisor(&store, env, &persona, &request)?;
             if publication.identity() != &assignments
-                || external_supervisor(&store, env, &persona, &request)? != agent
+                || current_agent != agent
+                || current_handback != handback
                 || project_cwds(&store, env, &agent.project)? != roots
             {
                 return Err(LifecycleError::Conflict(
                     "supervisor assignment or project roots changed during verification".into(),
                 ));
             }
-            drop(store);
+            // Handback writes the Store and both sidecars in one critical section.
+            // Keep its existing Store guard, in the same order as hosted teardown.
+            let store = handback.as_ref().map(|_| store);
 
             // Take the sidecar locks in path order, as Wire deferred admission
             // and hosted supervisor transfer do.
@@ -163,29 +223,19 @@ fn rebind_at_paths(
                 .map(|path| RouteTable::lock_registration_file(path).map_err(route_io))
                 .collect::<Result<Vec<_>, _>>()?;
             let (mut live_primary, mut live_fallback) = load_layout(primary, legacy)?;
+            let persona_row = |table: &Option<RouteTable>| {
+                table
+                    .as_ref()
+                    .and_then(|table| table.get(&persona))
+                    .cloned()
+            };
             if table.is_some() != live_primary.is_some()
-                || external_route(
-                    live_primary.as_ref(),
-                    live_fallback.as_ref(),
-                    &persona,
-                    &request,
-                )? != &incumbent
-                || fallback.as_ref().and_then(|table| table.get(&persona))
-                    != live_fallback.as_ref().and_then(|table| table.get(&persona))
+                || persona_row(&table) != persona_row(&live_primary)
+                || persona_row(&fallback) != persona_row(&live_fallback)
             {
                 return Err(LifecycleError::Conflict(
                     "external Codex route changed during verification".into(),
                 ));
-            }
-            let at = stamp::now();
-            for table in live_primary.iter_mut().chain(live_fallback.iter_mut()) {
-                table.upsert_external_rebind(
-                    &persona,
-                    request.expected_incumbent_thread_id,
-                    request.successor_thread_id,
-                    PathBuf::from(&request.successor_cwd),
-                    at.clone(),
-                );
             }
             // Markers and directories can change while waiting for sidecar locks,
             // even under the topology fence.
@@ -208,27 +258,64 @@ fn rebind_at_paths(
                 }
                 Ok(())
             };
-            if let Some(table) = live_primary {
-                let fallback = legacy.zip(live_fallback.as_ref());
-                let prepared = table
-                    .prepare_external_rebind(primary, fallback)
-                    .map_err(route_io)?;
-                if fallback.is_some() {
-                    recheck_roots().map_err(route_io)?;
-                }
-                prepared
-                    .publish_with_check(recheck_roots)
-                    .map_err(route_io)?;
-                ExternalRebindOutcome::Published
-            } else {
-                let (path, table) = legacy
-                    .zip(live_fallback)
-                    .expect("validated effective fallback");
-                let prepared = table
-                    .prepare_external_rebind_fallback(path)
-                    .map_err(route_io)?;
+            if let Some(mut handback) = handback {
+                handback.predecessor(
+                    primary,
+                    legacy,
+                    live_primary.as_ref(),
+                    live_fallback.as_ref(),
+                    &request,
+                )?;
                 recheck_roots().map_err(route_io)?;
-                prepared.publish().map_err(route_io)?
+                let store = store.expect("handback retains the Store guard");
+                handback.release(
+                    &store,
+                    env,
+                    &agent,
+                    &request,
+                    &incumbent,
+                    primary,
+                    legacy.zip(live_fallback.as_mut()),
+                )?;
+                for table in live_primary.iter_mut().chain(live_fallback.iter_mut()) {
+                    // The normal writer refuses replacement of an explicit hosted binding.
+                    // Only remove the exact entry verified under the locks above.
+                    if table
+                        .get(&persona)
+                        .is_some_and(|entry| handback.owns_route(entry, &request))
+                    {
+                        table.entries.remove(&persona);
+                    }
+                }
+                install_successor(&persona, &request, &mut live_primary, &mut live_fallback);
+                let outcome = publish(
+                    primary,
+                    legacy,
+                    live_primary,
+                    live_fallback,
+                    &recheck_roots,
+                    true,
+                )?;
+                if matches!(outcome, ExternalRebindOutcome::Published) {
+                    handback.complete(&store)?;
+                }
+                outcome
+            } else {
+                external_route(
+                    live_primary.as_ref(),
+                    live_fallback.as_ref(),
+                    &persona,
+                    &request,
+                )?;
+                install_successor(&persona, &request, &mut live_primary, &mut live_fallback);
+                publish(
+                    primary,
+                    legacy,
+                    live_primary,
+                    live_fallback,
+                    &recheck_roots,
+                    false,
+                )?
             }
         };
         discovery::invalidate_route_discovery_cache();
@@ -247,11 +334,97 @@ fn rebind_at_paths(
     })
 }
 
-fn external_supervisor(
+fn install_successor(
+    persona: &str,
+    request: &RebindRequest,
+    primary: &mut Option<RouteTable>,
+    fallback: &mut Option<RouteTable>,
+) {
+    let at = stamp::now();
+    for table in primary.iter_mut().chain(fallback.iter_mut()) {
+        if request.expected_hosted_hydration_generation.is_some()
+            && table
+                .get(persona)
+                .is_some_and(|entry| request.is_exact_successor(entry, persona))
+        {
+            continue;
+        }
+        table.upsert_external_rebind(
+            persona,
+            request.expected_incumbent_thread_id,
+            request.successor_thread_id,
+            PathBuf::from(&request.successor_cwd),
+            at.clone(),
+        );
+    }
+}
+
+fn publish(
+    primary: &Path,
+    legacy: Option<&Path>,
+    live_primary: Option<RouteTable>,
+    live_fallback: Option<RouteTable>,
+    recheck_roots: &impl Fn() -> std::io::Result<()>,
+    handback: bool,
+) -> Result<ExternalRebindOutcome, LifecycleError> {
+    if let Some(table) = live_primary {
+        let fallback = legacy.zip(live_fallback.as_ref());
+        if handback && fallback.is_none() {
+            // Handback keeps a durable intent until the sole route image is synced.
+            let prepared = table
+                .prepare_external_rebind_fallback(primary)
+                .map_err(route_io)?;
+            recheck_roots().map_err(route_io)?;
+            return prepared.publish().map_err(route_io);
+        }
+        let prepared = table
+            .prepare_external_rebind(primary, fallback)
+            .map_err(route_io)?;
+        if fallback.is_some() {
+            recheck_roots().map_err(route_io)?;
+        }
+        prepared
+            .publish_with_check(recheck_roots)
+            .map_err(route_io)?;
+        if handback
+            && let Err(error) =
+                std::fs::File::open(primary.parent().unwrap_or_else(|| Path::new(".")))
+                    .and_then(|directory| directory.sync_all())
+        {
+            return Ok(ExternalRebindOutcome::PublishedDurabilityUncertain(error));
+        }
+        Ok(ExternalRebindOutcome::Published)
+    } else {
+        let (path, table) = legacy
+            .zip(live_fallback)
+            .expect("validated effective fallback");
+        let prepared = table
+            .prepare_external_rebind_fallback(path)
+            .map_err(route_io)?;
+        recheck_roots().map_err(route_io)?;
+        prepared.publish().map_err(route_io)
+    }
+}
+
+fn supervisor(
     store: &fl_store::AnyStore,
     env: &LifecycleEnv<'_>,
     persona: &str,
     request: &RebindRequest,
+) -> Result<(AgentRecord, Option<HandbackState>), LifecycleError> {
+    if request.expected_hosted_hydration_generation.is_some() {
+        let agent = active_supervisor(store, persona)?;
+        let handback = HandbackState::load(store, env, &agent, request)?;
+        Ok((agent, Some(handback)))
+    } else {
+        reject_pending_handback(store, persona)?;
+        Ok((external_supervisor(store, env, persona, request)?, None))
+    }
+}
+
+fn active_supervisor(
+    store: &fl_store::AnyStore,
+    persona: &str,
 ) -> Result<AgentRecord, LifecycleError> {
     let agent = store
         .agent_by_name(persona)?
@@ -261,6 +434,16 @@ fn external_supervisor(
             "agent is not an active supervisor".into(),
         ));
     }
+    Ok(agent)
+}
+
+fn external_supervisor(
+    store: &fl_store::AnyStore,
+    env: &LifecycleEnv<'_>,
+    persona: &str,
+    request: &RebindRequest,
+) -> Result<AgentRecord, LifecycleError> {
+    let agent = active_supervisor(store, persona)?;
     // Refuse unreadable hosted state, including records that ordinary discovery can skip.
     for row in store.list_state(Some(&StateScope::Workspace), Some(StateConcern::Runtime))? {
         let StatePayload::Runtime(runtime) = row.payload else {
@@ -274,6 +457,9 @@ fn external_supervisor(
             if recovery
                 .transfer
                 .is_some_and(|transfer| request.names_thread(&transfer.thread))
+                || recovery
+                    .handback
+                    .is_some_and(|handback| handback.reserves(request))
             {
                 return Err(LifecycleError::Conflict(
                     "operation conflicts with a hosted transfer".into(),
@@ -747,6 +933,539 @@ mod tests {
             stamp::now(),
         );
         table.save(Some(routes)).unwrap();
+    }
+
+    const GENERATION: &str = "10000000-0000-7000-8000-000000000001";
+
+    #[derive(Debug)]
+    struct HandbackRuntime {
+        stream: fl_host_proto::StreamId,
+        current_host: fl_host_proto::HostInstance,
+        running: std::cell::Cell<bool>,
+        stops: std::cell::Cell<usize>,
+        fail_release_write: std::cell::Cell<bool>,
+        sibling_alive: std::cell::Cell<bool>,
+    }
+
+    impl SessionRuntime for HandbackRuntime {
+        fn spawn(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&LaunchSpec>,
+            _: &str,
+        ) -> bool {
+            panic!("handback must never spawn")
+        }
+
+        fn kill(&self, _: &str, _: &str) -> bool {
+            panic!("handback must stop only the exact transfer stream")
+        }
+
+        fn exists(&self, target: &str) -> bool {
+            self.presence(target) == RuntimePresence::Alive
+        }
+
+        fn owns(&self, _: &str, _: &str) -> bool {
+            panic!("handback must use exact stream ownership")
+        }
+
+        fn presence(&self, target: &str) -> RuntimePresence {
+            let alive = if target == hosted_tmux_target(codex_route::VENDOR_ID, PERSONA) {
+                self.running.get()
+            } else {
+                self.sibling_alive.get()
+            };
+            if alive {
+                RuntimePresence::Alive
+            } else {
+                RuntimePresence::Gone
+            }
+        }
+
+        fn preflight_implicit_spawn(
+            &self,
+            target: &str,
+        ) -> Result<NativeSpawnAdmission, LifecycleError> {
+            Ok(if self.exists(target) {
+                NativeSpawnAdmission::NativeOccupied
+            } else {
+                NativeSpawnAdmission::NativeVacant
+            })
+        }
+
+        fn native_host_instance(&self) -> Option<fl_host_proto::HostInstance> {
+            Some(self.current_host.clone())
+        }
+
+        fn owns_host_stream(&self, stream: &fl_host_proto::StreamId, id: &str) -> bool {
+            assert_eq!(stream, &self.stream);
+            assert_eq!(id, hosted_fixture_id());
+            self.running.get()
+        }
+
+        fn stop_transfer_stream(
+            &self,
+            host: Option<&fl_host_proto::HostInstance>,
+            stream: Option<&fl_host_proto::StreamId>,
+            id: &str,
+        ) -> Result<(), LifecycleError> {
+            assert_eq!(host, Some(&self.current_host));
+            assert_eq!(id, hosted_fixture_id());
+            if let Some(stream) = stream {
+                assert_eq!(stream, &self.stream);
+                if self.running.replace(false) {
+                    self.stops.set(self.stops.get() + 1);
+                    if self.fail_release_write.replace(false) {
+                        TEST_RESPAWN_SAVE_FAILURE.with(|flag| flag.set(true));
+                    }
+                }
+            } else {
+                assert!(
+                    !self.running.get(),
+                    "slot verified before the exact epoch stopped"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    fn hosted_fixture_id() -> String {
+        format!("{}:{PERSONA}", codex_route::VENDOR_ID)
+    }
+
+    impl Fixture {
+        fn seed_handback(&self) -> HandbackRuntime {
+            let id = hosted_fixture_id();
+            let store = self.hub.open_store().unwrap();
+            let record = |id: &str| {
+                record_for_target(
+                    &*store,
+                    &SessionTarget {
+                        raw_id: id.into(),
+                        session_id: id.into(),
+                        persona: PERSONA.into(),
+                        discovered_id: id.into(),
+                        hosted: None,
+                    },
+                )
+                .unwrap()
+            };
+            let mut hosted = record(&id);
+            hosted.hosted = true;
+            hosted.runtime_spawned = true;
+            hosted.supervisor_transfer = true;
+            hosted.restart_policy = "on-failure".into();
+            hosted.hydration_generation = Some(GENERATION.into());
+            hosted.vendor_session_id = Some(OLD.into());
+            hosted.cwd = Some(self.project.display().to_string());
+            let target = hosted_tmux_target(codex_route::VENDOR_ID, PERSONA);
+            hosted.tmux_target = Some(target.clone());
+            persist_hosted_session(&*store, &hosted, "fixture").unwrap();
+
+            let mut sibling = record(&format!(
+                "{}:{PERSONA}",
+                fl_core::permissions::Vendor::Claude.as_str()
+            ));
+            sibling.hosted = true;
+            sibling.runtime_spawned = true;
+            sibling.tmux_target = Some(hosted_tmux_target(&sibling.vendor, PERSONA));
+            sibling.status = STATUS_STOPPED.into();
+            sibling.stop_reason = Some(STOP_REASON_CLEAN_EXIT.into());
+            sibling.restart_policy = "on-failure".into();
+            persist_hosted_session(&*store, &sibling, "fixture").unwrap();
+
+            let host = fl_host_proto::HostInstance::new([6; 16]);
+            let stream = fl_host_proto::StreamId {
+                host: host.clone(),
+                session: exact_host_unit(&target, &id).unwrap(),
+                epoch: fl_host_proto::SessionEpoch(7),
+            };
+            let mut transfer = SupervisorTransfer::capture(
+                &api::lifecycle_env(&self.hub),
+                PERSONA,
+                GENERATION,
+                AllocatedSupervisorThread {
+                    id: OLD.into(),
+                    host: host.clone(),
+                },
+                Some(&CheckedVendorConfig {
+                    home: self.home.clone(),
+                    daemon_expected: true,
+                    daemon: Some(launch_versions::DaemonEvidence::capture(
+                        fl_core::vendor_adapter::VendorDaemonLaunchEvidence {
+                            config_home: self.home.clone(),
+                            socket: self.home.join("unused.sock"),
+                            socket_identity: None,
+                            peer_pid: None,
+                        },
+                    )),
+                }),
+                Some(&self.assigned),
+                self.assigned.id.clone(),
+                None,
+            )
+            .unwrap();
+            transfer.stream = Some(stream.clone());
+            save_hosted_respawn_state(
+                &*store,
+                &id,
+                &HostedRespawnState {
+                    transfer: Some(transfer),
+                    ..Default::default()
+                },
+                "fixture",
+            )
+            .unwrap();
+
+            let mut routes = RouteTable::load_for_write(Some(&self.routes)).unwrap();
+            let route = routes.entries.remove(PERSONA).unwrap().route;
+            routes.upsert_explicit_with_meta(
+                PERSONA,
+                route,
+                stamp::now(),
+                Some(id),
+                Some(GENERATION.into()),
+                false,
+            );
+            assert!(
+                routes
+                    .get(PERSONA)
+                    .unwrap()
+                    .registered_hosted_launch(PERSONA)
+                    .is_some()
+            );
+            routes.save(Some(&self.routes)).unwrap();
+
+            HandbackRuntime {
+                stream,
+                current_host: host,
+                running: std::cell::Cell::new(true),
+                stops: std::cell::Cell::new(0),
+                fail_release_write: std::cell::Cell::new(false),
+                sibling_alive: std::cell::Cell::new(false),
+            }
+        }
+
+        fn handback_request(&self) -> RebindRequest {
+            let mut payload = self.payload();
+            payload["expected_hosted_hydration_generation"] = json!(GENERATION);
+            serde_json::from_value(payload).unwrap()
+        }
+
+        fn handback(
+            &self,
+            runtime: &HandbackRuntime,
+            request: RebindRequest,
+            fallback: Option<&Path>,
+        ) -> Result<Value, LifecycleError> {
+            let env = LifecycleEnv {
+                runtime,
+                spawn_runtime: true,
+                ..api::lifecycle_env(&self.hub)
+            };
+            rebind_with_runtime(&self.hub, &env, PERSONA, request, &self.routes, fallback)
+        }
+
+        fn prove_handback(&self, archive: bool) -> JoinHandle<Vec<String>> {
+            let _ = fs::remove_file(
+                self.home
+                    .join(".codex/app-server-control/app-server-control.sock"),
+            );
+            self.native(archive, NEW, false, "active", || {})
+        }
+    }
+
+    #[test]
+    fn hosted_handback_preserves_assignment_and_all_in_memory_prompt_intents() {
+        let fixture = Fixture::new();
+        let runtime = fixture.seed_handback();
+        let unrelated = fixture.route("unrelated");
+        let keys = [OLD, NEW, PERSONA, &hosted_fixture_id()];
+        {
+            let mut queues = fixture.hub.prompt_queues.lock().unwrap();
+            for (index, key) in keys.into_iter().enumerate() {
+                queues.enqueue_at(
+                    key,
+                    crate::DirectPromptInput {
+                        queue_target: None,
+                        claude_terminal: false,
+                        claude_binding: None,
+                        intended_vendor: Some(codex_route::VENDOR_ID.into()),
+                        intended_codex_thread_id: Some(if key == NEW { NEW } else { OLD }.into()),
+                        persona: Some(PERSONA.into()),
+                        prompt: format!("draft {key}"),
+                        effective_body: format!("draft {key}"),
+                        by: "owner".into(),
+                        attachments: vec![],
+                    },
+                    index as u64,
+                    None,
+                );
+                queues.queues.get_mut(key).unwrap()[0].retained_as_draft = index % 2 == 0;
+            }
+        }
+        let queues =
+            || serde_json::to_value(&fixture.hub.prompt_queues.lock().unwrap().queues).unwrap();
+        let before = queues();
+
+        let store = fixture.hub.open_store().unwrap();
+        let siblings_before = list_hosted_sessions(&*store).unwrap();
+        drop(store);
+        for _ in 0..2 {
+            let server = fixture.prove_handback(true);
+            fixture
+                .handback(&runtime, fixture.handback_request(), None)
+                .unwrap();
+            assert_eq!(server.join().unwrap().len(), 5);
+        }
+        assert_eq!(runtime.stops.get(), 1);
+        assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
+        assert_eq!(
+            fixture.route(PERSONA).external_rebind_from,
+            Some(OLD.parse().unwrap())
+        );
+        assert_eq!(fixture.route("unrelated"), unrelated);
+        assert_eq!(queues(), before);
+        let store = fixture.hub.open_store().unwrap();
+        assert_eq!(
+            store.agent_by_name(PERSONA).unwrap(),
+            Some(fixture.assigned.clone())
+        );
+        let id = hosted_fixture_id();
+        let old = get_hosted_session_by_id(&*store, &id).unwrap().unwrap();
+        assert!(is_decommissioned(&old));
+        assert_eq!(old.hydration_generation, None);
+        assert!(!old.runtime_spawned);
+        assert!(!load_retired_personas(Some(&fixture.home)).contains(PERSONA));
+        assert_eq!(
+            load_decommissioned_session_ids(Some(&fixture.home)),
+            BTreeSet::from([OLD.into()])
+        );
+        let recovery = load_hosted_respawn_state(&*store, &id).unwrap();
+        assert!(recovery.transfer.is_none());
+        assert!(fence_hydration_register(&*store, PERSONA, Some(GENERATION)).is_err());
+        let after = list_hosted_sessions(&*store).unwrap();
+        assert_eq!(
+            after.iter().find(|r| r.session_id != id),
+            siblings_before.iter().find(|r| r.session_id != id)
+        );
+    }
+
+    #[test]
+    fn hosted_handback_fails_closed_before_stopping_or_publishing() {
+        let fixture = Fixture::new();
+        let mut runtime = fixture.seed_handback();
+        let original = fs::read(&fixture.routes).unwrap();
+        let fallback = fixture._temp.path().join("durable/routes.json");
+
+        let mut payload = fixture.payload();
+        payload["expected_hosted_hydration_generation"] = json!(GENERATION);
+        assert_eq!(fixture.post(PEER, &payload).status, 403);
+        assert_eq!(fixture.post(OWNER, &fixture.payload()).status, 409);
+
+        let mut stale = fixture.handback_request();
+        stale.expected_hosted_hydration_generation = Some(next_hydration_generation());
+        assert!(fixture.handback(&runtime, stale, Some(&fallback)).is_err());
+
+        let server = fixture.prove_handback(false);
+        assert!(
+            fixture
+                .handback(&runtime, fixture.handback_request(), Some(&fallback))
+                .is_err()
+        );
+        assert_eq!(server.join().unwrap().len(), 4);
+
+        runtime.current_host = fl_host_proto::HostInstance::new([9; 16]);
+        let server = fixture.prove_handback(true);
+        assert!(
+            fixture
+                .handback(&runtime, fixture.handback_request(), Some(&fallback))
+                .unwrap_err()
+                .to_string()
+                .contains("Host instance")
+        );
+        server.join().unwrap();
+        runtime.current_host = runtime.stream.host.clone();
+
+        runtime.sibling_alive.set(true);
+        let server = fixture.prove_handback(true);
+        assert!(
+            fixture
+                .handback(&runtime, fixture.handback_request(), Some(&fallback))
+                .unwrap_err()
+                .to_string()
+                .contains("sibling")
+        );
+        server.join().unwrap();
+        runtime.sibling_alive.set(false);
+
+        let claude = fl_core::permissions::Vendor::Claude.as_str();
+        let mut routes = RouteTable::default();
+        // Hosted metadata is enough to make this a competing claim even without a live sibling.
+        routes.upsert_explicit_with_meta(
+            PERSONA,
+            VendorRoute::Claude {
+                session_id: OTHER.into(),
+                socket_path: fixture.home.join("unused.sock"),
+                pid: 0,
+                key_path: None,
+            },
+            stamp::now(),
+            Some(format!("{claude}:{PERSONA}")),
+            Some(next_hydration_generation()),
+            false,
+        );
+        routes.save(Some(&fallback)).unwrap();
+        assert!(
+            fixture
+                .handback(&runtime, fixture.handback_request(), Some(&fallback))
+                .is_err()
+        );
+        assert_eq!(fs::read(&fixture.routes).unwrap(), original);
+        assert_eq!(runtime.stops.get(), 0);
+        assert!(runtime.running.get());
+        let store = fixture.hub.open_store().unwrap();
+        assert!(handback_for_persona(&*store, PERSONA).unwrap().is_none());
+    }
+
+    #[test]
+    fn hosted_handback_resumes_after_stop_and_discovery_prune() {
+        retry_interrupted_handback(false);
+    }
+
+    #[test]
+    fn hosted_handback_resumes_after_staging_fallback() {
+        retry_interrupted_handback(true);
+    }
+
+    fn retry_interrupted_handback(staged_fallback: bool) {
+        let fixture = Fixture::new();
+        let runtime = fixture.seed_handback();
+        let fallback = fixture._temp.path().join("durable/routes.json");
+        runtime.fail_release_write.set(true);
+        let server = fixture.prove_handback(true);
+        let interrupted = fixture.handback(&runtime, fixture.handback_request(), Some(&fallback));
+        TEST_RESPAWN_SAVE_FAILURE.with(|flag| flag.set(false));
+        server.join().unwrap();
+        assert!(
+            interrupted
+                .unwrap_err()
+                .to_string()
+                .contains("injected respawn-state save failure")
+        );
+        assert_eq!(runtime.stops.get(), 1);
+        assert_eq!(
+            fixture.route(PERSONA).route.session_identity().unwrap().1,
+            OLD
+        );
+        let mut staged = RouteTable::read_writer_file(&fallback).unwrap().unwrap();
+        assert_eq!(
+            staged
+                .get(PERSONA)
+                .unwrap()
+                .route
+                .session_identity()
+                .unwrap()
+                .1,
+            OLD
+        );
+        let id = hosted_fixture_id();
+        {
+            let store = fixture.hub.open_store().unwrap();
+            let record = get_hosted_session_by_id(&*store, &id).unwrap().unwrap();
+            assert!(is_decommissioned(&record));
+            assert!(load_decommissioned_session_ids(Some(&fixture.home)).contains(OLD));
+            assert!(
+                load_hosted_respawn_state(&*store, &id)
+                    .unwrap()
+                    .transfer
+                    .is_some()
+            );
+            let target = SessionTarget::resolve(&*store, &id, None).unwrap();
+            assert!(
+                authorize_teardown(
+                    &*store,
+                    &api::lifecycle_env(&fixture.hub),
+                    &target,
+                    Caller::Owner
+                )
+                .is_err()
+            );
+            let spin = SpinUpRequest {
+                persona: PERSONA.into(),
+                project: fixture.assigned.project.clone(),
+                role: "lead".into(),
+                vendor: codex_route::VENDOR_ID.into(),
+                ..Default::default()
+            };
+            assert!(
+                spin_up(
+                    &*store,
+                    &api::lifecycle_env(&fixture.hub),
+                    &spin,
+                    "owner",
+                    Caller::Owner
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("handback is pending")
+            );
+            assert!(
+                restart_hosted_session(&*store, &api::lifecycle_env(&fixture.hub), &id, "owner")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("handback is pending")
+            );
+
+            if staged_fallback {
+                // Simulate a crash after the fallback rename, before the primary rename.
+                let mut state = load_hosted_respawn_state(&*store, &id).unwrap();
+                state.transfer = None;
+                save_hosted_respawn_state(&*store, &id, &state, "fixture").unwrap();
+            }
+        }
+        if staged_fallback {
+            staged.entries.remove(PERSONA);
+            staged.upsert_external_rebind(
+                PERSONA,
+                OLD.parse().unwrap(),
+                NEW.parse().unwrap(),
+                fixture.workspace.clone(),
+                stamp::now(),
+            );
+            let _ = staged.publish_external_rebind_fallback(&fallback).unwrap();
+        } else {
+            discovery::scan_and_save_route_table(fixture.hub.route_files());
+            assert!(
+                RouteTable::read_writer_file(&fixture.routes)
+                    .unwrap()
+                    .unwrap()
+                    .get(PERSONA)
+                    .is_none()
+            );
+        }
+
+        let mut wrong = fixture.handback_request();
+        wrong.successor_thread_id = OTHER.parse().unwrap();
+        assert!(fixture.handback(&runtime, wrong, Some(&fallback)).is_err());
+        let server = fixture.prove_handback(true);
+        fixture
+            .handback(&runtime, fixture.handback_request(), Some(&fallback))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(runtime.stops.get(), 1);
+        assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
+        assert_eq!(
+            RouteTable::read_writer_file(&fallback)
+                .unwrap()
+                .unwrap()
+                .get(PERSONA)
+                .unwrap()
+                .external_codex_thread_id(),
+            Some(NEW),
+        );
     }
 
     #[test]

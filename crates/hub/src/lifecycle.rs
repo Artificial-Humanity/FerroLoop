@@ -4963,6 +4963,8 @@ pub struct HostedRespawnState {
     pub exit_evidence: HostedExitIncident,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<SupervisorTransfer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handback: Option<external_rebind::HostedHandback>,
 }
 
 fn is_zero_recovery_attempts(value: &u8) -> bool {
@@ -4981,6 +4983,7 @@ impl HostedRespawnState {
             && self.recovery_attention.is_none()
             && self.exit_evidence.is_empty()
             && self.transfer.is_none()
+            && self.handback.is_none()
     }
 
     fn clear_incident(&mut self) {
@@ -4988,6 +4991,7 @@ impl HostedRespawnState {
         *self = Self {
             exit_evidence: std::mem::take(&mut self.exit_evidence),
             transfer: self.transfer.take(),
+            handback: self.handback.take(),
             ..Self::default()
         };
     }
@@ -5393,6 +5397,14 @@ pub fn fence_hydration_register<S: StateStore>(
         return Ok(());
     }
     let persona_lower = persona.trim().to_ascii_lowercase();
+    if external_rebind::handback_for_persona(store, &persona_lower)
+        .map_err(|error| error.to_string())?
+        .is_some_and(|handback| handback.generation == g_caller)
+    {
+        return Err(format!(
+            "registration refused for `{persona_lower}`: launch generation `{g_caller}` was handed back"
+        ));
+    }
     let records = list_hosted_sessions(store).map_err(|e| e.to_string())?;
     let matching: Vec<&HostedSessionRecord> = records
         .iter()
@@ -6994,6 +7006,9 @@ fn route_looks_live(route: &VendorRoute, home_override: Option<&Path>) -> bool {
             Path::new(&format!("/proc/{pid}")).exists()
         }
         VendorRoute::Webhook { socket_path } => socket_path.exists(),
+        VendorRoute::Codex { thread_id, .. } => {
+            !fl_wire::identity::load_decommissioned_session_ids(home_override).contains(thread_id)
+        }
         _ => true,
     }
 }
@@ -7711,6 +7726,9 @@ fn reload_background_session<S: StateStore>(
         lock::pinned_endpoint().is_some(),
         "background operation requires its runtime pin"
     );
+    if let Some(record) = &record {
+        external_rebind::reject_pending_handback(store, &record.persona)?;
+    }
     Ok(record)
 }
 
@@ -7849,6 +7867,7 @@ where
 {
     let store: &S = &store_guard;
     let (mut v, validated_options) = req.validate_with_permission(env)?;
+    external_rebind::reject_pending_handback(store, &v.persona)?;
     let recast_assignment = current_recast_assignment(store, &v.persona)?;
     let recast_staged_in_store = recast_assignment.is_some();
     if let Some(agent) = recast_assignment {
@@ -9946,6 +9965,7 @@ pub(crate) fn authorize_teardown<S: AgentRegistry + StateStore>(
     caller: Caller,
 ) -> Result<(), LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
+    external_rebind::reject_pending_handback(store, &target.persona)?;
     if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
         return supervisor_transfer::authorize(store, env, record, caller);
     }
@@ -10120,6 +10140,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     mut cleanup_queue: impl FnMut(TeardownQueueCleanup<'_>),
 ) -> Result<DecommissionResponse, LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
+    external_rebind::reject_pending_handback(store, &target.persona)?;
     if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
         return supervisor_transfer::teardown(
             store,
@@ -10565,6 +10586,7 @@ where
             "restart target changed persona during selection".into(),
         ));
     }
+    external_rebind::reject_pending_handback(store, &record.persona)?;
     if let Some(target) = strict_target {
         let selected = select_restart_target(&list_hosted_sessions(store)?, target)?;
         if selected != record.session_id {

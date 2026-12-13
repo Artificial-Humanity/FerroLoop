@@ -7362,6 +7362,14 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         // Keep the discovered path across the dispatch: if the file disappears before
         // the post-send observation, it is unknown rather than a new empty transcript.
         let head = state.session_queue(&session_id).into_iter().next();
+        if head
+            .as_ref()
+            .and_then(|item| item.intended_codex_thread_id.as_deref())
+            .is_some_and(|id| fl_wire::identity::load_decommissioned_session_ids(home).contains(id))
+        {
+            // Keep the original queue and its admission evidence available to the owner.
+            continue;
+        }
         if let Some(item) = head.as_ref().filter(|item| {
             (item.claude_terminal && item.claude_binding.is_none())
                 || legacy_owner_unclassified(item)
