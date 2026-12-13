@@ -8,7 +8,7 @@ pub(crate) fn from_slice(raw: &[u8]) -> serde_json::Result<Value> {
 }
 
 // Unlike Value's normal deserializer, reject duplicate keys at *every* nesting level.
-struct UniqueJson(Value);
+pub(crate) struct UniqueJson(pub(crate) Value);
 impl<'de> Deserialize<'de> for UniqueJson {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct UniqueVisitor;

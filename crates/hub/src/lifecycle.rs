@@ -7,6 +7,7 @@
 //! concerns (the in-memory operator prompt queue) reach this module through caller closures or the
 //! returned `handshake_dispatched` flag.
 
+use crate::discovery::RouteFiles;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -38,9 +39,7 @@ use fl_wire::dispatcher::{
     push_operator_prompt_with_intent,
 };
 use fl_wire::hosted_recovery_notice;
-use fl_wire::identity::{
-    RouteTable, VendorRoute, is_native_session_id, legacy_routes_path, resolve_routes_path,
-};
+use fl_wire::identity::{RouteTable, VendorRoute, is_native_session_id};
 use fl_wire::vendor_adapter::{StartupPromptRule, VendorCliAdapter, VendorLaunchOptions};
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +47,7 @@ use crate::api::{reforge_role_label, synthesize_decommission_prompt};
 
 pub(crate) mod blockers;
 mod exit_evidence;
+pub(crate) mod external_rebind;
 pub use exit_evidence::HostedExitIncident;
 #[cfg(test)]
 mod fence_tests;
@@ -219,6 +219,7 @@ impl From<StoreError> for LifecycleError {
 pub struct LifecycleEnv<'a> {
     /// Replaces `$HOME` when it locates the wire route table (tests, hub `home_override`).
     pub home_override: Option<&'a Path>,
+    pub(crate) hub_route_files: Option<RouteFiles<'a>>,
     /// `false`: no runtime is started, stopped or looked up.
     pub spawn_runtime: bool,
     /// The runtime calls when `spawn_runtime` is on: [`TmuxRuntime`], or a fake in tests.
@@ -282,12 +283,18 @@ pub(crate) fn lookup_host_vendor_adapter(
 }
 
 impl<'a> LifecycleEnv<'a> {
+    fn route_files(&self) -> RouteFiles<'a> {
+        self.hub_route_files
+            .unwrap_or_else(|| RouteFiles::for_home(self.home_override))
+    }
+
     /// Real runtime calls are off under `cfg(test)` and when `FL_TEST_SPINUP_NO_SPAWN=1`.
     pub fn new(home_override: Option<&'a Path>) -> Self {
         let disabled =
             cfg!(test) || std::env::var("FL_TEST_SPINUP_NO_SPAWN").is_ok_and(|v| v.trim() == "1");
         Self {
             home_override,
+            hub_route_files: None,
             spawn_runtime: !disabled,
             runtime: &HostRuntime,
             key_probe: &HostKeyProbe,
@@ -963,7 +970,7 @@ fn route_entry_matches_unit_provenance(
     true
 }
 
-/// `true` when `persona`'s saved Claude route in `route_table_paths(env.home_override)` confirms
+/// `true` when `persona`'s saved Claude route in the selected route files confirms
 /// a live `SessionStart:resume` registration for `vendor_session_id` at or after
 /// `launch_started_ms` belonging to `(hosted_id, hydration_generation)`.
 fn claude_resume_route_registered(
@@ -977,7 +984,7 @@ fn claude_resume_route_registered(
     if vendor_session_id.trim().is_empty() {
         return false;
     }
-    for path in route_table_paths(env.home_override) {
+    for path in env.route_files().cleanup_paths() {
         if !path.is_file() {
             continue;
         }
@@ -1023,7 +1030,7 @@ fn claude_route_confirmed_for_session(
     if vendor_session_id.trim().is_empty() {
         return false;
     }
-    for path in route_table_paths(env.home_override) {
+    for path in env.route_files().cleanup_paths() {
         if !path.is_file() {
             continue;
         }
@@ -2026,7 +2033,7 @@ fn sync_claude_vendor_session_id_from_route<S: StateStore>(
     if env.spawn_runtime && env.runtime.exists(unit) {
         return false;
     }
-    for path in route_table_paths(env.home_override) {
+    for path in env.route_files().cleanup_paths() {
         if !path.is_file() {
             continue;
         }
@@ -3421,6 +3428,7 @@ impl FakeRuntime {
     pub(crate) fn env<'a>(&'a self, home: &'a Path) -> LifecycleEnv<'a> {
         LifecycleEnv {
             home_override: Some(home),
+            hub_route_files: None,
             spawn_runtime: true,
             runtime: self,
             key_probe: &ProvisionedKeys,
@@ -7068,32 +7076,29 @@ fn route_serves_session(route: &VendorRoute, session_id: &str) -> bool {
 /// Otherwise the host is scanned, the scan saved, and the route taken from the scan.
 ///
 /// [`ROUTE_REDISCOVERY_INTERVAL`]: fl_wire::dispatcher::ROUTE_REDISCOVERY_INTERVAL
-pub(crate) fn lookup_route(
-    home_override: Option<&Path>,
-    query: RouteQuery<'_>,
-) -> Option<RouteLookup> {
-    lookup_route_with_scan(home_override, query, RouteScan::Persist)
+pub(crate) fn lookup_route(files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<RouteLookup> {
+    lookup_route_with_scan(files, query, RouteScan::Persist)
 }
 
 fn lookup_route_with_scan(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     scan: RouteScan,
 ) -> Option<RouteLookup> {
-    if crate::discovery::saved_routes_fresh(home_override, Instant::now()) {
-        let saved = RouteTable::load(crate::discovery::route_table_path(home_override).as_deref());
+    if crate::discovery::saved_routes_fresh(files, Instant::now()) {
+        let saved = files.load();
         if let Some(route) = route_in(&saved, query.persona, query.fallback_session_id)
             .filter(|route| {
                 query
                     .session_id
                     .is_none_or(|id| route_serves_session(route, id))
             })
-            .filter(|route| route_looks_live(route, home_override))
+            .filter(|route| route_looks_live(route, files.home_override))
         {
             return Some(RouteLookup::Saved(route));
         }
     }
-    scan.rescan(home_override, query).map(RouteLookup::Scanned)
+    scan.rescan(files, query).map(RouteLookup::Scanned)
 }
 
 /// Select a reset route without saving discovery or invalidating its cache. Unsupported saved
@@ -7101,10 +7106,10 @@ fn lookup_route_with_scan(
 /// Supported routes keep the dispatch freshness bound and pin both saved and scanned results
 /// to the resolved native session. The caller must preflight and dispatch this exact route once.
 pub(crate) fn lookup_reset_route_read_only(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     query: RouteQuery<'_>,
 ) -> Option<VendorRoute> {
-    let saved = RouteTable::load(crate::discovery::route_table_path(home_override).as_deref());
+    let saved = files.load();
     let serves_query = |route: &VendorRoute| {
         query
             .session_id
@@ -7112,13 +7117,13 @@ pub(crate) fn lookup_reset_route_read_only(
     };
     if let Some(route) = route_in(&saved, query.persona, query.fallback_session_id)
         && (fl_wire::dispatcher::preflight_session_reset(&route).is_err()
-            || (crate::discovery::saved_routes_fresh(home_override, Instant::now())
+            || (crate::discovery::saved_routes_fresh(files, Instant::now())
                 && serves_query(&route)
-                && route_looks_live(&route, home_override)))
+                && route_looks_live(&route, files.home_override)))
     {
         return Some(route);
     }
-    let scanned = crate::discovery::scan_route_table(home_override);
+    let scanned = crate::discovery::scan_route_table(files);
     // Like lookup_route's rescan path, let dispatch report transport failures (502). Only
     // the resolved session identity is a selection constraint on the freshly scanned route.
     route_in(&scanned, query.persona, query.fallback_session_id).filter(serves_query)
@@ -7126,11 +7131,8 @@ pub(crate) fn lookup_reset_route_read_only(
 
 /// Scan the host for the session's route (never from the shared scan cache), save what the scan
 /// learned, and look the route up in it.
-pub(crate) fn rescan_route(
-    home_override: Option<&Path>,
-    query: RouteQuery<'_>,
-) -> Option<VendorRoute> {
-    RouteScan::Persist.rescan(home_override, query)
+pub(crate) fn rescan_route(files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<VendorRoute> {
+    RouteScan::Persist.rescan(files, query)
 }
 
 #[derive(Clone, Copy)]
@@ -7140,21 +7142,18 @@ enum RouteScan {
 }
 
 impl RouteScan {
-    fn rescan(self, home_override: Option<&Path>, query: RouteQuery<'_>) -> Option<VendorRoute> {
+    fn rescan(self, files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<VendorRoute> {
         let scanned = match self {
-            Self::Persist => crate::discovery::scan_and_save_route_table(home_override),
-            Self::ReadOnly => crate::discovery::scan_route_table(home_override),
+            Self::Persist => crate::discovery::scan_and_save_route_table(files),
+            Self::ReadOnly => crate::discovery::scan_route_table(files),
         };
         route_in(&scanned, query.persona, query.fallback_session_id)
     }
 }
 
 /// The live route for the query's session (see [`lookup_route`]).
-pub(crate) fn find_route(
-    home_override: Option<&Path>,
-    query: RouteQuery<'_>,
-) -> Option<VendorRoute> {
-    lookup_route(home_override, query).map(RouteLookup::into_route)
+pub(crate) fn find_route(files: RouteFiles<'_>, query: RouteQuery<'_>) -> Option<VendorRoute> {
+    lookup_route(files, query).map(RouteLookup::into_route)
 }
 
 /// Why a route cannot take a delivery, found before anything is sent on it. These are the
@@ -7245,21 +7244,21 @@ fn tmux_target_exists(target: &str) -> bool {
 /// scan then finds a different route. Every other failure of `send` is returned as it is, never
 /// retried: by then part of the delivery may have landed.
 pub(crate) fn dispatch_with_rediscovery_typed<T>(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Option<Result<T, PushError>> {
-    dispatch_with_route_scan(home_override, query, RouteScan::Persist, send)
+    dispatch_with_route_scan(files, query, RouteScan::Persist, send)
 }
 
 fn dispatch_with_route_scan<T>(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     scan: RouteScan,
     mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Option<Result<T, PushError>> {
-    let rescan = || scan.rescan(home_override, query);
-    let (route, from_saved) = match lookup_route_with_scan(home_override, query, scan)? {
+    let rescan = || scan.rescan(files, query);
+    let (route, from_saved) = match lookup_route_with_scan(files, query, scan)? {
         RouteLookup::Saved(saved) if undeliverable(&saved).is_some() => {
             (rescan().unwrap_or(saved), false)
         }
@@ -7278,12 +7277,11 @@ fn dispatch_with_route_scan<T>(
 }
 
 pub(crate) fn dispatch_with_rediscovery<T>(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Option<Result<T, String>> {
-    dispatch_with_rediscovery_typed(home_override, query, send)
-        .map(|result| result.map_err(String::from))
+    dispatch_with_rediscovery_typed(files, query, send).map(|result| result.map_err(String::from))
 }
 
 /// Run `send` once on the route [`lookup_route`] finds, with no pre-delivery check and no second
@@ -7291,11 +7289,11 @@ pub(crate) fn dispatch_with_rediscovery<T>(
 /// prompt): once one step lands the session has changed, so a reset is never run again.
 #[cfg(test)]
 pub(crate) fn dispatch_once<T>(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     send: impl FnOnce(&VendorRoute) -> Result<T, String>,
 ) -> Option<Result<T, String>> {
-    let route = lookup_route(home_override, query)?.into_route();
+    let route = lookup_route(files, query)?.into_route();
     Some(send(&route))
 }
 
@@ -7362,7 +7360,7 @@ fn deliver_prompt_matching(
     accepts: impl Fn(&VendorRoute) -> bool,
 ) -> HydrationOutcome {
     HydrationOutcome::from_delivery(dispatch_with_route_scan(
-        env.home_override,
+        env.route_files(),
         RouteQuery::persona(persona, session_id),
         scan,
         |route| {
@@ -7374,27 +7372,19 @@ fn deliver_prompt_matching(
             push_operator_prompt_with_intent(route, by, prompt, OperatorPromptIntent::Ordinary)
                 .map_err(|error| match error {
                     OperatorPromptError::Push(error) => error,
-                    OperatorPromptError::CodexQueueUnconfirmed(error) => PushError::Failed(error),
+                    OperatorPromptError::CodexQueueNotSpawned { message, .. }
+                    | OperatorPromptError::CodexQueueUnconfirmed(message) => {
+                        PushError::Failed(message)
+                    }
                     // Ordinary delivery does not steer. If it ever returns such an error,
                     // conservatively treat it as ambiguous and never retry another route.
-                    OperatorPromptError::Steer(error) => PushError::Failed(error.to_string()),
+                    OperatorPromptError::Steer(error)
+                    | OperatorPromptError::CodexSteerNotLoaded { refusal: error, .. } => {
+                        PushError::Failed(error.to_string())
+                    }
                 })
         },
     ))
-}
-
-/// Route-table files a teardown prunes: the override, or the default and legacy paths.
-pub(crate) fn route_table_paths(home_override: Option<&Path>) -> Vec<PathBuf> {
-    match home_override {
-        Some(home) => vec![home.join(".cache").join("agent-bus").join("routes.json")],
-        None => std::iter::once(resolve_routes_path(
-            None,
-            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
-            None,
-        ))
-        .chain(legacy_routes_path())
-        .collect(),
-    }
 }
 
 /// Drop every route keyed by one of `personas` or matching one of `session_ids`; returns the count.
@@ -7402,54 +7392,45 @@ pub(crate) fn route_table_paths(home_override: Option<&Path>) -> Vec<PathBuf> {
 /// route back (see [`crate::discovery::with_route_file_lock`] for the window left with the
 /// `fl wire daemon`).
 pub(crate) fn remove_routes(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     personas: &[&str],
     session_ids: &[&str],
 ) -> usize {
-    crate::discovery::with_route_file_lock(|| {
-        remove_routes_locked(home_override, personas, session_ids)
-    })
+    crate::discovery::with_route_file_lock(|| remove_routes_locked(files, personas, session_ids))
 }
 
 fn unregister_routes_in_daemon<'a>(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     personas: impl IntoIterator<Item = &'a str>,
 ) {
-    #[cfg(test)]
-    let _ = (home_override, personas);
-    #[cfg(not(test))]
-    {
-        if home_override.is_some() {
-            return;
+    if cfg!(test) || files.home_override.is_some() {
+        return;
+    }
+    let socket = files
+        .socket
+        .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let sock = fl_wire::daemon::resolve_socket_path(None, socket.as_deref(), None);
+    for persona in personas {
+        let persona = persona.trim().to_ascii_lowercase();
+        if persona.is_empty() {
+            continue;
         }
-        let sock = fl_wire::daemon::resolve_socket_path(None, None, None);
-        for persona in personas {
-            let persona = persona.trim().to_ascii_lowercase();
-            if persona.is_empty() {
-                continue;
-            }
-            if let Ok(mut client) = fl_wire::daemon::LocalClient::connect(
-                &sock,
-                fl_wire::daemon::DEFAULT_LOCAL_RPC_TIMEOUT,
-            ) {
-                let _ = client.request(&fl_wire::daemon::LocalRequest::UnregisterRoute { persona });
-            }
+        if let Ok(mut client) =
+            fl_wire::daemon::LocalClient::connect(&sock, fl_wire::daemon::DEFAULT_LOCAL_RPC_TIMEOUT)
+        {
+            let _ = client.request(&fl_wire::daemon::LocalRequest::UnregisterRoute { persona });
         }
     }
 }
 
-fn remove_routes_locked(
-    home_override: Option<&Path>,
-    personas: &[&str],
-    session_ids: &[&str],
-) -> usize {
+fn remove_routes_locked(files: RouteFiles<'_>, personas: &[&str], session_ids: &[&str]) -> usize {
     let mut removed = 0;
     let mut dropped_personas: BTreeSet<String> = personas
         .iter()
         .map(|p| p.trim().to_ascii_lowercase())
         .filter(|p| !p.is_empty())
         .collect();
-    for path in route_table_paths(home_override) {
+    for path in files.cleanup_paths() {
         if !path.is_file() {
             continue;
         }
@@ -7476,7 +7457,7 @@ fn remove_routes_locked(
             removed += dropped;
         }
     }
-    unregister_routes_in_daemon(home_override, dropped_personas.iter().map(String::as_str));
+    unregister_routes_in_daemon(files, dropped_personas.iter().map(String::as_str));
     removed
 }
 
@@ -7529,13 +7510,13 @@ fn route_file_error(action: &str, path: &Path, error: std::io::Error) -> Lifecyc
 
 /// Validate every file and capture ownership before publishing any route removals.
 fn edit_saved_routes<T>(
-    home_override: Option<&Path>,
+    route_files: RouteFiles<'_>,
     edit: impl FnOnce(&mut [LockedRouteFile]) -> Result<T, LifecycleError>,
 ) -> Result<T, LifecycleError> {
     let (result, changed) = crate::discovery::with_route_file_lock(|| {
         let mut files = Vec::new();
         let mut seen = BTreeSet::new();
-        for path in route_table_paths(home_override) {
+        for path in route_files.cleanup_paths() {
             if !seen.insert(path.clone()) {
                 continue;
             }
@@ -7578,18 +7559,21 @@ fn edit_saved_routes<T>(
         Ok::<_, LifecycleError>((result, !published.is_empty()))
     })?;
     if changed {
-        refresh_saved_routes_in_daemon(home_override);
+        refresh_saved_routes_in_daemon(route_files);
     }
     Ok(result)
 }
 
-fn refresh_saved_routes_in_daemon(home_override: Option<&Path>) {
+fn refresh_saved_routes_in_daemon(route_files: RouteFiles<'_>) {
     #[cfg(test)]
-    let _ = home_override;
+    let _ = route_files;
     #[cfg(not(test))]
-    if home_override.is_none() {
+    if route_files.home_override.is_none() {
         use fl_wire::daemon::{DEFAULT_LOCAL_RPC_TIMEOUT, LocalClient, LocalRequest};
-        let socket = fl_wire::daemon::resolve_socket_path(None, None, None);
+        let socket_override = route_files
+            .socket
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let socket = fl_wire::daemon::resolve_socket_path(None, socket_override.as_deref(), None);
         if let Ok(mut client) = LocalClient::connect(&socket, DEFAULT_LOCAL_RPC_TIMEOUT) {
             // The daemon applies the latest persisted delta. An unconditional unregister
             // could remove a replacement registered after the file locks were released.
@@ -7615,7 +7599,14 @@ fn resolve_project_cwd<S: AgentRegistry + Catalog>(
     home_override: Option<&Path>,
 ) -> Result<Option<String>, LifecycleError> {
     let area = store.get_area(project)?;
-    resolve_project_cwd_for_area(store, project, area.as_ref(), workspace_root, home_override)
+    resolve_project_cwd_for_area(
+        store,
+        project,
+        area.as_ref(),
+        workspace_root,
+        home_override,
+        false,
+    )
 }
 
 fn resolve_project_cwd_for_area<S: Catalog>(
@@ -7624,6 +7615,7 @@ fn resolve_project_cwd_for_area<S: Catalog>(
     area: Option<&AreaRecord>,
     workspace_root: Option<&Path>,
     home_override: Option<&Path>,
+    require_anchored_binding: bool,
 ) -> Result<Option<String>, LifecycleError> {
     use crate::hydration::{anchored_registered_dir, same_registered_path};
     use crate::project_init::{
@@ -7653,6 +7645,15 @@ fn resolve_project_cwd_for_area<S: Catalog>(
                     .slug()
                     .is_some_and(|slug| slug.eq_ignore_ascii_case(project))
             });
+            if require_anchored_binding
+                && bindings.clone().any(|entry| {
+                    anchored_registered_dir(Path::new(&entry.root)).as_ref() != Some(&root)
+                })
+            {
+                return Err(LifecycleError::Conflict(
+                    "assigned project root redirects from its registered path".into(),
+                ));
+            }
             let linked_exact = if let Some(path) = linked_path {
                 let matches_registered = anchored_registered_dir(path).as_ref() == Some(&root);
                 // A policy chooses the launch directory within a valid binding. A
@@ -7668,7 +7669,8 @@ fn resolve_project_cwd_for_area<S: Catalog>(
             } else {
                 false
             };
-            let cwd = if exact || linked_exact {
+            // Rebind checks the registered root itself. Launch policy may select an ancestor.
+            let cwd = if require_anchored_binding || exact || linked_exact {
                 root
             } else {
                 workspace_root
@@ -7734,6 +7736,7 @@ fn resolve_spin_up_cwd<S: AgentRegistry + Catalog>(
             area.as_ref(),
             workspace_root,
             env.home_override,
+            false,
         )
         .map(|cwd| {
             cwd.or_else(|| {
@@ -8153,7 +8156,7 @@ where
         && (existing_gen.is_none() || unit_not_running);
 
     if let Some(outgoing) = &previous {
-        session_history::preserve_outgoing(store, outgoing, env.home_override)?;
+        session_history::preserve_outgoing(store, outgoing, env.route_files())?;
     }
     let route_records = list_hosted_sessions(store)?;
     let mut retained_sibling_route = false;
@@ -8171,7 +8174,7 @@ where
         check_registration(store, &v, OwnAgent::AsIs, policy)?;
         retained_sibling_route = prepare_cross_vendor_routes(
             store,
-            env.home_override,
+            env.route_files(),
             &route_records,
             &v.persona,
             &v.vendor,
@@ -8302,7 +8305,7 @@ where
                     // ownership before provisioning can change the outgoing session.
                     prepare_cross_vendor_routes(
                         store,
-                        env.home_override,
+                        env.route_files(),
                         &route_records,
                         &v.persona,
                         &v.vendor,
@@ -8402,7 +8405,7 @@ where
     if !scoped_transfer && !routes_prepared {
         retained_sibling_route = prepare_cross_vendor_routes(
             store,
-            env.home_override,
+            env.route_files(),
             &route_records,
             &v.persona,
             &v.vendor,
@@ -9110,7 +9113,7 @@ fn record_for_target<S: AgentRegistry>(
 /// `true` when the persona has a live route outside a hosted record (see [`find_route`]).
 fn has_live_route(env: &LifecycleEnv<'_>, target: &SessionTarget) -> bool {
     find_route(
-        env.home_override,
+        env.route_files(),
         RouteQuery::persona(&target.persona, &target.session_id),
     )
     .is_some()
@@ -9213,7 +9216,7 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
         .as_ref()
         .filter(|r| !r.supervisor_transfer && r.hydration_generation.is_some())
     {
-        session_history::preserve_outgoing(store, record, env.home_override)?;
+        session_history::preserve_outgoing(store, record, env.route_files())?;
     }
     let handshake_dispatched =
         if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
@@ -9225,7 +9228,7 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
     let now = now_ms();
     let mut record = record_for_target(store, target)?;
     if record.vendor == "unknown"
-        && let Some(vendor) = infer_vendor_from_routes(env.home_override, &record, target)
+        && let Some(vendor) = infer_vendor_from_routes(env.route_files(), &record, target)
             .or_else(|| infer_vendor_from_hosted_siblings(store, &record))
     {
         record.vendor = vendor;
@@ -9427,13 +9430,13 @@ fn runtime_sharers<S: StateStore>(
 /// Report whether a saved route belongs to a running sibling and was kept for it.
 fn prepare_cross_vendor_routes<S: StateStore>(
     store: &S,
-    home_override: Option<&Path>,
+    route_files: RouteFiles<'_>,
     records: &[HostedSessionRecord],
     persona: &str,
     vendor: &str,
     purge: bool,
 ) -> Result<bool, LifecycleError> {
-    edit_saved_routes(home_override, |files| {
+    edit_saved_routes(route_files, |files| {
         let mut retained_sibling_route = false;
         for file in files {
             let Some((key, entry)) = file
@@ -9531,7 +9534,7 @@ fn post_agy_delete_cascade_trajectory_with_timeout(
 /// is missing or unreachable, logs a diagnostic to stderr and continues so teardown never aborts
 /// or fails silently.
 fn delete_agy_cascade_trajectories(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     record: &HostedSessionRecord,
     routes: &[VendorRoute],
     tombstone_ids: &[String],
@@ -9580,7 +9583,7 @@ fn delete_agy_cascade_trajectories(
 
     let (ls_addr, csrf) = match route_ls_addr {
         Some(addr) => (Some(addr), route_csrf),
-        None if crate::discovery::agy_env_fallback_allowed(home_override) => {
+        None if crate::discovery::agy_env_fallback_allowed(files.home_override) => {
             let env_addr = std::env::var(LS_ADDRESS_ENV)
                 .ok()
                 .map(|a| a.trim().to_string())
@@ -9686,11 +9689,11 @@ fn route_for_teardown(
 }
 
 fn infer_vendor_from_routes(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     record: &HostedSessionRecord,
     target: &SessionTarget,
 ) -> Option<String> {
-    for path in route_table_paths(home_override) {
+    for path in files.cleanup_paths() {
         if !path.is_file() {
             continue;
         }
@@ -9968,7 +9971,7 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
         env.home_override.map(Path::to_path_buf),
         record.session_id.clone(),
     );
-    if vendor_route_live_for_record(env.home_override, &record) {
+    if vendor_route_live_for_record(env.route_files(), &record) {
         if env.spawn_runtime
             && let Err(err) =
                 observe_hosted_recovery_health(store, &record, &mut respawn_state, true, by)
@@ -10139,11 +10142,8 @@ fn reconcile_dead_hosted_session_fenced<S: StateStore>(
 /// `true` when the route table has a route for `record.persona` on `record.vendor` whose
 /// underlying process is proven live (`route_entry_proven_live` confirms a live PID + matching
 /// start time).
-fn vendor_route_live_for_record(
-    home_override: Option<&Path>,
-    record: &HostedSessionRecord,
-) -> bool {
-    route_table_paths(home_override).into_iter().any(|path| {
+fn vendor_route_live_for_record(files: RouteFiles<'_>, record: &HostedSessionRecord) -> bool {
+    files.cleanup_paths().any(|path| {
         path.is_file()
             && RouteTable::load(Some(&path))
                 .get(&record.persona)
@@ -10217,7 +10217,7 @@ fn preflight_teardown_runtime<S: AgentRegistry + StateStore>(
 ) -> Result<TeardownRuntimePlan, LifecycleError> {
     let mut record = record_for_target(store, target)?;
     if record.vendor == "unknown"
-        && let Some(vendor) = infer_vendor_from_routes(env.home_override, &record, target)
+        && let Some(vendor) = infer_vendor_from_routes(env.route_files(), &record, target)
             .or_else(|| infer_vendor_from_hosted_siblings(store, &record))
     {
         record.vendor = vendor;
@@ -10401,7 +10401,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
     let route_ids = bound_ids
         .as_ref()
         .map_or(session_ids.as_slice(), |ids| ids.as_slice());
-    let selected_routes = edit_saved_routes(env.home_override, |files| {
+    let selected_routes = edit_saved_routes(env.route_files(), |files| {
         let mut selected_routes = Vec::new();
         for file in files {
             // A sibling vendor's persona route can be removed, but contributes a
@@ -10457,7 +10457,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
         }
         cleanup_queue(TeardownQueueCleanup::Key(key));
     }
-    delete_agy_cascade_trajectories(env.home_override, &record, &selected_routes, &tombstone_ids);
+    delete_agy_cascade_trajectories(env.route_files(), &record, &selected_routes, &tombstone_ids);
     if (env.spawn_runtime || env.home_override.is_some())
         && let Some(adapter) = env.host_vendor_adapter(&record.vendor)
     {
@@ -10955,7 +10955,7 @@ where
         .warning(auth_target.as_ref())?
         .into_iter()
         .collect();
-    session_history::preserve_outgoing(store, &outgoing, env.home_override)?;
+    session_history::preserve_outgoing(store, &outgoing, env.route_files())?;
     let mut recast_staged = false;
     // Classify every preparation error under the same lock as its attempt reservation.
     let preparation = (|| {
@@ -12034,7 +12034,7 @@ fn codex_startup_candidate<S: StateStore + AgentRegistry>(
     {
         return None;
     }
-    let path = route_table_paths(env.home_override).into_iter().next()?;
+    let path = env.route_files().cleanup_paths().next()?;
     let table = RouteTable::load(Some(&path));
     let route = table.get(&agent.name_key)?;
     if route.route.session_identity() != Some((record.vendor.as_str(), binding.thread.as_str()))
@@ -14281,6 +14281,7 @@ mod tests {
     fn env(home: &TempDir) -> LifecycleEnv<'_> {
         LifecycleEnv {
             home_override: Some(home.path()),
+            hub_route_files: None,
             spawn_runtime: false,
             runtime: &TmuxRuntime,
             key_probe: &ProvisionedKeys,
@@ -14498,10 +14499,13 @@ mod tests {
             webhook_route_file(home.path(), "ada");
             let _listener =
                 std::os::unix::net::UnixListener::bind(home.path().join("none.sock")).unwrap();
-            crate::discovery::note_route_file_scan(Some(home.path()), Instant::now());
+            crate::discovery::note_route_file_scan(
+                RouteFiles::for_home(Some(home.path())),
+                Instant::now(),
+            );
             let mut sends = 0;
             let result = dispatch_with_rediscovery_typed(
-                Some(home.path()),
+                RouteFiles::for_home(Some(home.path())),
                 RouteQuery::persona("ada", "claude:ada"),
                 |_| {
                     sends += 1;
@@ -14532,7 +14536,10 @@ mod tests {
         let listener =
             std::os::unix::net::UnixListener::bind(home.path().join("none.sock")).unwrap();
         listener.set_nonblocking(true).unwrap();
-        crate::discovery::note_route_file_scan(Some(home.path()), Instant::now());
+        crate::discovery::note_route_file_scan(
+            RouteFiles::for_home(Some(home.path())),
+            Instant::now(),
+        );
         let sent = deliver_prompt(&env, "ada", "claude:ada", "owner", "hydrate once");
         assert!(sent.dispatched);
         assert_eq!(serde_json::to_value(sent.status).unwrap(), "unconfirmed");
@@ -17618,7 +17625,12 @@ mod tests {
             routes.upsert("ada", route.clone(), At::from_unix_millis(1));
             routes.save(Some(&path)).unwrap();
             assert_eq!(
-                infer_vendor_from_routes(Some(home.path()), &unknown, &target).as_deref(),
+                infer_vendor_from_routes(
+                    RouteFiles::for_home(Some(home.path())),
+                    &unknown,
+                    &target
+                )
+                .as_deref(),
                 raw_vendor,
                 "{route:?}"
             );
@@ -20686,6 +20698,7 @@ mod tests {
             stub.archived.lock().unwrap().clear();
             let prod_env = LifecycleEnv {
                 home_override: None,
+                hub_route_files: None,
                 ..env
             };
             let target = SessionTarget::resolve(&store, "claude:kacey", None).unwrap();
@@ -24851,7 +24864,12 @@ mod tests {
             "11111111-1111-4111-8111-111111111111",
             "22222222-2222-4222-8222-222222222222",
         ];
-        let [primary, legacy]: [PathBuf; 2] = route_table_paths(None).try_into().unwrap();
+        let [primary, legacy]: [PathBuf; 2] = env
+            .route_files()
+            .cleanup_paths()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
         let paths = [&primary, &legacy];
         for (path, native_id) in paths.into_iter().zip(ids) {
             let mut routes = RouteTable::default();
@@ -24930,7 +24948,7 @@ mod tests {
         record.hydration_generation = Some(generation.clone());
         record.vendor_session_id = Some(ids[0].into());
         record.project = "original-project".into();
-        let paths = route_table_paths(None);
+        let paths = env.route_files().cleanup_paths().collect::<Vec<_>>();
         assert_eq!(paths.len(), 2);
         for (path, native_id) in paths.iter().zip(&ids[1..]) {
             let mut routes = RouteTable::default();
@@ -24959,9 +24977,12 @@ mod tests {
 
         // Exercise collection's current-binding refresh in a separate store
         // so it cannot supply the history that prepare needs to preserve.
-        let current =
-            session_history::refresh(&MemStore::default(), std::slice::from_ref(&record), None)
-                .unwrap();
+        let current = session_history::refresh(
+            &MemStore::default(),
+            std::slice::from_ref(&record),
+            env.route_files(),
+        )
+        .unwrap();
         assert_eq!(
             current
                 .iter()
@@ -25049,7 +25070,7 @@ mod tests {
         persist_hosted_session(&*state.open_store().unwrap(), &record, "owner").unwrap();
 
         let native_id = "11111111-1111-4111-8111-111111111111";
-        let routes_path = route_table_paths(env.home_override).remove(0);
+        let routes_path = env.route_files().primary();
         let mut routes = RouteTable::default();
         register_codex_usage_route(&mut routes, home.path(), "ada", &generation, native_id);
         routes.save(Some(&routes_path)).unwrap();
@@ -25148,7 +25169,7 @@ mod tests {
         persist_hosted_session(&store, &record, "owner").unwrap();
 
         let native_id = "11111111-1111-4111-8111-111111111111";
-        let path = route_table_paths(env.home_override).remove(0);
+        let path = env.route_files().primary();
         let mut routes = RouteTable::default();
         register_codex_usage_route(&mut routes, home.path(), "ada", &generation, native_id);
         routes.save(Some(&path)).unwrap();
@@ -25188,7 +25209,7 @@ mod tests {
         session_history::TEST_FAIL_OWNER_PRESERVATION.set(true);
         assert_rejected("injected session history write failure");
         assert!(
-            session_history::refresh(&store, &[], env.home_override)
+            session_history::refresh(&store, &[], env.route_files())
                 .unwrap()
                 .is_empty()
         );
@@ -25205,7 +25226,7 @@ mod tests {
                 .get("ada")
                 .is_none()
         );
-        let owners = session_history::refresh(&store, &[], env.home_override).unwrap();
+        let owners = session_history::refresh(&store, &[], env.route_files()).unwrap();
         assert_eq!(owners.len(), 1);
         assert_eq!(owners[0].native_id, native_id);
         assert_eq!(owners[0].persona, "ada");
@@ -25261,12 +25282,12 @@ mod tests {
                 socket_path: socket,
                 key_path: Some(key),
             };
-            let path = route_table_paths(env.home_override).remove(0);
+            let path = env.route_files().primary();
             let mut routes = RouteTable::default();
             routes.upsert("ada", claude, At::from_unix_millis(1));
             routes.save(Some(&path)).unwrap();
             if fresh {
-                crate::discovery::note_route_file_scan(env.home_override, Instant::now());
+                crate::discovery::note_route_file_scan(env.route_files(), Instant::now());
             }
 
             let codex_dir = home.path().join(".codex");
@@ -25277,7 +25298,7 @@ mod tests {
                     .to_string(),
             )
             .unwrap();
-            let discovered = crate::discovery::scan_route_table(env.home_override);
+            let discovered = crate::discovery::scan_route_table(env.route_files());
             assert_eq!(
                 discovered.get("ada").map(|entry| &entry.route),
                 Some(&codex)
@@ -25339,7 +25360,7 @@ mod tests {
         sibling.hydration_generation = Some(generation.clone());
         persist_hosted_session(&store, &sibling, "owner").unwrap();
         let native_id = "11111111-1111-4111-8111-111111111111";
-        let path = route_table_paths(env.home_override).remove(0);
+        let path = env.route_files().primary();
         let mut routes = RouteTable::default();
         register_codex_usage_route(&mut routes, home.path(), "ada", &generation, native_id);
         routes.save(Some(&path)).unwrap();
@@ -25394,7 +25415,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!torn_down.tombstone_ids.iter().any(|id| id == native_id));
-        let owners = session_history::refresh(&store, &[], env.home_override).unwrap();
+        let owners = session_history::refresh(&store, &[], env.route_files()).unwrap();
         assert_eq!(owners.len(), 1);
         assert_eq!(owners[0].native_id, native_id);
         assert_eq!(owners[0].persona, "ada");
@@ -25435,7 +25456,7 @@ mod tests {
             &generation,
             stale_exact_route,
         );
-        let path = route_table_paths(Some(home.path())).remove(0);
+        let path = RouteFiles::for_home(Some(home.path())).primary();
         routes.save(Some(&path)).unwrap();
 
         collect_hub(&state, &mut CollectionScheduler::default()).unwrap();
@@ -25465,7 +25486,9 @@ mod tests {
             resolve_persona(tombstone, &mappings),
             Attribution::Persona("Ada".into())
         );
-        let owners = session_history::refresh(&*store, &[], Some(home.path())).unwrap();
+        let owners =
+            session_history::refresh(&*store, &[], RouteFiles::for_home(Some(home.path())))
+                .unwrap();
         assert!(owners.is_empty(), "{owners:?}");
     }
 
@@ -25487,7 +25510,7 @@ mod tests {
         });
         let fake = FakeRuntime::default();
         let env = fake.env(home.path());
-        let routes_path = route_table_paths(env.home_override).remove(0);
+        let routes_path = env.route_files().primary();
         let mut record = hosted_record("codex", "ada", STATUS_RUNNING, true);
         record.cwd = Some(cwd.to_string_lossy().into_owned());
         record.project = "original-project".into();
@@ -25544,7 +25567,7 @@ mod tests {
         let store = state.open_store().unwrap();
         let mappings = read_identities(&store).unwrap();
         let owners =
-            session_history::refresh(&*store, std::slice::from_ref(&record), env.home_override)
+            session_history::refresh(&*store, std::slice::from_ref(&record), env.route_files())
                 .unwrap();
         for id in ids {
             assert_eq!(
@@ -25659,7 +25682,9 @@ mod tests {
             resolve_persona(&native_id.to_ascii_lowercase(), &mappings),
             Attribution::Unattributed
         );
-        let owners = session_history::refresh(&*store, &[], Some(home.path())).unwrap();
+        let owners =
+            session_history::refresh(&*store, &[], RouteFiles::for_home(Some(home.path())))
+                .unwrap();
         let actual = owners
             .iter()
             .map(|owner| {

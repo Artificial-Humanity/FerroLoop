@@ -1,7 +1,6 @@
 //! Exact native ownership for usage attribution. These keys never participate in routing.
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use ferrohost_codex_route_evidence::VENDOR_ID as CODEX_VENDOR_ID;
 use fl_core::state::HOSTED_NATIVE_STATE_SLUG_PREFIX;
@@ -199,13 +198,13 @@ fn preserve_owner<S: StateStore>(
 pub(super) fn preserve_outgoing<S: StateStore>(
     store: &S,
     record: &HostedSessionRecord,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
 ) -> Result<(), LifecycleError> {
     preserve_recorded(store, record)?;
     if registration_generation(record).is_none() {
         return Ok(());
     }
-    for path in route_table_paths(home_override) {
+    for path in files.cleanup_paths() {
         // Read each snapshot where it was actually saved, including legacy
         // registrations that never made it into the primary.
         match path.symlink_metadata() {
@@ -238,11 +237,11 @@ pub(super) fn preserve_route_owner<'a, S: StateStore>(
 pub(crate) fn refresh<S: StateStore>(
     store: &S,
     hosted: &[HostedSessionRecord],
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
 ) -> Result<Vec<NativeSessionOwner>, LifecycleError> {
     backfill(store)?;
-    let routes: Vec<_> = route_table_paths(home_override)
-        .into_iter()
+    let routes: Vec<_> = files
+        .cleanup_paths()
         .filter(|path| path.is_file())
         .map(|path| RouteTable::load(Some(&path)))
         .collect();

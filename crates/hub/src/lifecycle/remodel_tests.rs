@@ -9,6 +9,7 @@ use tempfile::TempDir;
 
 fn env(home: &TempDir) -> LifecycleEnv<'_> {
     LifecycleEnv {
+        hub_route_files: None,
         home_override: Some(home.path()),
         spawn_runtime: false,
         runtime: &TmuxRuntime,

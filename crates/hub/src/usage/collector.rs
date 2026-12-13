@@ -389,7 +389,7 @@ fn unchanged_source(progress: &SourceProgress, metadata: &std::fs::Metadata) -> 
         && progress.file_identity == file_identity(metadata)
 }
 fn refresh_identities(state: &crate::HubState) -> anyhow::Result<()> {
-    let home = state.config.home_override.as_deref();
+    let files = state.route_files();
     let (snap, hosted, owners) = {
         let store = state.open_store()?;
         store
@@ -397,10 +397,10 @@ fn refresh_identities(state: &crate::HubState) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("usage unsupported on redb backend"))?;
         let hosted = crate::lifecycle::list_hosted_sessions(&*store)?;
         let snap = crate::discovery::snapshot_discovery_names_with_records(&store, &hosted);
-        let owners = crate::lifecycle::session_history::refresh(&*store, &hosted, home)?;
+        let owners = crate::lifecycle::session_history::refresh(&*store, &hosted, files)?;
         (snap, hosted, owners)
     };
-    let mut identities: Vec<_> = crate::discovery::usage_route_claims(&snap, home)
+    let mut identities: Vec<_> = crate::discovery::usage_route_claims(&snap, files)
         .into_iter()
         .map(|(session_id, persona, vendor)| IdentityMappingDocument {
             session_id,

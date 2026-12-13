@@ -1038,14 +1038,27 @@ export function composerHoldText(item: QueuedOperatorPrompt): string {
     : `Held: ${reason}, so nothing was sent. It will retry automatically when the session is ready.`;
 }
 
+function codexThreadUnavailableMessage(reason: PromptResponse["codex_thread_unavailable"]): string {
+  switch (reason) {
+    case "archived":
+      return "The target Codex chat is archived.";
+    case "unloaded":
+      return "The target Codex chat is currently unloaded or unavailable.";
+    default:
+      return "";
+  }
+}
+
 function queuedPromptStatus(item: QueuedOperatorPrompt, hasUnconfirmedReceipt: boolean): string | null {
   switch (item.delivery_state) {
     case "sending":
       return "Sending…";
-    case "refused":
-      return item.refusal_reason === "session_replaced"
-        ? "Delivery refused."
-        : "Delivery refused. Remove this item before submitting a new prompt.";
+    case "refused": {
+      if (item.refusal_reason === "session_replaced") return "Delivery refused.";
+      const detail = codexThreadUnavailableMessage(item.codex_thread_unavailable);
+      return ["Delivery refused.", detail, "Remove this item before submitting a new prompt."]
+        .filter(Boolean).join(" ");
+    }
     case "unconfirmed":
       return hasUnconfirmedReceipt
         ? "Unconfirmed."
@@ -3049,7 +3062,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         void fetchTranscript();
       }
       if (deliveryFailed) {
-        throw new Error(promptDeliveryStatus(res) || res?.delivery_error || "Message delivery failed");
+        const message = promptDeliveryStatus(res) || res?.delivery_error || "Message delivery failed";
+        const detail = res?.delivery_stage === "refused" && res.failure_stage === "QueueSpawn"
+          ? codexThreadUnavailableMessage(res.codex_thread_unavailable)
+          : "";
+        throw new Error(detail ? `${message} ${detail}` : message);
       }
       recordPromptDelivery(submittedTarget, backupParked ? undefined : res, sameSubmissionAuth() ? promptDiagnosticScope : undefined);
       if (mountedRef.current && currentTargetRef.current === submittedTarget && !wasQueued) {

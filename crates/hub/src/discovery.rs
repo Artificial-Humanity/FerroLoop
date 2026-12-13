@@ -369,11 +369,64 @@ pub(crate) mod cost_counters {
     }
 }
 
-/// The route table file the hub reads: the override home's `routes.json`, else `None` (the
-/// default path merged with the legacy agent-bus file, see [`RouteTable::load`]).
+/// The launcher-selected route file and the home used for native session discovery.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RouteFiles<'a> {
+    pub(crate) home_override: Option<&'a Path>,
+    pub(crate) primary_override: Option<&'a Path>,
+    pub(crate) socket: Option<&'a Mutex<Option<PathBuf>>>,
+}
+
+impl<'a> RouteFiles<'a> {
+    pub(crate) fn for_home(home_override: Option<&'a Path>) -> Self {
+        Self {
+            home_override,
+            primary_override: None,
+            socket: None,
+        }
+    }
+
+    fn explicit_path(self) -> Option<PathBuf> {
+        self.primary_override.map(Path::to_path_buf).or_else(|| {
+            self.home_override
+                .map(|home| home.join(".cache/agent-bus/routes.json"))
+        })
+    }
+
+    pub(crate) fn primary(self) -> PathBuf {
+        fl_wire::identity::resolve_routes_path(
+            self.explicit_path().as_deref(),
+            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
+            None,
+        )
+    }
+
+    pub(crate) fn durable_fallback(self, primary: &Path) -> Option<PathBuf> {
+        self.home_override
+            .is_none()
+            .then(|| RouteTable::durable_fallback_path(primary))
+            .flatten()
+    }
+
+    pub(crate) fn load(self) -> RouteTable {
+        RouteTable::load(Some(&self.primary()))
+    }
+
+    /// Include the legacy file for default-path teardown, even when the primary exists.
+    pub(crate) fn cleanup_paths(self) -> impl Iterator<Item = PathBuf> {
+        let primary = self.primary();
+        let legacy = (self.home_override.is_none()
+            && primary == fl_wire::identity::default_routes_path())
+        .then(fl_wire::identity::legacy_routes_path)
+        .flatten()
+        .filter(|path| path != &primary);
+        std::iter::once(primary).chain(legacy)
+    }
+}
+
 pub(crate) fn route_table_path(home_override: Option<&Path>) -> Option<PathBuf> {
-    home_override
-        .map(|h| h.join(".cache").join("agent-bus").join("routes.json"))
+    RouteFiles::for_home(home_override)
+        .explicit_path()
         .or_else(|| {
             std::env::var_os("FL_WIRE_ROUTES")
                 .map(PathBuf::from)
@@ -384,9 +437,9 @@ pub(crate) fn route_table_path(home_override: Option<&Path>) -> Option<PathBuf> 
 /// Load the route table and scan the host's vendor session files for live routes. This is the
 /// costly step (every vendor directory, transcript heads and `/proc`), so callers that only read
 /// go through [`discovered_route_table`].
-pub(crate) fn scan_route_table(home_override: Option<&Path>) -> RouteTable {
-    let mut routes = RouteTable::load(route_table_path(home_override).as_deref());
-    discover_routes_into(&mut routes, home_override);
+pub(crate) fn scan_route_table(files: RouteFiles<'_>) -> RouteTable {
+    let mut routes = files.load();
+    discover_routes_into(&mut routes, files.home_override);
     routes
 }
 
@@ -504,14 +557,11 @@ struct RouteScanKey {
 }
 
 impl RouteScanKey {
-    fn current() -> Self {
+    fn current(files: RouteFiles<'_>) -> Self {
+        let primary = files.primary();
         Self {
-            primary: fl_wire::identity::resolve_routes_path(
-                None,
-                std::env::var_os("FL_WIRE_ROUTES").as_deref(),
-                None,
-            ),
-            legacy: fl_wire::identity::legacy_routes_path(),
+            legacy: files.durable_fallback(&primary),
+            primary,
             host_discovery_disabled: std::env::var("FL_WIRE_DISABLE_HOST_DISCOVERY").as_deref()
                 == Ok("1"),
         }
@@ -524,13 +574,13 @@ static ROUTE_DISCOVERY_CACHE: TtlCache<RouteScanKey, RouteTable> =
 /// The host's route table after discovery. With no home override the scan is shared for
 /// [`ROUTE_DISCOVERY_TTL`]; a `Some(home)` call (tests, hermetic runs) always scans fresh and
 /// never reads or fills the shared cache.
-pub(crate) fn discovered_route_table(home_override: Option<&Path>) -> RouteTable {
-    if home_override.is_some() {
-        return scan_route_table(home_override);
+pub(crate) fn discovered_route_table(files: RouteFiles<'_>) -> RouteTable {
+    if files.home_override.is_some() {
+        return scan_route_table(files);
     }
     let Ok(table) =
-        ROUTE_DISCOVERY_CACHE.get_or_load(RouteScanKey::current(), Instant::now, || {
-            Ok::<_, std::convert::Infallible>(scan_route_table(None))
+        ROUTE_DISCOVERY_CACHE.get_or_load(RouteScanKey::current(files), Instant::now, || {
+            Ok::<_, std::convert::Infallible>(scan_route_table(files))
         });
     table
 }
@@ -555,12 +605,12 @@ pub(crate) fn invalidate_route_discovery_cache() {
 /// is dropped only when the scan pruned it and nobody changed it meanwhile, and a route removed
 /// during the scan stays removed ([`merge_route_scan`]). Like the daemon, it writes only when
 /// the scan changed a route. Hub writers are serialized ([`with_route_file_lock`]).
-pub(crate) fn scan_and_save_route_table(home_override: Option<&Path>) -> RouteTable {
+pub(crate) fn scan_and_save_route_table(files: RouteFiles<'_>) -> RouteTable {
     let started = Instant::now();
-    let saved = RouteTable::load(route_table_path(home_override).as_deref());
+    let saved = files.load();
     let mut scanned = saved.clone();
-    discover_routes_into(&mut scanned, home_override);
-    save_route_scan(home_override, &saved, &scanned, started);
+    discover_routes_into(&mut scanned, files.home_override);
+    save_route_scan(files, &saved, &scanned, started);
     scanned
 }
 
@@ -576,27 +626,22 @@ pub(crate) fn discover_routes_into(routes: &mut RouteTable, home_override: Optio
 /// `started` is when the scan began: once the file holds the scan, saved routes count as fresh
 /// from then ([`saved_routes_fresh`]).
 pub(crate) fn save_route_scan(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     base: &RouteTable,
     scanned: &RouteTable,
     started: Instant,
 ) {
     if scanned.same_routes(base) {
         // The file already held what the scan found.
-        note_route_file_scan(home_override, started);
+        note_route_file_scan(files, started);
         return;
     }
-    let path = route_table_path(home_override);
+    let path = files.primary();
     let saved = with_route_file_lock(|| {
-        let write_path = fl_wire::identity::resolve_routes_path(
-            path.as_deref(),
-            std::env::var_os("FL_WIRE_ROUTES").as_deref(),
-            None,
-        );
-        let Ok(_lock) = RouteTable::lock_registration_file(&write_path) else {
+        let Ok(_lock) = RouteTable::lock_registration_file(&path) else {
             return false;
         };
-        let mut live = match RouteTable::load_for_write(path.as_deref()) {
+        let mut live = match RouteTable::load_for_write(Some(&path)) {
             Ok(table) => table,
             Err(error) => {
                 eprintln!("hub: cannot update route discovery: {error}");
@@ -604,43 +649,39 @@ pub(crate) fn save_route_scan(
             }
         };
         merge_route_scan(&mut live, base, scanned);
-        live.save(path.as_deref()).is_ok()
+        live.save(Some(&path)).is_ok()
     });
     if saved {
-        note_route_file_scan(home_override, started);
+        note_route_file_scan(files, started);
     }
     // The hub wrote the route table: the shared scan must not hide it.
     invalidate_route_discovery_cache();
 }
 
 /// When the hub last scanned the host and the route table file then held the scan, per file
-/// ([`route_table_path`]; `None` is the default file). Kept per file so a `Some(home)` test never
+/// Kept per file so a `Some(home)` test never
 /// sees another test's scan. Only scans saved to the file count: the shared discovery scan
 /// ([`discovered_route_table`]) is not saved, so it does not make saved routes fresh.
-static ROUTE_FILE_SCANS: Mutex<BTreeMap<Option<PathBuf>, Instant>> = Mutex::new(BTreeMap::new());
+static ROUTE_FILE_SCANS: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
 
-/// Record that the route table file for `home_override` holds a host scan that began at `started`.
-pub(crate) fn note_route_file_scan(home_override: Option<&Path>, started: Instant) {
+/// Record that the route table file for `files` holds a host scan that began at `started`.
+pub(crate) fn note_route_file_scan(files: RouteFiles<'_>, started: Instant) {
     let mut scans = ROUTE_FILE_SCANS.lock().unwrap_or_else(|e| e.into_inner());
-    let last = scans
-        .entry(route_table_path(home_override))
-        .or_insert(started);
+    let last = scans.entry(files.primary()).or_insert(started);
     *last = (*last).max(started);
 }
 
-/// `true` when the route table file for `home_override` holds a host scan that began no more
+/// `true` when the route table file for `files` holds a host scan that began no more
 /// than fl-wire's [`ROUTE_REDISCOVERY_INTERVAL`] before `now`. A route read from a file that is
 /// not fresh may name a session the persona has since replaced, so the caller scans again.
 /// `false` until this process has saved a scan.
 ///
 /// [`ROUTE_REDISCOVERY_INTERVAL`]: fl_wire::dispatcher::ROUTE_REDISCOVERY_INTERVAL
-pub(crate) fn saved_routes_fresh(home_override: Option<&Path>, now: Instant) -> bool {
+pub(crate) fn saved_routes_fresh(files: RouteFiles<'_>, now: Instant) -> bool {
     let scans = ROUTE_FILE_SCANS.lock().unwrap_or_else(|e| e.into_inner());
-    scans
-        .get(&route_table_path(home_override))
-        .is_some_and(|last| {
-            now.saturating_duration_since(*last) <= fl_wire::dispatcher::ROUTE_REDISCOVERY_INTERVAL
-        })
+    scans.get(&files.primary()).is_some_and(|last| {
+        now.saturating_duration_since(*last) <= fl_wire::dispatcher::ROUTE_REDISCOVERY_INTERVAL
+    })
 }
 
 /// Fold what a scan learned into `live`, the route table file as it is now. `scanned` started
@@ -847,7 +888,7 @@ pub fn discover_sessions_from_snapshot(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
 ) -> Vec<DiscoveredSessionSummary> {
-    discover_sessions_impl(snap, home_override, true)
+    discover_sessions_impl(snap, RouteFiles::for_home(home_override), true)
 }
 
 /// Discover sessions like [`discover_sessions_from_snapshot`], but leave `quota_usage`,
@@ -858,7 +899,7 @@ pub fn discover_route_sessions_without_model_info(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
 ) -> Vec<DiscoveredSessionSummary> {
-    discover_sessions_impl(snap, home_override, false)
+    discover_sessions_impl(snap, RouteFiles::for_home(home_override), false)
 }
 
 /// Saved reset targets, without discovery, transcript reads or terminal probes.
@@ -866,10 +907,11 @@ pub fn discover_route_sessions_without_model_info(
 /// Unsupported saved routes remain visible so reset preflight can return an actionable refusal.
 pub(crate) fn saved_reset_targets(
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
 ) -> Vec<(String, String, VendorRoute)> {
-    let routes = RouteTable::load(route_table_path(home_override).as_deref());
-    let file_decommissioned = fl_wire::identity::load_decommissioned_session_ids(home_override);
+    let routes = files.load();
+    let file_decommissioned =
+        fl_wire::identity::load_decommissioned_session_ids(files.home_override);
     let mut ordered: Vec<_> = routes.entries.into_iter().collect();
     ordered.sort_by_key(|(persona, entry)| {
         (
@@ -903,10 +945,11 @@ pub(crate) fn saved_reset_targets(
 /// by the collector. Older route entries can have hosted metadata without that stamp.
 pub(crate) fn usage_route_claims(
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
 ) -> Vec<(String, String, String)> {
-    let routes = discovered_route_table(home_override);
-    let file_decommissioned = fl_wire::identity::load_decommissioned_session_ids(home_override);
+    let routes = discovered_route_table(files);
+    let file_decommissioned =
+        fl_wire::identity::load_decommissioned_session_ids(files.home_override);
     routes
         .entries
         .into_iter()
@@ -930,16 +973,16 @@ pub(crate) fn usage_route_claims(
 /// Shared body of [`discover_sessions_from_snapshot`]. `with_model_info` is false for
 /// callers that only look a session up by id, so they never read model files or transcripts
 /// for quota, run a quota probe, or wait on a language server.
-fn discover_sessions_impl(
+pub(crate) fn discover_sessions_impl(
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     with_model_info: bool,
 ) -> Vec<DiscoveredSessionSummary> {
     discover_sessions_from_routes(
         snap,
-        home_override,
+        files.home_override,
         with_model_info,
-        discovered_route_table(home_override),
+        discovered_route_table(files),
         None,
     )
 }
@@ -990,10 +1033,10 @@ fn route_session_id(persona: &str, route: &VendorRoute) -> String {
 /// No transcript path is searched for an unrelated route.
 pub(crate) fn lookup_one_route_session(
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     requested: &str,
 ) -> Option<DiscoveredSessionSummary> {
-    let routes = discovered_route_table(home_override);
+    let routes = discovered_route_table(files);
     let mut ordered: Vec<_> = routes.entries.iter().collect();
     ordered.sort_by_key(|(persona, entry)| {
         (
@@ -1014,7 +1057,7 @@ pub(crate) fn lookup_one_route_session(
         (seen.insert(id.clone()) && (id == requested || persona == requested))
             .then(|| persona.clone())
     })?;
-    discover_sessions_from_routes(snap, home_override, false, routes, Some(&persona))
+    discover_sessions_from_routes(snap, files.home_override, false, routes, Some(&persona))
         .into_iter()
         .next()
 }
@@ -2421,36 +2464,43 @@ pub fn read_session_quota_usage_with_home(
     session_id: &str,
     home_override: Option<&Path>,
 ) -> Option<SessionQuotaUsage> {
-    crate::direct_quota::with_probe_lock(|| {
-        read_session_quota_usage_locked(session_id, home_override)
-    })
+    read_session_quota_usage_with_reads(
+        session_id,
+        RouteFiles::for_home(home_override),
+        &mut TranscriptReads::default(),
+    )
 }
 
-/// Same read as [`read_session_quota_usage_with_home`], for a caller that already holds
-/// the probe lock.
+/// Same read as [`read_session_quota_usage_with_home`], for a test that holds the probe lock.
+#[cfg(test)]
 pub(crate) fn read_session_quota_usage_locked(
     session_id: &str,
     home_override: Option<&Path>,
 ) -> Option<SessionQuotaUsage> {
-    quota_usage_with_reads_locked(session_id, home_override, &mut TranscriptReads::default())
+    quota_usage_with_reads_locked(
+        session_id,
+        RouteFiles::for_home(home_override),
+        &mut TranscriptReads::default(),
+    )
 }
 
 /// [`read_session_quota_usage_with_home`] that reads the transcript through `files`.
 pub(crate) fn read_session_quota_usage_with_reads(
     session_id: &str,
-    home_override: Option<&Path>,
+    routes: RouteFiles<'_>,
     files: &mut TranscriptReads,
 ) -> Option<SessionQuotaUsage> {
     crate::direct_quota::with_probe_lock(|| {
-        quota_usage_with_reads_locked(session_id, home_override, files)
+        quota_usage_with_reads_locked(session_id, routes, files)
     })
 }
 
 fn quota_usage_with_reads_locked(
     session_id: &str,
-    home_override: Option<&Path>,
+    routes: RouteFiles<'_>,
     files: &mut TranscriptReads,
 ) -> Option<SessionQuotaUsage> {
+    let home_override = routes.home_override;
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
         return None;
@@ -2464,7 +2514,7 @@ fn quota_usage_with_reads_locked(
     // address and token, so the route wins over what an earlier read stored. The model is not
     // known here, so the stored hint (or the `gemini-*` default) supplies it.
     let (address, csrf) = if adapter == "antigravity" {
-        agy_route_endpoint(home_override, trimmed)
+        agy_route_endpoint(routes, trimmed)
     } else {
         (None, None)
     };
@@ -2485,14 +2535,15 @@ fn quota_usage_with_reads_locked(
 /// The language-server address and token the saved route table names for Antigravity conversation
 /// `conversation_id`, or `(None, None)` when no route matches.
 fn agy_route_endpoint(
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
     conversation_id: &str,
 ) -> (Option<String>, Option<String>) {
     // The host's shared scan is cached; a home override has no cache, so read its saved table
     // (one file) rather than scan it again. The by-id endpoints budget one scan per request.
-    let routes = match route_table_path(home_override) {
-        Some(path) => RouteTable::load(Some(&path)),
-        None => discovered_route_table(None),
+    let routes = if route_table_path(files.home_override).is_some() {
+        files.load()
+    } else {
+        discovered_route_table(files)
     };
     routes
         .entries
@@ -2733,7 +2784,7 @@ pub fn read_session_context_usage_from_snapshot(
     if trimmed.is_empty() {
         return None;
     }
-    let sessions = discover_sessions_impl(snap, home_override, false);
+    let sessions = discover_sessions_impl(snap, RouteFiles::for_home(home_override), false);
     context_usage_from_sessions(
         trimmed,
         &sessions,
@@ -2898,16 +2949,24 @@ pub fn read_session_transcript_from_snapshot(
     snap: &DiscoveryStoreSnapshot,
     home_override: Option<&Path>,
 ) -> Vec<TranscriptTurn> {
+    read_transcript_from_route_files(session_id, snap, RouteFiles::for_home(home_override))
+}
+
+pub(crate) fn read_transcript_from_route_files(
+    session_id: &str,
+    snap: &DiscoveryStoreSnapshot,
+    files: RouteFiles<'_>,
+) -> Vec<TranscriptTurn> {
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let sessions = discover_sessions_impl(snap, home_override, false);
+    let sessions = lookup_sessions(snap, files);
     transcript_from_sessions(
         trimmed,
         &sessions,
         snap,
-        home_override,
+        files.home_override,
         &mut TranscriptReads::default(),
     )
 }
@@ -2916,9 +2975,9 @@ pub fn read_session_transcript_from_snapshot(
 /// session and reads its transcript, context window and quota from one route scan.
 pub(crate) fn lookup_sessions(
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
 ) -> Vec<DiscoveredSessionSummary> {
-    discover_sessions_impl(snap, home_override, false)
+    discover_sessions_impl(snap, files, false)
 }
 
 /// Completion evidence is scoped to the discovered native Codex thread, never its persona.
@@ -3057,14 +3116,14 @@ pub(crate) fn observe_transcript_from_sessions(
 pub(crate) fn read_session_transcript_observation_from_snapshot(
     session_id: &str,
     snap: &DiscoveryStoreSnapshot,
-    home_override: Option<&Path>,
+    files: RouteFiles<'_>,
 ) -> Option<Vec<TranscriptTurn>> {
-    let sessions = discover_sessions_impl(snap, home_override, false);
+    let sessions = discover_sessions_impl(snap, files, false);
     transcript_observation_from_sessions(
         session_id,
         &sessions,
         snap,
-        home_override,
+        files.home_override,
         &mut TranscriptReads::default(),
     )
 }
@@ -10173,7 +10232,8 @@ not json
             decommissioned_session_ids: BTreeSet::from(["snapshot-thread".into()]),
             ..DiscoveryStoreSnapshot::default()
         };
-        let (targets, costs) = cost_counters::measure(|| saved_reset_targets(&snap, Some(home)));
+        let (targets, costs) =
+            cost_counters::measure(|| saved_reset_targets(&snap, RouteFiles::for_home(Some(home))));
         assert_eq!(costs.route_scans, 0);
         assert_eq!(
             targets

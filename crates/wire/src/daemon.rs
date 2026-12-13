@@ -1495,6 +1495,7 @@ struct RecipientDispatchQueue {
     queue_guard_retry: Option<QueueGuardRetry>,
     overflowed: bool,
     waiting_for_route: bool,
+    waiting_for_route_refresh: bool,
     waiting_for_hosted_registration: bool,
     /// The exact current head observed waiting, for status only.
     hosted_wait_observation: Option<HostedRouteWait>,
@@ -1534,6 +1535,7 @@ enum DispatchOutcome {
     RecoverySubmitted,
     ComposerBusy,
     QueueGuardDeferred,
+    RouteRefreshDeferred,
     NoRoute,
     Unconfirmed,
 }
@@ -1979,6 +1981,7 @@ where
         report: &mut DispatchReport,
     ) -> Result<(DispatchOutcome, Option<RouteEntry>), FenceRecoveryOutcome> {
         let pinned_replay = recovery.is_some();
+        let mut route_refresh_failed = false;
         let (updated, attempted, route) = if let Some((entry, target, binding)) = recovery {
             let gate_read_failure = std::cell::Cell::new(None);
             let required_receipt_id = report.required_receipt_id.clone();
@@ -2064,7 +2067,14 @@ where
             let (updated, attempted) = result?;
             (updated, attempted, Some(entry.clone()))
         } else {
-            self.dispatch_and_refresh_route(msg, recipient, now.clone(), direct, report)
+            match self.dispatch_and_refresh_route(msg, recipient, now.clone(), direct, report) {
+                Ok(dispatch) => dispatch,
+                Err(error) => {
+                    warn(&format!("cannot refresh routes before dispatch: {error}"));
+                    route_refresh_failed = true;
+                    (Vec::new(), None, None)
+                }
+            }
         };
         // The pinned path selects one recipient. A declined submission observes
         // ReturnedOk for AlreadyResolved but leaves attempted false.
@@ -2166,6 +2176,7 @@ where
             {
                 DispatchOutcome::Resolved
             }
+            _ if route_refresh_failed => DispatchOutcome::RouteRefreshDeferred,
             _ if report.queue_guard_hold.is_some() => DispatchOutcome::Unconfirmed,
             _ if report.queue_guard_deferred.is_some() => DispatchOutcome::QueueGuardDeferred,
             Some(_)
@@ -2235,6 +2246,21 @@ where
             (self.hosted_codex_lookup)(self.store.as_ref(), name)
         });
         *previous_disk = latest;
+        live
+    }
+
+    fn routes_for_status(&self) -> RouteTable {
+        let (mut live, previous_disk) = {
+            let live = lock(&self.routes);
+            (live.clone(), lock(&self.routes_disk).clone())
+        };
+        // Hub can publish a rebind between dispatches. Reflect the checked file
+        // in this response without mutating routes or waking delivery workers.
+        if let Ok(latest) = RouteTable::load_for_write(self.config.routes_path.as_deref()) {
+            live.apply_persisted_delta(&previous_disk, &latest, |name| {
+                (self.hosted_codex_lookup)(self.store.as_ref(), name)
+            });
+        }
         live
     }
 
@@ -2521,8 +2547,17 @@ where
         now: At,
         direct: &DirectDispatchAttempt,
         report: &mut DispatchReport,
-    ) -> (Vec<DeliveryReceipt>, Option<bool>, Option<RouteEntry>) {
-        let base = lock(&self.routes).clone();
+    ) -> io::Result<(Vec<DeliveryReceipt>, Option<bool>, Option<RouteEntry>)> {
+        let base = if direct.guard_retry.is_some() {
+            // Deferred admission checks its pinned snapshot under the writer locks.
+            lock(&self.routes).clone()
+        } else {
+            // An Owner can publish a route outside this process. Refresh before selecting
+            // a transport, keeping the normal receipt/binding gates and replay policy.
+            let (_writer, live) =
+                self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE)?;
+            live.clone()
+        };
         let mut working = base.clone();
         #[cfg(test)]
         let dispatch = tests::dispatch_with_test_transport;
@@ -2625,7 +2660,7 @@ where
                 Ok(writer) => writer,
                 Err(error) => {
                     warn(&format!("cannot update route discovery: {error}"));
-                    return (updated, attempted, attempted_route);
+                    return Ok((updated, attempted, attempted_route));
                 }
             };
         let before = live.clone();
@@ -2654,7 +2689,7 @@ where
                 );
             }
         }
-        (updated, attempted, attempted_route)
+        Ok((updated, attempted, attempted_route))
     }
 
     fn admit_pending_receipts(&self, msg: &WireMessage, receipts: &[DeliveryReceipt]) {
@@ -2810,6 +2845,7 @@ where
         }
         queue.waiting_for_capacity = false;
         queue.waiting_for_route = false;
+        queue.waiting_for_route_refresh = false;
         queue.waiting_for_hosted_registration = false;
         queue.hosted_wait_observation = None;
         queue.composer_retry_at = None;
@@ -2878,10 +2914,11 @@ where
             !queue.pending.is_empty()
                 && (queue.waiting_for_capacity
                     || now.is_some_and(|now| {
-                        queue
-                            .composer_retry_at
-                            .as_ref()
-                            .is_some_and(|retry_at| now.unix_millis() >= retry_at.unix_millis())
+                        queue.waiting_for_route_refresh
+                            || queue
+                                .composer_retry_at
+                                .as_ref()
+                                .is_some_and(|retry_at| now.unix_millis() >= retry_at.unix_millis())
                     }))
         };
         let candidates: Vec<_> = lock(&self.dispatch_queues)
@@ -3404,7 +3441,7 @@ where
                 }
             }
             let mut evicted_no_route = false;
-            let mut parked_no_route = false;
+            let mut parked_dispatch = false;
             let mut parked_composer = false;
             let mut unresolved = false;
             let mut replay_stop = recovery.as_ref().and_then(|_| replay_stop_outcome(&report));
@@ -3422,7 +3459,11 @@ where
             if let Some(queue) = queues.get_mut(&recipient) {
                 queue.in_flight = None;
                 in_flight_ack = queue.in_flight_ack.take();
-                if recovery.is_none() && released_route.is_some() && queue.overflowed {
+                if recovery.is_none()
+                    && released_route.is_some()
+                    && queue.overflowed
+                    && !matches!(outcome, DispatchOutcome::RouteRefreshDeferred)
+                {
                     replay_stop = replay_stop_outcome(&report);
                     // An ACK can resolve the receipt while the push's receipt
                     // write is failing. The overflow fence still needs that fault.
@@ -3496,6 +3537,14 @@ where
                         queue.worker_active = false;
                         parked_composer = true;
                     }
+                    DispatchOutcome::RouteRefreshDeferred => {
+                        // The route snapshot failed before admission or transport. Keep
+                        // the exact head and let the next scheduler poll retry it.
+                        queue.pending.push_front(delivery.clone());
+                        queue.waiting_for_route_refresh = true;
+                        queue.worker_active = false;
+                        parked_dispatch = true;
+                    }
                     DispatchOutcome::QueueGuardDeferred => {
                         let deferred = deferred_guard.expect("deferred receipt");
                         if !in_flight_ack
@@ -3505,7 +3554,7 @@ where
                             queue.pending.push_front(delivery.clone());
                             queue.queue_guard_deferred = Some(deferred);
                             queue.worker_active = false;
-                            parked_no_route = true;
+                            parked_dispatch = true;
                         }
                     }
                     DispatchOutcome::NoRoute => {
@@ -3539,7 +3588,7 @@ where
                                         denial: Arc::new(denial),
                                     });
                                 queue.worker_active = false;
-                                parked_no_route = true;
+                                parked_dispatch = true;
                             } else {
                                 // No route and no concurrent wake: leave messages in the inbox.
                                 evicted_no_route = true;
@@ -3717,7 +3766,7 @@ where
                 lock(&self.composer_occupied_reprobes).remove(&recipient);
             }
             log_first_holds(first_hold.into_iter().collect());
-            if evicted_no_route || parked_no_route || parked_composer {
+            if evicted_no_route || parked_dispatch || parked_composer {
                 self.wake_capacity_waiters();
                 return;
             }
@@ -6172,7 +6221,7 @@ where
                     .values()
                     .map(|peer| peer.label.clone())
                     .collect();
-                let routes_table = lock(&self.routes).clone();
+                let routes_table = self.routes_for_status();
                 let routes: Vec<RouteEntry> = routes_table.entries.values().cloned().collect();
                 let registration_diagnostics = routes_table.registration_diagnostics.clone();
                 let mut pending_recipients = self.pending_recipients_snapshot(&now);
@@ -11101,6 +11150,7 @@ mod tests {
             hosted_id: Some("codex:held".into()),
             hydration_generation: Some("gen-2".into()),
             registered_hosted_native_id: None,
+            external_rebind_from: None,
             pid_start_time: None,
         };
         let write_record = |at, generation, hydration| {
@@ -11760,6 +11810,89 @@ mod tests {
             serde_json::from_value::<OldStatus>(old_json).unwrap(),
             old_client
         );
+    }
+
+    #[test]
+    fn status_reads_committed_external_codex_rebind_without_waking_parked_delivery() {
+        let (_tmp, inner) = fault_rig();
+        let path = inner.config.routes_path.as_deref().unwrap();
+        let old = uuid::Uuid::from_u128(1);
+        let new = uuid::Uuid::from_u128(2);
+        let mut disk = RouteTable::default();
+        disk.upsert_explicit(
+            "ada",
+            VendorRoute::codex(old.to_string(), None),
+            At::from_unix_millis(1),
+        );
+        disk.save(Some(path)).unwrap();
+        let read_status = || {
+            let (LocalResponse::Status(status), _) =
+                inner.handle_local_request(LocalRequest::Status {
+                    include_codex_queues: false,
+                })
+            else {
+                panic!("expected Status");
+            };
+            status
+        };
+        drop(inner.apply_route_snapshot(disk.clone()));
+        let ada = |status: DaemonStatus| {
+            status
+                .routes
+                .into_iter()
+                .find(|row| row.persona == "ada")
+                .unwrap()
+        };
+        assert_eq!(
+            ada(read_status()).external_codex_thread_id(),
+            Some(old.to_string().as_str())
+        );
+
+        lock(&inner.dispatch_queues).insert(
+            "parked".into(),
+            RecipientDispatchQueue {
+                pending: VecDeque::from([QueuedDelivery::new(
+                    MessageId(fl_core::ids::seq_iri(999)),
+                    At::from_unix_millis(1),
+                )]),
+                waiting_for_hosted_registration: true,
+                ..Default::default()
+            },
+        );
+        disk.upsert(
+            "parked",
+            VendorRoute::codex("parked-thread".into(), None),
+            At::from_unix_millis(2),
+        );
+        disk.upsert_external_rebind(
+            "ada",
+            old,
+            new,
+            _tmp.path().to_path_buf(),
+            At::from_unix_millis(2),
+        );
+        disk.prepare_external_rebind(path, None)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let bytes = fs::read(path).unwrap();
+
+        let current = ada(read_status());
+        assert_eq!(
+            current.external_codex_thread_id(),
+            Some(new.to_string().as_str())
+        );
+        assert_eq!(current.external_rebind_from, Some(old));
+        assert_eq!(
+            lock(&inner.routes).get("ada").unwrap().route,
+            VendorRoute::codex(old.to_string(), None)
+        );
+        let queues = lock(&inner.dispatch_queues);
+        let parked = queues.get("parked").unwrap();
+        assert!(parked.waiting_for_hosted_registration);
+        assert!(!parked.worker_active);
+        assert_eq!(parked.pending.len(), 1);
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]
@@ -15651,7 +15784,9 @@ mod tests {
 
         let mut report = DispatchReport::default();
         with_transport(Ok(()), || {
-            inner.dispatch_and_refresh_route(&message, "held", now_at(), &direct, &mut report);
+            inner
+                .dispatch_and_refresh_route(&message, "held", now_at(), &direct, &mut report)
+                .unwrap();
         });
         if unregister_before_admission {
             assert_eq!(report.route_dispatch_calls, 0);
@@ -15676,6 +15811,91 @@ mod tests {
                 !unregister_before_admission
             );
         }
+    }
+
+    #[test]
+    fn ordinary_dispatch_retries_failed_route_refresh_in_fifo_order() {
+        for lock_timeout in [false, true] {
+            let (tmp, inner) = fault_rig();
+            let listener = register_queue_guard_test_route(&tmp, &inner);
+            let path = inner.config.routes_path.as_deref().unwrap();
+            let original = fs::read(path).unwrap();
+            let writer = if lock_timeout {
+                Some(RouteTable::lock_registration_file(path).unwrap())
+            } else {
+                fs::write(path, b"invalid route snapshot").unwrap();
+                None
+            };
+
+            let head = send_queue_guard_test_mail(&inner, "route refresh head");
+            wait_on_recovery(|| {
+                lock(&inner.dispatch_queues)
+                    .get("held")
+                    .is_some_and(|queue| queue.waiting_for_route_refresh && !queue.worker_active)
+            });
+            let tail = send_queue_guard_test_mail(&inner, "route refresh tail");
+            assert_queue_guard_test_pending(&inner, &listener, &[&head, &tail]);
+            assert!(!lock(&inner.overflow_recipients).contains("held"));
+
+            if lock_timeout {
+                drop(writer);
+            } else {
+                fs::write(path, original).unwrap();
+            }
+            // The ordinary poll restarts the head even with no route registration.
+            inner.poll_retained_fences(now_at());
+            assert_queue_guard_test_fifo(&inner, &listener, &[&head, &tail]);
+        }
+    }
+
+    #[test]
+    fn ordinary_dispatch_observes_external_rebind_before_first_transport() {
+        let (tmp, inner) = fault_rig();
+        let path = inner.config.routes_path.as_deref().unwrap();
+        let old = uuid::Uuid::from_u128(1);
+        let new = uuid::Uuid::from_u128(2);
+        let mut table = RouteTable::default();
+        table.upsert_explicit("held", VendorRoute::codex(old.to_string(), None), now_at());
+        table.save(Some(path)).unwrap();
+        drop(inner.apply_route_snapshot(table.clone()));
+        {
+            let _writer = RouteTable::lock_registration_file(path).unwrap();
+            table.upsert_external_rebind("held", old, new, tmp.path().into(), now_at());
+            table.save(Some(path)).unwrap();
+        }
+        assert_eq!(
+            lock(&inner.routes)
+                .get("held")
+                .unwrap()
+                .external_codex_thread_id(),
+            Some(old.to_string().as_str())
+        );
+        let (message, _) = inner
+            .store
+            .send_wire(mail("held", "ordinary after rebind"))
+            .unwrap();
+        let mut report = DispatchReport::default();
+        let direct = DirectDispatchAttempt::new(DirectDispatch::Existing);
+        with_transport(Ok(()), || {
+            let (receipts, attempted, route) = inner
+                .dispatch_and_refresh_route(&message, "held", now_at(), &direct, &mut report)
+                .unwrap();
+            assert_eq!(attempted, Some(true));
+            assert_eq!(receipts[0].status, DeliveryStatus::Acked);
+            assert_eq!(route.as_ref(), table.get("held"));
+            assert_eq!(TRANSPORT_CALLS.with(std::cell::Cell::get), 1);
+        });
+        assert_no_ordinary_transport(|| {
+            inner
+                .dispatch_and_refresh_route(
+                    &message,
+                    "held",
+                    now_at(),
+                    &direct,
+                    &mut DispatchReport::default(),
+                )
+                .unwrap();
+        });
     }
 
     #[test]
