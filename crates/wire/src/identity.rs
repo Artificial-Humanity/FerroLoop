@@ -1043,63 +1043,113 @@ fn decommissioned_sidecar_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn create_decommissioned_sidecar_dir(dir: &Path) -> io::Result<()> {
-    match fs::metadata(dir) {
-        Ok(metadata) if metadata.is_dir() => return Ok(()),
-        Ok(_) => return Err(io::Error::from(io::ErrorKind::NotADirectory)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
+#[cfg(unix)]
+type SidecarLockId = (u64, u64);
+#[cfg(windows)]
+type SidecarLockId = (u64, [u8; 16]);
+#[cfg(not(any(unix, windows)))]
+type SidecarLockId = PathBuf;
+
+#[cfg(windows)]
+fn windows_sidecar_lock_id(lock: &fs::File) -> io::Result<SidecarLockId> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
     }
-    let parent = decommissioned_sidecar_dir(dir);
-    create_decommissioned_sidecar_dir(parent)?;
-    // Open before mkdir so an unreadable parent fails before we create its child.
-    let parent = fs::File::open(parent)?;
-    match fs::create_dir(dir) {
-        Ok(()) => (),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => (),
-        Err(error) => return Err(error),
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            class: i32,
+            info: *mut FileIdInfo,
+            size: u32,
+        ) -> i32;
     }
-    parent.sync_all()
+
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    let mut info = FileIdInfo {
+        volume: 0,
+        id: [0; 16],
+    };
+    // The handle is live and the writable buffer has the layout and size of FILE_ID_INFO.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            lock.as_raw_handle(),
+            FILE_ID_INFO_CLASS,
+            &mut info,
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.volume, info.id))
 }
 
-fn lock_decommissioned_sidecars(
-    primary: &Path,
-    fallback: Option<&Path>,
-) -> io::Result<Vec<fs::File>> {
-    let mut locks = Vec::new();
-    for path in std::iter::once(primary).chain(fallback) {
-        let dir = decommissioned_sidecar_dir(path);
-        create_decommissioned_sidecar_dir(dir)?;
-        // Resolve directory aliases so both copies use one lock if they share a location.
-        let mut lock_path = dir.canonicalize()?.join(path.file_name().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "missing decommission sidecar filename",
-            )
-        })?);
-        lock_path.add_extension("lock");
-        locks.push(lock_path);
+fn open_decommissioned_sidecar_lock(path: &Path) -> io::Result<(SidecarLockId, fs::File)> {
+    if path.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing decommission sidecar filename",
+        ));
     }
-    locks.sort_unstable();
-    locks.dedup();
-    locks
-        .iter()
-        .map(|path| {
-            let lock = fl_store::private::open_private_lock(path)?;
-            lock.lock()?;
-            Ok(lock)
-        })
-        .collect()
+    fs::create_dir_all(decommissioned_sidecar_dir(path))?;
+    let lock_path = path.with_added_extension("lock");
+    let lock = fl_store::private::open_private_lock(&lock_path)?;
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = lock.metadata()?;
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(windows)]
+    let id = windows_sidecar_lock_id(&lock)?;
+    #[cfg(not(any(unix, windows)))]
+    let id = lock_path.canonicalize()?;
+    Ok((id, lock))
+}
+
+fn lock_decommissioned_sidecars<'a>(
+    primary: &Path,
+    fallback: Option<&'a Path>,
+    strict: bool,
+) -> io::Result<(Vec<fs::File>, Option<&'a Path>)> {
+    let (primary_id, primary_lock) = open_decommissioned_sidecar_lock(primary)?;
+    // Order by the open file's identity so callers with different path aliases agree.
+    let mut plan = BTreeMap::new();
+    let mut locked_fallback = None;
+    if let Some(path) = fallback {
+        match open_decommissioned_sidecar_lock(path) {
+            // Bind mount aliases can name the same lock inode at distinct canonical paths.
+            Ok((id, _)) if id == primary_id => locked_fallback = Some(path),
+            Ok((id, lock)) => {
+                plan.insert(id, (lock, Some(path)));
+            }
+            Err(error) if strict => return Err(error),
+            Err(_) => {}
+        }
+    }
+    plan.insert(primary_id, (primary_lock, None));
+    let mut locks = Vec::with_capacity(plan.len());
+    for (_, (lock, fallback_path)) in plan {
+        match lock.lock() {
+            Ok(()) => {
+                locks.push(lock);
+                locked_fallback = locked_fallback.or(fallback_path);
+            }
+            Err(error) if strict || fallback_path.is_none() => return Err(error),
+            Err(_) => {}
+        }
+    }
+    Ok((locks, locked_fallback))
 }
 
 fn write_decommissioned_session_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    PreparedRouteSave::new(path, bytes)?.publish()
 }
 
 /// Add a native session tombstone and make it durable in every effective sidecar.
@@ -1126,7 +1176,7 @@ fn ensure_decommissioned_session_id_at(
             "empty session id",
         ));
     }
-    let _locks = lock_decommissioned_sidecars(primary, persistent)?;
+    let (_locks, persistent) = lock_decommissioned_sidecars(primary, persistent, true)?;
     let primary_payload = read_decommissioned_tombstones_strict(primary)?;
     let persistent_payload = persistent
         .map(read_decommissioned_tombstones_strict)
@@ -1210,10 +1260,37 @@ fn publish_decommissioned_session_id(
         ids.push(Value::String(session_id.to_owned()));
     }
     let bytes = serde_json::to_vec_pretty(&payload).map_err(io::Error::other)?;
-    let directory = fs::File::open(decommissioned_sidecar_dir(path))?;
-    let prepared = PreparedRouteSave::new(path, &bytes)?;
-    prepared.publish()?;
-    directory.sync_all()
+    let dir = decommissioned_sidecar_dir(path);
+    let directory = fs::File::open(dir)?;
+    write_decommissioned_session_bytes(path, &bytes)?;
+    directory.sync_all()?;
+    sync_decommissioned_sidecar_ancestors(dir, &directory)
+}
+
+#[cfg(target_os = "linux")]
+fn sync_decommissioned_sidecar_ancestors(_dir: &Path, directory: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // An existing directory can still have an unsynced link from a raced mkdir or
+    // a failed publication. Flush the sidecar filesystem on every strict write.
+    // The open leaf covers those links within the mounted filesystem without
+    // needing to open any of its search-only ancestors.
+    // SAFETY: directory keeps this descriptor open for the duration of the call.
+    if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_decommissioned_sidecar_ancestors(dir: &Path, _directory: &fs::File) -> io::Result<()> {
+    // Without syncfs, explicitly flush each directory that names an ancestor.
+    // A directory we cannot open or sync prevents a strict durability claim.
+    let dir = dir.canonicalize()?;
+    for parent in dir.ancestors().skip(1) {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn read_decommissioned_sessions_value_from(
@@ -1288,12 +1365,13 @@ pub fn save_decommissioned_session_ids(
     ids: &BTreeSet<String>,
 ) -> io::Result<()> {
     let (primary, fallback) = decommissioned_sessions_paths(home_override);
-    let _locks = lock_decommissioned_sidecars(&primary, fallback.as_deref())?;
+    let (_locks, locked_fallback) =
+        lock_decommissioned_sidecars(&primary, fallback.as_deref(), false)?;
     let retired = retired_personas_from(read_decommissioned_sessions_value_from(
         &primary,
         fallback.as_deref(),
     ));
-    write_decommissioned_tombstones(&primary, fallback.as_deref(), ids, &retired)
+    write_decommissioned_tombstones(&primary, locked_fallback, ids, &retired)
 }
 
 /// Replace the decommission sidecar with `ids` and `retired_personas`.
@@ -1303,8 +1381,9 @@ pub fn save_decommissioned_tombstones(
     retired_personas: &BTreeSet<String>,
 ) -> io::Result<()> {
     let (primary, fallback) = decommissioned_sessions_paths(home_override);
-    let _locks = lock_decommissioned_sidecars(&primary, fallback.as_deref())?;
-    write_decommissioned_tombstones(&primary, fallback.as_deref(), ids, retired_personas)
+    let (_locks, locked_fallback) =
+        lock_decommissioned_sidecars(&primary, fallback.as_deref(), false)?;
+    write_decommissioned_tombstones(&primary, locked_fallback, ids, retired_personas)
 }
 
 fn write_decommissioned_tombstones(
@@ -1350,13 +1429,21 @@ pub fn update_decommissioned_session_ids(
     update: impl FnOnce(&mut BTreeSet<String>),
 ) -> io::Result<()> {
     let (primary, fallback) = decommissioned_sessions_paths(home_override);
-    let _locks = lock_decommissioned_sidecars(&primary, fallback.as_deref())?;
-    let mut ids = decommissioned_session_ids_from(read_decommissioned_sessions_value_from(
-        &primary,
-        fallback.as_deref(),
-    ));
+    update_decommissioned_session_ids_at(&primary, fallback.as_deref(), retired_personas, update)
+}
+
+fn update_decommissioned_session_ids_at(
+    primary: &Path,
+    fallback: Option<&Path>,
+    retired_personas: &BTreeSet<String>,
+    update: impl FnOnce(&mut BTreeSet<String>),
+) -> io::Result<()> {
+    let (_locks, locked_fallback) = lock_decommissioned_sidecars(primary, fallback, false)?;
+    // A fallback that cannot be locked can still seed a missing primary.
+    let mut ids =
+        decommissioned_session_ids_from(read_decommissioned_sessions_value_from(primary, fallback));
     update(&mut ids);
-    write_decommissioned_tombstones(&primary, fallback.as_deref(), &ids, retired_personas)
+    write_decommissioned_tombstones(primary, locked_fallback, &ids, retired_personas)
 }
 
 /// Vendors whose `vendor:persona` slug is a hosted session name, not a native id.
@@ -14015,7 +14102,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ordinary_tombstone_update_writes_primary_when_fallback_lock_cannot_open() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("primary.json");
+        let fallback = tmp.path().join("fallback.json");
+        let previous_fallback = r#"{"session_ids":["older"]}"#;
+        fs::write(&fallback, previous_fallback).unwrap();
+        fs::create_dir(fallback.with_added_extension("lock")).unwrap();
+
+        update_decommissioned_session_ids_at(
+            &primary,
+            Some(&fallback),
+            &BTreeSet::from(["ada".into()]),
+            |ids| {
+                ids.insert("new".into());
+            },
+        )
+        .unwrap();
+        let previous_primary = fs::read(&primary).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&previous_primary).unwrap(),
+            serde_json::json!({"session_ids": ["new", "older"], "retired_personas": ["ada"]})
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&primary).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        assert!(
+            ensure_decommissioned_session_id_at(&primary, Some(&fallback), "archived").is_err()
+        );
+        assert_eq!(fs::read(&primary).unwrap(), previous_primary);
+        assert_eq!(fs::read_to_string(&fallback).unwrap(), previous_fallback);
+    }
+
     #[cfg(unix)]
+    #[test]
+    fn decommission_sidecar_lock_aliases_share_one_acquired_inode() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("real");
+        let alias = tmp.path().join("alias");
+        fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let primary = dir.join(DECOMMISSIONED_SESSIONS_FILE);
+        let fallback = alias.join(DECOMMISSIONED_SESSIONS_FILE);
+        let (id, _) = open_decommissioned_sidecar_lock(&primary).unwrap();
+        let (alias_id, alias_lock) = open_decommissioned_sidecar_lock(&fallback).unwrap();
+        assert_eq!(id, alias_id);
+
+        let (locks, locked_fallback) =
+            lock_decommissioned_sidecars(&primary, Some(&fallback), true).unwrap();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locked_fallback, Some(fallback.as_path()));
+        assert!(matches!(
+            alias_lock.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn durable_decommission_tombstone_below_search_only_ancestor() {
         use std::os::unix::fs::PermissionsExt;
@@ -14025,11 +14175,16 @@ mod tests {
         let home = ancestor.join("home");
         fs::create_dir_all(&home).unwrap();
         fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o100)).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o300)).unwrap();
 
-        // Both .cache and agent-bus must be created below the existing home.
-        let result = ensure_decommissioned_session_id(Some(&home), "archived");
+        // First create both directories below the unreadable home, then retry with
+        // all directory entries already present and still no read permission.
+        let first = ensure_decommissioned_session_id(Some(&home), "archived");
+        let retry = ensure_decommissioned_session_id(Some(&home), "archived");
         fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
-        result.unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        first.unwrap();
+        retry.unwrap();
         assert_eq!(
             load_decommissioned_session_ids(Some(&home)),
             BTreeSet::from(["archived".into()])
