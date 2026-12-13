@@ -195,7 +195,8 @@ fn rebind_with_runtime(
         let outcome = {
             // Topology writers take this fence before opening the store. Hold it through
             // the final root and claim checks and publication. Ordinary rebind has
-            // already finished native I/O. Handback repeats proof before release.
+            // already finished native I/O. Handback repeats proof before release
+            // and again after cleanup, before either sidecar publishes a successor.
             let _topology = crate::project_config_lock::acquire_topology(&state.config.store_path)
                 .map_err(|error| match error {
                     crate::project_init::InitError::Conflict(message) => {
@@ -287,8 +288,8 @@ fn rebind_with_runtime(
                     },
                 )?;
                 if live_primary.is_none() && live_fallback.is_none() {
-                    // Only an exact released, tombstoned journal with these locked
-                    // paths can validate a missing sole route table above.
+                    // Release has now fenced the exact predecessor and cleared
+                    // the allocation. Recreate its missing sole route table.
                     live_primary = Some(RouteTable::default());
                 }
                 for table in live_primary.iter_mut().chain(live_fallback.iter_mut()) {
@@ -308,7 +309,7 @@ fn rebind_with_runtime(
                     live_primary,
                     live_fallback,
                     &recheck_roots,
-                    true,
+                    Some(&verify_bindings),
                 )?;
                 if matches!(outcome, ExternalRebindOutcome::Published) {
                     handback.complete(&store)?;
@@ -328,7 +329,7 @@ fn rebind_with_runtime(
                     live_primary,
                     live_fallback,
                     &recheck_roots,
-                    false,
+                    None,
                 )?
             }
         };
@@ -379,28 +380,34 @@ fn publish(
     live_primary: Option<RouteTable>,
     live_fallback: Option<RouteTable>,
     recheck_roots: &impl Fn() -> std::io::Result<()>,
-    handback: bool,
+    verify_handback: Option<&dyn Fn() -> Result<(), LifecycleError>>,
 ) -> Result<ExternalRebindOutcome, LifecycleError> {
+    let check_before_publish = || {
+        if let Some(verify) = verify_handback {
+            verify()?;
+        }
+        recheck_roots().map_err(route_io)
+    };
     if let Some(table) = live_primary {
         let fallback = legacy.zip(live_fallback.as_ref());
-        if handback && fallback.is_none() {
+        if verify_handback.is_some() && fallback.is_none() {
             // Handback keeps a durable intent until the sole route image is synced.
             let prepared = table
                 .prepare_external_rebind_fallback(primary)
                 .map_err(route_io)?;
-            recheck_roots().map_err(route_io)?;
+            check_before_publish()?;
             return prepared.publish().map_err(route_io);
         }
         let prepared = table
             .prepare_external_rebind(primary, fallback)
             .map_err(route_io)?;
         if fallback.is_some() {
-            recheck_roots().map_err(route_io)?;
+            check_before_publish()?;
         }
         prepared
             .publish_with_check(recheck_roots)
             .map_err(route_io)?;
-        if handback
+        if verify_handback.is_some()
             && let Err(error) =
                 std::fs::File::open(primary.parent().unwrap_or_else(|| Path::new(".")))
                     .and_then(|directory| directory.sync_all())
@@ -415,7 +422,7 @@ fn publish(
         let prepared = table
             .prepare_external_rebind_fallback(path)
             .map_err(route_io)?;
-        recheck_roots().map_err(route_io)?;
+        check_before_publish()?;
         prepared.publish().map_err(route_io)
     }
 }
@@ -739,6 +746,8 @@ mod tests {
     use crate::tests::{serve_mock_codex_control, test_hub_state_at};
     use hosted_handback::{HandbackFailure, TEST_HANDBACK_FAILURE};
     use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
     use tempfile::TempDir;
 
@@ -979,6 +988,7 @@ mod tests {
         exact_stop_calls: std::cell::Cell<usize>,
         fail_stop_stage_write: std::cell::Cell<bool>,
         sibling_alive: std::cell::Cell<bool>,
+        vacancy_checked: Arc<AtomicBool>,
     }
 
     impl SessionRuntime for HandbackRuntime {
@@ -1065,6 +1075,8 @@ mod tests {
                 return Err(LifecycleError::Conflict(
                     "fixture native slot is occupied".into(),
                 ));
+            } else {
+                self.vacancy_checked.store(true, Ordering::SeqCst);
             }
             Ok(())
         }
@@ -1215,6 +1227,7 @@ mod tests {
                 exact_stop_calls: std::cell::Cell::new(0),
                 fail_stop_stage_write: std::cell::Cell::new(false),
                 sibling_alive: std::cell::Cell::new(false),
+                vacancy_checked: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -1240,7 +1253,7 @@ mod tests {
 
         fn prove_handback(&self, archive: bool) -> JoinHandle<Vec<String>> {
             let proofs = if archive {
-                vec![(true, "active"); 2]
+                vec![(true, "active"); 3]
             } else {
                 vec![(false, "active")]
             };
@@ -1253,6 +1266,16 @@ mod tests {
             new: &'static str,
             proofs: Vec<(bool, &'static str)>,
         ) -> JoinHandle<Vec<String>> {
+            self.serve_handback_proofs(old, new, proofs.len(), move |proof| proofs[proof])
+        }
+
+        fn serve_handback_proofs(
+            &self,
+            old: &'static str,
+            new: &'static str,
+            count: usize,
+            evidence: impl Fn(usize) -> (bool, &'static str) + Send + 'static,
+        ) -> JoinHandle<Vec<String>> {
             let _ = fs::remove_file(
                 self.home
                     .join(".codex/app-server-control/app-server-control.sock"),
@@ -1260,8 +1283,7 @@ mod tests {
             let old_cwd = self.project.clone();
             let new_cwd = self.workspace.clone();
             let route_file = self.routes.clone();
-            self.serve_proofs(proofs.len(), move |proof, request| {
-                let (archive, status) = proofs[proof];
+            self.serve_proofs(count, move |proof, request| {
                 let params = &request["params"];
                 Some(match request["method"].as_str().unwrap() {
                     "initialize" => {
@@ -1276,12 +1298,16 @@ mod tests {
                     "thread/read" if params["threadId"] == old => {
                         json!({"thread":{"id":old, "cwd":old_cwd, "status":{"type":"notLoaded"}}})
                     }
-                    "thread/list" => json!({
-                        "data":if archive { json!([{"id":old, "cwd":old_cwd}]) } else { json!([]) },
-                        "nextCursor":null,
-                    }),
+                    "thread/list" => {
+                        let (archive, _) = evidence(proof);
+                        json!({
+                            "data":if archive { json!([{"id":old, "cwd":old_cwd}]) } else { json!([]) },
+                            "nextCursor":null,
+                        })
+                    }
                     "thread/read" => {
                         assert_eq!(params["threadId"], new);
+                        let (_, status) = evidence(proof);
                         json!({"thread":{"id":new, "cwd":new_cwd, "status":{"type":status}}})
                     }
                     other => panic!("unexpected native method {other}"),
@@ -1341,7 +1367,7 @@ mod tests {
             fixture
                 .handback(&runtime, fixture.handback_request(), None)
                 .unwrap();
-            assert_eq!(server.join().unwrap().len(), 10);
+            assert_eq!(server.join().unwrap().len(), 15);
         }
         assert_eq!(runtime.stops.get(), 1);
         assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
@@ -1470,7 +1496,7 @@ mod tests {
         let runtime = fixture.seed_handback();
         let fallback = fixture._temp.path().join("durable/routes.json");
         TEST_HANDBACK_FAILURE.with(|fail| fail.set(Some(HandbackFailure::ClearTransfer)));
-        let server = fixture.prove_handback(true);
+        let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active"); 2]);
         let interrupted = fixture.handback(&runtime, fixture.handback_request(), Some(&fallback));
         server.join().unwrap();
         assert!(
@@ -1648,11 +1674,64 @@ mod tests {
     }
 
     #[test]
-    fn hosted_handback_persists_exact_stop_before_saving_released_record() {
+    fn hosted_handback_rechecks_successor_after_host_cleanup_before_publishing() {
         let fixture = Fixture::new();
-        let mut runtime = fixture.seed_handback();
-        TEST_HANDBACK_FAILURE.with(|fail| fail.set(Some(HandbackFailure::SaveReleasedRecord)));
+        let runtime = fixture.seed_handback();
+        let fallback = fixture._temp.path().join("durable-routes.json");
+        let original = fs::read(&fixture.routes).unwrap();
+        fs::write(&fallback, &original).unwrap();
+        let vacancy_checked = Arc::clone(&runtime.vacancy_checked);
+        let server = fixture.serve_handback_proofs(OLD, NEW, 3, move |proof| {
+            let released = vacancy_checked.load(Ordering::SeqCst);
+            assert_eq!(released, proof == 2);
+            (true, if released { "notLoaded" } else { "active" })
+        });
+        assert!(matches!(
+            fixture.handback(&runtime, fixture.handback_request(), Some(&fallback)),
+            Err(LifecycleError::Conflict(message)) if message.contains("successor is not loaded")
+        ));
+        assert_eq!(server.join().unwrap().len(), 15);
+        for path in [&fixture.routes, &fallback] {
+            assert_eq!(fs::read(path).unwrap(), original);
+        }
+
+        let store = fixture.hub.open_store().unwrap();
+        let id = hosted_fixture_id();
+        let record = get_hosted_session_by_id(&*store, &id).unwrap().unwrap();
+        assert!(is_decommissioned(&record));
+        assert!(load_decommissioned_session_ids(Some(&fixture.home)).contains(OLD));
+        let recovery = load_hosted_respawn_state(&*store, &id).unwrap();
+        assert!(recovery.transfer.is_none());
+        let receipt = serde_json::to_value(recovery.handback.unwrap()).unwrap();
+        assert_eq!(receipt["runtime_released"], true);
+        assert_eq!(receipt["published"], false);
+        drop(store);
+
         let server = fixture.prove_handback(true);
+        fixture
+            .handback(&runtime, fixture.handback_request(), Some(&fallback))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(runtime.exact_stop_calls.get(), 1);
+        for path in [&fixture.routes, &fallback] {
+            let table = RouteTable::read_writer_file(path).unwrap().unwrap();
+            assert_eq!(
+                table.get(PERSONA).unwrap().external_codex_thread_id(),
+                Some(NEW)
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_handback_recovers_missing_sole_table_after_released_record_write_fails() {
+        let mut fixture = Fixture::new();
+        let mut runtime = fixture.seed_handback();
+        let custom = fixture._temp.path().join("custom-routes.json");
+        fs::rename(&fixture.routes, &custom).unwrap();
+        fixture.routes = custom;
+        fixture.hub.wire_routes_path = Some(fixture.routes.clone());
+        TEST_HANDBACK_FAILURE.with(|fail| fail.set(Some(HandbackFailure::SaveReleasedRecord)));
+        let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active"); 2]);
         assert!(matches!(
             fixture.handback(&runtime, fixture.handback_request(), None),
             Err(LifecycleError::Store(message)) if message.contains("injected handback write failure")
@@ -1662,14 +1741,95 @@ mod tests {
         let id = hosted_fixture_id();
         let record = get_hosted_session_by_id(&*store, &id).unwrap().unwrap();
         assert_eq!(record.status, STATUS_RUNNING);
-        let receipt = handback_for_persona(&*store, PERSONA).unwrap().unwrap();
-        assert_eq!(
-            serde_json::to_value(receipt).unwrap()["runtime_released"],
-            true
-        );
+        let recovery = load_hosted_respawn_state(&*store, &id).unwrap();
+        assert!(recovery.transfer.is_some());
+        let receipt = serde_json::to_value(recovery.handback.unwrap()).unwrap();
+        assert_eq!(receipt["runtime_released"], true);
+        assert_eq!(receipt["published"], false);
+        assert!(!load_decommissioned_session_ids(Some(&fixture.home)).contains(OLD));
         drop(store);
 
+        fs::remove_file(&fixture.routes).unwrap();
+        let mut wrong = fixture.handback_request();
+        wrong.successor_thread_id = STALE.parse().unwrap();
+        assert!(matches!(
+            fixture.handback(&runtime, wrong, None),
+            Err(LifecycleError::Conflict(message)) if message.contains("recorded hosted handback")
+        ));
+
         runtime.current_host = fl_host_proto::HostInstance::new([9; 16]);
+        runtime.running.set(true);
+        let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active"); 2]);
+        assert!(matches!(
+            fixture.handback(&runtime, fixture.handback_request(), None),
+            Err(LifecycleError::Conflict(message)) if message.contains("slot is occupied")
+        ));
+        server.join().unwrap();
+        assert!(!fixture.routes.exists());
+        runtime.running.set(false);
+
+        TEST_HANDBACK_FAILURE.with(|fail| fail.set(Some(HandbackFailure::ClearTransfer)));
+        let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active"); 2]);
+        assert!(matches!(
+            fixture.handback(&runtime, fixture.handback_request(), None),
+            Err(LifecycleError::Store(message)) if message.contains("injected handback write failure")
+        ));
+        server.join().unwrap();
+        assert!(!fixture.routes.exists());
+        assert!(load_decommissioned_session_ids(Some(&fixture.home)).contains(OLD));
+
+        let server = fixture.prove_handback(true);
+        fixture
+            .handback(&runtime, fixture.handback_request(), None)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(runtime.exact_stop_calls.get(), 1);
+        assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
+        let store = fixture.hub.open_store().unwrap();
+        let record = get_hosted_session_by_id(&*store, &id).unwrap().unwrap();
+        assert!(is_decommissioned(&record));
+        let recovery = load_hosted_respawn_state(&*store, &id).unwrap();
+        assert!(recovery.transfer.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hosted_handback_checks_stopped_sibling_pid_identity_and_host_slot() {
+        let fixture = Fixture::new();
+        let runtime = fixture.seed_handback();
+        let id = format!(
+            "{}:{PERSONA}",
+            fl_core::permissions::Vendor::Claude.as_str()
+        );
+        let store = fixture.hub.open_store().unwrap();
+        let mut sibling = get_hosted_session_by_id(&*store, &id).unwrap().unwrap();
+        drop(store);
+        let pid = std::process::id();
+        let start = fl_wire::identity::proc_start_time_ticks(pid).unwrap();
+
+        for (saved_pid, saved_start, occupied) in [
+            (pid, start, false),
+            (u32::MAX - 1, start, false),
+            (pid, start.wrapping_add(1), true),
+        ] {
+            sibling.pid = Some(saved_pid);
+            sibling.pid_start_time = Some(saved_start);
+            sibling.runtime_leader_pid = Some(pid);
+            let store = fixture.hub.open_store().unwrap();
+            persist_hosted_session(&*store, &sibling, "fixture").unwrap();
+            drop(store);
+            runtime.sibling_alive.set(occupied);
+            let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active")]);
+            assert!(matches!(
+                fixture.handback(&runtime, fixture.handback_request(), None),
+                Err(LifecycleError::Conflict(message)) if message.contains("sibling")
+            ));
+            server.join().unwrap();
+            assert_eq!(runtime.exact_stop_calls.get(), 0);
+            assert!(fixture.route(PERSONA).external_codex_thread_id().is_none());
+        }
+
+        runtime.sibling_alive.set(false);
         let server = fixture.prove_handback(true);
         fixture
             .handback(&runtime, fixture.handback_request(), None)
@@ -1685,7 +1845,7 @@ mod tests {
         let fixture = Fixture::new();
         let mut runtime = fixture.seed_handback();
         runtime.fail_stop_stage_write.set(true);
-        let server = fixture.prove_handback(true);
+        let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active"); 2]);
         let result = fixture.handback(&runtime, fixture.handback_request(), None);
         TEST_RESPAWN_SAVE_FAILURE.with(|flag| flag.set(false));
         assert!(
@@ -1714,7 +1874,7 @@ mod tests {
         });
 
         runtime.running.set(true);
-        let server = fixture.prove_handback(true);
+        let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active"); 2]);
         assert!(matches!(
             fixture.handback(&runtime, fixture.handback_request(), None),
             Err(LifecycleError::Conflict(message)) if message.contains("slot is occupied")
@@ -1837,7 +1997,7 @@ mod tests {
         let mut request = fixture.handback_request();
         request.expected_hosted_hydration_generation = Some(next_generation.into());
         request.expected_incumbent_thread_id = STALE.parse().unwrap();
-        let server = fixture.prove_handback_from(STALE, NEW, vec![(true, "active"); 2]);
+        let server = fixture.prove_handback_from(STALE, NEW, vec![(true, "active"); 3]);
         fixture.handback(&next_runtime, request, None).unwrap();
         server.join().unwrap();
         assert_eq!(next_runtime.exact_stop_calls.get(), 1);

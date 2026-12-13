@@ -368,15 +368,20 @@ impl HandbackState {
             (released && request.is_exact_successor(entry, persona))
                 || (!published && self.owns_route(entry, request) && &entry.route == predecessor)
         };
-        // Discovery can prune the old route after an interrupted release. The exact
-        // durable stage can finish only once the Store and tombstone both fence the
-        // predecessor, and every remaining claim still agrees with the stage.
-        // Recreating a missing sole table also requires the allocation to be cleared.
+        // Discovery can prune the old route after an interrupted release. If the
+        // sole table disappeared after Host cleanup, the durable stop and exact
+        // allocation still let release recheck vacancy and finish fencing the old
+        // launch before we recreate the table.
+        let missing_sole_table_after_stop = layout.is_none()
+            && fallback_path.is_none()
+            && self.recovery.transfer.is_some()
+            && intent.is_some_and(|intent| intent.runtime_released);
         let absent_from_pending_stage = intent.is_some()
             && !published
-            && decommissioned
-            && self.predecessor_tombstoned
-            && (layout.is_some() || released);
+            && (missing_sole_table_after_stop
+                || (decommissioned
+                    && self.predecessor_tombstoned
+                    && (layout.is_some() || released)));
         if !effective.map_or(absent_from_pending_stage, compatible) {
             return Err(conflict(
                 "effective route does not match the hosted handback",
@@ -611,9 +616,11 @@ impl HandbackState {
 fn sibling_has_live_pid(record: &HostedSessionRecord) -> bool {
     record
         .pid
-        .into_iter()
-        .chain(record.runtime_leader_pid)
-        .any(claude_pid_is_alive)
+        .is_some_and(|pid| fl_wire::identity::proc_alive_matching_start(pid, record.pid_start_time))
+        || record
+            .runtime_leader_pid
+            .filter(|&leader| Some(leader) != record.pid)
+            .is_some_and(claude_pid_is_alive)
 }
 
 fn local_boot_id() -> Option<Uuid> {
