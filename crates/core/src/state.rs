@@ -36,6 +36,9 @@ pub fn hosted_respawn_state_slug(session_id: &str) -> String {
 /// Workspace runtime key prefix for sensitive hosted recovery notice excerpts.
 pub const NOTICE_STATE_SLUG_PREFIX: &str = "hosted-recovery-notice-";
 
+/// Workspace runtime keys for locally witnessed native session ownership.
+pub const HOSTED_NATIVE_STATE_SLUG_PREFIX: &str = "hosted-native-";
+
 /// Workspace runtime key prefixes for the private hosted vendor version observer.
 pub const HOSTED_VERSION_LAUNCH_PREFIX: &str = "hosted-vendor-launch-";
 pub const HOSTED_VERSION_BASELINE_PREFIX: &str = "hosted-vendor-baseline-";
@@ -248,6 +251,7 @@ pub fn is_internal_hosted_runtime_key(
         && concern == StateConcern::Runtime
         && (slug.starts_with(HOSTED_RESPAWN_STATE_SLUG_PREFIX)
             || slug.starts_with(NOTICE_STATE_SLUG_PREFIX)
+            || slug.starts_with(HOSTED_NATIVE_STATE_SLUG_PREFIX)
             || is_hosted_version_state_slug(slug)
             || crate::authority::is_reserved_authority_slug(slug))
 }

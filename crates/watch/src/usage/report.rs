@@ -1,4 +1,6 @@
-use super::{Attribution, IdentityMappingDocument, SourceUsageDocument, UsageBucket};
+use super::{
+    IdentityMappingDocument, PersonaClaim, ResolvedIdentity, SourceUsageDocument, UsageBucket,
+};
 use fl_store::AnyStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -140,11 +142,12 @@ pub fn parse_since(value: &str, now_ms: u64) -> Result<u64, UsageError> {
 }
 
 #[derive(Default)]
-struct Accum {
+struct Accum<'a> {
     row: UsageRow,
+    persona: Option<PersonaClaim<'a>>,
     unavailable: [bool; 5],
 }
-impl Accum {
+impl Accum<'_> {
     fn add(&mut self, b: &UsageBucket, incomplete: &mut bool) {
         fn add_value(
             total: &mut Option<u64>,
@@ -201,6 +204,9 @@ impl Accum {
         );
     }
     fn finish(mut self) -> UsageRow {
+        if let Some(claim) = self.persona {
+            self.row.key = claim.label.into();
+        }
         self.row.unavailable = super::CategoryUnavailable {
             input: self.unavailable[0],
             output: self.unavailable[1],
@@ -212,11 +218,41 @@ impl Accum {
     }
 }
 
+fn persona_group(identity: ResolvedIdentity<'_>) -> (&str, Option<PersonaClaim<'_>>) {
+    match identity {
+        ResolvedIdentity::Persona(claim) => (claim.label, Some(claim)),
+        ResolvedIdentity::Unattributed => ("[unattributed]", None),
+        ResolvedIdentity::Ambiguous => ("[ambiguous]", None),
+    }
+}
+
+fn grouped_row<'rows, 'a>(
+    rows: &'rows mut BTreeMap<String, Accum<'a>>,
+    (key, claim): (&str, Option<PersonaClaim<'a>>),
+) -> &'rows mut Accum<'a> {
+    let group_key = if claim.is_some() {
+        key.to_ascii_lowercase()
+    } else {
+        key.into()
+    };
+    let row = rows.entry(group_key).or_insert_with(|| Accum {
+        row: UsageRow {
+            key: key.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    if let Some(claim) = claim {
+        row.persona = Some(row.persona.map_or(claim, |old| old.preferred(claim)));
+    }
+    row
+}
+
 /// Index identity evidence once and memoize ancestry results for this report.
 /// The iterative traversal handles deep ancestry without consuming the call stack.
 struct IdentityIndex<'a> {
     by_session: BTreeMap<&'a str, Vec<&'a IdentityMappingDocument>>,
-    resolved: HashMap<&'a str, Attribution>,
+    resolved: HashMap<&'a str, ResolvedIdentity<'a>>,
 }
 impl<'a> IdentityIndex<'a> {
     fn new(mappings: &'a [IdentityMappingDocument]) -> Self {
@@ -232,51 +268,33 @@ impl<'a> IdentityIndex<'a> {
             resolved: HashMap::new(),
         }
     }
-    fn resolve(&mut self, session: &'a str) -> Attribution {
-        let mut path: Vec<(&str, Option<&str>)> = Vec::new();
+    fn resolve(&mut self, session: &'a str) -> ResolvedIdentity<'a> {
+        let mut path = Vec::new();
         let mut seen = HashSet::new();
         let mut current = session;
         let mut result = loop {
             if let Some(value) = self.resolved.get(current) {
-                break value.clone();
+                break *value;
             }
             if !seen.insert(current) {
-                break Attribution::Ambiguous;
+                break ResolvedIdentity::Ambiguous;
             }
             let Some(entries) = self.by_session.get(current) else {
-                break Attribution::Unattributed;
+                break ResolvedIdentity::Unattributed;
             };
-            let mut persona = None;
-            let mut parent = None;
-            let mut conflict = false;
-            for entry in entries {
-                if let Some(p) = entry.persona.as_deref() {
-                    conflict |= persona.is_some_and(|old| old != p);
-                    persona = Some(p);
-                }
-                if let Some(p) = entry.parent_id.as_deref() {
-                    conflict |= parent.is_some_and(|old| old != p);
-                    parent = Some(p);
-                }
-            }
-            path.push((current, persona));
-            if conflict {
-                break Attribution::Ambiguous;
-            }
-            match parent {
+            let Some(identity) = super::session_identity(entries.iter().copied()) else {
+                self.resolved.insert(current, ResolvedIdentity::Ambiguous);
+                break ResolvedIdentity::Ambiguous;
+            };
+            path.push((current, identity.persona));
+            match identity.parent {
                 Some(p) => current = p,
-                None => break Attribution::Unattributed,
+                None => break ResolvedIdentity::Unattributed,
             }
         };
         while let Some((id, persona)) = path.pop() {
-            if let Some(persona) = persona {
-                result = match result {
-                    Attribution::Ambiguous => Attribution::Ambiguous,
-                    Attribution::Persona(ref p) if p != persona => Attribution::Ambiguous,
-                    _ => Attribution::Persona(persona.to_owned()),
-                };
-            }
-            self.resolved.insert(id, result.clone());
+            result = result.merge(persona);
+            self.resolved.insert(id, result);
         }
         result
     }
@@ -372,7 +390,7 @@ pub fn aggregate_documents(
             })
             .or_insert(Some(source.vendor));
     }
-    let mut rows: BTreeMap<String, Accum> = BTreeMap::new();
+    let mut rows = BTreeMap::new();
     let mut undated = Accum::default();
     undated.row.key = "undated".into();
     for source in selected {
@@ -392,8 +410,8 @@ pub fn aggregate_documents(
             .saturating_add(source.coverage.oversized_lines);
         let attribution = index.resolve(&source.session_id);
         match attribution {
-            Attribution::Unattributed => coverage.unattributed_sources += 1,
-            Attribution::Ambiguous => coverage.ambiguous_sources += 1,
+            ResolvedIdentity::Unattributed => coverage.unattributed_sources += 1,
+            ResolvedIdentity::Ambiguous => coverage.ambiguous_sources += 1,
             _ => (),
         }
         // Older documents can contain inflated, omitted, or misleadingly marked
@@ -403,11 +421,6 @@ pub fn aggregate_documents(
             coverage.stale_parser_sources = coverage.stale_parser_sources.saturating_add(1);
             continue;
         }
-        let persona = match attribution {
-            Attribution::Persona(p) => p,
-            Attribution::Unattributed => "[unattributed]".into(),
-            Attribution::Ambiguous => "[ambiguous]".into(),
-        };
         let vendor = match source.vendor {
             super::UsageVendor::Antigravity => "antigravity",
             super::UsageVendor::Codex => "codex",
@@ -422,13 +435,12 @@ pub fn aggregate_documents(
                 ms >= start && ms < end
             })
         {
-            let key = match query.by {
-                UsageGroupBy::Persona => persona.clone(),
-                UsageGroupBy::Vendor => vendor.into(),
-                UsageGroupBy::Model => "unknown".into(),
+            let group = match query.by {
+                UsageGroupBy::Persona => persona_group(attribution),
+                UsageGroupBy::Vendor => (vendor, None),
+                UsageGroupBy::Model => ("unknown", None),
             };
-            let row = rows.entry(key.clone()).or_default();
-            row.row.key = key;
+            let row = grouped_row(&mut rows, group);
             row.unavailable = [true; 5];
         }
         for b in &source.buckets {
@@ -441,13 +453,12 @@ pub fn aggregate_documents(
             if hour < start || hour >= end {
                 continue;
             }
-            let key = match query.by {
-                UsageGroupBy::Persona => persona.clone(),
-                UsageGroupBy::Vendor => vendor.into(),
-                UsageGroupBy::Model => b.model.clone().unwrap_or_else(|| "unknown".into()),
+            let group = match query.by {
+                UsageGroupBy::Persona => persona_group(attribution),
+                UsageGroupBy::Vendor => (vendor, None),
+                UsageGroupBy::Model => (b.model.as_deref().unwrap_or("unknown"), None),
             };
-            let row = rows.entry(key.clone()).or_default();
-            row.row.key = key;
+            let row = grouped_row(&mut rows, group);
             row.add(b, &mut coverage.incomplete);
         }
     }
@@ -480,12 +491,8 @@ pub fn aggregate_documents(
         if time < start || time >= end {
             continue;
         }
-        let key = match query.by {
-            UsageGroupBy::Persona => match index.resolve(child) {
-                Attribution::Persona(p) => p,
-                Attribution::Unattributed => "[unattributed]".into(),
-                Attribution::Ambiguous => "[ambiguous]".into(),
-            },
+        let group = match query.by {
+            UsageGroupBy::Persona => persona_group(index.resolve(child)),
             UsageGroupBy::Vendor => {
                 // Only the collector's structured launch mapping is vendor evidence;
                 // unrelated identity provenance cannot identify a child's vendor.
@@ -507,20 +514,19 @@ pub fn aggregate_documents(
                     }
                     (None, false) => None,
                 };
-                match vendor {
+                let label = match vendor {
                     Some(super::UsageVendor::Antigravity) => "antigravity",
                     Some(super::UsageVendor::Codex) => "codex",
                     Some(super::UsageVendor::Claude) => "claude",
                     Some(super::UsageVendor::Muse) => "muse",
                     Some(super::UsageVendor::Grok) => "grok",
                     None => "unknown",
-                }
-                .into()
+                };
+                (label, None)
             }
-            UsageGroupBy::Model => "unknown".into(),
+            UsageGroupBy::Model => ("unknown", None),
         };
-        let row = rows.entry(key.clone()).or_default();
-        row.row.key = key;
+        let row = grouped_row(&mut rows, group);
         row.row.subagents = row.row.subagents.saturating_add(1);
     }
     Ok(UsageReport {
@@ -623,6 +629,7 @@ pub fn aggregate_usage(
 #[cfg(test)]
 mod indexed_attribution_tests {
     use super::*;
+    use crate::usage::Attribution;
     fn mapping(id: &str, persona: Option<&str>, parent: Option<&str>) -> IdentityMappingDocument {
         IdentityMappingDocument {
             session_id: id.into(),
@@ -661,11 +668,31 @@ mod indexed_attribution_tests {
             "missing",
         ] {
             assert_eq!(
-                index.resolve(id),
+                index.resolve(id).attribution(),
                 super::super::resolve_persona(id, &mappings),
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn exact_hosted_history_keeps_conflicting_personas_ambiguous() {
+        let mut history = mapping("native", Some("bea"), None);
+        history.provenance = format!(
+            "{}claude:bea:project",
+            super::super::HOSTED_NATIVE_PROVENANCE_PREFIX
+        );
+        let mappings = [mapping("native", Some("Ada"), None), history];
+        assert_eq!(
+            super::super::resolve_persona("native", &mappings),
+            Attribution::Ambiguous
+        );
+        assert_eq!(
+            IdentityIndex::new(&mappings)
+                .resolve("native")
+                .attribution(),
+            Attribution::Ambiguous
+        );
     }
 }
 
@@ -712,6 +739,58 @@ mod review_regressions {
             provenance: "test".into(),
         }
     }
+    #[test]
+    fn persona_report_joins_case_variants_across_ancestry_and_rows() {
+        use crate::usage::{Attribution, resolve_persona};
+
+        let mut parent = map("parent", "ada");
+        parent.provenance = "hosted-native:claude:ada:original".into();
+        let mut child = map("child", "Ada");
+        child.parent_id = Some("parent".into());
+        child.launch_time_ms = Some(HOUR);
+        let mut conflicting_child = map("conflict", "Bea");
+        conflicting_child.parent_id = Some("parent".into());
+        let mut history_child = map("history-child", "ada");
+        history_child.provenance = parent.provenance.clone();
+        history_child.parent_id = Some("child".into());
+        history_child.launch_time_ms = Some(HOUR);
+        let mut mappings = [parent, child, conflicting_child, history_child];
+        let mut sources = ["parent", "child", "history-child", "conflict"]
+            .map(|id| source(id, UsageVendor::Claude));
+        let query = UsageReportQuery {
+            since_ms: 1,
+            by: UsageGroupBy::Persona,
+        };
+
+        // Resolve parent first and leaf first to exercise both cache orders.
+        for _ in 0..2 {
+            for id in ["child", "history-child"] {
+                assert_eq!(
+                    resolve_persona(id, &mappings),
+                    Attribution::Persona("Ada".into())
+                );
+            }
+            assert_eq!(
+                resolve_persona("parent", &mappings),
+                Attribution::Persona("ada".into())
+            );
+            assert_eq!(
+                resolve_persona("conflict", &mappings),
+                Attribution::Ambiguous
+            );
+            let report = aggregate_documents(&sources, &mappings, None, &query, 2 * HOUR).unwrap();
+            assert_eq!(report.coverage.ambiguous_sources, 1);
+            assert_eq!(report.rows.len(), 2);
+            assert_eq!(report.rows[0].key, "[ambiguous]");
+            assert_eq!(report.rows[0].input, Some(10));
+            assert_eq!(report.rows[1].key, "Ada");
+            assert_eq!(report.rows[1].input, Some(30));
+            assert_eq!(report.rows[1].subagents, 2);
+            mappings.reverse();
+            sources.reverse();
+        }
+    }
+
     #[test]
     fn workflow_copies_do_not_double_charge_and_legacy_journals_are_ignored() {
         let parent = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
