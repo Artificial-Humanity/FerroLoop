@@ -49,6 +49,7 @@ pub(crate) mod blockers;
 mod exit_evidence;
 pub(crate) mod external_rebind;
 pub use exit_evidence::HostedExitIncident;
+pub use external_rebind::HostedHandback;
 #[cfg(test)]
 mod fence_tests;
 pub(crate) mod launch_versions;
@@ -4963,8 +4964,9 @@ pub struct HostedRespawnState {
     pub exit_evidence: HostedExitIncident,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<SupervisorTransfer>,
+    /// Journal entry for hosted handback repair. Other callers should leave this at its default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    handback: Option<external_rebind::HostedHandback>,
+    pub handback: Option<HostedHandback>,
 }
 
 fn is_zero_recovery_attempts(value: &u8) -> bool {
@@ -5399,7 +5401,7 @@ pub fn fence_hydration_register<S: StateStore>(
     let persona_lower = persona.trim().to_ascii_lowercase();
     if external_rebind::handback_for_persona(store, &persona_lower)
         .map_err(|error| error.to_string())?
-        .is_some_and(|handback| handback.generation == g_caller)
+        .is_some_and(|handback| handback.generation() == g_caller)
     {
         return Err(format!(
             "registration refused for `{persona_lower}`: launch generation `{g_caller}` was handed back"

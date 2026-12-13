@@ -6,8 +6,8 @@ const ACTOR: &str = "owner:codex-handback";
 
 /// Kept in the sensitive recovery row. A completed receipt carries no launch allocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(in crate::lifecycle) struct HostedHandback {
-    pub(in crate::lifecycle) generation: String,
+pub struct HostedHandback {
+    generation: String,
     predecessor: Uuid,
     successor: Uuid,
     successor_route: VendorRoute,
@@ -20,6 +20,10 @@ pub(in crate::lifecycle) struct HostedHandback {
 }
 
 impl HostedHandback {
+    pub(in crate::lifecycle) fn generation(&self) -> &str {
+        &self.generation
+    }
+
     pub(super) fn reserves(&self, request: &RebindRequest) -> bool {
         !self.published && self.names_request_thread(request)
     }

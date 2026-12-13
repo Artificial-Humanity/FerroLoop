@@ -3,7 +3,8 @@
 mod hosted_handback;
 
 use hosted_handback::HandbackState;
-pub(super) use hosted_handback::{HostedHandback, handback_for_persona, reject_pending_handback};
+pub use hosted_handback::HostedHandback;
+pub(super) use hosted_handback::{handback_for_persona, reject_pending_handback};
 
 use super::*;
 use crate::{HubState, api, codex_route, discovery};
