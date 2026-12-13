@@ -179,19 +179,23 @@ fn rebind_with_runtime(
 
         // Keep the persona fence during Codex proof. Codex remains independently
         // mutable after proof, even under the publication locks.
-        let proof = fl_wire::CodexExternalRebindProof::connect(env.home_override)
-            .map_err(LifecycleError::Conflict)?;
-        proof
-            .verify(
-                request.expected_incumbent_thread_id,
-                &incumbent_cwds,
-                request.successor_thread_id,
-                &request.successor_cwd,
-            )
-            .map_err(LifecycleError::Conflict)?;
+        let verify_bindings = || {
+            fl_wire::CodexExternalRebindProof::connect(env.home_override)
+                .and_then(|proof| {
+                    proof.verify(
+                        request.expected_incumbent_thread_id,
+                        &incumbent_cwds,
+                        request.successor_thread_id,
+                        &request.successor_cwd,
+                    )
+                })
+                .map_err(LifecycleError::Conflict)
+        };
+        verify_bindings()?;
         let outcome = {
             // Topology writers take this fence before opening the store. Hold it through
-            // the final root and claim checks and publication, after all native I/O.
+            // the final root and claim checks and publication. Ordinary rebind has
+            // already finished native I/O. Handback repeats proof before release.
             let _topology = crate::project_config_lock::acquire_topology(&state.config.store_path)
                 .map_err(|error| match error {
                     crate::project_init::InitError::Conflict(message) => {
@@ -277,7 +281,16 @@ fn rebind_with_runtime(
                     &incumbent,
                     primary,
                     legacy.zip(live_fallback.as_mut()),
+                    || {
+                        verify_bindings()?;
+                        recheck_roots().map_err(route_io)
+                    },
                 )?;
+                if live_primary.is_none() && live_fallback.is_none() {
+                    // Only an exact released, tombstoned journal with these locked
+                    // paths can validate a missing sole route table above.
+                    live_primary = Some(RouteTable::default());
+                }
                 for table in live_primary.iter_mut().chain(live_fallback.iter_mut()) {
                     // The normal writer refuses replacement of an explicit hosted binding.
                     // Only remove the exact entry verified under the locks above.
@@ -724,6 +737,7 @@ mod tests {
     use super::*;
     use crate::api::{HttpRequest, HttpResponse, handle_http_request};
     use crate::tests::{serve_mock_codex_control, test_hub_state_at};
+    use hosted_handback::{HandbackFailure, TEST_HANDBACK_FAILURE};
     use std::fs;
     use std::thread::JoinHandle;
     use tempfile::TempDir;
@@ -732,6 +746,8 @@ mod tests {
     const NEW: &str = "10000000-0000-4000-8000-000000000002";
     const OTHER: &str = "10000000-0000-4000-8000-000000000003";
     const STALE: &str = "10000000-0000-4000-8000-000000000004";
+    const CLAUDE_HISTORY: &str = "10000000-0000-4000-8000-000000000005";
+    const ANTIGRAVITY_TOMBSTONE: &str = "10000000-0000-4000-8000-000000000006";
     const ENDPOINT: &str = "/api/v1/agents/fixture-lead/rebind-external-codex";
     const PERSONA: &str = "fixture-lead";
     const OWNER: &str = "Bearer owner-tok-secret";
@@ -822,7 +838,15 @@ mod tests {
 
         fn serve(
             &self,
-            respond: impl FnMut(&Value) -> Option<Value> + Send + 'static,
+            mut respond: impl FnMut(&Value) -> Option<Value> + Send + 'static,
+        ) -> JoinHandle<Vec<String>> {
+            self.serve_proofs(1, move |_, request| respond(request))
+        }
+
+        fn serve_proofs(
+            &self,
+            count: usize,
+            mut respond: impl FnMut(usize, &Value) -> Option<Value> + Send + 'static,
         ) -> JoinHandle<Vec<String>> {
             let socket = self
                 .home
@@ -833,21 +857,29 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             std::thread::spawn(move || {
                 let _registration = registration;
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
-                            std::thread::sleep(Duration::from_millis(5));
+                let mut methods = Vec::new();
+                for proof in 0..count {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => {
+                                panic!("Codex fixture did not receive proof {proof}: {error}")
+                            }
                         }
-                        Err(error) => panic!("Codex fixture did not receive a connection: {error}"),
-                    }
-                };
-                stream.set_nonblocking(false).unwrap();
-                serve_mock_codex_control(stream, respond)
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    methods.extend(serve_mock_codex_control(stream, |request| {
+                        respond(proof, request)
+                    }));
+                }
+                methods
             })
         }
 
@@ -944,7 +976,8 @@ mod tests {
         current_host: fl_host_proto::HostInstance,
         running: std::cell::Cell<bool>,
         stops: std::cell::Cell<usize>,
-        fail_release_write: std::cell::Cell<bool>,
+        exact_stop_calls: std::cell::Cell<usize>,
+        fail_stop_stage_write: std::cell::Cell<bool>,
         sibling_alive: std::cell::Cell<bool>,
     }
 
@@ -976,6 +1009,11 @@ mod tests {
             let alive = if target == hosted_tmux_target(codex_route::VENDOR_ID, PERSONA) {
                 self.running.get()
             } else {
+                assert_eq!(
+                    target,
+                    hosted_tmux_target(fl_core::permissions::Vendor::Claude.as_str(), PERSONA),
+                    "decommissioned sibling must not trigger a runtime probe"
+                );
                 self.sibling_alive.get()
             };
             if alive {
@@ -1016,17 +1054,17 @@ mod tests {
             assert_eq!(id, hosted_fixture_id());
             if let Some(stream) = stream {
                 assert_eq!(stream, &self.stream);
+                self.exact_stop_calls.set(self.exact_stop_calls.get() + 1);
                 if self.running.replace(false) {
                     self.stops.set(self.stops.get() + 1);
-                    if self.fail_release_write.replace(false) {
+                    if self.fail_stop_stage_write.replace(false) {
                         TEST_RESPAWN_SAVE_FAILURE.with(|flag| flag.set(true));
                     }
                 }
-            } else {
-                assert!(
-                    !self.running.get(),
-                    "slot verified before the exact epoch stopped"
-                );
+            } else if self.running.get() {
+                return Err(LifecycleError::Conflict(
+                    "fixture native slot is occupied".into(),
+                ));
             }
             Ok(())
         }
@@ -1036,9 +1074,15 @@ mod tests {
         format!("{}:{PERSONA}", codex_route::VENDOR_ID)
     }
 
+    fn historical_antigravity_id() -> String {
+        format!(
+            "{}:{PERSONA}",
+            fl_core::permissions::Vendor::Antigravity.as_str()
+        )
+    }
+
     impl Fixture {
         fn seed_handback(&self) -> HandbackRuntime {
-            let id = hosted_fixture_id();
             let store = self.hub.open_store().unwrap();
             let record = |id: &str| {
                 record_for_target(
@@ -1053,18 +1097,6 @@ mod tests {
                 )
                 .unwrap()
             };
-            let mut hosted = record(&id);
-            hosted.hosted = true;
-            hosted.runtime_spawned = true;
-            hosted.supervisor_transfer = true;
-            hosted.restart_policy = "on-failure".into();
-            hosted.hydration_generation = Some(GENERATION.into());
-            hosted.vendor_session_id = Some(OLD.into());
-            hosted.cwd = Some(self.project.display().to_string());
-            let target = hosted_tmux_target(codex_route::VENDOR_ID, PERSONA);
-            hosted.tmux_target = Some(target.clone());
-            persist_hosted_session(&*store, &hosted, "fixture").unwrap();
-
             let mut sibling = record(&format!(
                 "{}:{PERSONA}",
                 fl_core::permissions::Vendor::Claude.as_str()
@@ -1075,7 +1107,50 @@ mod tests {
             sibling.status = STATUS_STOPPED.into();
             sibling.stop_reason = Some(STOP_REASON_CLEAN_EXIT.into());
             sibling.restart_policy = "on-failure".into();
+            sibling.vendor_session_id = Some(CLAUDE_HISTORY.into());
             persist_hosted_session(&*store, &sibling, "fixture").unwrap();
+
+            let mut historical = record(&historical_antigravity_id());
+            historical.hosted = true;
+            historical.status = STATUS_DECOMMISSIONED.into();
+            let old_target = hosted_tmux_target(&historical.vendor, PERSONA);
+            historical.host_session_id = host_session_id_for_target(Some(&old_target));
+            historical.tmux_target = Some(old_target);
+            historical.tombstone_ids.push(ANTIGRAVITY_TOMBSTONE.into());
+            persist_hosted_session(&*store, &historical, "fixture").unwrap();
+            drop(store);
+            fl_wire::identity::save_decommissioned_session_ids(
+                Some(&self.home),
+                &BTreeSet::from([ANTIGRAVITY_TOMBSTONE.into()]),
+            )
+            .unwrap();
+            self.seed_hosted_launch(OLD, GENERATION)
+        }
+
+        fn seed_hosted_launch(&self, thread: &str, generation: &str) -> HandbackRuntime {
+            let id = hosted_fixture_id();
+            let store = self.hub.open_store().unwrap();
+            let mut hosted = record_for_target(
+                &*store,
+                &SessionTarget {
+                    raw_id: id.clone(),
+                    session_id: id.clone(),
+                    persona: PERSONA.into(),
+                    discovered_id: id.clone(),
+                    hosted: None,
+                },
+            )
+            .unwrap();
+            hosted.hosted = true;
+            hosted.runtime_spawned = true;
+            hosted.supervisor_transfer = true;
+            hosted.restart_policy = "on-failure".into();
+            hosted.hydration_generation = Some(generation.into());
+            hosted.vendor_session_id = Some(thread.into());
+            hosted.cwd = Some(self.project.display().to_string());
+            let target = hosted_tmux_target(codex_route::VENDOR_ID, PERSONA);
+            hosted.tmux_target = Some(target.clone());
+            persist_hosted_session(&*store, &hosted, "fixture").unwrap();
 
             let host = fl_host_proto::HostInstance::new([6; 16]);
             let stream = fl_host_proto::StreamId {
@@ -1086,9 +1161,9 @@ mod tests {
             let mut transfer = SupervisorTransfer::capture(
                 &api::lifecycle_env(&self.hub),
                 PERSONA,
-                GENERATION,
+                generation,
                 AllocatedSupervisorThread {
-                    id: OLD.into(),
+                    id: thread.into(),
                     host: host.clone(),
                 },
                 Some(&CheckedVendorConfig {
@@ -1109,25 +1184,18 @@ mod tests {
             )
             .unwrap();
             transfer.stream = Some(stream.clone());
-            save_hosted_respawn_state(
-                &*store,
-                &id,
-                &HostedRespawnState {
-                    transfer: Some(transfer),
-                    ..Default::default()
-                },
-                "fixture",
-            )
-            .unwrap();
+            let mut recovery = load_hosted_respawn_state(&*store, &id).unwrap();
+            recovery.transfer = Some(transfer);
+            save_hosted_respawn_state(&*store, &id, &recovery, "fixture").unwrap();
 
             let mut routes = RouteTable::load_for_write(Some(&self.routes)).unwrap();
-            let route = routes.entries.remove(PERSONA).unwrap().route;
+            routes.entries.remove(PERSONA);
             routes.upsert_explicit_with_meta(
                 PERSONA,
-                route,
+                VendorRoute::codex(thread.into(), Some(self.project.clone())),
                 stamp::now(),
                 Some(id),
-                Some(GENERATION.into()),
+                Some(generation.into()),
                 false,
             );
             assert!(
@@ -1144,7 +1212,8 @@ mod tests {
                 current_host: host,
                 running: std::cell::Cell::new(true),
                 stops: std::cell::Cell::new(0),
-                fail_release_write: std::cell::Cell::new(false),
+                exact_stop_calls: std::cell::Cell::new(0),
+                fail_stop_stage_write: std::cell::Cell::new(false),
                 sibling_alive: std::cell::Cell::new(false),
             }
         }
@@ -1170,11 +1239,64 @@ mod tests {
         }
 
         fn prove_handback(&self, archive: bool) -> JoinHandle<Vec<String>> {
+            let proofs = if archive {
+                vec![(true, "active"); 2]
+            } else {
+                vec![(false, "active")]
+            };
+            self.prove_handback_from(OLD, NEW, proofs)
+        }
+
+        fn prove_handback_from(
+            &self,
+            old: &'static str,
+            new: &'static str,
+            proofs: Vec<(bool, &'static str)>,
+        ) -> JoinHandle<Vec<String>> {
             let _ = fs::remove_file(
                 self.home
                     .join(".codex/app-server-control/app-server-control.sock"),
             );
-            self.native(archive, NEW, false, "active", || {})
+            let old_cwd = self.project.clone();
+            let new_cwd = self.workspace.clone();
+            let route_file = self.routes.clone();
+            self.serve_proofs(proofs.len(), move |proof, request| {
+                let (archive, status) = proofs[proof];
+                let params = &request["params"];
+                Some(match request["method"].as_str().unwrap() {
+                    "initialize" => {
+                        if proof > 0 {
+                            let mut lock_path = route_file.as_os_str().to_os_string();
+                            lock_path.push(".registration.lock");
+                            let file = fs::OpenOptions::new().write(true).open(lock_path).unwrap();
+                            assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                        }
+                        json!({})
+                    }
+                    "thread/read" if params["threadId"] == old => {
+                        json!({"thread":{"id":old, "cwd":old_cwd, "status":{"type":"notLoaded"}}})
+                    }
+                    "thread/list" => json!({
+                        "data":if archive { json!([{"id":old, "cwd":old_cwd}]) } else { json!([]) },
+                        "nextCursor":null,
+                    }),
+                    "thread/read" => {
+                        assert_eq!(params["threadId"], new);
+                        json!({"thread":{"id":new, "cwd":new_cwd, "status":{"type":status}}})
+                    }
+                    other => panic!("unexpected native method {other}"),
+                })
+            })
+        }
+
+        fn update_receipt(&self, update: impl FnOnce(&mut Value)) {
+            let store = self.hub.open_store().unwrap();
+            let id = hosted_fixture_id();
+            let mut recovery = load_hosted_respawn_state(&*store, &id).unwrap();
+            let mut receipt = serde_json::to_value(recovery.handback.take().unwrap()).unwrap();
+            update(&mut receipt);
+            recovery.handback = Some(serde_json::from_value(receipt).unwrap());
+            save_hosted_respawn_state(&*store, &id, &recovery, "fixture").unwrap();
         }
     }
 
@@ -1219,7 +1341,7 @@ mod tests {
             fixture
                 .handback(&runtime, fixture.handback_request(), None)
                 .unwrap();
-            assert_eq!(server.join().unwrap().len(), 5);
+            assert_eq!(server.join().unwrap().len(), 10);
         }
         assert_eq!(runtime.stops.get(), 1);
         assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
@@ -1242,16 +1364,18 @@ mod tests {
         assert!(!load_retired_personas(Some(&fixture.home)).contains(PERSONA));
         assert_eq!(
             load_decommissioned_session_ids(Some(&fixture.home)),
-            BTreeSet::from([OLD.into()])
+            BTreeSet::from([OLD.into(), ANTIGRAVITY_TOMBSTONE.into()])
         );
         let recovery = load_hosted_respawn_state(&*store, &id).unwrap();
         assert!(recovery.transfer.is_none());
         assert!(fence_hydration_register(&*store, PERSONA, Some(GENERATION)).is_err());
         let after = list_hosted_sessions(&*store).unwrap();
-        assert_eq!(
-            after.iter().find(|r| r.session_id != id),
-            siblings_before.iter().find(|r| r.session_id != id)
-        );
+        let siblings = |rows: Vec<HostedSessionRecord>| {
+            rows.into_iter()
+                .filter(|row| row.session_id != id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(siblings(after), siblings(siblings_before));
     }
 
     #[test]
@@ -1279,7 +1403,7 @@ mod tests {
         assert_eq!(server.join().unwrap().len(), 4);
 
         runtime.current_host = fl_host_proto::HostInstance::new([9; 16]);
-        let server = fixture.prove_handback(true);
+        let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active")]);
         assert!(
             fixture
                 .handback(&runtime, fixture.handback_request(), Some(&fallback))
@@ -1291,7 +1415,7 @@ mod tests {
         runtime.current_host = runtime.stream.host.clone();
 
         runtime.sibling_alive.set(true);
-        let server = fixture.prove_handback(true);
+        let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active")]);
         assert!(
             fixture
                 .handback(&runtime, fixture.handback_request(), Some(&fallback))
@@ -1345,16 +1469,15 @@ mod tests {
         let fixture = Fixture::new();
         let runtime = fixture.seed_handback();
         let fallback = fixture._temp.path().join("durable/routes.json");
-        runtime.fail_release_write.set(true);
+        TEST_HANDBACK_FAILURE.with(|fail| fail.set(Some(HandbackFailure::ClearTransfer)));
         let server = fixture.prove_handback(true);
         let interrupted = fixture.handback(&runtime, fixture.handback_request(), Some(&fallback));
-        TEST_RESPAWN_SAVE_FAILURE.with(|flag| flag.set(false));
         server.join().unwrap();
         assert!(
             interrupted
                 .unwrap_err()
                 .to_string()
-                .contains("injected respawn-state save failure")
+                .contains("injected handback write failure")
         );
         assert_eq!(runtime.stops.get(), 1);
         assert_eq!(
@@ -1466,6 +1589,265 @@ mod tests {
                 .unwrap()
                 .external_codex_thread_id(),
             Some(NEW),
+        );
+    }
+
+    #[test]
+    fn hosted_handback_rejects_collision_or_live_state_on_decommissioned_sibling() {
+        let fixture = Fixture::new();
+        let runtime = fixture.seed_handback();
+        let original_route = fs::read(&fixture.routes).unwrap();
+        let id = historical_antigravity_id();
+        let store = fixture.hub.open_store().unwrap();
+        let sibling = get_hosted_session_by_id(&*store, &id).unwrap().unwrap();
+        drop(store);
+        let changes: [fn(&mut HostedSessionRecord); 6] = [
+            |row| row.tombstone_ids.push(NEW.into()),
+            |row| row.vendor_session_id = Some(OLD.into()),
+            |row| row.hydration_generation = Some(GENERATION.into()),
+            |row| row.hydration_generation = Some(next_hydration_generation()),
+            |row| row.runtime_spawned = true,
+            |row| row.persona = PERSONA.to_ascii_uppercase(),
+        ];
+        for change in changes {
+            let mut row = sibling.clone();
+            change(&mut row);
+            let store = fixture.hub.open_store().unwrap();
+            persist_hosted_session(&*store, &row, "fixture").unwrap();
+            drop(store);
+            assert!(matches!(
+                fixture.handback(&runtime, fixture.handback_request(), None),
+                Err(LifecycleError::Conflict(message)) if message.contains("hosted binding")
+                    || message.contains("may still run or recover")
+            ));
+        }
+        assert_eq!(runtime.exact_stop_calls.get(), 0);
+        assert_eq!(fs::read(&fixture.routes).unwrap(), original_route);
+    }
+
+    #[test]
+    fn hosted_handback_refreshes_native_proofs_before_stopping() {
+        let fixture = Fixture::new();
+        let runtime = fixture.seed_handback();
+        let original_route = fs::read(&fixture.routes).unwrap();
+        for (refreshed, expected, method_count) in [
+            ((false, "active"), "archived thread list", 9),
+            ((true, "notLoaded"), "successor is not loaded", 10),
+        ] {
+            let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active"), refreshed]);
+            assert!(matches!(
+                fixture.handback(&runtime, fixture.handback_request(), None),
+                Err(LifecycleError::Conflict(message)) if message.contains(expected)
+            ));
+            assert_eq!(server.join().unwrap().len(), method_count);
+        }
+        assert_eq!(runtime.exact_stop_calls.get(), 0);
+        assert_eq!(fs::read(&fixture.routes).unwrap(), original_route);
+        let store = fixture.hub.open_store().unwrap();
+        assert!(handback_for_persona(&*store, PERSONA).unwrap().is_none());
+    }
+
+    #[test]
+    fn hosted_handback_persists_exact_stop_before_saving_released_record() {
+        let fixture = Fixture::new();
+        let mut runtime = fixture.seed_handback();
+        TEST_HANDBACK_FAILURE.with(|fail| fail.set(Some(HandbackFailure::SaveReleasedRecord)));
+        let server = fixture.prove_handback(true);
+        assert!(matches!(
+            fixture.handback(&runtime, fixture.handback_request(), None),
+            Err(LifecycleError::Store(message)) if message.contains("injected handback write failure")
+        ));
+        server.join().unwrap();
+        let store = fixture.hub.open_store().unwrap();
+        let id = hosted_fixture_id();
+        let record = get_hosted_session_by_id(&*store, &id).unwrap().unwrap();
+        assert_eq!(record.status, STATUS_RUNNING);
+        let receipt = handback_for_persona(&*store, PERSONA).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(receipt).unwrap()["runtime_released"],
+            true
+        );
+        drop(store);
+
+        runtime.current_host = fl_host_proto::HostInstance::new([9; 16]);
+        let server = fixture.prove_handback(true);
+        fixture
+            .handback(&runtime, fixture.handback_request(), None)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(runtime.exact_stop_calls.get(), 1);
+        assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hosted_handback_requires_a_verified_reboot_and_vacancy_before_skipping_exact_stop() {
+        let fixture = Fixture::new();
+        let mut runtime = fixture.seed_handback();
+        runtime.fail_stop_stage_write.set(true);
+        let server = fixture.prove_handback(true);
+        let result = fixture.handback(&runtime, fixture.handback_request(), None);
+        TEST_RESPAWN_SAVE_FAILURE.with(|flag| flag.set(false));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("injected respawn-state save failure")
+        );
+        server.join().unwrap();
+        assert_eq!(runtime.exact_stop_calls.get(), 1);
+
+        runtime.current_host = fl_host_proto::HostInstance::new([9; 16]);
+        let server = fixture.prove_handback_from(OLD, NEW, vec![(true, "active")]);
+        assert!(matches!(
+            fixture.handback(&runtime, fixture.handback_request(), None),
+            Err(LifecycleError::Conflict(message)) if message.contains("Host instance")
+        ));
+        server.join().unwrap();
+        fixture.update_receipt(|receipt| {
+            assert_eq!(receipt["runtime_released"], false);
+            let current = crate::boot_reconcile::Host::current().boot_id.unwrap();
+            assert_eq!(receipt["stop_boot_id"], current);
+            let previous = OLD;
+            assert_ne!(previous, current);
+            receipt["stop_boot_id"] = json!(previous);
+        });
+
+        runtime.running.set(true);
+        let server = fixture.prove_handback(true);
+        assert!(matches!(
+            fixture.handback(&runtime, fixture.handback_request(), None),
+            Err(LifecycleError::Conflict(message)) if message.contains("slot is occupied")
+        ));
+        server.join().unwrap();
+        assert_eq!(runtime.exact_stop_calls.get(), 1);
+        runtime.running.set(false);
+        let server = fixture.prove_handback(true);
+        fixture
+            .handback(&runtime, fixture.handback_request(), None)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(runtime.exact_stop_calls.get(), 1);
+        assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
+    }
+
+    #[test]
+    fn hosted_handback_recovers_missing_custom_primary_only_with_pending_release_and_tombstone() {
+        let mut fixture = Fixture::new();
+        let runtime = fixture.seed_handback();
+        let custom = fixture._temp.path().join("custom-routes.json");
+        fs::rename(&fixture.routes, &custom).unwrap();
+        fixture.routes = custom;
+        let server = fixture.prove_handback(true);
+        fixture
+            .handback(&runtime, fixture.handback_request(), None)
+            .unwrap();
+        server.join().unwrap();
+        fs::remove_file(&fixture.routes).unwrap();
+        assert!(
+            fixture
+                .handback(&runtime, fixture.handback_request(), None)
+                .is_err()
+        );
+        assert!(!fixture.routes.exists());
+
+        fixture.update_receipt(|receipt| receipt["published"] = json!(false));
+        fl_wire::identity::save_decommissioned_session_ids(
+            Some(&fixture.home),
+            &BTreeSet::from([ANTIGRAVITY_TOMBSTONE.into()]),
+        )
+        .unwrap();
+        assert!(
+            fixture
+                .handback(&runtime, fixture.handback_request(), None)
+                .is_err()
+        );
+        assert!(!fixture.routes.exists());
+        fl_wire::identity::ensure_decommissioned_session_id(Some(&fixture.home), OLD).unwrap();
+        let mut wrong = fixture.handback_request();
+        wrong.successor_thread_id = STALE.parse().unwrap();
+        assert!(fixture.handback(&runtime, wrong, None).is_err());
+        let server = fixture.prove_handback(true);
+        fixture
+            .handback(&runtime, fixture.handback_request(), None)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(runtime.exact_stop_calls.get(), 1);
+        let table = RouteTable::read_writer_file(&fixture.routes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.entries.len(), 1);
+        assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(NEW));
+    }
+
+    #[test]
+    fn hosted_handback_can_advance_to_a_fresh_generation_after_a_completed_receipt() {
+        let fixture = Fixture::new();
+        let runtime = fixture.seed_handback();
+        let server = fixture.prove_handback(true);
+        fixture
+            .handback(&runtime, fixture.handback_request(), None)
+            .unwrap();
+        server.join().unwrap();
+
+        // Exercise the real spin-up transition through the tombstone rewrite.
+        let store = fixture.hub.open_store().unwrap();
+        let env = LifecycleEnv {
+            runtime: &runtime,
+            spawn_runtime: false,
+            ..api::lifecycle_env(&fixture.hub)
+        };
+        spin_up(
+            &*store,
+            &env,
+            &SpinUpRequest {
+                persona: PERSONA.into(),
+                project: fixture.assigned.project.clone(),
+                role: "lead".into(),
+                vendor: codex_route::VENDOR_ID.into(),
+                cwd: Some(fixture.project.display().to_string()),
+                ..Default::default()
+            },
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        drop(store);
+        assert!(load_decommissioned_session_ids(Some(&fixture.home)).contains(OLD));
+
+        // Bind a fresh exact launch without starting a native Host process.
+        let next_generation = "10000000-0000-7000-8000-000000000002";
+        let next_runtime = fixture.seed_hosted_launch(STALE, next_generation);
+        let mut request = fixture.handback_request();
+        request.expected_hosted_hydration_generation = Some(next_generation.into());
+        request.expected_incumbent_thread_id = STALE.parse().unwrap();
+        request.successor_thread_id = OLD.parse().unwrap();
+        assert!(fixture.handback(&next_runtime, request, None).is_err());
+        assert!(
+            fixture
+                .handback(&next_runtime, fixture.handback_request(), None)
+                .is_err()
+        );
+        // A receipt from an older release can repair a fence lost by an older Spin Up.
+        fl_wire::identity::save_decommissioned_session_ids(
+            Some(&fixture.home),
+            &BTreeSet::from([ANTIGRAVITY_TOMBSTONE.into()]),
+        )
+        .unwrap();
+        let mut request = fixture.handback_request();
+        request.expected_hosted_hydration_generation = Some(next_generation.into());
+        request.expected_incumbent_thread_id = STALE.parse().unwrap();
+        let server = fixture.prove_handback_from(STALE, NEW, vec![(true, "active"); 2]);
+        fixture.handback(&next_runtime, request, None).unwrap();
+        server.join().unwrap();
+        assert_eq!(next_runtime.exact_stop_calls.get(), 1);
+        assert_eq!(
+            fixture.route(PERSONA).external_rebind_from,
+            Some(STALE.parse().unwrap())
+        );
+        assert_eq!(
+            load_decommissioned_session_ids(Some(&fixture.home)),
+            BTreeSet::from([OLD.into(), STALE.into(), ANTIGRAVITY_TOMBSTONE.into()])
         );
     }
 

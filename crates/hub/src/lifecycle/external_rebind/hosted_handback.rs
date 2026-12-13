@@ -15,6 +15,13 @@ pub struct HostedHandback {
     predecessor_route: VendorRoute,
     primary: PathBuf,
     fallback: Option<PathBuf>,
+    /// Local kernel boot at which the exact supervisor stream was admitted for stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_boot_id: Option<Uuid>,
+    /// Exact cleanup and full-slot vacancy were verified, or a reboot proved the old
+    /// stream is gone and the current Host verified the slot is vacant.
+    #[serde(default)]
+    runtime_released: bool,
     #[serde(default)]
     published: bool,
 }
@@ -22,6 +29,10 @@ pub struct HostedHandback {
 impl HostedHandback {
     pub(in crate::lifecycle) fn generation(&self) -> &str {
         &self.generation
+    }
+
+    pub(in crate::lifecycle) fn archives(&self, id: &str) -> bool {
+        self.published && Uuid::parse_str(id.trim()).ok() == Some(self.predecessor)
     }
 
     pub(super) fn reserves(&self, request: &RebindRequest) -> bool {
@@ -148,6 +159,9 @@ impl HandbackState {
                             .split_once(':')
                             .is_some_and(|(_, name)| name.eq_ignore_ascii_case(&agent.name_key))
                     {
+                        if row.slug != hosted_session_slug(&candidate.session_id) {
+                            return Err(conflict("cannot verify hosted sibling identity"));
+                        }
                         siblings.push(candidate);
                     }
                 }
@@ -156,6 +170,13 @@ impl HandbackState {
 
         let record = record.ok_or_else(|| conflict("missing canonical hosted Codex supervisor"))?;
         let recovery = recovery.ok_or_else(|| conflict("missing hosted supervisor allocation"))?;
+        let released = is_decommissioned(&record);
+        let conflicts_with_tombstone = |id: &String| {
+            Uuid::parse_str(id.trim()).ok().is_some_and(|id| {
+                id == request.successor_thread_id
+                    || (!released && id == request.expected_incumbent_thread_id)
+            })
+        };
         if record.session_id != id
             || record.persona != agent.name_key
             || record.vendor != codex_route::VENDOR_ID
@@ -164,27 +185,34 @@ impl HandbackState {
             || record.vendor_session_id.as_deref() != Some(&old)
             || agent.role != agent_role_from_label(&record.role)
             || !agent.project.eq_ignore_ascii_case(&record.project)
-            || record
-                .tombstone_ids
-                .iter()
-                .any(|id| Uuid::parse_str(id.trim()).ok() == Some(request.successor_thread_id))
+            || record.tombstone_ids.iter().any(conflicts_with_tombstone)
         {
             return Err(conflict(
                 "hosted Codex supervisor or assignment does not match",
             ));
         }
-        let released = is_decommissioned(&record);
-        if let Some(intent) = &recovery.handback
-            && (intent.generation != generation
+        if let Some(intent) = &recovery.handback {
+            if intent.published && !released {
+                if !is_valid_hydration_generation(&intent.generation)
+                    || generation <= intent.generation.as_str()
+                    || intent.predecessor == request.expected_incumbent_thread_id
+                    || intent.predecessor == request.successor_thread_id
+                {
+                    return Err(conflict(
+                        "request conflicts with a completed hosted handback",
+                    ));
+                }
+            } else if intent.generation != generation
                 || intent.predecessor != request.expected_incumbent_thread_id
                 || intent.successor != request.successor_thread_id
                 || intent.successor_route != request.successor_route()
                 || intent.assignment != agent.id
-                || (intent.published && (!released || recovery.transfer.is_some())))
-        {
-            return Err(conflict(
-                "request does not match the recorded hosted handback",
-            ));
+                || (intent.published && recovery.transfer.is_some())
+            {
+                return Err(conflict(
+                    "request does not match the recorded hosted handback",
+                ));
+            }
         }
         if released {
             if recovery.handback.is_none()
@@ -222,11 +250,22 @@ impl HandbackState {
             }
         }
         for sibling in &siblings {
-            if sibling.vendor.eq_ignore_ascii_case(codex_route::VENDOR_ID)
+            let canonical_sibling = fl_wire::identity::parse_hosted_identity(&sibling.session_id)
+                .is_ok_and(|(vendor, persona)| {
+                    vendor == sibling.vendor && persona == sibling.persona
+                });
+            let target = hosted_tmux_target(&sibling.vendor, &sibling.persona);
+            if !canonical_sibling
+                || sibling.vendor == codex_route::VENDOR_ID
                 || sibling.persona != agent.name_key
                 || sibling.session_id != format!("{}:{}", sibling.vendor, sibling.persona)
-                || sibling.status != STATUS_STOPPED
-                || sibling.stop_reason.as_deref() != Some(STOP_REASON_CLEAN_EXIT)
+                || sibling
+                    .tmux_target
+                    .as_ref()
+                    .is_some_and(|unit| unit != &target)
+                || sibling.host_session_id.as_ref().is_some_and(|id| {
+                    host_session_id_for_target(Some(&target)).as_ref() != Some(id)
+                })
                 || sibling.supervisor_transfer
                 || other_transfers.contains(&hosted_respawn_state_slug(&sibling.session_id))
             {
@@ -234,12 +273,23 @@ impl HandbackState {
                     "another hosted session may still run or recover for this persona",
                 ));
             }
+            match sibling.status.as_str() {
+                STATUS_STOPPED
+                    if sibling.stop_reason.as_deref() == Some(STOP_REASON_CLEAN_EXIT) => {}
+                STATUS_DECOMMISSIONED
+                    if !sibling.runtime_spawned
+                        && sibling.hydration_generation.is_none()
+                        && !sibling_has_live_pid(sibling) => {}
+                _ => {
+                    return Err(conflict(
+                        "another hosted session may still run or recover for this persona",
+                    ));
+                }
+            }
         }
         let tombstones = load_decommissioned_session_ids(env.home_override);
         if load_retired_personas(env.home_override).contains(&agent.name_key)
-            || tombstones
-                .iter()
-                .any(|id| Uuid::parse_str(id.trim()).ok() == Some(request.successor_thread_id))
+            || tombstones.iter().any(conflicts_with_tombstone)
         {
             return Err(conflict(
                 "operation conflicts with a decommissioned binding",
@@ -251,6 +301,13 @@ impl HandbackState {
             siblings,
             predecessor_tombstoned: tombstones.contains(&old),
         })
+    }
+
+    fn active_intent(&self) -> Option<&HostedHandback> {
+        self.recovery
+            .handback
+            .as_ref()
+            .filter(|intent| !intent.published || is_decommissioned(&self.record))
     }
 
     pub(super) fn owns_route(&self, entry: &RouteEntry, request: &RebindRequest) -> bool {
@@ -277,11 +334,9 @@ impl HandbackState {
         request: &RebindRequest,
     ) -> Result<VendorRoute, LifecycleError> {
         let persona = &self.record.persona;
-        let effective = primary
-            .or(fallback)
-            .ok_or_else(|| conflict("the handback route files disappeared"))?
-            .get(persona);
-        let intent = self.recovery.handback.as_ref();
+        let layout = primary.or(fallback);
+        let effective = layout.and_then(|table| table.get(persona));
+        let intent = self.active_intent();
         let predecessor = match intent {
             Some(intent)
                 if intent.primary == primary_path
@@ -316,9 +371,13 @@ impl HandbackState {
         // Discovery can prune the old route after an interrupted release. The exact
         // durable stage can finish only once the Store and tombstone both fence the
         // predecessor, and every remaining claim still agrees with the stage.
-        let pruned_from_pending_stage =
-            intent.is_some() && !published && decommissioned && self.predecessor_tombstoned;
-        if !effective.map_or(pruned_from_pending_stage, compatible) {
+        // Recreating a missing sole table also requires the allocation to be cleared.
+        let absent_from_pending_stage = intent.is_some()
+            && !published
+            && decommissioned
+            && self.predecessor_tombstoned
+            && (layout.is_some() || released);
+        if !effective.map_or(absent_from_pending_stage, compatible) {
             return Err(conflict(
                 "effective route does not match the hosted handback",
             ));
@@ -367,24 +426,19 @@ impl HandbackState {
         predecessor: &VendorRoute,
         primary: &Path,
         mut fallback: Option<(&Path, &mut RouteTable)>,
+        refresh_bindings: impl FnOnce() -> Result<(), LifecycleError>,
     ) -> Result<(), LifecycleError> {
         if !env.spawn_runtime {
             return Err(conflict("handback requires native Host inventory"));
         }
-        for sibling in &self.siblings {
+        // A decommissioned sibling with cleared launch state has no slot to probe.
+        for sibling in self
+            .siblings
+            .iter()
+            .filter(|row| row.status == STATUS_STOPPED)
+        {
             let target = hosted_tmux_target(&sibling.vendor, &sibling.persona);
-            if sibling
-                .tmux_target
-                .as_ref()
-                .is_some_and(|unit| unit != &target)
-                || sibling.host_session_id.as_ref().is_some_and(|id| {
-                    host_session_id_for_target(Some(&target)).as_ref() != Some(id)
-                })
-                || sibling
-                    .pid
-                    .into_iter()
-                    .chain(sibling.runtime_leader_pid)
-                    .any(claude_pid_is_alive)
+            if sibling_has_live_pid(sibling)
                 || env.runtime.presence(&target) != RuntimePresence::Gone
                 || env.runtime.preflight_implicit_spawn(&target)?
                     != NativeSpawnAdmission::NativeVacant
@@ -410,16 +464,28 @@ impl HandbackState {
                 .handback_stream(&self.record, generation, &agent.id)
                 .expect("validated handback allocation")
                 .clone();
-            let host = &stream.host;
-            if env.runtime.native_host_instance().as_ref() != Some(host) {
+            let host = env
+                .runtime
+                .native_host_instance()
+                .ok_or_else(|| conflict("recorded supervisor Host instance is unavailable"))?;
+            let boot_id = local_boot_id();
+            let pending = self.active_intent();
+            let runtime_released = pending.is_some_and(|intent| intent.runtime_released);
+            let rebooted = pending
+                .and_then(|intent| intent.stop_boot_id)
+                .zip(boot_id)
+                .is_some_and(|(saved, current)| !saved.is_nil() && saved != current);
+            let needs_exact_stop = !runtime_released && !rebooted;
+            if needs_exact_stop && host != stream.host {
                 return Err(conflict("recorded supervisor Host instance is unavailable"));
             }
-            if self.recovery.handback.is_none() {
-                if !env.runtime.owns_host_stream(&stream, id) {
-                    return Err(conflict(
-                        "cannot prove live ownership of the recorded supervisor stream",
-                    ));
-                }
+            if pending.is_none() && !env.runtime.owns_host_stream(&stream, id) {
+                return Err(conflict(
+                    "cannot prove live ownership of the recorded supervisor stream",
+                ));
+            }
+            refresh_bindings()?;
+            if pending.is_none() {
                 // A volatile primary may vanish on reboot. Preserve its verified incumbent
                 // in an empty durable slot before recording the intent or stopping Host.
                 if let Some((path, table)) = fallback.as_mut()
@@ -444,6 +510,14 @@ impl HandbackState {
                         return Err(route_io(error));
                     }
                 }
+                if let Some(receipt) = &self.recovery.handback {
+                    // Older lifecycle releases could have dropped this fence on spin-up.
+                    fl_wire::identity::ensure_decommissioned_session_id(
+                        env.home_override,
+                        &receipt.predecessor.to_string(),
+                    )
+                    .map_err(route_io)?;
+                }
                 self.recovery.handback = Some(HostedHandback {
                     generation: generation.into(),
                     predecessor: request.expected_incumbent_thread_id,
@@ -453,16 +527,38 @@ impl HandbackState {
                     predecessor_route: predecessor.clone(),
                     primary: primary.into(),
                     fallback: fallback.as_ref().map(|(path, _)| path.to_path_buf()),
+                    stop_boot_id: boot_id,
+                    runtime_released: false,
                     published: false,
                 });
                 save_hosted_respawn_state(store, id, &self.recovery, ACTOR)?;
+            } else if needs_exact_stop
+                && let Some(boot_id) = boot_id
+                && let Some(intent) = &mut self.recovery.handback
+                && intent.stop_boot_id.is_none()
+            {
+                // An older journal can record the boot only while the allocated Host matches.
+                intent.stop_boot_id = Some(boot_id);
+                save_hosted_respawn_state(store, id, &self.recovery, ACTOR)?;
             }
 
-            env.runtime
-                .stop_transfer_stream(Some(host), Some(&stream), id)?;
-            // With no epoch this inventory-only check requires the entire canonical
-            // slot to be free. A replacement epoch cannot slip through an exact stop.
-            env.runtime.stop_transfer_stream(Some(host), None, id)?;
+            if needs_exact_stop {
+                env.runtime
+                    .stop_transfer_stream(Some(&host), Some(&stream), id)?;
+            }
+            // A durable stop or a changed kernel boot still needs current inventory.
+            // An instance change alone cannot establish the fate of the old stream.
+            env.runtime.stop_transfer_stream(Some(&host), None, id)?;
+            if !runtime_released {
+                self.recovery
+                    .handback
+                    .as_mut()
+                    .expect("recorded stop intent")
+                    .runtime_released = true;
+                save_hosted_respawn_state(store, id, &self.recovery, ACTOR)?;
+            }
+            #[cfg(test)]
+            fail_at(HandbackFailure::SaveReleasedRecord)?;
             self.record.status = STATUS_DECOMMISSIONED.into();
             self.record.runtime_spawned = false;
             self.record.hydration_generation = None;
@@ -477,27 +573,24 @@ impl HandbackState {
                 &request.expected_incumbent_thread_id.to_string(),
             );
             persist_hosted_session(store, &self.record, ACTOR)?;
-        } else if env.runtime.preflight_implicit_spawn(&hosted_tmux_target(
-            &self.record.vendor,
-            &self.record.persona,
-        ))? != NativeSpawnAdmission::NativeVacant
-        {
-            return Err(conflict("the released supervisor runtime slot is occupied"));
+        } else {
+            if env.runtime.preflight_implicit_spawn(&hosted_tmux_target(
+                &self.record.vendor,
+                &self.record.persona,
+            ))? != NativeSpawnAdmission::NativeVacant
+            {
+                return Err(conflict("the released supervisor runtime slot is occupied"));
+            }
+            refresh_bindings()?;
         }
 
         // Host is stopped and the Store denies the old admission. Fence passive
         // rediscovery and dispatch before any external successor becomes visible.
         let old = request.expected_incumbent_thread_id.to_string();
-        let mut tombstones = load_decommissioned_session_ids(env.home_override);
-        if tombstones.insert(old.clone()) {
-            fl_wire::identity::save_decommissioned_session_ids(env.home_override, &tombstones)
-                .map_err(route_io)?;
-        }
-        if !load_decommissioned_session_ids(env.home_override).contains(&old) {
-            return Err(conflict(
-                "could not verify the archived predecessor tombstone",
-            ));
-        }
+        fl_wire::identity::ensure_decommissioned_session_id(env.home_override, &old)
+            .map_err(route_io)?;
+        #[cfg(test)]
+        fail_at(HandbackFailure::ClearTransfer)?;
         if self.recovery.transfer.take().is_some() {
             self.recovery.exit_evidence.clear_launch();
             save_hosted_respawn_state(store, id, &self.recovery, ACTOR)?;
@@ -513,6 +606,49 @@ impl HandbackState {
         }
         Ok(())
     }
+}
+
+fn sibling_has_live_pid(record: &HostedSessionRecord) -> bool {
+    record
+        .pid
+        .into_iter()
+        .chain(record.runtime_leader_pid)
+        .any(claude_pid_is_alive)
+}
+
+fn local_boot_id() -> Option<Uuid> {
+    let boot_id = crate::boot_reconcile::Host::current().boot_id?;
+    Uuid::parse_str(&boot_id).ok().filter(|id| !id.is_nil())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandbackFailure {
+    SaveReleasedRecord,
+    ClearTransfer,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_HANDBACK_FAILURE: std::cell::Cell<Option<HandbackFailure>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn fail_at(point: HandbackFailure) -> Result<(), LifecycleError> {
+    if TEST_HANDBACK_FAILURE.with(|failure| {
+        if failure.get() == Some(point) {
+            failure.take();
+            true
+        } else {
+            false
+        }
+    }) {
+        return Err(LifecycleError::Store(
+            "injected handback write failure".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn conflict(message: &str) -> LifecycleError {

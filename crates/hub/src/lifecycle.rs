@@ -8306,7 +8306,10 @@ where
             &hydration_ack_slug(&hydration_generation),
         );
     }
-    let dropped_ids = previous.as_ref().map(record_native_ids).unwrap_or_default();
+    let mut dropped_ids = previous.as_ref().map(record_native_ids).unwrap_or_default();
+    if let Some(receipt) = &respawn_state.handback {
+        dropped_ids.retain(|id| !receipt.archives(id));
+    }
     persist_hosted_session(store, &record, by)?;
     if will_spawn || !record.runtime_spawned {
         respawn_state.exit_evidence = HostedExitIncident::default();
@@ -8322,7 +8325,8 @@ where
         streaks.remove(&(env.home_override.map(Path::to_path_buf), session_id.clone()));
     });
     // The running record replaced any decommissioned one on this slug. Drop that
-    // tombstone before hydration, or discovery would hide the new session.
+    // tombstone before hydration, or discovery would hide a reused session. A
+    // published handback permanently archived its predecessor.
     refresh_decommission_tombstones_dropping(store, env.home_override, &dropped_ids);
     // A route left by another vendor would take the hydration prompt.
     if !scoped_transfer {
