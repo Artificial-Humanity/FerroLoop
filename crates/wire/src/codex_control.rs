@@ -164,7 +164,11 @@ impl CodexReadSession {
             .unwrap_or_default())
     }
 
-    fn archived_thread_exists(&mut self, thread_id: &str, cwd: &str) -> Result<bool, String> {
+    fn archived_thread_exists(
+        &mut self,
+        cwd: &str,
+        matches_id: impl Fn(&Value) -> bool,
+    ) -> Result<bool, String> {
         let mut cursor = None;
         let mut seen_cursors = HashSet::new();
         for _ in 0..10 {
@@ -185,9 +189,10 @@ impl CodexReadSession {
                 }
                 _ => return Err("invalid Codex archive cursor".into()),
             };
-            if data.iter().any(|thread| {
-                thread["id"].as_str() == Some(thread_id) && thread["cwd"].as_str() == Some(cwd)
-            }) {
+            if data
+                .iter()
+                .any(|thread| matches_id(&thread["id"]) && thread["cwd"].as_str() == Some(cwd))
+            {
                 return Ok(true);
             }
             if cursor.is_none() {
@@ -223,10 +228,12 @@ pub(crate) fn diagnose_unloaded_codex_thread(
         return None;
     }
     // Native replies, paths and lookup errors stay private.
-    Some(match session.archived_thread_exists(thread_id, cwd) {
-        Ok(true) => CodexThreadUnavailable::Archived,
-        _ => CodexThreadUnavailable::Unloaded,
-    })
+    Some(
+        match session.archived_thread_exists(cwd, |id| id.as_str() == Some(thread_id)) {
+            Ok(true) => CodexThreadUnavailable::Archived,
+            _ => CodexThreadUnavailable::Unloaded,
+        },
+    )
 }
 
 #[cfg(not(unix))]
@@ -235,6 +242,73 @@ pub(crate) fn diagnose_unloaded_codex_thread(
     _: DirectRouteBinding<'_>,
 ) -> Option<CodexThreadUnavailable> {
     None
+}
+
+/// A read-only Codex control connection. Prepare it before acquiring publication locks.
+pub struct CodexExternalRebindProof {
+    #[cfg(unix)]
+    session: CodexReadSession,
+}
+
+impl CodexExternalRebindProof {
+    #[cfg(not(unix))]
+    pub fn connect(_: Option<&Path>) -> Result<Self, String> {
+        Err("Codex control socket is unavailable on this platform".into())
+    }
+
+    #[cfg(unix)]
+    pub fn connect(home_override: Option<&Path>) -> Result<Self, String> {
+        let socket = resolve_control_socket_for_home(home_override)
+            .map_err(|error| error.to_string())?
+            .ok_or("Codex control socket is unavailable")?;
+        let session = CodexReadSession::connect(&socket, Duration::from_secs(3))?;
+        Ok(Self { session })
+    }
+
+    /// Confirm the archived incumbent followed by the loaded successor. The caller
+    /// supplies the vetted cwd allowlist and revalidates it under publication locks afterward.
+    #[cfg(unix)]
+    pub fn verify(
+        mut self,
+        incumbent: uuid::Uuid,
+        incumbent_cwds: &[&str],
+        successor: uuid::Uuid,
+        successor_cwd: &str,
+    ) -> Result<(), String> {
+        let matches_thread = |value: &Value, expected| {
+            value.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) == Some(expected)
+        };
+        let old = self.session.read_thread(&incumbent.to_string())?;
+        let old_cwd = old["cwd"]
+            .as_str()
+            .filter(|cwd| incumbent_cwds.contains(cwd))
+            .ok_or("Codex incumbent cwd does not match the registered binding")?;
+        if !matches_thread(&old["id"], incumbent)
+            || old["status"]["type"].as_str() != Some("notLoaded")
+        {
+            return Err("Codex did not return the exact unloaded incumbent".into());
+        }
+        if !self
+            .session
+            .archived_thread_exists(old_cwd, |id| matches_thread(id, incumbent))?
+        {
+            return Err("Codex archived thread list did not confirm the incumbent".into());
+        }
+
+        let new = self.session.read_thread(&successor.to_string())?;
+        if !matches_thread(&new["id"], successor) || new["cwd"].as_str() != Some(successor_cwd) {
+            return Err("Codex successor ID or cwd does not match the requested binding".into());
+        }
+        if !matches!(new["status"]["type"].as_str(), Some("idle" | "active")) {
+            return Err("Codex successor is not loaded".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub fn verify(self, _: uuid::Uuid, _: &[&str], _: uuid::Uuid, _: &str) -> Result<(), String> {
+        Err("Codex control socket is unavailable on this platform".into())
+    }
 }
 
 /// Queue status can expose the failure reason without disclosing a configured home path.
@@ -473,7 +547,8 @@ mod tests {
             });
             let mut session = CodexReadSession::connect(&socket, SHORT).unwrap();
             assert_eq!(
-                session.archived_thread_exists("thread-fixture", "/fixture"),
+                session
+                    .archived_thread_exists("/fixture", |id| id.as_str() == Some("thread-fixture")),
                 expected
             );
             drop(session);
@@ -553,6 +628,44 @@ mod tests {
             error,
             "could not read unambiguous Codex initialize evidence"
         );
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_rebind_refuses_duplicate_keys_in_archive_evidence() {
+        let dir = TempDir::new().unwrap();
+        let old = uuid::Uuid::from_u128(1);
+        let new = uuid::Uuid::from_u128(2);
+        let server = fake_server::spawn_at(
+            &dir.path()
+                .join(".codex/app-server-control/app-server-control.sock"),
+            move |conn| {
+                conn.handshake();
+                let initialize = conn.expect_json();
+                assert_eq!(initialize["method"], "initialize");
+                conn.send_text(&json!({"id":initialize["id"],"result":{}}).to_string());
+                assert_eq!(conn.expect_json()["method"], "initialized");
+                let read = conn.expect_json();
+                assert_eq!(read["method"], "thread/read");
+                conn.send_text(&json!({
+                    "id":read["id"],
+                    "result":{"thread":{"id":old, "cwd":"/project", "status":{"type":"notLoaded"}}}
+                }).to_string());
+                let archive = conn.expect_json();
+                assert_eq!(archive["method"], "thread/list");
+                conn.send_text(&format!(
+                    r#"{{"id":{},"result":{{"data":[{{"id":"{new}","id":"{old}","cwd":"/project"}}],"nextCursor":null}}}}"#,
+                    archive["id"]
+                ));
+                assert!(conn.read_client_frame().is_none());
+            },
+        );
+        let proof = CodexExternalRebindProof::connect(Some(dir.path())).unwrap();
+        let error = proof
+            .verify(old, &["/project"], new, "/project")
+            .unwrap_err();
+        assert!(error.contains("unambiguous Codex thread/list"), "{error}");
         server.join().unwrap();
     }
 

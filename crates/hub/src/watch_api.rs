@@ -29,7 +29,7 @@
 //!
 //! **Quota.** The vendor quota comes from the discovered sessions, read through the cached
 //! discovery path: the shared store snapshot ([`HubState::cached_discovery_snapshot`]) and the
-//! shared route scan (`discover_route_sessions_without_model_info`, served from the 2.5 s route
+//! shared route scan (`lookup_sessions`, served from the 2.5 s route
 //! cache), then each route session's quota (`quota_for_resolved_route`, whose account probes
 //! are cached for 60 s). That is what `/api/v1/sessions` reports as `quota_usage`, without the
 //! model lookups. It runs only when the watch cache is cold, so the transcript reads behind it
@@ -49,10 +49,7 @@ use fl_watch::{
 use serde_json::json;
 
 use crate::auth::HubAuthority;
-use crate::discovery::{
-    SessionQuotaUsage, TtlCache, discover_route_sessions_without_model_info,
-    quota_for_resolved_route,
-};
+use crate::discovery::{SessionQuotaUsage, TtlCache, lookup_sessions, quota_for_resolved_route};
 use crate::{DISCOVERY_SNAPSHOT_TTL, HttpRequest, HttpResponse, HubState};
 
 const SUMMARY: &str = "/api/v1/watch/summary";
@@ -283,7 +280,7 @@ pub(crate) fn discovered_quotas(state: &HubState) -> Vec<WatchQuotaWindow> {
     };
     let home = state.config.home_override.as_deref();
     let mut out = Vec::new();
-    for s in discover_route_sessions_without_model_info(&snap, home) {
+    for s in lookup_sessions(&snap, state.route_files()) {
         if s.source != "route" {
             continue;
         }

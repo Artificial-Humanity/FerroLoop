@@ -397,17 +397,16 @@ fn refresh_identities(state: &crate::HubState) -> anyhow::Result<()> {
             crate::lifecycle::list_hosted_sessions(&*store).unwrap_or_default(),
         )
     };
-    let mut identities: Vec<_> =
-        crate::discovery::usage_route_claims(&snap, state.config.home_override.as_deref())
-            .into_iter()
-            .map(|(session_id, persona, vendor)| IdentityMappingDocument {
-                session_id,
-                persona: Some(persona.clone()),
-                parent_id: None,
-                launch_time_ms: None,
-                provenance: format!("route:{vendor}:{persona}"),
-            })
-            .collect();
+    let mut identities: Vec<_> = crate::discovery::usage_route_claims(&snap, state.route_files())
+        .into_iter()
+        .map(|(session_id, persona, vendor)| IdentityMappingDocument {
+            session_id,
+            persona: Some(persona.clone()),
+            parent_id: None,
+            launch_time_ms: None,
+            provenance: format!("route:{vendor}:{persona}"),
+        })
+        .collect();
     for record in hosted {
         let mut native_ids = crate::lifecycle::record_native_ids(&record);
         if let Some(id) = record.vendor_session_id.as_deref()
