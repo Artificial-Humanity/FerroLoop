@@ -3445,6 +3445,10 @@ fn handle_post_state(
         Some(false) => SensitivityPatch::ClearSensitive,
         None => SensitivityPatch::Inherit,
     };
+    if fl_core::state::is_reserved_hosted_runtime_key(&scope, payload.concern(), &normalized_slug) {
+        return HttpResponse::json(403, json!({ "error": "reserved internal hub slug prefix" }));
+    }
+
     let by = obj
         .get("by")
         .and_then(Value::as_str)
@@ -13150,6 +13154,76 @@ mod tests {
             }));
             assert_eq!(handle_post_state(&store, &owner, &write).status, 403);
         }
+    }
+
+    #[test]
+    fn hosted_session_runtime_is_readable_but_cannot_be_written_through_state_api() {
+        let (_tmp, state) = roles_test_state();
+        let slug = "hosted-session-codex-ada";
+        let original = state
+            .open_store()
+            .unwrap()
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: slug.into(),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: json!("claimsentinel"),
+                    merge_mode: MergeMode::LastWriter,
+                }),
+                at: stamp::now(),
+                by: "lifecycle".into(),
+            })
+            .unwrap();
+        let post = |token, body: Value| {
+            roles_call(
+                &state,
+                "POST",
+                "/api/v1/state",
+                token,
+                Some(body.to_string().into_bytes()),
+            )
+        };
+        for token in ["peer-test-tok", "owner-test-tok"] {
+            for body in [
+                json!({"key": slug.to_ascii_uppercase(), "value": "replacement"}),
+                json!({
+                    "scope": "workspace", "slug": slug, "concern": "handoff",
+                    "payload": {"runtime": {"value": "replacement", "merge_mode": "last_writer"}},
+                }),
+            ] {
+                let (status, response) = post(token, body);
+                assert_eq!(status, 403, "{response}");
+                assert_eq!(response["error"], "reserved internal hub slug prefix");
+            }
+        }
+        for body in [
+            json!({"scope": "project:demo", "slug": slug, "value": "project runtime"}),
+            json!({"scope": "workspace", "slug": slug, "concern": "handoff", "summary": "handoff"}),
+        ] {
+            let (status, response) = post("peer-test-tok", body);
+            assert_eq!(status, 200, "{response}");
+        }
+
+        let (status, list) = roles_call(
+            &state,
+            "GET",
+            "/api/v1/state?scope=workspace&concern=runtime",
+            "peer-test-tok",
+            None,
+        );
+        assert_eq!(status, 200, "{list}");
+        assert_eq!(list["entries"], json!([&original]));
+        let (status, search) = roles_call(
+            &state,
+            "GET",
+            "/api/v1/state/search?q=claimsentinel&scope=workspace&concern=runtime",
+            "peer-test-tok",
+            None,
+        );
+        assert_eq!(status, 200, "{search}");
+        assert_eq!(search["total_hits"], 1);
+        assert_eq!(search["hits"][0]["entry"], json!(original));
     }
 
     fn sensitive_handoff_entry(n: u64) -> StateEntry {

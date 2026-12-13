@@ -524,12 +524,13 @@ fn internal_hosted_runtime_is_hidden_from_cli_and_mcp() {
     let hidden_slugs = prefixes()
         .map(|prefix| format!("{prefix}fixture"))
         .collect::<Vec<_>>();
+    let session_key = "hosted-session-codex-ada";
     let store = fl_store::open_store(&db).unwrap();
     let mut hidden = Vec::new();
     for key in hidden_slugs
         .iter()
         .map(String::as_str)
-        .chain(["visible-runtime"])
+        .chain(["visible-runtime", session_key])
     {
         let entry = store
             .upsert_state(UpsertStateArgs {
@@ -541,14 +542,18 @@ fn internal_hosted_runtime_is_hidden_from_cli_and_mcp() {
                     SensitivityPatch::Inherit
                 },
                 payload: StatePayload::Runtime(RuntimeEntry {
-                    value: json!("fixture recovered terminal output"),
+                    value: if key == session_key {
+                        json!("claimsentinel")
+                    } else {
+                        json!("fixture recovered terminal output")
+                    },
                     merge_mode: MergeMode::Conflict,
                 }),
                 at: fl_core::at::At::from_unix_millis(0),
                 by: "test".into(),
             })
             .unwrap();
-        if key != "visible-runtime" {
+        if key != "visible-runtime" && key != session_key {
             let handle = store
                 .handle_of(Kind::State, entry.id.iri())
                 .unwrap()
@@ -563,8 +568,14 @@ fn internal_hosted_runtime_is_hidden_from_cli_and_mcp() {
         .assert()
         .success();
     let list: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
-    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
-    assert_eq!(list[0]["slug"], "visible-runtime");
+    let mut visible: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["slug"].as_str().unwrap())
+        .collect();
+    visible.sort_unstable();
+    assert_eq!(visible, [session_key, "visible-runtime"]);
 
     let mcp_call = |name: &str, arguments: Value| -> (bool, String) {
         let request = json!({
@@ -586,6 +597,44 @@ fn internal_hosted_runtime_is_hidden_from_cli_and_mcp() {
     let (error, text) = mcp_call("state_list", json!({}));
     assert!(!error, "{text}");
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), list);
+
+    let out = fl(&cfg, &db, None)
+        .args(["state", "get", session_key, "--scope", "workspace"])
+        .args(["--concern", "runtime", "--history", "--json"])
+        .assert()
+        .success();
+    let history: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(
+        history["entry"]["payload"]["runtime"]["value"],
+        "claimsentinel"
+    );
+    let (error, text) = mcp_call(
+        "state_get",
+        json!({"id_or_key": session_key, "scope": "workspace", "concern": "runtime", "history": true}),
+    );
+    assert!(!error, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), history);
+    let results = search(
+        &cfg,
+        &db,
+        None,
+        &[
+            "claimsentinel",
+            "--scope",
+            "workspace",
+            "--concern",
+            "runtime",
+        ],
+    );
+    assert_eq!(slugs(&results), [session_key], "{results}");
+
+    fl(&cfg, &db, None)
+        .args(["state", "resolve", session_key, "--scope", "workspace"])
+        .args(["--concern", "runtime", "--by", "test", "--keep"])
+        .arg(history["entry"]["head_revision"].as_str().unwrap())
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("reserved"));
 
     for identifiers in &hidden {
         for id in identifiers {
@@ -614,11 +663,13 @@ fn internal_hosted_runtime_is_hidden_from_cli_and_mcp() {
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), cli);
     }
 
-    for prefix in prefixes() {
-        let absent_key = format!("{prefix}new").to_ascii_uppercase();
+    for key in prefixes()
+        .map(|prefix| format!("{prefix}new").to_ascii_uppercase())
+        .chain([session_key.to_ascii_uppercase()])
+    {
         fl(&cfg, &db, None)
             .args(["state", "runtime", "set", "--scope", "workspace"])
-            .args(["--key", &absent_key])
+            .args(["--key", &key])
             .args(["--value", "null", "--not-sensitive", "--by", "test"])
             .assert()
             .code(1)
@@ -626,7 +677,7 @@ fn internal_hosted_runtime_is_hidden_from_cli_and_mcp() {
         let (error, text) = mcp_call(
             "state_set_runtime",
             json!({
-                "scope": "workspace", "key": absent_key,
+                "scope": "workspace", "key": key,
                 "value": null, "clear_sensitive": true, "by": "test",
             }),
         );
@@ -636,13 +687,13 @@ fn internal_hosted_runtime_is_hidden_from_cli_and_mcp() {
     let (error, text) = mcp_call(
         "state_set_runtime",
         json!({
-            "scope": "project:demo", "key": hidden[0][0], "value": "ordinary project state", "by": "test",
+            "scope": "project:demo", "key": session_key, "value": "ordinary project state", "by": "test",
         }),
     );
     assert!(!error, "{text}");
     let (error, text) = mcp_call(
         "state_get",
-        json!({"scope": "project:demo", "id_or_key": hidden[0][0]}),
+        json!({"scope": "project:demo", "id_or_key": session_key}),
     );
     assert!(!error && text.contains("ordinary project state"), "{text}");
 
@@ -651,7 +702,7 @@ fn internal_hosted_runtime_is_hidden_from_cli_and_mcp() {
         &db,
         None,
         "workspace",
-        &hidden[1][0],
+        session_key,
         "ordinary workspace memory",
         "body",
     );

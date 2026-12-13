@@ -8,7 +8,7 @@ use fl_core::at::At;
 use fl_core::ferrowire::{DeliveryReceipt, DeliveryStatus, WireMessage};
 use fl_core::ids::{MessageId, StateId};
 use fl_core::iri::Iri;
-use fl_core::state::{StateRevision, StateScope, StateSyncCursor, is_internal_hosted_runtime_key};
+use fl_core::state::{StateRevision, StateScope, StateSyncCursor, is_reserved_hosted_runtime_key};
 use fl_core::store::{AgentRegistry, MessageStore, StateStore, StoreError, WorkflowStore};
 use fl_core::workflow::{WorkflowDef, WorkflowRun};
 use sha2::{Digest, Sha256};
@@ -887,7 +887,7 @@ where
         }
         // Keep legacy revisions in the remote snapshot for append-only verification.
         ordered_remote_revs
-            .retain(|rev| !is_internal_hosted_runtime_key(&rev.scope, rev.concern, &rev.slug));
+            .retain(|rev| !is_reserved_hosted_runtime_key(&rev.scope, rev.concern, &rev.slug));
         store.import_state_revisions(&ordered_remote_revs, now.clone())?;
         let imported_revisions = ordered_remote_revs.len();
 
@@ -940,7 +940,7 @@ where
         if !target.private {
             for entry in store.list_state(target.scope_filter.as_ref(), None)? {
                 if (entry.sensitive || entry.ever_sensitive)
-                    && !is_internal_hosted_runtime_key(&entry.scope, entry.concern, &entry.slug)
+                    && !is_reserved_hosted_runtime_key(&entry.scope, entry.concern, &entry.slug)
                 {
                     return Err(StateSyncError::Store(StoreError::SensitiveDisclosure(
                         entry.id,
@@ -960,7 +960,7 @@ where
             .into_iter()
             .map(|(_, r)| r)
             .filter(|r| target.scope_filter.as_ref().is_none_or(|sc| &r.scope == sc))
-            .filter(|r| !is_internal_hosted_runtime_key(&r.scope, r.concern, &r.slug))
+            .filter(|r| !is_reserved_hosted_runtime_key(&r.scope, r.concern, &r.slug))
             .filter(|r| !remote_rev_ids.contains(&r.revision_id))
             .collect();
 
@@ -1672,10 +1672,12 @@ mod tests {
     fn sync_preserves_legacy_hosted_runtime_history_without_importing_it() {
         let (_tmp, clone_a, clone_b) = setup_two_clones();
         let legacy_store = MemStore::default();
+        let session_slug = "hosted-session-codex-ada";
         let slugs = [HOSTED_RESPAWN_STATE_SLUG_PREFIX]
             .into_iter()
             .chain(HOSTED_VERSION_STATE_SLUG_PREFIXES)
             .map(|prefix| format!("{prefix}fixture"))
+            .chain([session_slug.into(), "hosted-session-codex-bea".into()])
             .collect::<Vec<_>>();
         let runtime = |scope, slug: &str, at| UpsertStateArgs {
             scope,
@@ -1711,13 +1713,39 @@ mod tests {
         store
             .upsert_state(runtime(StateScope::Workspace, &local_slug, 11))
             .unwrap();
-        // The same prefix under a project scope is ordinary syncable runtime state.
-        let ordinary = store
+        let local_session = store
+            .upsert_state(UpsertStateArgs {
+                sensitivity: SensitivityPatch::SetSensitive,
+                ..runtime(StateScope::Workspace, session_slug, 11)
+            })
+            .unwrap();
+        store
             .upsert_state(runtime(
-                StateScope::Project("fixture".into()),
-                &slugs[1],
+                StateScope::Workspace,
+                "hosted-session-codex-cy",
                 11,
             ))
+            .unwrap();
+        // Other scopes and concerns may use the same slug.
+        let project_runtime = store
+            .upsert_state(runtime(
+                StateScope::Project("fixture".into()),
+                session_slug,
+                11,
+            ))
+            .unwrap();
+        let workspace_handoff = store
+            .upsert_state(UpsertStateArgs {
+                payload: StatePayload::Handoff(HandoffEntry {
+                    summary: "Handoff fixture".into(),
+                    shipped: Vec::new(),
+                    in_flight: Vec::new(),
+                    blockers: Vec::new(),
+                    next_steps: Vec::new(),
+                    notes: None,
+                }),
+                ..runtime(StateScope::Workspace, session_slug, 11)
+            })
             .unwrap();
         let target = StateSyncTarget {
             repo_dir: clone_b,
@@ -1732,19 +1760,41 @@ mod tests {
         let report = sync_state(&store, &target, At::from_unix_millis(12)).unwrap();
         assert_eq!(report.previous_commit, Some(tip));
         assert_eq!(report.imported_revisions, 0);
-        assert_eq!(report.published_revisions, 1);
+        assert_eq!(report.published_revisions, 2);
         for slug in &slugs {
             assert_eq!(
                 store
                     .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, slug)
-                    .unwrap(),
-                None
+                    .unwrap()
+                    .as_ref(),
+                (slug == session_slug).then_some(&local_session)
             );
         }
-        assert_eq!(store.get_state(&ordinary.id).unwrap(), Some(ordinary));
+        let mirror = MemStore::starting_at(200);
+        let mirror_target = StateSyncTarget {
+            repo_dir: clone_a,
+            ..target.clone()
+        };
+        let mirror_report = sync_state(&mirror, &mirror_target, At::from_unix_millis(13)).unwrap();
+        assert_eq!(mirror_report.imported_revisions, 2);
+        assert_eq!(mirror_report.published_revisions, 0);
+        assert_eq!(
+            mirror.get_state(&project_runtime.id).unwrap(),
+            Some(project_runtime)
+        );
+        assert_eq!(
+            mirror.get_state(&workspace_handoff.id).unwrap(),
+            Some(workspace_handoff)
+        );
+        assert!(
+            mirror
+                .list_state(Some(&StateScope::Workspace), Some(StateConcern::Runtime))
+                .unwrap()
+                .is_empty()
+        );
         let verify = verify_state(&store, &target).unwrap();
         assert_eq!(verify.verified_commits, 2);
-        assert_eq!(verify.verified_revisions, slugs.len() + 1);
+        assert_eq!(verify.verified_revisions, slugs.len() + 2);
     }
 
     #[test]

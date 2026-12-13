@@ -235,10 +235,8 @@ pub enum StateConcern {
     Runtime,
 }
 
-/// Whether the state key belongs to local-only internal data: hosted lifecycle data, or a
-/// reserved authority key ([`crate::authority::AUTHORITY_SLUG_PREFIX`]) that only the Hub's
-/// Owner-only endpoints write. The generic state writers refuse these keys, and `fl state sync`
-/// neither exports nor imports them.
+/// Runtime keys hidden from generic state reads. Includes private hosted lifecycle data
+/// and Hub authority keys.
 pub fn is_internal_hosted_runtime_key(
     scope: &StateScope,
     concern: StateConcern,
@@ -250,6 +248,22 @@ pub fn is_internal_hosted_runtime_key(
             || slug.starts_with(NOTICE_STATE_SLUG_PREFIX)
             || is_hosted_version_state_slug(slug)
             || crate::authority::is_reserved_authority_slug(slug))
+}
+
+/// Runtime keys reserved from generic state writes and Git state sync. Hosted session
+/// assignments remain visible to generic reads, and lifecycle owns their persistence.
+pub fn is_reserved_hosted_runtime_key(
+    scope: &StateScope,
+    concern: StateConcern,
+    slug: &str,
+) -> bool {
+    const SESSION_PREFIX: &str = "hosted-session-";
+    is_internal_hosted_runtime_key(scope, concern, slug)
+        || (scope == &StateScope::Workspace
+            && concern == StateConcern::Runtime
+            && slug
+                .get(..SESSION_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SESSION_PREFIX)))
 }
 
 crate::wire::wire_names!(StateConcern as state_concern_wire {
