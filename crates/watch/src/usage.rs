@@ -298,28 +298,71 @@ pub enum Attribution {
     Ambiguous,
 }
 
+#[derive(Clone, Copy)]
+struct PersonaClaim<'a> {
+    label: &'a str,
+    legacy: bool,
+}
+
+impl PersonaClaim<'_> {
+    /// Prefer legacy display spelling, using lexical order to break casing ties.
+    fn preferred(self, other: Self) -> Self {
+        if (!other.legacy, other.label) < (!self.legacy, self.label) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedIdentity<'a> {
+    Persona(PersonaClaim<'a>),
+    Unattributed,
+    Ambiguous,
+}
+
+impl<'a> ResolvedIdentity<'a> {
+    fn merge(self, other: Self) -> Self {
+        use ResolvedIdentity::*;
+        match (self, other) {
+            (Ambiguous, _) | (_, Ambiguous) => Ambiguous,
+            (Unattributed, claim) | (claim, Unattributed) => claim,
+            (Persona(a), Persona(b)) if a.label.eq_ignore_ascii_case(b.label) => {
+                Persona(a.preferred(b))
+            }
+            (Persona(_), Persona(_)) => Ambiguous,
+        }
+    }
+
+    fn attribution(self) -> Attribution {
+        match self {
+            Self::Persona(claim) => Attribution::Persona(claim.label.into()),
+            Self::Unattributed => Attribution::Unattributed,
+            Self::Ambiguous => Attribution::Ambiguous,
+        }
+    }
+}
+
 struct SessionIdentity<'a> {
-    persona: Option<&'a str>,
+    persona: ResolvedIdentity<'a>,
     parent: Option<&'a str>,
 }
 
 fn session_identity<'a>(
     mappings: impl IntoIterator<Item = &'a IdentityMappingDocument>,
 ) -> Option<SessionIdentity<'a>> {
-    let mut legacy = None;
-    let mut history = None;
+    let mut resolved = ResolvedIdentity::Unattributed;
     let mut parent = None;
     for mapping in mappings {
-        if let Some(persona) = mapping.persona.as_deref() {
-            let label = if mapping
-                .provenance
-                .starts_with(HOSTED_NATIVE_PROVENANCE_PREFIX)
-            {
-                &mut history
-            } else {
-                &mut legacy
-            };
-            if *label.get_or_insert(persona) != persona {
+        if let Some(label) = mapping.persona.as_deref() {
+            resolved = resolved.merge(ResolvedIdentity::Persona(PersonaClaim {
+                label,
+                legacy: !mapping
+                    .provenance
+                    .starts_with(HOSTED_NATIVE_PROVENANCE_PREFIX),
+            }));
+            if matches!(resolved, ResolvedIdentity::Ambiguous) {
                 return None;
             }
         }
@@ -329,15 +372,8 @@ fn session_identity<'a>(
             return None;
         }
     }
-    // Exact hosted history stores the canonical spelling. Existing mappings can retain the
-    // display spelling for this native ID as long as the claims name the same persona.
-    if let (Some(legacy), Some(history)) = (legacy, history)
-        && !legacy.eq_ignore_ascii_case(history)
-    {
-        return None;
-    }
     Some(SessionIdentity {
-        persona: legacy.or(history),
+        persona: resolved,
         parent,
     })
 }
@@ -345,24 +381,19 @@ fn session_identity<'a>(
 pub fn resolve_persona(session: &str, mappings: &[IdentityMappingDocument]) -> Attribution {
     use std::collections::HashSet;
     let mut current = session;
-    let mut resolved: Option<String> = None;
+    let mut resolved = ResolvedIdentity::Unattributed;
     let mut seen = HashSet::new();
     loop {
-        if !seen.insert(current.to_owned()) {
+        if !seen.insert(current) {
             return Attribution::Ambiguous;
         }
         let Some(identity) = session_identity(mappings.iter().filter(|m| m.session_id == current))
         else {
             return Attribution::Ambiguous;
         };
-        if let Some(p) = identity.persona {
-            if resolved.as_deref().is_some_and(|old| old != p) {
-                return Attribution::Ambiguous;
-            }
-            resolved = Some(p.to_owned());
-        }
+        resolved = resolved.merge(identity.persona);
         let Some(parent) = identity.parent else {
-            return resolved.map_or(Attribution::Unattributed, Attribution::Persona);
+            return resolved.attribution();
         };
         current = parent;
     }
