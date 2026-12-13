@@ -215,6 +215,14 @@ pub(crate) fn handle_post_agent_recast(
         return HttpResponse::json(409, Value::Object(payload));
     }
 
+    // Under the registry authority guard, protect every assignment this write could change.
+    let changing = assignment_changes(&existing, &project, &body.role).then_some(&existing);
+    for affected in changing.into_iter().chain(&lead_before) {
+        if let Err(error) = crate::lifecycle::reject_pending_handback(&*store, &affected.name_key) {
+            return error_json(error.status(), &error.to_string());
+        }
+    }
+
     let at = stamp::now();
     let by = authority.actor_name().to_string();
     let (updated, guidance_requires_reforge) = match register_recast(
@@ -275,15 +283,19 @@ pub(crate) fn handle_post_agent_recast(
     HttpResponse::json(200, response)
 }
 
-/// Stage required guidance before changing the registry. Distinct assignment bindings keep
+fn assignment_changes(agent: &AgentRecord, project: &str, role: &AgentRole) -> bool {
+    agent.project != project || &agent.role != role
+}
+
+/// Stage required guidance before changing the registry. The caller handles assignment
+/// authorization under the registry authority guard. Distinct assignment bindings keep
 /// a previously effective marker intact if this registration fails. No prompt is dispatched.
 pub(crate) fn register_recast<S: AgentRegistry + StateStore>(
     store: &S,
     existing: &AgentRecord,
     args: RegisterAgentArgs,
 ) -> Result<(AgentRecord, bool), StoreError> {
-    let changed = existing.project != args.project || existing.role != args.role;
-    let required = if changed {
+    let required = if assignment_changes(existing, &args.project, &args.role) {
         crate::lifecycle::stage_recast_guidance(
             store,
             existing,
@@ -405,6 +417,113 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn pending_handback_refuses_assignment_changes_but_allows_metadata_recast() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let assigned = register(&state, "Ada", "ferroloop", AgentRole::Lead);
+        let mut frames = state.subscribe();
+        let released = {
+            let store = state.open_store().unwrap();
+            crate::lifecycle::handback_lifecycle_tests::seed_released_handback(
+                &store,
+                tmp.path(),
+                &assigned,
+                false,
+            )
+        };
+        let before = agent(&state, "ada").unwrap();
+        for request in [
+            json!({"project":"sonora", "role":"lead", "create_area":true}),
+            json!({"project":"ferroloop", "role":"assistant", "extra_areas":["research"], "create_area":true}),
+        ] {
+            let (status, body) = owner_recast(&state, "ada", &request);
+            assert_eq!(status, 409, "{body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("handback is pending")
+            );
+        }
+        assert_eq!(agent(&state, "ada"), Some(before));
+        assert!(area(&state, "sonora").is_none());
+        assert!(area(&state, "research").is_none());
+        assert!(recast_frames(&mut frames).is_empty());
+        {
+            let store = state.open_store().unwrap();
+            assert!(
+                !store
+                    .state_revisions_after(0)
+                    .unwrap()
+                    .iter()
+                    .any(|(_, revision)| { revision.slug.starts_with("recast-guidance-") })
+            );
+            assert_eq!(
+                crate::lifecycle::get_hosted_session_by_id(&*store, &released.session_id).unwrap(),
+                Some(released)
+            );
+        }
+
+        let (status, body) = owner_recast(
+            &state,
+            "ada",
+            &json!({"project":"ferroloop", "role":"lead", "extra_areas":["research"], "create_area":true}),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["guidance_requires_reforge"], false);
+        assert_eq!(body["agent"]["extra_areas"], json!(["research"]));
+        assert_eq!(agent(&state, "ada").unwrap().id, assigned.id);
+    }
+
+    #[test]
+    fn replacing_a_sitting_lead_waits_for_handback_publication() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let lead = register(&state, "Ada", "ferroloop", AgentRole::Lead);
+        let candidate = register(&state, "Bea", "sonora", AgentRole::Assistant);
+        let request = json!({
+            "project":"ferroloop", "role":"lead", "replace_lead":true,
+            "extra_areas":["research"], "create_area":true
+        });
+        let released = {
+            let store = state.open_store().unwrap();
+            crate::lifecycle::handback_lifecycle_tests::seed_released_handback(
+                &store,
+                tmp.path(),
+                &lead,
+                false,
+            )
+        };
+        let lead_before = agent(&state, "ada");
+        let (status, body) = owner_recast(&state, "bea", &request);
+        assert_eq!(status, 409, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("handback is pending")
+        );
+        assert_eq!(agent(&state, "ada"), lead_before);
+        assert_eq!(agent(&state, "bea"), Some(candidate));
+        assert!(area(&state, "research").is_none());
+
+        {
+            let store = state.open_store().unwrap();
+            let id = &released.session_id;
+            let mut recovery = crate::lifecycle::load_hosted_respawn_state(&*store, id).unwrap();
+            let mut receipt = serde_json::to_value(recovery.handback.take().unwrap()).unwrap();
+            receipt["published"] = json!(true);
+            recovery.handback = Some(serde_json::from_value(receipt).unwrap());
+            crate::lifecycle::save_hosted_respawn_state(&*store, id, &recovery, "fixture").unwrap();
+        }
+        let (status, body) = owner_recast(&state, "bea", &request);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["retires_lead"], "Ada");
+        assert_eq!(agent(&state, "ada").unwrap().status, AgentStatus::Retired);
+        assert_eq!(agent(&state, "bea").unwrap().role, AgentRole::Lead);
     }
 
     #[test]

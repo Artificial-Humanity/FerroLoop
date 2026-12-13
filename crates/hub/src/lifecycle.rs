@@ -5197,8 +5197,25 @@ fn delete_hosted_respawn_state<S: StateStore>(
     store: &S,
     session_id: &str,
 ) -> Result<(), LifecycleError> {
+    // Teardown fences pending handbacks before cleanup. Keep the completed receipt
+    // when discarding the mutable recovery state, including a later launch allocation.
+    let handback = match session_id.strip_prefix("codex:") {
+        Some(persona) => external_rebind::handback_for_persona(store, persona)?,
+        None => None,
+    };
     hosted_recovery_notice::discard_for_session(store, session_id)?;
     launch_versions::forget_session(store, session_id)?;
+    if let Some(receipt) = handback {
+        return save_hosted_respawn_state(
+            store,
+            session_id,
+            &HostedRespawnState {
+                handback: Some(receipt),
+                ..HostedRespawnState::default()
+            },
+            "hub:teardown",
+        );
+    }
     store.delete_state_by_key(
         &StateScope::Workspace,
         StateConcern::Runtime,
@@ -9096,6 +9113,13 @@ pub fn protect_hosted_launch(
     store: &fl_store::AnyStore,
 ) -> Result<RegistryAuthorityGuard, LifecycleError> {
     Ok(RegistryAuthorityGuard::acquire(store, true)?)
+}
+
+pub(crate) fn reject_pending_handback<S: StateStore>(
+    store: &S,
+    persona: &str,
+) -> Result<(), LifecycleError> {
+    external_rebind::reject_pending_handback(store, persona)
 }
 
 fn is_decommissioned(record: &HostedSessionRecord) -> bool {
@@ -13422,6 +13446,9 @@ mod launch_permission_tests;
 
 #[cfg(test)]
 mod restore_source_tests;
+
+#[cfg(test)]
+pub(crate) mod handback_lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
