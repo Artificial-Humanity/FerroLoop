@@ -9546,25 +9546,6 @@ pub(crate) fn refresh_decommission_tombstones_dropping<S: AgentRegistry + StateS
     let Ok(records) = list_hosted_sessions(store) else {
         return;
     };
-    let mut ids: BTreeSet<String> =
-        fl_wire::identity::load_decommissioned_session_ids(home_override)
-            .into_iter()
-            .filter(|id| is_native_session_id(id))
-            .collect();
-    for id in dropped_ids {
-        ids.remove(id);
-    }
-    for record in &records {
-        if !record.status.eq_ignore_ascii_case(STATUS_DECOMMISSIONED) {
-            ids.remove(&record.session_id);
-            if let Some(sid) = record.vendor_session_id.as_deref() {
-                ids.remove(sid);
-            }
-        }
-    }
-    for record in records {
-        ids.extend(record_native_ids(&record));
-    }
     let mut active_names = BTreeSet::new();
     let mut retired_candidates = BTreeSet::new();
     for agent in store.list_agents(None, true).unwrap_or_default() {
@@ -9582,8 +9563,25 @@ pub(crate) fn refresh_decommission_tombstones_dropping<S: AgentRegistry + StateS
         .difference(&active_names)
         .cloned()
         .collect();
-    let _ =
-        fl_wire::identity::save_decommissioned_tombstones(home_override, &ids, &retired_personas);
+    let _ = fl_wire::identity::update_decommissioned_session_ids(
+        home_override,
+        &retired_personas,
+        |ids| {
+            ids.retain(|id| is_native_session_id(id));
+            for id in dropped_ids {
+                ids.remove(id);
+            }
+            for record in &records {
+                if !record.status.eq_ignore_ascii_case(STATUS_DECOMMISSIONED) {
+                    ids.remove(&record.session_id);
+                    if let Some(sid) = record.vendor_session_id.as_deref() {
+                        ids.remove(sid);
+                    }
+                }
+            }
+            ids.extend(records.iter().flat_map(record_native_ids));
+        },
+    );
 }
 
 type DeadStreakKey = (Option<PathBuf>, String);
