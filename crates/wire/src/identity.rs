@@ -1039,6 +1039,134 @@ fn write_decommissioned_session_bytes(path: &Path, bytes: &[u8]) -> std::io::Res
     Ok(())
 }
 
+/// Add a native session tombstone and make it durable in every effective sidecar.
+///
+/// Handback calls this under its lifecycle and route writer locks. A failed
+/// publication can leave the persistent copy updated; retry syncs both again.
+pub fn ensure_decommissioned_session_id(
+    home_override: Option<&Path>,
+    session_id: &str,
+) -> io::Result<()> {
+    let primary = decommissioned_sessions_path(home_override);
+    let persistent = home_override
+        .is_none()
+        .then(persistent_decommissioned_sessions_path)
+        .flatten();
+    ensure_decommissioned_session_id_at(&primary, persistent.as_deref(), session_id)
+}
+
+fn ensure_decommissioned_session_id_at(
+    primary: &Path,
+    persistent: Option<&Path>,
+    session_id: &str,
+) -> io::Result<()> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty session id",
+        ));
+    }
+    let persistent = persistent.filter(|&path| path != primary);
+    let primary_payload = read_decommissioned_tombstones_strict(primary)?;
+    let persistent_payload = persistent
+        .map(read_decommissioned_tombstones_strict)
+        .transpose()?
+        .flatten();
+
+    // Seed a missing sidecar from its peer so the new file retains tombstones
+    // discovery could see before this update. Existing copies keep their own data.
+    if let Some(path) = persistent {
+        let payload = persistent_payload
+            .as_ref()
+            .or(primary_payload.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        publish_decommissioned_session_id(path, payload, session_id)?;
+    }
+    publish_decommissioned_session_id(
+        primary,
+        primary_payload.or(persistent_payload).unwrap_or_default(),
+        session_id,
+    )
+}
+
+fn read_decommissioned_tombstones_strict(
+    path: &Path,
+) -> io::Result<Option<serde_json::Map<String, Value>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // Follow an existing link for the read. A dangling link fails this check.
+    let metadata = if metadata.is_symlink() {
+        fs::metadata(path)?
+    } else {
+        metadata
+    };
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular decommission sidecar", path.display()),
+        ));
+    }
+    let raw = fs::read(path)?;
+    let payload: serde_json::Map<String, Value> =
+        serde_json::from_slice(&raw).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {error}", path.display()),
+            )
+        })?;
+    for field in ["session_ids", "retired_personas"] {
+        if let Some(value) = payload.get(field)
+            && !value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {field} must be an array of strings", path.display()),
+            ));
+        }
+    }
+    Ok(Some(payload))
+}
+
+fn publish_decommissioned_session_id(
+    path: &Path,
+    mut payload: serde_json::Map<String, Value>,
+    session_id: &str,
+) -> io::Result<()> {
+    let ids = payload
+        .entry("session_ids")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .expect("strictly read session ids are an array");
+    if !ids
+        .iter()
+        .any(|id| id.as_str().map(str::trim) == Some(session_id))
+    {
+        ids.push(Value::String(session_id.to_owned()));
+    }
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(io::Error::other)?;
+    let prepared = PreparedRouteSave::new(path, &bytes)?;
+    let parent = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()?;
+    let directory = fs::File::open(&parent)?;
+    prepared.publish()?;
+    directory.sync_all()?;
+    // A previous attempt or the atomic writer can have created ancestors
+    // whose directory entries are still unsynced.
+    for directory in parent.ancestors().skip(1) {
+        fs::File::open(directory)?.sync_all()?;
+    }
+    Ok(())
+}
+
 fn read_decommissioned_sessions_value_from(
     primary: &Path,
     fallback: Option<&Path>,
@@ -13735,6 +13863,75 @@ mod tests {
         assert_eq!(
             load_retired_personas(Some(&home)),
             BTreeSet::from(["ada".to_string()])
+        );
+    }
+
+    #[test]
+    fn ensure_decommissioned_session_id_rejects_a_malformed_copy() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("primary.json");
+        let persistent = tmp.path().join("persistent.json");
+        let valid = r#"{"session_ids":["archived"],"retired_personas":["ada"]}"#;
+        for malformed in ["", "{", r#"{"session_ids":"archived"}"#] {
+            fs::write(&primary, valid).unwrap();
+            fs::write(&persistent, malformed).unwrap();
+            let error =
+                ensure_decommissioned_session_id_at(&primary, Some(&persistent), "archived")
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read_to_string(&primary).unwrap(), valid);
+            assert_eq!(fs::read_to_string(&persistent).unwrap(), malformed);
+        }
+    }
+
+    #[test]
+    fn ensure_decommissioned_session_id_repairs_a_partial_publication() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("primary.json");
+        let persistent = tmp.path().join("persistent.json");
+        let mut primary_payload = serde_json::json!({
+            "session_ids": ["primary-old"],
+            "retired_personas": ["ada"],
+            "metadata": {"source": "primary"},
+        });
+        let persistent_payload = serde_json::json!({
+            "session_ids": ["persistent-old", "archived"],
+            "retired_personas": ["fiona"],
+            "metadata": {"source": "persistent"},
+        });
+        fs::write(&primary, primary_payload.to_string()).unwrap();
+        fs::write(&persistent, persistent_payload.to_string()).unwrap();
+
+        primary_payload["session_ids"] = serde_json::json!(["primary-old", "archived"]);
+        for _ in 0..2 {
+            ensure_decommissioned_session_id_at(&primary, Some(&persistent), "archived").unwrap();
+            let read = |path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(&primary), primary_payload);
+            assert_eq!(read(&persistent), persistent_payload);
+        }
+    }
+
+    #[test]
+    fn ensure_decommissioned_session_id_seeds_a_missing_primary() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("runtime/primary.json");
+        let persistent = tmp.path().join("persistent.json");
+        fs::write(
+            &persistent,
+            r#"{"session_ids":["older"],"retired_personas":["ada"],"metadata":{"keep":true}}"#,
+        )
+        .unwrap();
+
+        ensure_decommissioned_session_id_at(&primary, Some(&persistent), "archived").unwrap();
+        let read = |path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(read(&primary), read(&persistent));
+        assert_eq!(
+            read(&primary),
+            serde_json::json!({
+                "session_ids": ["older", "archived"],
+                "retired_personas": ["ada"],
+                "metadata": {"keep": true},
+            }),
         );
     }
 
