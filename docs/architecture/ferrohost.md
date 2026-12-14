@@ -137,7 +137,10 @@ All contracts are in `ferrohost-contracts`. That crate depends on no FerroLoop c
   The [test sandbox](../test-sandbox.md) uses the tracked Host files in a current checkout.
 * `ferrohost-contracts` uses semantic versions. A change that breaks a contract is a major version.
   The host protocol keeps its own major and minor handshake and feature bits.
-* CI checks the integrated platform and the FerroHost workspace on Linux, macOS and Windows.
+* CI runs full workspace tests, Clippy, and formatting checks for the root workspace on Linux.
+  It runs the same checks for the FerroHost workspace on Linux, macOS, and Windows.
+  The macOS and Windows jobs also check root formatting, and Windows runs targeted
+  `fl-browse` checks.
 
 ### Alternative: adapters as separate processes
 
