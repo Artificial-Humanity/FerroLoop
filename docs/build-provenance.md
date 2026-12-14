@@ -179,3 +179,11 @@ The UI build writes the file; its expected shape is:
 ```json
 { "commit": "<git rev-parse HEAD>", "build_time_unix": 1793683400, "version": "0.1.0" }
 ```
+
+## Standalone FerroHost
+
+For a standalone FerroHost checkout with a separate Git directory, set `core.worktree` in that
+Git directory's config to the absolute path of the checkout. A default `git init --separate-git-dir`
+can leave the metadata without a backlink, so the build can report `unknown` provenance. After
+setting `core.worktree`, run a fresh Cargo build to restore the stamp. Linked worktrees created
+with `git worktree add` already have the backlink.
