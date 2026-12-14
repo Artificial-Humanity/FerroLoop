@@ -4,9 +4,7 @@ This walks through gating one real action — a config file has to parse before 
 allowed to call a build "ready to launch" — from an empty database to a refused launch and
 back to an allowed one. The walkthrough transcripts show output from the versions listed below.
 
-The product is **FerroLoop**. The command you type is `fl` — a short handle, the way
-Claude Code's is `claude`. This document uses "FerroLoop" in prose and `fl` in every
-transcript.
+FerroLoop's **Agent Orchestration Platform** uses the `fl` command.
 
 **Versions this document's output came from:**
 
@@ -27,12 +25,13 @@ whatever program you point a gate at actually exists on your machine before you 
 
 ## 1. Build it
 
-From a checkout of this repository:
+Clone the repository and build from its root.
 
-```
-$ git submodule update --init -- submodules/FerroHost
+```console
+$ git clone https://github.com/FerroLoop/Agent-Orchestration-Platform.git
+$ cd Agent-Orchestration-Platform
 $ cargo build --release
-   Compiling fl-cli v0.1.0 (/path/to/FerroLoop/crates/cli)
+   Compiling fl-cli v0.1.0 (/path/to/Agent-Orchestration-Platform/crates/cli)
     Finished `release` profile [optimized] target(s) in 0.82s
 ```
 
@@ -259,7 +258,7 @@ subtree and rolls unread and attention badges into the parent row. The parent li
 the display. Project configuration, agent membership, and access are resolved for each
 project. Renaming a linked project and changing a project's parent are tracked separately.
 A directory-backed project's filesystem path remains editable in Projects settings.
-[Project hierarchy #310](https://github.com/Artificial-Humanity/FerroLoop/issues/310)
+[Project hierarchy #310](https://github.com/FerroLoop/Agent-Orchestration-Platform/issues/310)
 
 Upgrade store readers, writers, and registry replicas before sending `raise_format: true`
 for the first parent link. That write raises the workspace store to schema 10. Before writing
@@ -911,7 +910,7 @@ including roots outside the workspace. When a launch needs to resolve its direct
 unavailable, or ambiguous binding now refuses it; previously it launched with no cwd selected.
 An unparseable configuration now also refuses instead of falling back to the catalog or a
 workspace directory. A restart with a persisted cwd, or a launch with an explicit cwd, uses it without this resolution.
-Add this field to a live configuration only after every running FerroLoop process accepts it,
+Add this field to a live configuration only after every running platform process accepts it,
 and remove it before rolling back to an older build. Older `fl host` commands silently fall
 back to the default store when they cannot parse this field; that may be a different store
 from the one named by `[state].store`.
@@ -1048,27 +1047,22 @@ Vault when it looks for a key. Each read is written to `gate-audit.jsonl` beside
 For the `my-vllm` example, `fl vault set VLLM_API_KEY --stdin --host 127.0.0.1
 --allow-private-network` stores a key that only that address can receive.
 
-## Submodules
+## Repository layout
 
-The FerroLoop build uses the host daemon, protocol and adapter contracts from the pinned
-`submodules/FerroHost` checkout. Each repository has its own Cargo workspace and lockfile.
-FerroLoop consumes those crates through relative path dependencies. Its architecture scan
-includes FerroHost when present.
+A standard clone includes all seven component source trees under `components/`. Build
+the integrated platform from the repository root with `cargo build --release`. Its Cargo
+workspace uses the host daemon, protocol, contracts, and native adapters directly from
+`components/FerroHost`. The architecture scan includes FerroHost.
 
-Six other repositories hold standalone extractions of FerroDeck, FerroStore, FerroState,
-FerroWire, FerroTrack and FerroGate. Their submodules are optional. The build uses the
-implementations in the FerroLoop tree, and the default architecture scan skips these submodules.
-`.gitmodules` lists the HTTPS URLs for all seven repositories.
+FerroDeck, FerroGate, FerroState, FerroStore, FerroTrack, and FerroWire each have an
+independent Cargo workspace under `components/`. To build one on its own, use its
+`Cargo.toml` with Cargo's `--manifest-path`. The standalone FerroDeck UI package is in
+`components/FerroDeck/ui/`. The integrated build still uses the root `crates/` and `ui/`
+sources for these six components. The [component table](../README.md#the-ferro-suite)
+maps each one to its integrated source paths.
 
-```console
-$ git clone https://github.com/Artificial-Humanity/FerroLoop.git
-$ cd FerroLoop
-$ git submodule update --init -- submodules/FerroHost
-$ git submodule status                                 # the pinned commits
-```
-
-To propose a different pin, check out the intended child commit, run the parent and child
-checks, then commit the changed `submodules/<Name>` entry in FerroLoop.
+For older revisions that pin a separate FerroHost checkout, see the
+[legacy source-install instructions](installer.md#installing-older-revisions-with-a-pinned-ferrohost-submodule).
 
 ## Project Director role
 

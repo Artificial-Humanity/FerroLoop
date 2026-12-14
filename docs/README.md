@@ -1,7 +1,7 @@
-# FerroLoop documentation
+# Agent Orchestration Platform documentation
 
-Public documentation for FerroLoop. Everything in this directory is published with the
-repository. [AGENTS.md](../AGENTS.md) says where the private working notes live and what belongs
+Public documentation for FerroLoop's Agent Orchestration Platform. Everything here is
+published with the repository. [AGENTS.md](../AGENTS.md) says where the private working notes live and what belongs
 in them instead.
 
 File naming in this directory follows
@@ -106,7 +106,7 @@ In addition to the guides above, `fl --help` documents the full command surface:
 
 These stay at the repository root and are not duplicated here:
 
-* [README.md](../README.md) — what FerroLoop is, the Ferro Suite, and how to build it.
+* [README.md](../README.md) — the platform, its components, and how to build it.
 * [AGENTS.md](../AGENTS.md) — working rules, stack matrix, and conventions.
 * [WORKFLOW.md](../WORKFLOW.md) — branching, review, and landing on `main`.
 * [PERSONA.md](../PERSONA.md) — the developer persona.
