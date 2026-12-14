@@ -524,6 +524,7 @@ output goes to `build.log` (bounded at 32 MiB per step). The environment is an a
 | `CARGO_HOME`, `RUSTUP_HOME` | the caller's if absolute; else `~/.cargo`, `~/.rustup` when they exist |
 | `RUSTUP_TOOLCHAIN`, `CARGO_NET_OFFLINE`, `SSL_CERT_FILE`, `SSL_CERT_DIR` | the caller's, if set |
 | `HOME`, `XDG_CONFIG_HOME`, `TMPDIR` | inside the build directory |
+| `CARGO_TARGET_DIR` | `<build-dir>/src/target` |
 | `SOURCE_DATE_EPOCH` | the commit time (the caller's value is ignored) |
 | `CARGO_TERM_COLOR=never`, `CARGO_INCREMENTAL=0`, `LC_ALL=C` | fixed |
 | `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_NO_REPLACE_OBJECTS=1`, `GIT_CEILING_DIRECTORIES` | fixed |
