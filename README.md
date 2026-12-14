@@ -46,7 +46,7 @@ ledger are options you turn on per project.
 
 ## The Ferro Suite
 
-Seven Ferro Suite sub-projects have their own repositories. The FerroLoop build uses FerroHost
+Eight Ferro Suite sub-projects have their own repositories. The FerroLoop build uses FerroHost
 from its pinned submodule. This repository builds and tests the integrated implementations of
 the other subsystems. FerroState's standalone crate is a facade over `fl-core` and `fl-store`.
 
@@ -59,7 +59,7 @@ the other subsystems. FerroState's standalone crate is a facade over `fl-core` a
 | [FerroWire](https://github.com/Artificial-Humanity/FerroWire) | [ferroloop.ai/ferrowire](https://ferroloop.ai/ferrowire) | Agent-to-agent messaging transport: the local daemon, peer relay, route table and push to vendor CLIs. Its message model and mailbox traits come from `fl-core`. | `crates/wire` | `submodules/FerroWire` |
 | [FerroTrack](https://github.com/Artificial-Humanity/FerroTrack) | [ferroloop.ai/ferrotrack](https://ferroloop.ai/ferrotrack) | Two-tier tracking: GitHub Issues as a tier, the `fl/ledger` branch, and the pull-request client. | `crates/github` | `submodules/FerroTrack` |
 | [FerroGate](https://github.com/Artificial-Humanity/FerroGate) | [ferroloop.ai/ferrogate](https://ferroloop.ai/ferrogate) | The zero-knowledge secrets vault, credential proxy and API-to-MCP gateway. | `crates/gate` | `submodules/FerroGate` |
-| FerroWatch | [ferroloop.ai/ferrowatch](https://ferroloop.ai/ferrowatch) | Observability and monitoring. It has no repository of its own. The `fl-watch` crate computes telemetry rollups, agent liveness and alerts, and balances subscription usage; the `fl watch` CLI (`status`, `rollups`, `liveness`, `alerts`, `balance`) and the hub's `/api/v1/watch/*` routes serve them. | `crates/watch`, `fl watch` in `crates/cli`, `crates/hub` (`watch_api.rs`, `balance_api.rs`) | |
+| [FerroWatch](https://github.com/Artificial-Humanity/FerroWatch) | [ferroloop.ai/ferrowatch](https://ferroloop.ai/ferrowatch) | Observability and monitoring. The `fl-watch` crate computes telemetry rollups, agent liveness and alerts, and balances subscription usage; the `fl watch` CLI (`status`, `rollups`, `liveness`, `alerts`, `balance`) and the hub's `/api/v1/watch/*` routes serve them. The move to the standalone repository is in progress. | `crates/watch`, `fl watch` in `crates/cli`, `crates/hub` (`watch_api.rs`, `balance_api.rs`) | |
 
 The build uses the pinned FerroHost submodule. The six other repositories under `submodules/`
 are optional. See [Submodules](docs/getting-started.md#submodules).
