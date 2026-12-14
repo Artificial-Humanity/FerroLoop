@@ -1,0 +1,10 @@
+[package]
+name = "ferrohost-codex-config-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Codex launch configuration layout and project trust syntax"
+
+[dependencies]
+toml.workspace = true

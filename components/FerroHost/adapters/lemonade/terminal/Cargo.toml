@@ -1,0 +1,11 @@
+[package]
+name = "ferrohost-lemonade-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Lemonade terminal launch behavior"
+
+[dependencies]
+ferrohost-contracts = { path = "../../../contracts" }

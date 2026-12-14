@@ -1,0 +1,13 @@
+[package]
+name = "ferrohost-claude-settings-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Pure Claude Code settings document and inline syntax"
+
+[dependencies]
+ferrohost-contracts = { path = "../../../contracts" }
+ferrohost-tool-permission-syntax = { path = "../../tool-permission-syntax" }
+serde_json.workspace = true

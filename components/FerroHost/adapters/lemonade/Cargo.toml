@@ -1,0 +1,15 @@
+[package]
+name = "ferrohost-adapter-lemonade"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Lemonade's FerroHost adapter"
+
+[dependencies]
+ferrohost-adapter-support = { path = "../support" }
+ferrohost-contracts = { path = "../../contracts" }
+ferrohost-lemonade-model-evidence = { path = "model-evidence" }
+ferrohost-lemonade-terminal = { path = "terminal" }
+serde_json.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "ferrohost-adapter-local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "FerroHost model catalog for locally hosted engines"
+
+[dependencies]
+ferrohost-adapter-lemonade = { path = "../lemonade" }
+ferrohost-adapter-ollama = { path = "../ollama" }
+ferrohost-adapter-support = { path = "../support" }
+ferrohost-contracts = { path = "../../contracts" }
+# The transport uses ureq's unversioned resolver and connector traits.
+ureq = "=3.4.2"
+
+[dev-dependencies]
+flate2 = "1.1"

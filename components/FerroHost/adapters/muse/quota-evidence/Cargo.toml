@@ -1,0 +1,11 @@
+[package]
+name = "ferrohost-muse-quota-evidence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Muse account quota command and allowance fields"
+
+[dependencies]
+serde_json.workspace = true

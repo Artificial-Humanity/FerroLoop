@@ -1,0 +1,24 @@
+[package]
+name = "ferrohost-adapter-registry"
+description = "Stock registries of FerroHost native adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ferrohost-adapter-antigravity = { path = "../adapters/antigravity" }
+ferrohost-adapter-claude = { path = "../adapters/claude" }
+ferrohost-adapter-codex = { path = "../adapters/codex" }
+ferrohost-adapter-grok = { path = "../adapters/grok" }
+ferrohost-adapter-lemonade = { path = "../adapters/lemonade" }
+ferrohost-adapter-muse = { path = "../adapters/muse" }
+ferrohost-adapter-ollama = { path = "../adapters/ollama" }
+ferrohost-antigravity-attempt = { path = "../adapters/antigravity/attempt" }
+ferrohost-claude-attempt = { path = "../adapters/claude/attempt" }
+ferrohost-codex-attempt = { path = "../adapters/codex/attempt" }
+ferrohost-codex-terminal = { path = "../adapters/codex/terminal" }
+ferrohost-contracts = { path = "../contracts" }
+ferrohost-grok-attempt = { path = "../adapters/grok/attempt" }
+ferrohost-muse-attempt = { path = "../adapters/muse/attempt" }

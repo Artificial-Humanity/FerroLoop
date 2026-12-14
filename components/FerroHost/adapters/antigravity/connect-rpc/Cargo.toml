@@ -1,0 +1,15 @@
+[package]
+name = "ferrohost-antigravity-connect-rpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Antigravity language-server requests and loopback transport"
+
+[features]
+trajectory-delete = ["dep:ureq"]
+
+[dependencies]
+serde_json.workspace = true
+ureq = { version = "3.4", optional = true }

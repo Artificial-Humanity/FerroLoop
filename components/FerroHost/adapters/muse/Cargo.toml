@@ -1,0 +1,17 @@
+[package]
+name = "ferrohost-adapter-muse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Muse Code's FerroHost adapter"
+
+[dependencies]
+ferrohost-adapter-support = { path = "../support" }
+ferrohost-contracts = { path = "../../contracts" }
+ferrohost-muse-mcp-target = { path = "mcp-target" }
+ferrohost-muse-model-evidence = { path = "model-evidence" }
+ferrohost-muse-terminal = { path = "terminal" }
+serde_json.workspace = true
+tempfile.workspace = true

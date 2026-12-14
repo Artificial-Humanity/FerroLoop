@@ -1,0 +1,15 @@
+[package]
+name = "ferrohost-adapter-antigravity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Antigravity vendor adapter for FerroHost"
+
+[dependencies]
+ferrohost-antigravity-mcp-target = { path = "mcp-target" }
+ferrohost-antigravity-model-evidence = { path = "model-evidence" }
+ferrohost-antigravity-route-evidence = { path = "route-evidence" }
+ferrohost-antigravity-terminal = { path = "terminal" }
+ferrohost-contracts = { path = "../../contracts" }

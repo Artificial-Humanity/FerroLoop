@@ -1,0 +1,12 @@
+[package]
+name = "ferrohost-gemini-generate-content"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Gemini GenerateContent API request and reply formats"
+
+[dependencies]
+ferrohost-contracts = { path = "../../../contracts" }
+serde_json.workspace = true

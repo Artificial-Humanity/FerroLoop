@@ -1,0 +1,11 @@
+[package]
+name = "ferrohost-muse-model-evidence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Muse model catalog decoding"
+
+[dependencies]
+serde_json.workspace = true

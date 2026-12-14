@@ -1,0 +1,11 @@
+[package]
+name = "ferrohost-ollama-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native Ollama terminal launch behavior"
+
+[dependencies]
+ferrohost-contracts = { path = "../../../contracts" }

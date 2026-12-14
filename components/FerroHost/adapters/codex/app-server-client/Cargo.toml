@@ -1,0 +1,24 @@
+[package]
+name = "ferrohost-codex-app-server-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Local Unix RPC client for Codex app-server control"
+
+[features]
+test-support = []
+
+[target.'cfg(unix)'.dependencies]
+base64.workspace = true
+ferrohost-codex-app-server-protocol = { path = "../app-server-protocol" }
+libc.workspace = true
+ring.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2 = "0.6"
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "ferrohost-grok-mcp-target"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Grok project MCP target and native server fields"
+
+[dependencies]
+ferrohost-contracts = { path = "../../../contracts" }
+ferrohost-mcp-rendering = { path = "../../mcp-rendering" }

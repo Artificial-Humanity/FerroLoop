@@ -1,0 +1,94 @@
+[workspace]
+members = [
+    "adapters/allowance-window-evidence",
+    "adapters/antigravity",
+    "adapters/antigravity/attempt",
+    "adapters/antigravity/connect-rpc",
+    "adapters/antigravity/mcp-target",
+    "adapters/antigravity/model-evidence",
+    "adapters/antigravity/permission-syntax",
+    "adapters/antigravity/route-evidence",
+    "adapters/antigravity/terminal",
+    "adapters/antigravity/transcript-evidence",
+    "adapters/claude",
+    "adapters/claude/attempt",
+    "adapters/claude/mcp-target",
+    "adapters/claude/messages",
+    "adapters/claude/model-evidence",
+    "adapters/claude/quota-evidence",
+    "adapters/claude/route-evidence",
+    "adapters/claude/session-maintenance",
+    "adapters/claude/settings-syntax",
+    "adapters/claude/terminal",
+    "adapters/claude/transcript-evidence",
+    "adapters/codex",
+    "adapters/codex/app-server-client",
+    "adapters/codex/app-server-protocol",
+    "adapters/codex/attempt",
+    "adapters/codex/config-syntax",
+    "adapters/codex/mcp-target",
+    "adapters/codex/model-evidence",
+    "adapters/codex/permission-syntax",
+    "adapters/codex/route-evidence",
+    "adapters/codex/terminal",
+    "adapters/codex/transcript-evidence",
+    "adapters/codex/usage-evidence",
+    "adapters/gemini/generate-content",
+    "adapters/grok",
+    "adapters/grok/attempt",
+    "adapters/grok/mcp-target",
+    "adapters/grok/model-evidence",
+    "adapters/grok/permission-syntax",
+    "adapters/grok/quota-evidence",
+    "adapters/grok/route-evidence",
+    "adapters/grok/terminal",
+    "adapters/grok/transcript-evidence",
+    "adapters/lemonade",
+    "adapters/lemonade/model-evidence",
+    "adapters/lemonade/terminal",
+    "adapters/local",
+    "adapters/mcp-rendering",
+    "adapters/muse",
+    "adapters/muse/attempt",
+    "adapters/muse/mcp-target",
+    "adapters/muse/model-evidence",
+    "adapters/muse/permission-syntax",
+    "adapters/muse/quota-evidence",
+    "adapters/muse/route-evidence",
+    "adapters/muse/terminal",
+    "adapters/muse/transcript-evidence",
+    "adapters/ollama",
+    "adapters/ollama/model-evidence",
+    "adapters/ollama/terminal",
+    "adapters/openai/chat-completions",
+    "adapters/support",
+    "adapters/tool-permission-syntax",
+    "contracts",
+    "host",
+    "proto",
+    "registry",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+libc = "0.2"
+ring = "0.17"
+semver = "1.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.10"
+tempfile = "3.27.0"
+thiserror = "2.0.20"
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "process", "time"] }
+toml = "1.1"
+
+[profile.dev.package.sha2]
+opt-level = 3

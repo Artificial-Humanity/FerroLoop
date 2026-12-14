@@ -1,0 +1,12 @@
+[package]
+name = "ferrohost-openai-chat-completions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Native OpenAI-compatible Chat Completions request and reply formats"
+
+[dependencies]
+ferrohost-contracts = { path = "../../../contracts" }
+serde_json.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "ferrohost-codex-app-server-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "WebSocket frame codec for Codex app-server control"
