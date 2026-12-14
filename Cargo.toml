@@ -1,12 +1,12 @@
 [workspace]
 members = ["crates/core", "crates/store", "crates/exec", "crates/cli", "crates/github", "crates/mcp", "crates/wire", "crates/hub", "crates/gate", "crates/watch", "crates/install", "crates/browse", "crates/vendor-adapters", "crates/vendor-adapter-compat"]
-# Optional submodules are excluded from the workspace and architecture scan.
-# FerroHost has its own workspace and supplies the required path dependencies.
-exclude = ["submodules/FerroDeck", "submodules/FerroGate", "submodules/FerroHost", "submodules/FerroState", "submodules/FerroStore", "submodules/FerroTrack", "submodules/FerroWire"]
+# Components keep their own layouts outside the root Cargo workspace.
+# Architecture checks include FerroHost, which supplies required path dependencies.
+exclude = ["components/FerroDeck", "components/FerroGate", "components/FerroHost", "components/FerroState", "components/FerroStore", "components/FerroTrack", "components/FerroWire"]
 resolver = "3"
 
 [workspace.metadata.ferroloop.architecture]
-include = ["submodules/FerroHost"]
+include = ["components/FerroHost"]
 
 [workspace.package]
 edition = "2024"

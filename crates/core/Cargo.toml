@@ -6,21 +6,21 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-ferrohost-claude-session-maintenance = { path = "../../submodules/FerroHost/adapters/claude/session-maintenance" }
-ferrohost-antigravity-mcp-target = { path = "../../submodules/FerroHost/adapters/antigravity/mcp-target" }
-ferrohost-claude-mcp-target = { path = "../../submodules/FerroHost/adapters/claude/mcp-target" }
-ferrohost-codex-mcp-target = { path = "../../submodules/FerroHost/adapters/codex/mcp-target" }
-ferrohost-grok-mcp-target = { path = "../../submodules/FerroHost/adapters/grok/mcp-target" }
-ferrohost-muse-mcp-target = { path = "../../submodules/FerroHost/adapters/muse/mcp-target" }
-ferrohost-antigravity-permission-syntax = { path = "../../submodules/FerroHost/adapters/antigravity/permission-syntax" }
-ferrohost-claude-settings-syntax = { path = "../../submodules/FerroHost/adapters/claude/settings-syntax" }
-ferrohost-claude-terminal = { path = "../../submodules/FerroHost/adapters/claude/terminal" }
-ferrohost-codex-config-syntax = { path = "../../submodules/FerroHost/adapters/codex/config-syntax" }
-ferrohost-codex-permission-syntax = { path = "../../submodules/FerroHost/adapters/codex/permission-syntax" }
-ferrohost-grok-permission-syntax = { path = "../../submodules/FerroHost/adapters/grok/permission-syntax" }
-ferrohost-muse-permission-syntax = { path = "../../submodules/FerroHost/adapters/muse/permission-syntax" }
-ferrohost-tool-permission-syntax = { path = "../../submodules/FerroHost/adapters/tool-permission-syntax" }
-ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
+ferrohost-claude-session-maintenance = { path = "../../components/FerroHost/adapters/claude/session-maintenance" }
+ferrohost-antigravity-mcp-target = { path = "../../components/FerroHost/adapters/antigravity/mcp-target" }
+ferrohost-claude-mcp-target = { path = "../../components/FerroHost/adapters/claude/mcp-target" }
+ferrohost-codex-mcp-target = { path = "../../components/FerroHost/adapters/codex/mcp-target" }
+ferrohost-grok-mcp-target = { path = "../../components/FerroHost/adapters/grok/mcp-target" }
+ferrohost-muse-mcp-target = { path = "../../components/FerroHost/adapters/muse/mcp-target" }
+ferrohost-antigravity-permission-syntax = { path = "../../components/FerroHost/adapters/antigravity/permission-syntax" }
+ferrohost-claude-settings-syntax = { path = "../../components/FerroHost/adapters/claude/settings-syntax" }
+ferrohost-claude-terminal = { path = "../../components/FerroHost/adapters/claude/terminal" }
+ferrohost-codex-config-syntax = { path = "../../components/FerroHost/adapters/codex/config-syntax" }
+ferrohost-codex-permission-syntax = { path = "../../components/FerroHost/adapters/codex/permission-syntax" }
+ferrohost-grok-permission-syntax = { path = "../../components/FerroHost/adapters/grok/permission-syntax" }
+ferrohost-muse-permission-syntax = { path = "../../components/FerroHost/adapters/muse/permission-syntax" }
+ferrohost-tool-permission-syntax = { path = "../../components/FerroHost/adapters/tool-permission-syntax" }
+ferrohost-contracts = { path = "../../components/FerroHost/contracts" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

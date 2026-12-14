@@ -96,7 +96,7 @@ title = "Host Protocol"
 kind = "crate"
 description = "Typed host IPC messages, bounded framing, and authenticated platform transport"
 package = "fl-host-proto"
-paths = ["submodules/FerroHost/proto/**"]
+paths = ["components/FerroHost/proto/**"]
 
 [[components]]
 id = "fl_host"
@@ -105,15 +105,15 @@ kind = "service"
 description = "Standalone pipe-child daemon: per-session supervision, survivor registry, platform containment, and the FerroHost workspace files and host build stamp"
 package = "fl-host"
 paths = [
-    "submodules/FerroHost/host/**",
-    "submodules/FerroHost/build/stamp.rs",
-    "submodules/FerroHost/.github/workflows/verify.yml",
-    "submodules/FerroHost/.gitignore",
-    "submodules/FerroHost/Cargo.lock",
-    "submodules/FerroHost/Cargo.toml",
-    "submodules/FerroHost/LICENSE",
-    "submodules/FerroHost/README.md",
-    "submodules/FerroHost/docs/assets/ferrohost-hero.webp",
+    "components/FerroHost/host/**",
+    "components/FerroHost/build/stamp.rs",
+    "components/FerroHost/.github/workflows/verify.yml",
+    "components/FerroHost/.gitignore",
+    "components/FerroHost/Cargo.lock",
+    "components/FerroHost/Cargo.toml",
+    "components/FerroHost/LICENSE",
+    "components/FerroHost/README.md",
+    "components/FerroHost/docs/assets/ferrohost-hero.webp",
 ]
 
 [[components]]
@@ -138,7 +138,7 @@ title = "FerroHost Adapter Registry"
 kind = "crate"
 description = "Stock native terminal, MCP renderer and attempt dialect factories"
 package = "ferrohost-adapter-registry"
-paths = ["submodules/FerroHost/registry/**"]
+paths = ["components/FerroHost/registry/**"]
 
 [[components]]
 id = "ferrohost_adapter_antigravity"
@@ -147,8 +147,8 @@ kind = "crate"
 description = "Antigravity native model and effort catalog, MCP configuration, and Doctor evidence"
 package = "ferrohost-adapter-antigravity"
 paths = [
-    "submodules/FerroHost/adapters/antigravity/Cargo.toml",
-    "submodules/FerroHost/adapters/antigravity/src/**",
+    "components/FerroHost/adapters/antigravity/Cargo.toml",
+    "components/FerroHost/adapters/antigravity/src/**",
 ]
 
 [[components]]
@@ -157,7 +157,7 @@ title = "FerroHost Antigravity CLI Attempt"
 kind = "crate"
 description = "Native arguments and output decoding for standalone Antigravity CLI attempts"
 package = "ferrohost-antigravity-attempt"
-paths = ["submodules/FerroHost/adapters/antigravity/attempt/**"]
+paths = ["components/FerroHost/adapters/antigravity/attempt/**"]
 
 [[components]]
 id = "ferrohost_antigravity_connect_rpc"
@@ -165,7 +165,7 @@ title = "Antigravity ConnectRPC"
 kind = "crate"
 description = "Renders native language-server requests and owns loopback HTTP framing"
 package = "ferrohost-antigravity-connect-rpc"
-paths = ["submodules/FerroHost/adapters/antigravity/connect-rpc/**"]
+paths = ["components/FerroHost/adapters/antigravity/connect-rpc/**"]
 
 [[components]]
 id = "ferrohost_antigravity_mcp_target"
@@ -173,7 +173,7 @@ title = "FerroHost Antigravity MCP Target"
 kind = "crate"
 description = "Native project MCP destination, layout, and server-field rendering"
 package = "ferrohost-antigravity-mcp-target"
-paths = ["submodules/FerroHost/adapters/antigravity/mcp-target/**"]
+paths = ["components/FerroHost/adapters/antigravity/mcp-target/**"]
 
 [[components]]
 id = "ferrohost_antigravity_model_evidence"
@@ -181,7 +181,7 @@ title = "Antigravity Model Evidence"
 kind = "crate"
 description = "Native model IDs and language-server and transcript evidence decoding"
 package = "ferrohost-antigravity-model-evidence"
-paths = ["submodules/FerroHost/adapters/antigravity/model-evidence/**"]
+paths = ["components/FerroHost/adapters/antigravity/model-evidence/**"]
 
 [[components]]
 id = "ferrohost_antigravity_permission_syntax"
@@ -189,7 +189,7 @@ title = "Antigravity Permission Syntax"
 kind = "crate"
 description = "Reads native permission settings, renders exact command settings and declares permission support"
 package = "ferrohost-antigravity-permission-syntax"
-paths = ["submodules/FerroHost/adapters/antigravity/permission-syntax/**"]
+paths = ["components/FerroHost/adapters/antigravity/permission-syntax/**"]
 
 [[components]]
 id = "ferrohost_antigravity_route_evidence"
@@ -197,7 +197,7 @@ title = "Antigravity Route Evidence"
 kind = "crate"
 description = "Native process route evidence, transcript paths, and hosted persona hints"
 package = "ferrohost-antigravity-route-evidence"
-paths = ["submodules/FerroHost/adapters/antigravity/route-evidence/**"]
+paths = ["components/FerroHost/adapters/antigravity/route-evidence/**"]
 
 [[components]]
 id = "ferrohost_antigravity_terminal"
@@ -205,7 +205,7 @@ title = "FerroHost Antigravity Terminal"
 kind = "crate"
 description = "Native Antigravity terminal arguments and startup prompt behavior"
 package = "ferrohost-antigravity-terminal"
-paths = ["submodules/FerroHost/adapters/antigravity/terminal/**"]
+paths = ["components/FerroHost/adapters/antigravity/terminal/**"]
 
 [[components]]
 id = "ferrohost_antigravity_transcript_evidence"
@@ -213,7 +213,7 @@ title = "Antigravity Transcript Evidence"
 kind = "crate"
 description = "Native Antigravity display wrappers, notices, and step rewinds"
 package = "ferrohost-antigravity-transcript-evidence"
-paths = ["submodules/FerroHost/adapters/antigravity/transcript-evidence/**"]
+paths = ["components/FerroHost/adapters/antigravity/transcript-evidence/**"]
 
 [[components]]
 id = "ferrohost_adapter_claude"
@@ -222,8 +222,8 @@ kind = "crate"
 description = "Claude native catalog, hosted launch, transcript operations, and Doctor evidence"
 package = "ferrohost-adapter-claude"
 paths = [
-    "submodules/FerroHost/adapters/claude/Cargo.toml",
-    "submodules/FerroHost/adapters/claude/src/**",
+    "components/FerroHost/adapters/claude/Cargo.toml",
+    "components/FerroHost/adapters/claude/src/**",
 ]
 
 [[components]]
@@ -232,7 +232,7 @@ title = "FerroHost Claude CLI Attempt"
 kind = "crate"
 description = "Native arguments and output decoding for standalone Claude CLI attempts"
 package = "ferrohost-claude-attempt"
-paths = ["submodules/FerroHost/adapters/claude/attempt/**"]
+paths = ["components/FerroHost/adapters/claude/attempt/**"]
 
 [[components]]
 id = "ferrohost_anthropic_messages"
@@ -240,7 +240,7 @@ title = "Anthropic Messages API"
 kind = "crate"
 description = "Encodes native Messages API requests and decodes text and reported usage"
 package = "ferrohost-anthropic-messages"
-paths = ["submodules/FerroHost/adapters/claude/messages/**"]
+paths = ["components/FerroHost/adapters/claude/messages/**"]
 
 [[components]]
 id = "ferrohost_gemini_generate_content"
@@ -248,7 +248,7 @@ title = "Gemini GenerateContent API"
 kind = "crate"
 description = "Encodes native GenerateContent requests and decodes candidate and usage evidence"
 package = "ferrohost-gemini-generate-content"
-paths = ["submodules/FerroHost/adapters/gemini/generate-content/**"]
+paths = ["components/FerroHost/adapters/gemini/generate-content/**"]
 
 [[components]]
 id = "ferrohost_openai_chat_completions"
@@ -256,7 +256,7 @@ title = "OpenAI-compatible Chat Completions API"
 kind = "crate"
 description = "Encodes Chat Completions requests and decodes text, usage, and reported charges"
 package = "ferrohost-openai-chat-completions"
-paths = ["submodules/FerroHost/adapters/openai/chat-completions/**"]
+paths = ["components/FerroHost/adapters/openai/chat-completions/**"]
 
 [[components]]
 id = "ferrohost_claude_mcp_target"
@@ -264,7 +264,7 @@ title = "FerroHost Claude MCP Target"
 kind = "crate"
 description = "Native project MCP destination, layout, and server-field rendering"
 package = "ferrohost-claude-mcp-target"
-paths = ["submodules/FerroHost/adapters/claude/mcp-target/**"]
+paths = ["components/FerroHost/adapters/claude/mcp-target/**"]
 
 [[components]]
 id = "ferrohost_claude_model_evidence"
@@ -272,7 +272,7 @@ title = "Claude Model Evidence"
 kind = "crate"
 description = "Decodes native Claude model and effort evidence from transcripts and settings"
 package = "ferrohost-claude-model-evidence"
-paths = ["submodules/FerroHost/adapters/claude/model-evidence/**"]
+paths = ["components/FerroHost/adapters/claude/model-evidence/**"]
 
 [[components]]
 id = "ferrohost_claude_quota_evidence"
@@ -280,7 +280,7 @@ title = "Claude Quota Evidence"
 kind = "crate"
 description = "Native account quota request metadata and credential, plan, and usage document fields"
 package = "ferrohost-claude-quota-evidence"
-paths = ["submodules/FerroHost/adapters/claude/quota-evidence/**"]
+paths = ["components/FerroHost/adapters/claude/quota-evidence/**"]
 
 [[components]]
 id = "ferrohost_claude_route_evidence"
@@ -288,7 +288,7 @@ title = "Claude Route Evidence"
 kind = "crate"
 description = "Lexical transcript paths, recorded pane syntax and native direct route evidence"
 package = "ferrohost-claude-route-evidence"
-paths = ["submodules/FerroHost/adapters/claude/route-evidence/**"]
+paths = ["components/FerroHost/adapters/claude/route-evidence/**"]
 
 [[components]]
 id = "ferrohost_claude_session_maintenance"
@@ -296,7 +296,7 @@ title = "FerroHost Claude Session Maintenance"
 kind = "crate"
 description = "Exact Claude transcript lookup, bounded tail repair, and post-compaction context"
 package = "ferrohost-claude-session-maintenance"
-paths = ["submodules/FerroHost/adapters/claude/session-maintenance/**"]
+paths = ["components/FerroHost/adapters/claude/session-maintenance/**"]
 
 [[components]]
 id = "ferrohost_claude_settings_syntax"
@@ -304,7 +304,7 @@ title = "Claude Settings Syntax"
 kind = "crate"
 description = "Reads and renders Claude permission settings and declares native permission support"
 package = "ferrohost-claude-settings-syntax"
-paths = ["submodules/FerroHost/adapters/claude/settings-syntax/**"]
+paths = ["components/FerroHost/adapters/claude/settings-syntax/**"]
 
 [[components]]
 id = "ferrohost_claude_terminal"
@@ -312,7 +312,7 @@ title = "FerroHost Claude Terminal"
 kind = "crate"
 description = "Native Claude terminal launch, startup rules, and model context evidence"
 package = "ferrohost-claude-terminal"
-paths = ["submodules/FerroHost/adapters/claude/terminal/**"]
+paths = ["components/FerroHost/adapters/claude/terminal/**"]
 
 [[components]]
 id = "ferrohost_claude_transcript_evidence"
@@ -320,7 +320,7 @@ title = "Claude Transcript Evidence"
 kind = "crate"
 description = "Decodes identity, usage, rate-limit, and permission mode evidence from Claude transcripts"
 package = "ferrohost-claude-transcript-evidence"
-paths = ["submodules/FerroHost/adapters/claude/transcript-evidence/**"]
+paths = ["components/FerroHost/adapters/claude/transcript-evidence/**"]
 
 [[components]]
 id = "ferrohost_adapter_codex"
@@ -329,9 +329,9 @@ kind = "crate"
 description = "Codex native catalog, app-server control, Doctor evidence, and project MCP fields"
 package = "ferrohost-adapter-codex"
 paths = [
-    "submodules/FerroHost/adapters/codex/Cargo.toml",
-    "submodules/FerroHost/adapters/codex/src/**",
-    "submodules/FerroHost/adapters/codex/tests/**",
+    "components/FerroHost/adapters/codex/Cargo.toml",
+    "components/FerroHost/adapters/codex/src/**",
+    "components/FerroHost/adapters/codex/tests/**",
 ]
 
 [[components]]
@@ -340,7 +340,7 @@ title = "FerroHost Codex App-Server Client"
 kind = "crate"
 description = "Native local Codex control RPC for compaction, queue inspection, and steering"
 package = "ferrohost-codex-app-server-client"
-paths = ["submodules/FerroHost/adapters/codex/app-server-client/**"]
+paths = ["components/FerroHost/adapters/codex/app-server-client/**"]
 
 [[components]]
 id = "ferrohost_codex_app_server_protocol"
@@ -348,7 +348,7 @@ title = "FerroHost Codex App-Server Protocol"
 kind = "crate"
 description = "WebSocket framing for the native Codex app-server control protocol"
 package = "ferrohost-codex-app-server-protocol"
-paths = ["submodules/FerroHost/adapters/codex/app-server-protocol/**"]
+paths = ["components/FerroHost/adapters/codex/app-server-protocol/**"]
 
 [[components]]
 id = "ferrohost_codex_config_syntax"
@@ -356,7 +356,7 @@ title = "Codex Config Syntax"
 kind = "crate"
 description = "Codex configuration paths, project trust, and approval policy syntax"
 package = "ferrohost-codex-config-syntax"
-paths = ["submodules/FerroHost/adapters/codex/config-syntax/**"]
+paths = ["components/FerroHost/adapters/codex/config-syntax/**"]
 
 [[components]]
 id = "ferrohost_codex_attempt"
@@ -364,7 +364,7 @@ title = "FerroHost Codex CLI Attempt"
 kind = "crate"
 description = "Native arguments and output decoding for standalone Codex CLI attempts"
 package = "ferrohost-codex-attempt"
-paths = ["submodules/FerroHost/adapters/codex/attempt/**"]
+paths = ["components/FerroHost/adapters/codex/attempt/**"]
 
 [[components]]
 id = "ferrohost_codex_mcp_target"
@@ -372,7 +372,7 @@ title = "FerroHost Codex MCP Target"
 kind = "crate"
 description = "Native project MCP destination, layout, and server-field rendering"
 package = "ferrohost-codex-mcp-target"
-paths = ["submodules/FerroHost/adapters/codex/mcp-target/**"]
+paths = ["components/FerroHost/adapters/codex/mcp-target/**"]
 
 [[components]]
 id = "ferrohost_codex_model_evidence"
@@ -380,7 +380,7 @@ title = "Codex Model Evidence"
 kind = "crate"
 description = "Decodes Codex rollout settings and model-cache evidence"
 package = "ferrohost-codex-model-evidence"
-paths = ["submodules/FerroHost/adapters/codex/model-evidence/**"]
+paths = ["components/FerroHost/adapters/codex/model-evidence/**"]
 
 [[components]]
 id = "ferrohost_codex_permission_syntax"
@@ -388,7 +388,7 @@ title = "Codex Permission Syntax"
 kind = "crate"
 description = "Renders Codex permission arguments and artifacts and declares native permission support"
 package = "ferrohost-codex-permission-syntax"
-paths = ["submodules/FerroHost/adapters/codex/permission-syntax/**"]
+paths = ["components/FerroHost/adapters/codex/permission-syntax/**"]
 
 [[components]]
 id = "ferrohost_codex_route_evidence"
@@ -396,7 +396,7 @@ title = "Codex Route Evidence"
 kind = "crate"
 description = "Lexical transcript paths and native rollout and session index route metadata"
 package = "ferrohost-codex-route-evidence"
-paths = ["submodules/FerroHost/adapters/codex/route-evidence/**"]
+paths = ["components/FerroHost/adapters/codex/route-evidence/**"]
 
 [[components]]
 id = "ferrohost_codex_terminal"
@@ -404,7 +404,7 @@ title = "FerroHost Codex Terminal"
 kind = "crate"
 description = "Native interactive Codex terminal launch arguments"
 package = "ferrohost-codex-terminal"
-paths = ["submodules/FerroHost/adapters/codex/terminal/**"]
+paths = ["components/FerroHost/adapters/codex/terminal/**"]
 
 [[components]]
 id = "ferrohost_codex_transcript_evidence"
@@ -412,7 +412,7 @@ title = "Codex Transcript Evidence"
 kind = "crate"
 description = "Decodes native Codex rollout envelopes and response item fields"
 package = "ferrohost-codex-transcript-evidence"
-paths = ["submodules/FerroHost/adapters/codex/transcript-evidence/**"]
+paths = ["components/FerroHost/adapters/codex/transcript-evidence/**"]
 
 [[components]]
 id = "ferrohost_codex_usage_evidence"
@@ -420,7 +420,7 @@ title = "Codex Usage Evidence"
 kind = "crate"
 description = "Observes Codex session metadata, turn context, token counters, quota rows, and local account evidence"
 package = "ferrohost-codex-usage-evidence"
-paths = ["submodules/FerroHost/adapters/codex/usage-evidence/**"]
+paths = ["components/FerroHost/adapters/codex/usage-evidence/**"]
 
 [[components]]
 id = "ferrohost_adapter_grok"
@@ -429,9 +429,9 @@ kind = "crate"
 description = "Grok native model catalog, model context lookup, terminal adapter, Doctor evidence, and project MCP fields"
 package = "ferrohost-adapter-grok"
 paths = [
-    "submodules/FerroHost/adapters/grok/Cargo.toml",
-    "submodules/FerroHost/adapters/grok/src/**",
-    "submodules/FerroHost/adapters/grok/tests/**",
+    "components/FerroHost/adapters/grok/Cargo.toml",
+    "components/FerroHost/adapters/grok/src/**",
+    "components/FerroHost/adapters/grok/tests/**",
 ]
 
 [[components]]
@@ -440,7 +440,7 @@ title = "FerroHost Grok CLI Attempt"
 kind = "crate"
 description = "Native arguments and output decoding for standalone Grok CLI attempts"
 package = "ferrohost-grok-attempt"
-paths = ["submodules/FerroHost/adapters/grok/attempt/**"]
+paths = ["components/FerroHost/adapters/grok/attempt/**"]
 
 [[components]]
 id = "ferrohost_grok_mcp_target"
@@ -448,7 +448,7 @@ title = "FerroHost Grok MCP Target"
 kind = "crate"
 description = "Native project MCP destination, layout, and server-field rendering"
 package = "ferrohost-grok-mcp-target"
-paths = ["submodules/FerroHost/adapters/grok/mcp-target/**"]
+paths = ["components/FerroHost/adapters/grok/mcp-target/**"]
 
 [[components]]
 id = "ferrohost_grok_model_evidence"
@@ -456,7 +456,7 @@ title = "Grok Model Evidence"
 kind = "crate"
 description = "Native paths and fields for Grok session model, configuration and cache evidence"
 package = "ferrohost-grok-model-evidence"
-paths = ["submodules/FerroHost/adapters/grok/model-evidence/**"]
+paths = ["components/FerroHost/adapters/grok/model-evidence/**"]
 
 [[components]]
 id = "ferrohost_grok_permission_syntax"
@@ -464,7 +464,7 @@ title = "Grok Permission Syntax"
 kind = "crate"
 description = "Reads the configured permission mode, renders Grok permission arguments and declares permission support"
 package = "ferrohost-grok-permission-syntax"
-paths = ["submodules/FerroHost/adapters/grok/permission-syntax/**"]
+paths = ["components/FerroHost/adapters/grok/permission-syntax/**"]
 
 [[components]]
 id = "ferrohost_grok_quota_evidence"
@@ -472,7 +472,7 @@ title = "Grok Quota Evidence"
 kind = "crate"
 description = "Billing log paths and native account quota record fields"
 package = "ferrohost-grok-quota-evidence"
-paths = ["submodules/FerroHost/adapters/grok/quota-evidence/**"]
+paths = ["components/FerroHost/adapters/grok/quota-evidence/**"]
 
 [[components]]
 id = "ferrohost_grok_route_evidence"
@@ -480,7 +480,7 @@ title = "Grok Route Evidence"
 kind = "crate"
 description = "Native transcript paths, stored route and terminal prompt evidence"
 package = "ferrohost-grok-route-evidence"
-paths = ["submodules/FerroHost/adapters/grok/route-evidence/**"]
+paths = ["components/FerroHost/adapters/grok/route-evidence/**"]
 
 [[components]]
 id = "ferrohost_grok_transcript_evidence"
@@ -488,7 +488,7 @@ title = "Grok Transcript Evidence"
 kind = "crate"
 description = "Native Grok reasoning summaries, prompt envelopes and scaffolding"
 package = "ferrohost-grok-transcript-evidence"
-paths = ["submodules/FerroHost/adapters/grok/transcript-evidence/**"]
+paths = ["components/FerroHost/adapters/grok/transcript-evidence/**"]
 
 [[components]]
 id = "ferrohost_grok_terminal"
@@ -496,7 +496,7 @@ title = "FerroHost Grok Terminal"
 kind = "crate"
 description = "Native interactive Grok launch arguments, startup prompts, and busy-screen rules"
 package = "ferrohost-grok-terminal"
-paths = ["submodules/FerroHost/adapters/grok/terminal/**"]
+paths = ["components/FerroHost/adapters/grok/terminal/**"]
 
 [[components]]
 id = "ferrohost_adapter_lemonade"
@@ -505,8 +505,8 @@ kind = "crate"
 description = "Lemonade endpoint settings, model-list parsing, and supported model IDs"
 package = "ferrohost-adapter-lemonade"
 paths = [
-    "submodules/FerroHost/adapters/lemonade/Cargo.toml",
-    "submodules/FerroHost/adapters/lemonade/src/**",
+    "components/FerroHost/adapters/lemonade/Cargo.toml",
+    "components/FerroHost/adapters/lemonade/src/**",
 ]
 
 [[components]]
@@ -515,7 +515,7 @@ title = "FerroHost Lemonade Model Evidence"
 kind = "crate"
 description = "Native model-list field selection and loopback probe defaults"
 package = "ferrohost-lemonade-model-evidence"
-paths = ["submodules/FerroHost/adapters/lemonade/model-evidence/**"]
+paths = ["components/FerroHost/adapters/lemonade/model-evidence/**"]
 
 [[components]]
 id = "ferrohost_lemonade_terminal"
@@ -523,7 +523,7 @@ title = "FerroHost Lemonade Terminal"
 kind = "crate"
 description = "Native Lemonade launch arguments, endpoint setting selection, and model validation"
 package = "ferrohost-lemonade-terminal"
-paths = ["submodules/FerroHost/adapters/lemonade/terminal/**"]
+paths = ["components/FerroHost/adapters/lemonade/terminal/**"]
 
 [[components]]
 id = "ferrohost_adapter_local"
@@ -531,7 +531,7 @@ title = "FerroHost Local Adapter"
 kind = "crate"
 description = "Live model catalog and bounded HTTP discovery for Ollama and Lemonade"
 package = "ferrohost-adapter-local"
-paths = ["submodules/FerroHost/adapters/local/**"]
+paths = ["components/FerroHost/adapters/local/**"]
 
 [[components]]
 id = "ferrohost_adapter_muse"
@@ -540,9 +540,9 @@ kind = "crate"
 description = "Muse native version and update evidence and terminal adapter"
 package = "ferrohost-adapter-muse"
 paths = [
-    "submodules/FerroHost/adapters/muse/Cargo.toml",
-    "submodules/FerroHost/adapters/muse/src/**",
-    "submodules/FerroHost/adapters/muse/tests/**",
+    "components/FerroHost/adapters/muse/Cargo.toml",
+    "components/FerroHost/adapters/muse/src/**",
+    "components/FerroHost/adapters/muse/tests/**",
 ]
 
 [[components]]
@@ -551,7 +551,7 @@ title = "FerroHost Muse CLI Attempt"
 kind = "crate"
 description = "Native arguments and output decoding for standalone Muse CLI attempts"
 package = "ferrohost-muse-attempt"
-paths = ["submodules/FerroHost/adapters/muse/attempt/**"]
+paths = ["components/FerroHost/adapters/muse/attempt/**"]
 
 [[components]]
 id = "ferrohost_muse_mcp_target"
@@ -559,7 +559,7 @@ title = "FerroHost Muse MCP Target"
 kind = "crate"
 description = "Native project MCP destination, layout, and server-field rendering"
 package = "ferrohost-muse-mcp-target"
-paths = ["submodules/FerroHost/adapters/muse/mcp-target/**"]
+paths = ["components/FerroHost/adapters/muse/mcp-target/**"]
 
 [[components]]
 id = "ferrohost_muse_model_evidence"
@@ -567,7 +567,7 @@ title = "Muse Model Evidence"
 kind = "crate"
 description = "Decodes model catalog rows written by Muse"
 package = "ferrohost-muse-model-evidence"
-paths = ["submodules/FerroHost/adapters/muse/model-evidence/**"]
+paths = ["components/FerroHost/adapters/muse/model-evidence/**"]
 
 [[components]]
 id = "ferrohost_muse_permission_syntax"
@@ -575,7 +575,7 @@ title = "Muse Permission Syntax"
 kind = "crate"
 description = "Reads the configured permission profile, selects native approval and sandbox forms, and renders Muse permission arguments"
 package = "ferrohost-muse-permission-syntax"
-paths = ["submodules/FerroHost/adapters/muse/permission-syntax/**"]
+paths = ["components/FerroHost/adapters/muse/permission-syntax/**"]
 
 [[components]]
 id = "ferrohost_muse_quota_evidence"
@@ -583,7 +583,7 @@ title = "Muse Quota Evidence"
 kind = "crate"
 description = "Declares the native account usage command and decodes allowance fields"
 package = "ferrohost-muse-quota-evidence"
-paths = ["submodules/FerroHost/adapters/muse/quota-evidence/**"]
+paths = ["components/FerroHost/adapters/muse/quota-evidence/**"]
 
 [[components]]
 id = "ferrohost_muse_route_evidence"
@@ -591,7 +591,7 @@ title = "Muse Route Evidence"
 kind = "crate"
 description = "Lexical transcript paths and native terminal prompt planning"
 package = "ferrohost-muse-route-evidence"
-paths = ["submodules/FerroHost/adapters/muse/route-evidence/**"]
+paths = ["components/FerroHost/adapters/muse/route-evidence/**"]
 
 [[components]]
 id = "ferrohost_muse_terminal"
@@ -599,7 +599,7 @@ title = "FerroHost Muse Terminal"
 kind = "crate"
 description = "Native Muse launch, model and effort selection, and hook-trust screen rule"
 package = "ferrohost-muse-terminal"
-paths = ["submodules/FerroHost/adapters/muse/terminal/**"]
+paths = ["components/FerroHost/adapters/muse/terminal/**"]
 
 [[components]]
 id = "ferrohost_muse_transcript_evidence"
@@ -607,7 +607,7 @@ title = "Muse Transcript Evidence"
 kind = "crate"
 description = "Decodes Muse session, display, usage, and accepted user intent evidence"
 package = "ferrohost-muse-transcript-evidence"
-paths = ["submodules/FerroHost/adapters/muse/transcript-evidence/**"]
+paths = ["components/FerroHost/adapters/muse/transcript-evidence/**"]
 
 [[components]]
 id = "ferrohost_adapter_ollama"
@@ -616,8 +616,8 @@ kind = "crate"
 description = "Ollama endpoint settings, model-list parsing, and supported model IDs"
 package = "ferrohost-adapter-ollama"
 paths = [
-    "submodules/FerroHost/adapters/ollama/Cargo.toml",
-    "submodules/FerroHost/adapters/ollama/src/**",
+    "components/FerroHost/adapters/ollama/Cargo.toml",
+    "components/FerroHost/adapters/ollama/src/**",
 ]
 
 [[components]]
@@ -626,7 +626,7 @@ title = "FerroHost Ollama Model Evidence"
 kind = "crate"
 description = "Native model-list field selection and loopback probe defaults"
 package = "ferrohost-ollama-model-evidence"
-paths = ["submodules/FerroHost/adapters/ollama/model-evidence/**"]
+paths = ["components/FerroHost/adapters/ollama/model-evidence/**"]
 
 [[components]]
 id = "ferrohost_ollama_terminal"
@@ -634,7 +634,7 @@ title = "FerroHost Ollama Terminal"
 kind = "crate"
 description = "Native Ollama launch arguments and model validation"
 package = "ferrohost-ollama-terminal"
-paths = ["submodules/FerroHost/adapters/ollama/terminal/**"]
+paths = ["components/FerroHost/adapters/ollama/terminal/**"]
 
 [[components]]
 id = "ferrohost_allowance_window_evidence"
@@ -642,7 +642,7 @@ title = "FerroHost Allowance Window Evidence"
 kind = "crate"
 description = "Shared native account allowance-window decoding"
 package = "ferrohost-allowance-window-evidence"
-paths = ["submodules/FerroHost/adapters/allowance-window-evidence/**"]
+paths = ["components/FerroHost/adapters/allowance-window-evidence/**"]
 
 [[components]]
 id = "ferrohost_adapter_support"
@@ -650,7 +650,7 @@ title = "FerroHost Adapter Support"
 kind = "crate"
 description = "Shared bounded settings and cache readers, catalog inputs, and parse diagnostics"
 package = "ferrohost-adapter-support"
-paths = ["submodules/FerroHost/adapters/support/**"]
+paths = ["components/FerroHost/adapters/support/**"]
 
 [[components]]
 id = "ferrohost_tool_permission_syntax"
@@ -658,7 +658,7 @@ title = "Shared Tool Permission Syntax"
 kind = "crate"
 description = "Renders native tool-rule syntax shared by Claude Code and Grok Build"
 package = "ferrohost-tool-permission-syntax"
-paths = ["submodules/FerroHost/adapters/tool-permission-syntax/**"]
+paths = ["components/FerroHost/adapters/tool-permission-syntax/**"]
 
 [[components]]
 id = "ferrohost_mcp_rendering"
@@ -666,7 +666,7 @@ title = "FerroHost MCP Rendering"
 kind = "crate"
 description = "Shared MCP field formatting for native adapters with matching server schemas"
 package = "ferrohost-mcp-rendering"
-paths = ["submodules/FerroHost/adapters/mcp-rendering/**"]
+paths = ["components/FerroHost/adapters/mcp-rendering/**"]
 
 [[components]]
 id = "ferrohost_contracts"
@@ -674,7 +674,7 @@ title = "FerroHost Contracts"
 kind = "crate"
 description = "Vendor adapter contracts and their data types; depends on no FerroLoop crate"
 package = "ferrohost-contracts"
-paths = ["submodules/FerroHost/contracts/**"]
+paths = ["components/FerroHost/contracts/**"]
 
 [[components]]
 id = "fl_cli"

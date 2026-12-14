@@ -6,16 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-ferrohost-adapter-antigravity = { path = "../../submodules/FerroHost/adapters/antigravity" }
-ferrohost-adapter-claude = { path = "../../submodules/FerroHost/adapters/claude" }
-ferrohost-adapter-codex = { path = "../../submodules/FerroHost/adapters/codex" }
-ferrohost-adapter-grok = { path = "../../submodules/FerroHost/adapters/grok" }
-ferrohost-adapter-local = { path = "../../submodules/FerroHost/adapters/local" }
-ferrohost-adapter-muse = { path = "../../submodules/FerroHost/adapters/muse" }
-ferrohost-adapter-support = { path = "../../submodules/FerroHost/adapters/support" }
-ferrohost-codex-permission-syntax = { path = "../../submodules/FerroHost/adapters/codex/permission-syntax" }
-ferrohost-contracts = { path = "../../submodules/FerroHost/contracts" }
-ferrohost-muse-permission-syntax = { path = "../../submodules/FerroHost/adapters/muse/permission-syntax" }
+ferrohost-adapter-antigravity = { path = "../../components/FerroHost/adapters/antigravity" }
+ferrohost-adapter-claude = { path = "../../components/FerroHost/adapters/claude" }
+ferrohost-adapter-codex = { path = "../../components/FerroHost/adapters/codex" }
+ferrohost-adapter-grok = { path = "../../components/FerroHost/adapters/grok" }
+ferrohost-adapter-local = { path = "../../components/FerroHost/adapters/local" }
+ferrohost-adapter-muse = { path = "../../components/FerroHost/adapters/muse" }
+ferrohost-adapter-support = { path = "../../components/FerroHost/adapters/support" }
+ferrohost-codex-permission-syntax = { path = "../../components/FerroHost/adapters/codex/permission-syntax" }
+ferrohost-contracts = { path = "../../components/FerroHost/contracts" }
+ferrohost-muse-permission-syntax = { path = "../../components/FerroHost/adapters/muse/permission-syntax" }
 fl-core = { path = "../core" }
 serde_json.workspace = true
 

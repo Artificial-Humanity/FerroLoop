@@ -1047,7 +1047,8 @@ pub fn check_legacy_vendor_module_allowlist(repo_files: &[String]) -> Vec<String
         if !(norm.starts_with("crates/hub/src/")
             || norm.starts_with("crates/wire/src/")
             || norm.starts_with("crates/host/src/")
-            || norm.starts_with("submodules/FerroHost/host/src/"))
+            || norm.starts_with("submodules/FerroHost/host/src/")
+            || norm.starts_with("components/FerroHost/host/src/"))
             || !norm.ends_with(".rs")
         {
             continue;
@@ -1828,5 +1829,10 @@ mod tests {
         let mod_violations = check_legacy_vendor_module_allowlist(&allowed_files);
         assert_eq!(mod_violations.len(), 1);
         assert!(mod_violations[0].contains("crates/wire/src/agy_adapter.rs"));
+
+        let tracked_host_vendor = "components/FerroHost/host/src/codex_adapter.rs";
+        let mod_violations = check_legacy_vendor_module_allowlist(&[tracked_host_vendor.into()]);
+        assert_eq!(mod_violations.len(), 1);
+        assert!(mod_violations[0].contains(tracked_host_vendor));
     }
 }

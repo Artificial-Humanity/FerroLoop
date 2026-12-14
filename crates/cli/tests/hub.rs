@@ -146,10 +146,10 @@ fn fl_arch_init_show_check_and_likec4_export_end_to_end() {
 
     let repo_scan = fl_hub::scan_workspace_for_arch(repo_root).unwrap();
     for path in [
-        "submodules/FerroHost/host/Cargo.toml",
-        "submodules/FerroHost/proto/Cargo.toml",
-        "submodules/FerroHost/contracts/Cargo.toml",
-        "submodules/FerroHost/build/stamp.rs",
+        "components/FerroHost/host/Cargo.toml",
+        "components/FerroHost/proto/Cargo.toml",
+        "components/FerroHost/contracts/Cargo.toml",
+        "components/FerroHost/build/stamp.rs",
     ] {
         assert!(
             repo_scan.repo_files.iter().any(|file| file == path),
@@ -160,8 +160,26 @@ fn fl_arch_init_show_check_and_likec4_export_end_to_end() {
         !repo_scan
             .repo_files
             .iter()
-            .any(|file| file == "submodules/FerroHost/.git")
+            .any(|file| file == "components/FerroHost/.git")
     );
+
+    for standalone in [
+        "FerroDeck",
+        "FerroGate",
+        "FerroState",
+        "FerroStore",
+        "FerroTrack",
+        "FerroWire",
+    ] {
+        let prefix = format!("components/{standalone}/");
+        assert!(
+            repo_scan
+                .repo_files
+                .iter()
+                .all(|file| !file.starts_with(&prefix)),
+            "architecture scan included {standalone}"
+        );
+    }
 
     let repo_show = run_json({
         let mut c = env.fl_in(repo_root);

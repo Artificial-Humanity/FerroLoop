@@ -26,7 +26,7 @@ pub struct BuildInfo {
     pub commit: String,
     /// The first [`SHORT_COMMIT_LEN`] digits of `commit`, or `unknown`.
     pub commit_short: String,
-    /// The FerroHost checkout's full commit when its sources were build inputs and
+    /// The full commit containing FerroHost when its sources were build inputs and
     /// the commit could be read. The dirty flag describes changes to those inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ferrohost_commit: Option<String>,
@@ -87,7 +87,7 @@ impl BuildInfo {
         }
     }
 
-    /// Attach the checked-out FerroHost commit if the build script supplied a full hash.
+    /// Attach the FerroHost source commit if the build script supplied a full hash.
     pub fn with_ferrohost_commit(mut self, commit: Option<&str>) -> Self {
         self.ferrohost_commit = commit.and_then(commit_hash).map(str::to_owned);
         self

@@ -4271,7 +4271,7 @@ fn scan_workspace_for_arch_inner(
         if !dir.join("Cargo.toml").is_file() {
             let relative = dir.strip_prefix(repo_root).unwrap_or(dir);
             return Err(format!(
-                "included architecture workspace `{}` is missing Cargo.toml. Initialize the required checkout before scanning.",
+                "included architecture workspace `{}` is missing Cargo.toml. Ensure the workspace is present before scanning.",
                 relative.display()
             ));
         }

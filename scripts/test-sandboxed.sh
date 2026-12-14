@@ -95,7 +95,7 @@ case $(stat -f -c %t -- "$recovery") in
 esac
 python3 "$root/scripts/test-sandbox-mounts.py" --check "$recovery" || die 'invalid recovery mount'
 python3 "$root/scripts/test-sandbox-target.py" "$recovery" || die 'invalid recovery directory'
-# Copy parent tracked files and the indexed FerroHost commit without Git metadata.
+# Copy tracked source files without Git metadata.
 python3 "$root/scripts/test-sandbox-source.py" --copy "$root" "$scratch/source" || die 'cannot snapshot tracked source'
 
 args=(--unshare-user --unshare-pid --unshare-net --unshare-ipc --unshare-uts --unshare-cgroup-try
@@ -122,7 +122,7 @@ if [[ ${1:-} == -- ]]; then shift; fi
 if (($# == 0)); then
     set -- /usr/bin/bash -ec '
         /toolchain/bin/cargo test --workspace --offline --locked
-        /toolchain/bin/cargo test --manifest-path submodules/FerroHost/Cargo.toml --workspace --offline --locked
+        /toolchain/bin/cargo test --manifest-path components/FerroHost/Cargo.toml --workspace --offline --locked
     '
 fi
 

@@ -475,7 +475,7 @@ mod closure {
     #[test]
     fn each_build_script_names_its_whole_path_dependency_closure() {
         let crates = crates_dir();
-        let host = crates.join("../submodules/FerroHost/host");
+        let host = crates.join("../components/FerroHost/host");
         for krate in [
             crates.join("cli"),
             crates.join("store"),
@@ -491,7 +491,7 @@ mod closure {
     #[test]
     fn the_closure_reader_sees_the_real_dependencies() {
         let crates = crates_dir().canonicalize().unwrap();
-        let ferrohost = crates.parent().unwrap().join("submodules/FerroHost");
+        let ferrohost = crates.parent().unwrap().join("components/FerroHost");
         assert_eq!(
             closure(&crates.join("store")),
             BTreeSet::from([

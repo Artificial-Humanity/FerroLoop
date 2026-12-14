@@ -7,10 +7,13 @@ import subprocess
 import sys
 import tempfile
 
-SOURCE_ROOTS = ('crates/', 'ferrohost/', 'scripts/', 'tests/', 'src/', 'benches/', 'examples/', 'ui/', 'contrib/', 'docs/')
+SOURCE_ROOTS = (
+    'crates/', 'components/', 'ferrohost/', 'scripts/', 'tests/', 'src/',
+    'benches/', 'examples/', 'ui/', 'contrib/', 'docs/',
+)
 BUILD_INPUTS = {'Cargo.toml', 'Cargo.lock', 'build.rs', '.cargo/config', '.cargo/config.toml'}
 RUNTIME_DIRS = {'target', 'node_modules', 'dist', '.vite', '.git', '.fl', '.cache', '.codex', '.venv'}
-FERROHOST = 'submodules/FerroHost'
+LEGACY_FERROHOST = 'submodules/FerroHost'
 
 def git_files(root, *args):
     raw = subprocess.check_output(['git', '-C', root, 'ls-files', '-z', *args])
@@ -22,7 +25,7 @@ def missing_inputs(root):
     # Ignored files in source/test trees may also be intentional inputs. Skip
     # known runtime/build directories without descending into their contents.
     ignored = git_files(root, '--others', '--ignored', '--exclude-standard', '--',
-        'crates', 'ferrohost', 'scripts', 'tests', 'src', 'benches', 'examples', 'ui', 'contrib', 'docs', '.cargo',
+        *(prefix.rstrip('/') for prefix in SOURCE_ROOTS), '.cargo',
         'Cargo.toml', 'Cargo.lock', 'build.rs',
         ':(exclude,glob)**/target/**', ':(exclude,glob)**/node_modules/**',
         ':(exclude,glob)**/dist/**', ':(exclude,glob)**/.vite/**',
@@ -41,9 +44,9 @@ def source_path(raw):
     return name
 
 def copy_ferrohost(root, destination, oid):
-    child = os.path.join(root, FERROHOST)
+    child = os.path.join(root, LEGACY_FERROHOST)
     if os.path.realpath(child) != child or not os.path.isdir(child):
-        raise RuntimeError('initialize the pinned checkout: git submodule update --init -- ' + FERROHOST)
+        raise RuntimeError('initialize the pinned checkout: git submodule update --init -- ' + LEGACY_FERROHOST)
     env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
     env.update(GIT_NO_REPLACE_OBJECTS='1', GIT_NO_LAZY_FETCH='1',
                GIT_ALLOW_PROTOCOL='', GIT_OPTIONAL_LOCKS='0',
@@ -53,7 +56,7 @@ def copy_ferrohost(root, destination, oid):
         return subprocess.check_output(['git', '-C', child, *args], env=env)
 
     if os.fsdecode(git('rev-parse', '--show-toplevel').rstrip(b'\n')) != child:
-        raise RuntimeError('initialize the pinned checkout: git submodule update --init -- ' + FERROHOST)
+        raise RuntimeError('initialize the pinned checkout: git submodule update --init -- ' + LEGACY_FERROHOST)
     try:
         object_type = git('cat-file', '-t', oid).rstrip()
     except subprocess.CalledProcessError as error:
@@ -89,7 +92,7 @@ def copy_snapshot(root, destination):
         name = source_path(raw_path)
         target = os.path.join(destination, name)
         if mode == b'160000':
-            if name == FERROHOST:
+            if name == LEGACY_FERROHOST:
                 copy_ferrohost(root, target, os.fsdecode(oid))
             continue
         parts = name.split('/')
@@ -130,25 +133,39 @@ def self_test():
         assert missing_inputs(root) == ['crates/example/src/hidden.generated.rs']
         git('add', '-f', 'crates/example/src/hidden.generated.rs')
         assert not missing_inputs(root)
-        child = os.path.join(root, FERROHOST)
-        put(FERROHOST + '/host/src/lib.rs', 'pinned child source')
+        tracked_host = 'components/FerroHost/host/src/lib.rs'
+        ignored_host = 'components/FerroHost/host/src/hidden.generated.rs'
+        put(tracked_host, 'tracked host source')
+        put(ignored_host, 'ignored host source')
+        put('components/FerroHost/target/runtime.fls', 'runtime')
+        assert missing_inputs(root) == [ignored_host, tracked_host]
+        git('add', tracked_host)
+        git('add', '-f', ignored_host)
+        assert not missing_inputs(root)
+        put(tracked_host, 'edited tracked host source')
+
+        child = os.path.join(root, LEGACY_FERROHOST)
+        put(LEGACY_FERROHOST + '/host/src/lib.rs', 'pinned child source')
         git('-C', child, 'init', '-q')
         git('-C', child, 'add', '.')
         git('-C', child, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
             '-c', 'commit.gpgsign=false', 'commit', '-qm', 'pinned')
-        git('add', FERROHOST)
-        put(FERROHOST + '/host/src/lib.rs', 'dirty child source')
-        put(FERROHOST + '/host/src/local.rs', 'untracked child source')
+        git('add', LEGACY_FERROHOST)
+        put(LEGACY_FERROHOST + '/host/src/lib.rs', 'dirty child source')
+        put(LEGACY_FERROHOST + '/host/src/local.rs', 'untracked child source')
         put('crates/example/src/new.rs', 'edited parent source')
         with tempfile.TemporaryDirectory(prefix='sandbox-source-copy-') as destination:
             copy_snapshot(root, destination)
-            with open(os.path.join(destination, FERROHOST, 'host/src/lib.rs')) as copied:
+            with open(os.path.join(destination, tracked_host)) as copied:
+                assert copied.read() == 'edited tracked host source'
+            assert not os.path.lexists(os.path.join(destination, 'components/FerroHost/target'))
+            with open(os.path.join(destination, LEGACY_FERROHOST, 'host/src/lib.rs')) as copied:
                 assert copied.read() == 'pinned child source'
             with open(os.path.join(destination, 'crates/example/src/new.rs')) as copied:
                 assert copied.read() == 'edited parent source'
-            assert not os.path.lexists(os.path.join(destination, FERROHOST, '.git'))
-            assert not os.path.lexists(os.path.join(destination, FERROHOST, 'host/src/local.rs'))
-    print('PASS: test-owned Git source-input and pinned submodule fixtures')
+            assert not os.path.lexists(os.path.join(destination, LEGACY_FERROHOST, '.git'))
+            assert not os.path.lexists(os.path.join(destination, LEGACY_FERROHOST, 'host/src/local.rs'))
+    print('PASS: tracked component and pinned submodule source fixtures')
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
